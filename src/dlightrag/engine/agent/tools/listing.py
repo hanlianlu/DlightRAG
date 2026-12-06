@@ -9,8 +9,8 @@ import json
 from collections.abc import Sequence
 from typing import cast
 
+from dlightrag.engine.agent.environment.agentspace import DirectoryEntry
 from dlightrag.engine.agent.environment.errors import TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES
-from dlightrag.engine.agent.environment.local import DirectoryEntry
 from dlightrag.engine.agent.tools.contracts import ToolResult
 
 _CURSOR_MAX_CHARS = 1024

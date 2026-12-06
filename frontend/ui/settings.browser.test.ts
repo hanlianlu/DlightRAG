@@ -55,6 +55,10 @@ const PAGES = [
     section: 'language', name: 'Language', status: '', detail: 'Automatic',
     description: 'The language of the interface.',
   },
+  {
+    section: 'notifications', name: 'Notifications', status: '', detail: '',
+    description: 'Choose how DlightRAG alerts you when a Run finishes or a Notice arrives.',
+  },
 ] as const;
 
 /** The names of the rows that are current, as a reader would hear them. */
@@ -89,7 +93,7 @@ it('opens a modal named Settings on Connections, with three labelled groups of p
   expect(groups).to.deep.equal([
     {name: 'Agent', pages: ['Connections', 'Agent Accounts', 'Profile Memory', 'Skills']},
     {name: 'Data', pages: ['Conversation Sessions', 'Privacy']},
-    {name: 'General', pages: ['Language']},
+    {name: 'General', pages: ['Language', 'Notifications']},
   ]);
 
   // Exactly the open page is current, the page pane is a region named for its heading, and

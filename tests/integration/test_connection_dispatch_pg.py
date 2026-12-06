@@ -9,12 +9,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from dlightrag.engine.agent.run.bindings import ResearchToolClaim
 from dlightrag.engine.agent.session.ids import IntentId
+from dlightrag.engine.agent.session.runtime import AssembledRequest
 from dlightrag.engine.agent.tools.contracts import (
     ToolResult,
     ToolRuntime,
 )
-from dlightrag.engine.answer.execution.connection_binding import ResearchToolClaim
 from dlightrag.engine.credential_cipher import CredentialCipher
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime, run_envelope
 from tests.integration.test_connection_binding_pg import enabled_connection
@@ -670,15 +671,17 @@ async def test_research_runtime_continues_other_tools_and_reports_unavailable_pa
                     for entry in context.snapshot.entries
                     if isinstance(entry, ToolResultMessageEntry)
                 ]
-                return RequestSnapshot.from_values(
-                    operation_id=context.operation_id,
-                    turn_number=getattr(context.state, "turn_count", 0) + 1,
-                    plan_digest=context.meta.plan_digest,
-                    model_role="query",
-                    messages=[],
-                    tools=[],
-                    tool_choice="auto",
-                    max_tokens=256,
+                return AssembledRequest(
+                    RequestSnapshot.from_values(
+                        operation_id=context.operation_id,
+                        turn_number=getattr(context.state, "turn_count", 0) + 1,
+                        plan_digest=context.meta.plan_digest,
+                        model_role="query",
+                        messages=[],
+                        tools=[],
+                        tool_choice="auto",
+                        max_tokens=256,
+                    )
                 )
 
             async def call_provider(self, context, request, attempt_id, emit_ephemeral):

@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-from dlightrag.engine.answer.goal import Goal, GoalPhase
-from dlightrag.engine.answer.goal_service import ActiveGoal
+from dlightrag.agent_modules.goals.goal import Goal, GoalPhase
+from dlightrag.agent_modules.goals.goal_service import ActiveGoal
 
 
 class FakeGoalStore:

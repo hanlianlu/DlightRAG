@@ -24,6 +24,7 @@ from dlightrag.application.access.principal import (
     owner_id_from_user,
 )
 from dlightrag.application.access.workspaces import WorkspaceRecord
+from dlightrag.application.answer.client_contracts import ClientContractModel
 from dlightrag.application.corpus_admin.service import workspace_id_for_name
 from dlightrag.application.corpus_admin.workspace_catalog import (
     WORKSPACE_CATALOG_PAGE_DEFAULT_LIMIT,
@@ -32,7 +33,6 @@ from dlightrag.application.corpus_admin.workspace_catalog import (
     WorkspaceCatalogPageRequest,
 )
 from dlightrag.application.errors import ApplicationError
-from dlightrag.engine.answer.client_contracts import ClientContractModel
 from dlightrag.engine.rag.workspace.workspaces import (
     normalize_workspace,
 )

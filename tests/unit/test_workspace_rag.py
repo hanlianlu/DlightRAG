@@ -9,15 +9,8 @@ import pytest
 from pydantic import ValidationError
 
 from dlightrag.engine.ai.scheduler import ModelScheduler
-from dlightrag.engine.ai.settings import (
-    EmbeddingSettings,
-    ModelRoleSettings,
-    ModelSettings,
-    ModelsSettings,
-    RerankSettings,
-)
+from dlightrag.engine.ai.settings import ModelsSettings
 from dlightrag.engine.ai.telemetry import NoopTelemetry
-from dlightrag.engine.rag.retrieval.rerank_breaker import RerankBreaker
 from dlightrag.engine.rag.workspace.ports import WorkspaceCorpusBackend
 from dlightrag.engine.rag.workspace.settings import (
     CorpusSettings,
@@ -29,6 +22,7 @@ from dlightrag.engine.rag.workspace.settings import (
 from dlightrag.engine.rag.workspace.workspace_rag import WorkspaceRag
 from dlightrag.engine.runtime.coordinator import RunCoordinator
 from tests.support.config_helpers import mutate_config
+from tests.support.model_connections import lightrag_models
 
 
 class _Coordination:
@@ -52,20 +46,8 @@ def _backend() -> WorkspaceCorpusBackend:
 
 
 def _settings() -> RagSettings:
-    model = ModelSettings(provider="openai", model="gpt-5.4-mini", api_key="test")
     return RagSettings(
-        models=ModelsSettings(
-            chat=ModelRoleSettings(default=model),
-            embedding=EmbeddingSettings(
-                provider="openai_compatible",
-                model="text-embedding-3-small",
-                api_key="test",
-                startup_probe=False,
-                max_concurrency=7,
-                batch_size=11,
-            ),
-            rerank=RerankSettings(enabled=False),
-        ),
+        models=ModelsSettings(),
         corpus=CorpusSettings(
             parser=ParserSettings(chunk_options={"paragraph": {"max_tokens": 512}}),
             ingestion=IngestionSettings(
@@ -107,10 +89,8 @@ def test_workspace_rag_constructor_accepts_only_final_collaborators() -> None:
         workspace_id="research_team",
         settings=settings,
         backend=backend,
-        scheduler=ModelScheduler(max_concurrency=1),
+        models=lightrag_models(),
         telemetry=NoopTelemetry(),
-        rerank_breaker=RerankBreaker(),
-        rerank_supports_vision=True,
     )
 
     assert rag.workspace_id == "research_team"
@@ -127,9 +107,8 @@ def test_workspace_rag_rejects_backend_workspace_drift() -> None:
             workspace_id="research_team",
             settings=_settings(),
             backend=backend,
-            scheduler=ModelScheduler(max_concurrency=1),
+            models=lightrag_models(),
             telemetry=NoopTelemetry(),
-            rerank_breaker=RerankBreaker(),
         )
 
 
@@ -142,9 +121,8 @@ def test_workspace_rag_rejects_backend_role_drift() -> None:
             workspace_id="research_team",
             settings=_settings(),
             backend=backend,
-            scheduler=ModelScheduler(max_concurrency=1),
+            models=lightrag_models(),
             telemetry=NoopTelemetry(),
-            rerank_breaker=RerankBreaker(),
         )
 
 
@@ -153,15 +131,15 @@ def test_root_config_maps_independent_rag_pipeline_settings(test_config) -> None
 
     mutate_config(test_config, "models.max_concurrency", 3)
     mutate_config(test_config, "corpus.ingestion.pipeline.max_concurrency", 13)
-    mutate_config(test_config, "models.embedding.max_concurrency", 7)
+    mutate_config(test_config, "models.lightrag.embedding_concurrency", 7)
     mutate_config(test_config, "corpus.parser.chunk_options", {"paragraph": {"max_tokens": 384}})
 
     settings = rag_settings(test_config)
 
     assert settings.rag_pipeline_max_async == 13
     assert settings.embedding_func_max_async == 7
-    assert settings.model_roles.default.model == test_config.models.chat.default.model
-    assert settings.embedding.model == test_config.models.embedding.model
+    assert settings.llm_queue_timeout == 240
+    assert settings.embedding_queue_timeout == 120
     assert settings.chunk_options["paragraph"]["max_tokens"] == 384
     assert test_config.models.max_concurrency == 3
 
@@ -201,7 +179,6 @@ def test_workspace_rag_rejects_noncanonical_workspace_ids(workspace_id: str) -> 
             workspace_id=workspace_id,
             settings=_settings(),
             backend=_backend(),
-            scheduler=ModelScheduler(max_concurrency=1),
+            models=lightrag_models(),
             telemetry=NoopTelemetry(),
-            rerank_breaker=RerankBreaker(),
         )

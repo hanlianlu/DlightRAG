@@ -20,6 +20,16 @@ from jsonschema import Draft202012Validator
 from pydantic import BaseModel, RootModel, SecretStr, model_validator
 
 from dlightrag.application.connections.policy import ConnectionPolicy, oauth_callback_problem
+from dlightrag.application.notices.core_types import (
+    CONNECTION_NEEDS_AUTHORIZATION,
+    ConnectionParams,
+)
+from dlightrag.application.notices.model import Audience, NoticeDraft, Target
+from dlightrag.application.notices.sink import NO_NOTICES, NoticeSink
+from dlightrag.engine.agent.run.bindings import (
+    ResearchToolClaim,
+    RunConnectionBinding,
+)
 from dlightrag.engine.agent.tools.contracts import (
     AgentTool,
     ToolDeclaration,
@@ -29,15 +39,7 @@ from dlightrag.engine.agent.tools.contracts import (
     declaration_tokens,
 )
 from dlightrag.engine.ai.messages import ToolDefinition
-from dlightrag.engine.answer.execution.connection_binding import (
-    ResearchToolClaim,
-    RunConnectionBinding,
-)
 from dlightrag.engine.credential_cipher import CredentialCipher
-from dlightrag.engine.network_admission import (
-    validate_credential_free_query,
-    validate_public_http_url,
-)
 
 from .client_metadata import client_metadata_document, client_metadata_url
 from .credentials import (
@@ -61,6 +63,7 @@ from .models import (
     DispatchCredentials,
     McpClientPort,
     McpResourcePort,
+    NeedsAuthorization,
     OAuthFlow,
     OAuthPort,
     PinnedToolFact,
@@ -107,6 +110,15 @@ def _surface_tokens(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
     return tokens
 
 
+def _needs_authorization_draft(item: StoredConnection | NeedsAuthorization) -> NoticeDraft:
+    return CONNECTION_NEEDS_AUTHORIZATION.draft(
+        Audience.owned_by(item.owner_id),
+        item.connection_id,
+        ConnectionParams(label=item.label),
+        target=Target.settings("connections"),
+    )
+
+
 def _failure_name(exc: BaseException) -> str:
     """Our own message for a failure we raised, a class name for anyone else's.
 
@@ -147,7 +159,9 @@ class Connections:
         policy: ConnectionPolicy | None = None,
         oauth: OAuthPort | None = None,
         resources: McpResourcePort | None = None,
+        notices: NoticeSink = NO_NOTICES,
     ) -> None:
+        self._notices = notices
         self._oauth = oauth
         self._authorizations: dict[str, asyncio.Task[None]] = {}
         self._authorization_slots = asyncio.Semaphore(4)
@@ -705,6 +719,8 @@ class Connections:
             candidate=candidate,
             candidate_instructions=candidate_instructions,
         )
+        if command.kind in ("disable", "delete", "revoke") and command.connection_id:
+            await self._resolve_needs_authorization(owner_id, command.connection_id)
         if command.kind == "probe":
             claim = await self._store.claim(
                 worker_id=self._worker,
@@ -825,6 +841,7 @@ class Connections:
                 policy=self._policy,
                 instructions=instructions,
             )
+            await self._resolve_needs_authorization(owner_id, connection_id)
             return await self.read(owner_id=owner_id)
         await self._store.install_credential(
             owner_id=owner_id,
@@ -1032,6 +1049,7 @@ class Connections:
                     policy=self._policy,
                     instructions=instructions,
                 )
+                await self._resolve_needs_authorization(flow.owner_id, flow.connection_id)
         except (Exception, asyncio.CancelledError) as exc:
             # The one place that sees every way an authorization can end without publishing: a
             # cancelled task, a failure the SDK wrapped, and a failure of our own. Silence here
@@ -1051,15 +1069,7 @@ class Connections:
 
     def _validate_endpoint(self, endpoint: str) -> None:
         try:
-            validate_public_http_url(endpoint, allow_private_hosts=self._policy.allow_private_hosts)
-            parts = urlsplit(endpoint)
-            validate_credential_free_query(endpoint)
-            if (
-                "#" in endpoint
-                or any(ord(char) < 32 or char.isspace() for char in endpoint)
-                or (self._policy.require_https and parts.scheme != "https")
-            ):
-                raise ValueError
+            self._policy.admit(endpoint)
         except ValueError:
             raise ConnectionsError("Endpoint rejected by network policy", 422) from None
 
@@ -1318,7 +1328,7 @@ class Connections:
             )
         except Exception:
             error = "discovery"
-        await self._store.publish(
+        published = await self._store.publish(
             claim=claim,
             catalogue=catalogue,
             error=error,
@@ -1326,37 +1336,52 @@ class Connections:
             policy=self._policy,
             instructions=instructions,
         )
+        if published:
+            await self._tell_owner(
+                claim.connection, authentication_failed=error == "authentication"
+            )
 
-    async def maintain(self) -> dict[str, int]:
+    async def _tell_owner(self, item: StoredConnection, *, authentication_failed: bool) -> None:
+        """Say that a Connection's refresh found its sign-in no longer works, or that it works.
+
+        Disabling a Connection is its owner's choice, so a disabled one says nothing. A refresh is
+        never failed by a Notice: what cannot be said is logged.
+        """
+        if authentication_failed and item.enabled:
+            try:
+                await self._notices.raise_notice(_needs_authorization_draft(item))
+            except Exception:
+                logger.warning("Could not tell the owner about a Connection", exc_info=True)
+        else:
+            await self._resolve_needs_authorization(item.owner_id, item.connection_id)
+
+    async def _resolve_needs_authorization(self, owner_id: str, connection_id: str) -> None:
+        try:
+            await self._notices.resolve_notice(
+                Audience.owned_by(owner_id), CONNECTION_NEEDS_AUTHORIZATION.key(connection_id)
+            )
+        except Exception:
+            logger.warning("Could not tell the owner about a Connection", exc_info=True)
+
+    async def reconcile_notices(self) -> None:
+        """Make the Notices say which enabled Connections need authorizing, and no others: run at
+        a writer's start and every hour, so a refresh whose raise was lost with its process is
+        still told."""
+        await self._notices.reconcile(CONNECTION_NEEDS_AUTHORIZATION.name, self._waiting_drafts)
+
+    async def _waiting_drafts(self) -> list[NoticeDraft]:
+        return [
+            _needs_authorization_draft(item) for item in await self._store.needs_authorization()
+        ]
+
+    async def maintain(self) -> int:
         """One bounded writer maintenance pass; no remote I/O or key-source reads.
 
-        Grants under a retired key move to the active one. A grant no key opens is
-        left to its owner's next authorization, and never stops collection.
+        Collects what nothing refers to any more; how many it collected. Re-sealing Grants under
+        the active ring key belongs to the writer's one key ring upkeep, with every other sealed
+        consumer.
         """
-        rotated = 0
-        if retired := self._cipher.retired_key_ids:
-            grants = await self._store.rotation_candidates(key_ids=retired, limit=100)
-            for grant in grants:
-                try:
-                    secret = self._cipher.decrypt(
-                        grant.envelope,
-                        owner_id=grant.owner_id,
-                        connection_id=grant.connection_id,
-                        grant_id=grant.grant_id,
-                    )
-                except ConnectionsError:
-                    continue
-                key_id, envelope = self._cipher.encrypt(
-                    secret,
-                    owner_id=grant.owner_id,
-                    connection_id=grant.connection_id,
-                    grant_id=grant.grant_id,
-                )
-                rotated += await self._store.reencrypt_grant(
-                    grant=grant, key_id=key_id, envelope=envelope
-                )
-        collected = await self._store.collect_garbage(limit=100)
-        return {"reencrypted": rotated, "collected": collected}
+        return await self._store.collect_garbage(limit=100)
 
     async def _maintain_forever(self) -> None:
         while True:

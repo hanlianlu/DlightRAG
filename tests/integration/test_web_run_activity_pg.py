@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Integration tests for the Web run-activity read on PostgreSQL 18.
+"""Integration tests for the Web run-activity read on PostgreSQL.
 
 Exercises the real contract against a live database: one hard page of the owner's
 newest conversation-linked Answer runs, the conversation title join, owner scoping,
@@ -22,8 +22,8 @@ import pytest
 
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
 from dlightrag.adapters.postgres.web.web_conversations import PGWebConversationStore
+from dlightrag.application.answer.records.envelope import accepted_input_envelope
 from dlightrag.application.web_conversations.models import WebRunActivity
-from dlightrag.engine.answer.runs.envelope import accepted_input_envelope
 from dlightrag.engine.runtime.records import (
     PreparedRunEnvelope,
     RunAccessScope,

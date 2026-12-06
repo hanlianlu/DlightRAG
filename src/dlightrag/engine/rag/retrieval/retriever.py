@@ -6,6 +6,7 @@ import logging
 from collections import Counter
 from typing import Any
 
+from dlightrag.engine.ai.bindings import MODEL_CALL_REFUSALS
 from dlightrag.engine.rag.retrieval.filtering import metadata_filter_scope
 from dlightrag.engine.rag.retrieval.fusion import (
     format_bm25_top,
@@ -163,6 +164,13 @@ class UnifiedRetriever:
             lightrag_error: Exception | None = None
             try:
                 lightrag_result = await lightrag_task
+            except MODEL_CALL_REFUSALS:
+                # No degradation answers a model call that was refused: the Run ends or defers.
+                pending = [task for task in (bm25_task, visual_task) if task is not None]
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                raise
             except Exception as exc:
                 lightrag_error = exc
                 if bm25_task is None:

@@ -16,9 +16,9 @@ import pytest
 
 from dlightrag.adapters.http.browser import answer_events as web_events
 from dlightrag.adapters.http.rest.routes import runs as rest_routes
-from dlightrag.application.answer_runs.service import (
-    _masked_store_message,
-    _public_transcript_message,
+from dlightrag.application.answer.service.transcript import (
+    masked_store_message,
+    public_transcript_message,
 )
 from dlightrag.application.runs import RunEvent
 from dlightrag.engine.agent.skill_protection import (
@@ -60,7 +60,7 @@ def _event(sequence: int, event_type: str, payload: dict[str, Any]) -> RunEvent:
 def test_transcript_projection_masks_facts_strings() -> None:
     index = _index()
 
-    projected = _public_transcript_message(
+    projected = public_transcript_message(
         _tool_message(),
         protected_skill_documents=frozenset(),
         mask_reader_text=index.mask,
@@ -74,7 +74,7 @@ def test_transcript_projection_masks_facts_strings() -> None:
 def test_transcript_tail_masks_facts_strings() -> None:
     index = _index()
 
-    projected = _masked_store_message(
+    projected = masked_store_message(
         _tool_message(),
         protected=frozenset(),
         mask_reader_text=index.mask,

@@ -25,9 +25,13 @@ from pygments.formatters import HtmlFormatter
 from pygments.lexers import get_lexer_by_name
 from pygments.util import ClassNotFound
 
-from dlightrag.engine.answer.citations.syntax import Citation, citation_reference
-from dlightrag.engine.answer.markdown import answer_markdown, math_inline_rule
-from dlightrag.engine.answer.reference import InlineReference, inline_references
+from dlightrag.engine.evidence.citations.reference import InlineReference, inline_references
+from dlightrag.engine.evidence.citations.syntax import (
+    Citation,
+    citation_markdown,
+    citation_reference,
+)
+from dlightrag.engine.markdown.grammar import math_inline_rule
 
 _FORMATTER = HtmlFormatter(nowrap=True)
 
@@ -104,7 +108,7 @@ def _highlight_fn(code: str, lang: str, _attrs: str) -> str:
 
 def _make_md() -> MarkdownIt:
     """Attach browser-only rendering to the shared answer grammar."""
-    md = answer_markdown()
+    md = citation_markdown()
     md.options["highlight"] = _highlight_fn
     md.add_render_rule("math_inline", _render_math_inline)
     md.add_render_rule("link_open", _render_link_open)

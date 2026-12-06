@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from dlightrag.application.access.principal import UserContext
+from dlightrag.application.notices.settings import NOTICES
 from dlightrag.application.policies.service import (
     ACTIVE_ANSWER_RUNS,
     AGENT_EFFORT_CEILING,
@@ -105,6 +106,7 @@ class TestWhatADocumentMayHold:
             ANSWER_FEEDBACK, {"default": True, "rules": [longest] * MAX_RULES}, "admin"
         )
 
+        assert isinstance(state.document, Targeted)
         assert len(state.document.rules) == MAX_RULES
 
     @pytest.mark.parametrize(
@@ -260,4 +262,44 @@ class TestWhatTheAnswerPoliciesHold:
             await RuntimePolicies(store=store).write(key, document, "admin")
 
         assert names in str(refused.value)
+        assert store.rows == {}
+
+
+class TestWhatTheNoticesPolicyHolds:
+    """The one deployment-wide document the Notices read where they use it (ADR 0131)."""
+
+    async def test_a_policy_nobody_wrote_holds_its_code_default(self) -> None:
+        settings = await RuntimePolicies(store=InMemoryPolicyStore()).notices()
+
+        assert (settings.push, settings.push_coalesce_seconds, settings.retention_days) == (
+            True,
+            120,
+            90,
+        )
+
+    async def test_what_an_administrator_writes_is_read_back_whole(self) -> None:
+        policies = RuntimePolicies(store=InMemoryPolicyStore())
+
+        await policies.write(NOTICES, {"retention_days": 30, "push": False}, "admin")
+
+        settings = await policies.notices()
+        assert (settings.retention_days, settings.push, settings.push_hourly_cap) == (30, False, 6)
+
+    @pytest.mark.parametrize(
+        "document",
+        [
+            {"retention_days": 1},
+            {"retention_days": "ninety"},
+            {"push_hourly_cap": 0},
+            {"colour": 1},
+        ],
+    )
+    async def test_a_document_that_does_not_fit_is_refused_and_nothing_is_kept(
+        self, document: dict[str, Any]
+    ) -> None:
+        store = InMemoryPolicyStore()
+
+        with pytest.raises(PolicyDocumentError):
+            await RuntimePolicies(store=store).write(NOTICES, document, "admin")
+
         assert store.rows == {}

@@ -9,8 +9,8 @@ from typing import Any
 import pytest
 
 from dlightrag.adapters.http.browser.presentation import build_answer_presentation
-from dlightrag.engine.answer.links.cards import collect_link_cards
-from dlightrag.engine.answer.markdown import link_targets
+from dlightrag.application.answer.links.cards import collect_link_cards
+from dlightrag.engine.evidence.citations.markdown import link_targets
 
 _FIXTURES = json.loads(
     (Path(__file__).parents[2] / "frontend/ui/fixtures/link-card-occurrences.json").read_text()
@@ -39,7 +39,7 @@ async def test_only_actual_link_occurrences_can_trigger_reads(
         calls.append(url)
         raise TimeoutError("a card failure must leave the original link intact")
 
-    monkeypatch.setattr("dlightrag.engine.answer.links.cards.fetch_public_http_prefix", fetch)
+    monkeypatch.setattr("dlightrag.application.answer.links.cards.fetch_public_http_prefix", fetch)
     expected = list(dict.fromkeys(case["hrefs"]))
     assert link_targets(case["markdown"]) == expected
     assert await collect_link_cards(case["markdown"]) == ()
@@ -102,7 +102,7 @@ async def test_duplicate_links_share_one_read_not_one_placement(
         calls.append(url)
         raise TimeoutError
 
-    monkeypatch.setattr("dlightrag.engine.answer.links.cards.fetch_public_http_prefix", fetch)
+    monkeypatch.setattr("dlightrag.application.answer.links.cards.fetch_public_http_prefix", fetch)
     url = "https://example.com/clip"
     await collect_link_cards(f"`{url}` {url} [again]({url})")
     assert calls == [url]

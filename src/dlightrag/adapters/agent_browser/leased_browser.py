@@ -22,10 +22,10 @@ from dlightrag.adapters.agent_browser.driver import (
     starts_download,
 )
 from dlightrag.adapters.agent_browser.page import PlaywrightAgentPage
-from dlightrag.engine.answer.agent_browser.block import (
+from dlightrag.engine.agent.run.agent_browser.block import (
     refused_on_navigation,
 )
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     AgentPage,
     PageLimits,
@@ -35,7 +35,7 @@ from dlightrag.engine.answer.agent_browser.contracts import (
     page_failure,
     refusal_failure,
 )
-from dlightrag.engine.answer.agent_browser.passwords import (
+from dlightrag.engine.agent.run.agent_browser.passwords import (
     FilledPasswords,
 )
 

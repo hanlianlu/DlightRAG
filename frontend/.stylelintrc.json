@@ -27,6 +27,16 @@
         "message": "Use the design-system token: var(--font-size-*), var(--space-*), var(--radius-*), var(--line-height-*), or var(--duration-*) for a time; name the properties a transition changes instead of 'all'."
       }
     ],
+    "declaration-property-value-allowed-list": [
+      {
+        "font-family": ["/^var\\(--font-[a-z]+\\)$/", "inherit"],
+        "font": ["inherit"],
+        "/^outline(-color)?$/": ["inherit", "/^(\\d+px solid )?var\\(--focus-ring-color\\)$/"]
+      },
+      {
+        "message": "A typeface is a design-system token (var(--font-body) or var(--font-mono)), and a focus outline is the one ring colour, var(--focus-ring-color), and is never taken away (outline: none): a control that draws its focus another way says so on that line, with a stylelint-disable and the reason."
+      }
+    ],
     "property-no-unknown": [true, {"ignoreProperties": ["composes"]}],
     "value-keyword-case": ["lower", {"ignoreProperties": ["composes"]}],
     "no-unknown-custom-properties": true,
@@ -39,6 +49,17 @@
       }
     ]
   },
+  "overrides": [
+    {
+      "files": ["**/*.module.css"],
+      "rules": {
+        "selector-disallowed-list": [
+          ["/^(?:(?::global\\([^)]*\\))|(?!:global\\(|\\.dl-).)*\\.dl-/"],
+          {"message": "A CSS Module renames every class it names, so a design-system class (.dl-*) written here never matches the element that wears it: write it inside :global(...)."}
+        ]
+      }
+    }
+  ],
   "referenceFiles": [
     "design-system/foundations/*.css",
     "styles/global.css"

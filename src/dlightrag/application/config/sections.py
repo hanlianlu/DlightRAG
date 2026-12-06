@@ -16,14 +16,16 @@ them, so constructing a configuration never mutates the process environment.
 import json
 import math
 import os
+import re
 import warnings
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     ValidationInfo,
@@ -78,6 +80,48 @@ _AUXILIARY_ENV_NAMES = frozenset(
 
 def _is_auxiliary_env_name(name: str) -> bool:
     return name.upper() in _AUXILIARY_ENV_NAMES
+
+
+#: The variables ADR 0127 retired: which endpoint, key and model each role calls, and the Web search
+#: keys and chain orders, are Model Connections and Model Bindings in PostgreSQL now. Their section
+#: is still a setting, so the generic gates would only say that `models.chat` is not permitted.
+RETIRED_ENV_ROOTS = tuple(
+    f"DLIGHTRAG_{path}"
+    for path in (
+        "MODELS__CHAT",
+        "MODELS__EMBEDDING",
+        "MODELS__RERANK",
+        "MODELS__CATALOGUE",
+        "ANSWER__WEB_SOURCES",
+    )
+)
+
+
+def retired_variable_names(names: Iterable[str]) -> list[str]:
+    """The names among ``names`` that are a retired root or one of its nested variables, upper-cased
+    and sorted: ``DLIGHTRAG_MODELS__CHAT`` itself (a JSON value) as well as
+    ``DLIGHTRAG_MODELS__CHAT__DEFAULT__API_KEY``, and nothing that merely starts with the same letters."""
+    return sorted(
+        {
+            name.upper()
+            for name in names
+            if any(
+                name.upper() == root or name.upper().startswith(f"{root}__")
+                for root in RETIRED_ENV_ROOTS
+            )
+        }
+    )
+
+
+def _refuse_retired_names(names: Iterable[str]) -> None:
+    """Refuse a variable ADR 0127 retired, naming it and where its value goes now."""
+    if retired := retired_variable_names(names):
+        raise ValueError(
+            f"Retired DlightRAG environment variables: {retired}. Model and Web search "
+            "endpoints, keys and roles are Model Connections and Model Bindings in the database "
+            "now: write them in one `dlightrag-models apply` document and remove these "
+            "(docs/operations.md, Moving to Model Connections)"
+        )
 
 
 def _drop_auxiliary_dotenv_names(source: DotEnvSettingsSource) -> None:
@@ -666,8 +710,142 @@ class AgentMailboxConfig(BaseModel):
         return self.bucket is not None
 
 
+#: What a Docker named volume or a Kubernetes claim may be called (OpenSandbox's ``claimName``).
+_VOLUME_NAME = r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+
+
+def _volume_name(value: object) -> object:
+    """Refuse a bad volume name with the cause, which is usually the Compose project's name."""
+    if isinstance(value, str) and not re.fullmatch(_VOLUME_NAME, value):
+        raise ValueError(
+            f"volume name {value!r} must be lowercase letters, digits and hyphens; Compose "
+            "builds it from the project name, so a project name with an underscore or an "
+            "uppercase letter is refused (set COMPOSE_PROJECT_NAME to one with hyphens)"
+        )
+    return value
+
+
+_VolumeName = Annotated[str, BeforeValidator(_volume_name)]
+
+
+class SandboxStorageConfig(BaseModel):
+    """Where a Run's sandbox finds the trees the application holds (ADR 0122).
+
+    The sandbox mounts each tree at the same absolute path the application uses, so no path is
+    translated. ``volume`` names the Docker volumes the application's own mounts come from, and
+    each is mounted by ``subPath`` from the path the application sees it at; ``host`` binds the
+    application's own paths, which is the application's host paths when it runs natively.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    backend: Literal["volume", "host"] = Field(
+        default="host",
+        description=(
+            "volume | host. Compose uses volume; a natively running application, whose paths "
+            "are the Docker host's, uses host and the server's storage.allowed_host_paths."
+        ),
+    )
+    agentspaces_volume: _VolumeName = Field(
+        default="dlightrag-agentspaces",
+        pattern=_VOLUME_NAME,
+        description="The volume mounted at answer.agent.workspace_root (volume backend).",
+    )
+    owner_skills_volume: _VolumeName = Field(
+        default="dlightrag-owner-skills",
+        pattern=_VOLUME_NAME,
+        description="The volume mounted at answer.agent.owner_skills_root (volume backend).",
+    )
+    global_skills_host_path: str | None = Field(
+        default=None,
+        description=(
+            "The Docker host's path of answer.agent.skills_root, which Compose bind-mounts "
+            "from the host rather than a volume (volume backend). Unset, the operator-global "
+            "Skills are not mounted into a sandbox. The server's storage.allowed_host_paths "
+            "must allow it."
+        ),
+    )
+
+    @field_validator("global_skills_host_path")
+    @classmethod
+    def _absolute_host_path(cls, value: str | None) -> str | None:
+        if value is not None and not value.startswith("/"):
+            raise ValueError("global_skills_host_path must be an absolute path")
+        return value or None
+
+
+class AgentSandboxConfig(BaseModel):
+    """The sandbox service an enabled execution environment runs the Agent's processes in."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    url: ServiceUrl = Field(
+        default="http://localhost:8090",
+        description="The OpenSandbox server. Compose binds it to the opensandbox service.",
+    )
+    api_key: str | None = Field(
+        default=None,
+        repr=False,
+        description="The server's API key; a secret, so it stays in .env.",
+    )
+    image: str = Field(
+        default="dlightrag:local",
+        min_length=1,
+        description=(
+            "The sandbox image. It is the application's own image, so the interpreter, the "
+            "packages the built-in Skills call and the search tools are the ones the application "
+            "ships (ADR 0122)."
+        ),
+    )
+    runtime: Literal["docker", "kubernetes"] = Field(
+        default="docker",
+        description="The server's runtime, as /health reports it.",
+    )
+    secure_runtime: Literal["kata"] | None = Field(
+        default=None,
+        description=(
+            "The secure runtime the server is configured with, as /health reports it. Kata is the "
+            "only one that works: the server refuses gVisor together with the network policy every "
+            "sandbox is created with."
+        ),
+    )
+    storage: SandboxStorageConfig = Field(default_factory=SandboxStorageConfig)
+    egress_allow: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        description=(
+            "The domains a sandbox may reach under the allowlist egress profile, beside the "
+            "non-public floor every profile denies. The profile itself is the sandbox_egress "
+            "Runtime Policy."
+        ),
+    )
+    cpu: str = Field(default="1", min_length=1, description="CPU limit of one sandbox.")
+    memory: str = Field(default="2Gi", min_length=1, description="Memory limit of one sandbox.")
+    ttl_seconds: int = Field(
+        default=3600,
+        ge=60,
+        le=86_400,
+        description=(
+            "How long a sandbox lives with no process running in it and none called to renew "
+            "it. It is the backstop for a Run that dies; it must not exceed the server's "
+            "max_sandbox_timeout_seconds."
+        ),
+    )
+
+    @field_validator("egress_allow", mode="before")
+    @classmethod
+    def _split_egress_allow(cls, value: Any) -> tuple[str, ...]:
+        """Accept the environment's comma-separated run, or a sequence from YAML."""
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            value = value.replace("\n", ",").split(",")
+        if not isinstance(value, list | tuple):
+            raise ValueError("egress_allow must be a comma-separated list of domains")
+        return tuple(dict.fromkeys(item.strip().lower() for item in value if item.strip()))
+
+
 class AgentExecutionConfig(BaseModel):
-    """Optional Agent execution: no environment, or one confined to its workspace."""
+    """Optional Agent execution: no environment, or one sandbox per Run."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
@@ -678,32 +856,16 @@ class AgentExecutionConfig(BaseModel):
             raise ValueError("skill roots must be absolute paths when set")
         return value
 
-    @field_validator("search_tool_cache_root")
-    @classmethod
-    def _validate_search_tool_cache_root(cls, value: str | None) -> str | None:
-        if value is not None and not Path(value).expanduser().is_absolute():
-            raise ValueError("search tool cache root must be absolute when set")
-        return value
-
-    @field_validator("fd_path", "ripgrep_path")
-    @classmethod
-    def _validate_search_tool_path(cls, value: str) -> str:
-        if not value.strip() or "\x00" in value:
-            raise ValueError("search tool paths must be non-empty")
-        candidate = Path(value).expanduser()
-        if "/" in value and not candidate.is_absolute():
-            raise ValueError("search tool paths containing directories must be absolute")
-        return value
-
-    execution_environment: Literal["disabled", "trust"] = Field(
-        default="trust",
+    execution_environment: Literal["disabled", "sandbox"] = Field(
+        default="sandbox",
         description=(
-            "disabled | trust. Default trust runs the rooted local adapter, which "
-            "confines every Agent process to its Agent Workspace; set disabled to "
-            "expose no path or Bash tools. Isolation stronger than the host kernel "
-            "belongs to the environment the application is deployed in."
+            "disabled | sandbox. Default sandbox runs every Agent process in a sandbox of "
+            "the Run's own, which sees its Agent Workspace and the layers capabilities "
+            "declare; set disabled to expose no path or Bash tools. There is no mode that "
+            "runs an Agent process beside the application."
         ),
     )
+    sandbox: AgentSandboxConfig = Field(default_factory=AgentSandboxConfig)
     child_guidance_timeout_seconds: int = Field(
         default=300,
         ge=1,
@@ -725,7 +887,7 @@ class AgentExecutionConfig(BaseModel):
     workspace_root: str | None = Field(
         default=None,
         description=(
-            "Absolute Agent Workspace root. When trust and unset, "
+            "Absolute Agent Workspace root. When execution is enabled and unset, "
             "defaults to ~/.dlightrag/agent_workspaces. Multi-host deployments "
             "must set the same absolute path on every worker."
         ),
@@ -754,25 +916,6 @@ class AgentExecutionConfig(BaseModel):
             "with the same names remain discoverable."
         ),
     )
-    fd_path: str = Field(
-        default="fd",
-        description="Absolute fd executable path or PATH command name (minimum 10.5.0).",
-    )
-    ripgrep_path: str = Field(
-        default="rg",
-        description="Absolute ripgrep executable path or PATH command name (minimum 15.2.0).",
-    )
-    search_tool_cache_root: str | None = Field(
-        default=None,
-        description="Absolute managed fd/ripgrep cache; defaults to ~/.dlightrag/tools.",
-    )
-    search_tool_auto_install: bool = Field(
-        default=False,
-        description=(
-            "Allow runtime download of the latest compatible fd/ripgrep GitHub releases "
-            "with published SHA-256 verification. Disabled by default for services."
-        ),
-    )
     publication: ArtifactPublicationConfig = Field(default_factory=ArtifactPublicationConfig)
     connections: ConnectionPolicy = Field(default_factory=ConnectionPolicy)
     browser: AgentBrowserConfig = Field(default_factory=AgentBrowserConfig)
@@ -788,113 +931,6 @@ class WebConversationsConfig(BaseModel):
         default=True,
         description="Allow explicit opaque-origin execution of self-contained HTML Artifacts.",
     )
-
-
-class WebSourceProviderConfig(BaseModel):
-    """The interchangeable API keys of one first-class Web source provider.
-
-    Order is rotation order, a blank entry is unset, duplicates collapse, and one key is a
-    pool of one. The keys are secrets: they stay in ``.env`` (ADR 0006) and never render.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
-
-    api_keys: Annotated[tuple[str, ...], NoDecode] = Field(default=(), repr=False)
-
-    @field_validator("api_keys", mode="before")
-    @classmethod
-    def _normalize_api_keys(cls, value: Any) -> tuple[str, ...]:
-        """Accept the environment's comma-separated run, or a sequence from YAML."""
-        if value is None:
-            return ()
-        if isinstance(value, str):
-            text = value.strip()
-            if text.startswith("["):
-                raise ValueError("api_keys is a comma-separated run, not a JSON array")
-            value = text.replace("\n", ",").split(",")
-        if not isinstance(value, list | tuple):
-            raise ValueError("api_keys must be a comma-separated list of keys")
-        normalized: list[str] = []
-        for item in value:
-            if not isinstance(item, str):
-                raise ValueError("api_keys entries must be strings")
-            key = item.strip()
-            if key and key not in normalized:
-                normalized.append(key)
-        return tuple(normalized)
-
-
-class WebSourcesConfig(BaseModel):
-    """Independent ordered Search and Extract provider chains.
-
-    ``None`` derives an order from configured keys (Exa, then Tavily, then DeepSeek). An
-    explicit empty tuple disables that operation while retaining credentials.
-    The Extract chain may also name ``browser``, the Agent Browser (ADR 0032), which
-    is a configured deployment capability rather than a keyed provider.
-
-    A provider's chain position is the source; its interchangeable keys rotate inside it,
-    and the chain moves on only when all of them are out.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
-
-    search_providers: tuple[Literal["exa", "tavily", "deepseek"], ...] | None = None
-    extract_providers: tuple[Literal["exa", "tavily", "deepseek", "browser"], ...] | None = None
-    exa: WebSourceProviderConfig = Field(default_factory=WebSourceProviderConfig)
-    tavily: WebSourceProviderConfig = Field(default_factory=WebSourceProviderConfig)
-    deepseek: WebSourceProviderConfig = Field(default_factory=WebSourceProviderConfig)
-
-    @field_validator("search_providers", "extract_providers")
-    @classmethod
-    def _unique_provider_order(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
-        if value is None:
-            return None
-        if len(set(value)) != len(value):
-            raise ValueError("Web provider order cannot contain duplicates")
-        return value
-
-    def configured_providers(self) -> tuple[Literal["exa", "tavily", "deepseek"], ...]:
-        return tuple(
-            name
-            for name, configured in (
-                ("exa", self.exa.api_keys),
-                ("tavily", self.tavily.api_keys),
-                ("deepseek", self.deepseek.api_keys),
-            )
-            if configured
-        )  # type: ignore[return-value]
-
-    def search_order(self) -> tuple[Literal["exa", "tavily", "deepseek"], ...]:
-        return (
-            self.search_providers
-            if self.search_providers is not None
-            else self.configured_providers()
-        )
-
-    def extract_order(self) -> tuple[Literal["exa", "tavily", "deepseek", "browser"], ...]:
-        return (
-            self.extract_providers
-            if self.extract_providers is not None
-            else self.configured_providers()
-        )
-
-    @model_validator(mode="after")
-    def _orders_have_credentials(self) -> WebSourcesConfig:
-        keys = {
-            "exa": self.exa.api_keys,
-            "tavily": self.tavily.api_keys,
-            "deepseek": self.deepseek.api_keys,
-        }
-        for operation, order in (
-            ("search", self.search_order()),
-            ("extract", self.extract_order()),
-        ):
-            # The Agent Browser holds no key; whether it is configured is the Answer
-            # section's to check, since the pool is configured beside it.
-            missing = [name for name in order if name != "browser" and not keys[name]]
-            if missing:
-                raise ValueError(f"Web {operation} provider(s) lack API keys: {', '.join(missing)}")
-        return self
 
 
 class AccessControlRuleConfig(BaseModel):
@@ -1109,6 +1145,58 @@ class SchedulesSettings(FrozenSettings):
     )
 
 
+DEFAULT_PUSH_ENDPOINT_HOSTS: tuple[str, ...] = (
+    "fcm.googleapis.com",
+    "updates.push.services.mozilla.com",
+    "web.push.apple.com",
+    "notify.windows.com",
+)
+
+
+class NoticesPushConfig(FrozenSettings):
+    """Web Push security boundary (ADR 0131 Decisions 12 & 13)."""
+
+    endpoint_hosts: tuple[str, ...] = Field(
+        default=DEFAULT_PUSH_ENDPOINT_HOSTS,
+        description=(
+            "Allowed push service hostnames; an endpoint is accepted only on https default port "
+            "whose host equals or is a subdomain of one of these."
+        ),
+    )
+
+    @field_validator("endpoint_hosts", mode="before")
+    @classmethod
+    def _normalize_endpoint_hosts(cls, value: Any) -> tuple[str, ...]:
+        if isinstance(value, str):
+            raw_items = [item.strip() for item in value.split(",") if item.strip()]
+        elif isinstance(value, (list, tuple)):
+            raw_items = [str(item).strip() for item in value]
+        else:
+            raise ValueError("notices.push.endpoint_hosts must be a list of hostnames")
+        normalized: list[str] = []
+        for item in raw_items:
+            host = item.lower().rstrip(".")
+            if (
+                not host
+                or "://" in host
+                or "/" in host
+                or ":" in host
+                or " " in host
+                or host.startswith(".")
+                or ".." in host
+            ):
+                raise ValueError(f"Invalid push endpoint host: {item!r}")
+            if host not in normalized:
+                normalized.append(host)
+        return tuple(normalized)
+
+
+class NoticesConfig(FrozenSettings):
+    """Deployment-level Notices configuration (ADR 0131 Decision 13)."""
+
+    push: NoticesPushConfig = Field(default_factory=NoticesPushConfig)
+
+
 class PostgresSettings(FrozenSettings):
     host: str = "localhost"
     port: int = Field(default=5432, ge=1, le=65535)
@@ -1242,27 +1330,6 @@ class AnswerSectionSettings(FrozenSettings):
     agent: AgentExecutionConfig = Field(default_factory=AgentExecutionConfig)
     citations: CitationsConfig = Field(default_factory=CitationsConfig)
     conversations: WebConversationsConfig = Field(default_factory=WebConversationsConfig)
-    web_sources: WebSourcesConfig = Field(default_factory=WebSourcesConfig)
-
-    @model_validator(mode="after")
-    def _a_named_browser_is_configured(self) -> Self:
-        if "browser" in self.web_sources.extract_order() and not self.agent.browser.enabled:
-            raise ValueError(
-                "answer.web_sources.extract_providers names 'browser' but "
-                "answer.agent.browser has no endpoints"
-            )
-        return self
-
-    def extract_chain(self) -> tuple[str, ...]:
-        """The Extract chain a Run walks, in order: hosted providers, then the browser.
-
-        A configured Agent Browser always joins the automatic chain, at its end unless the
-        list names it elsewhere, so a deployment that adds the browser changes no list.
-        """
-        order: tuple[str, ...] = self.web_sources.extract_order()
-        if self.agent.browser.enabled and "browser" not in order:
-            return (*order, "browser")
-        return order
 
 
 type JwtAlgorithm = Literal["HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "ES256"]
@@ -1398,6 +1465,7 @@ class DlightragConfig(BaseSettings):
     )
 
     def __init__(self, **values: Any) -> None:
+        _refuse_retired_names(os.environ)
         allowed = {name.upper() for name in self.__class__.model_fields}
         # Settings read the environment case-insensitively, so the gate does too.
         unknown = sorted(
@@ -1412,8 +1480,7 @@ class DlightragConfig(BaseSettings):
         super().__init__(**values)
         # BaseSettings serializes constructor-supplied nested models through its
         # source pipeline. Restore the already-validated canonical instances so
-        # explicit-field provenance (notably keyless vs incomplete model roles)
-        # and object identity survive composition.
+        # explicit-field provenance and object identity survive composition.
         for field_name in self.__class__.model_fields:
             supplied = values.get(field_name)
             if isinstance(supplied, BaseModel):
@@ -1426,6 +1493,7 @@ class DlightragConfig(BaseSettings):
     answer: AnswerSectionSettings = Field(default_factory=AnswerSectionSettings)
     runtime: RuntimeConfig = RuntimeConfig()
     schedules: SchedulesSettings = Field(default_factory=SchedulesSettings)
+    notices: NoticesConfig = Field(default_factory=NoticesConfig)
     access: AccessSectionSettings = Field(default_factory=AccessSectionSettings)
     interfaces: InterfacesSettings = Field(default_factory=InterfacesSettings)
     observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
@@ -1436,6 +1504,7 @@ class DlightragConfig(BaseSettings):
     ):
         if isinstance(dotenv_settings, DotEnvSettingsSource):
             _drop_auxiliary_dotenv_names(dotenv_settings)
+            _refuse_retired_names(dotenv_settings.env_vars)
         sources = [init_settings, env_settings, dotenv_settings]
         if (yaml_path := _find_yaml_config()) is not None:
             sources.append(Yaml12ConfigSettingsSource(settings_cls, yaml_file=yaml_path))

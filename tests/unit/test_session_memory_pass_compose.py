@@ -18,32 +18,27 @@ from dlightrag._compose import _session_memory_passes
 from dlightrag.application.config.sections import MemoryConsolidationConfig
 from dlightrag.engine.ai.reasoning import ReasoningLevel
 from dlightrag.engine.ai.scheduler import ModelScheduler
-from dlightrag.engine.ai.settings import ModelRoleOverrides, ModelRoleSettings, ModelSettings
+from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
+from tests.support.model_connections import StaticBindings, StaticBindingsSource
 
 
-def _composed_pass_settings(
+async def _composed_pass_settings(
     config: Any,
     monkeypatch: pytest.MonkeyPatch,
     *,
     query: ModelSettings,
     consolidation: MemoryConsolidationConfig,
 ) -> ModelSettings:
-    """The settings `_session_memory_passes` builds its model from, for this role and setting."""
-    chat = ModelRoleSettings(
-        default=config.models.chat.default,
-        roles=ModelRoleOverrides(
-            # The role the pass used before: a distinct model proves which role it now asks.
-            extract=ModelSettings(model="extract-model", api_key="k", reasoning="off"),
-            query=query,
-        ),
+    """The settings the composed pass builds its model from when it asks, for this role and setting."""
+    bindings = StaticBindings(
+        # The role the pass used before: a distinct model proves which role it now asks.
+        extract=ModelSettings(model="extract-model", api_key="k", reasoning="off"),
+        query=query,
     )
     agent = config.answer.agent.model_copy(update={"memory_consolidation": consolidation})
     configured = config.model_copy(
-        update={
-            "models": config.models.model_copy(update={"chat": chat}),
-            "answer": config.answer.model_copy(update={"agent": agent}),
-        }
+        update={"answer": config.answer.model_copy(update={"agent": agent})}
     )
     built: list[ModelSettings] = []
 
@@ -53,18 +48,28 @@ def _composed_pass_settings(
         def __init__(self, settings: ModelSettings, **_: Any) -> None:
             built.append(settings)
 
-    monkeypatch.setattr("dlightrag.engine.ai.completion.CompletionModel", _Built)
+        async def __call__(self, messages: Any, **_: Any) -> str:
+            return "{}"
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr("dlightrag.engine.ai.head_model.CompletionModel", _Built)
 
     runner = _session_memory_passes(
         configured,
         run_store=cast(Any, object()),
         memory_store=cast(Any, object()),
         memory=cast(Any, object()),
+        bindings=StaticBindingsSource(bindings),
         scheduler=ModelScheduler(max_concurrency=1),
         telemetry=NOOP_TELEMETRY,
     )
 
     assert runner is not None
+    # Nothing is built until the pass asks, and it asks the head each time.
+    assert built == []
+    await runner._pass._model([{"role": "user", "content": "x"}])
     (settings,) = built
     return settings
 
@@ -86,7 +91,7 @@ def _composed_pass_settings(
         pytest.param(MemoryConsolidationConfig(reasoning="off"), "off", id="off"),
     ],
 )
-def test_the_pass_asks_the_query_role_at_the_level_memory_consolidation_sets(
+async def test_the_pass_asks_the_query_role_at_the_level_memory_consolidation_sets(
     test_config: Any,
     monkeypatch: pytest.MonkeyPatch,
     role: dict[str, Any],
@@ -97,7 +102,7 @@ def test_the_pass_asks_the_query_role_at_the_level_memory_consolidation_sets(
         {"model": "query-model", "api_key": "k", "temperature": 0.7, **role}
     )
 
-    settings = _composed_pass_settings(
+    settings = await _composed_pass_settings(
         test_config, monkeypatch, query=query, consolidation=consolidation
     )
 
@@ -107,3 +112,50 @@ def test_the_pass_asks_the_query_role_at_the_level_memory_consolidation_sets(
     # The role itself is not edited: the Agent's loop still reads its own levels.
     assert query.reasoning == role.get("reasoning")
     assert settings.agentic_reasoning == query.agentic_reasoning
+
+
+async def test_the_pass_follows_the_head_at_each_ask_and_fails_as_an_outage_without_one(
+    test_config: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dlightrag.engine.ai.client_cache import ClientCacheClosedError
+    from dlightrag.engine.ai.head_model import HeadCompletion
+    from dlightrag.engine.dependencies import TransientDependencyError
+
+    built: list[ModelSettings] = []
+
+    class _Built:
+        def __init__(self, settings: ModelSettings, **_: Any) -> None:
+            built.append(settings)
+
+        async def __call__(self, messages: Any, **_: Any) -> str:
+            return "{}"
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr("dlightrag.engine.ai.head_model.CompletionModel", _Built)
+    source = StaticBindingsSource()
+    model = HeadCompletion(
+        source, "query", scheduler=ModelScheduler(max_concurrency=1), telemetry=NOOP_TELEMETRY
+    )
+
+    with pytest.raises(TransientDependencyError):
+        await model([])
+    source.publish(StaticBindings(ModelSettings(model="one", api_key="k1")))
+    await model([])
+    await model([])
+    source.publish(StaticBindings(ModelSettings(model="two", api_key="k1"), revision="sha256:two"))
+    await model([])
+    # A rotation of the head's own Connection is a new client for the next ask.
+    source.head().default = ModelSettings(model="two", api_key="k2")  # type: ignore[union-attr]
+    await model([])
+    await model.aclose()
+    # Once closed it builds no client, which nothing would close.
+    with pytest.raises(ClientCacheClosedError):
+        await model([])
+
+    assert [(item.model, item.api_key) for item in built] == [
+        ("one", "k1"),
+        ("two", "k1"),
+        ("two", "k2"),
+    ]

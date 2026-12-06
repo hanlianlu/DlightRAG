@@ -32,7 +32,7 @@ from dlightrag.application.access.principal import (
 )
 from dlightrag.application.agent_accounts import AgentAccounts
 from dlightrag.application.config.sections import DlightragConfig
-from dlightrag.engine.answer.agent_browser.accounts import (
+from dlightrag.engine.agent.run.agent_browser.accounts import (
     StoredAgentAccount,
 )
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime
@@ -111,14 +111,6 @@ async def deployed(
 ) -> AsyncIterator[Deployment]:
     config = DlightragConfig(
         _env_file=None,
-        models={
-            "chat": {
-                "roles": {
-                    role: {"model": "fixture-model"}
-                    for role in ("extract", "query", "keyword", "vlm")
-                }
-            }
-        },
         access={
             "auth_mode": mode,
             "jwt_verification_key": JWT_KEY,

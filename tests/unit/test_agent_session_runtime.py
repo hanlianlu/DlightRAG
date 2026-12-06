@@ -11,6 +11,7 @@ from typing import Any, cast
 import pytest
 from pydantic import BaseModel
 
+from dlightrag.engine.agent.run.effects import ResearchRuntimeEffects
 from dlightrag.engine.agent.session.effects import ToolResultEntry
 from dlightrag.engine.agent.session.entries import (
     AssistantMessageEntry,
@@ -51,9 +52,12 @@ from dlightrag.engine.agent.session.operation import (
 )
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.session.registers import (
+    DeleteRegister,
     LaneHead,
     LaneState,
     OperationStateRegister,
+    PendingInput,
+    RegisterRecord,
     RegisterRef,
     RequestSnapshot,
     SetRegister,
@@ -61,13 +65,16 @@ from dlightrag.engine.agent.session.registers import (
 from dlightrag.engine.agent.session.repository import (
     AgentSessionSnapshot,
     UnrepresentablePayloadError,
+    project_transaction_commit,
 )
 from dlightrag.engine.agent.session.runtime import (
     AgentSessionEvent,
     AgentSessionRuntime,
     AgentSessionSnapshotSeed,
+    AssembledRequest,
     CompactionRequired,
     OperationConflictError,
+    OperationEffectFailed,
     ProviderAttemptFailed,
     RuntimeContext,
     SessionLeaseLostError,
@@ -78,6 +85,7 @@ from dlightrag.engine.agent.session.transactions import (
     RegisterConflict,
     RegisterExpectation,
     SessionTransaction,
+    TransactionCommit,
     TransactionLeaseLost,
     TransactionOutcome,
 )
@@ -92,9 +100,8 @@ from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.providers.openai_response import response_input
 from dlightrag.engine.ai.replay import bind_provider_replay, messages_for_model
-from dlightrag.engine.answer.evidence import has_unrepresentable_text
-from dlightrag.engine.answer.research.runtime import ResearchRuntimeEffects
 from dlightrag.engine.dependencies import ProviderUnavailableError
+from dlightrag.engine.evidence.ledger import has_unrepresentable_text
 from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 
 
@@ -143,20 +150,22 @@ class _Effects:
 
     async def assemble_request(
         self, context: RuntimeContext, *, compaction_declined: bool = False
-    ) -> RequestSnapshot | CompactionRequired:
+    ) -> AssembledRequest[Any] | CompactionRequired:
         # The Runtime states that this turn already declined a compaction, so the Run
         # proceeds instead of asking for the same one again.
         if not compaction_declined and self.compaction_required and not self._compacted:
             return CompactionRequired()
-        return RequestSnapshot.from_values(
-            operation_id=context.operation_id,
-            turn_number=getattr(context.state, "turn_count", 0) + 1,
-            plan_digest=context.meta.plan_digest,
-            model_role="query",
-            messages=[{"role": "user", "content": "exact"}],
-            tools=[],
-            tool_choice="auto",
-            max_tokens=256,
+        return AssembledRequest(
+            RequestSnapshot.from_values(
+                operation_id=context.operation_id,
+                turn_number=getattr(context.state, "turn_count", 0) + 1,
+                plan_digest=context.meta.plan_digest,
+                model_role="query",
+                messages=[{"role": "user", "content": "exact"}],
+                tools=[],
+                tool_choice="auto",
+                max_tokens=256,
+            )
         )
 
     async def call_provider(
@@ -460,20 +469,22 @@ async def test_settled_response_tool_batch_survives_restart_without_reexecution(
             context: RuntimeContext,
             *,
             compaction_declined: bool = False,
-        ) -> RequestSnapshot:
+        ) -> AssembledRequest[Any]:
             del compaction_declined
-            return RequestSnapshot.from_values(
-                operation_id=context.operation_id,
-                turn_number=getattr(context.state, "turn_count", 0) + 1,
-                plan_digest=context.meta.plan_digest,
-                model_role="query",
-                messages=project_session_messages(
-                    context.snapshot.tree.ancestry(context.lane_id),
-                    context.snapshot.active_projection,
-                ),
-                tools=[],
-                tool_choice="auto",
-                max_tokens=256,
+            return AssembledRequest(
+                RequestSnapshot.from_values(
+                    operation_id=context.operation_id,
+                    turn_number=getattr(context.state, "turn_count", 0) + 1,
+                    plan_digest=context.meta.plan_digest,
+                    model_role="query",
+                    messages=project_session_messages(
+                        context.snapshot.tree.ancestry(context.lane_id),
+                        context.snapshot.active_projection,
+                    ),
+                    tools=[],
+                    tool_choice="auto",
+                    max_tokens=256,
+                )
             )
 
         async def call_provider(
@@ -829,16 +840,18 @@ async def test_runtime_invariant_faults_session_and_rejects_new_work() -> None:
     class BrokenEffects(_Effects):
         async def assemble_request(
             self, context: RuntimeContext, *, compaction_declined: bool = False
-        ) -> RequestSnapshot:
-            return RequestSnapshot.from_values(
-                operation_id=context.operation_id,
-                turn_number=1,
-                plan_digest="f" * 64,
-                model_role="query",
-                messages=[],
-                tools=[],
-                tool_choice="auto",
-                max_tokens=10,
+        ) -> AssembledRequest[Any]:
+            return AssembledRequest(
+                RequestSnapshot.from_values(
+                    operation_id=context.operation_id,
+                    turn_number=1,
+                    plan_digest="f" * 64,
+                    model_role="query",
+                    messages=[],
+                    tools=[],
+                    tool_choice="auto",
+                    max_tokens=10,
+                )
             )
 
     store = MemoryAgentSessionRepository[dict[str, Any]]()
@@ -979,6 +992,42 @@ async def test_compaction_retries_exactly_the_plan_attempt_limit() -> None:
     assert isinstance(final.state, OperationFailed)
     assert final.state.kind == "compaction_failed"
     assert effects.compaction_attempts == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_a_compaction_the_host_ended_with_its_own_outcome_is_not_retried() -> None:
+    tool = _agent_tool()
+
+    class HostEndsIt(_Effects):
+        def __post_init__(self) -> None:
+            super().__post_init__()
+            self.compaction_attempts: list[int] = []
+
+        async def compact(self, context: RuntimeContext, attempt: int) -> Any:
+            del context
+            self.compaction_attempts.append(attempt)
+            raise OperationEffectFailed("answer_failed", "the Host's own outcome")
+
+    effects = HostEndsIt([_assistant(text="unreachable")], compaction_required=True)
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="compact-host-outcome",
+        content="question",
+        plan=replace(_plan(tool), compaction_attempt_limit=3),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+
+    assert isinstance(final.state, OperationFailed)
+    assert (final.state.kind, final.state.detail) == ("answer_failed", "the Host's own outcome")
+    assert effects.compaction_attempts == [1]
+    assert not any(
+        record.ref.kind == "session_fault" for record in (await store.load(session_id)).registers
+    )
 
 
 @pytest.mark.asyncio
@@ -1220,7 +1269,7 @@ async def _seed_counted_history(
 
 
 async def test_seeded_runtime_first_accept_refreshes_lane_fork_from_canonical_boundary() -> None:
-    from dlightrag.engine.answer.fast.session_host import ensure_session_lane
+    from dlightrag.engine.agent.run.lanes import ensure_session_lane
 
     tool = _agent_tool()
     repository = _CountingSnapshotRepository()
@@ -1847,16 +1896,18 @@ class _PoisonSnapshotEffects(_Effects):
 
     async def assemble_request(
         self, context: RuntimeContext, *, compaction_declined: bool = False
-    ) -> RequestSnapshot | CompactionRequired:
-        return RequestSnapshot.from_values(
-            operation_id=context.operation_id,
-            turn_number=1,
-            plan_digest=context.meta.plan_digest,
-            model_role="query",
-            messages=[{"role": "user", "content": "poison\x00context"}],
-            tools=[],
-            tool_choice="auto",
-            max_tokens=256,
+    ) -> AssembledRequest[Any] | CompactionRequired:
+        return AssembledRequest(
+            RequestSnapshot.from_values(
+                operation_id=context.operation_id,
+                turn_number=1,
+                plan_digest=context.meta.plan_digest,
+                model_role="query",
+                messages=[{"role": "user", "content": "poison\x00context"}],
+                tools=[],
+                tool_choice="auto",
+                max_tokens=256,
+            )
         )
 
 
@@ -1971,19 +2022,21 @@ async def test_a_declined_compaction_continues_the_run_instead_of_failing_it() -
 
         async def assemble_request(
             self, context: RuntimeContext, *, compaction_declined: bool = False
-        ) -> RequestSnapshot | CompactionRequired:
+        ) -> AssembledRequest[Any] | CompactionRequired:
             if compaction_declined:
                 self.declined_assemblies += 1
                 # The Run proceeds only if THIS state's flag reaches the effect.
-                return RequestSnapshot.from_values(
-                    operation_id=context.operation_id,
-                    turn_number=getattr(context.state, "turn_count", 0) + 1,
-                    plan_digest=context.meta.plan_digest,
-                    model_role="query",
-                    messages=[{"role": "user", "content": "exact"}],
-                    tools=[],
-                    tool_choice="auto",
-                    max_tokens=256,
+                return AssembledRequest(
+                    RequestSnapshot.from_values(
+                        operation_id=context.operation_id,
+                        turn_number=getattr(context.state, "turn_count", 0) + 1,
+                        plan_digest=context.meta.plan_digest,
+                        model_role="query",
+                        messages=[{"role": "user", "content": "exact"}],
+                        tools=[],
+                        tool_choice="auto",
+                        max_tokens=256,
+                    )
                 )
             return CompactionRequired()
 
@@ -2974,7 +3027,7 @@ async def test_call_runtime_provider_forwards_a_reasoning_callback_to_a_streamin
         tool_choice="auto",
         max_tokens=None,
     )
-    turn = await _orchestrator(mode="research").call_runtime_provider(
+    turn = await _orchestrator().call_runtime_provider(
         request,
         model_func=cast(Any, model),
         emit_text=emit_text,
@@ -3253,3 +3306,202 @@ async def test_a_platform_defect_in_a_tool_is_named_as_one_not_passed_through() 
 async def test_a_tool_failure_meant_for_the_model_keeps_its_words() -> None:
     text = await _drive_one_raising_call(ValueError("the page answered 404 Not Found"))
     assert "the page answered 404 Not Found" in text
+
+
+@pytest.mark.asyncio
+async def test_a_tool_failure_in_transit_is_the_models_and_an_outage_of_the_sandbox_is_the_runs() -> (
+    None
+):
+    """A process call that broke is that call's failure; the sandbox service being out defers the Run.
+
+    The command is not replayable, so the Run recovers it as unknown on its next attempt rather
+    than telling the model its tool failed (ADR 0122).
+    """
+    from dlightrag.engine.agent.environment.sandbox import SandboxCommandError, SandboxUnavailable
+
+    text = await _drive_one_raising_call(SandboxCommandError("The output ended early."))
+    assert "The output ended early." in text
+
+    with pytest.raises(SandboxUnavailable):
+        await _drive_one_raising_call(SandboxUnavailable())
+
+
+class _KeylessConnectionOrchestrator:
+    """The Answer's orchestrator for a Run whose Connection has lost its keys: it assembles the
+    exact request, and the model call fails as the registry fails it."""
+
+    def __init__(self, at_call: BaseException | None) -> None:
+        self.at_call = at_call
+
+    async def assemble_runtime_request(
+        self, run: Any, runtime_context: Any, *, compaction_declined: bool = False
+    ) -> RequestSnapshot:
+        del run, compaction_declined
+        return RequestSnapshot.from_values(
+            operation_id=runtime_context.operation_id,
+            turn_number=getattr(runtime_context.state, "turn_count", 0) + 1,
+            plan_digest=runtime_context.meta.plan_digest,
+            model_role="query",
+            messages=[{"role": "user", "content": "exact"}],
+            tools=[],
+            tool_choice="auto",
+            max_tokens=256,
+        )
+
+    async def call_runtime_provider(self, request: Any, **_: Any) -> AssistantTurn:
+        del request
+        if self.at_call is not None:
+            raise self.at_call
+        return _assistant(text="answered")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keyless", ["revoked", "unreadable"])
+@pytest.mark.parametrize("found", ["at the check before the effect", "at the model call"])
+async def test_a_connection_without_keys_keeps_its_kind_through_the_whole_runtime_path(
+    keyless: str, found: str
+) -> None:
+    """A revoked Connection ends the Operation under its own kind, and one whose keys the ring
+    cannot open leaves it resumable and defers the owning Run, whichever place finds out first;
+    neither becomes an anonymous provider failure."""
+    from dlightrag.application.model_connections.registry import (
+        ModelConnectionRevoked,
+        ModelSecretsUnreadable,
+    )
+    from dlightrag.engine.dependencies import TransientDependencyError
+
+    error: Exception = (
+        ModelConnectionRevoked("c1") if keyless == "revoked" else ModelSecretsUnreadable()
+    )
+    checks = 0
+
+    def validate_pins() -> None:
+        # The first check is before the request is assembled; the second is before the call.
+        nonlocal checks
+        checks += 1
+        if found == "at the check before the effect" and checks == 2:
+            raise error
+
+    tool = _agent_tool()
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    effects = ResearchRuntimeEffects(
+        orchestrator=cast(
+            Any,
+            _KeylessConnectionOrchestrator(error if found == "at the model call" else None),
+        ),
+        telemetry=cast(Any, object()),
+        prepared=cast(
+            Any,
+            SimpleNamespace(
+                streamed_terminal_text=None,
+                model_profile=None,
+                model_func=None,
+                tools=[tool],
+                agent_turn_count=0,
+                trace={},
+            ),
+        ),
+        session=cast(Any, _ReasoningRecordingSession()),
+        session_id=SessionId.new(),
+        fetched_buffer=cast(Any, object()),
+        persist_child_intent=None,
+        validate_pins=validate_pins,
+    )
+    runtime = AgentSessionRuntime(
+        repository=store,
+        effects=cast(Any, effects),
+        tools=[tool],
+        fencing_epoch=1,
+        holder="run",
+        provider_attempt_limit=2,
+    )
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="keyless",
+        content="question",
+        plan=replace(_plan(tool), provider_attempt_limit=2),
+    )
+
+    if keyless == "revoked":
+        final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+        assert isinstance(final.state, OperationFailed)
+        assert final.state.kind == "model_connection_revoked"
+    else:
+        with pytest.raises(TransientDependencyError):
+            await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+        resumable = await runtime.restore(session_id=session_id, operation_id=accepted.operation_id)
+        assert isinstance(resumable.state, ProviderRequestPending)
+    assert not any(
+        record.ref.kind == "session_fault" for record in (await store.load(session_id)).registers
+    )
+
+
+def test_a_contiguous_commit_is_projected_onto_the_snapshot_it_followed() -> None:
+    """Entries are stamped with the sequences the commit gave them, register writes and deletes
+    are applied, and a commit that skipped a sequence is refused so the caller reloads."""
+    session_id = SessionId.new()
+    lane_id = LaneId.new()
+    user = UserMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=datetime.now(UTC),
+        sequence=1,
+        content="question",
+    )
+    pending = PendingInput(lane_id, ())
+    snapshot = AgentSessionSnapshot(
+        session_id=session_id,
+        commit_sequence=1,
+        last_entry_sequence=1,
+        entries=(user,),
+        registers=(
+            RegisterRecord(LaneHead(lane_id, user.entry_id), 1),
+            RegisterRecord(LaneState(lane_id), 1),
+            RegisterRecord(pending, 1),
+        ),
+        selected_lane_id=lane_id,
+    )
+    assistant = AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=datetime.now(UTC),
+        parent_entry_id=user.entry_id,
+        content="answer",
+        stop_reason="stop",
+    )
+    transaction = SessionTransaction.from_parts(
+        entries=[assistant],
+        register_writes=[
+            SetRegister(LaneHead(lane_id, assistant.entry_id)),
+            DeleteRegister(pending.ref),
+        ],
+        expectations=[
+            RegisterExpectation(LaneHead(lane_id, None).ref, 1),
+            RegisterExpectation(pending.ref, 1),
+        ],
+    )
+    commit = TransactionCommit(
+        commit_sequence=2,
+        appended_sequences=(2,),
+        register_sequences=((LaneHead(lane_id, None).ref, 2), (pending.ref, 2)),
+    )
+
+    projected = project_transaction_commit(snapshot, transaction, commit)
+
+    assert projected is not None
+    assert projected.selected_lane_id == lane_id
+    assert projected.entries[0] is user
+    assert projected.entries[1].sequence == 2
+    assert projected.entries[1].entry_id == assistant.entry_id
+    assert next(
+        record for record in projected.registers if record.ref == LaneHead(lane_id, None).ref
+    ) == RegisterRecord(LaneHead(lane_id, assistant.entry_id), 2)
+    assert all(record.ref != pending.ref for record in projected.registers)
+    skipped = TransactionCommit(
+        commit_sequence=3,
+        appended_sequences=(2,),
+        register_sequences=commit.register_sequences,
+    )
+    assert project_transaction_commit(snapshot, transaction, skipped) is None

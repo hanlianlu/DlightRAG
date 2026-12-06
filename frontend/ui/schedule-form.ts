@@ -1,5 +1,6 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-/** The dialog that makes or edits a Schedule: a name, what to ask, and when, with everything else defaulted.
+/** The inline form inside the Scheduled workspace's right pane that makes or edits a Schedule: a name, what to ask,
+ * and when, with everything else defaulted.
  *
  * "When" is one choice of frequency and the few controls it needs, which compile to cron here. A line under it
  * reads the choice back in words, and asks the server what it would be and whether it would be refused (the
@@ -16,6 +17,7 @@ import {previewCadence} from '../api/schedules.ts';
 import {ApiError} from '../api/wire.ts';
 import {icon} from '../design-system/index.ts';
 import {getLocale} from '../i18n/locale.ts';
+import {raise} from '../lib/dom.ts';
 import {LatestRequest} from '../lib/latest-request.ts';
 import {LightElement, StoreController} from '../lib/lit-host.ts';
 import {
@@ -36,8 +38,14 @@ import {browserZone, instantInZone} from '../lib/zoned-time.ts';
 import {type AppHandles, productionHandles} from '../stores/app-handles.ts';
 import type {ScheduleOutcome} from '../stores/schedule-store.ts';
 import styles from '../styles/schedule-dialogs.module.css';
-import {modalResult} from './modal.ts';
 import {requestToast} from './toast-request.ts';
+
+/** How a form session ended, told to the workspace that mounted it. */
+export type ScheduleFormResult =
+  | {kind: 'saved'; schedule: Schedule; created: boolean}
+  | {kind: 'unchanged'; scheduleId: string}
+  | {kind: 'gone'}
+  | {kind: 'cancel'};
 
 /** The rounds a new goal Schedule may run, until its owner says otherwise: the Goal's own default. */
 const DEFAULT_GOAL_ROUNDS = '16';
@@ -103,21 +111,30 @@ type Cadence = {zone: string; cron: string} | {zone: string; at: Date};
 export class DlScheduleForm extends LightElement {
   static properties = {
     handles: {attribute: false},
+    schedule: {attribute: false},
+    sessionKey: {attribute: false},
     draft: {state: true},
     preview: {state: true},
   };
 
   declare handles: AppHandles;
+  /** The Schedule being edited, or null for creating a new Schedule. */
+  declare schedule: Schedule | null;
+  /** Incremented by the workspace each time a new form session starts so background store refreshes never reset edits. */
+  declare sessionKey: number;
   declare draft: Draft | null;
   /** What the form's cadence reads as to the server. */
   declare preview: Preview;
 
   readonly #previews = new LatestRequest();
   #previewTimer: ReturnType<typeof setTimeout> | undefined;
+  #activeSession = -1;
 
   constructor() {
     super();
     this.handles = productionHandles();
+    this.schedule = null;
+    this.sessionKey = 0;
     this.draft = null;
     this.preview = {kind: 'idle'};
     /** Store reads: the Schedule being edited, and the workspaces a Schedule may name. */
@@ -130,22 +147,25 @@ export class DlScheduleForm extends LightElement {
     super.disconnectedCallback();
   }
 
-  /** Open the form for a new Schedule (null) or an edit of one; resolves once it has closed and focus is back. */
-  async open(schedule: Schedule | null, trigger: HTMLElement | null): Promise<void> {
-    const signal = this.lifetime;
-    if (signal.aborted || this.draft !== null) return;
-    this.draft = schedule === null ? this.#newDraft() : this.#editDraft(schedule);
-    this.#readCadence();
-    await this.updateComplete;
-    const dialog = this.querySelector<HTMLDialogElement>('dialog');
-    if (!dialog) return;
-    const closed = modalResult(this, dialog, () => { if (trigger?.isConnected) trigger.focus(); }, signal);
+  protected override willUpdate(): void {
+    if (this.sessionKey !== this.#activeSession || this.draft === null) {
+      this.#activeSession = this.sessionKey;
+      clearTimeout(this.#previewTimer);
+      this.#previews.cancel();
+      this.preview = {kind: 'idle'};
+      this.draft = this.schedule === null ? this.#newDraft() : this.#editDraft(this.schedule);
+      this.#readCadence();
+    }
+  }
+
+  /** Whether a save request is currently in flight. */
+  get saving(): boolean {
+    return this.draft?.saving ?? false;
+  }
+
+  /** Place keyboard focus in the Name field when a form session opens. */
+  focusFirstField(): void {
     this.querySelector<HTMLElement>('[data-field="name"]')?.focus();
-    await closed;
-    clearTimeout(this.#previewTimer);
-    this.#previews.cancel();
-    this.preview = {kind: 'idle'};
-    this.draft = null;
   }
 
   #newDraft(): Draft {
@@ -189,9 +209,16 @@ export class DlScheduleForm extends LightElement {
     };
   }
 
-  #close(returnValue: string): void {
-    this.querySelector<HTMLDialogElement>('dialog')?.close(returnValue);
+  #done(result: ScheduleFormResult): void {
+    clearTimeout(this.#previewTimer);
+    this.#previews.cancel();
+    raise(this, 'dl-schedule-form-done', result);
   }
+
+  #cancel = (): void => {
+    if (this.draft?.saving) return;
+    this.#done({kind: 'cancel'});
+  };
 
   #set(changes: Partial<Draft>, cadence = false): void {
     if (!this.draft) return;
@@ -278,13 +305,13 @@ export class DlScheduleForm extends LightElement {
     return null;
   }
 
-  #told(outcome: ScheduleOutcome<Schedule>, name: string): void {
+  #told(outcome: ScheduleOutcome<Schedule>, name: string, created: boolean): void {
     if (outcome.kind === 'ok') {
       requestToast(this, {message: msg(str`Saved ${outcome.value.name}.`, {id: 'schedules.saved'})});
-      this.#close('saved');
+      this.#done({kind: 'saved', schedule: outcome.value, created});
     } else if (outcome.kind === 'gone') {
       requestToast(this, {tone: 'error', message: msg(str`${name} no longer exists, so it was removed from the list.`, {id: 'schedules.gone'})});
-      this.#close('gone');
+      this.#done({kind: 'gone'});
     } else if (outcome.kind === 'failed') {
       this.#set({saving: false, problem: outcome.reason ?? msg('Could not save the schedule.', {id: 'schedules.saveFailed'})});
     } else {
@@ -308,15 +335,16 @@ export class DlScheduleForm extends LightElement {
     const store = this.handles.schedules;
     const editing = draft.id === null ? null : store.get(draft.id);
     if (draft.id !== null && editing === null) {
-      this.#close('gone');
+      this.#done({kind: 'gone'});
       return;
     }
     const changes = editing === null ? null : this.#changes(draft, editing, cadence, ceiling);
     if (editing !== null && changes === null) {
-      this.#close('unchanged');
+      this.#done({kind: 'unchanged', scheduleId: editing.scheduleId});
       return;
     }
     this.#set({saving: true, problem: null});
+    const created = editing === null;
     const outcome = editing === null || changes === null
       ? await store.create({
         name: draft.name.trim(),
@@ -331,7 +359,7 @@ export class DlScheduleForm extends LightElement {
       })
       : await store.update(editing.scheduleId, changes);
     if (signal.aborted) return;
-    this.#told(outcome, editing?.name ?? draft.name.trim());
+    this.#told(outcome, editing?.name ?? draft.name.trim(), created);
   };
 
   // ── Rendering ──
@@ -339,8 +367,8 @@ export class DlScheduleForm extends LightElement {
   /** A control and the words that name it; the label wraps the control, so the words are its name. */
   #field(caption: string, control: TemplateResult, hint?: string): TemplateResult {
     return html`
-      <label class=${styles.field}>
-        <span class=${styles.caption}>${caption}</span>
+      <label class="dl-field">
+        <span class="dl-field-label">${caption}</span>
         ${control}
         ${hint ? html`<span class="dl-note">${hint}</span>` : nothing}
       </label>`;
@@ -439,8 +467,8 @@ export class DlScheduleForm extends LightElement {
       </p>
       <div id="schedule-zone">
         ${draft.zoneShown ? html`
-          <label class=${styles.field}>
-            <span class=${styles.caption}>${msg('Time zone', {id: 'schedules.zone'})}</span>
+          <label class="dl-field">
+            <span class="dl-field-label">${msg('Time zone', {id: 'schedules.zone'})}</span>
             <input class="dl-input ${styles.wide}" data-field="zone" list="schedule-zones" autocomplete="off" spellcheck="false"
               .value=${live(draft.zone)}
               @input=${(event: Event) => { this.#set({zone: (event.currentTarget as HTMLInputElement).value}, true); }}>
@@ -458,8 +486,8 @@ export class DlScheduleForm extends LightElement {
     // With one workspace there is nothing to choose, and the Schedule runs in it.
     if (all.length < 2) return nothing;
     return html`
-      <fieldset class=${styles.group}>
-        <legend class=${styles.caption}>${msg('Workspaces', {id: 'schedules.workspaces'})}</legend>
+      <fieldset class="dl-field">
+        <legend class="dl-field-label">${msg('Workspaces', {id: 'schedules.workspaces'})}</legend>
         ${all.map((workspace) => html`
           <label class="dl-dialog-checkbox ${styles.choice}">
             <input type="checkbox" data-workspace=${workspace.id} .checked=${draft.workspaces.includes(workspace.id)}
@@ -483,8 +511,8 @@ export class DlScheduleForm extends LightElement {
     {disabled = false, hint}: {disabled?: boolean; hint?: string} = {},
   ): TemplateResult {
     return html`
-      <fieldset class=${styles.group} data-field=${name} aria-describedby=${hint ? `schedule-${name}-hint` : nothing}>
-        <legend class=${styles.caption}>${caption}</legend>
+      <fieldset class="dl-field" data-field=${name} aria-describedby=${hint ? `schedule-${name}-hint` : nothing}>
+        <legend class="dl-field-label">${caption}</legend>
         ${options.map(([value, label]) => html`
           <label class="dl-dialog-checkbox ${styles.choice}">
             <input type="radio" name=${`schedule-${name}`} value=${value} .checked=${live(current === value)} ?disabled=${disabled}
@@ -541,14 +569,14 @@ export class DlScheduleForm extends LightElement {
       </div>`;
   }
 
-  #form(draft: Draft): TemplateResult {
+  protected override render(): TemplateResult | typeof nothing {
+    const draft = this.draft;
+    if (!draft) return nothing;
     const creating = draft.id === null;
     const controls = this.#frequencyControls(draft);
     return html`
-      <form class=${styles.frame} novalidate data-form @submit=${this.#submit}>
-        <h2 id="schedule-form-title" class=${styles.title}>${
-          creating ? msg('New schedule', {id: 'scheduleForm.titleNew'}) : msg('Edit schedule', {id: 'scheduleForm.titleEdit'})}</h2>
-        <div class=${styles.body}>
+      <form class=${styles.form} novalidate data-form @submit=${this.#submit}>
+        <div class=${styles.formBody} data-form-body>
           ${this.#field(msg('Name', {id: 'schedules.name'}), html`
             <input class="dl-input ${styles.wide}" data-field="name" maxlength="120" required autocomplete="off" .value=${live(draft.name)}
               @input=${(event: Event) => { this.#set({name: (event.currentTarget as HTMLInputElement).value}); }}>`)}
@@ -560,13 +588,15 @@ export class DlScheduleForm extends LightElement {
               @input=${(event: Event) => { this.#set({prompt: (event.currentTarget as HTMLTextAreaElement).value}); }}></textarea>`,
             draft.goal ? msg('Each run starts a goal with this objective, and its rounds continue it.', {id: 'schedules.objectiveHint'}) : undefined,
           )}
-          <fieldset class=${styles.when}>
-            <legend class=${styles.caption}>${msg('When', {id: 'scheduleForm.when'})}</legend>
-            ${this.#frequencies(draft)}
-            ${draft.cadence.frequency === 'weekly' ? this.#days(draft) : nothing}
+          <fieldset class="dl-field">
+            <legend class="dl-field-label">${msg('When', {id: 'scheduleForm.when'})}</legend>
+            <div class=${styles.chipRows}>
+              ${this.#frequencies(draft)}
+              ${draft.cadence.frequency === 'weekly' ? this.#days(draft) : nothing}
+            </div>
             ${controls === nothing ? nothing : html`<div class=${styles.line}>${controls}</div>`}
             ${draft.cadence.frequency === 'custom' ? html`
-              <label class=${styles.field}>
+              <label class="dl-field">
                 <input class="dl-input ${styles.wide} ${styles.mono}" data-field="cron" autocomplete="off" spellcheck="false"
                   placeholder="0 8 * * 1" .value=${live(draft.cadence.cron)}
                   aria-label=${msg('Cron expression', {id: 'scheduleForm.cronLabel'})}
@@ -576,25 +606,18 @@ export class DlScheduleForm extends LightElement {
             ${this.#summary(draft)}
           </fieldset>
           ${this.#advanced(draft)}
-          ${draft.problem === null ? nothing : html`<p class=${styles.problem} role="alert" data-problem>${draft.problem}</p>`}
+          ${draft.problem === null ? nothing : html`<p class="dl-field-error" role="alert" data-problem>${draft.problem}</p>`}
         </div>
-        <div class="dl-dialog-actions ${styles.actions}">
-          <button type="button" ?disabled=${draft.saving} @click=${() => { this.#close('cancel'); }}>${msg('Cancel', {id: 'schedules.cancel'})}</button>
-          <button type="submit" class="dl-dialog-primary" ?disabled=${draft.saving}>${
+        <div class="dl-dialog-actions ${styles.formActions}">
+          <button type="button" data-form-cancel ?disabled=${draft.saving} @click=${this.#cancel}>${msg('Cancel', {id: 'schedules.cancel'})}</button>
+          <button type="submit" class="dl-btn dl-btn-primary" ?disabled=${draft.saving}>${
             creating ? msg('Create', {id: 'scheduleForm.create'}) : msg('Save', {id: 'scheduleForm.save'})}</button>
         </div>
       </form>`;
   }
-
-  protected override render(): TemplateResult {
-    return html`
-      <dialog class="confirm-dialog ${styles.dialog}" aria-labelledby="schedule-form-title">
-        ${this.draft ? this.#form(this.draft) : nothing}
-      </dialog>`;
-  }
 }
 
-/** The date field draws no picker mark of its own, so pressing it opens the browser's calendar. */
+/** Pressing the date field opens the browser's calendar in addition to its native picker indicator. */
 function openPicker(event: Event): void {
   try {
     (event.currentTarget as HTMLInputElement).showPicker();
@@ -613,5 +636,9 @@ customElements.define('dl-schedule-form', DlScheduleForm);
 declare global {
   interface HTMLElementTagNameMap {
     'dl-schedule-form': DlScheduleForm;
+  }
+
+  interface HTMLElementEventMap {
+    'dl-schedule-form-done': CustomEvent<ScheduleFormResult>;
   }
 }

@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from dlightrag.engine.answer.tools.browser import BrowserRequest, browser_declaration
+from dlightrag.agent_modules.agent_browser.tools import BrowserRequest, browser_declaration
 
 
 def parse(

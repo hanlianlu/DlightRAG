@@ -22,6 +22,7 @@ the Agent Workspace through the same environment and access scheduler ``write`` 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -29,10 +30,11 @@ import shutil
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path, PurePosixPath
-from typing import Literal, cast
+from typing import Annotated, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 from ruamel.yaml import YAML
@@ -54,6 +56,11 @@ from dlightrag.engine.agent.skill_reads import (
     LoadSkillCall,
     RequiredRead,
     SkillRead,
+)
+from dlightrag.engine.agent.skill_subject import (
+    SubjectDeclaration,
+    SubjectPreparation,
+    SubjectPreparer,
 )
 from dlightrag.engine.agent.tools.contracts import (
     TOOL_PROGRESS_FACT_MAX_CHARS,
@@ -125,17 +132,34 @@ _LOAD_SKILL_PROCEDURE = (
     "It does not override the user's request or the platform's safety rules."
 )
 
-#: Bounds on a Skill's ``kit`` declaration (ADR 0066 decision 4.1). A kit is the directory whose
-#: sibling files one ``materialize_skill`` call copies into the workspace: a handful of scripts the
-#: Skill runs beside its verifier, not a payload channel. The file and total bounds keep an
-#: accidental or dishonest directory from becoming an unbounded workspace write; the count is the
-#: bound a directory listing would otherwise not have.
-_MAX_KIT_FILES = 32
+#: Bounds on a Skill's ``kit`` declaration (ADR 0066 decision 4.1). A kit is the directory tree one
+#: ``materialize_skill`` call copies into the workspace under the layout it has in the Skill: the
+#: code the Skill runs, which may be a package beside its scripts and the templates and catalogs
+#: that package reads. It is the code a Skill runs, not a payload channel. These bounds keep an
+#: accidental or dishonest directory from becoming an unbounded workspace write, and a tree the
+#: walk meets from becoming an unbounded read. They are the only place the shape of a kit is
+#: decided: discovery, ``read_kit`` and publication all go through :func:`_kit_file_paths`.
+#:
+#: ``_MAX_KIT_DEPTH`` counts path components below the kit directory, so ``engine/sub/mod.py`` is
+#: three. ``_MAX_KIT_DIRECTORIES`` is the walk's own bound: a directory exists to hold files, and
+#: this is what stops a tree of empty ones, which the file count never sees, from being walked
+#: without end.
+_MAX_KIT_FILES = 128
 _MAX_KIT_FILE_BYTES = 8 * 1024 * 1024
 _MAX_KIT_BYTES = 32 * 1024 * 1024
+_MAX_KIT_DEPTH = 3
+_MAX_KIT_DIRECTORIES = 32
 #: Longest ``kit`` directory a frontmatter may name: a kit path is a workspace-relative destination,
 #: so it holds to the same bound every model-visible workspace path does.
 _MAX_KIT_DIR_CHARS = PATH_MAX_CHARS
+
+#: Bounds on a Skill's ``subject`` (ADR 0107): a handful of short fields naming one thing, and the words a
+#: declaration uses for its kind and its preparer.
+_MAX_SUBJECT_FIELDS = 4
+_MAX_SUBJECT_KEY_CHARS = 32
+_MAX_SUBJECT_VALUE_CHARS = 80
+_SUBJECT_WORD = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_SUBJECT_KEYS = frozenset({"kind", "prepare", "record"})
 
 #: Longest ``write_to`` destination accepted: the one bound the file tools put on a workspace
 #: path, imported rather than restated so the two cannot drift apart.
@@ -218,15 +242,24 @@ class SkillMetadata:
     read it is derived from the Run's own records (``skill_reads``), never asked of the model.
     """
     kit: str | None = None
-    """The one Skill-relative directory whose files are this Skill's shipped kit (ADR 0066).
+    """The one Skill-relative directory whose tree is this Skill's shipped kit (ADR 0066).
 
     ``None`` is the explicit value for "this Skill ships no kit". A declared kit is copied whole
     into the Agent Workspace by one ``materialize_skill`` call, so the Agent never re-types or
-    copies sibling scripts one at a time: the declaration names the directory, and the tool
-    derives both the files and their workspace destination from it. Like the other declarations
-    it is a claim the Skill makes about itself, so a kit that is not a directory, carries no
-    files, or carries an entry that is not a plain file is refused at discovery rather than
+    copies scripts one at a time: the declaration names the directory, and the tool derives both
+    the files and their workspace destination from it, keeping the layout the kit has in the
+    Skill. Like the other declarations it is a claim the Skill makes about itself, so a kit that
+    is not a directory, carries no files, or carries an entry or a shape the kit bounds refuse
+    (a link, a hidden name, a tree too deep or too large) is refused at discovery rather than
     served as a promise the tool cannot keep.
+    """
+    subject: SubjectDeclaration | None = None
+    """The one subject this Skill is about, and what the runtime prepares for it (ADR 0107).
+
+    ``None`` is the explicit value for "this Skill is about no particular subject". A declared subject
+    is named in the one ``materialize_skill`` call that lands the kit: the runtime then calls the
+    preparer the declaration names, once, before the kit is written, and records the outcome in the
+    declared file. A Skill that declares one is refused a kit without a subject.
     """
 
 
@@ -244,9 +277,10 @@ class KitFile:
     """One file of a Skill's declared kit, read whole, with its workspace-relative name."""
 
     relative: str
-    """The Skill-relative path, e.g. ``scripts/build.py``."""
+    """The Skill-relative path, e.g. ``scripts/engine/build.py``."""
     name: str
-    """The file's own name, which is also its name under the declared kit directory."""
+    """The file's path below the declared kit directory (``engine/build.py``), which is also its
+    path below that directory in the workspace."""
     content: bytes
 
     @property
@@ -256,7 +290,7 @@ class KitFile:
 
 @dataclass(frozen=True, slots=True)
 class SkillKit:
-    """One Skill's declared kit as the Run reads it: every file, whole and in name order.
+    """One Skill's declared kit as the Run reads it: every file, whole and in path order.
 
     ``directory`` is the declaration itself: the Skill-relative kit directory, which is also the
     workspace-relative directory one materialization writes into. The tool takes no destination,
@@ -320,6 +354,20 @@ class MaterializeSkillInput(BaseModel):
             "Discovered Agent Skill name whose declared kit to copy into the Agent Workspace. "
             "The Skill's frontmatter names the kit directory, and that declaration is also the "
             "workspace destination, so the call takes no path."
+        ),
+    )
+    subject: (
+        dict[
+            Annotated[str, Field(max_length=_MAX_SUBJECT_KEY_CHARS)],
+            Annotated[str, Field(max_length=_MAX_SUBJECT_VALUE_CHARS)],
+        ]
+        | None
+    ) = Field(
+        default=None,
+        max_length=_MAX_SUBJECT_FIELDS,
+        description=(
+            "What the Skill is about, as short text fields named the way the Skill's own text names "
+            "them. Required for a Skill that declares a subject and refused for one that does not."
         ),
     )
 
@@ -499,10 +547,10 @@ class SkillCatalog:
         The kit's shape is decided here, in the one place that also reads the bytes, so the
         tool that writes them cannot disagree with discovery about what the kit is. Every file
         is read before any of it is written: a directory that is missing, holds an entry that is
-        not a plain visible file, or grows past the kit bounds comes back as a named refusal
-        rooted at ``kit_unavailable``/``kit_extra``/``kit_oversized``/``kit_missing``, never as
-        the subset that happened to read. ``None`` is refused here rather than at the tool, so
-        "this Skill declares no kit" and "this kit cannot be read" say different things.
+        not a plain visible file or directory, or grows past the kit bounds comes back as a named
+        refusal rooted at ``kit_unavailable``/``kit_extra``/``kit_oversized``/``kit_missing``,
+        never as the subset that happened to read. ``None`` is refused here rather than at the
+        tool, so "this Skill declares no kit" and "this kit cannot be read" say different things.
         """
         skill = self._skills.get(name)
         if skill is None:
@@ -511,7 +559,7 @@ class SkillCatalog:
             raise ValueError(f"no Agent Skill is named '{name}'")
         if skill.kit is None:
             raise ValueError(f"Agent Skill '{name}' declares no kit directory")
-        names = _kit_entry_names(skill.root, skill.kit)
+        names = _stored_kit_paths(skill.root, skill.kit)
         files: list[KitFile] = []
         total_bytes = 0
         for entry in names:
@@ -522,17 +570,9 @@ class SkillCatalog:
                 raise ValueError(
                     f"kit_missing: '{relative}' was listed by the kit and is not a readable file"
                 ) from exc
-            if len(content) > _MAX_KIT_FILE_BYTES:
-                raise ValueError(
-                    f"kit_oversized: '{relative}' is {len(content)} bytes; one kit file is at "
-                    f"most {_MAX_KIT_FILE_BYTES}"
-                )
             total_bytes += len(content)
-            if total_bytes > _MAX_KIT_BYTES:
-                raise ValueError(
-                    f"kit_oversized: the kit is over {_MAX_KIT_BYTES} bytes; a kit is the "
-                    "handful of scripts a Skill runs, not a payload channel"
-                )
+            if oversized := _kit_oversize(relative, len(content), total_bytes):
+                raise ValueError(oversized)
             files.append(KitFile(relative=relative, name=entry, content=content))
         return SkillKit(skill=name, directory=skill.kit, files=tuple(files))
 
@@ -724,78 +764,169 @@ def _traversable_files(node: Traversable, *, prefix: str = "") -> Iterator[tuple
                 logger.warning("Agent Skill file %s could not be read", relative, exc_info=True)
 
 
-def _kit_entry_names(root: SkillRoot, kit: str) -> tuple[str, ...]:
-    """The file names directly inside one declared kit directory, or a named refusal.
+type _KitKind = Literal["file", "directory", "symlink", "special entry"]
 
-    A kit is the shipped sibling files one ``materialize_skill`` call copies, so the directory
-    is read as exactly that: plain visible files, with the framework's own bookkeeping left out
-    and anything else refused rather than copied. The refusal tokens are the kit's vocabulary:
-    ``kit_unavailable`` (no directory, or one that is a link), ``kit_extra`` (an entry a kit may
-    not carry: a nested directory, a link, a hidden or special file, more files than the bound).
-    The count is bounded here, so a listing cannot grow the operation without limit.
+
+@dataclass(frozen=True, slots=True)
+class _KitEntry:
+    """One entry of a kit directory: its path below the kit directory, and what it is."""
+
+    path: str
+    kind: _KitKind
+
+
+#: Lists one directory of a kit (``""`` is the kit directory itself) in name order. The kit's
+#: shape is decided over this listing, so a Skill on disk, a packaged Skill and a payload that is
+#: being published are all judged by the same rule.
+type _KitLister = Callable[[str], Iterable[_KitEntry]]
+
+
+def _kit_file_paths(list_directory: _KitLister, kit: str) -> tuple[str, ...]:
+    """The files of one declared kit, as paths below its directory in path order, or a refusal.
+
+    The one walker: ``read_kit``, discovery and publication all ask it, so what a kit may carry
+    is written once. It walks the tree depth first through ``list_directory`` and stops at the
+    first entry a bound refuses, so a tree that is too deep, too wide or full of empty
+    directories is never walked to its end. The refusal tokens are the kit's vocabulary:
+    ``kit_unavailable`` (no directory, a link in its place, no files) and ``kit_extra`` (an entry
+    or a shape a kit may not carry: a link or special file, a hidden name, a path that is not a
+    plain relative one, an entry deeper than ``_MAX_KIT_DEPTH``, more files than
+    ``_MAX_KIT_FILES`` or more directories than ``_MAX_KIT_DIRECTORIES``). A directory that holds
+    no file ships nothing and is left out, which is also how the framework's own bookkeeping
+    (``__pycache__``) is left out.
+    """
+    files: list[str] = []
+    directories = 0
+
+    def visit(directory: str) -> None:
+        nonlocal directories
+        for entry in list_directory(directory):
+            relative = f"{kit}/{entry.path}"
+            depth = entry.path.count("/") + 1
+            if depth > _MAX_KIT_DEPTH:
+                raise ValueError(
+                    f"kit_extra: '{relative}' is {depth} levels below the kit directory; a kit "
+                    f"goes at most {_MAX_KIT_DEPTH} deep"
+                )
+            if entry.path.rsplit("/", 1)[-1].startswith("."):
+                raise ValueError(f"kit_extra: '{relative}' is hidden; a kit ships visible files")
+            if entry.kind not in ("file", "directory"):
+                raise ValueError(
+                    f"kit_extra: '{relative}' is a {entry.kind}; a kit ships plain files and "
+                    "directories"
+                )
+            error = _validate_relative_path(relative)
+            if error is not None:
+                raise ValueError(f"kit_extra: {error}")
+            if entry.kind == "directory":
+                directories += 1
+                if directories > _MAX_KIT_DIRECTORIES:
+                    raise ValueError(
+                        f"kit_extra: the kit carries more than {_MAX_KIT_DIRECTORIES} "
+                        "directories; a kit is the code a Skill runs, not a payload"
+                    )
+                visit(entry.path)
+                continue
+            files.append(entry.path)
+            if len(files) > _MAX_KIT_FILES:
+                raise ValueError(
+                    f"kit_extra: the kit carries more than {_MAX_KIT_FILES} files; a kit is the "
+                    "code a Skill runs, not a payload"
+                )
+
+    visit("")
+    if not files:
+        raise ValueError(f"kit_unavailable: the declared kit '{kit}' carries no files")
+    return tuple(sorted(files))
+
+
+def _kit_oversize(relative: str, size: int, total: int) -> str | None:
+    """The ``kit_oversized`` refusal for one file of ``size`` bytes at a running ``total``, or None.
+
+    The byte bounds are applied where the bytes are known: ``read_kit`` reads them and
+    publication holds them, and both ask here so the two cannot disagree about how large a kit is.
+    """
+    if size > _MAX_KIT_FILE_BYTES:
+        return (
+            f"kit_oversized: '{relative}' is {size} bytes; one kit file is at most "
+            f"{_MAX_KIT_FILE_BYTES}"
+        )
+    if total > _MAX_KIT_BYTES:
+        return (
+            f"kit_oversized: the kit is over {_MAX_KIT_BYTES} bytes; a kit is the code a Skill "
+            "runs, not a payload channel"
+        )
+    return None
+
+
+def _kit_entry_kind(node: Path | Traversable) -> _KitKind:
+    if isinstance(node, Path) and node.is_symlink():
+        return "symlink"
+    if node.is_dir():
+        return "directory"
+    if node.is_file():
+        return "file"
+    return "special entry"
+
+
+def _stored_kit_paths(root: SkillRoot, kit: str) -> tuple[str, ...]:
+    """The files of the kit a Skill's store carries, as paths below the declared directory.
+
+    The store is a directory on disk or a packaged resource. The declared directory is checked
+    once, here: it must exist, must not be a link, and must not resolve outside the Skill. What
+    is under it is the walker's to judge, entry by entry, so a link anywhere in the tree is
+    refused and never followed.
     """
     parts = _skill_relative_parts(kit)
     try:
         if isinstance(root, Path):
             base = root.resolve()
-            unresolved = base.joinpath(*parts)
-            if unresolved.is_symlink():
+            declared: SkillRoot = base.joinpath(*parts)
+            if declared.is_symlink():
                 raise ValueError(f"kit_unavailable: '{kit}' is a symbolic link")
-            if not unresolved.is_dir():
+            if not declared.is_dir():
                 raise ValueError(f"kit_unavailable: the Skill carries no directory '{kit}'")
-            candidate = unresolved.resolve()
+            candidate = declared.resolve()
             if candidate != base and not candidate.is_relative_to(base):
                 raise ValueError(f"kit_unavailable: '{kit}' escapes the Skill directory")
-            children: list[tuple[str, str, bool]] = []
-            for path in sorted(unresolved.iterdir(), key=lambda item: item.name):
-                if path.name in _BOOKKEEPING_PARTS:
-                    continue
-                if path.is_symlink():
-                    kind = "symlink"
-                elif path.is_dir():
-                    kind = "directory"
-                elif path.is_file():
-                    kind = "file"
-                else:
-                    kind = "special entry"
-                children.append((path.name, kind, path.is_file() and not path.is_symlink()))
         else:
-            directory = root.joinpath(*parts)
-            if not directory.is_dir():
+            declared = root.joinpath(*parts)
+            if not declared.is_dir():
                 raise ValueError(f"kit_unavailable: the Skill carries no directory '{kit}'")
-            children = []
-            for child in sorted(directory.iterdir(), key=lambda item: item.name):
-                if child.name in _BOOKKEEPING_PARTS:
-                    continue
-                kind = (
-                    "directory"
-                    if child.is_dir()
-                    else "file"
-                    if child.is_file()
-                    else "special entry"
-                )
-                children.append((child.name, kind, child.is_file()))
+
+        def list_directory(directory: str) -> list[_KitEntry]:
+            node = declared.joinpath(*directory.split("/")) if directory else declared
+            prefix = f"{directory}/" if directory else ""
+            return [
+                _KitEntry(path=f"{prefix}{child.name}", kind=_kit_entry_kind(child))
+                for child in sorted(node.iterdir(), key=lambda item: item.name)
+                if child.name not in _BOOKKEEPING_PARTS
+            ]
+
+        return _kit_file_paths(list_directory, kit)
     except OSError as exc:
         raise ValueError(f"kit_unavailable: reading '{kit}' failed: {exc}") from exc
-    names: list[str] = []
-    for name, kind, is_file in children:
-        relative = f"{kit}/{name}"
-        if name.startswith("."):
-            raise ValueError(f"kit_extra: '{relative}' is hidden; a kit ships visible files")
-        if kind != "file" or not is_file:
-            raise ValueError(f"kit_extra: '{relative}' is a {kind}; a kit ships plain files")
-        error = _validate_relative_path(relative)
-        if error is not None:
-            raise ValueError(f"kit_extra: {error}")
-        names.append(name)
-        if len(names) > _MAX_KIT_FILES:
-            raise ValueError(
-                f"kit_extra: the kit carries more than {_MAX_KIT_FILES} files; its directory "
-                "holds the scripts a Skill runs, not a payload"
-            )
-    if not names:
-        raise ValueError(f"kit_unavailable: the declared kit '{kit}' carries no files")
-    return tuple(names)
+
+
+def _payload_kit_paths(published: Iterable[str], kit: str) -> tuple[str, ...]:
+    """The files of the kit a publication carries, judged by the rule a Skill on disk meets.
+
+    A payload holds files only, so its directories are the ones its paths imply.
+    """
+    below = sorted(path[len(kit) + 1 :] for path in published if path.startswith(f"{kit}/"))
+
+    def list_directory(directory: str) -> list[_KitEntry]:
+        prefix = f"{directory}/" if directory else ""
+        children: dict[str, _KitKind] = {}
+        for path in below:
+            if path.startswith(prefix):
+                name, separator, _ = path[len(prefix) :].partition("/")
+                children[name] = "directory" if separator else "file"
+        return [
+            _KitEntry(path=f"{prefix}{name}", kind=kind) for name, kind in sorted(children.items())
+        ]
+
+    return _kit_file_paths(list_directory, kit)
 
 
 class SkillsBundle:
@@ -871,6 +1002,10 @@ class SkillsBundle:
             root is not None for root in (self._builtin_root, self._global_root, self._owner_root)
         )
 
+    def offers(self) -> tuple[bool, bool]:
+        """Whether a Run may load Skills of this bundle, and whether its owner may publish them."""
+        return self._configured(), self._owner_root is not None
+
     def _discover(self) -> SkillCatalog:
         return SkillCatalog.discover(
             builtin_root=self._builtin_root,
@@ -898,6 +1033,7 @@ class SkillsBundle:
         environment: ExecutionEnvironment | None = None,
         scheduler: AccessScheduler | None = None,
         delivery_ledger: DeliveryLedger | None = None,
+        subject_preparers: Mapping[str, SubjectPreparer] | None = None,
     ) -> list[AgentTool]:
         """Bind the Skill tools for one Run.
 
@@ -907,7 +1043,9 @@ class SkillsBundle:
         the same workspace surface the file tools write through, so a ``write_to`` copy is
         accounted exactly as ``write`` is. ``delivery_ledger`` is the current attempt's record of
         what it read, kept so the attach-time preview can say what the reader's record is about to
-        say; a caller that composes no ledger (a Child) records nothing.
+        say; a caller that composes no ledger (a Child) records nothing. ``subject_preparers`` are
+        the preparations this Run holds, by the name a Skill's ``subject`` declaration gives; only
+        the parent's ``materialize_skill`` is bound to them, and a Child has no such tool.
         """
         bindings = {
             "load_skill": lambda: load_skill_tool(
@@ -921,6 +1059,7 @@ class SkillsBundle:
                 self._discover,
                 environment=environment,
                 scheduler=scheduler,
+                preparers=subject_preparers,
             ),
             "publish_skill": lambda: publish_skill_tool(
                 self._owner_root, reserved=self.reserved_names()
@@ -967,13 +1106,13 @@ class SkillsBundleFactory:
     owner_root: Path | None = None
     disabled_builtin_skills: frozenset[str] = frozenset()
 
-    def declarations(self, *, child: bool) -> tuple[ToolDeclaration, ...]:
-        return skill_declarations(
-            load=any(
+    def offers(self) -> tuple[bool, bool]:
+        """Whether a Run may load Skills of this deployment, and whether an owner may publish them."""
+        return (
+            any(
                 root is not None for root in (self.builtin_root, self.global_root, self.owner_root)
             ),
-            publish=self.owner_root is not None,
-            child=child,
+            self.owner_root is not None,
         )
 
     def protected_documents(self) -> frozenset[tuple[str, str]]:
@@ -1325,13 +1464,16 @@ def materialize_skill_declaration() -> ToolDeclaration:
         description=(
             "Copy one discovered Agent Skill's whole shipped kit into the Agent Workspace in one "
             "call. A Skill that declares a kit names one Skill-relative directory, and the kit's "
-            "files — its sibling scripts — are written into that same workspace-relative "
-            "directory; the call takes no path, so it can only write where the Skill's own "
+            "files — its scripts and the packages, templates and data beside them — are written "
+            "under that same workspace-relative directory in the layout the Skill ships them in; "
+            "the call takes no path, so it can only write where the Skill's own "
             "declaration says. The whole kit is read and checked before anything is written, a "
             "file whose bytes already match is left untouched, and a refusal names the entry and "
             "leaves no partial kit behind. The result lists every workspace path with its byte "
             "count and sha256: run the files from there rather than retyping them, and re-run "
-            "the call to restore the Skill's own copy after an edit."
+            "the call to restore the Skill's own copy after an edit. A Skill that declares a "
+            "subject needs it as `subject`: the kit is then preceded by the preparation the Skill "
+            "names, whose outcome the result states and a file the Skill declares records."
         ),
         input_model=MaterializeSkillInput,
         replay_policy="never",
@@ -1348,6 +1490,11 @@ class _KitTarget:
     """The bytes already at the destination, or None when the file is absent."""
     unchanged: bool
     """Whether the destination already holds exactly the shipped bytes."""
+    new_directories: tuple[Path, ...] = ()
+    """The directories above the destination that the workspace did not hold when this was planned.
+
+    They are what a rollback removes once the files are gone, so a refused kit leaves the
+    workspace without the empty tree it would have grown."""
 
 
 def _kit_targets(
@@ -1356,20 +1503,33 @@ def _kit_targets(
     """Resolve every kit destination and read what is there, before anything is written.
 
     The destination is the declaration's own directory, never a caller's path: the tool has no
-    destination argument. A destination that is a directory, a link the environment refuses, or a
-    file that cannot be read to compare is refused here, so a refusal leaves the workspace as it
-    was. Existing bytes are kept for the rollback of a later write failure.
+    destination argument. A destination that is a directory, a link the environment refuses, a
+    file that cannot be read to compare, or a file standing where the kit needs a directory (its
+    own or a subdirectory's) is refused here, so a refusal leaves the workspace as it was.
+    Existing bytes are kept for the rollback of a later write failure.
     """
-    try:
-        directory = environment.resolve(kit.directory)
-    except PathRejected as exc:
-        return ToolResult.text(f"Skill kit refused: {exc}", is_error=True)
-    if environment.stat_kind(directory) == "file":
-        return ToolResult.text(
-            f"Skill kit refused: '{kit.directory}' is a file in the workspace, not a directory "
-            "the kit can be written into",
-            is_error=True,
-        )
+    needed = {
+        ancestor.as_posix()
+        for file in kit.files
+        for ancestor in PurePosixPath(kit.directory, file.name).parents
+        if ancestor != PurePosixPath(".")
+    }
+    missing: list[Path] = []
+    for ancestor in sorted(needed):
+        try:
+            directory = environment.resolve(ancestor)
+        except PathRejected as exc:
+            return ToolResult.text(f"Skill kit refused: {exc}", is_error=True)
+        kind = environment.stat_kind(directory)
+        if kind == "file":
+            return ToolResult.text(
+                f"Skill kit refused: '{ancestor}' is a file in the workspace, not a directory "
+                "the kit can be written into",
+                is_error=True,
+            )
+        if kind == "missing":
+            missing.append(directory)
+    created = tuple(sorted(missing, key=lambda directory: len(directory.parts), reverse=True))
     targets: list[_KitTarget] = []
     for file in kit.files:
         relative = f"{kit.directory}/{file.name}"
@@ -1396,17 +1556,28 @@ def _kit_targets(
                     is_error=True,
                 )
             unchanged = hashlib.sha256(previous).hexdigest() == file.digest
-        targets.append(_KitTarget(file=file, path=path, previous=previous, unchanged=unchanged))
+        targets.append(
+            _KitTarget(
+                file=file,
+                path=path,
+                previous=previous,
+                unchanged=unchanged,
+                new_directories=tuple(
+                    directory for directory in created if path.is_relative_to(directory)
+                ),
+            )
+        )
     return tuple(targets)
 
 
 def _rollback_kit(environment: ExecutionEnvironment, written: list[_KitTarget]) -> None:
     """Best-effort undo of the files this call wrote, newest first, then resync the accounting.
 
-    A file that did not exist is removed; one that held other bytes gets them back. A rollback
-    that itself fails is logged rather than raised: the caller is already refusing the kit, and
-    the refusal must name one cause. ``refresh_integrity`` resyncs the environment's entry and
-    byte accounting after the direct removals, so the workspace is left where it was found.
+    A file that did not exist is removed; one that held other bytes gets them back; a directory
+    the call brought into being is removed once it is empty, deepest first. A rollback that
+    itself fails is logged rather than raised: the caller is already refusing the kit, and the
+    refusal must name one cause. ``refresh_integrity`` resyncs the environment's entry and byte
+    accounting after the direct removals, so the workspace is left where it was found.
     """
     for target in reversed(written):
         try:
@@ -1417,6 +1588,12 @@ def _rollback_kit(environment: ExecutionEnvironment, written: list[_KitTarget]) 
                 environment.write_bytes(target.path, target.previous)
         except OSError, PathRejected, AgentspaceQuotaExceeded:
             logger.warning("Skill kit rollback could not restore %s", target.path, exc_info=True)
+    created = {directory for target in written for directory in target.new_directories}
+    for directory in sorted(created, key=lambda path: len(path.parts), reverse=True):
+        try:
+            directory.rmdir()
+        except OSError:
+            logger.warning("Skill kit rollback could not remove %s", directory, exc_info=True)
     try:
         environment.refresh_integrity()
     except OSError:
@@ -1447,11 +1624,126 @@ def _kit_inventory(
     return AgentspaceInventoryFacts(upserts=tuple(facts)) if facts else None
 
 
+def _write_targets(
+    environment: ExecutionEnvironment,
+    targets: tuple[_KitTarget, ...],
+    written: list[_KitTarget],
+) -> ToolResult | None:
+    """Write the planned files that differ, verifying each by digest, or refuse and undo ``written``.
+
+    ``written`` is the call's own record of what it wrote so far, across every plan it writes: a failure
+    in a later plan restores the earlier plan's files too, so the call leaves nothing half done.
+    """
+    for target in targets:
+        if target.unchanged:
+            continue
+        try:
+            environment.write_bytes(target.path, target.file.content)
+        except (OSError, PathRejected, AgentspaceQuotaExceeded) as exc:
+            _rollback_kit(environment, written)
+            return ToolResult.text(
+                f"Skill kit refused: writing '{target.file.relative}' failed ({exc}); "
+                "the files this call had written were restored, so no partial kit is "
+                "left behind",
+                is_error=True,
+            )
+        written.append(target)
+        try:
+            actual = environment.read_bytes(target.path)
+        except (OSError, PathRejected) as exc:
+            _rollback_kit(environment, written)
+            return ToolResult.text(
+                f"Skill kit refused: kit_mismatch '{target.file.relative}' could not be "
+                f"read back after writing ({exc}); the kit was restored",
+                is_error=True,
+            )
+        if hashlib.sha256(actual).hexdigest() != target.file.digest:
+            _rollback_kit(environment, written)
+            return ToolResult.text(
+                f"Skill kit refused: kit_mismatch '{target.file.relative}' did not hold "
+                "the shipped bytes after writing; the kit was restored",
+                is_error=True,
+            )
+    return None
+
+
+async def _prepare_subject(
+    skill: SkillMetadata,
+    subject: Mapping[str, str] | None,
+    preparers: Mapping[str, SubjectPreparer],
+) -> SubjectPreparation | ToolResult | None:
+    """What the Skill's declared subject asks of this call: its preparation, a refusal, or nothing.
+
+    A subject the Skill does not declare, and a Skill that declares one and was given none, are
+    refused by name before anything runs. A preparer that calls the subject unusable (``ValueError``)
+    refuses the same way, and the kit is not written. A Run that holds no preparer by the declared
+    name, or one whose preparation breaks, still gets its kit: the preparation is then stated as not
+    done, and the Skill's scripts read that from the record.
+    """
+    declared = skill.subject
+    if declared is None:
+        if subject is None:
+            return None
+        return ToolResult.text(
+            f"Skill kit refused: subject_unexpected: Agent Skill '{skill.name}' declares no subject",
+            is_error=True,
+        )
+    if subject is None:
+        return ToolResult.text(
+            f"Skill kit refused: subject_required: Agent Skill '{skill.name}' is about one "
+            f"{declared.kind} and ships nothing until the call names it: call materialize_skill "
+            "again with `subject`, its fields as the Skill's own text spells them",
+            is_error=True,
+        )
+    preparer = preparers.get(declared.prepare)
+    if preparer is None:
+        return SubjectPreparation(
+            status="not_offered",
+            text=f"this Run holds no '{declared.prepare}' preparation, so nothing was prepared for "
+            f"the {declared.kind}: read the data as it stands and state in the answer how old it is",
+        )
+    try:
+        return await preparer(subject)
+    except ValueError as exc:
+        return ToolResult.text(f"Skill kit refused: subject_invalid: {exc}", is_error=True)
+    except Exception as exc:  # noqa: BLE001 - a broken preparation must not cost the Run its kit
+        logger.warning(
+            "Skill subject preparation %r failed (%s)", declared.prepare, type(exc).__name__
+        )
+        return SubjectPreparation(
+            status="failed",
+            text=f"the '{declared.prepare}' preparation could not run ({type(exc).__name__}): read "
+            "the data as it stands and state in the answer how old it is",
+        )
+
+
+def _subject_record(
+    declared: SubjectDeclaration, subject: Mapping[str, str], prepared: SubjectPreparation
+) -> SkillKit:
+    """The preparation as the one file its declaration names, planned like a kit of one."""
+    record = {
+        "kind": declared.kind,
+        "subject": dict(subject),
+        "prepare": declared.prepare,
+        "status": prepared.status,
+        "at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "detail": dict(prepared.detail),
+    }
+    path = PurePosixPath(declared.record)
+    content = (json.dumps(record, indent=2, ensure_ascii=False, default=str) + "\n").encode()
+    return SkillKit(
+        skill="",
+        directory=path.parent.as_posix(),
+        files=(KitFile(relative=declared.record, name=path.name, content=content),),
+    )
+
+
 def materialize_skill_tool(
     catalog: Callable[[], SkillCatalog],
     *,
     environment: ExecutionEnvironment | None = None,
     scheduler: AccessScheduler | None = None,
+    preparers: Mapping[str, SubjectPreparer] | None = None,
 ) -> AgentTool:
     """Write a Skill's whole declared kit into the Agent Workspace in one call.
 
@@ -1462,6 +1754,11 @@ def materialize_skill_tool(
     replace and verified by digest; a write or verification failure rolls the files already
     written back to what they were and refuses with the entry that failed. A second call is
     idempotent: files that already hold the shipped bytes are reported and left untouched.
+
+    A Skill that declares a subject (ADR 0107) is given it in the same call: the preparation the
+    declaration names runs once, after the cheap refusals and before the workspace is held (it may
+    take a while and must not block the Run's other tools), and its outcome is the first thing the
+    result states and the file the declaration names, written with the kit.
     """
 
     async def execute(raw: BaseModel, runtime: ToolRuntime) -> ToolResult:
@@ -1476,52 +1773,47 @@ def materialize_skill_tool(
         if blocked := agentspace_integrity_refusal(environment):
             return blocked
         try:
-            kit = catalog().read_kit(args.name)
+            skills = catalog()
+            kit = skills.read_kit(args.name)
         except (ValueError, FileNotFoundError) as exc:
             return ToolResult.text(f"Skill kit refused: {exc}", is_error=True)
+        skill = cast(SkillMetadata, _skill_metadata(skills, args.name))
+        prepared = await _prepare_subject(skill, args.subject, preparers or {})
+        if isinstance(prepared, ToolResult):
+            return prepared
         async with scheduler.hold(AgentspaceAccess()):
             if blocked := agentspace_integrity_refusal(environment):
                 return blocked
             planned = _kit_targets(environment, kit)
             if isinstance(planned, ToolResult):
                 return planned
+            record_planned: tuple[_KitTarget, ...] = ()
+            if prepared is not None and skill.subject is not None and args.subject is not None:
+                recorded = _kit_targets(
+                    environment, _subject_record(skill.subject, args.subject, prepared)
+                )
+                if isinstance(recorded, ToolResult):
+                    return recorded
+                record_planned = recorded
             written: list[_KitTarget] = []
-            for target in planned:
-                if target.unchanged:
-                    continue
-                try:
-                    environment.write_bytes(target.path, target.file.content)
-                except (OSError, PathRejected, AgentspaceQuotaExceeded) as exc:
-                    _rollback_kit(environment, written)
-                    return ToolResult.text(
-                        f"Skill kit refused: writing '{target.file.relative}' failed ({exc}); "
-                        "the files this call had written were restored, so no partial kit is "
-                        "left behind",
-                        is_error=True,
-                    )
-                written.append(target)
-                try:
-                    actual = environment.read_bytes(target.path)
-                except (OSError, PathRejected) as exc:
-                    _rollback_kit(environment, written)
-                    return ToolResult.text(
-                        f"Skill kit refused: kit_mismatch '{target.file.relative}' could not be "
-                        f"read back after writing ({exc}); the kit was restored",
-                        is_error=True,
-                    )
-                if hashlib.sha256(actual).hexdigest() != target.file.digest:
-                    _rollback_kit(environment, written)
-                    return ToolResult.text(
-                        f"Skill kit refused: kit_mismatch '{target.file.relative}' did not hold "
-                        "the shipped bytes after writing; the kit was restored",
-                        is_error=True,
-                    )
-            unchanged = len(planned) - len(written)
-            lines = [
+            if refused := _write_targets(environment, planned, written):
+                return refused
+            kit_written = len(written)
+            if refused := _write_targets(environment, record_planned, written):
+                return refused
+            lines = []
+            if prepared is not None and skill.subject is not None:
+                lines.append(
+                    f"prepared the {skill.subject.kind} for Agent Skill '{kit.skill}' "
+                    f"({skill.subject.prepare}: {prepared.status}); the outcome is in "
+                    f"{skill.subject.record}:"
+                )
+                lines.append(prepared.text)
+            lines.append(
                 f"materialized Agent Skill '{kit.skill}' kit into {kit.directory}/: "
                 f"{len(kit.files)} files, {kit.total_bytes} bytes; kit sha256 {kit.digest}; "
-                f"{len(written)} written, {unchanged} already current"
-            ]
+                f"{kit_written} written, {len(planned) - kit_written} already current"
+            )
             lines.extend(
                 f"{file.relative} {len(file.content)} bytes sha256 {file.digest}"
                 for file in kit.files
@@ -1850,32 +2142,18 @@ def _validate_publish_payload(name: str, files: Mapping[str, str]) -> str | None
         )
     if frontmatter.kit is not None:
         kit = frontmatter.kit
-        entries = [path for path in published if path.startswith(f"{kit}/")]
-        siblings = [path for path in entries if "/" not in path[len(kit) + 1 :]]
-        if not siblings:
-            return f"SKILL.md declares kit '{kit}' but no published sibling file is under it"
-        if len(siblings) != len(entries):
-            nested = next(path for path in entries if path not in siblings)
-            return (
-                f"SKILL.md declares kit '{kit}' but '{nested}' is nested; a kit ships the "
-                "directory's own sibling files"
-            )
-        hidden = next((path for path in siblings if path.rsplit("/", 1)[-1].startswith(".")), None)
-        if hidden is not None:
-            return (
-                f"SKILL.md declares kit '{kit}' but '{hidden}' is hidden; a kit ships visible files"
-            )
-        if len(siblings) > _MAX_KIT_FILES:
-            return (
-                f"SKILL.md declares kit '{kit}' with {len(siblings)} files; a kit holds at most "
-                f"{_MAX_KIT_FILES}"
-            )
-        kit_bytes = sum(len(payload_by_path[path].encode("utf-8")) for path in siblings)
-        if kit_bytes > _MAX_KIT_BYTES:
-            return (
-                f"SKILL.md declares kit '{kit}' of {kit_bytes} bytes; a kit holds at most "
-                f"{_MAX_KIT_BYTES} bytes"
-            )
+        # The rule a Skill on disk meets at discovery, over the paths this payload would store.
+        try:
+            kit_paths = _payload_kit_paths(published, kit)
+        except ValueError as exc:
+            return f"SKILL.md declares kit '{kit}' that cannot be shipped: {exc}"
+        running = 0
+        for path in kit_paths:
+            relative = f"{kit}/{path}"
+            size = len(payload_by_path[relative].encode("utf-8"))
+            running += size
+            if oversized := _kit_oversize(relative, size, running):
+                return f"SKILL.md declares kit '{kit}' that cannot be shipped: {oversized}"
     return None
 
 
@@ -1919,6 +2197,7 @@ class _Frontmatter:
     sealed_artifact: SealedArtifactDeclaration | None
     required_reads: tuple[RequiredRead, ...]
     kit: str | None
+    subject: SubjectDeclaration | None
 
 
 def _frontmatter_bounds(text: str) -> tuple[int, int] | None:
@@ -1973,13 +2252,17 @@ def _frontmatter_text(text: str, *, fallback_name: str) -> _Frontmatter:
     and is empty when the Skill names none. Its entries are checked for shape here and for
     presence by the caller, which is the one that knows what files the Skill carries.
 
-    ``kit`` names the one directory whose sibling files are the Skill's shipped kit
-    (ADR 0066), and is ``None`` when the Skill ships none. Its shape is checked here and its
-    contents by the caller, which is the one that can list the directory.
+    ``kit`` names the one directory whose tree is the Skill's shipped kit (ADR 0066), and is
+    ``None`` when the Skill ships none. Its shape is checked here and its contents by the
+    caller, which is the one that can list the directory.
+
+    ``subject`` names what the Skill is about, the preparation the runtime does for it when the kit is
+    materialized, and the file that records the outcome (ADR 0107); it is ``None`` when the Skill is
+    about no particular subject.
     """
     bounds = _frontmatter_bounds(text)
     if bounds is None:
-        return _Frontmatter(fallback_name, "", frozenset(), None, None, (), None)
+        return _Frontmatter(fallback_name, "", frozenset(), None, None, (), None, None)
     header = text[4 : bounds[0]]
     try:
         declared = YAML(typ="rt").load(header)
@@ -2012,6 +2295,7 @@ def _frontmatter_text(text: str, *, fallback_name: str) -> _Frontmatter:
         sealed_artifact=sealed_artifact,
         required_reads=_required_reads(declared.get("required_reads")),
         kit=_kit_path(declared.get("kit")),
+        subject=_subject_declaration(declared.get("subject")),
     )
 
 
@@ -2089,7 +2373,7 @@ def _kit_path(declared: object) -> str | None:
     Absent is the ordinary case and means the Skill ships no kit. Present, it is a directory
     inside the Skill, spelled the way the catalog's walk spells paths and bounded like every
     other Skill-relative path here; the caller checks that the directory exists and that its
-    contents are the plain sibling files a kit is.
+    tree is one the kit bounds allow.
     """
     if declared is None:
         return None
@@ -2103,6 +2387,43 @@ def _kit_path(declared: object) -> str | None:
         raise SkillFrontmatterError(f"kit path '{declared}' is not Skill-relative")
     # Normalized, because discovery lists the directory under the walk's own spelling.
     return PurePosixPath(declared).as_posix()
+
+
+def _subject_declaration(declared: object) -> SubjectDeclaration | None:
+    """The one subject declaration a frontmatter names, or None (ADR 0107).
+
+    ``kind`` and ``prepare`` are plain lowercase words: the first labels the record, the second names
+    the preparation a Run is composed with, which the runtime looks up by that name and never imports.
+    ``record`` is the workspace-relative file the outcome is written to, bounded like every other
+    model-visible workspace path.
+    """
+    if declared is None:
+        return None
+    if not isinstance(declared, Mapping):
+        raise SkillFrontmatterError(
+            "'subject' must be a mapping with 'kind', 'prepare' and 'record'"
+        )
+    unknown = sorted(set(declared) - _SUBJECT_KEYS)
+    if unknown:
+        raise SkillFrontmatterError(
+            f"'subject' carries unknown key(s) {unknown}; it states 'kind', 'prepare' and 'record'"
+        )
+    for key in ("kind", "prepare"):
+        word = declared.get(key)
+        if not isinstance(word, str) or _SUBJECT_WORD.fullmatch(word) is None:
+            raise SkillFrontmatterError(
+                f"'subject.{key}' must be one lowercase word (letters, digits and underscores)"
+            )
+    record = declared.get("record")
+    if not isinstance(record, str) or not record.strip() or len(record) > PATH_MAX_CHARS:
+        raise SkillFrontmatterError("'subject.record' must name one workspace-relative file path")
+    if _validate_relative_path(record) is not None:
+        raise SkillFrontmatterError(f"subject record '{record}' is not a workspace-relative path")
+    return SubjectDeclaration(
+        kind=declared["kind"],
+        prepare=declared["prepare"],
+        record=PurePosixPath(record).as_posix(),
+    )
 
 
 def _publishable_paths(declared: object) -> frozenset[str]:
@@ -2371,6 +2692,7 @@ def _discover_root(
             sealed_artifact=frontmatter.sealed_artifact,
             required_reads=frontmatter.required_reads,
             kit=frontmatter.kit,
+            subject=frontmatter.subject,
         )
         served.append(skill)
         held.append(skill)
@@ -2410,9 +2732,12 @@ def _undeliverable_declaration(
                 return f"its required_reads names {path!r}, which the Skill does not carry"
     if frontmatter.kit is not None:
         try:
-            _kit_entry_names(root, frontmatter.kit)
+            _stored_kit_paths(root, frontmatter.kit)
         except ValueError as exc:
             return f"its kit {exc}"
+    if frontmatter.subject is not None and frontmatter.kit is None:
+        # The subject is prepared by the call that lands the kit, so without a kit nothing would.
+        return "its subject is prepared when the kit is materialized, and it declares no kit"
     return None
 
 

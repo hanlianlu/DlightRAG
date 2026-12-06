@@ -47,12 +47,14 @@ assert calls == 0
 """
 
 _SDK_AND_RUNTIME_LOAD_NO_COMPOSITION = """
+import importlib.util
 import dlightrag.adapters.http.client.client
 import dlightrag.engine.runtime
 forbidden = (
     "asyncpg", "fastapi", "lightrag", "PIL", "dlightrag.adapters.postgres",
-    "dlightrag.engine.answer", "dlightrag.adapters.http.rest",
-    "dlightrag.adapters.http.server", "dlightrag.adapters.mcp",
+    "dlightrag.agent_modules", "dlightrag.application.answer", "dlightrag.engine.agent.run",
+    "dlightrag.engine.web_sources", "dlightrag.engine.evidence.citations",
+    "dlightrag.adapters.http.rest", "dlightrag.adapters.http.server", "dlightrag.adapters.mcp",
     "dlightrag.adapters.http.browser",
 )
 loaded = sorted(
@@ -61,6 +63,22 @@ loaded = sorted(
 )
 if loaded:
     raise SystemExit("unexpected eager imports: " + ", ".join(loaded))
+# A path that moved would leave this probe matching nothing: each package named here must exist.
+for prefix in forbidden:
+    if prefix.startswith("dlightrag."):
+        assert importlib.util.find_spec(prefix) is not None, prefix + " no longer exists"
+"""
+
+# The runtime also runs corpus mutations and retrieval, so it stays below the agent harness (ADR 0128).
+_RUNTIME_LOADS_NO_AGENT = """
+import importlib
+import pkgutil
+import dlightrag.engine.runtime as runtime
+for module in pkgutil.iter_modules(runtime.__path__, runtime.__name__ + "."):
+    importlib.import_module(module.name)
+loaded = sorted(name for name in sys.modules
+                if name == "dlightrag.engine.agent" or name.startswith("dlightrag.engine.agent."))
+assert not loaded, loaded
 """
 
 
@@ -77,22 +95,32 @@ assert sessions.PGAgentSessionRepository.__module__ == "dlightrag.adapters.postg
 """
 
 
-def _answer_contract_loads_no_executor(module: str) -> str:
+def _contract_loads_no_executor(module: str, *, absent_package: str | None = None) -> str:
+    """A probe that importing ``module`` loads neither the executor nor the conversion stack.
+
+    ``absent_package``, when given, must not be in ``sys.modules`` at all. Each forbidden module
+    path is also checked to exist, so a module that moves leaves a probe that fails, not one
+    that matches nothing.
+    """
     return f"""
 import importlib
-importlib.import_module("dlightrag.engine.answer.{module}")
-if {module!r} == "execution.connection_binding":
-    assert "dlightrag.engine.answer.resources" not in sys.modules
+import importlib.util
+importlib.import_module({module!r})
+if {absent_package!r}:
+    assert {absent_package!r} not in sys.modules, {absent_package!r}
 forbidden = (
-    "dlightrag.engine.answer.execution.executor",
-    "dlightrag.engine.answer.resources.registry",
-    "dlightrag.engine.answer.resources.converters",
+    "dlightrag.application.answer.execution.executor",
+    "dlightrag.engine.agent.run.resources.registry",
+    "dlightrag.engine.documents.converters",
     "markitdown", "magika", "onnxruntime",
 )
 loaded = sorted(name for name in sys.modules
                 if any(name == prefix or name.startswith(prefix + ".")
                        for prefix in forbidden))
 assert not loaded, loaded
+for prefix in forbidden:
+    if prefix.startswith("dlightrag."):
+        assert importlib.util.find_spec(prefix) is not None, prefix + " no longer exists"
 """
 
 
@@ -107,17 +135,23 @@ assert not loaded, f"the API entry loaded {loaded}"
 _PROBES = {
     "transports-compose-no-application": _TRANSPORTS_COMPOSE_NO_APPLICATION,
     "sdk-and-runtime-load-no-composition": _SDK_AND_RUNTIME_LOAD_NO_COMPOSITION,
+    "runtime-loads-no-agent-kernel": _RUNTIME_LOADS_NO_AGENT,
     "postgres-runtime-then-sessions": _postgres_runtime_and_sessions(
         "dlightrag.adapters.postgres.runtime.run_store"
     ),
     "postgres-sessions-then-runtime": _postgres_runtime_and_sessions(
         "dlightrag.adapters.postgres.answer.session_repository"
     ),
-    "connection-binding-loads-no-executor": _answer_contract_loads_no_executor(
-        "execution.connection_binding"
+    "connection-binding-loads-no-executor": _contract_loads_no_executor(
+        "dlightrag.engine.agent.run.bindings",
+        absent_package="dlightrag.engine.agent.run.resources",
     ),
-    "execution-input-loads-no-executor": _answer_contract_loads_no_executor("execution.input"),
-    "resource-models-load-no-executor": _answer_contract_loads_no_executor("resources.models"),
+    "execution-input-loads-no-executor": _contract_loads_no_executor(
+        "dlightrag.application.answer.execution.input"
+    ),
+    "resource-models-load-no-executor": _contract_loads_no_executor(
+        "dlightrag.engine.agent.run.resources.models"
+    ),
     "api-entry-loads-no-conversion-stack": _API_ENTRY_LOADS_NO_CONVERSION_STACK,
 }
 

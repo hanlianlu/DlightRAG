@@ -9,29 +9,29 @@ import pytest
 
 from dlightrag._compose import _compose
 from dlightrag.adapters.postgres.core._pool import pg_pool
-from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
-from dlightrag.engine.ai.catalog import current_model_catalog_revision
-from dlightrag.engine.ai.fingerprints import model_invocation_fingerprint
-from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS
-from dlightrag.engine.answer.execution.input import (
+from dlightrag.application.answer.execution.input import (
     AnswerRunInput,
     PinnedModelProfile,
     model_reasoning_settings,
     new_resource_identity,
 )
+from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
+from dlightrag.engine.ai.fingerprints import model_invocation_fingerprint
+from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS
+from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION
 from dlightrag.engine.runtime.errors import RunSchemaError
 from dlightrag.engine.runtime.records import Succeeded
 from tests.integration import test_answer_run_coordinator_pg as coordinator_pg
 from tests.integration.test_answer_run_coordinator_pg import _wait_for_status
+from tests.support.model_connections import StaticBindings
+from tests.support.plans import fast_run_plan
 from tests.unit.test_application import _CLOSE_ORDER, _Parts
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 store = coordinator_pg.store
 
 
-@pytest.mark.parametrize(
-    "incompatibility", ["four_pins", "reasoning", "endpoint", "policy", "model_catalog"]
-)
+@pytest.mark.parametrize("incompatibility", ["four_pins", "reasoning", "policy"])
 async def test_incompatible_answer_does_not_block_startup_or_new_run(
     store, test_config, monkeypatch, incompatibility
 ):
@@ -42,12 +42,13 @@ async def test_incompatible_answer_does_not_block_startup_or_new_run(
     executor = components.coordinator._executors["answer"]
     effects = AsyncMock(return_value=Succeeded(result={"answer": "current model result"}))
     executor._execute = effects
+    bindings = StaticBindings()
     pins = tuple(
         PinnedModelProfile(
             role=role,
-            fingerprint=model_invocation_fingerprint(test_config.models.chat.resolve(role)),
+            fingerprint=model_invocation_fingerprint(bindings.options(role)),
             profile=ModelProfile(context_window_tokens=100_000),
-            reasoning_settings=model_reasoning_settings(test_config.models.chat.resolve(role)),
+            reasoning_settings=model_reasoning_settings(bindings.options(role)),
         )
         for role in CHAT_MODEL_SELECTORS
     )
@@ -56,11 +57,12 @@ async def test_incompatible_answer_does_not_block_startup_or_new_run(
         workspaces=("default",),
         pinned_models=pins,
         context_policy_revision=CONTEXT_POLICY_REVISION,
-        model_catalog_revision=current_model_catalog_revision(),
+        evidence_schema_revision=EVIDENCE_SCHEMA_REVISION,
         idempotency_fingerprint="new-request",
         resource_identity=new_resource_identity(),
         agent_session_id=str(uuid7()),
         agent_lane_id="main",
+        fast_run_plan=fast_run_plan(),
     )
     old = replace(current, query="old", idempotency_fingerprint="old-request")
     match incompatibility:
@@ -70,18 +72,8 @@ async def test_incompatible_answer_does_not_block_startup_or_new_run(
             old = replace(
                 old, pinned_models=(*pins[:-1], replace(pins[-1], reasoning_settings=None))
             )
-        case "endpoint":
-            old = replace(
-                old,
-                pinned_models=(
-                    *pins[:-1],
-                    replace(pins[-1], fingerprint=replace(pins[-1].fingerprint, model="obsolete")),
-                ),
-            )
         case "policy":
             old = replace(old, context_policy_revision="obsolete")
-        case "model_catalog":
-            old = replace(old, model_catalog_revision="obsolete")
     creation = await store.create_run(owner_id="owner-alpha", prepared_input=old.as_request())
     parts = _Parts()
     application = parts.application(test_config)

@@ -62,7 +62,7 @@ async def test_response_family_uses_response_reasoning_shape_in_completion_reque
     model = CompletionModel(
         ModelSettings(
             provider="openai",
-            model="deepseek-reasoner",
+            model="deepseek-flash",
             api_family="response",
             reasoning="high",
             model_kwargs={"top_p": 0.9},

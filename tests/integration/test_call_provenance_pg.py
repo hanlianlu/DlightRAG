@@ -20,8 +20,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import AsyncMock
 
 import asyncpg
@@ -37,12 +36,14 @@ from dlightrag.adapters.postgres.web.web_conversations import PGWebConversationS
 from dlightrag.application.access.principal import (
     owner_id_from_user,
 )
+from dlightrag.application.answer.fast.composer import FastComposer
+from dlightrag.application.answer.fast.effects import FastAnswer
+from dlightrag.application.answer.research.context import ContextAssembler
 from dlightrag.application.config.loading import set_config
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.web_conversations.service import WebConversationService
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
-)
+from dlightrag.engine.agent.run.children.subagents import SubagentHost
+from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
 from dlightrag.engine.agent.session.entries import AssistantMessageEntry
 from dlightrag.engine.agent.session.ids import SessionId
 from dlightrag.engine.agent.session.plan import AgentRunPlan
@@ -51,11 +52,8 @@ from dlightrag.engine.ai.completion import CompletionModel
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.reasoning import best_effort_reasoning_profile
 from dlightrag.engine.ai.scheduler import ModelScheduler
-from dlightrag.engine.ai.settings import EmbeddingSettings, ModelRoleSettings, ModelSettings
+from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
-from dlightrag.engine.answer.orchestration.orchestrator import AnswerOrchestrator
-from dlightrag.engine.answer.synthesizer import AnswerSynthesizer
-from dlightrag.engine.answer.tools.subagents import SubagentHost
 from dlightrag.engine.rag.retrieval.results import (
     RetrievalResult,
 )
@@ -75,7 +73,9 @@ from tests.support.model_provider import (
     tool_model_over,
     untimed,
 )
+from tests.support.modules import PORTLESS_MODULES, RESEARCH_ACCEPTED, corpus_hosts
 from tests.support.pg import PG_CONN_KWARGS, drop_database, notification_hub, skip_without_postgres
+from tests.support.plans import fast_run_plan
 from tests.unit.conftest import answer_image_policy, answer_model_profile
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -339,15 +339,6 @@ def _plan_digest_of(row: dict[str, Any]) -> str:
 def _web_config(tmp_path: Path) -> DlightragConfig:
     return DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
         deployment={"working_dir": str(tmp_path / "dlightrag_storage")},
-        models={
-            "chat": ModelRoleSettings(default=ModelSettings(model="gpt-5.4-mini", api_key="test")),
-            "embedding": EmbeddingSettings(
-                provider="voyage",
-                model="voyage-multimodal-3.5",
-                api_key="test",
-                startup_probe=False,
-            ),
-        },
     )
 
 
@@ -387,16 +378,16 @@ async def finished(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncIter
                 raise ValueError(f"unexpected child role {role!r}")
             return extract_model, extract_model.stream_text, _PROFILE
 
-        orchestrator = AnswerOrchestrator(
-            synthesizer=cast(AnswerSynthesizer, SimpleNamespace()),
-            retrieve_knowledge_base=_retrieve,
+        orchestrator = RunOrchestrator(
+            modules=PORTLESS_MODULES,
+            accepted=RESEARCH_ACCEPTED,
+            hosts=corpus_hosts(_retrieve),
+            context_factory=ContextAssembler,
             model_func=query_model,
             stream_model_func=query_model.stream_text,
             model_profile=_PROFILE,
             telemetry=NOOP_TELEMETRY,
-            resolved_mode="research",
             subagent_host=SubagentHost(),
-            search_toolchain=SearchToolchain(),
             child_model_resolver=resolve_child,
         )
         plan = AgentRunPlan.from_tools(
@@ -711,7 +702,7 @@ async def test_steps_written_before_the_call_existed_are_read_everywhere_and_con
 
 
 class _Clock:
-    """``datetime`` as the synthesizer reads it, standing still at one moment."""
+    """``datetime`` as the Fast composer reads it, standing still at one moment."""
 
     def __init__(self, moment: datetime.datetime) -> None:
         self._moment = moment
@@ -728,30 +719,32 @@ async def _fast_run(
     settings: ModelSettings,
     clock: datetime.datetime,
 ) -> tuple[str, str]:
-    """One Fast Run to its end over a real synthesizer and ``CompletionModel``."""
+    """One Fast Run to its end over a real composer and ``CompletionModel``."""
     monkeypatch.setattr(
         "dlightrag.engine.ai.providers.get_provider", lambda *_args, **_kwargs: provider
     )
-    monkeypatch.setattr("dlightrag.engine.answer.synthesizer.datetime", _Clock(clock))
+    monkeypatch.setattr("dlightrag.application.answer.fast.composer.datetime", _Clock(clock))
     model = CompletionModel(
         settings, scheduler=ModelScheduler(max_concurrency=2), telemetry=NOOP_TELEMETRY
     )
-    orchestrator = AnswerOrchestrator(
-        synthesizer=AnswerSynthesizer(
-            image_policy=answer_image_policy(),
-            model_profile=answer_model_profile(),
-            model_func=model,
-        ),
-        retrieve_knowledge_base=_retrieve,
-        model_profile=answer_model_profile(),
-        telemetry=NOOP_TELEMETRY,
-        resolved_mode="fast",
-        search_toolchain=SearchToolchain(),
+    profile = answer_model_profile()
+
+    async def retrieve(query: str, _history: Any) -> RetrievalResult:
+        return await _retrieve(query)
+
+    fast = FastAnswer(
+        composer=FastComposer(image_policy=answer_image_policy(), model_profile=profile),
+        complete=model,
+        retrieve=retrieve,
+        targets=(),
+        model_profile=profile,
+        query_images=None,
+        image_budget=None,
     )
     session_id = str(uuid.uuid7())
     request = _answer_run_request(mode="fast")
     request["agent_session_id"] = session_id
-    application, coordinator = _answer_runtime(db.store, orchestrator=orchestrator)
+    application, coordinator = _answer_runtime(db.store, fast=fast)
     creation = await db.store.create_run(owner_id=_OWNER, request=request)
     try:
         await coordinator.start()
@@ -784,13 +777,14 @@ async def test_a_fast_answer_states_the_call_that_wrote_it(monkeypatch: pytest.M
 
     [request] = provider.requests
     assert request.max_tokens is not None
-    # No plan: a Fast answer runs no Agent Operation. No tools either, so `tools` digests the
-    # empty list and no tool choice is stated. It answers on the query role.
+    # The Run's Fast plan states it. It has no tools, so `tools` digests the empty list and no
+    # tool choice is stated. It answers on the query role.
     assert untimed(turn["call"]) == expected_call(
         request,
         role="query",
         endpoint=_QUERY_ENDPOINT,
-        plan_digest=None,
+        plan_digest=fast_run_plan().digest,
+        answer_shape="fast",
         reasoning=None,
         served_model="fast-model-3",
         options={"top_p": 0.9, "api_key": "[redacted]"},
@@ -848,17 +842,17 @@ async def test_a_reclaimed_run_records_the_temperature_it_was_reclaimed_under(
             await asyncio.Event().wait()
         return _turn("", _SEARCH)
 
-    def orchestrator_for(model: Any) -> AnswerOrchestrator:
-        return AnswerOrchestrator(
-            synthesizer=cast(AnswerSynthesizer, SimpleNamespace()),
-            retrieve_knowledge_base=_retrieve,
+    def orchestrator_for(model: Any) -> RunOrchestrator:
+        return RunOrchestrator(
+            modules=PORTLESS_MODULES,
+            accepted=RESEARCH_ACCEPTED,
+            hosts=corpus_hosts(_retrieve),
+            context_factory=ContextAssembler,
             model_func=model,
             stream_model_func=model.stream_text,
             model_profile=_PROFILE,
             telemetry=NOOP_TELEMETRY,
-            resolved_mode="research",
             subagent_host=SubagentHost(),
-            search_toolchain=SearchToolchain(),
         )
 
     async with scratch_deployment() as db:

@@ -26,7 +26,6 @@ from dlightrag.engine.runtime.agentspace import AgentspaceHeadCommit
 from dlightrag.engine.runtime.contracts import RunKind, RunLane, RunPhase
 from dlightrag.engine.runtime.errors import RunExecutionError
 from dlightrag.engine.runtime.records import (
-    AlreadyCommittedTerminal,
     ClaimedRun,
     Deferred,
     DeletedRun,
@@ -903,19 +902,6 @@ class RunCoordinator:
                     checkpoint=outcome.checkpoint,
                 )
                 self._wake.set()
-            elif isinstance(outcome, AlreadyCommittedTerminal):
-                # The executor owns that atomic terminal; it must not leave a
-                # local timer behind after handing control back.
-                await session.aclose()
-                self._broker.notify(session.owner_id, session.run_id)
-                self._wake.set()
-                terminal_status = outcome.terminal.status
-                if outcome.terminal.committed and terminal_status in {
-                    "succeeded",
-                    "failed",
-                    "cancelled",
-                }:
-                    self._settled(session, terminal_status)  # type: ignore[arg-type]
             else:
                 assert_never(outcome)
         except asyncio.CancelledError:

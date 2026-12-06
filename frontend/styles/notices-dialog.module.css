@@ -1,0 +1,162 @@
+/* Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0 */
+
+/* The Notices inbox dialog: tabs for Open and Resolved, an optional severity filter, a bordered
+ * list card of notice rows with semantic unread dots and tone tags, target hand-off actions,
+ * per-row Mark read, Done on reader-resolved rows, and a separated device push strip. Uses the
+ * shared confirm-dialog shell and design-system primitives throughout. */
+
+@layer features {
+  .dialog {
+    max-height: min(46rem, calc(100dvh - 2 * var(--space-layout)));
+    max-width: none;
+    overflow: hidden;
+    padding: 0;
+    width: min(40rem, calc(100vw - 2 * var(--space-component)));
+  }
+
+  .dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .frame {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .header {
+    align-items: center;
+    display: flex;
+    gap: var(--space-tight);
+    justify-content: space-between;
+    padding: var(--space-section) var(--space-section) var(--space-tight);
+  }
+
+  .headerActions {
+    align-items: center;
+    display: flex;
+    flex: none;
+    gap: var(--space-component);
+  }
+
+  .title {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .tabsWrap {
+    padding: 0 var(--space-section) var(--space-tight);
+  }
+
+  .filterChips {
+    margin: 0;
+  }
+
+  .body {
+    align-content: start;
+    display: grid;
+    flex: 1;
+    gap: var(--space-related);
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: var(--space-tight) var(--space-section);
+  }
+
+  .row {
+    align-items: flex-start;
+    cursor: default;
+    display: grid;
+    gap: var(--space-inline);
+    padding-block: var(--space-component);
+    padding-inline: var(--space-component);
+  }
+
+  .row[data-focused='true'] {
+    background: var(--color-selected-row);
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: -2px;
+  }
+
+  .rowHead {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-tight);
+    justify-content: space-between;
+  }
+
+  .rowTitleGroup {
+    align-items: center;
+    display: flex;
+    flex: 1;
+    gap: var(--space-tight);
+    min-width: 0;
+  }
+
+  .rowTitle {
+    color: var(--color-text-primary);
+    font-size: var(--font-size-detail);
+    font-weight: 400;
+    line-height: var(--line-height-control);
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .row[data-unread='true'] .rowTitle {
+    font-weight: 600;
+  }
+
+  .meta {
+    align-items: center;
+    color: var(--color-text-muted);
+    display: flex;
+    flex-wrap: wrap;
+    font-size: var(--font-size-caption);
+    gap: var(--space-tight);
+  }
+
+  .rowBody {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .rowActions {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-component);
+    margin-block-start: var(--space-inline);
+  }
+
+  .doneBtn {
+    margin-inline-start: auto;
+  }
+
+  .loadMore {
+    justify-self: start;
+  }
+
+  .pushStrip {
+    align-items: center;
+    border-block-start: 1px solid var(--color-divider);
+    display: flex;
+    gap: var(--space-component);
+    justify-content: space-between;
+    padding: var(--space-component) var(--space-section) 0;
+  }
+
+  .pushLabel {
+    color: var(--color-text-secondary);
+    font-size: var(--font-size-detail);
+  }
+
+  .actions {
+    align-items: center;
+    justify-content: flex-end;
+    margin: 0;
+    padding: var(--space-component) var(--space-section) var(--space-section);
+  }
+}

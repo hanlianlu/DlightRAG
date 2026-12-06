@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Integration tests for run-linked Web conversations on PostgreSQL 18.
+"""Integration tests for run-linked Web conversations on PostgreSQL.
 
 Exercises the real contract against a live database: the baseline schema and its
 foreign keys, the single transaction that creates a run, its uploaded bytes, and
@@ -33,6 +33,8 @@ from dlightrag.adapters.postgres.web.web_conversations import (
     PGWebConversationStore,
 )
 from dlightrag.application.access.principal import UserContext
+from dlightrag.application.answer.feedback import Judgement
+from dlightrag.application.answer.records.envelope import accepted_input_envelope
 from dlightrag.application.schedules.cadence import Cadence, CronExpression
 from dlightrag.application.schedules.model import Schedule, Target
 from dlightrag.application.web_conversations.models import (
@@ -43,8 +45,6 @@ from dlightrag.application.web_conversations.models import (
     ConversationSubmissionConflict,
     LinkedTurn,
 )
-from dlightrag.engine.answer.feedback import Judgement
-from dlightrag.engine.answer.runs.envelope import accepted_input_envelope
 from dlightrag.engine.runtime.records import (
     IdempotencyKeyConflict,
     PendingArtifact,

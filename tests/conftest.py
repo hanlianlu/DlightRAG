@@ -20,18 +20,13 @@ import pytest
 from dlightrag.adapters.postgres.runtime.run_store import (
     PGRunStore,
 )
+from dlightrag.application.answer.records.envelope import accepted_input_envelope
+from dlightrag.application.answer.records.routing import RoutingAcceptance
 from dlightrag.application.config import loading as config_loading
 from dlightrag.application.config import sections as config_sections
 from dlightrag.application.config.loading import set_config
 from dlightrag.application.config.sections import DlightragConfig
-from dlightrag.engine.ai.settings import (
-    EmbeddingSettings,
-    ModelRoleSettings,
-    ModelSettings,
-)
-from dlightrag.engine.answer.execution.connection_binding import RunConnectionBinding
-from dlightrag.engine.answer.runs.envelope import accepted_input_envelope
-from dlightrag.engine.answer.runs.routing import RoutingAcceptance
+from dlightrag.engine.agent.run.bindings import RunConnectionBinding
 from dlightrag.engine.runtime.policy import DEFAULT_RUN_RETENTION_SECONDS
 from dlightrag.engine.runtime.records import (
     PendingArtifact,
@@ -230,7 +225,7 @@ def _answer_envelope(
 # The operator's .env, config.yaml, shell settings, and home are deployment inputs,
 # not product contracts: a test that reads them asserts whatever this checkout is
 # tuned to. Tests that mean to exercise a YAML config or an environment set their
-# own. The suite gates (RUN_E2E_PG18, RUN_LOAD_RUNTIME, E2E_*) live outside the
+# own. The suite gates (RUN_E2E_PG, RUN_LOAD_RUNTIME, E2E_*) live outside the
 # DLIGHTRAG_ namespace, so hiding every DLIGHTRAG_* name leaves them visible.
 # The config.yaml files present when the run starts: this checkout's and the
 # invocation directory's.
@@ -240,6 +235,15 @@ _STARTUP_CONFIG_YAMLS = frozenset(
 )
 # Bound before the isolation patches the name, otherwise the wrapper recurses.
 _FIND_YAML_CONFIG = config_sections._find_yaml_config
+# The one DLIGHTRAG_ name the suite itself reads, taken before every such name is hidden: the
+# product's config loader refuses a DLIGHTRAG_ name it does not know, so it cannot stay visible.
+_UPDATE_GOLDENS = bool(os.environ.get("DLIGHTRAG_UPDATE_GOLDENS"))
+
+
+@pytest.fixture
+def update_goldens() -> bool:
+    """Whether this run re-records the Answer goldens: ``DLIGHTRAG_UPDATE_GOLDENS=1``."""
+    return _UPDATE_GOLDENS
 
 
 def _yaml_config_ignoring_startup_files() -> Path | None:
@@ -321,21 +325,6 @@ def test_config(tmp_working_dir: Path) -> DlightragConfig:
     cfg = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
         # type: ignore[call-arg]
         deployment={"working_dir": str(tmp_working_dir)},
-        models={
-            "chat": ModelRoleSettings(
-                default=ModelSettings(
-                    model="z-ai/glm-5.3-flash",
-                    base_url="https://openrouter.ai/api/v1",
-                    api_key="test-key-for-unit-tests",
-                )
-            ),
-            "embedding": EmbeddingSettings(
-                provider="voyage",
-                model="voyage-multimodal-3.5",
-                api_key="test-key-for-unit-tests",
-                startup_probe=False,
-            ),
-        },
     )
     set_config(cfg)
     return cfg

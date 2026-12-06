@@ -13,8 +13,8 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from typing import Protocol
 
-from dlightrag.application.answer_runs.service import RunResourceDescriptor
-from dlightrag.engine.answer.agent_browser.live import (
+from dlightrag.application.answer.service.contracts import RunResourceDescriptor
+from dlightrag.engine.agent.run.agent_browser.live import (
     LiveControlState,
     LiveInput,
     LiveSeat,
@@ -89,7 +89,7 @@ class LiveSessions(Protocol):
 class RunAttachmentReader(Protocol):
     """A Run's durable attachments, read whole by the name the tool that stored one gave it."""
 
-    async def latest_run_attachment(
+    async def latest_attachment(
         self, *, owner_id: str, run_id: str, safe_name: str
     ) -> tuple[RunResourceDescriptor, bytes] | None: ...
 

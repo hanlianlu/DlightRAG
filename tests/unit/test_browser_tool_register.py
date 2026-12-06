@@ -20,16 +20,20 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
+from dlightrag.agent_modules.agent_browser.tools import (
+    BrowserToolHost,
+    browser_tool,
+)
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.settings.projections import agent_browser_settings
-from dlightrag.engine.answer.agent_browser.accounts import (
+from dlightrag.engine.agent.run.agent_browser.accounts import (
     ACCOUNT_LABEL,
     PASSWORD_LENGTH,
     PASSWORD_MIN_LENGTH,
     AgentAccountsBinding,
     RunAgentAccounts,
 )
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     BrowserHolder,
     CredentialFill,
     CredentialForm,
@@ -37,14 +41,10 @@ from dlightrag.engine.answer.agent_browser.contracts import (
     PageState,
     SessionState,
 )
-from dlightrag.engine.answer.agent_browser.run import (
+from dlightrag.engine.agent.run.agent_browser.run import (
     RunAgentBrowser,
 )
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.tools.browser import (
-    BrowserToolHost,
-    browser_tool,
-)
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.credential_cipher import CredentialCipher
 from tests.support.agent_browser import (
     FakeLease,

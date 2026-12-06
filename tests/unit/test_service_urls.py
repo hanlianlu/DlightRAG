@@ -17,31 +17,9 @@ def _nested(path: str, value: object) -> dict[str, Any]:
     return {head: _nested(rest, value) if rest else value}
 
 
-_CATALOGUE_ENTRY = {
-    "provider": "openai",
-    "model": "m",
-    "base_url": _URL,
-    "profile": {
-        "context_window_tokens": 1000,
-        "max_input_tokens": None,
-        "max_output_tokens": None,
-        "supports_images": False,
-        "reasoning": None,
-    },
-}
-
 #: Every URL setting DlightRAG calls, verifies against, or publishes, with the
-#: location the startup error names. The default chat model is merged over the
-#: shipped default before validation, so its errors name ``models.chat``.
+#: location the startup error names.
 _SERVICE_URLS = [
-    ("models.chat.base_url", _nested("models.chat.default.base_url", _URL)),
-    (
-        "models.chat.roles.query.base_url",
-        _nested("models.chat.roles.query", {"model": "m", "base_url": _URL}),
-    ),
-    ("models.catalogue.0.base_url", {"models": {"catalogue": [_CATALOGUE_ENTRY]}}),
-    ("models.embedding.base_url", _nested("models.embedding.base_url", _URL)),
-    ("models.rerank.base_url", _nested("models.rerank.base_url", _URL)),
     *(
         (path, _nested(path, _URL))
         for path in (

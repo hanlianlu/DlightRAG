@@ -8,13 +8,13 @@ import math
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from PIL import Image
 
 from dlightrag.engine.ai.concurrency import bounded_map
-from dlightrag.engine.ai.embedding import MultimodalEmbedder
 from dlightrag.engine.ai.media import flatten_image_to_rgb
+from dlightrag.engine.ai.providers.embed_base import EmbeddingContext
 from dlightrag.engine.ai.telemetry import safe_log_text
 from dlightrag.engine.dependencies import ProviderUnavailableError, classify_transient_dependency
 from dlightrag.engine.rag.workspace.settings import RagSettings
@@ -33,6 +33,21 @@ _IMAGE_OPEN_CLEANUP_TIMEOUT_SECONDS = 0.1
 # Decoded images are uncompressed, so cap their parallel memory footprint below provider capacity.
 _MAX_IMAGE_DECODE_CONCURRENCY = 4
 _DOCUMENT_EMBEDDING_BATCH_SIZE = 8
+
+
+class DocumentEmbedderSource(Protocol):
+    """What document embedding needs of the embedding model it borrows."""
+
+    @property
+    def dim(self) -> int: ...
+
+    async def embed_texts(
+        self, texts: list[str], *, context: EmbeddingContext = "document"
+    ) -> list[list[float]]: ...
+
+    async def embed_index_fused(
+        self, items: list[tuple[str, Image.Image]]
+    ) -> list[list[float]]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +87,7 @@ class RobustDocumentEmbedder:
     def __init__(
         self,
         *,
-        embedder: MultimodalEmbedder,
+        embedder: DocumentEmbedderSource,
         image_enabled: bool,
         dimension: int,
         min_image_pixel: int,
@@ -388,7 +403,7 @@ def _close_images(images: list[Image.Image]) -> None:
 
 def build_document_embedder(
     settings: RagSettings,
-    embedder: MultimodalEmbedder,
+    embedder: DocumentEmbedderSource,
     *,
     image_enabled: bool,
 ) -> RobustDocumentEmbedder:
@@ -396,7 +411,7 @@ def build_document_embedder(
     return RobustDocumentEmbedder(
         embedder=embedder,
         image_enabled=image_enabled,
-        dimension=settings.embedding.dim,
+        dimension=embedder.dim,
         min_image_pixel=settings.parser_min_image_pixel,
         batch_size=_DOCUMENT_EMBEDDING_BATCH_SIZE,
         max_concurrency=settings.embedding_func_max_async,
@@ -467,6 +482,7 @@ def _close_image_task_result(task: asyncio.Task[Image.Image | None | BaseExcepti
 
 
 __all__ = [
+    "DocumentEmbedderSource",
     "DocumentEmbeddingFallbackReason",
     "DocumentEmbeddingInput",
     "DocumentEmbeddingTrace",

@@ -3,8 +3,7 @@
 
 import pytest
 
-from dlightrag.engine.answer.markdown import answer_markdown
-from dlightrag.engine.answer.reference import (
+from dlightrag.engine.evidence.citations.reference import (
     Reference,
     classify_target,
     html_references,
@@ -12,6 +11,7 @@ from dlightrag.engine.answer.reference import (
     markdown_references,
     resolve_artifact_target,
 )
+from dlightrag.engine.evidence.citations.syntax import citation_markdown
 
 
 def test_markdown_references_preserve_order_labels_and_reference_style_targets() -> None:
@@ -62,7 +62,7 @@ def test_linked_images_are_real_but_image_alt_does_not_create_links() -> None:
         Reference("artifact:image.png", "alt [child](artifact:child.md)", True),
     )
     children = next(
-        block.children for block in answer_markdown().parse(text) if block.type == "inline"
+        block.children for block in citation_markdown().parse(text) if block.type == "inline"
     )
     assert children is not None
     outer, nested, standalone = inline_references(children)
@@ -73,7 +73,9 @@ def test_linked_images_are_real_but_image_alt_does_not_create_links() -> None:
 
 
 def test_inline_ranges_cover_whole_occurrence_without_consuming_other_tokens() -> None:
-    blocks = answer_markdown().parse("**before [open](artifact:report.md) after** ![x](evidence:x)")
+    blocks = citation_markdown().parse(
+        "**before [open](artifact:report.md) after** ![x](evidence:x)"
+    )
     children = next(block.children for block in blocks if block.type == "inline")
     assert children is not None
     references = tuple(inline_references(children))

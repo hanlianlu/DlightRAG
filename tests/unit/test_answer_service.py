@@ -4,6 +4,7 @@
 import asyncio
 import contextlib
 import datetime
+import json
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from typing import Any
@@ -11,18 +12,35 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import pytest
 
-from dlightrag.application.answer_runs.child_roster import (
+from dlightrag.agent_modules.schedules.tools import SCHEDULE_TOOL_NAMES, SCHEDULE_TOOLS_PIN
+from dlightrag.application.answer.capabilities import AnswerCapabilities, RequestModelContext
+from dlightrag.application.answer.errors import (
+    UNSUPPORTED_ATTACHMENT_TYPE,
+    CurrentImagePayloadError,
+    UnsupportedAnswerModeError,
+    UnsupportedAttachmentTypeError,
+    UnsupportedResourceCapabilityError,
+)
+from dlightrag.application.answer.execution.input import AnswerRunInput, AnswerRunRequest
+from dlightrag.application.answer.feedback import AnswerFeedback
+from dlightrag.application.answer.image_capability import AnswerImageCapability
+from dlightrag.application.answer.records.routing import decide_resolved_mode
+from dlightrag.application.answer.resources.resolver import (
+    AnswerResourceResolver,
+    AnswerResourceSettings,
+)
+from dlightrag.application.answer.service import Answers, build_answers
+from dlightrag.application.answer.service.contracts import (
+    AnswerHistoryResource,
+    AnswerRequest,
+    AnswerRequestError,
+)
+from dlightrag.application.answer.views.child_roster import (
     ChildRosterCursor,
     ChildRosterPageRequest,
     ChildRosterRowPage,
 )
-from dlightrag.application.answer_runs.service import (
-    AnswerHistoryResource,
-    AnswerRequest,
-    AnswerRequestError,
-    AnswerService,
-)
-from dlightrag.application.answer_runs.timeline import RunTimelinePosition
+from dlightrag.application.answer.views.timeline import RunTimelinePosition
 from dlightrag.application.policies.service import (
     RuntimePolicies,
 )
@@ -34,32 +52,14 @@ from dlightrag.application.runs import (
 from dlightrag.application.runs import (
     RunEvent as ApplicationRunEvent,
 )
+from dlightrag.engine.agent.run.bindings import RunConnectionBinding
+from dlightrag.engine.agent.run.errors import RunInputOverflowError
+from dlightrag.engine.agent.run.resources.models import ResourceInput
 from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER, ProtectedTextIndex
+from dlightrag.engine.ai.bindings import NoModelConfiguredError
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
-from dlightrag.engine.ai.catalog import MODEL_CATALOG_REVISION
-from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
 from dlightrag.engine.ai.reasoning import ReasoningLevels, ReasoningProfile
 from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS, ChatModelSelector, ModelSettings
-from dlightrag.engine.answer.capabilities import AnswerCapabilities, RequestModelContext
-from dlightrag.engine.answer.errors import (
-    UNSUPPORTED_ATTACHMENT_TYPE,
-    AnswerInputOverflowError,
-    CurrentImagePayloadError,
-    UnsupportedAnswerModeError,
-    UnsupportedAttachmentTypeError,
-    UnsupportedResourceCapabilityError,
-)
-from dlightrag.engine.answer.execution.connection_binding import RunConnectionBinding
-from dlightrag.engine.answer.execution.input import AnswerRunInput, AnswerRunRequest
-from dlightrag.engine.answer.execution.resources import (
-    AnswerResourceResolver,
-    AnswerResourceSettings,
-)
-from dlightrag.engine.answer.feedback import AnswerFeedback
-from dlightrag.engine.answer.image_capability import AnswerImageCapability
-from dlightrag.engine.answer.resources.models import ResourceInput
-from dlightrag.engine.answer.runs.routing import decide_resolved_mode
-from dlightrag.engine.answer.tools.schedules import SCHEDULE_TOOL_NAMES, SCHEDULE_TOOLS_PIN
 from dlightrag.engine.runtime.records import (
     CancellationOutcome,
     PendingArtifact,
@@ -76,6 +76,8 @@ from dlightrag.engine.runtime.records import (
 from tests.support.agent_browser import never_registers
 from tests.support.callers import ANONYMOUS as _ANON
 from tests.support.callers import signed_in
+from tests.support.model_connections import StaticBindings, StaticBindingsSource, static_source
+from tests.support.modules import door_modules
 from tests.support.policy_store import InMemoryPolicyStore
 from tests.unit.conftest import answer_image_policy
 
@@ -614,17 +616,17 @@ class _Capabilities:
     def __init__(self) -> None:
         self.vlm_refreshes = 0
 
-    async def refresh_vlm(self) -> AnswerCapabilities:
+    async def refresh_vlm(self, bindings: Any) -> AnswerCapabilities:
         self.vlm_refreshes += 1
         return AnswerCapabilities(answer=None, vlm_status="unknown")
 
-    def current_profiles(self) -> dict[ChatModelSelector, ModelProfile]:
+    def current_profiles(self, bindings: Any) -> dict[ChatModelSelector, ModelProfile]:
         return {role: _PROFILE for role in CHAT_MODEL_SELECTORS}
 
     def request_model_context(
-        self, pinned: Mapping[ChatModelSelector, ModelProfile] | None, /
+        self, bindings: Any, pinned: Mapping[ChatModelSelector, ModelProfile] | None, /
     ) -> RequestModelContext:
-        profiles = pinned or self.current_profiles()
+        profiles = pinned or self.current_profiles(bindings)
         return RequestModelContext(
             extract=profiles["extract"],
             query=profiles["query"],
@@ -636,7 +638,7 @@ class _Capabilities:
         return MagicMock()
 
     async def confirmed_live_answer_context(
-        self, models: RequestModelContext, /
+        self, bindings: Any, models: RequestModelContext, /
     ) -> tuple[RequestModelContext, Any]:
         return models, None
 
@@ -654,15 +656,15 @@ class _TextOnlyQueryCapabilities(_Capabilities):
             failure_kind=None,
         )
 
-    async def refresh_answer(self) -> AnswerCapabilities:
+    async def refresh_answer(self, bindings: Any) -> AnswerCapabilities:
         return AnswerCapabilities(answer=self._answer, vlm_status="supported")
 
-    async def refresh_vlm(self) -> AnswerCapabilities:
+    async def refresh_vlm(self, bindings: Any) -> AnswerCapabilities:
         self.vlm_refreshes += 1
         return AnswerCapabilities(answer=self._answer, vlm_status="supported")
 
-    def current_profiles(self) -> dict[ChatModelSelector, ModelProfile]:
-        profiles = super().current_profiles()
+    def current_profiles(self, bindings: Any) -> dict[ChatModelSelector, ModelProfile]:
+        profiles = super().current_profiles(bindings)
         profiles["query"] = ModelProfile(
             context_window_tokens=_PROFILE.context_window_tokens,
             max_input_tokens=_PROFILE.max_input_tokens,
@@ -686,7 +688,7 @@ class _TextOnlyQueryCapabilities(_Capabilities):
         )
 
     async def confirmed_live_answer_context(
-        self, models: RequestModelContext, /
+        self, bindings: Any, models: RequestModelContext, /
     ) -> tuple[RequestModelContext, AnswerImageCapability]:
         return models, self._answer
 
@@ -694,7 +696,7 @@ class _TextOnlyQueryCapabilities(_Capabilities):
 class _SmallProfileCapabilities(_Capabilities):
     """A profile whose physical input cannot preserve Fast's full 40K reserve."""
 
-    def current_profiles(self) -> dict[ChatModelSelector, ModelProfile]:
+    def current_profiles(self, bindings: Any) -> dict[ChatModelSelector, ModelProfile]:
         profile = ModelProfile(context_window_tokens=30_000)
         return {role: profile for role in CHAT_MODEL_SELECTORS}
 
@@ -702,7 +704,7 @@ class _SmallProfileCapabilities(_Capabilities):
 class _FastMemoryBoundaryCapabilities(_Capabilities):
     """A profile with exactly 100 tokens before Fast's full dynamic reserve."""
 
-    def current_profiles(self) -> dict[ChatModelSelector, ModelProfile]:
+    def current_profiles(self, bindings: Any) -> dict[ChatModelSelector, ModelProfile]:
         profile = ModelProfile(context_window_tokens=57_508)
         return {role: profile for role in CHAT_MODEL_SELECTORS}
 
@@ -726,7 +728,7 @@ class _Resources:
         self.identities: list[str | None] = []
 
     async def pin_current_image_links(
-        self, request: AnswerRunRequest, attachment_bytes: Sequence[bytes], /
+        self, bindings: Any, request: AnswerRunRequest, attachment_bytes: Sequence[bytes], /
     ) -> tuple[AnswerRunRequest, list[bytes]]:
         self.calls.append("pin_current_image_links")
         return request, list(attachment_bytes)
@@ -736,12 +738,13 @@ class _Resources:
         resources: list[ResourceInput] | None,
         /,
         *,
+        bindings: Any,
         models: RequestModelContext,
         confirm_image_context: Any,
-        resolved_mode: str = "fast",
+        holds_tools: bool = False,
         resource_identity: str | None = None,
     ) -> Any:
-        del resources, confirm_image_context, resolved_mode
+        del resources, bindings, confirm_image_context, holds_tools
         self.calls.append("resolve")
         self.identities.append(resource_identity)
         return MagicMock(
@@ -766,8 +769,8 @@ class _Retrieval:
         self.calls = calls if calls is not None else []
         self.warmed: list[list[str]] = []
 
-    def planner_for(self, model_profile: ModelProfile | None = None) -> Any:
-        del model_profile
+    def planner_for(self, bindings: Any, model_profile: ModelProfile | None = None) -> Any:
+        del bindings, model_profile
         return _planner()
 
     def warm(self, workspaces: Sequence[str]) -> None:
@@ -784,18 +787,9 @@ class _CapabilityView:
         self._snapshot = snapshot
         self.reads = 0
 
-    async def read(self) -> AnswerCapabilities:
+    async def read(self, bindings: Any) -> AnswerCapabilities:
         self.reads += 1
         return self._snapshot
-
-
-def _fingerprint(role: ChatModelSelector) -> ModelInvocationFingerprint:
-    return ModelInvocationFingerprint(
-        provider="test",
-        model=f"model-{role}",
-        endpoint_fingerprint=None,
-        api_family="chat_completion",
-    )
 
 
 def _service(
@@ -808,35 +802,36 @@ def _service(
     resources: Any = None,
     memory_capability: Any = None,
     agent_may_register: Any = never_registers,
-    research_tool_declarations: Any = None,
+    modules: Any = None,
     record_caller: Any = None,
     bind_research: Any = None,
     models: Any = None,
     policies: RuntimePolicies | None = None,
     protected_skill_documents: frozenset[tuple[str, str]] = frozenset(),
     protected_text: Callable[[str], str] | None = None,
-) -> AnswerService:
+    bindings: Any = None,
+) -> Answers:
     selected_store = store or _Store()
-    return AnswerService(
+    policies = policies or RuntimePolicies(store=InMemoryPolicyStore())
+    return build_answers(
         store=selected_store,
         blob_store=selected_store,
         coordinator=coordinator or _Coordinator(),
         retrieval=retrieval or _Retrieval(),
         capabilities=capabilities or _Capabilities(),
         capability_view=capability_view or _CapabilityView(AnswerCapabilities(None, "unknown")),
-        models=models
-        or MagicMock(
-            query_image_describer=MagicMock(return_value=MagicMock()),
-            model_settings=MagicMock(return_value=ModelSettings(model="test")),
-        ),
+        models=models or MagicMock(query_image_describer=MagicMock(return_value=MagicMock())),
         resources=resources or _Resources(),
-        model_invocation_fingerprint_for_role=_fingerprint,
-        memory_capability=memory_capability,
-        agent_may_register=agent_may_register,
-        policies=policies or RuntimePolicies(store=InMemoryPolicyStore()),
-        research_tool_declarations=research_tool_declarations,
-        record_caller=record_caller,
-        bind_research=bind_research,
+        bindings=bindings or static_source(),
+        policies=policies,
+        modules=modules
+        or door_modules(
+            policies=policies,
+            memory_capability=memory_capability,
+            agent_may_register=agent_may_register,
+            record_caller=record_caller,
+            bind_research=bind_research,
+        ),
         child_roster_cursor_secret=b"answer-service-child-roster-test",
         protected_skill_documents=lambda: protected_skill_documents,
         protected_text=protected_text,
@@ -856,7 +851,7 @@ async def test_acceptance_pins_disabled_profile_memory_without_reserving_its_cap
         return False, 7
 
     service = _service(store=store, memory_capability=disabled)
-    await service.create(
+    await service.runs.create(
         request=_request(mode="research"),
         owner_id=_OWNER,
         caller=_ANON,
@@ -868,7 +863,7 @@ async def test_acceptance_pins_disabled_profile_memory_without_reserving_its_cap
 
 
 def _plan_holds_schedule_tools(prepared: dict[str, Any]) -> bool:
-    from dlightrag.engine.answer.execution.input import AnswerRunInput
+    from dlightrag.application.answer.execution.input import AnswerRunInput
 
     plan = AnswerRunInput.from_request(prepared).agent_run_plan
     assert plan is not None
@@ -887,7 +882,7 @@ async def test_a_turn_a_person_started_keeps_its_caller_outside_the_runs_own_inp
     service = _service(store=store, record_caller=record)
     dave = signed_in("dave@example.com")
     for kind in (None, "follow_up", "fork"):
-        await service.create(
+        await service.runs.create(
             request=_request(mode="research", continuation_kind=kind),
             owner_id=_OWNER,
             caller=dave,
@@ -922,7 +917,7 @@ async def test_a_scheduled_fire_a_goal_round_or_a_turn_with_no_caller_keeps_noth
         kept.append(kwargs)
 
     service = _service(store=store, record_caller=record)
-    await service.create(
+    await service.runs.create(
         request=_request(mode="research", continuation_kind=kind), owner_id=_OWNER, caller=caller
     )
 
@@ -942,7 +937,7 @@ async def test_a_caller_that_cannot_be_kept_does_not_fail_the_turn(
 
     service = _service(store=store, record_caller=broken)
     with caplog.at_level("WARNING"):
-        await service.create(
+        await service.runs.create(
             request=_request(mode="research"),
             owner_id=_OWNER,
             caller=signed_in("dave@example.com"),
@@ -956,12 +951,12 @@ async def test_an_accepted_effort_is_recorded_and_distinguishes_replays() -> Non
     store = _Store()
     service = _service(store=store)
 
-    await service.create(
+    await service.runs.create(
         request=_request(mode="research", effort="max"),
         owner_id=_OWNER,
         caller=_ANON,
     )
-    await service.create(
+    await service.runs.create(
         request=_request(mode="research"),
         owner_id=_OWNER,
         caller=_ANON,
@@ -981,7 +976,7 @@ async def test_fast_acceptance_pins_profile_memory_capability() -> None:
         return True, 3
 
     service = _service(store=store, memory_capability=enabled)
-    await service.create(
+    await service.runs.create(
         request=_request(mode="fast"),
         owner_id=_OWNER,
         caller=_ANON,
@@ -1002,7 +997,7 @@ async def test_explicit_fast_with_text_query_and_current_image_creates_no_run() 
     )
 
     with pytest.raises(UnsupportedResourceCapabilityError):
-        await service.create(
+        await service.runs.create(
             request=_request(
                 mode="fast",
                 resources=(
@@ -1029,7 +1024,7 @@ async def test_auto_text_only_query_rejects_visual_fallback() -> None:
     )
 
     with pytest.raises(UnsupportedResourceCapabilityError):
-        await service.create(
+        await service.runs.create(
             request=_request(
                 mode="auto",
                 resources=(
@@ -1054,8 +1049,8 @@ async def test_capability_recovered_while_pinning_is_not_rejected_early(mode: st
             super().__init__()
             self.recovered = False
 
-        def current_profiles(self) -> dict[ChatModelSelector, ModelProfile]:
-            profiles = super().current_profiles()
+        def current_profiles(self, bindings: Any) -> dict[ChatModelSelector, ModelProfile]:
+            profiles = super().current_profiles(bindings)
             profiles["query"] = ModelProfile(
                 context_window_tokens=_PROFILE.context_window_tokens,
                 max_input_tokens=_PROFILE.max_input_tokens,
@@ -1070,7 +1065,7 @@ async def test_capability_recovered_while_pinning_is_not_rejected_early(mode: st
 
     class RecoveringResources(_Resources):
         async def pin_current_image_links(
-            self, request: AnswerRunRequest, attachment_bytes: Sequence[bytes], /
+            self, bindings: Any, request: AnswerRunRequest, attachment_bytes: Sequence[bytes], /
         ) -> tuple[AnswerRunRequest, list[bytes]]:
             self.calls.append("pin_current_image_links")
             capabilities.recovered = True
@@ -1081,7 +1076,7 @@ async def test_capability_recovered_while_pinning_is_not_rejected_early(mode: st
     resources = RecoveringResources()
     service = _service(store=store, capabilities=capabilities, resources=resources)
 
-    await service.create(
+    await service.runs.create(
         request=_request(
             mode=mode,
             resources=(
@@ -1108,8 +1103,8 @@ async def test_capability_narrowed_while_pinning_recomputes_valid_modes(mode: st
             super().__init__()
             self.query_narrowed = False
 
-        def current_profiles(self) -> dict[ChatModelSelector, ModelProfile]:
-            profiles = super().current_profiles()
+        def current_profiles(self, bindings: Any) -> dict[ChatModelSelector, ModelProfile]:
+            profiles = super().current_profiles(bindings)
             profiles["query"] = ModelProfile(
                 context_window_tokens=_PROFILE.context_window_tokens,
                 max_input_tokens=_PROFILE.max_input_tokens,
@@ -1124,7 +1119,7 @@ async def test_capability_narrowed_while_pinning_recomputes_valid_modes(mode: st
 
     class NarrowingResources(_Resources):
         async def pin_current_image_links(
-            self, request: AnswerRunRequest, attachment_bytes: Sequence[bytes], /
+            self, bindings: Any, request: AnswerRunRequest, attachment_bytes: Sequence[bytes], /
         ) -> tuple[AnswerRunRequest, list[bytes]]:
             self.calls.append("pin_current_image_links")
             capabilities.query_narrowed = True
@@ -1146,7 +1141,7 @@ async def test_capability_narrowed_while_pinning_recomputes_valid_modes(mode: st
     )
 
     with pytest.raises(UnsupportedResourceCapabilityError):
-        await service.create(request=request, owner_id=_OWNER, caller=_ANON)
+        await service.runs.create(request=request, owner_id=_OWNER, caller=_ANON)
     assert store.created == []
 
     assert resources.calls[0] == "pin_current_image_links"
@@ -1171,7 +1166,7 @@ async def test_service_enforces_image_ceiling_before_query_capability() -> None:
     service = _service(store=store, capabilities=capabilities, resources=resolver)
 
     with pytest.raises(CurrentImagePayloadError, match="at most 1"):
-        await service.create(
+        await service.runs.create(
             request=_request(
                 mode="auto",
                 resources=(
@@ -1197,7 +1192,7 @@ async def test_service_enforces_image_ceiling_before_query_capability() -> None:
 async def test_auto_removes_fast_before_persisting_routing_when_40k_cannot_fit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import dlightrag.engine.answer.execution.acceptance as acceptance
+    import dlightrag.application.answer.execution.acceptance as acceptance
 
     monkeypatch.setattr(
         acceptance,
@@ -1207,7 +1202,7 @@ async def test_auto_removes_fast_before_persisting_routing_when_40k_cannot_fit(
     store = _Store()
     service = _service(store=store, capabilities=_SmallProfileCapabilities())
 
-    await service.create(request=_request(mode="auto"), owner_id=_OWNER, caller=_ANON)
+    await service.runs.create(request=_request(mode="auto"), owner_id=_OWNER, caller=_ANON)
 
     routing = store.created[0]["routing"]
     assert routing.valid_modes == ("research",)
@@ -1224,7 +1219,7 @@ async def test_auto_fast_capacity_includes_profile_memory(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    import dlightrag.engine.answer.execution.acceptance as acceptance
+    import dlightrag.application.answer.execution.acceptance as acceptance
 
     caplog.set_level(logging.INFO)
     observed_fast_memory: list[str] = []
@@ -1242,7 +1237,7 @@ async def test_auto_fast_capacity_includes_profile_memory(
 
     monkeypatch.setattr(acceptance, "reserved_auto_recall_text", lambda: "m" * 10_000)
     monkeypatch.setattr(
-        acceptance.AnswerSynthesizer,
+        acceptance.FastComposer,
         "history_input_measure",
         history_measure,
     )
@@ -1254,7 +1249,7 @@ async def test_auto_fast_capacity_includes_profile_memory(
     store = _Store()
     service = _service(store=store, capabilities=_FastMemoryBoundaryCapabilities())
 
-    await service.create(
+    await service.runs.create(
         request=_request(mode="auto"),
         owner_id=_OWNER,
         caller=_ANON,
@@ -1264,6 +1259,7 @@ async def test_auto_fast_capacity_includes_profile_memory(
     # The standing block does not fit Fast's remaining window, so auto keeps
     # Research rather than overflowing at generation.
     assert store.created[0]["routing"].valid_modes == ("research",)
+    assert AnswerRunInput.from_request(store.created[0]["prepared_input"]).fast_run_plan is None
     # And the operator can see that, with the numbers that say whether the memory
     # reservation is what did it (ADR 0020's residual).
     dropped = [record for record in caplog.records if "Fast is not viable" in record.getMessage()]
@@ -1278,8 +1274,8 @@ async def test_explicit_fast_rejects_when_40k_cannot_fit() -> None:
     store = _Store()
     service = _service(store=store, capabilities=_SmallProfileCapabilities())
 
-    with pytest.raises(AnswerInputOverflowError, match="fast_planner fixed input"):
-        await service.create(request=_request(mode="fast"), owner_id=_OWNER, caller=_ANON)
+    with pytest.raises(RunInputOverflowError, match="fast_planner fixed input"):
+        await service.runs.create(request=_request(mode="fast"), owner_id=_OWNER, caller=_ANON)
 
     assert store.created == []
 
@@ -1290,7 +1286,7 @@ async def test_an_upload_no_run_can_read_is_refused_before_anything_is_prepared(
     service = _service(store=store, resources=resources)
 
     with pytest.raises(UnsupportedAttachmentTypeError) as refused:
-        await service.create(
+        await service.runs.create(
             request=_request(
                 resources=(
                     ResourceInput(filename="notes.md", content=b"# notes"),
@@ -1315,7 +1311,7 @@ async def test_an_unlisted_upload_is_admitted_when_a_run_decodes_its_bytes() -> 
     store = _Store()
     service = _service(store=store)
 
-    await service.create(
+    await service.runs.create(
         request=_request(
             mode="research",
             resources=(
@@ -1342,7 +1338,7 @@ async def test_a_link_is_admitted_whatever_type_its_address_names() -> None:
     store = _Store()
     service = _service(store=store)
 
-    await service.create(
+    await service.runs.create(
         request=_request(
             mode="research",
             resources=(ResourceInput(url="https://example.com/draft.odt", filename="draft.odt"),),
@@ -1360,7 +1356,7 @@ async def test_explicit_fast_with_pdf_creates_no_run() -> None:
     store = _Store()
     service = _service(store=store)
     with pytest.raises(UnsupportedAnswerModeError):
-        await service.create(
+        await service.runs.create(
             request=_request(
                 mode="fast",
                 resources=(ResourceInput(filename="brief.pdf", content=b"%PDF"),),
@@ -1375,7 +1371,7 @@ async def test_explicit_fast_with_history_pdf_creates_no_run() -> None:
     store = _Store()
     service = _service(store=store)
     with pytest.raises(UnsupportedAnswerModeError):
-        await service.create(
+        await service.runs.create(
             request=_request(
                 mode="fast",
                 history_resources=(
@@ -1402,7 +1398,7 @@ async def test_idempotent_replay_returns_before_preparation_and_materialization(
     retrieval = _Retrieval()
     service = _service(store=store, resources=resources, retrieval=retrieval)
 
-    creation = await service.create(
+    creation = await service.runs.create(
         request=_request(), owner_id=_OWNER, idempotency_key="key-1", caller=_ANON
     )
 
@@ -1424,7 +1420,7 @@ async def test_idempotent_replay_precedes_live_multimodal_capability_validation(
         resources=resources,
     )
 
-    creation = await service.create(
+    creation = await service.runs.create(
         request=_request(
             mode="fast",
             resources=(
@@ -1452,8 +1448,8 @@ async def test_every_accepted_run_mints_its_handles_from_an_identity_of_its_own(
     resources = _Resources()
     service = _service(store=store, resources=resources)
 
-    await service.create(request=_request(), owner_id=_OWNER, caller=_ANON)
-    await service.create(request=_request(), owner_id=_OWNER, caller=_ANON)
+    await service.runs.create(request=_request(), owner_id=_OWNER, caller=_ANON)
+    await service.runs.create(request=_request(), owner_id=_OWNER, caller=_ANON)
 
     recorded = [
         AnswerRunInput.from_request(created["prepared_input"]).resource_identity
@@ -1476,7 +1472,7 @@ async def test_accepted_run_stores_input_artifacts_and_wakes_the_coordinator() -
     coordinator = _Coordinator()
     service = _service(store=store, coordinator=coordinator)
 
-    await service.create(
+    await service.runs.create(
         request=_request(resources=(ResourceInput(filename="a.txt", content=b"hello"),)),
         owner_id=_OWNER,
         idempotency_key="key-1",
@@ -1524,7 +1520,7 @@ async def test_carried_history_resource_loads_from_the_run_that_accepted_it() ->
     )
     service = _service(store=store, resources=LoadingResources())
 
-    await service.create(
+    await service.runs.create(
         request=_request(
             history_resources=(
                 AnswerHistoryResource(
@@ -1551,11 +1547,118 @@ async def test_carried_history_resource_loads_from_the_run_that_accepted_it() ->
     run_input = AnswerRunInput.from_request(accepted["prepared_input"])
     assert run_input.workspaces == ("finance",)
     assert run_input.context_policy_revision == CONTEXT_POLICY_REVISION
-    assert run_input.model_catalog_revision == MODEL_CATALOG_REVISION
     assert {pinned.role for pinned in run_input.pinned_models} == set(CHAT_MODEL_SELECTORS)
     assert run_input.agent_run_plan is not None
     assert run_input.agent_run_plan.context_policy_revision == CONTEXT_POLICY_REVISION
     assert run_input.agent_run_plan.digest
+
+
+@pytest.mark.parametrize("mode", ["research", "fast", "auto"])
+async def test_acceptance_pins_a_plan_for_every_mode_the_run_may_resolve_to(mode: str) -> None:
+    """``auto`` routes between pinned plans and nothing is decided after the door: the Run is
+    pinned a plan for each mode of its Valid Mode Set, whichever it asked for."""
+    store = _Store()
+    await _service(store=store).runs.create(
+        request=_request(mode=mode), owner_id=_OWNER, caller=_ANON
+    )
+
+    run_input = AnswerRunInput.from_request(store.created[0]["prepared_input"])
+    pinned = {
+        shape: plan
+        for shape in ("fast", "research")
+        if (plan := run_input.plan_for(shape)) is not None
+    }
+
+    assert set(pinned) == set(store.created[0]["routing"].valid_modes) == {"fast", "research"}
+    for shape, plan in pinned.items():
+        assert plan.answer_shape == shape
+        assert plan.model_role == "query"
+        assert plan.context_policy_revision == CONTEXT_POLICY_REVISION
+    # Fast holds no tools and asks its model once: a failure defers the Run.
+    assert pinned["fast"].tools == ()
+    assert pinned["fast"].provider_attempt_limit == 1
+    assert pinned["research"].tools
+    assert pinned["research"].provider_attempt_limit == 2
+
+
+async def test_acceptance_pins_the_model_bindings_revision_the_head_holds_at_the_door() -> None:
+    store = _Store()
+    source = StaticBindingsSource(StaticBindings(revision="sha256:one"))
+    service = _service(store=store, bindings=source)
+
+    # Each acceptance reads the head at its own door.
+    await service.runs.create(request=_request(), owner_id=_OWNER, caller=_ANON)
+    source.publish(StaticBindings(revision="sha256:two"))
+    await service.runs.create(request=_request(), owner_id=_OWNER, caller=_ANON)
+    prepared = [accepted["prepared_input"] for accepted in store.created]
+
+    assert [AnswerRunInput.from_request(item).model_bindings_revision for item in prepared] == [
+        "sha256:one",
+        "sha256:two",
+    ]
+    # An input accepted before the pin existed has no such field, and loads.
+    del prepared[0]["model_bindings_revision"]
+    assert AnswerRunInput.from_request(prepared[0]).model_bindings_revision is None
+
+
+async def test_the_pin_and_everything_derived_from_it_come_from_one_snapshot_of_the_head() -> None:
+    """A publication that lands while acceptance is under way moves the next Run, not this one:
+    the pin, the fingerprints and the Agent Plan's model identity all name the snapshot read at
+    the top, whatever the head is by the time each is derived."""
+    first = StaticBindings(ModelSettings(model="first"), revision="sha256:first")
+    source = StaticBindingsSource(first)
+
+    class MovingResources(_Resources):
+        async def resolve(self, *args: Any, **kwargs: Any) -> Any:
+            source.publish(StaticBindings(ModelSettings(model="second"), revision="sha256:second"))
+            return await super().resolve(*args, **kwargs)
+
+    store = _Store()
+    service = _service(store=store, bindings=source, resources=MovingResources())
+    await service.runs.create(request=_request(mode="research"), owner_id=_OWNER, caller=_ANON)
+
+    accepted = AnswerRunInput.from_request(store.created[0]["prepared_input"])
+    assert accepted.model_bindings_revision == "sha256:first"
+    assert {pin.fingerprint.model for pin in accepted.pinned_models} == {"first"}
+    assert accepted.agent_run_plan is not None
+    assert json.loads(accepted.agent_run_plan.model_identity_json)["model"] == "first"
+
+
+async def test_acceptance_is_refused_where_the_deployment_has_no_readable_head() -> None:
+    store = _Store()
+    source = StaticBindingsSource()
+    resources = _Resources()
+    service = _service(store=store, bindings=source, resources=resources)
+
+    with pytest.raises(NoModelConfiguredError, match="an administrator sets one in Settings"):
+        await service.runs.create(request=_request(), owner_id=_OWNER, caller=_ANON)
+    assert store.created == []
+    # Nothing was read, pinned or materialized for a Run that was never going to be accepted.
+    assert resources.calls == []
+    # The surfaces a browser reads while Settings is the only thing to do answer, and say nothing.
+    assert (await service.runs.capabilities()).answer is None
+    assert (await service.runs.agent_effort_offer(_ANON)).levels == ()
+
+
+async def test_a_role_whose_connection_holds_no_keys_neither_refuses_acceptance_nor_the_offer() -> (
+    None
+):
+    """Acceptance pins what each role is configured to, which opens no key: a revoked vision or
+    keyword Connection leaves a text-only question accepted and the effort control offered."""
+    from dlightrag.application.model_connections.registry import ModelConnectionRevoked
+    from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS
+
+    bindings = StaticBindings(ModelSettings(model="query"), vlm=ModelSettings(model="vision"))
+    bindings.fail_with = ModelConnectionRevoked("c1")
+    bindings.fail_roles = frozenset({"vlm", "keyword"})
+    store = _Store()
+    service = _service(store=store, bindings=StaticBindingsSource(bindings))
+
+    await service.runs.create(request=_request(), owner_id=_OWNER, caller=_ANON)
+
+    accepted = AnswerRunInput.from_request(store.created[0]["prepared_input"])
+    assert {pin.role for pin in accepted.pinned_models} == set(CHAT_MODEL_SELECTORS)
+    assert (await service.runs.agent_effort_offer(_ANON)).levels
 
 
 async def test_preparation_runs_after_link_materialization() -> None:
@@ -1565,7 +1668,7 @@ async def test_preparation_runs_after_link_materialization() -> None:
         retrieval=_Retrieval(calls),
     )
 
-    await service.create(request=_request(), owner_id=_OWNER, caller=_ANON)
+    await service.runs.create(request=_request(), owner_id=_OWNER, caller=_ANON)
 
     assert calls == ["pin_current_image_links", "resolve", "schema_for"]
 
@@ -1579,7 +1682,9 @@ async def test_create_rejects_non_canonical_or_empty_scope(workspaces: tuple[str
     service = _service(store=store)
 
     with pytest.raises(AnswerRequestError) as refused:
-        await service.create(request=_request(workspaces=workspaces), owner_id=_OWNER, caller=_ANON)
+        await service.runs.create(
+            request=_request(workspaces=workspaces), owner_id=_OWNER, caller=_ANON
+        )
 
     assert not any(name in str(refused.value) for name in workspaces if name != "finance")
     assert store.created == []
@@ -1590,7 +1695,7 @@ async def test_create_refuses_an_oversized_prepared_input_as_the_callers(monkeyp
     store = _Store()
 
     with pytest.raises(AnswerRequestError, match="prepared_input_too_large"):
-        await _service(store=store).create(request=_request(), owner_id=_OWNER, caller=_ANON)
+        await _service(store=store).runs.create(request=_request(), owner_id=_OWNER, caller=_ANON)
 
     assert store.created == []
 
@@ -1602,7 +1707,7 @@ async def test_resource_registry_closes_when_preparation_fails() -> None:
     service = _service(resources=_Resources(registry=registry), retrieval=retrieval)
 
     with pytest.raises(RuntimeError, match="schema unavailable"):
-        await service.create(request=_request(), owner_id=_OWNER, caller=_ANON)
+        await service.runs.create(request=_request(), owner_id=_OWNER, caller=_ANON)
 
     assert registry.closed is True
 
@@ -1614,7 +1719,7 @@ async def test_create_rejects_an_unstarted_runtime_before_persisting_a_run() -> 
     service = _service(store=store, coordinator=coordinator)
 
     with pytest.raises(RunRuntimeUnavailableError, match="runtime is unavailable"):
-        await service.create(
+        await service.runs.create(
             request=_request(), owner_id=_OWNER, idempotency_key="key-1", caller=_ANON
         )
 
@@ -1631,6 +1736,7 @@ async def test_runtime_stopping_during_preparation_prevents_persistence() -> Non
     resources = _Resources()
 
     async def pin_then_wait(
+        bindings: Any,
         request: AnswerRunRequest,
         attachment_bytes: Sequence[bytes],
         /,
@@ -1642,7 +1748,7 @@ async def test_runtime_stopping_during_preparation_prevents_persistence() -> Non
     resources.pin_current_image_links = pin_then_wait  # type: ignore[method-assign]
     service = _service(store=store, coordinator=coordinator, resources=resources)
     acceptance = asyncio.create_task(
-        service.create(request=_request(), owner_id=_OWNER, caller=_ANON)
+        service.runs.create(request=_request(), owner_id=_OWNER, caller=_ANON)
     )
     await preparation_started.wait()
 
@@ -1662,7 +1768,7 @@ async def test_idempotent_replay_survives_local_runtime_unavailability() -> None
     coordinator.is_started = False
     service = _service(store=store, coordinator=coordinator)
 
-    creation = await service.create(
+    creation = await service.runs.create(
         request=_request(),
         owner_id=_OWNER,
         idempotency_key="key-1",
@@ -1680,7 +1786,7 @@ async def test_wait_projects_a_succeeded_run_into_its_canonical_result() -> None
     store = _Store(run=_record(status="succeeded", result={"answer": "42"}))
     service = _service(store=store, coordinator=_Coordinator())
 
-    result = await service.wait(owner_id=_OWNER, run_id="run-1")
+    result = await service.runs.wait(owner_id=_OWNER, run_id="run-1")
 
     assert result.answer == "42"
 
@@ -1689,7 +1795,7 @@ async def test_wait_raises_the_typed_cancellation_of_a_cancelled_run() -> None:
     service = _service(store=_Store(run=_record(status="cancelled")))
 
     with pytest.raises(RunCancelledError):
-        await service.wait(owner_id=_OWNER, run_id="run-1")
+        await service.runs.wait(owner_id=_OWNER, run_id="run-1")
 
 
 async def test_wait_raises_the_public_failure_of_a_failed_run() -> None:
@@ -1699,7 +1805,7 @@ async def test_wait_raises_the_public_failure_of_a_failed_run() -> None:
     service = _service(store=store)
 
     with pytest.raises(RunFailedError) as failure:
-        await service.wait(owner_id=_OWNER, run_id="run-1")
+        await service.runs.wait(owner_id=_OWNER, run_id="run-1")
 
     assert failure.value.error_kind == "model_unavailable"
     assert failure.value.public_message == "no model"
@@ -1710,7 +1816,7 @@ async def test_observer_cancellation_never_requests_run_cancellation() -> None:
     coordinator = _Coordinator(block=True)
     service = _service(store=store, coordinator=coordinator)
 
-    waiter = asyncio.create_task(service.wait(owner_id=_OWNER, run_id="run-1"))
+    waiter = asyncio.create_task(service.runs.wait(owner_id=_OWNER, run_id="run-1"))
     await coordinator.attached.wait()
     waiter.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1724,7 +1830,7 @@ async def test_answer_creates_a_durable_run_and_waits_for_its_result() -> None:
     coordinator = _Coordinator()
     service = _service(store=store, coordinator=coordinator)
 
-    result = await service.answer(_request(), owner_id=_OWNER, caller=_ANON)
+    result = await service.runs.answer(_request(), owner_id=_OWNER, caller=_ANON)
 
     assert result.answer == "durable"
     assert len(store.created) == 1
@@ -1743,7 +1849,7 @@ async def test_answer_stream_creates_a_durable_run_and_follows_its_events() -> N
     service = _service(store=store, coordinator=coordinator)
 
     streamed = [
-        item async for item in service.answer_stream(_request(), owner_id=_OWNER, caller=_ANON)
+        item async for item in service.runs.answer_stream(_request(), owner_id=_OWNER, caller=_ANON)
     ]
 
     assert streamed == [
@@ -1788,19 +1894,19 @@ async def test_published_artifact_is_only_an_available_result_artifact() -> None
     }
     service = _service(store=_Store(run=_record(status="succeeded", result=result)))
 
-    published = await service.published_artifact(
+    published = await service.artifacts.published(
         owner_id=_OWNER, run_id="run-1", resource_id="artifact-report"
     )
     assert published == {"resource_id": "artifact-report", "status": "available"}
     for resource_id in ("artifact-draft", "res-upload-0"):
         assert (
-            await service.published_artifact(
+            await service.artifacts.published(
                 owner_id=_OWNER, run_id="run-1", resource_id=resource_id
             )
             is None
         )
     assert (
-        await service.published_artifact(
+        await service.artifacts.published(
             owner_id="someone-else", run_id="run-1", resource_id="artifact-report"
         )
         is None
@@ -1820,22 +1926,24 @@ async def test_artifact_readers_serve_only_published_artifacts_on_every_transpor
     async def stream() -> AsyncIterator[bytes]:
         yield b"report"
 
-    open_run_resource = create_autospec(service.open_run_resource, side_effect=lambda **_: stream())
-    run_resource_size = create_autospec(service.run_resource_size, return_value=6)
-    service.open_run_resource = open_run_resource  # type: ignore[method-assign]
-    service.run_resource_size = run_resource_size  # type: ignore[method-assign]
+    open_run_resource = create_autospec(
+        service.artifacts.open_resource, side_effect=lambda **_: stream()
+    )
+    run_resource_size = create_autospec(service.artifacts.resource_size, return_value=6)
+    service.artifacts.open_resource = open_run_resource  # type: ignore[method-assign]
+    service.artifacts.resource_size = run_resource_size  # type: ignore[method-assign]
 
     for resource_id in ("artifact-draft", "res-upload-0"):
         assert (
-            await service.read_artifact(owner_id=_OWNER, run_id="run-1", resource_id=resource_id)
+            await service.artifacts.read(owner_id=_OWNER, run_id="run-1", resource_id=resource_id)
             is None
         )
         assert (
-            await service.open_artifact(owner_id=_OWNER, run_id="run-1", resource_id=resource_id)
+            await service.artifacts.open(owner_id=_OWNER, run_id="run-1", resource_id=resource_id)
             is None
         )
         assert (
-            await service.artifact_size(owner_id=_OWNER, run_id="run-1", resource_id=resource_id)
+            await service.artifacts.size(owner_id=_OWNER, run_id="run-1", resource_id=resource_id)
             is None
         )
     open_run_resource.assert_not_awaited()
@@ -1843,10 +1951,10 @@ async def test_artifact_readers_serve_only_published_artifacts_on_every_transpor
 
     published = "artifact-report"
     assert (
-        await service.read_artifact(owner_id=_OWNER, run_id="run-1", resource_id=published)
+        await service.artifacts.read(owner_id=_OWNER, run_id="run-1", resource_id=published)
         == b"report"
     )
-    assert await service.artifact_size(owner_id=_OWNER, run_id="run-1", resource_id=published) == 6
+    assert await service.artifacts.size(owner_id=_OWNER, run_id="run-1", resource_id=published) == 6
 
 
 async def test_read_input_artifact_returns_accepted_input_metadata_and_bytes() -> None:
@@ -1859,8 +1967,8 @@ async def test_read_input_artifact_returns_accepted_input_metadata_and_bytes() -
     )
     service = _service(store=store)
 
-    current = await service.read_input_artifact(owner_id=_OWNER, run_id="run-1", ordinal=0)
-    history = await service.read_input_artifact(owner_id=_OWNER, run_id="run-1", ordinal=1)
+    current = await service.runs.read_input_artifact(owner_id=_OWNER, run_id="run-1", ordinal=0)
+    history = await service.runs.read_input_artifact(owner_id=_OWNER, run_id="run-1", ordinal=1)
 
     assert current is not None
     assert (current.reference_kind, current.filename, current.content) == (
@@ -1885,7 +1993,9 @@ async def test_read_input_artifact_never_serves_fetched_research_artifacts() -> 
     )
     service = _service(store=store)
 
-    assert await service.read_input_artifact(owner_id=_OWNER, run_id="run-1", ordinal=0) is None
+    assert (
+        await service.runs.read_input_artifact(owner_id=_OWNER, run_id="run-1", ordinal=0) is None
+    )
     assert store.artifact_reads == []
 
 
@@ -1898,7 +2008,10 @@ async def test_read_input_artifact_is_owner_scoped() -> None:
     )
     service = _service(store=store)
 
-    assert await service.read_input_artifact(owner_id="intruder", run_id="run-1", ordinal=0) is None
+    assert (
+        await service.runs.read_input_artifact(owner_id="intruder", run_id="run-1", ordinal=0)
+        is None
+    )
     assert store.artifact_reads == []
 
 
@@ -1922,35 +2035,39 @@ async def test_retrieval_id_is_unknown_to_every_answer_only_interface() -> None:
     store.transcript_rows = ({"role": "assistant", "content": "fabricated"},)
     store.child_page_rows = ({"child_session_id": "fabricated"},)
     service = _service(store=store)
-    create = create_autospec(service.create)
-    service.create = create  # type: ignore[method-assign]
+    create = create_autospec(service.runs.create)
+    service.runs.create = create  # type: ignore[method-assign]
 
-    assert await service.steer(owner_id=_OWNER, run_id="run-1", instruction="continue") is None
-    assert await service.transcript_tail(owner_id=_OWNER, run_id="run-1") is None
-    assert await service.children(owner_id=_OWNER, run_id="run-1") is None
-    assert await service.continuation_workspaces(owner_id=_OWNER, run_id="run-1") is None
-    assert await service.list_artifacts(owner_id=_OWNER, run_id="run-1") is None
     assert (
-        await service.read_artifact(
+        await service.control.steer(owner_id=_OWNER, run_id="run-1", instruction="continue") is None
+    )
+    assert await service.observation.transcript_tail(owner_id=_OWNER, run_id="run-1") is None
+    assert await service.observation.children(owner_id=_OWNER, run_id="run-1") is None
+    assert await service.runs.continuation_workspaces(owner_id=_OWNER, run_id="run-1") is None
+    assert await service.artifacts.list(owner_id=_OWNER, run_id="run-1") is None
+    assert (
+        await service.artifacts.read(
             owner_id=_OWNER, run_id="run-1", resource_id="published_artifact-0"
         )
         is None
     )
     assert (
-        await service.open_artifact(
+        await service.artifacts.open(
             owner_id=_OWNER, run_id="run-1", resource_id="published_artifact-0"
         )
         is None
     )
     assert (
-        await service.artifact_size(
+        await service.artifacts.size(
             owner_id=_OWNER, run_id="run-1", resource_id="published_artifact-0"
         )
         is None
     )
-    assert await service.read_input_artifact(owner_id=_OWNER, run_id="run-1", ordinal=0) is None
     assert (
-        await service.follow_up(
+        await service.runs.read_input_artifact(owner_id=_OWNER, run_id="run-1", ordinal=0) is None
+    )
+    assert (
+        await service.runs.follow_up(
             owner_id=_OWNER,
             run_id="run-1",
             query="fabricate answer",
@@ -1960,7 +2077,7 @@ async def test_retrieval_id_is_unknown_to_every_answer_only_interface() -> None:
         is None
     )
     assert (
-        await service.fork(
+        await service.runs.fork(
             owner_id=_OWNER,
             run_id="run-1",
             query="fabricate branch",
@@ -1979,7 +2096,7 @@ async def test_capabilities_exposes_the_public_immutable_snapshot() -> None:
     view = _CapabilityView(snapshot)
     service = _service(capability_view=view)
 
-    assert await service.capabilities() is snapshot
+    assert await service.runs.capabilities() is snapshot
     assert view.reads == 1
 
 
@@ -1987,8 +2104,12 @@ async def test_agent_controls_share_ordered_service_interface() -> None:
     store = _Store(run=_record(status="running"))
     service = _service(store=store)
 
-    first = await service.steer(owner_id=_OWNER, run_id="run-1", instruction="focus on risks")
-    second = await service.steer(owner_id=_OWNER, run_id="run-1", instruction="compare dates")
+    first = await service.control.steer(
+        owner_id=_OWNER, run_id="run-1", instruction="focus on risks"
+    )
+    second = await service.control.steer(
+        owner_id=_OWNER, run_id="run-1", instruction="compare dates"
+    )
 
     assert first is not None and first.control_sequence == 1
     assert second is not None and second.control_sequence == 2
@@ -2015,9 +2136,9 @@ async def test_transcript_and_child_roster_are_owner_scoped() -> None:
     store.child_rows = ({"child_session_id": "child-1", "status": "succeeded"},)
     service = _service(store=store)
 
-    transcript = await service.transcript_tail(owner_id=_OWNER, run_id="run-1")
+    transcript = await service.observation.transcript_tail(owner_id=_OWNER, run_id="run-1")
     store.child_page_rows = store.child_rows
-    children = await service.children(owner_id=_OWNER, run_id="run-1")
+    children = await service.observation.children(owner_id=_OWNER, run_id="run-1")
 
     assert transcript is not None
     assert transcript.messages == store.transcript_rows
@@ -2027,7 +2148,7 @@ async def test_transcript_and_child_roster_are_owner_scoped() -> None:
     assert "host_state" not in children.children[0]
     assert "plan" not in children.children[0]
     assert children.next_cursor is None
-    assert await service.children(owner_id="other", run_id="run-1") is None
+    assert await service.observation.children(owner_id="other", run_id="run-1") is None
 
 
 async def test_child_roster_page_derives_a_run_bound_cursor_from_the_last_row() -> None:
@@ -2044,7 +2165,7 @@ async def test_child_roster_page_derives_a_run_bound_cursor_from_the_last_row() 
     store.child_page_has_more = True
     service = _service(store=store)
 
-    page = await service.children(
+    page = await service.observation.children(
         owner_id=_OWNER, run_id=run_id, page=ChildRosterPageRequest(limit=1)
     )
 
@@ -2055,8 +2176,8 @@ async def test_child_roster_page_derives_a_run_bound_cursor_from_the_last_row() 
     assert page.next_cursor.created_at == datetime.datetime(
         2026, 3, 4, 5, 6, 7, 123456, tzinfo=datetime.UTC
     )
-    token = service.child_roster_cursor_codec.encode(page.next_cursor)
-    assert service.child_roster_cursor_codec.decode(token) == page.next_cursor
+    token = service.observation.roster_cursors.encode(page.next_cursor)
+    assert service.observation.roster_cursors.decode(token) == page.next_cursor
 
 
 async def test_child_roster_rejects_a_cursor_from_another_run_before_storage() -> None:
@@ -2073,7 +2194,7 @@ async def test_child_roster_rejects_a_cursor_from_another_run_before_storage() -
     )
 
     with pytest.raises(ValueError, match="another run"):
-        await service.children(
+        await service.observation.children(
             owner_id=_OWNER,
             run_id=run_id,
             page=ChildRosterPageRequest(cursor=cursor),
@@ -2083,7 +2204,7 @@ async def test_child_roster_rejects_a_cursor_from_another_run_before_storage() -
 async def test_child_roster_empty_page_has_no_continuation() -> None:
     service = _service(store=_Store(run=_record(status="succeeded")))
 
-    page = await service.children(owner_id=_OWNER, run_id="run-1")
+    page = await service.observation.children(owner_id=_OWNER, run_id="run-1")
 
     assert page is not None
     assert page.children == ()
@@ -2140,7 +2261,7 @@ async def test_observe_child_projects_lineage_without_private_reasoning() -> Non
     )
     service = _service(store=store)
 
-    observation = await service.observe_child(
+    observation = await service.observation.child(
         owner_id=_OWNER, run_id="run-1", child_session_id="child-1"
     )
 
@@ -2156,7 +2277,7 @@ async def test_observe_child_projects_lineage_without_private_reasoning() -> Non
     assert payload["questions"][0]["request_id"] == "req-1"
     assert payload["result"]["handles"] == ["ev-1"]
     assert (
-        await service.observe_child(owner_id=_OWNER, run_id="run-1", child_session_id="missing")
+        await service.observation.child(owner_id=_OWNER, run_id="run-1", child_session_id="missing")
         is None
     )
 
@@ -2174,7 +2295,7 @@ async def test_the_child_roster_masks_protected_text_in_a_summary() -> None:
     )
     service = _service(store=store, protected_text=_protected_index().mask)
 
-    page = await service.children(owner_id=_OWNER, run_id="run-1")
+    page = await service.observation.children(owner_id=_OWNER, run_id="run-1")
 
     assert page is not None
     (child,) = page.children
@@ -2224,7 +2345,7 @@ async def test_observe_child_masks_protected_text_in_its_projected_texts() -> No
     )
     service = _service(store=store, protected_text=_protected_index().mask)
 
-    observation = await service.observe_child(
+    observation = await service.observation.child(
         owner_id=_OWNER, run_id="run-1", child_session_id="child-1"
     )
 
@@ -2304,7 +2425,7 @@ async def test_activity_masks_a_protected_skill_document() -> None:
         protected_text=ProtectedTextIndex.empty().mask,
     )
 
-    page = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert page is not None
     (message,) = page.messages
@@ -2339,7 +2460,7 @@ async def test_activity_keeps_an_owners_own_skill_document() -> None:
         protected_text=_protected_index().mask,
     )
 
-    page = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert page is not None
     (message,) = page.messages
@@ -2365,7 +2486,7 @@ async def test_activity_carries_the_facts_a_tool_result_reported() -> None:
     store.transcript_rows = (row,)
     service = _service(store=store, protected_text=ProtectedTextIndex.empty().mask)
 
-    page = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert page is not None
     (message,) = page.messages
@@ -2382,7 +2503,7 @@ async def test_activity_omits_facts_a_tool_did_not_report() -> None:
     store.transcript_rows = (_bash_row("plain output"),)
     service = _service(store=store, protected_text=ProtectedTextIndex.empty().mask)
 
-    page = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert page is not None
     assert "facts" not in page.messages[0]
@@ -2403,7 +2524,7 @@ async def test_the_rest_transcript_tail_masks_a_protected_skill_document() -> No
     store.transcript_rows = (_load_skill_row(wrapper),)
     service = _service(store=store, protected_skill_documents=frozenset({("charts", "SKILL.md")}))
 
-    tail = await service.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
+    tail = await service.observation.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert tail is not None
     (message,) = tail.messages
@@ -2427,7 +2548,7 @@ async def test_the_rest_transcript_tail_masks_protected_text_from_another_tool()
     store.transcript_rows = (_bash_row(f"stdout:\n{_PROTECTED_PARAGRAPH}\n"),)
     service = _service(store=store, protected_text=_protected_index().mask)
 
-    tail = await service.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
+    tail = await service.observation.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert tail is not None
     (message,) = tail.messages
@@ -2446,7 +2567,7 @@ async def test_the_rest_transcript_tail_masks_its_fallback_messages() -> None:
     )
     service = _service(store=store, protected_text=_protected_index().mask)
 
-    tail = await service.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
+    tail = await service.observation.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert tail is not None
     assert tail.messages[-1]["role"] == "assistant"
@@ -2486,7 +2607,7 @@ async def test_the_rest_transcript_tail_masks_protected_text_in_tool_arguments()
     )
     service = _service(store=store, protected_text=_protected_index().mask)
 
-    tail = await service.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
+    tail = await service.observation.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert tail is not None
     (message,) = tail.messages
@@ -2519,7 +2640,7 @@ async def test_the_rest_transcript_tail_masks_a_json_argument_string() -> None:
     )
     service = _service(store=store, protected_text=_protected_index().mask)
 
-    tail = await service.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
+    tail = await service.observation.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert tail is not None
     (message,) = tail.messages
@@ -2556,7 +2677,7 @@ async def test_the_rest_transcript_tail_masks_arguments_in_its_fallback_messages
     )
     service = _service(store=store, protected_text=_protected_index().mask)
 
-    tail = await service.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
+    tail = await service.observation.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert tail is not None
     argument = tail.messages[0]["tool_calls"][0]["arguments"]["command"]
@@ -2574,7 +2695,9 @@ async def test_trace_search_masks_a_protected_skill_document() -> None:
     store.transcript_rows = (_load_skill_row(wrapper),)
     service = _service(store=store, protected_skill_documents=frozenset({("charts", "SKILL.md")}))
 
-    found = await service.search_run_traces(owner_id=_OWNER, run_id="run-1", query="own words")
+    found = await service.observation.search_traces(
+        owner_id=_OWNER, run_id="run-1", query="own words"
+    )
     assert found is not None
     _terms, hits, _total, _mode = found
 
@@ -2593,7 +2716,7 @@ async def test_trace_search_masks_protected_text_from_another_tool() -> None:
     store.transcript_rows = (_bash_row(f"stdout:\n{_PROTECTED_PARAGRAPH}\n"),)
     service = _service(store=store, protected_text=_protected_index().mask)
 
-    found = await service.search_run_traces(owner_id=_OWNER, run_id="run-1", query="ledger")
+    found = await service.observation.search_traces(owner_id=_OWNER, run_id="run-1", query="ledger")
     assert found is not None
     _terms, hits, _total, _mode = found
 
@@ -2618,7 +2741,7 @@ async def test_activity_masks_protected_text_carried_by_another_tool() -> None:
     store.transcript_rows = (_bash_row(f"stdout:\n{_PROTECTED_PARAGRAPH}\n"),)
     service = _service(store=store, protected_text=_protected_index().mask)
 
-    page = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert page is not None
     (message,) = page.messages
@@ -2658,7 +2781,7 @@ async def test_activity_tool_calls_carry_the_bounded_subject_from_run_events() -
     store.tool_subjects = {"call-1": "volvo 2026 tariff exposure"}
     service = _service(store=store)
 
-    page = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert page is not None
     call = page.messages[0]["tool_calls"][0]
@@ -2684,7 +2807,7 @@ async def test_activity_tool_calls_omit_the_subject_without_an_event() -> None:
     )
     service = _service(store=store)
 
-    page = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert page is not None
     assert page.messages[0]["tool_calls"][0] == {"id": "call-1", "name": "search_web"}
@@ -2707,7 +2830,7 @@ async def test_a_child_observation_carries_the_same_tool_subject_join() -> None:
     store.tool_subjects = {"child-call": "https://example.test/report.pdf"}
     service = _service(store=store)
 
-    observation = await service.observe_child(
+    observation = await service.observation.child(
         owner_id=_OWNER, run_id="run-1", child_session_id="child-1"
     )
 
@@ -2749,7 +2872,7 @@ async def test_the_activity_subject_is_metadata_and_never_leaks_arguments_or_res
     store.tool_subjects = {"call-1": "https://example.test/report.pdf"}
     service = _service(store=store)
 
-    page = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert page is not None
     call = page.messages[0]["tool_calls"][0]
@@ -2783,7 +2906,7 @@ async def test_a_protected_load_skill_result_stays_masked_beside_its_subject() -
     store.tool_subjects = {"call-1": "Skill document charts/SKILL.md"}
     service = _service(store=store, protected_skill_documents=frozenset({("charts", "SKILL.md")}))
 
-    page = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert page is not None
     assert page.messages[0]["tool_calls"][0]["subject"] == "Skill document charts/SKILL.md"
@@ -2818,7 +2941,7 @@ async def test_a_child_observation_masks_a_protected_load_skill_beside_its_subje
     store.tool_subjects = {"call-1": "Skill document charts/SKILL.md"}
     service = _service(store=store, protected_skill_documents=frozenset({("charts", "SKILL.md")}))
 
-    observation = await service.observe_child(
+    observation = await service.observation.child(
         owner_id=_OWNER, run_id="run-1", child_session_id="child-1"
     )
 
@@ -2847,19 +2970,19 @@ async def test_activity_page_walks_the_main_transcript_from_newest_to_oldest() -
     store.transcript_rows = _activity_rows(5)
     service = _service(store=store)
 
-    newest = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=2)
+    newest = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=2)
     assert newest is not None
     assert [message["content"] for message in newest.messages] == ["step 4", "step 5"]
     assert newest.next_before == 40
     assert newest.running is True
 
-    middle = await service.activity_page(
+    middle = await service.observation.activity_page(
         owner_id=_OWNER, run_id="run-1", before=newest.next_before, limit=2
     )
     assert middle is not None
     assert [message["content"] for message in middle.messages] == ["step 2", "step 3"]
 
-    oldest = await service.activity_page(
+    oldest = await service.observation.activity_page(
         owner_id=_OWNER, run_id="run-1", before=middle.next_before, limit=2
     )
     assert oldest is not None
@@ -2893,7 +3016,7 @@ async def test_a_transcript_message_carries_the_moment_its_entry_was_written() -
     )
     service = _service(store=store)
 
-    page = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert page is not None
     assert [message.get("at") for message in page.messages] == [
@@ -2921,7 +3044,9 @@ async def test_activity_page_reads_forward_without_stating_a_cursor() -> None:
     store.transcript_rows = _activity_rows(5)
     service = _service(store=store)
 
-    delta = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=2, since=10)
+    delta = await service.observation.activity_page(
+        owner_id=_OWNER, run_id="run-1", limit=2, since=10
+    )
 
     assert delta is not None
     assert delta.next_before is None
@@ -2937,23 +3062,27 @@ async def test_activity_page_reports_whether_the_child_or_the_run_is_still_worki
     store.transcript_rows = _activity_rows(1)
     service = _service(store=store)
 
-    child = await service.activity_page(owner_id=_OWNER, run_id="run-1", child_session_id="child-1")
-    main = await service.activity_page(owner_id=_OWNER, run_id="run-1")
+    child = await service.observation.activity_page(
+        owner_id=_OWNER, run_id="run-1", child_session_id="child-1"
+    )
+    main = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1")
 
     assert child is not None and child.running is True
     assert main is not None and main.running is False
     assert (
-        await service.activity_page(owner_id=_OWNER, run_id="run-1", child_session_id="missing")
+        await service.observation.activity_page(
+            owner_id=_OWNER, run_id="run-1", child_session_id="missing"
+        )
         is None
     )
-    assert await service.activity_page(owner_id="other", run_id="run-1") is None
+    assert await service.observation.activity_page(owner_id="other", run_id="run-1") is None
 
 
 async def test_feedback_is_shaped_before_the_store_is_asked_to_keep_it() -> None:
     store = _Store()
     service = _service(store=store)
 
-    kept = await service.record_feedback(
+    kept = await service.feedback.record(
         owner_id=_OWNER,
         run_id="run-1",
         agent="main",
@@ -2979,7 +3108,7 @@ async def test_a_thumb_down_that_says_why_in_words_alone_reaches_the_store() -> 
     store = _Store()
     service = _service(store=store)
 
-    kept = await service.record_feedback(
+    kept = await service.feedback.record(
         owner_id=_OWNER,
         run_id="run-1",
         agent="main",
@@ -3006,7 +3135,7 @@ async def test_feedback_that_cannot_be_kept_is_refused_before_the_store_is_asked
     service = _service(store=store)
 
     with pytest.raises(AnswerRequestError, match="at least one reason"):
-        await service.record_feedback(
+        await service.feedback.record(
             owner_id=_OWNER,
             run_id="run-1",
             agent="main",
@@ -3023,7 +3152,7 @@ async def test_retracting_feedback_asks_the_store_for_the_owners_own() -> None:
     store = _Store()
     service = _service(store=store)
 
-    await service.retract_feedback(owner_id=_OWNER, run_id="run-1", agent="main", sequence=7)
+    await service.feedback.retract(owner_id=_OWNER, run_id="run-1", agent="main", sequence=7)
 
     assert store.retractions == [(_OWNER, "run-1", "main", 7)]
 
@@ -3042,9 +3171,9 @@ async def test_the_feedback_of_a_run_is_read_for_its_owner_and_unknown_to_anyone
     )
     service = _service(store=store)
 
-    assert await service.answer_feedback(owner_id=_OWNER, run_id="run-1") == store.feedback_rows
-    assert await service.answer_feedback(owner_id="other", run_id="run-1") is None
-    assert await service.answer_feedback(owner_id=_OWNER, run_id="missing") is None
+    assert await service.feedback.given(owner_id=_OWNER, run_id="run-1") == store.feedback_rows
+    assert await service.feedback.given(owner_id="other", run_id="run-1") is None
+    assert await service.feedback.given(owner_id=_OWNER, run_id="missing") is None
 
 
 async def test_child_control_and_reply_use_typed_store_methods() -> None:
@@ -3060,7 +3189,7 @@ async def test_child_control_and_reply_use_typed_store_methods() -> None:
     )
     service = _service(store=store)
 
-    steered = await service.control_child(
+    steered = await service.control.child(
         owner_id=_OWNER,
         run_id="run-1",
         child_session_id="child-1",
@@ -3068,7 +3197,7 @@ async def test_child_control_and_reply_use_typed_store_methods() -> None:
         content="focus",
         idempotency_key="steer-1",
     )
-    continued = await service.control_child(
+    continued = await service.control.child(
         owner_id=_OWNER,
         run_id="run-1",
         child_session_id="child-1",
@@ -3076,14 +3205,14 @@ async def test_child_control_and_reply_use_typed_store_methods() -> None:
         content="next",
         idempotency_key="continue-1",
     )
-    cancelled = await service.control_child(
+    cancelled = await service.control.child(
         owner_id=_OWNER,
         run_id="run-1",
         child_session_id="child-1",
         action="cancel",
         idempotency_key="cancel-1",
     )
-    replied = await service.reply_to_child(
+    replied = await service.control.reply(
         owner_id=_OWNER,
         run_id="run-1",
         request_id="req-1",
@@ -3117,7 +3246,7 @@ async def test_continuation_content_limit_is_transport_neutral() -> None:
     service = _service(store=_Store(run=terminal))
 
     with pytest.raises(ValueError, match="20000"):
-        await service.continuation_request(
+        await service.runs.continuation_request(
             owner_id=_OWNER,
             run_id="run-1",
             query="x" * 20_001,
@@ -3167,10 +3296,10 @@ async def test_follow_up_and_fork_reenter_one_acceptance_interface() -> None:
     )
     service = _service(store=_Store(run=terminal))
     created = RunCreation(run=_record(run_id="next"), replayed=False)
-    create = create_autospec(service.create, return_value=created)
-    service.create = create  # type: ignore[method-assign]
+    create = create_autospec(service.runs.create, return_value=created)
+    service.runs.create = create  # type: ignore[method-assign]
 
-    follow = await service.follow_up(
+    follow = await service.runs.follow_up(
         owner_id=_OWNER,
         run_id="run-1",
         query="next question",
@@ -3179,7 +3308,7 @@ async def test_follow_up_and_fork_reenter_one_acceptance_interface() -> None:
     )
     assert create.await_args is not None
     follow_request = create.await_args.kwargs["request"]
-    fork = await service.fork(
+    fork = await service.runs.fork(
         owner_id=_OWNER,
         run_id="run-1",
         query="other branch",
@@ -3226,7 +3355,7 @@ async def test_a_parent_without_a_session_refuses_a_continuation() -> None:
 
     for include_answer in (True, False):
         with pytest.raises(AnswerRequestError, match="no Agent Session"):
-            await service.continuation_request(
+            await service.runs.continuation_request(
                 owner_id=_OWNER,
                 run_id="run-1",
                 query="next question",
@@ -3253,10 +3382,10 @@ async def test_a_continuation_hashes_the_submission_and_not_its_own_identities()
         },
     )
     service = _service(store=_Store(run=terminal))
-    import dlightrag.application.answer_runs.service as service_module
+    import dlightrag.application.answer.service.runs as service_module
 
     async def request(include_answer: bool = False, query: str = "other branch"):
-        return await service.continuation_request(
+        return await service.runs.continuation_request(
             owner_id=_OWNER,
             run_id="run-1",
             query=query,
@@ -3276,13 +3405,19 @@ async def test_a_continuation_hashes_the_submission_and_not_its_own_identities()
         service_module._normalized_request(first).as_request()
     ) != run_request_fingerprint(service_module._normalized_request(retry).as_request())
     # ...and dropping those two fields is what makes the submission stable.
-    assert service._continuation_fingerprint(first) == service._continuation_fingerprint(retry)
-    assert service._continuation_fingerprint(first) != service._continuation_fingerprint(other)
-    assert service._continuation_fingerprint(first) != service._continuation_fingerprint(follow)
+    assert service.runs._continuation_fingerprint(first) == service.runs._continuation_fingerprint(
+        retry
+    )
+    assert service.runs._continuation_fingerprint(first) != service.runs._continuation_fingerprint(
+        other
+    )
+    assert service.runs._continuation_fingerprint(first) != service.runs._continuation_fingerprint(
+        follow
+    )
 
 
 def test_split_terms_reads_a_phrase_whole_and_han_whole_or_by_character() -> None:
-    from dlightrag.application.answer_runs.service import split_terms
+    from dlightrag.application.answer.service.transcript import split_terms
 
     assert split_terms("the branch question") == ("the", "branch", "question")
     assert split_terms('"branch question" report') == ("branch question", "report")
@@ -3310,13 +3445,13 @@ async def test_the_newest_screenshot_a_run_stored_is_read_whole() -> None:
     )
     service = _service(store=store)
 
-    stored = await service.latest_run_attachment(
+    stored = await service.artifacts.latest_attachment(
         owner_id=_OWNER, run_id="run-1", safe_name="screenshot"
     )
-    stranger = await service.latest_run_attachment(
+    stranger = await service.artifacts.latest_attachment(
         owner_id=_OWNER, run_id="run-1", safe_name="page.png"
     )
-    unknown = await service.latest_run_attachment(
+    unknown = await service.artifacts.latest_attachment(
         owner_id=_OWNER, run_id="another-run", safe_name="screenshot"
     )
 
@@ -3448,7 +3583,7 @@ async def test_run_overview_states_the_whole_run_agents_and_findings() -> None:
     store = _overview_store(result={"usage": _usage()})
     service = _service(store=store, protected_text=_protected_index().mask)
 
-    overview = await service.run_overview(owner_id=_OWNER, run_id="run-1")
+    overview = await service.observation.overview(owner_id=_OWNER, run_id="run-1")
 
     assert overview is not None
     assert overview.run_id == "run-1"
@@ -3512,7 +3647,7 @@ async def test_run_overview_masks_the_roster_label_it_states() -> None:
     )
     service = _service(store=store, protected_text=_protected_index().mask)
 
-    overview = await service.run_overview(owner_id=_OWNER, run_id="run-1")
+    overview = await service.observation.overview(owner_id=_OWNER, run_id="run-1")
 
     assert overview is not None
     child = next(agent for agent in overview.agents if agent.agent == _CHILD_SESSION)
@@ -3523,7 +3658,7 @@ async def test_run_overview_masks_the_roster_label_it_states() -> None:
 async def test_run_overview_states_no_usage_when_the_record_has_none() -> None:
     service = _service(store=_overview_store())
 
-    overview = await service.run_overview(owner_id=_OWNER, run_id="run-1")
+    overview = await service.observation.overview(owner_id=_OWNER, run_id="run-1")
 
     assert overview is not None
     assert overview.usage is None
@@ -3532,7 +3667,7 @@ async def test_run_overview_states_no_usage_when_the_record_has_none() -> None:
 async def test_run_overview_unknown_run_is_none() -> None:
     service = _service(store=_Store())
 
-    assert await service.run_overview(owner_id="another-owner", run_id="run-1") is None
+    assert await service.observation.overview(owner_id="another-owner", run_id="run-1") is None
 
 
 # ── The Run-level step search ──
@@ -3624,7 +3759,7 @@ async def test_search_run_steps_excludes_thinking_and_states_the_matches() -> No
     )
     service = _service(store=store)
 
-    read = await service.search_run_steps(
+    read = await service.observation.search_steps(
         owner_id=_OWNER, run_id="run-1", query=" filings ", limit=10
     )
 
@@ -3643,7 +3778,9 @@ async def test_search_run_steps_pages_matches_and_marks_them_from_the_whole_run(
     store = _search_store()
     service = _service(store=store)
 
-    head = await service.search_run_steps(owner_id=_OWNER, run_id="run-1", query="files", limit=2)
+    head = await service.observation.search_steps(
+        owner_id=_OWNER, run_id="run-1", query="files", limit=2
+    )
 
     assert head is not None
     assert [(step.agent, step.sequence, step.kind) for step in head.page] == [
@@ -3663,7 +3800,7 @@ async def test_search_run_steps_pages_matches_and_marks_them_from_the_whole_run(
         kind=head.page[0].kind,
     )
 
-    older = await service.search_run_steps(
+    older = await service.observation.search_steps(
         owner_id=_OWNER, run_id="run-1", query="files", limit=2, before=boundary
     )
 
@@ -3678,7 +3815,9 @@ async def test_search_run_steps_pages_matches_and_marks_them_from_the_whole_run(
 async def test_search_run_steps_a_query_with_no_words_matches_nothing() -> None:
     service = _service(store=_overview_store())
 
-    read = await service.search_run_steps(owner_id=_OWNER, run_id="run-1", query="   ", limit=10)
+    read = await service.observation.search_steps(
+        owner_id=_OWNER, run_id="run-1", query="   ", limit=10
+    )
 
     assert read is not None
     assert read.page == ()
@@ -3691,7 +3830,7 @@ async def test_search_run_steps_unknown_run_is_none() -> None:
     service = _service(store=_Store())
 
     assert (
-        await service.search_run_steps(
+        await service.observation.search_steps(
             owner_id="another-owner", run_id="run-1", query="a", limit=10
         )
         is None

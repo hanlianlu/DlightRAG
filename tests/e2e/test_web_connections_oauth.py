@@ -163,14 +163,6 @@ def _connections_deployment() -> Iterator[Deployment]:
             config = DlightragConfig(
                 _env_file=None,
                 deployment={"working_dir": tempfile.mkdtemp(prefix="dlightrag-e2e-oauth-")},
-                models={
-                    "chat": {
-                        "roles": {
-                            role: {"model": "fixture-model"}
-                            for role in ("extract", "query", "keyword", "vlm")
-                        }
-                    }
-                },
                 access={"auth_mode": "none"},
             )
             set_config(config)

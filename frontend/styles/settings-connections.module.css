@@ -78,7 +78,7 @@
   /* The row is full-bleed, so the keyboard ring sits inside it: the card clips overflow at its
    * own radius. */
   .cardToggle:focus-visible {
-    outline: 2px solid var(--color-control-ring);
+    outline: 2px solid var(--focus-ring-color);
     outline-offset: -2px;
   }
 
@@ -165,33 +165,7 @@
   }
 
   .presetChip:focus-visible {
-    outline: 2px solid var(--color-control-ring);
-  }
-
-  .field {
-    display: grid;
-    gap: var(--space-inline);
-    min-width: 0;
-  }
-
-  .fieldLabel {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-  }
-
-  .input {
-    background: var(--color-bg-subtle);
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-control);
-    box-sizing: border-box;
-    color: inherit;
-    font: inherit;
-    font-size: var(--font-size-detail);
-    min-height: var(--size-button);
-    min-width: 0;
-    padding-block: var(--space-inline);
-    padding-inline: var(--space-tight);
-    width: 100%;
+    outline: 2px solid var(--focus-ring-color);
   }
 
   .endpointRow {
@@ -204,7 +178,7 @@
   .endpoint {
     color: var(--color-text-muted);
     flex: 1;
-    font-family: SFMono-Regular, Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: var(--font-size-caption);
     line-height: var(--line-height-control);
     min-width: 0;
@@ -216,12 +190,6 @@
     flex-wrap: wrap;
     gap: var(--space-inline);
     justify-content: flex-end;
-  }
-
-  /* The buttons of an action row are as tall as the control ladder says, whichever class they wear. */
-  .actionsEnd > button,
-  .footer > button {
-    min-height: var(--size-button);
   }
 
   /* What deleting does on the left and the one way to do it on the right (a danger row), set off from
@@ -253,7 +221,7 @@
 
   .inlineInput {
     flex: 1 1 10rem;
-    width: auto;
+    min-width: 0;
   }
 
   .inlineHint {
@@ -280,28 +248,15 @@
 
   .headerName {
     flex: 1 1 9rem;
-    width: auto;
+    min-width: 0;
   }
 
   .headerValue {
     flex: 2 1 12rem;
-    width: auto;
+    min-width: 0;
   }
 
   /* ── Credential ── */
-
-  .segmented {
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-control);
-    display: grid;
-    grid-auto-columns: 1fr;
-    grid-auto-flow: column;
-
-    /* Three tiers: nothing, one static token, or the provider's grant. */
-    max-width: 18rem;
-    min-width: 0;
-    overflow: hidden;
-  }
 
   /* Where a static token travels: the default, or a header of the reader's own. */
   .transportChoices {
@@ -332,16 +287,8 @@
     padding-inline: var(--space-tight);
   }
 
-  .tag {
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-pill);
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    padding-inline: var(--space-inline);
-  }
-
   .credentialName {
-    font-family: SFMono-Regular, Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: var(--font-size-caption);
     overflow-wrap: anywhere;
   }
@@ -362,47 +309,13 @@
     color: var(--color-accent-text);
   }
 
-  .inputInvalid {
-    border-color: var(--color-danger);
-  }
-
-  .collisionNote {
-    color: var(--color-danger);
-    font-size: var(--font-size-caption);
-  }
-
-  .segment {
-    background: transparent;
-    border: 0;
-    border-inline-end: 1px solid var(--color-border-strong);
-    color: var(--color-text-muted);
-    cursor: pointer;
-    font: inherit;
-    font-size: var(--font-size-detail);
-    min-height: var(--size-button);
-    min-width: 0;
-    overflow: hidden;
-    padding-block: var(--space-inline);
-    padding-inline: 0;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .segment:last-child {
-    border-inline-end: 0;
-  }
-
-  .segmentActive {
-    background: var(--color-accent-surface);
-    color: var(--color-text-primary);
-  }
-
   /* ── Add row ── */
 
   .addRow {
     align-items: center;
     background: transparent;
     border: 0;
+    border-radius: var(--radius-card);
     color: var(--color-text-secondary);
     cursor: pointer;
     display: flex;
@@ -421,17 +334,13 @@
   }
 
   .addRow:focus-visible {
-    outline: 2px solid var(--color-control-ring);
+    outline: 2px solid var(--focus-ring-color);
     outline-offset: -2px;
   }
 
   @media (width <= 720px), (height <= 480px) {
     .fields {
       grid-template-columns: minmax(0, 1fr);
-    }
-
-    .segmented {
-      max-width: none;
     }
 
     .cardToggle {

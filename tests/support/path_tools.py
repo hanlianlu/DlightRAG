@@ -9,9 +9,6 @@ from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
 from dlightrag.engine.agent.environment.execution import ExecutionEnvironment
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
-)
 from dlightrag.engine.agent.tools.contracts import AgentTool
 from dlightrag.engine.agent.tools.files import (
     bash_tool,
@@ -29,16 +26,14 @@ def path_tools(
     environment: ExecutionEnvironment,
     *,
     scheduler: AccessScheduler,
-    search_toolchain: SearchToolchain | None = None,
 ) -> list[AgentTool]:
-    toolchain = search_toolchain or SearchToolchain(fd="fd", ripgrep="rg")
     return [
         read_tool(environment, scheduler),
         view_tool(environment, scheduler),
         bash_tool(environment, scheduler),
         edit_tool(environment, scheduler),
         write_tool(environment, scheduler),
-        grep_tool(environment, scheduler, search_toolchain=toolchain),
-        find_tool(environment, scheduler, search_toolchain=toolchain),
+        grep_tool(environment, scheduler),
+        find_tool(environment, scheduler),
         ls_tool(environment, scheduler),
     ]

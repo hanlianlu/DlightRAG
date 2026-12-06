@@ -26,16 +26,16 @@ from dlightrag.adapters.agent_browser.pool import (
 )
 from dlightrag.adapters.postgres.runtime.browser_leases import PGAgentBrowserLeaseStore
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     AgentBrowserSettings,
     BrowserHolder,
     RenderedPage,
 )
-from dlightrag.engine.answer.agent_browser.run import (
+from dlightrag.engine.agent.run.agent_browser.run import (
     RunAgentBrowser,
 )
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime, run_envelope
 from tests.support.agent_browser import (
     Served,

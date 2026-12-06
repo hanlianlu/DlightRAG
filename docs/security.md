@@ -260,8 +260,10 @@ already restricted network boundary.
 no database, corpus, parser, or model I/O. Readiness short-caches only the
 writable Operational State verdict; it does not probe corpus or provider state.
 Both surfaces expose only fixed component details, storage class names, and the
-confinement state an Agent's processes run under on this host (ADR 0024), never
-credentials, endpoint URIs, or inherited environment values.
+sandbox runtime an Agent's processes run in (ADR 0122), and the state of the Model Bindings
+(with the head's revision; for a first-start seed that failed, at most ten places in fixed words and a
+count, and no reason, which names workspaces and Connections and goes to the log), never
+credentials, endpoint URIs, free text from a seed or a corpus, or inherited environment values.
 
 ### Per-Surface Front Doors
 
@@ -395,8 +397,9 @@ changes its caller may make.
 | `workspace.create`, `.reset` | Workspace creation and identity-preserving Corpus Reset, including repair resume/supersession for reset |
 | `workspace.delete` | Workspace Delete, including repair resume for it; unknown mutation actions fail closed to this action |
 | `workspace.storage_status` | Read storage/promotion state |
-| `model_catalogue.write` | Change deployment-wide model catalogue |
+| `models.manage` | Manage the deployment's models: its [Model Connections](#model-connections) and keys, and the model catalogue |
 | `runtime_policy.manage` | Read and change the deployment's Runtime Policies |
+| `deployment_notices.read` | Read the deployment's [Notices](domain-language.md#notices): the models not being available, an operator's note |
 
 | Preset | Expansion |
 |---|---|
@@ -406,10 +409,14 @@ changes its caller may make.
 Presets affect only Actions, never Workspace matching. Deployment-wide actions
 require `workspaces: ["*"]`.
 
-`common_user` holds neither `model_catalogue.write` nor `runtime_policy.manage`:
+`common_user` holds none of `models.manage`, `runtime_policy.manage` and `deployment_notices.read`:
 `admin` over every workspace, or a rule that names the action over every workspace, does. A
 Runtime Policy lists the people it targets, so even reading one needs the action, and a
-workspace's creator does not hold it.
+workspace's creator does not hold it. A caller's own Notices (their Schedules, goals and
+Connections) need no Action; only the deployment's do, and a caller who lacks it sees none of them,
+not even that there are any. A `jwt` deployment with several people and no access rules shows the
+deployment's Notices to every caller, as it already shows them the Models page; such a deployment
+adds a rule.
 
 Actions guard the corpus and the deployment's own settings, not what a person does with their
 own state. The judgement someone gives a message of their own answer is theirs, like their
@@ -531,22 +538,110 @@ roots. Published descriptors and bytes remain owner/run scoped. See
 Execution modes:
 
 - `disabled`: no local execution tools;
-- `trust`: rooted file tools, and every Agent process runs under a kernel-enforced
-  allow-list — the Agentspace plus the runtime the toolchain needs and the
-  layers capabilities declare, which are read-only (executable only where the capability
-  runs what it serves). The corpus tree, the deployment's configuration, the
-  project tree, and other Runs' Agentspaces stay outside that view
-  ([ADR 0024](adr/0024-the-agent-sees-only-its-workspace.md)). Bash keeps the service
-  user's network authority, which is the deployment's to enforce with a network
-  policy rather than a path list. [`materialize`](resource-reading.md#materialize) copies
-  a Resource's admitted bytes into the Agentspace through the application process, so
-  the shell gains no credential and no route to the Blob plane. The copy is untrusted
-  content, like any file Bash fetches.
+- `sandbox`: rooted file tools in the application, and every Agent process (`bash`, Skill
+  scripts, the `rg` and `fd` the search tools run) in a sandbox container of the Run's own,
+  created by an OpenSandbox server on the Run's first process and killed when the Run settles
+  ([ADR 0122](adr/0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)).
+  A Child shares its parent's sandbox as it shares its Agentspace; no two Runs share one. There
+  is no mode that runs an Agent process beside the application.
+
+What a sandbox sees is a mount list that code declares, not a path list a deployment edits:
+
+| Mount | Access |
+|---|---|
+| The Run's Agentspace epoch, at the path the application uses | read-write; the working directory |
+| The operator-global Skill root | read-only |
+| The binding owner's Skill shard, never the shared parent or a sibling's | read-only |
+
+The corpus tree, the deployment's configuration, the project tree, other Runs' Agentspaces and
+the application's environment are not in a sandbox, and a declared layer that overlaps the corpus
+or the project tree fails composition ([ADR 0024](adr/0024-the-agent-sees-only-its-workspace.md)).
+The sandbox is built from the application's own image, which carries no configuration and no
+secret, so its environment is that image's plus a fixed set the application adds (a `HOME` and
+temporary directory inside the Agentspace, the locale and time zone): nothing is scrubbed, because
+nothing of the application's was ever in it. A sandbox runs as the image's unprivileged user, the
+application's own, so what an Agent writes is the application's to read.
+[`materialize`](resource-reading.md#materialize) copies a Resource's admitted bytes into the
+Agentspace through the application process, so the shell gains no credential and no route to the
+Blob plane. The copy is untrusted content, like any file Bash fetches.
+
+A sandbox's network is enforced outside its processes, by an egress sidecar the sandbox service
+starts beside it (`dns+nft` mode, which enforces IP ranges as well as names). The non-public
+ranges (RFC 1918, link-local including the cloud metadata address, loopback, CGNAT,
+documentation, multicast, and IPv6 unique-local) are denied in every policy: a constant in the
+code, not a setting, and listed ahead of every allow, so a name that resolves to one of them is
+refused whatever the allow-list says. Without a policy a sandbox would reach the Docker host's
+published ports, the containers on its networks and other sandboxes' `execd`, so every sandbox
+is created with one. What the rest of the network is depends on the Run's profile, the
+`sandbox_egress` [Runtime Policy](interfaces.md#runtime-policies) read when the Answer is accepted
+and pinned into the Run, so a recovered attempt applies the profile its acceptance saw and
+a pin that cannot be read is the narrower profile:
+
+- `open` (the default): the public network is allowed;
+- `allowlist`: everything is denied except the domains of
+  `answer.agent.sandbox.egress_allow`.
+
+A sandbox's `execd`, the daemon through which the application runs commands, is published on one
+address of the Docker host (`publish_host`, never all interfaces), and answers only to a random
+token the application generates for that sandbox alone on the Docker runtime, so another sandbox,
+another local process or a LAN peer cannot drive it. That address is loopback on Docker Desktop. On a
+Linux host a port bound to loopback is not reachable through `host-gateway`, where the sandbox
+service looks for it, so `OPENSANDBOX_PUBLISH_HOST` is the docker0 gateway there: `execd`'s ports are
+then reachable from the containers on that host and guarded by the token alone, while a sandbox
+itself is denied `172.16.0.0/12` by the egress floor. On the Kubernetes runtime the server signs
+each sandbox's token from a key ring of its own (`[execd] auth_signing_key_file`) and the application
+sends none; `execd` is reached at the sandbox pod's cluster address, which a NetworkPolicy in the
+sandbox namespace opens to the application and the sandbox service only. The sandbox service's own API is protected by
+`DLIGHTRAG_ANSWER__AGENT__SANDBOX__API_KEY`, a secret kept in `.env`. A sandbox's CPU, memory and
+process count are limited, its Linux capabilities are dropped and privilege escalation is refused,
+and its TTL, renewed while a process runs or is called, ends a sandbox whose worker died; a periodic
+sweep also kills the sandbox of any Run that no longer holds a live lease at the epoch the sandbox
+was made for. The Agentspace's own quota stays the application's check.
+
+Inside the sandbox, `execd` puts a floor under every process the Agent starts, from the
+`isolation.toml` the application's image carries (`docker/opensandbox-isolation.toml`): `no_new_privs`
+and a seccomp deny-list. The processes already run as the unprivileged `app` user with no capability
+in effect. The floor's capability layer, which trims the bounding set, needs `CAP_SETPCAP` in
+`execd`'s own effective set, and `execd` runs as `app` too, so that layer reports `degraded` and the
+seccomp layer holds. The application logs the state of each layer once per process: as information
+when it is what the image asks for (that capability state, Landlock off), and as a warning when a
+layer the image expects active, the init or seccomp, does not hold. Landlock, a filesystem
+allow-list inside the sandbox, is written in that file and turned off: the 1.3.0 launcher writes its
+own diagnostics to the stderr of every command, which the Agent would read in every tool result, and
+the paths in the file are the Compose deployment's own, so a natively running application (the `host`
+backend), whose trees are elsewhere, would find its Agentspace unwritable. The mount list stays what
+confines the filesystem a sandbox sees.
+
+A sandbox service the application cannot reach defers the Run as an `agent_sandbox`
+dependency outage ([RunRuntime](run-runtime.md#lifecycle)) with the usual backoff and ten
+deferrals, and fails it `dependency_unavailable` after that; no path runs the process on the host instead. A process call
+that breaks in transit is that call's failure and is never retried, since a process is not
+replayable. A service that refuses a deployment's request (a volume or path that cannot be
+mounted) is a configuration error: the Agent is told only that the environment could not be
+started, and the cause is logged for the operator.
+
+What the sandbox boundary is depends on the runtime the service is configured with, which
+`/health` and the Run trace report (`opensandbox:docker`, `opensandbox:kubernetes`, with
+`+kata`; DlightRAG reports it and does not set it):
+
+- On the Docker runtime a sandbox is a container on the application's host: it shares the host
+  kernel, so what holds it is the container runtime's namespaces, dropped capabilities, seccomp
+  profile and limits, and a kernel or runtime escape would reach the host. The sandbox service
+  holds the Docker socket, which makes it root on that host: the same authority a Compose user
+  already gives Docker, and the reason its API key and loopback port matter.
+- A Kubernetes runtime with Kata gives each sandbox a kernel of its own, so a process that
+  escapes its container still faces a second boundary. Owners are separated by a sandbox per Run,
+  the mount list and that runtime, not by the sandbox service's own tenants, which are not used.
+  gVisor is not offered: the server refuses it together with a network policy, and every sandbox
+  is created with one. That deployment also runs the `allowlist` profile and puts an operator
+  overlay in the egress image, the cluster's own ranges and a TCP port cap, which the sidecar
+  evaluates ahead of every Run policy, so no policy can reopen them
+  ([SaaS Deployment](operations.md#saas-deployment)).
 
 The chart renderers the image ships, `echarts-render` and `html-report`
-([Operations](operations.md#agent-chart-rendering)), sit under `/usr`, which the
-allow-list already grants read-only, so their executables run inside the same
-confinement, declare no layer, and reach nothing new. The HTML they can write is
+([Operations](operations.md#agent-chart-rendering)), are in the image a sandbox
+is built from, so their executables run inside the same sandbox, declare no layer, and
+reach nothing new. The HTML they can write is
 an Artifact like any other: active HTML, inert until the reader activates it
 under the [browser boundary](#answer-artifact-browser-boundary). `html-report`
 inlines its own runtime and ECharts, so a report needs no network, and its build
@@ -554,8 +649,8 @@ refuses markup and script the sandbox would refuse anyway; that spares the
 author a blank chart and is not a boundary, which stays the sandboxed frame and
 its CSP.
 
-Root checks are not a shell sandbox. Research reaches outside tools only through
-its owner's Personal MCP Connections, pinned per Run and gated per effect, with
+The file tools' root checks are not what confines a process; its sandbox is. Research reaches
+outside tools only through its owner's Personal MCP Connections, pinned per Run and gated per effect, with
 in-flight writes cancelled best-effort and never replayed
 ([contract](personal-mcp-connections.md)), and through the deployment's Agent Browser
 ([boundary](#agent-browser-boundary)). Network policy can deny access but
@@ -567,7 +662,7 @@ results do not.
 
 All Agent/child/Fast mutations are fenced by owner, run lease, epoch, and
 register sequence. A completed child outcome is persisted so replay cannot
-re-enter it. A staged Fast result replays without another model call.
+re-enter it. A Fast request whose commit was lost is assembled again, since assembling only reads; one that committed is sent again from the stored request with the evidence it was built from, and an answer that committed is never asked for twice.
 
 ### Agent Schedules
 
@@ -578,7 +673,7 @@ scheduled fire, a goal round and any continuation kind not named as a person's n
 Child never does; the Agent acts under the identity of the owner's latest human turn, kept for a day,
 and never names an owner; the owner's minimum interval, cap on active Schedules and per-Schedule
 default ceiling apply to it, and it sets no goal and no ceiling of its own. A turn makes one Schedule,
-and each Schedule records whether the owner or the Agent last wrote it (`changed_by`).
+and each Schedule records whether the owner, the Agent or the deployment itself last wrote it (`changed_by`).
 
 Residual risk, recorded rather than solved:
 
@@ -644,7 +739,7 @@ hands over and accepts back.
   outcome, and the directory is removed when the copy ends. What a call admits, and the
   caps on a download's size, time, and number, are in
   [Resource reading](resource-reading.md#browser-captures-and-downloads).
-- **Upload.** `upload` exists only where the Run has an Agentspace (`trust`). It reads
+- **Upload.** `upload` exists only where the Run has an Agentspace (execution `sandbox`). It reads
   regular files the Agentspace tools could read, through the same path rules and the same
   integrity latch, checked again once it holds the file, and hands them to a file input, at
   most 50 MiB in a call, measured before any file is read: it sends Agentspace files to
@@ -881,11 +976,92 @@ Artifact boundary above, fetch a video into a Run, or rewrite stored Answers.
 | Local | Loopback REST/MCP + `none` |
 | Trusted internal | `simple` behind network restriction |
 | Enterprise multi-user | `jwt` with an issuer's published keys; Access Rules for workspace policy |
+| SaaS (many owners) | `jwt` as above, the Agent's sandboxes on Kubernetes with Kata and default-deny egress ([SaaS Deployment](operations.md#saas-deployment)) |
 
 Public MCP requires non-loopback bind, authentication, and explicit
 `interfaces.mcp.allowed_hosts`/`allowed_origins`; browser clients also need
 `access.cors_allow_origins`. Host/Origin DNS-rebinding protection remains active
 even with bearer auth.
+
+### Web Push (Notices)
+
+Web Push ([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)
+Decision 12) crosses a security boundary because a browser supplies the HTTPS endpoint URL the server
+posts to, and because delivery happens outside an interactive request:
+
+- **Endpoint SSRF allowlist.** `notices.push.endpoint_hosts` (default: `fcm.googleapis.com`,
+  `updates.push.services.mozilla.com`, `web.push.apple.com`, `notify.windows.com`) bounds every
+  subscription. An endpoint is accepted only on `https` default port whose host equals or is a
+  subdomain of one of those hosts; disallowed hosts are refused at registration (`422`) and never
+  contacted, and outbound requests disable HTTP redirects.
+- **Sealed secrets under the key ring.** The deployment's P-256 VAPID private key is sealed with
+  `CredentialCipher` under label `web-push-vapid` (binding `("vapid",)`), and each subscription's
+  endpoint and `p256dh`/`auth` keys are sealed under label `web-push-subscription` bound to
+  `subscription_id`. Only the SHA-256 `endpoint_hash` is kept plain for uniqueness. Both stores
+  implement `SealedStore` so key ring maintenance re-seals them on rotation, and without a key ring
+  Web Push fails closed.
+- **Send-time authorization.** Deployment Notices are sent to a subscription only while its stored
+  principal is under 30 days old and passes `deployment_notices.read` against the current access rules,
+  so a demoted administrator stops receiving them at once.
+- **CSRF and payload boundary.** `PUT` and `DELETE /web/api/push/subscription` require the Web's
+  double-submit CSRF token in every auth mode. Outbound push payloads (`{v: 1, ...}`, <= 2 KiB) are
+  encrypted with RFC 8291 (`aes128gcm`), signed with RFC 8292 (VAPID, `sub` set to the registration
+  origin), and carry only localized registry templates — never model text or secrets.
+
+### Model Connections
+
+A Model Connection ([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)) is one account at one endpoint: where a model, an embedding, a
+reranker or a Web provider is to be called, and with which keys. No model or Web key is in `.env` or
+`config.yaml`: those are the retired variables, and startup refuses them. Its secret,
+`{"keys": [...], "headers": {...}}`, is sealed under the deployment key ring with the label
+`model-connection`, bound to the Connection and its `secret_version`, so an envelope opens for no other
+consumer, no other Connection, and no other version of its own secret. Everything about it needs
+`models.manage`, which ordinary callers never hold, and no response, log line, audit row or error message
+ever carries a key, a header value, an envelope or a response body of a provider.
+
+- **Write-only.** A request may carry keys and request headers; a Connection is read back as its name, the
+  host it calls, a six-digit tag of its first key, its state, its secret version, how its last check went,
+  and who changed it and when.
+- **The endpoint never changes.** It is validated at creation by the deployment's `models.endpoint_policy`
+  (`require_https`, `allow_private_hosts`; [Configuration](configuration.md#model-connections-and-bindings)): its host
+  is resolved, and a name that leads to a private address, or a number shorthand such as `2130706433`, is
+  refused. The same check runs again before a key is sent. A new endpoint is a new Connection, and
+  credentials belong in the keys and headers, never in the URL. No model client follows a redirect or
+  reads a proxy from the environment, so a redirect cannot carry a key or header to another host; a name that changes its answer after the check
+  (DNS rebinding) is the deployment's network egress to contain (network policy, the cloud metadata
+  service's own protection, an egress proxy), not the product's. A reader
+  replica reads Connections and changes none.
+- **Headers are headers.** A Connection's request headers are sent as HTTP headers on the OpenAI and
+  Anthropic wires, never in a request body; the Gemini, embedding, rerank and Web wires send none, and a use
+  on them is refused for a Connection that holds some.
+- **Rotation** replaces the secret one version on. It is saved even when its check fails, and the failure
+  comes back as a warning, since the old key may already be dead. **Revocation** erases the envelope at once.
+- **A check** is one real request through the production adapter of the wire a use names (a 16-token chat
+  completion, an embedding of the dimension asked for, a rerank of two documents, a Web provider's cheapest
+  request; a pool's keys at once), with no retries and no redirect followed, under a 30-second bound. It
+  records the time, the outcome, the latency and a short failure class (`unauthorized`, `rate_limited`,
+  `timeout`, ...) and keeps nothing the provider said. A Web adapter that calls a fixed host (Exa, Tavily,
+  DeepSeek) takes only a Connection with no endpoint of its own or that host.
+- **Audit.** `dlightrag_model_config_audit` records who created, renamed, rotated, retired, revoked and
+  checked a Connection, and when, in the transaction of the change; one structured log line carries the same
+  fields.
+- **Credentials are not pinned.** A Run pins the Model Bindings revision it was accepted with, never a key:
+  it resolves its Connection's current secret on each call, so a rotation reaches a Run under way and a
+  revoked Connection fails its next call as `model_connection_revoked`, never by switching to another
+  model. Revocation reaches every process within one notification, or one resynchronization period if one is
+  lost; a request already sent completes. A Web chain is the exception: a revoked position is unavailable like
+  a cooling one and the walk goes on. A key ring that cannot open a secret defers the Run as a dependency
+  outage.
+- **The first-start seed** is the one place keys are plaintext on disk: the setup wizard writes them as
+  `model-seed.yaml` (mode `0600`, by the user the service runs as, in the working directory, never in an
+  argument) and a writer applies and deletes the file at its first start. Where Model Bindings exist it is
+  deleted unread; one that fails its check stays for the operator to fix, and `/health`, open to anyone who
+  reaches the port, says only where and at which step, in fixed words, never why or a key.
+- **The ring** that seals them is the one Connection Grants and Agent Accounts use. It is a file in the
+  working directory, not in the database, so a database backup holds only sealed envelopes
+  ([Backup](operations.md#backup-and-moving-to-another-machine)). Its rotation re-seals
+  every consumer, a bounded page of each a minute ([Key Ring Rotation](operations.md#key-ring-rotation));
+  losing it makes every Connection's keys unreadable until an administrator rotates them in again.
 
 ### Personal Connection Authorization
 

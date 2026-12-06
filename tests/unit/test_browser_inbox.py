@@ -7,20 +7,20 @@ from datetime import UTC, datetime, timedelta
 
 from pydantic import SecretStr
 
+from dlightrag.agent_modules.agent_browser.tools import browser_tool
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
-from dlightrag.engine.agent.tools.contracts import ToolResult
-from dlightrag.engine.answer.agent_browser.accounts import (
+from dlightrag.engine.agent.run.agent_browser.accounts import (
     StoredAgentAccount,
     owner_alias,
 )
-from dlightrag.engine.answer.agent_browser.mailbox import (
+from dlightrag.engine.agent.run.agent_browser.mailbox import (
     AgentMailboxError,
     MailListing,
     MailObject,
 )
-from dlightrag.engine.answer.tools.browser import browser_tool
+from dlightrag.engine.agent.tools.contracts import ToolResult
 from tests.support.agent_browser import inert_browser_host
 from tests.support.tool_helpers import recording_tool_runtime
 

@@ -103,7 +103,7 @@ Rendered Read, Browser Capture, Resource Materialization, and Blob.
   admitted to that path, byte for byte, so a process the Agent runs can open the file
   itself: `read` returns a text view, which for a CSV collapses a line break inside a
   cell, and `bash` cannot reach a Resource at all. It is declared only with execution
-  `trust`, beside `write`, and every Child holds it by default
+  `sandbox`, beside `write`, and every Child holds it by default
   ([ADR 0033](adr/0033-resource-materialization.md)). Nothing copies a Resource unless
   the Agent asks.
 - What copies: an upload, a lazily held one loading as its first read would and
@@ -151,7 +151,7 @@ Rendered Read, Browser Capture, Resource Materialization, and Blob.
   derived from the same identity and bound to their Resource and focus; a cursor
   never crosses a Run.
 - An upload is admitted only when a Run can read it, by one rule in
-  `engine/answer/resources/admission.py`: its type admits an image, a document a
+  `application/answer/resources/admission.py`: its type admits an image, a document a
   converter turns into text, a listed text type, or a `text/*` media type, and
   any other upload is decided by its bytes, admitted when they verify as an image
   or decode as text. Every transport applies that rule at acceptance and refuses
@@ -173,12 +173,15 @@ Rendered Read, Browser Capture, Resource Materialization, and Blob.
   Fetched bytes are persisted before the tool result settles and are never
   fetched again during recovery.
 - Direct anonymous HTTP runs first. When it fails or yields no text for a
-  textual resource, the configured Extract chain supplies text once. Its steps run
-  in order and the first usable result wins: the hosted providers (Exa, Tavily, DeepSeek),
-  then the Agent Browser, which a Research Run with a browser appends unless the
-  configuration places it elsewhere
-  ([Public Web Sources](configuration.md#public-web-sources)). A URL the local
-  policy rejects never reaches an external provider or the browser.
+  textual resource, the Extract chain of the Model Bindings revision the Run pinned
+  supplies text once. Its steps run in order and the first usable result wins: the
+  hosted providers (Exa, Tavily, DeepSeek) and the Agent Browser, each where the
+  chain places it. The browser is a step only where the chain names it; none is
+  appended for a configured browser
+  ([Public Web Sources](configuration.md#public-web-sources)). A Research Run whose
+  deployment has no browser passes that step over and says so in the step's note;
+  Fast has none by design and skips it silently. A URL the local policy rejects never
+  reaches an external provider or the browser.
 - Extract text becomes the snapshot only when the fetch failed. When the fetch
   succeeded but its bytes hold no text, the bytes stay the snapshot and the
   Extract text is their text view, recorded and restored with them, so `view`
@@ -230,7 +233,7 @@ itself.
   survives.
 - **Downloads.** A download is typed by its filename, then by a PDF signature, and is
   otherwise opaque. It becomes Evidence when `read` or `view` reads it, as any Resource
-  does, not when it is admitted. With `trust`, a process that needs the file itself, a CSV
+  does, not when it is admitted. With execution `sandbox`, a process that needs the file itself, a CSV
   to compute over, takes it with [`materialize`](#materialize).
 - **Handles and settlement.** A handle is minted from the Agent Session, the call, and the
   file's place in the call, so a recovered Run mints the handles it already printed. The

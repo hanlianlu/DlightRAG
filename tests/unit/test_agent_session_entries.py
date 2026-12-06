@@ -62,7 +62,6 @@ def test_every_semantic_entry_round_trips_its_canonical_payload() -> None:
             content="",
             stop_reason="tool_use",
             tool_calls=(ToolCall("c1", "lookup", {"value": "x"}),),
-            acceptance_id="host-turn-1",
         ),
         ToolResultMessageEntry(
             **common,

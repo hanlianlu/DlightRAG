@@ -12,27 +12,23 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from dlightrag.agent_modules.artifacts.tools import (
+    AttachArtifactArgs,
+    attach_artifact_declaration,
+    attach_artifact_tool,
+)
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
+from dlightrag.engine.agent.run.published_artifacts import PublicationLimits, artifact_resource_id
 from dlightrag.engine.agent.sealed_artifact import SealedArtifact
 from dlightrag.engine.agent.skill_delivery import DeliveryLedger
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
 from dlightrag.engine.agent.skill_reads import RequiredRead, SkillRead
 from dlightrag.engine.agent.skills import SealedArtifactDeclaration
-from dlightrag.engine.agent.tools.contracts import (
-    AdmittedBytes,
-    DeclaredSource,
-    ToolResult,
-    ToolRuntime,
-)
-from dlightrag.engine.answer.publication import PublicationLimits, artifact_resource_id
-from dlightrag.engine.answer.tools.artifacts import (
-    AttachArtifactArgs,
-    attach_artifact_declaration,
-    attach_artifact_tool,
-)
+from dlightrag.engine.agent.tools.contracts import AdmittedBytes, ToolResult, ToolRuntime
+from dlightrag.engine.sources import DeclaredSource
+from tests.support.host_sandbox import HostEnvironment
 from tests.support.tool_helpers import recording_tool_runtime, tool_runtime
 
 _PROTECTED_DOCUMENT = (
@@ -141,7 +137,7 @@ async def test_attaching_without_a_loaded_skill_says_the_reader_record_is_unatte
 async def test_attach_artifact_validates_off_the_event_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from dlightrag.engine.answer.tools import artifacts
+    from dlightrag.agent_modules.artifacts import tools as artifacts
 
     root = tmp_path / "artifacts"
     root.mkdir()
@@ -228,7 +224,7 @@ def _restoring_tool(tmp_path: Path, content: bytes, calls: list[str] | None = No
         root,
         scheduler=AccessScheduler(),
         limits=PublicationLimits(),
-        environment=LocalExecutionEnvironment(tmp_path),
+        environment=HostEnvironment(tmp_path),
         admitted_bytes_reader=reader,
     )
     return tool, root
@@ -331,7 +327,7 @@ def _source_tool(tmp_path: Path, *, sources: list[str]):
         root,
         scheduler=AccessScheduler(),
         limits=PublicationLimits(),
-        environment=LocalExecutionEnvironment(tmp_path),
+        environment=HostEnvironment(tmp_path),
     )
     return tool, root
 
@@ -399,7 +395,7 @@ async def test_reopening_a_published_deliverable_brings_back_what_built_it(tmp_p
         root,
         scheduler=AccessScheduler(),
         limits=PublicationLimits(),
-        environment=LocalExecutionEnvironment(tmp_path),
+        environment=HostEnvironment(tmp_path),
         admitted_bytes_reader=reader,
     )
 
@@ -440,7 +436,7 @@ async def test_a_workspace_reached_through_a_symlink_restores_like_any_other(
         linked / "artifacts",
         scheduler=AccessScheduler(),
         limits=PublicationLimits(),
-        environment=LocalExecutionEnvironment(linked),
+        environment=HostEnvironment(linked),
         admitted_bytes_reader=reader,
     )
 
@@ -464,7 +460,7 @@ async def test_a_successful_attach_previews_the_record_the_reader_will_see(
         root,
         scheduler=AccessScheduler(),
         limits=PublicationLimits(),
-        environment=LocalExecutionEnvironment(tmp_path),
+        environment=HostEnvironment(tmp_path),
         delivery_ledger=_ledger_with_a_missing_read(),
     )
 
@@ -491,7 +487,7 @@ async def test_an_html_page_without_the_toolkit_provenance_is_named_in_the_previ
         root,
         scheduler=AccessScheduler(),
         limits=PublicationLimits(),
-        environment=LocalExecutionEnvironment(tmp_path),
+        environment=HostEnvironment(tmp_path),
         delivery_ledger=_ledger_for_a_skill_without_a_verifier(),
     )
 
@@ -517,7 +513,7 @@ async def test_a_toolkit_built_page_and_a_covered_record_add_no_preview_line(
         root,
         scheduler=AccessScheduler(),
         limits=PublicationLimits(),
-        environment=LocalExecutionEnvironment(tmp_path),
+        environment=HostEnvironment(tmp_path),
         delivery_ledger=_ledger_for_a_skill_without_a_verifier(),
     )
 
@@ -536,7 +532,7 @@ async def test_an_attach_without_a_ledger_says_nothing_new(tmp_path: Path) -> No
         root,
         scheduler=AccessScheduler(),
         limits=PublicationLimits(),
-        environment=LocalExecutionEnvironment(tmp_path),
+        environment=HostEnvironment(tmp_path),
     )
 
     result = await tool.execute(AttachArtifactArgs(path="analysis.md"), tool_runtime())

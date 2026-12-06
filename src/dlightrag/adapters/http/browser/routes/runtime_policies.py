@@ -5,17 +5,16 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Request
 
-from dlightrag.adapters.http.browser.deps import enforce_web_access, get_application
+from dlightrag.adapters.http.browser.deps import (
+    enforce_web_access,
+    get_application,
+    web_actor,
+)
 from dlightrag.application.access.control import AccessAction
-from dlightrag.application.answer_runs.child_roster import stamp
+from dlightrag.application.answer.views.child_roster import stamp
 from dlightrag.application.policies.service import PolicyState
 
 router = APIRouter()
-
-
-def _actor(request: Request) -> str:
-    user = getattr(request.state, "user_context", None)
-    return str(getattr(user, "user_id", None) or "anonymous")
 
 
 def _view(state: PolicyState) -> dict[str, Any]:
@@ -40,7 +39,7 @@ async def write_runtime_policy(
 ) -> dict[str, Any]:
     """Replace a policy's document whole. It holds from the next request on."""
     await enforce_web_access(request, AccessAction.RUNTIME_POLICY_MANAGE, None)
-    return _view(await get_application(request).policies.write(key, document, _actor(request)))
+    return _view(await get_application(request).policies.write(key, document, web_actor(request)))
 
 
 __all__ = ["router"]

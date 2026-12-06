@@ -162,16 +162,9 @@
     border-block-start: 1px solid var(--color-divider);
   }
 
-  /* What kind of statement it is, in a small pill: the words say it, not the colour. */
+  /* What kind of statement it is, in a `.dl-tag`: the words say it, not the colour. */
   .kind {
-    border: 1px solid var(--color-border-subtle);
-    border-radius: var(--radius-pill);
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
     margin-block-start: var(--space-inline);
-    padding-inline: var(--space-tight);
-    white-space: nowrap;
   }
 
   .text {

@@ -6,14 +6,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
-)
+from dlightrag.agent_modules.artifacts.tools import AttachArtifactArgs
 from dlightrag.engine.agent.skills import SkillCatalog, SkillsBundle, builtin_skills_root
-from dlightrag.engine.answer.evidence import EvidenceLedger
-from dlightrag.engine.answer.tools.artifacts import AttachArtifactArgs
-from dlightrag.engine.answer.tools.composition import compose_research_tools
+from dlightrag.engine.agent.tools.contracts import AgentTool
+from tests.support.modules import composed_tools, corpus_hosts, registry_of, run_services
 from tests.support.tool_helpers import tool_runtime
+from tests.support.tool_shapes import ToolShape
 
 
 async def _retrieve(_query: str) -> object:
@@ -42,31 +40,22 @@ def test_council_skill_is_packaged_builtin_with_autonomous_metadata() -> None:
 def test_council_catalog_presence_does_not_widen_child_tools() -> None:
     empty = SkillsBundle()
     bundled = SkillsBundle(builtin_root=builtin_skills_root())
-    without_skills = compose_research_tools(
-        evidence=EvidenceLedger(),
-        trace={},
-        retrieve_knowledge_base=_retrieve,  # type: ignore[arg-type]
-        search_web=None,
-        injected_tools=[],
-        register_web_source=None,
-        environment=MagicMock(),
-        artifacts_root=Path("/unused/artifacts"),
-        child=True,
-        search_toolchain=SearchToolchain(),
-    )
-    with_council = compose_research_tools(
-        evidence=EvidenceLedger(),
-        trace={},
-        retrieve_knowledge_base=_retrieve,  # type: ignore[arg-type]
-        search_web=None,
-        injected_tools=[],
-        register_web_source=None,
-        environment=MagicMock(),
-        artifacts_root=Path("/unused/artifacts"),
-        skill_tools=list(bundled.tools(child=True)),
-        child=True,
-        search_toolchain=SearchToolchain(),
-    )
+    registry = registry_of(ToolShape(environment=True, skills="load"), Path())
+
+    def child_tools(skills: SkillsBundle | None) -> list[AgentTool]:
+        return composed_tools(
+            run_services(
+                hosts=corpus_hosts(_retrieve),
+                environment=MagicMock(),
+                artifacts_root=Path("/unused/artifacts"),
+                skills=skills,
+            ),
+            registry=registry,
+            child=True,
+        )
+
+    without_skills = child_tools(None)
+    with_council = child_tools(bundled)
     without_names = {tool.name for tool in without_skills}
     with_names = {tool.name for tool in with_council}
 
@@ -109,17 +98,14 @@ async def test_composition_hands_the_publication_gate_the_skills_it_must_protect
     (artifacts / "chart.md").write_bytes(document)
     tools = {
         tool.name: tool
-        for tool in compose_research_tools(
-            evidence=EvidenceLedger(),
-            trace={},
-            retrieve_knowledge_base=_retrieve,  # type: ignore[arg-type]
-            search_web=None,
-            injected_tools=[],
-            register_web_source=None,
-            environment=MagicMock(),
-            artifacts_root=artifacts,
-            protected_digests=catalog.protected_digests(),
-            search_toolchain=SearchToolchain(),
+        for tool in composed_tools(
+            run_services(
+                hosts=corpus_hosts(_retrieve),
+                environment=MagicMock(),
+                artifacts_root=artifacts,
+                protected_digests=catalog.protected_digests(),
+            ),
+            registry=registry_of(ToolShape(environment=True), Path()),
         )
     }
 

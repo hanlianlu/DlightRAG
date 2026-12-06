@@ -1,65 +1,16 @@
 # DlightRAG 2.0 canonical configuration
 # Priority: env > .env > config.yaml > defaults
 
+# Which endpoint, key and model each role calls is not configured here: Model Connections and Model
+# Bindings live in PostgreSQL, set in Settings or with `dlightrag-models apply`, or from the
+# first-start seed the setup wizard writes (docs/configuration.md#model-connections-and-bindings).
+# What stays is what the process decides.
 models:
-  chat:
-    default:
-      provider: openai
-      api_family: response
-      model: z-ai/glm-5.3-flash
-      base_url: https://openrouter.ai/api/v1
-      temperature: 1.0
-      reasoning: max
-    roles:
-      # DeepSeek rejects the json_schema response_format type, so every role on
-      # it declares json_object explicitly. This is endpoint-specific, not the
-      # shipped default: other endpoints keep the `auto` (strict schema) path.
-      extract:
-        provider: openai
-        model: deepseek-flash
-        base_url: https://api.deepseek.com
-        temperature: 0.0
-        reasoning: off
-        structured_output: json_object
-      keyword:
-        provider: openai
-        model: deepseek-flash
-        base_url: https://api.deepseek.com
-        temperature: 0.0
-        reasoning: off
-        structured_output: json_object
-      query:
-        provider: openai
-        api_family: response
-        model: deepseek-flash
-        base_url: https://api.deepseek.com
-        temperature: 0.7
-        reasoning: off
-        # Agentic turns (tool loops) still think, but a measured 35k-token first
-        # turn at ~200 tok/s cost minutes before the first tool call. high keeps
-        # the loop responsive; raise deliberately, not by default.
-        agentic_reasoning: high
-        structured_output: json_object
-      vlm:
-        provider: openai
-        model: deepseek-flash
-        base_url: https://api.deepseek.com
-        temperature: 0.0
-        reasoning: off
-        structured_output: json_object
-  embedding:
-    provider: voyage
-    model: voyage-multimodal-3.5
-    base_url: https://api.voyageai.com/v1
-    dim: 1024
-    input_modality: auto
-    max_concurrency: 16
-    batch_size: 64
-  rerank:
-    enabled: true
-    strategy: voyage_reranker
-    model: rerank-3-lite
-    input_modality: auto
+  # LightRAG sizes its queues when a workspace is built: these are the process's, whatever
+  # Model Bindings revision a call runs on.
+  lightrag:
+    embedding_concurrency: 16
+    embedding_batch_size: 64
 
 deployment:
   # Relative to the process working directory. In the bundled image this
@@ -107,8 +58,10 @@ answer:
     max_attachment_bytes: 104857600
     max_total_attachment_bytes: 134217728
   agent:
-    # disabled | trust. Trust confines every Agent process to its Agent Workspace.
-    execution_environment: trust
+    # disabled | sandbox. Sandbox runs every Agent process in a sandbox of the Run's own, which sees
+    # its Agent Workspace and the layers capabilities declare (ADR 0122); it needs the OpenSandbox
+    # server (docker compose starts it) and answer.agent.sandbox below.
+    execution_environment: sandbox
     # Durable Agent memory: the notes one Agent Session keeps, independent of any
     # Run's workspace quota. A note that does not fit is refused for that note alone
     # (never truncated, never evicted) and stays in the writing Run's own copy.

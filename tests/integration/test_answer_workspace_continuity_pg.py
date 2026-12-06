@@ -18,14 +18,14 @@ import asyncpg
 import pytest
 
 from dlightrag.adapters.postgres.answer.agentspace import PGAgentspaceStore
-from dlightrag.engine.answer.agentspace import (
+from dlightrag.engine.agent.run.agentspace import (
     AgentspaceSeed,
-    bind_run_agentspace,
     session_heads_root,
     stage_session_head,
 )
 from dlightrag.engine.runtime.agentspace import AgentspaceHeadCommit
 from tests.conftest import FingerprintingRunStore
+from tests.support.host_sandbox import bind_run_agentspace
 from tests.support.pg import (
     PG_CONN_KWARGS,
     drop_database,

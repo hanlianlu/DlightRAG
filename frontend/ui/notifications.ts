@@ -103,7 +103,11 @@ export class DlNotificationOffer extends LightElement {
   #accept = async (): Promise<void> => {
     this.visible = false;
     try {
-      if (await Notification.requestPermission() !== 'default') rememberAsked();
+      const result = await Notification.requestPermission();
+      if (result !== 'default') rememberAsked();
+      if (result === 'granted') {
+        this.dispatchEvent(new CustomEvent('dl-notifications-granted', {bubbles: true}));
+      }
     } catch {
       rememberAsked();
     }

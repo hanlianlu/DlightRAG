@@ -255,7 +255,7 @@ class DlSettingsAgentAccounts extends LightElement {
   /** Where a table has no room, each account is three lines: the website, how it signs in, and when it last did. */
   #list(accounts: readonly AgentAccount[], now: Date, locale: string): TemplateResult {
     return html`
-      <ul class="${shared.list} ${shared.divided}">
+      <ul class="dl-list-card" role="list">
         ${repeat(accounts, (account) => account.site, (account) => {
           const {primary} = identityOf(account);
           const when = account.lastUsedAt
@@ -307,12 +307,9 @@ class DlSettingsAgentAccounts extends LightElement {
           muted: !usable,
           onToggle: this.#toggleRegistration,
         })}
-        ${view.accounts.length === 0 ? this.#empty() : html`
-          <div class=${shared.card}>
-            ${this.#narrow.narrow
-              ? this.#list(view.accounts, now, locale)
-              : this.#table(view.accounts, now, locale)}
-          </div>`}
+        ${view.accounts.length === 0 ? this.#empty() : this.#narrow.narrow
+          ? this.#list(view.accounts, now, locale)
+          : html`<div class=${shared.card}>${this.#table(view.accounts, now, locale)}</div>`}
       </div>`;
   }
 

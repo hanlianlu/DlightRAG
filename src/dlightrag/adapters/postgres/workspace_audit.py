@@ -11,7 +11,7 @@ from typing import Any
 from dlightrag.adapters.postgres.core._pool import pg_pool
 from dlightrag.application.config.loading import get_config, load_config, set_config
 from dlightrag.application.config.sections import DlightragConfig
-from dlightrag.engine.answer.agentspace import (
+from dlightrag.engine.agent.run.agentspace import (
     RunAgentspaceAudit,
     audit_run_agentspaces,
     resolve_agentspace_root,

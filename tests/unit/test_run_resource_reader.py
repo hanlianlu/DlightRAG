@@ -3,7 +3,7 @@
 
 import pytest
 
-from dlightrag.application.answer_runs.service import AnswerService
+from dlightrag.application.answer.service import Answers
 from tests.unit.test_answer_service import (
     _OWNER,
     _fetched_resource,
@@ -13,7 +13,7 @@ from tests.unit.test_answer_service import (
 )
 
 
-def _service_with(store: _Store) -> AnswerService:
+def _service_with(store: _Store) -> Answers:
     return _service(store=store)
 
 
@@ -26,7 +26,7 @@ async def test_an_accepted_upload_is_reachable_by_its_resource_id() -> None:
     store._blobs["d0"] = b"content"
     service = _service_with(store)
 
-    resolved = await service.run_resource(
+    resolved = await service.artifacts.resource(
         owner_id=_OWNER, run_id=store._run.run_id, resource_id="current_attachment-0"
     )
     assert resolved is not None
@@ -35,13 +35,13 @@ async def test_an_accepted_upload_is_reachable_by_its_resource_id() -> None:
     assert resolved.filename == "notes.md"
     assert resolved.digest == "d0"
 
-    streamed = await service.open_run_resource(
+    streamed = await service.artifacts.open_resource(
         owner_id=_OWNER, run_id=store._run.run_id, resource_id="current_attachment-0"
     )
     assert streamed is not None
     assert b"".join([piece async for piece in streamed]) == b"content"
     assert (
-        await service.run_resource_size(
+        await service.artifacts.resource_size(
             owner_id=_OWNER, run_id=store._run.run_id, resource_id="current_attachment-0"
         )
         == 7
@@ -58,14 +58,14 @@ async def test_a_worker_resource_is_reachable_by_the_id_it_recorded() -> None:
     store._blobs["d1"] = b"png"
     service = _service_with(store)
 
-    resolved = await service.run_resource(
+    resolved = await service.artifacts.resource(
         owner_id=_OWNER, run_id=store._run.run_id, resource_id="res-view-1"
     )
     assert resolved is not None
     assert resolved.registry == "resource"
     assert resolved.reference_kind is None
     assert resolved.mime_type == "image/jpeg"
-    read = await service.read_run_resource(
+    read = await service.artifacts.read_resource(
         owner_id=_OWNER, run_id=store._run.run_id, resource_id="res-view-1"
     )
     assert read is not None
@@ -83,19 +83,21 @@ async def test_an_adopted_entry_attachment_resolves_like_any_other_id() -> None:
     store._blobs["d9"] = b"page"
     service = _service_with(store)
 
-    resolved = await service.run_resource(
+    resolved = await service.artifacts.resource(
         owner_id=_OWNER, run_id=store._run.run_id, resource_id=adopted_id
     )
 
     assert resolved is not None
     assert resolved.registry == "resource"
     assert resolved.digest == "d9"
-    read = await service.read_run_resource(
+    read = await service.artifacts.read_resource(
         owner_id=_OWNER, run_id=store._run.run_id, resource_id=adopted_id
     )
     assert read is not None and read[1] == b"page"
     # It has no URL, so it never claims an answer source.
-    assert await service.run_external_source_map(owner_id=_OWNER, run_id=store._run.run_id) == {}
+    assert (
+        await service.artifacts.external_source_map(owner_id=_OWNER, run_id=store._run.run_id) == {}
+    )
 
 
 async def test_a_current_upload_wins_over_a_carried_forward_one_sharing_its_id() -> None:
@@ -109,7 +111,7 @@ async def test_a_current_upload_wins_over_a_carried_forward_one_sharing_its_id()
     store = _Store(references=(carried, current))
     service = _service_with(store)
 
-    resolved = await service.run_resource(
+    resolved = await service.artifacts.resource(
         owner_id=_OWNER, run_id=store._run.run_id, resource_id=shared_id
     )
     assert resolved is not None
@@ -140,19 +142,25 @@ async def test_an_unreachable_resource_resolves_to_nothing(
     service = _service_with(store)
 
     assert (
-        await service.run_resource(owner_id=owner_id, run_id=run_id, resource_id=resource_id)
+        await service.artifacts.resource(owner_id=owner_id, run_id=run_id, resource_id=resource_id)
         is None
     )
     assert (
-        await service.open_run_resource(owner_id=owner_id, run_id=run_id, resource_id=resource_id)
+        await service.artifacts.open_resource(
+            owner_id=owner_id, run_id=run_id, resource_id=resource_id
+        )
         is None
     )
     assert (
-        await service.run_resource_size(owner_id=owner_id, run_id=run_id, resource_id=resource_id)
+        await service.artifacts.resource_size(
+            owner_id=owner_id, run_id=run_id, resource_id=resource_id
+        )
         is None
     )
     assert (
-        await service.read_run_resource(owner_id=owner_id, run_id=run_id, resource_id=resource_id)
+        await service.artifacts.read_resource(
+            owner_id=owner_id, run_id=run_id, resource_id=resource_id
+        )
         is None
     )
 
@@ -175,7 +183,7 @@ async def test_the_external_source_map_normalizes_and_includes_aliases() -> None
     )
     service = _service_with(store)
 
-    sources = await service.run_external_source_map(owner_id=_OWNER, run_id=store._run.run_id)
+    sources = await service.artifacts.external_source_map(owner_id=_OWNER, run_id=store._run.run_id)
 
     assert sources == {
         "https://example.com/a.png": "res-a",
@@ -183,4 +191,4 @@ async def test_the_external_source_map_normalizes_and_includes_aliases() -> None
         "https://cdn.example.com/b.png": "res-b",
     }
     # An unknown run never leaks a registry read.
-    assert await service.run_external_source_map(owner_id=_OWNER, run_id="another-run") == {}
+    assert await service.artifacts.external_source_map(owner_id=_OWNER, run_id="another-run") == {}

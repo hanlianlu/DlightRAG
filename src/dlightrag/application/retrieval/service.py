@@ -10,13 +10,14 @@ import time
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol
 
 from dlightrag.application.errors import (
     ApplicationInputError,
     CorpusUnavailableError,
     dependency_unavailable,
+    require_head,
 )
 from dlightrag.application.runs import (
     RunAdmission,
@@ -28,14 +29,21 @@ from dlightrag.application.runs import (
     RunReplayer,
     RunRuntimeUnavailableError,
 )
+from dlightrag.engine.ai.bindings import (
+    MODEL_CALL_REFUSALS,
+    Bindings,
+    BindingsSource,
+    ConnectionRevokedError,
+    pinned_to,
+)
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
-from dlightrag.engine.ai.catalog import current_model_catalog_revision
-from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
+from dlightrag.engine.ai.client_cache import Lease
+from dlightrag.engine.ai.fingerprints import model_invocation_fingerprint
 from dlightrag.engine.ai.settings import ModelRole
 from dlightrag.engine.ai.telemetry import Telemetry
 from dlightrag.engine.dependencies import TransientDependencyError
+from dlightrag.engine.evidence.public import PublicContexts
 from dlightrag.engine.rag.retrieval.federation import (
-    FederatedReranker,
     FederationMergePolicy,
     WorkspaceRetriever,
     federated_retrieve,
@@ -45,8 +53,8 @@ from dlightrag.engine.rag.retrieval.models import (
     RetrievalOptions,
 )
 from dlightrag.engine.rag.retrieval.planner import RetrievalPlan, RetrievalPlanner
+from dlightrag.engine.rag.retrieval.rerank import Reranker, RerankerSource
 from dlightrag.engine.rag.retrieval.results import (
-    RetrievalContexts,
     RetrievalResult,
 )
 from dlightrag.engine.rag.retrieval.visual import PreparedVisualQuery, VisualEmbeddingDomain
@@ -68,7 +76,7 @@ from .execution import PinnedRetrievalModel, RetrievalRunInput, restore_retrieva
 logger = logging.getLogger(__name__)
 
 type SchemaLookup = Callable[[Sequence[str]], Awaitable[dict[str, Any]]]
-type QueryImagePreparer = Callable[[Sequence[Mapping[str, Any]]], Awaitable[list[str]]]
+type QueryImagePreparer = Callable[[Bindings, Sequence[Mapping[str, Any]]], Awaitable[list[str]]]
 type RetrievalProjection = Callable[[RetrievalResult, "RetrieveProjection"], "ProjectedRetrieval"]
 type _VisualPreparationStatus = Literal["cache_hit", "singleflight_hit", "started"]
 
@@ -121,20 +129,22 @@ class RetrieveRequest:
 
 @dataclass(frozen=True, slots=True)
 class ProjectedRetrieval:
-    contexts: RetrievalContexts
+    contexts: PublicContexts
     sources: tuple[Mapping[str, Any], ...]
 
 
 @dataclass(frozen=True, slots=True)
 class RetrieveResponse:
-    contexts: RetrievalContexts
+    contexts: PublicContexts
     sources: tuple[Mapping[str, Any], ...]
     trace: Mapping[str, Any]
     image_descriptions: tuple[str, ...]
 
 
 class PlannerProvider(Protocol):
-    def planner_for(self, model_profile: ModelProfile | None = None) -> RetrievalPlanner: ...
+    def planner_for(
+        self, bindings: Bindings, model_profile: ModelProfile | None = None
+    ) -> RetrievalPlanner: ...
 
     async def aclose(self) -> None: ...
 
@@ -168,12 +178,11 @@ class RetrievalService:
         projector: RetrievalProjection,
         settings: RetrievalSettings,
         telemetry: Telemetry,
-        model_profile_for_role: Callable[[ModelRole], ModelProfile] | None = None,
-        model_invocation_fingerprint_for_role: Callable[[ModelRole], ModelInvocationFingerprint]
-        | None = None,
+        bindings: BindingsSource,
+        model_profile_for_role: Callable[[Bindings, ModelRole], ModelProfile],
         run_retention_seconds: int = RETRIEVAL_RUN_RETENTION_SECONDS,
         clock: Callable[[], float] = time.monotonic,
-        federated_reranker_factory: Callable[[], FederatedReranker | None] | None = None,
+        rerankers: RerankerSource,
     ) -> None:
         self._pool = pool
         self._planners = planners
@@ -185,42 +194,40 @@ class RetrievalService:
         # Bound by bind_runtime once the coordinator that executes this service exists.
         self._store: RetrievalRunRepository | None = None
         self._coordinator: RetrievalRunScheduler | None = None
+        #: The head a submission pins, read once at the door (ADR 0127).
+        self._bindings = bindings
         self._model_profile_for_role = model_profile_for_role
-        self._model_invocation_fingerprint_for_role = model_invocation_fingerprint_for_role
         self._run_retention_seconds = int(run_retention_seconds)
         self._clock = clock
-        self._federated_reranker_factory = federated_reranker_factory
-        self._federated_reranker: FederatedReranker | None = None
-        self._federated_reranker_unavailable = False
+        self._rerankers = rerankers
         self._schema_cache: dict[tuple[str, ...], tuple[float, dict[str, Any]]] = {}
         self._schema_refreshes: dict[tuple[str, ...], asyncio.Task[dict[str, Any]]] = {}
         self._visual_query_cache: OrderedDict[_VisualQueryCacheKey, PreparedVisualQuery] = (
             OrderedDict()
         )
+        # A flight embeds with the Connection of the revision that started it, so a Retrieval
+        # pinned to another does not join it; the vectors it makes serve every revision.
         self._visual_query_flights: dict[
-            _VisualQueryCacheKey, asyncio.Task[PreparedVisualQuery | None]
+            tuple[str, _VisualQueryCacheKey], asyncio.Task[PreparedVisualQuery | None]
         ] = {}
         self._warmups: dict[tuple[str, ...], asyncio.Task[None]] = {}
         self._close_task: asyncio.Task[None] | None = None
         self._closed = False
 
-    async def _resolve_federated_reranker(self, requested: bool) -> FederatedReranker | None:
-        """Build or return the shared federation reranker once, on first request.
+    async def _resolve_reranker(self, bindings: Bindings) -> Lease[Reranker] | None:
+        """The reranker of the revision this retrieval runs on, on loan for the whole request.
 
-        Builds lazily so the composition-time vision probe result is available.
-        A missing factory or a failed build degrades to the capped interleave
-        and is remembered instead of retried per request.
+        A reranker that cannot be built degrades the retrieval to the fused order, as a rerank
+        that fails on a call does, and the next retrieval builds it again. A revoked Connection
+        fails the Run, and an outage defers it, as for any other model.
         """
-        if not requested or self._federated_reranker_factory is None:
+        try:
+            return await self._rerankers.resolve(bindings)
+        except ConnectionRevokedError, TransientDependencyError:
+            raise
+        except Exception:
+            logger.warning("Reranker build failed", exc_info=True)
             return None
-        if self._federated_reranker is None and not self._federated_reranker_unavailable:
-            try:
-                self._federated_reranker = self._federated_reranker_factory()
-            except Exception:
-                logger.warning("Federated reranker build failed", exc_info=True)
-            if self._federated_reranker is None:
-                self._federated_reranker_unavailable = True
-        return self._federated_reranker
 
     @property
     def closed(self) -> bool:
@@ -250,10 +257,12 @@ class RetrievalService:
             # the caller names only the dependency that is out.
             raise dependency_unavailable(exc.component) from exc
 
-    def planner_for(self, model_profile: ModelProfile | None = None) -> RetrievalPlanner:
+    def planner_for(
+        self, bindings: Bindings, model_profile: ModelProfile | None = None
+    ) -> RetrievalPlanner:
         if self._closed:
             raise CorpusUnavailableError("Retrieval service is closed")
-        return self._planners.planner_for(model_profile)
+        return self._planners.planner_for(bindings, model_profile)
 
     async def schema_for(self, workspaces: Sequence[str]) -> dict[str, Any]:
         key = tuple(sorted(workspaces))
@@ -298,6 +307,8 @@ class RetrievalService:
         service: WorkspaceRetriever,
         domain: VisualEmbeddingDomain,
         blocks: Sequence[Mapping[str, Any]],
+        *,
+        revision: str,
     ) -> tuple[PreparedVisualQuery | None, _VisualPreparationStatus]:
         if self._closed:
             raise CorpusUnavailableError("Retrieval service is closed")
@@ -307,7 +318,8 @@ class RetrievalService:
             self._visual_query_cache.move_to_end(key)
             return cached, "cache_hit"
 
-        task = self._visual_query_flights.get(key)
+        flight = (revision, key)
+        task = self._visual_query_flights.get(flight)
         status: _VisualPreparationStatus = "singleflight_hit"
         if task is None:
             status = "started"
@@ -318,10 +330,10 @@ class RetrievalService:
                 self._run_visual_preparation(service, domain, copied_blocks),
                 name="retrieval-visual-prepare",
             )
-            self._visual_query_flights[key] = task
+            self._visual_query_flights[flight] = task
             task.add_done_callback(
-                lambda completed, cache_key=key: self._finish_visual_preparation(
-                    cache_key, completed
+                lambda completed, started=flight: self._finish_visual_preparation(
+                    started, completed
                 )
             )
         return await asyncio.shield(task), status
@@ -334,6 +346,8 @@ class RetrievalService:
     ) -> PreparedVisualQuery | None:
         try:
             prepared = await service.prepare_visual_query(blocks)
+        except MODEL_CALL_REFUSALS:
+            raise
         except Exception:
             logger.warning("Visual query preparation failed", exc_info=True)
             return None
@@ -346,11 +360,12 @@ class RetrievalService:
 
     def _finish_visual_preparation(
         self,
-        key: _VisualQueryCacheKey,
+        flight: tuple[str, _VisualQueryCacheKey],
         task: asyncio.Task[PreparedVisualQuery | None],
     ) -> None:
-        if self._visual_query_flights.get(key) is task:
-            self._visual_query_flights.pop(key, None)
+        _revision, key = flight
+        if self._visual_query_flights.get(flight) is task:
+            self._visual_query_flights.pop(flight, None)
         if task.cancelled() or self._closed:
             return
         try:
@@ -373,7 +388,7 @@ class RetrievalService:
         idempotency_key: str | None = None,
     ) -> RunCreation:
         """Accept one durable Retrieval and return without waiting for execution."""
-        run_input, fingerprint, accepted_input = self._normalized_run_input(request)
+        unpinned, fingerprint, accepted_input = self._normalized_run_input(request)
         store, coordinator = self._runtime()
         admission = RunAdmission(
             run_kind="retrieval",
@@ -389,6 +404,7 @@ class RetrievalService:
         if creation is None:
             # As Answer does, an unavailable runtime refuses before the input is bounded.
             admission.require_runtime()
+            run_input = self._pin(unpinned, require_head(self._bindings))
             creation = await admission.admit(
                 store.accept_run,
                 submitted_by=owner_id,
@@ -444,20 +460,6 @@ class RetrievalService:
             "query_images": [dict(image) for image in images],
         }
         fingerprint = run_request_fingerprint(normalized_request)
-        if (
-            self._model_profile_for_role is None
-            or self._model_invocation_fingerprint_for_role is None
-        ):
-            raise RunRuntimeUnavailableError("Retrieval model pinning is unavailable")
-        roles: tuple[ModelRole, ...] = ("extract", "vlm") if images else ("extract",)
-        pinned_models = tuple(
-            PinnedRetrievalModel(
-                role=role,
-                fingerprint=self._model_invocation_fingerprint_for_role(role),
-                profile=self._model_profile_for_role(role),
-            )
-            for role in roles
-        )
         run_input = RetrievalRunInput(
             query=request.query,
             workspaces=workspaces,
@@ -469,9 +471,8 @@ class RetrievalService:
             bm25_query=normalized_request["bm25_query"],
             filters=filters,
             query_images=images,
-            pinned_models=pinned_models,
+            pinned_models=(),
             context_policy_revision=CONTEXT_POLICY_REVISION,
-            model_catalog_revision=current_model_catalog_revision(),
             idempotency_fingerprint=fingerprint,
         )
         accepted_input = {
@@ -482,6 +483,25 @@ class RetrievalService:
             "retention_seconds": self._run_retention_seconds,
         }
         return run_input, fingerprint, accepted_input
+
+    def _pin(self, run_input: RetrievalRunInput, bindings: Bindings) -> RetrievalRunInput:
+        """The input with the models and the revision it will run on, all taken from the one
+        snapshot of the head the door read."""
+        roles: tuple[ModelRole, ...] = (
+            ("extract", "vlm") if run_input.query_images else ("extract",)
+        )
+        return replace(
+            run_input,
+            pinned_models=tuple(
+                PinnedRetrievalModel(
+                    role=role,
+                    fingerprint=model_invocation_fingerprint(bindings.options(role)),
+                    profile=self._model_profile_for_role(bindings, role),
+                )
+                for role in roles
+            ),
+            model_bindings_revision=bindings.revision,
+        )
 
     async def wait(
         self,
@@ -565,9 +585,11 @@ class RetrievalService:
             async for event in events:
                 yield RunEvent.from_runtime(event)
 
-    async def prepare_query_images(self, images: Sequence[Mapping[str, Any]]) -> list[str]:
+    async def prepare_query_images(
+        self, bindings: Bindings, images: Sequence[Mapping[str, Any]]
+    ) -> list[str]:
         """Describe accepted query images during owned run execution."""
-        return await self._image_preparer(images) if images else []
+        return await self._image_preparer(bindings, images) if images else []
 
     def warm(self, workspaces: Sequence[str]) -> None:
         """Start or join one owned warm waiter for an identical workspace set."""
@@ -589,6 +611,7 @@ class RetrievalService:
         self,
         query: str,
         *,
+        bindings: Bindings,
         workspaces: Sequence[str],
         conversation_history: Sequence[Mapping[str, object]] | None = None,
         retrieval: RetrievalOptions = RetrievalOptions(),
@@ -608,122 +631,137 @@ class RetrievalService:
         top_k = retrieval.top_k
         chunk_top_k = retrieval.chunk_top_k
         federated_rerank = retrieval.federated_rerank
-        active_planner = planner or self.planner_for(model_profile)
-        async with self._telemetry.observe(
-            "plan-retrieval",
-            input={"query": query},
-            metadata={
-                "workspaces": list(workspaces),
-                "history_messages": len(conversation_history or ()),
-            },
-        ) as planning_observation:
-            schema = await self.schema_for(workspaces)
-            plan: RetrievalPlan = await active_planner.plan(
-                query,
-                conversation_history=conversation_history,
-                schema=schema,
-                current_image_descriptions=list(image_descriptions) or None,
-                preserve_query=preserve_query,
+        reranker_lease = await self._resolve_reranker(bindings)
+        try:
+            reranker = reranker_lease.client if reranker_lease is not None else None
+            active_planner = planner or self.planner_for(bindings, model_profile)
+            async with self._telemetry.observe(
+                "plan-retrieval",
+                input={"query": query},
+                metadata={
+                    "workspaces": list(workspaces),
+                    "history_messages": len(conversation_history or ()),
+                },
+            ) as planning_observation:
+                schema = await self.schema_for(workspaces)
+                plan: RetrievalPlan = await active_planner.plan(
+                    query,
+                    conversation_history=conversation_history,
+                    schema=schema,
+                    current_image_descriptions=list(image_descriptions) or None,
+                    preserve_query=preserve_query,
+                )
+                planning_observation.update(
+                    output={
+                        "standalone_query": plan.standalone_query,
+                        "has_metadata_filter": plan.metadata_filter is not None,
+                        "planning_outcome": plan.outcome,
+                    }
+                )
+
+            effective_top_k = _positive_int_or_none(top_k) or self._settings.default_top_k
+            effective_chunk_top_k = (
+                _positive_int_or_none(chunk_top_k) or self._settings.default_chunk_top_k
             )
-            planning_observation.update(
-                output={
-                    "standalone_query": plan.standalone_query,
-                    "has_metadata_filter": plan.metadata_filter is not None,
-                    "planning_outcome": plan.outcome,
-                }
-            )
-
-        effective_top_k = _positive_int_or_none(top_k) or self._settings.default_top_k
-        effective_chunk_top_k = (
-            _positive_int_or_none(chunk_top_k) or self._settings.default_chunk_top_k
-        )
-        kwargs: dict[str, Any] = {
-            "top_k": effective_top_k,
-            "chunk_top_k": effective_chunk_top_k,
-        }
-        visual_stats = {
-            "visual_preparation_domain_count": 0,
-            "visual_preparation_started_count": 0,
-            "visual_preparation_cache_hit_count": 0,
-            "visual_preparation_singleflight_hit_count": 0,
-            "visual_preparation_failed_count": 0,
-        }
-        visual_blocks = tuple(dict(image) for image in query_images)
-
-        async def _prepare_visual(
-            runtime: WorkspaceRetriever,
-            domain: VisualEmbeddingDomain,
-            blocks: Sequence[Mapping[str, Any]],
-        ) -> PreparedVisualQuery | None:
-            visual_stats["visual_preparation_domain_count"] += 1
-            prepared, status = await self._prepared_visual_query(runtime, domain, blocks)
-            visual_stats[f"visual_preparation_{status}_count"] += 1
-            if prepared is None:
-                visual_stats["visual_preparation_failed_count"] += 1
-            return prepared
-
-        effective_filters = filters if filters is not None else plan.metadata_filter
-        if effective_filters is not None:
-            kwargs["filters"] = effective_filters
-        filter_source = "explicit" if filters is not None else plan.metadata_filter_source
-        if filter_source is not None:
-            kwargs["filter_source"] = filter_source
-        effective_bm25_query = (bm25_query or "").strip() or plan.bm25_query
-        if effective_bm25_query is not None:
-            kwargs["bm25_query"] = effective_bm25_query
-
-        async with self._telemetry.observe(
-            "retrieve-context",
-            input={"query": query},
-            metadata={
-                "workspaces": list(workspaces),
+            kwargs: dict[str, Any] = {
                 "top_k": effective_top_k,
                 "chunk_top_k": effective_chunk_top_k,
-                "has_filters": effective_filters is not None,
-                "federated_rerank": federated_rerank,
-            },
-        ) as observation:
-            if len(workspaces) == 1:
-                runtime = await self._acquire(workspaces[0])
-                domain = getattr(runtime, "visual_embedding_domain", None)
-                if visual_blocks and isinstance(domain, VisualEmbeddingDomain):
-                    kwargs["prepared_visual_query"] = await _prepare_visual(
-                        runtime, domain, visual_blocks
+                "rerank": reranker,
+            }
+            visual_stats = {
+                "visual_preparation_domain_count": 0,
+                "visual_preparation_started_count": 0,
+                "visual_preparation_cache_hit_count": 0,
+                "visual_preparation_singleflight_hit_count": 0,
+                "visual_preparation_failed_count": 0,
+            }
+            visual_blocks = tuple(dict(image) for image in query_images)
+
+            async def _prepare_visual(
+                runtime: WorkspaceRetriever,
+                domain: VisualEmbeddingDomain,
+                blocks: Sequence[Mapping[str, Any]],
+            ) -> PreparedVisualQuery | None:
+                visual_stats["visual_preparation_domain_count"] += 1
+                prepared, status = await self._prepared_visual_query(
+                    runtime, domain, blocks, revision=bindings.revision
+                )
+                visual_stats[f"visual_preparation_{status}_count"] += 1
+                if prepared is None:
+                    visual_stats["visual_preparation_failed_count"] += 1
+                return prepared
+
+            effective_filters = filters if filters is not None else plan.metadata_filter
+            if effective_filters is not None:
+                kwargs["filters"] = effective_filters
+            filter_source = "explicit" if filters is not None else plan.metadata_filter_source
+            if filter_source is not None:
+                kwargs["filter_source"] = filter_source
+            effective_bm25_query = (bm25_query or "").strip() or plan.bm25_query
+            if effective_bm25_query is not None:
+                kwargs["bm25_query"] = effective_bm25_query
+
+            # LightRAG's embedding and keyword calls inside the search run on the revision this
+            # Run pinned: its dispatchers read it from the context the search runs in.
+            with pinned_to(bindings.revision):
+                async with self._telemetry.observe(
+                    "retrieve-context",
+                    input={"query": query},
+                    metadata={
+                        "workspaces": list(workspaces),
+                        "top_k": effective_top_k,
+                        "chunk_top_k": effective_chunk_top_k,
+                        "has_filters": effective_filters is not None,
+                        "federated_rerank": federated_rerank,
+                    },
+                ) as observation:
+                    if len(workspaces) == 1:
+                        runtime = await self._acquire(workspaces[0])
+                        domain = getattr(runtime, "visual_embedding_domain", None)
+                        if visual_blocks and isinstance(domain, VisualEmbeddingDomain):
+                            kwargs["prepared_visual_query"] = await _prepare_visual(
+                                runtime, domain, visual_blocks
+                            )
+                        result = await runtime.aretrieve(plan.standalone_query, **kwargs)
+                        # Federation names the workspaces it searched; one workspace says the same.
+                        result.trace.setdefault("workspaces", list(workspaces))
+                    else:
+                        policy = FederationMergePolicy(
+                            chunk_top_k=effective_chunk_top_k,
+                            min_chunks_per_workspace=(
+                                self._settings.federation_min_chunks_per_workspace
+                            ),
+                        )
+                        result = await federated_retrieve(
+                            plan.standalone_query,
+                            list(workspaces),
+                            self._acquire,
+                            policy=policy,
+                            reranker=reranker.func
+                            if federated_rerank and reranker is not None
+                            else None,
+                            max_concurrency=self._settings.workspace_fanout_concurrency,
+                            query_image_blocks=visual_blocks,
+                            prepare_visual_query=_prepare_visual if visual_blocks else None,
+                            **{key: value for key, value in kwargs.items() if key != "chunk_top_k"},
+                        )
+                        if federated_rerank and reranker is None:
+                            result.trace["federated_rerank_unavailable"] = True
+                    result.image_descriptions = list(image_descriptions)
+                    result.trace["query_image_description_count"] = len(image_descriptions)
+                    if visual_blocks:
+                        result.trace.update(visual_stats)
+                    observation.update(
+                        output={
+                            **_context_output(result.contexts),
+                            "standalone_query": plan.standalone_query,
+                            "query_image_description_count": len(image_descriptions),
+                        }
                     )
-                result = await runtime.aretrieve(plan.standalone_query, **kwargs)
-                # Federation names the workspaces it searched; one workspace says the same.
-                result.trace.setdefault("workspaces", list(workspaces))
-            else:
-                reranker = await self._resolve_federated_reranker(federated_rerank)
-                policy = FederationMergePolicy(
-                    chunk_top_k=effective_chunk_top_k,
-                    min_chunks_per_workspace=(self._settings.federation_min_chunks_per_workspace),
-                )
-                result = await federated_retrieve(
-                    plan.standalone_query,
-                    list(workspaces),
-                    self._acquire,
-                    policy=policy,
-                    reranker=reranker,
-                    max_concurrency=self._settings.workspace_fanout_concurrency,
-                    query_image_blocks=visual_blocks,
-                    prepare_visual_query=_prepare_visual if visual_blocks else None,
-                    **{key: value for key, value in kwargs.items() if key != "chunk_top_k"},
-                )
-                if federated_rerank and reranker is None:
-                    result.trace["federated_rerank_unavailable"] = True
-            result.image_descriptions = list(image_descriptions)
-            result.trace["query_image_description_count"] = len(image_descriptions)
-            if visual_blocks:
-                result.trace.update(visual_stats)
-            observation.update(
-                output={
-                    **_context_output(result.contexts),
-                    "standalone_query": plan.standalone_query,
-                    "query_image_description_count": len(image_descriptions),
-                }
-            )
-            return result
+                    return result
+        finally:
+            if reranker_lease is not None:
+                reranker_lease.release()
 
     async def aclose(self) -> None:
         close_task = self._close_task
@@ -751,11 +789,7 @@ class RetrievalService:
         if visual_flights:
             await asyncio.gather(*visual_flights, return_exceptions=True)
         self._visual_query_flights.clear()
-        if self._federated_reranker is not None:
-            close = getattr(self._federated_reranker, "aclose", None)
-            if close is not None:
-                await close()
-            self._federated_reranker = None
+        await self._rerankers.aclose()
         self._visual_query_cache.clear()
         await self._planners.aclose()
 
@@ -801,7 +835,7 @@ def _positive_int_or_none(value: int | None) -> int | None:
     return value if value is not None and value > 0 else None
 
 
-def _context_output(contexts: RetrievalContexts) -> dict[str, int]:
+def _context_output(contexts: PublicContexts) -> dict[str, int]:
     return {
         "chunk_count": len(contexts.get("chunks", [])),
         "entity_count": len(contexts.get("entities", [])),

@@ -15,7 +15,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from dlightrag.adapters.http.server import create_app
-from dlightrag.application.answer_runs.timeline import (
+from dlightrag.application.answer.views.timeline import (
     RunStepSearch,
     RunTimelinePosition,
     RunTimelineStep,
@@ -101,7 +101,7 @@ def application(test_config: DlightragConfig) -> Any:
     """The strict Application double the Web answer routes reach."""
     created = application_double(test_config)
     created.web_conversations.turn_for_run.return_value = linked_turn(conversation_id="conv-1")
-    created.answers.search_run_steps.return_value = _read([])
+    created.answers.observation.search_steps.return_value = _read([])
     return created
 
 
@@ -139,7 +139,7 @@ async def test_step_search_states_the_matching_page_and_its_cursor(
         ),
     ]
     marks = {("main", 1): ("degraded",)}
-    application.answers.search_run_steps.return_value = _read(
+    application.answers.observation.search_steps.return_value = _read(
         steps, has_older=True, matched=7, marks=marks
     )
 
@@ -188,7 +188,7 @@ async def test_step_search_states_the_matching_page_and_its_cursor(
         assert set(step) == _SEARCH_ROW_KEYS
     assert body["next_before"] is not None
     assert json.loads(body["next_before"]) == [steps[0].instant.isoformat(), "main", 1, "tool"]
-    read_call = application.answers.search_run_steps.await_args.kwargs
+    read_call = application.answers.observation.search_steps.await_args.kwargs
     assert read_call["run_id"] == RUN_ID
     assert read_call["query"] == "filings"
     assert read_call["limit"] == 2
@@ -199,20 +199,22 @@ async def test_step_search_pages_by_the_cursor_it_states(
     client: AsyncClient, application: Any
 ) -> None:
     steps = [_step(second=second, sequence=second + 1) for second in range(3)]
-    application.answers.search_run_steps.return_value = _read(steps, has_older=True, matched=3)
+    application.answers.observation.search_steps.return_value = _read(
+        steps, has_older=True, matched=3
+    )
     first = (await client.get(f"/web/api/answer/{RUN_ID}/steps/search", params={"q": "a"})).json()
     cursor = first["next_before"]
     assert cursor is not None
     assert json.loads(cursor) == [steps[0].instant.isoformat(), "main", 1, "tool"]
 
-    application.answers.search_run_steps.return_value = _read(steps[:1], matched=3)
+    application.answers.observation.search_steps.return_value = _read(steps[:1], matched=3)
     second = await client.get(
         f"/web/api/answer/{RUN_ID}/steps/search", params={"q": "a", "limit": 2, "before": cursor}
     )
 
     assert second.status_code == 200
     assert second.json()["next_before"] is None
-    boundary = application.answers.search_run_steps.await_args.kwargs["before"]
+    boundary = application.answers.observation.search_steps.await_args.kwargs["before"]
     assert boundary == RunTimelinePosition(
         instant=steps[0].instant,
         agent=steps[0].agent,
@@ -230,7 +232,7 @@ async def test_step_search_rejects_a_cursor_it_did_not_state(
     )
 
     assert response.status_code == 422
-    application.answers.search_run_steps.assert_not_awaited()
+    application.answers.observation.search_steps.assert_not_awaited()
 
 
 async def test_step_search_unknown_run_is_404_before_cursor_or_read(
@@ -244,13 +246,13 @@ async def test_step_search_unknown_run_is_404_before_cursor_or_read(
     )
 
     assert response.status_code == 404
-    application.answers.search_run_steps.assert_not_awaited()
+    application.answers.observation.search_steps.assert_not_awaited()
 
 
 async def test_step_search_a_run_the_read_cannot_state_is_404(
     client: AsyncClient, application: Any
 ) -> None:
-    application.answers.search_run_steps.return_value = None
+    application.answers.observation.search_steps.return_value = None
 
     response = await client.get(f"/web/api/answer/{RUN_ID}/steps/search", params={"q": "filings"})
 
@@ -273,4 +275,4 @@ async def test_step_search_refuses_a_page_it_cannot_state(
     response = await client.get(f"/web/api/answer/{RUN_ID}/steps/search", params=params)
 
     assert response.status_code == 422
-    application.answers.search_run_steps.assert_not_awaited()
+    application.answers.observation.search_steps.assert_not_awaited()

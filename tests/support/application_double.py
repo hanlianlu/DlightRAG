@@ -14,7 +14,8 @@ Services and their methods are built when a test first reaches them, so a double
 costs only what the test touches.
 
 A service property annotated with one of the application's own classes, such as a
-cursor codec, is autospecced from that class too. A property typed as a builtin
+cursor codec, is autospecced from that class too, and so is each field of a service that is a
+dataclass of services (``Answers``). A property typed as a builtin
 or a generic alias (``bool``, ``str``, ``Mapping[...]``) stays a plain MagicMock,
 so a test that reads one assigns it a real value.
 
@@ -28,6 +29,7 @@ check. Pass a service by keyword only when a test needs a real one. A stateful
 hand-built fake stays behind the autospec instead, through ``delegate``.
 """
 
+import dataclasses
 import inspect
 import typing
 from collections.abc import Sequence
@@ -35,12 +37,13 @@ from types import FunctionType
 from typing import Any
 from unittest.mock import NonCallableMagicMock, create_autospec
 
+from dlightrag.agent_modules.goals.goal_service import GoalService
 from dlightrag.application.access.control import (
     AccessControl,
     access_control_from_settings,
 )
 from dlightrag.application.agent_accounts import AgentAccounts
-from dlightrag.application.answer_runs.service import AnswerService
+from dlightrag.application.answer.service import Answers
 from dlightrag.application.application import Application
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.connections.service import Connections
@@ -50,6 +53,10 @@ from dlightrag.application.health import ApplicationHealth
 from dlightrag.application.live_browser.service import LiveBrowserService
 from dlightrag.application.memory.service import MemoryService
 from dlightrag.application.model_catalogue.service import ModelCatalogueAdmin
+from dlightrag.application.model_connections.publication import ModelBindingsAdmin
+from dlightrag.application.model_connections.service import ModelConnections
+from dlightrag.application.notices.push import PushService
+from dlightrag.application.notices.service import Notices
 from dlightrag.application.policies.service import (
     RuntimePolicies,
 )
@@ -61,7 +68,6 @@ from dlightrag.application.settings.projections import access_settings
 from dlightrag.application.skills import SkillProtection
 from dlightrag.application.web_conversations.service import WebConversationService
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
-from dlightrag.engine.answer.goal_service import AnswerGoalService
 
 # Application imports its service types under TYPE_CHECKING only, so its property
 # annotations resolve against these names. A new service type fails loudly here.
@@ -70,21 +76,25 @@ _ANNOTATED_TYPES: dict[str, Any] = {
     for service_type in (
         AccessControl,
         AgentAccounts,
-        AnswerService,
+        Answers,
         ApplicationHealth,
         Connections,
         CorpusAdmin,
         CorpusMutationService,
         LiveBrowserService,
         MemoryService,
+        ModelBindingsAdmin,
         ModelCatalogueAdmin,
+        ModelConnections,
+        Notices,
         Privacy,
+        PushService,
         RetrievalService,
         RunService,
         RuntimePolicies,
         ScheduleService,
         WebConversationService,
-        AnswerGoalService,
+        GoalService,
     )
 }
 
@@ -108,7 +118,11 @@ _SERVICE_TYPES = _service_types()
 
 
 def _class_properties(service_type: type) -> dict[str, type]:
-    """Map each property of a service annotated with an application class to that class."""
+    """Map each member of a service that holds another application class to that class.
+
+    A member is a property annotated to return one, or a field of a dataclass (``Answers``) that
+    groups several services.
+    """
     properties: dict[str, type] = {}
     for name in dir(service_type):
         member = inspect.getattr_static(service_type, name)
@@ -117,6 +131,10 @@ def _class_properties(service_type: type) -> dict[str, type]:
         hint = typing.get_type_hints(member.fget).get("return")
         if isinstance(hint, type) and hint.__module__ != "builtins":
             properties[name] = hint
+    if dataclasses.is_dataclass(service_type):
+        for field in dataclasses.fields(service_type):
+            if isinstance(field.type, type):
+                properties[field.name] = field.type
     return properties
 
 
@@ -235,20 +253,23 @@ def application_double(config: DlightragConfig, **services: object) -> Any:
     return double
 
 
-def delegate(service: Any, behaviour: object, *methods: str) -> None:
+def delegate(service: Any, behaviour: object, *methods: str, **renamed: str) -> None:
     """Answer each named autospecced method of ``service`` with ``behaviour``'s method.
 
     The call still meets the real signature first, so a hand-built fake keeps its
     state and behaviour without accepting calls the real service would refuse. A
     name the real service lacks raises ``AttributeError``. A property, or an async
     fake for a sync method, raises ``TypeError``: neither would ever answer a call.
+
+    ``method="name"`` answers ``method`` with the behaviour's ``name`` instead, for a behaviour
+    that plays several services and so cannot give each method its own name.
     """
     service_type = service.__class__
-    for name in methods:
+    for name, behaves_as in (*((name, name) for name in methods), *renamed.items()):
         member = inspect.getattr_static(service_type, name)
         if isinstance(member, property):
             raise TypeError(f"{service_type.__name__}.{name} is a property; assign it a value")
-        answer = getattr(behaviour, name)
+        answer = getattr(behaviour, behaves_as)
         if inspect.iscoroutinefunction(answer) and not inspect.iscoroutinefunction(member):
             raise TypeError(
                 f"{service_type.__name__}.{name} is sync; nothing would await an async fake"

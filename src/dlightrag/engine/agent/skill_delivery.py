@@ -11,7 +11,7 @@ can tell the Agent what the reader's record is about to say, while the Agent can
 has not covered, whether a command executed a Skill's declared verifier (reading the file is not
 execution), and whether an HTML page
 carries the toolkit's provenance (ADR 0038). It deliberately does not re-derive the reader-facing
-status and reason: that derivation stays the one in `application/answer/provenance.py`, judged from
+status and reason: that derivation stays the one in `application/provenance.py`, judged from
 the Run's durable records when the Run settles. A preview that restated the verdict would be a
 second implementation of it, and the two would drift.
 

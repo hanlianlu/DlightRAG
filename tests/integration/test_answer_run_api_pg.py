@@ -36,7 +36,9 @@ from dlightrag.application.access.principal import (
     UserContext,
     owner_id_from_user,
 )
-from dlightrag.application.answer_runs.service import AnswerService
+from dlightrag.application.answer.capabilities import AnswerCapabilities, RequestModelContext
+from dlightrag.application.answer.errors import ACTIVE_RUN_LIMIT_MESSAGE
+from dlightrag.application.answer.service import build_answers
 from dlightrag.application.config.loading import set_config
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.policies.service import (
@@ -46,19 +48,15 @@ from dlightrag.application.policies.service import (
 )
 from dlightrag.application.runs import RunService
 from dlightrag.engine.ai.capacity import ModelProfile
-from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
 from dlightrag.engine.ai.settings import (
     CHAT_MODEL_SELECTORS,
     ChatModelSelector,
-    EmbeddingSettings,
-    ModelRoleSettings,
-    ModelSettings,
 )
-from dlightrag.engine.answer.capabilities import AnswerCapabilities, RequestModelContext
-from dlightrag.engine.answer.errors import ACTIVE_RUN_LIMIT_MESSAGE
 from tests.support.agent_browser import never_registers
 from tests.support.application_double import application_double, delegate
 from tests.support.child_sessions import settle_child, spawn_child
+from tests.support.model_connections import static_source
+from tests.support.modules import door_modules
 from tests.support.pg import PG_CONN_KWARGS, drop_database, skip_without_postgres
 from tests.support.session_entries import (
     Entry,
@@ -148,7 +146,7 @@ class _StoreScheduler:
 
 class _Resources:
     async def pin_current_image_links(
-        self, request: Any, attachment_bytes: Any
+        self, _bindings: Any, request: Any, attachment_bytes: Any
     ) -> tuple[Any, list[bytes]]:
         return request, list(attachment_bytes)
 
@@ -157,12 +155,13 @@ class _Resources:
         _resources: Any,
         /,
         *,
+        bindings: Any,
         models: RequestModelContext,
         confirm_image_context: Any,
-        resolved_mode: str,
+        holds_tools: bool,
         resource_identity: str | None = None,
     ) -> Any:
-        del confirm_image_context, resolved_mode, resource_identity
+        del bindings, confirm_image_context, holds_tools, resource_identity
         return SimpleNamespace(
             models=models,
             registry=None,
@@ -175,16 +174,16 @@ class _Resources:
 
 
 class _Capabilities:
-    async def refresh_vlm(self) -> AnswerCapabilities:
+    async def refresh_vlm(self, _bindings: Any) -> AnswerCapabilities:
         return AnswerCapabilities(answer=None, vlm_status="unknown")
 
-    def current_profiles(self) -> dict[ChatModelSelector, ModelProfile]:
+    def current_profiles(self, _bindings: Any) -> dict[ChatModelSelector, ModelProfile]:
         return {role: _PROFILE for role in CHAT_MODEL_SELECTORS}
 
     def request_model_context(
-        self, profiles: dict[ChatModelSelector, ModelProfile] | None, /
+        self, bindings: Any, profiles: dict[ChatModelSelector, ModelProfile] | None, /
     ) -> RequestModelContext:
-        selected = profiles or self.current_profiles()
+        selected = profiles or self.current_profiles(bindings)
         return RequestModelContext(
             extract=selected["extract"],
             query=selected["query"],
@@ -195,13 +194,13 @@ class _Capabilities:
         return MagicMock()
 
     async def confirmed_live_answer_context(
-        self, models: RequestModelContext, /
+        self, _bindings: Any, models: RequestModelContext, /
     ) -> tuple[RequestModelContext, None]:
         return models, None
 
 
 class _Retrieval:
-    def planner_for(self, _profile: ModelProfile | None = None) -> Any:
+    def planner_for(self, _bindings: Any, _profile: ModelProfile | None = None) -> Any:
         planner = MagicMock()
         planner.history_input_measure.return_value = lambda messages, _summary="": (
             10 * len(messages)
@@ -216,51 +215,38 @@ class _Retrieval:
 
 
 class _CapabilityView:
-    async def read(self) -> AnswerCapabilities:
+    async def read(self, _bindings: Any) -> AnswerCapabilities:
         return AnswerCapabilities(answer=None, vlm_status="unknown")
-
-
-def _fingerprint(role: ChatModelSelector) -> ModelInvocationFingerprint:
-    return ModelInvocationFingerprint(
-        provider="test",
-        model=f"model-{role}",
-        endpoint_fingerprint=None,
-        api_family="chat_completion",
-    )
 
 
 def _store_backed_application(
     store: PGRunStore, config: DlightragConfig, *, bind_research: Any = None
 ) -> Any:
-    """The strict Application double over a real RunService and AnswerService on the store.
+    """The strict Application double over a real RunService and the Answer services on the store.
 
-    AnswerService plans through the Application's own autospecced RetrievalService, which
+    The Answer services plan through the Application's own autospecced RetrievalService, which
     delegates to _Retrieval, so its calls still meet the real signatures.
     """
     application = application_double(config)
     application.corpora.alist_workspace_records.return_value = [{"workspace": "default"}]
     delegate(application.retrieval, _Retrieval(), "planner_for", "warm", "schema_for")
     scheduler = _StoreScheduler(store)
+    policies = RuntimePolicies(store=store)
     application.runs = RunService(store=store, scheduler=scheduler)
-    application.answers = AnswerService(
+    application.answers = build_answers(
         store=store,
         blob_store=PGRunBlobStore(pool=store._operation_pool),  # noqa: SLF001
         coordinator=cast(Any, scheduler),
         retrieval=application.retrieval,
         capabilities=cast(Any, _Capabilities()),
         capability_view=cast(Any, _CapabilityView()),
-        models=cast(
-            Any,
-            SimpleNamespace(
-                query_image_describer=lambda: MagicMock(),
-                model_settings=lambda role: ModelSettings(model="test"),
-            ),
-        ),
+        models=cast(Any, SimpleNamespace(query_image_describer=lambda _bindings: MagicMock())),
         resources=cast(Any, _Resources()),
-        model_invocation_fingerprint_for_role=_fingerprint,
-        bind_research=bind_research,
-        agent_may_register=never_registers,
-        policies=RuntimePolicies(store=store),
+        bindings=static_source(),
+        policies=policies,
+        modules=door_modules(
+            policies=policies, agent_may_register=never_registers, bind_research=bind_research
+        ),
         child_roster_cursor_secret=b"answer-run-api-child-roster-test",
         protected_skill_documents=lambda: frozenset(),
     )
@@ -272,15 +258,6 @@ def app(store: PGRunStore, tmp_path) -> Iterator[FastAPI]:
     config = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
         deployment={
             "working_dir": str(tmp_path / "dlightrag_storage"),
-        },
-        models={
-            "chat": ModelRoleSettings(default=ModelSettings(model="gpt-5.4-mini", api_key="test")),
-            "embedding": EmbeddingSettings(
-                provider="voyage",
-                model="voyage-multimodal-3.5",
-                api_key="test",
-                startup_probe=False,
-            ),
         },
     )
     set_config(config)
@@ -349,7 +326,7 @@ async def test_an_accepted_upload_reads_back_by_its_id_from_its_artifact_referen
     [reference] = await store.list_run_artifacts(owner_id=owner, run_id=run_id)
     answers = app.state.application.answers
 
-    read = await answers.read_run_resource(
+    read = await answers.artifacts.read_resource(
         owner_id=owner, run_id=run_id, resource_id=reference.resource_id
     )
     assert read is not None
@@ -357,12 +334,12 @@ async def test_an_accepted_upload_reads_back_by_its_id_from_its_artifact_referen
     assert (descriptor.registry, descriptor.reference_kind) == ("artifact", "current_attachment")
     assert (descriptor.filename, descriptor.digest) == ("notes.txt", reference.digest)
     assert content == b"durable-bytes"
-    stream = await answers.open_run_resource(
+    stream = await answers.artifacts.open_resource(
         owner_id=owner, run_id=run_id, resource_id=reference.resource_id
     )
     assert stream is not None
     assert b"".join([piece async for piece in stream]) == b"durable-bytes"
-    assert await answers.run_resource_size(
+    assert await answers.artifacts.resource_size(
         owner_id=owner, run_id=run_id, resource_id=reference.resource_id
     ) == len(b"durable-bytes")
     assert (
@@ -984,7 +961,7 @@ async def test_a_browser_submission_is_accepted_under_the_readers_policies_in_it
     from uuid import uuid7
 
     from dlightrag.adapters.postgres.web.web_conversations import PGWebConversationStore
-    from dlightrag.application.answer_runs.service import ActiveRunLimitError
+    from dlightrag.application.answer.service.contracts import ActiveRunLimitError
     from dlightrag.application.web_conversations.service import WebConversationService
 
     web = WebConversationService(

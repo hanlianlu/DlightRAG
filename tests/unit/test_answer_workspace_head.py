@@ -9,12 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from dlightrag.engine.answer.agentspace import (
+from dlightrag.engine.agent.run.agentspace import (
     AgentspaceIntegrityError,
     AgentspaceSeed,
     AgentspaceUnavailable,
     archive_carried_agentspace,
-    bind_run_agentspace,
     carried_manifest_digest,
     owner_tag,
     prune_session_head_trees,
@@ -24,6 +23,7 @@ from dlightrag.engine.answer.agentspace import (
     session_heads_root,
     stage_session_head,
 )
+from tests.support.host_sandbox import bind_run_agentspace
 
 
 def _write(root: Path, relative: str, data: bytes) -> Path:
@@ -202,7 +202,7 @@ def test_a_seeded_claim_requires_room_for_the_head_beside_its_epoch(
             self.f_frsize = 1
 
     monkeypatch.setattr(
-        "dlightrag.engine.answer.agentspace.os.statvfs",
+        "dlightrag.engine.agent.run.agentspace.os.statvfs",
         lambda _path: _Usage(free["bytes"]),
     )
 

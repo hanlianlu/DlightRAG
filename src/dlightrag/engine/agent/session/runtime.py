@@ -85,7 +85,6 @@ from dlightrag.engine.agent.session.registers import (
     ContextProjectionRegister,
     DeleteRegister,
     FollowUpInput,
-    HostTurnReservation,
     LaneHead,
     LaneState,
     OperationMetaRegister,
@@ -123,7 +122,8 @@ from dlightrag.engine.agent.tools.contracts import (
     already_in_source_order,
 )
 from dlightrag.engine.ai.messages import AssistantTurn
-from dlightrag.engine.dependencies import ProviderUnavailableError
+from dlightrag.engine.ai.telemetry import safe_log_text
+from dlightrag.engine.dependencies import ProviderUnavailableError, TransientDependencyError
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +184,19 @@ class ProviderAttemptFailed(Exception):
 @dataclass(frozen=True, slots=True)
 class CompactionRequired:
     """Marker that the exact Plan-bound context requires compaction."""
+
+
+@dataclass(frozen=True, slots=True)
+class AssembledRequest[HostDeltaT]:
+    """One exact provider request, and what the Host settles in the transaction that persists it.
+
+    A Host whose assembly reads something the Run must not read twice (Fast's retrieval) says
+    what it read in ``host_delta``: it commits with the Request Snapshot or not at all, so a
+    request that exists is always the one its evidence belongs to.
+    """
+
+    snapshot: RequestSnapshot
+    host_delta: HostDeltaSettlement[HostDeltaT] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,7 +291,7 @@ class AgentRuntimeEffects[HostDeltaT](Protocol):
 
     async def assemble_request(
         self, context: RuntimeContext, *, compaction_declined: bool = False
-    ) -> RequestSnapshot | CompactionRequired: ...
+    ) -> AssembledRequest[HostDeltaT] | CompactionRequired: ...
 
     async def call_provider(
         self,
@@ -452,14 +465,6 @@ class AgentSessionRuntime[HostDeltaT]:
         snapshot = await self._refresh_snapshot(session_id)
         if _register(snapshot, RegisterRef("session_fault", "session")) is not None:
             raise AgentSessionRuntimeError("a faulted Session cannot accept new work")
-        reservation = _register(
-            snapshot,
-            RegisterRef("host_turn_reservation", lane_id.value),
-        )
-        if reservation is not None:
-            if not isinstance(reservation.value, HostTurnReservation):
-                raise TypeError("Host turn reservation register has the wrong value type")
-            raise OperationConflictError("Lane already owns an active Host turn")
         existing = _register(snapshot, RegisterRef("operation_meta", operation_id.value))
         if existing is not None:
             value = existing.value
@@ -639,9 +644,11 @@ class AgentSessionRuntime[HostDeltaT]:
                 asyncio.CancelledError,
                 AgentOperationCancelled,
                 OperationConflictError,
-                ProviderUnavailableError,
+                TransientDependencyError,
                 SessionLeaseLostError,
             ):
+                # A dependency outage, of the provider, the sandbox or a Connection's keys,
+                # ends this attempt for the owning Run to defer, and not the Operation.
                 raise
             except OperationEffectFailed as exc:
                 refreshed = await self.restore(
@@ -906,7 +913,7 @@ class AgentSessionRuntime[HostDeltaT]:
             )
             await self._replace_state(view, state, event="compaction_required")
             return
-        request = assembled
+        request = assembled.snapshot
         if (
             request.operation_id != view.context.operation_id
             or request.turn_number != turn_number
@@ -919,7 +926,7 @@ class AgentSessionRuntime[HostDeltaT]:
             provider_attempts=0,
             steers=getattr(view.state, "steers", ()),
         )
-        await self._write_state_and_request(view, state, request)
+        await self._write_state_and_request(view, state, request, assembled.host_delta)
 
     async def _call_provider(self, view: OperationView) -> None:
         state = view.state
@@ -950,6 +957,10 @@ class AgentSessionRuntime[HostDeltaT]:
                 self._ephemeral_sink(refreshed),
             )
         except asyncio.CancelledError, AgentOperationCancelled:
+            raise
+        except OperationEffectFailed, TransientDependencyError:
+            # Typed outcomes of the effect keep their kind: a revoked Connection is not a
+            # provider that did not answer, and unreadable keys are an outage to defer on.
             raise
         except ProviderContextOverflow:
             plan = AgentRunPlan.from_payload(_json_object(view.context.meta.plan_json))
@@ -1037,6 +1048,7 @@ class AgentSessionRuntime[HostDeltaT]:
                 role=request.model_role,
                 prompt=request_prompt_digests(request),
                 plan_digest=request.plan_digest,
+                answer_shape=view.context.meta.answer_shape,
             )
             if assistant.call is not None
             else None,
@@ -1462,6 +1474,13 @@ class AgentSessionRuntime[HostDeltaT]:
             )
         except asyncio.CancelledError, AgentOperationCancelled:
             raise
+        except OperationEffectFailed, TransientDependencyError:
+            # A typed outcome of the effect keeps its kind, as on the provider path: a revoked
+            # Connection ends the Run with it, and an outage (the sandbox, a Connection's keys, a
+            # model that cannot be reached) defers the Run rather than telling the model its tool
+            # failed. A sandbox call is `never` replayable, so recovery settles it unknown and
+            # starts a new sandbox.
+            raise
         except Exception as exc:
             logger.warning("Agent Runtime Tool effect failed", exc_info=True)
             return ToolEffectResult(
@@ -1709,6 +1728,9 @@ class AgentSessionRuntime[HostDeltaT]:
             raise TypeError("Compaction action requires CompactionPending")
         try:
             result = await self._effects.compact(view.context, attempt)
+        except OperationEffectFailed:
+            # The Host has ended the Operation with its own outcome: a retry would not change it.
+            raise
         except Exception as exc:
             if attempt < state.max_attempts:
                 await self._replace_state(
@@ -1717,6 +1739,9 @@ class AgentSessionRuntime[HostDeltaT]:
                     event="compaction_retry",
                 )
             else:
+                logger.warning(
+                    "Compaction failed after %d attempts: %s", attempt, safe_log_text(exc)
+                )
                 await self._fail(
                     view,
                     kind="compaction_failed",
@@ -1914,6 +1939,7 @@ class AgentSessionRuntime[HostDeltaT]:
         view: OperationView,
         state: RunOperationState,
         request: RequestSnapshot,
+        host_delta: HostDeltaSettlement[HostDeltaT] | None,
     ) -> None:
         state_record = _state_record(view.context.snapshot, view.context.operation_id)
         existing_request = _register(view.context.snapshot, request.ref)
@@ -1931,6 +1957,7 @@ class AgentSessionRuntime[HostDeltaT]:
                         existing_request.sequence if existing_request else None,
                     ),
                 ],
+                host_delta=host_delta,
             ),
         )
         await self._emit_commit(
@@ -2409,6 +2436,7 @@ __all__ = [
     "AgentSessionRuntime",
     "AgentSessionRuntimeError",
     "AgentSessionSnapshotSeed",
+    "AssembledRequest",
     "CompactionRequired",
     "CompactionResult",
     "EventSink",

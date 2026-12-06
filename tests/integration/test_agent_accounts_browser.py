@@ -28,15 +28,13 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from dlightrag.adapters.agent_mailbox import S3AgentMailbox
+from dlightrag.agent_modules.agent_browser import tools as browser_module
+from dlightrag.agent_modules.agent_browser.tools import BrowserToolHost, browser_tool
+from dlightrag.agent_modules.resources.tools import make_resource_reader
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
-from dlightrag.engine.agent.tool_content import tool_content_attachments
-from dlightrag.engine.agent.tools.contracts import (
-    AgentTool,
-    ToolResult,
-)
-from dlightrag.engine.answer.agent_browser.accounts import (
+from dlightrag.engine.agent.run.agent_browser.accounts import (
     ACCOUNT_LABEL,
     AgentAccountsBinding,
     RunAgentAccounts,
@@ -44,26 +42,28 @@ from dlightrag.engine.answer.agent_browser.accounts import (
     generate_password,
     owner_alias,
 )
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     BrowserHolder,
 )
-from dlightrag.engine.answer.agent_browser.mailbox import (
+from dlightrag.engine.agent.run.agent_browser.mailbox import (
     AgentMailbox,
 )
-from dlightrag.engine.answer.agent_browser.passwords import (
+from dlightrag.engine.agent.run.agent_browser.passwords import (
     PASSWORD_MASK,
 )
-from dlightrag.engine.answer.agent_browser.run import (
+from dlightrag.engine.agent.run.agent_browser.run import (
     RunAgentBrowser,
 )
-from dlightrag.engine.answer.resources.registry import (
+from dlightrag.engine.agent.run.resources.registry import (
     FetchedResourceBytes,
     ResourceEffectOwner,
     ResourceRegistry,
 )
-from dlightrag.engine.answer.tools import browser as browser_module
-from dlightrag.engine.answer.tools.browser import BrowserToolHost, browser_tool
-from dlightrag.engine.answer.tools.resources import make_resource_reader
+from dlightrag.engine.agent.tool_content import tool_content_attachments
+from dlightrag.engine.agent.tools.contracts import (
+    AgentTool,
+    ToolResult,
+)
 from dlightrag.engine.credential_cipher import CredentialCipher
 from tests.support.agent_browser import (
     ListedAccountStore,

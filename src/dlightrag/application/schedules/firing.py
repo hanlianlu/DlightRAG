@@ -42,13 +42,15 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
+from dlightrag.agent_modules.goals.goal import Goal, GoalError, GoalPhase
 from dlightrag.application.access.control import AccessAction, AccessControl
 from dlightrag.application.access.principal import UserContext, owner_id_from_user
 from dlightrag.application.access.workspaces import AccessGate
-from dlightrag.application.answer.goal_rounds import goal_round_prompt
-from dlightrag.application.answer_runs.service import ActiveRunLimitError
+from dlightrag.application.answer.continuation.goal_rounds import goal_round_prompt
+from dlightrag.application.answer.service.contracts import ActiveRunLimitError
 from dlightrag.application.config.sections import SchedulesSettings
 from dlightrag.application.errors import ApplicationInputError, ApplicationNotFoundError
+from dlightrag.application.notices.sink import NO_NOTICES, NoticeSink
 from dlightrag.application.runs import (
     IdempotencyKeyConflict,
     RunAdmissionLimitExceededError,
@@ -69,9 +71,13 @@ from dlightrag.application.schedules.model import (
     retry_window,
     scheduled_turn_text,
 )
+from dlightrag.application.schedules.notices import (
+    fire_failed_draft,
+    paused_draft,
+    resolve_fire_failed,
+)
 from dlightrag.application.schedules.store import DueFire, ScheduleStore
 from dlightrag.application.web_conversations.models import ConversationSubmissionConflict
-from dlightrag.engine.answer.goal import Goal, GoalError, GoalPhase
 from dlightrag.engine.runtime.coordinator import SettledRun
 
 logger = logging.getLogger(__name__)
@@ -183,6 +189,7 @@ class ScheduleFirer:
         access: AccessControl,
         settings: SchedulesSettings,
         clock: Clock | None = None,
+        notices: NoticeSink = NO_NOTICES,
     ) -> None:
         self._store = store
         self._turns = turns
@@ -190,6 +197,7 @@ class ScheduleFirer:
         self._goals = goals
         self._access = access
         self._settings = settings
+        self._notices = notices
         self._clock = store.now if clock is None else clock
         self._tasks: set[asyncio.Task[None]] = set()
 
@@ -633,6 +641,7 @@ class ScheduleFirer:
             FireState.FAILED,
             reason=(reason or "the run failed")[:500],
             expected=(FireState.STARTED,),
+            error_kind=view.error_kind,
         )
 
     # -- endings -----------------------------------------------------------------------------
@@ -657,8 +666,9 @@ class ScheduleFirer:
         run_id: str | None = None,
         conversation_id: str | None = None,
         pause_reason: str | None = None,
+        error_kind: str | None = None,
     ) -> Fire | None:
-        return await self._store.finish_fire(
+        ended = await self._store.finish_fire(
             fire.owner_id,
             fire.fire_id,
             expected=expected,
@@ -669,6 +679,40 @@ class ScheduleFirer:
             pause_reason=pause_reason,
             failure_streak=self._settings.failure_streak,
         )
+        if ended is not None:
+            await self._tell_owner(ended, error_kind)
+        return ended
+
+    async def _tell_owner(self, fire: Fire, error_kind: str | None) -> None:
+        """Tell the owner how the ended Fire went, now that it is stored (ADR 0131).
+
+        A Fire that succeeded clears what an earlier failure said. Any other ending that is not
+        a start may have paused the Schedule, which is read back to see; a pause is the
+        Schedule's one Notice, and a failure that paused nothing is a lesser one. Nothing here
+        can fail the Fire: the owner not being told costs the telling, never the Fire.
+        """
+        if fire.state in (FireState.STARTED, FireState.PENDING):
+            return
+        try:
+            if fire.state is FireState.SUCCEEDED:
+                await resolve_fire_failed(self._notices, fire.owner_id, fire.schedule_id)
+                return
+            schedule = await self._store.get(fire.owner_id, fire.schedule_id)
+            if schedule is None:
+                return
+            if schedule.state is ScheduleState.PAUSED and schedule.pause_reason is not None:
+                await self._notices.raise_notice(paused_draft(schedule))
+                await resolve_fire_failed(self._notices, fire.owner_id, fire.schedule_id)
+            elif fire.state in (FireState.FAILED, FireState.REFUSED):
+                await self._notices.raise_notice(
+                    fire_failed_draft(schedule, fire, error_kind or str(fire.state))
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "Could not tell the owner how fire %s ended", fire.fire_id, exc_info=True
+            )
 
 
 def _title(schedule: Schedule, fire: Fire) -> str:

@@ -1,6 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Canonical immutable Agent Run Plan contracts."""
 
+import pytest
 from pydantic import BaseModel, ConfigDict, Field
 
 from dlightrag.engine.agent.session.plan import AgentRunPlan
@@ -85,3 +86,21 @@ def test_agent_run_plan_digest_pins_provider_definition_and_execution_contract()
     assert first.digest != changed_description.digest
     assert first.digest != changed_replay.digest
     assert first.tool_schema_tokens > 0
+
+
+def test_the_answer_shape_is_part_of_what_a_plan_pins() -> None:
+    fast = AgentRunPlan.from_tools(
+        (), model_role="query", context_policy_revision="policy-1", answer_shape="fast"
+    )
+    research = AgentRunPlan.from_tools((), model_role="query", context_policy_revision="policy-1")
+
+    assert (fast.answer_shape, research.answer_shape) == ("fast", "research")
+    assert fast.digest != research.digest
+    assert AgentRunPlan.from_payload(fast.canonical_payload()) == fast
+    with pytest.raises(ValueError, match="answer shape"):
+        AgentRunPlan.from_tools(
+            (),
+            model_role="query",
+            context_policy_revision="policy-1",
+            answer_shape="slow",  # type: ignore[arg-type]
+        )

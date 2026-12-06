@@ -15,6 +15,11 @@ and the mode list in [Configuration](../configuration.md); it does not touch
 [ADR 0020](0020-uniform-environment-fast-inert-workspace.md)'s uniformity
 decision, which this builds on.
 
+Superseded in part by [ADR 0122](0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md):
+its confinement mechanism (Landlock in the answering process and the scrubbed child environment) and the `trust` mode
+give way to a sandbox per Run, while the product property, that the Agent sees only its Agentspace and the layers
+capabilities declare, stands.
+
 The shape is borrowed from [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness),
 whose capability seams separate a swappable seam from the policy attached to it
 and whose `fs/*` capability events attach that policy "without importing the

@@ -3,6 +3,7 @@
 
 import json
 from datetime import UTC, datetime
+from typing import Any
 
 from dlightrag.engine.agent.session.effects import ToolResultEntry
 from dlightrag.engine.agent.session.entries import (
@@ -12,6 +13,7 @@ from dlightrag.engine.agent.session.entries import (
     DeliveryWarningEntry,
     ToolResultMessageEntry,
     UserMessageEntry,
+    decode_entry_payload,
 )
 from dlightrag.engine.agent.session.fold import (
     WorkingContextProjection,
@@ -22,6 +24,7 @@ from dlightrag.engine.agent.session.fold import (
     host_turn_starts,
     project_session_messages,
     select_compaction_boundary,
+    superseded_questions,
 )
 from dlightrag.engine.agent.session.ids import EntryId, IntentId, ProjectionId, SessionId
 from dlightrag.engine.agent.session.projection import (
@@ -30,6 +33,7 @@ from dlightrag.engine.agent.session.projection import (
     projection_source_digest,
 )
 from dlightrag.engine.ai.messages import ToolCall
+from dlightrag.engine.ai.tokens import estimate_messages_tokens
 
 
 def _now():
@@ -210,50 +214,164 @@ def test_fold_projects_only_conversation_semantics_in_source_order() -> None:
     assert messages[3]["content"] == "correct"
 
 
-def test_fold_omits_incomplete_fast_host_users_from_authoritative_history() -> None:
-    session_id = SessionId.new()
-    succeeded = UserMessageEntry(
-        entry_id=EntryId.new(),
-        session_id=session_id,
-        timestamp=_now(),
-        content="successful question",
-        acceptance_id="run-succeeded",
-    )
-    answer = AssistantMessageEntry(
-        entry_id=EntryId.new(),
-        session_id=session_id,
-        timestamp=_now(),
-        content="successful answer",
-        stop_reason="stop",
-        acceptance_id="run-succeeded",
-    )
-    failed = UserMessageEntry(
-        entry_id=EntryId.new(),
-        session_id=session_id,
-        timestamp=_now(),
-        content="failed question",
-        acceptance_id="run-failed",
-    )
-    current = UserMessageEntry(
-        entry_id=EntryId.new(),
-        session_id=session_id,
-        timestamp=_now(),
-        content="current question",
-        acceptance_id="run-current",
-    )
-    entries = (succeeded, answer, failed, current)
+_SESSION = SessionId.new()
 
-    assert [message["content"] for message in fold_entries(entries)] == [
-        "successful question",
-        "successful answer",
+
+def _asked(content: str) -> UserMessageEntry:
+    return UserMessageEntry(
+        entry_id=EntryId.new(), session_id=_SESSION, timestamp=_now(), content=content
+    )
+
+
+def _answered(content: str) -> AssistantMessageEntry:
+    return AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=_SESSION,
+        timestamp=_now(),
+        content=content,
+        stop_reason="stop",
+    )
+
+
+def _said(entries: list[Any]) -> list[str]:
+    return [message["content"] for message in fold_entries(entries)]
+
+
+def test_a_question_nothing_answered_is_left_out_once_another_turn_followed_it() -> None:
+    lost, answered, answer, asked_again, current = (
+        _asked("lost"),
+        _asked("answered"),
+        _answered("an answer"),
+        _asked("asked again"),
+        _asked("current"),
+    )
+    entries = [lost, answered, answer, asked_again, current]
+
+    assert superseded_questions(entries) == {lost.entry_id}
+    assert _said(entries) == ["answered", "an answer", "asked again", "current"]
+
+
+def test_the_question_directly_before_the_current_one_is_the_turn_it_continues() -> None:
+    answered, answer, continued, current = (
+        _asked("answered"),
+        _answered("an answer"),
+        _asked("continued"),
+        _asked("current"),
+    )
+
+    assert superseded_questions([answered, answer, continued, current]) == frozenset()
+    assert _said([answered, answer, continued, current]) == [
+        "answered",
+        "an answer",
+        "continued",
+        "current",
     ]
-    assert [
-        message["content"]
-        for message in fold_entries(
-            entries,
-            included_incomplete_host_user_entry_ids=(current.entry_id,),
+
+
+def test_several_unanswered_questions_in_a_row_keep_only_the_last_before_the_current() -> None:
+    first, second, third, current = _asked("1"), _asked("2"), _asked("3"), _asked("current")
+
+    assert superseded_questions([first, second, third, current]) == {
+        first.entry_id,
+        second.entry_id,
+    }
+    assert _said([first, second, third, current]) == ["3", "current"]
+
+
+def test_the_newest_question_is_never_left_out_whether_or_not_it_is_answered() -> None:
+    """A fold before the next question is asked, as routing's is, keeps the turn it ends on."""
+    answered, answer, failed = _asked("answered"), _answered("an answer"), _asked("failed")
+
+    assert _said([answered, answer, failed]) == ["answered", "an answer", "failed"]
+    assert _said([failed]) == ["failed"]
+
+
+def test_work_after_the_current_question_does_not_make_an_earlier_one_current() -> None:
+    """A Research Operation's own turns follow its question; the unanswered one before still goes."""
+    lost, current = _asked("lost"), _asked("current")
+    working = [lost, _asked("lost again"), current, _answered("calling a tool")]
+
+    assert _said(working) == ["lost again", "current", "calling a tool"]
+    assert superseded_questions([lost, current, _answered("done")]) == frozenset()
+
+
+def test_what_a_session_of_the_earlier_release_stored_folds_by_the_same_rule() -> None:
+    """Host turns written before the rule carry an ``acceptance_id`` the fold no longer reads."""
+    stored = [
+        (UserMessageEntry, "user_message", {"content": "q1", "acceptance_id": "run-1"}),
+        (
+            AssistantMessageEntry,
+            "assistant_message",
+            {"content": "a1", "stop_reason": "stop", "acceptance_id": "run-1"},
+        ),
+        (UserMessageEntry, "user_message", {"content": "why (failed)", "acceptance_id": "run-2"}),
+        (UserMessageEntry, "user_message", {"content": "try that again", "acceptance_id": "run-3"}),
+    ]
+    entries = [
+        decode_entry_payload(
+            entry_type=entry_type,
+            entry_id=EntryId.new(),
+            session_id=_SESSION,
+            sequence=index,
+            timestamp=_now(),
+            payload=payload,
         )
-    ] == ["successful question", "successful answer", "current question"]
+        for index, (_, entry_type, payload) in enumerate(stored, start=1)
+    ]
+
+    assert _said(entries) == ["q1", "a1", "why (failed)", "try that again"]
+    assert "acceptance_id" not in entries[0].canonical_payload()
+
+
+def test_a_failed_question_is_judged_over_what_an_active_projection_retains() -> None:
+    first, answer = _asked("first"), _answered("first answer")
+    lost, lost_again, current = _asked("lost"), _asked("lost again"), _asked("current")
+    entries = [first, answer, lost, lost_again, current]
+    summary = CompactionSummary(goal="Keep the decision.").canonical_json()
+
+    def projection(through: Any, retained: Any) -> ContextProjection:
+        return ContextProjection(
+            projection_id=ProjectionId.new(),
+            first_retained_sequence=2,
+            covered_through_sequence=1,
+            summary=summary,
+            covered_through_entry_id=through.entry_id,
+            first_retained_entry_id=retained.entry_id,
+            source_digest=projection_source_digest(
+                [entry.entry_id for entry in entries[: entries.index(through) + 1]]
+            ),
+        )
+
+    covering_the_answer = project_session_messages(entries, projection(answer, lost))
+    assert [message["content"] for message in covering_the_answer[1:]] == [
+        "lost again",
+        "current",
+    ]
+    covering_the_lost = project_session_messages(entries, projection(lost, lost_again))
+    assert [message["content"] for message in covering_the_lost[1:]] == [
+        "lost again",
+        "current",
+    ]
+    assert covering_the_answer[0]["content"] == covering_the_lost[0]["content"]
+
+
+def test_the_question_being_answered_does_not_spend_the_retained_tail() -> None:
+    """Fast compacts before it answers, and the request it sends accounts for its question."""
+    old_question, old_answer = _asked("old question " * 50), _answered("old answer " * 50)
+    recent_question, recent_answer = _asked("recent " * 20), _answered("recent answer " * 20)
+    current = _asked("the question being answered " * 40)
+    entries = [old_question, old_answer, recent_question, recent_answer, current]
+    starts = host_turn_starts(entries)
+    exchange = estimate_messages_tokens(fold_entries([recent_question, recent_answer]))
+    budget = exchange + 5
+
+    assert select_compaction_boundary(entries, retained_tail_tokens=budget, starts=starts) == 4
+    assert (
+        select_compaction_boundary(
+            entries, retained_tail_tokens=budget, starts=starts, count_open_question=False
+        )
+        == 2
+    )
 
 
 def test_exchange_boundaries_never_split_assistant_from_ordered_results() -> None:

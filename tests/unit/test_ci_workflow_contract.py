@@ -10,13 +10,20 @@ from typing import Any
 import pytest
 import yaml
 
+from dlightrag.adapters.postgres.core._version import REQUIRED_POSTGRES_MAJOR
+
 _ROOT = Path(__file__).resolve().parents[2]
 _CI_WORKFLOW = _ROOT / ".github/workflows/ci.yml"
+_POSTGRES_IMAGE = f"dlightrag-postgres:pg{REQUIRED_POSTGRES_MAJOR}"
 _PRE_COMMIT = _ROOT / ".pre-commit-config.yaml"
 _PG_TESTS = "Run deterministic durable PostgreSQL integration tests"
 
-#: The one place a PostgreSQL suite is kept out of CI, with the reason it cannot run there.
-_PG_SUITES_OUTSIDE_CI: dict[str, str] = {}
+#: The one place an integration suite is kept out of CI, with the reason it cannot run there.
+_PG_SUITES_OUTSIDE_CI: dict[str, str] = {
+    "tests/integration/test_opensandbox_sandbox.py": (
+        "needs an OpenSandbox server with Docker, named by OPENSANDBOX_TEST_URL; it is not PostgreSQL"
+    ),
+}
 
 
 def _job(name: str) -> dict[str, Any]:
@@ -162,9 +169,9 @@ def test_ci_builds_the_postgresql_image_it_runs() -> None:
     job = _job("integration")
     build = _named_step(job, "Build the PostgreSQL image")
 
-    assert job["env"]["POSTGRES_IMAGE"] == "dlightrag-postgres:pg18"
+    assert job["env"]["POSTGRES_IMAGE"] == _POSTGRES_IMAGE
     assert build["with"]["context"] == "postgres/"
-    assert build["with"]["tags"] == "dlightrag-postgres:pg18"
+    assert build["with"]["tags"] == _POSTGRES_IMAGE
     assert build["with"]["load"] is True
 
 
@@ -209,10 +216,40 @@ def test_no_workflow_pulls_or_publishes_an_image() -> None:
         assert "ghcr.io" not in path.read_text(encoding="utf-8"), path.name
 
 
+def test_every_copy_of_the_postgresql_major_agrees() -> None:
+    """REQUIRED_POSTGRES_MAJOR is the one source: the image's base major and every
+    `dlightrag-postgres:pg<N>` tag in tracked files must name it. ADRs and research
+    notes are records of their time and are left out."""
+    dockerfile = (_ROOT / "postgres/Dockerfile").read_text(encoding="utf-8")
+    base = re.search(r"^FROM postgres:(\d+)\.", dockerfile, re.MULTILINE)
+    assert base is not None and int(base.group(1)) == REQUIRED_POSTGRES_MAJOR
+
+    tracked = subprocess.run(
+        ["git", "ls-files"], cwd=_ROOT, capture_output=True, text=True, check=True
+    ).stdout.split()
+    wrong = {}
+    for name in tracked:
+        if name.startswith(("docs/adr/", "docs/research/")):
+            continue
+        try:
+            text = (_ROOT / name).read_text(encoding="utf-8")
+        except UnicodeDecodeError, IsADirectoryError, FileNotFoundError:
+            continue
+        tags = set(re.findall(r"dlightrag-postgres:pg(\d+)", text))
+        if tags - {str(REQUIRED_POSTGRES_MAJOR)}:
+            wrong[name] = sorted(tags)
+    assert wrong == {}
+
+
 def test_the_postgres_image_copies_no_application_source() -> None:
-    """The image builds from postgres/ alone, and one file in it is ours: init.sql."""
+    """The image builds from postgres/ alone: Pigsty's apt source, key and pin, and init.sql."""
     dockerfile = (_ROOT / "postgres/Dockerfile").read_text(encoding="utf-8")
 
     copies = [line for line in dockerfile.splitlines() if line.startswith(("COPY", "ADD"))]
 
-    assert copies == ["COPY init.sql /docker-entrypoint-initdb.d/"]
+    assert copies == [
+        "COPY apt/pigsty.asc /etc/apt/keyrings/pigsty.asc",
+        "COPY apt/pigsty.sources /etc/apt/sources.list.d/pigsty.sources",
+        "COPY apt/pigsty.pref /etc/apt/preferences.d/pigsty.pref",
+        "COPY init.sql /docker-entrypoint-initdb.d/",
+    ]

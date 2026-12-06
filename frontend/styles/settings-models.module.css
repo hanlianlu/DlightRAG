@@ -1,0 +1,211 @@
+/* Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0 */
+
+/* stylelint-disable selector-pseudo-class-no-unknown -- CSS Modules :global */
+
+/* Settings → Models: three panes of cards under one tab list. The cards and notes are the Settings pages' own
+ * (settings-page.module.css), the tabs, fields, tags, chips, buttons and pickers the design system's; this is
+ * the layout only this page draws. */
+
+@layer features {
+  .root,
+  .body,
+  .form,
+  .stack,
+  .role {
+    display: grid;
+    gap: var(--space-component);
+    min-inline-size: 0;
+  }
+
+  /* A long host, place or name breaks where it must instead of widening the pane, and the narrowest a field
+   * is drawn in a row of fields. */
+  .root {
+    --field-min-size: 11rem;
+
+    overflow-wrap: anywhere;
+  }
+
+  /* A region that announces what is put in it takes no room of its own while it is empty. */
+  .live {
+    display: contents;
+  }
+
+  .stack {
+    gap: var(--space-inline);
+  }
+
+  .body,
+  .role {
+    padding: var(--space-component);
+  }
+
+  .role {
+    border-block-start: 1px solid var(--color-border-subtle);
+  }
+
+  /* A form that follows what it acts on is set off from it; one that opens a card does not wear a rule over nothing. */
+  .form:not(:first-child) {
+    border-block-start: 1px solid var(--color-border-subtle);
+    padding-block-start: var(--space-component);
+  }
+
+  /* A button that stands alone in a grid takes its own width, not the row's. */
+  .lone {
+    justify-self: start;
+  }
+
+  /* A pane that is not showing is hidden, never unmounted: a draft on Roles outlives a look at Connections. */
+  .panel {
+    display: block;
+    min-inline-size: 0;
+  }
+
+  .panel[hidden] {
+    display: none;
+  }
+
+  .head {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-tight);
+    justify-content: space-between;
+  }
+
+  .title {
+    color: var(--color-text-primary);
+    font-size: var(--font-size-detail);
+    font-weight: 600;
+  }
+
+  .lead {
+    margin-block-end: var(--space-inline);
+  }
+
+  /* What a publication changes, and the places a refusal names: one line each. */
+  .changes,
+  .results {
+    color: var(--color-text-secondary);
+    display: grid;
+    font-size: var(--font-size-caption);
+    gap: var(--space-inline);
+    line-height: var(--line-height-control);
+  }
+
+  /* A line is a row of parts (a place, what it was, a mark, what it is): the mark is a block, which a line of
+   * words would break the line around. */
+  .changes > li,
+  .results > li {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-inline);
+  }
+
+  .grid,
+  .pair {
+    display: grid;
+    gap: var(--space-component);
+    grid-template-columns: repeat(auto-fit, minmax(var(--field-min-size), 1fr));
+  }
+
+  /* A row of chips is the width of a row, not a column's: it would wrap into a tall stack. */
+  .optionsGrid > fieldset {
+    grid-column: 1 / -1;
+  }
+
+  .heading {
+    align-items: center;
+    display: flex;
+    gap: var(--space-tight);
+  }
+
+  /* What Publish waits on: places a reader goes to, side by side. */
+  .blockers {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-inline) var(--space-component);
+  }
+
+  .control {
+    inline-size: 100%;
+    min-inline-size: 0;
+  }
+
+  /* JSON is code: the textarea is the primitive's, set in the one monospace stack. */
+  .json {
+    font-family: var(--font-mono);
+  }
+
+  /* A picker is a field's control: it fills the field, its trigger shows the choice at the start and the chevron
+   * at the end, and its list is as wide as the trigger at the least. */
+  .picker {
+    display: flex;
+  }
+
+  .trigger {
+    flex: 1;
+    justify-content: space-between;
+    min-inline-size: 0;
+  }
+
+  .triggerText {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .placeholder {
+    color: var(--color-text-muted);
+  }
+
+  .pickerPanel {
+    min-inline-size: 100%;
+  }
+
+  /* An action row in a grid is parted from what is above it by the grid's gap, not by the row's own margin as well. */
+  :is(.root, .body, .form, .stack) > :global(.dl-dialog-actions) {
+    margin-block-start: 0;
+  }
+
+  .actions,
+  .add {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-inline);
+  }
+
+  .actions {
+    justify-content: flex-end;
+  }
+
+  /* A key or a pair of header fields, and the control that removes it. */
+  .secretRow {
+    align-items: end;
+    display: flex;
+    gap: var(--space-inline);
+  }
+
+  .secretRow > :first-child {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+  }
+
+  /* The providers of a Web chain stand apart as the cards do: each is a name and a Connection of its own. */
+  .chain {
+    display: grid;
+    gap: var(--space-component);
+  }
+
+  /* One provider of a Web chain: its name and the controls that order and remove it on one line, its Connection under. */
+  .entry {
+    display: grid;
+    gap: var(--space-tight);
+  }
+
+  @media (width <= 720px), (height <= 480px) {
+    /* The buttons of a card share its width, and the one that wraps (Revoke) takes a row of its own. */
+    .actions > :global(.dl-btn) {
+      flex: 1 1 auto;
+    }
+  }
+}

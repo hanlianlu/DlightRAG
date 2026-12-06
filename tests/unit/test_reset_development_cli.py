@@ -304,7 +304,7 @@ class TestSettingsResolution:
         config = {
             "answer": {
                 "agent": {
-                    "execution_environment": "trust",
+                    "execution_environment": "sandbox",
                     "workspace_root": "relative/workspaces",
                 }
             }
@@ -345,7 +345,7 @@ _CONFIG_JSON = json.dumps(
 )
 _KEPT = [f"dlightrag_{key}" for key in _reset._KEPT_COMPOSE_VOLUMES]
 _RESOLVED = [
-    "dlightrag_pg18_data",
+    "dlightrag_postgres_data",
     "dlightrag_dlightrag_data",
     "dlightrag_dlightrag_agent_workspaces",
 ]
@@ -357,6 +357,8 @@ def _volume_docker(*, existing: set[str], rm_fails: frozenset[str] = frozenset()
 
     def fake_docker(*args: str):
         calls.append(args)
+        if args[0] in {"ps", "rm"}:  # sandbox containers: none here
+            return Mock(returncode=0, stdout="", stderr="")
         verb, name = args[1], args[2]
         if verb == "inspect":
             if name in existing:
@@ -526,10 +528,10 @@ class TestDockerMode:
         assert any("dlightrag-api" in failure for failure in report.failures)
 
     def test_skipped_volume_is_removed_explicitly(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # The unlabeled pg18 volume goes by name; the owner skills volume and the kept volumes
+        # The unlabeled PostgreSQL volume goes by name; the owner skills volume and the kept volumes
         # are outside _COMPOSE_VOLUMES and must never be touched.
         fake_docker, docker_calls = _volume_docker(
-            existing={"dlightrag_pg18_data", "dlightrag_dlightrag_owner_skills", *_KEPT}
+            existing={"dlightrag_postgres_data", "dlightrag_dlightrag_owner_skills", *_KEPT}
         )
         compose_calls: list[tuple[str, ...]] = []
 
@@ -552,7 +554,7 @@ class TestDockerMode:
         )
 
         removed = [args[2] for args in docker_calls if args[1] == "rm"]
-        assert removed == ["dlightrag_pg18_data"]
+        assert removed == ["dlightrag_postgres_data"]
         assert not any("owner_skills" in args[2] for args in docker_calls)
         assert not any(args[2] in _KEPT for args in docker_calls)
         assert ("down",) in compose_calls  # no `-v`: Compose would delete the kept volumes
@@ -562,9 +564,31 @@ class TestDockerMode:
         ) in (report.steps)
         assert [step for step, _ in report.steps].count("compose-keep") == len(_KEPT)
 
+    def test_sandboxes_mounting_the_volumes_are_removed_first(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[tuple[str, ...]] = []
+
+        def fake_docker(*args: str):
+            calls.append(args)
+            if args[0] == "ps" and "label=dlightrag=agent-run" in args:
+                mounts = args[-3] == "volume=dlightrag_dlightrag_agent_workspaces"
+                return Mock(returncode=0, stdout="c1 sbx-1\n" if mounts else "", stderr="")
+            if args[0] == "ps":
+                return Mock(returncode=0, stdout="c2\n", stderr="")
+            return Mock(returncode=0, stdout="", stderr="")
+
+        report = _reset.ResetReport(mode="docker")
+        monkeypatch.setattr(_reset, "_docker", fake_docker)
+        assert _reset._remove_sandboxes_mounting(_RESOLVED, report)
+        assert ("ps", "-aq", "--filter", "label=opensandbox.io/egress-sidecar-for=sbx-1") in calls
+        assert ("rm", "-f", "c1", "c2") in calls
+        assert report.ok
+
     def test_failed_volume_removal_fails_the_step(self, monkeypatch: pytest.MonkeyPatch) -> None:
         fake_docker, _calls = _volume_docker(
-            existing={"dlightrag_pg18_data"}, rm_fails=frozenset({"dlightrag_pg18_data"})
+            existing={"dlightrag_postgres_data"},
+            rm_fails=frozenset({"dlightrag_postgres_data"}),
         )
         compose_calls: list[tuple[str, ...]] = []
 

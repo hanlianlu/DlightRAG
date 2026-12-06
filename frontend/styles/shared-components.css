@@ -44,7 +44,7 @@ button[data-load-older][aria-disabled='true'] {
 }
 
 .workspace-actions summary:focus-visible {
-    outline: 2px solid var(--color-control-ring);
+    outline: 2px solid var(--focus-ring-color);
     outline-offset: 2px;
 }
 

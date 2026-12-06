@@ -1,6 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Path tool behavior: edit matches, directory read, oversized guard, bash env."""
 
+import os
 import re
 import shlex
 import shutil
@@ -16,8 +17,6 @@ from dlightrag.engine.agent.environment.errors import (
     TOOL_RESULT_MAX_BYTES,
     FullOutputUnavailable,
 )
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
-from dlightrag.engine.agent.environment.toolchain import SearchToolchain
 from dlightrag.engine.agent.tools.contracts import (
     CommittedOutput,
     ToolResult,
@@ -45,28 +44,20 @@ from dlightrag.engine.agent.tools.files import (
     view_tool,
     write_tool,
 )
+from tests.support.host_sandbox import HostEnvironment
 from tests.support.path_tools import path_tools
 from tests.support.tool_helpers import recording_tool_runtime, tool_runtime
 
 
-def _env(tmp_path: Path) -> tuple[LocalExecutionEnvironment, AccessScheduler]:
-    return LocalExecutionEnvironment(tmp_path), AccessScheduler()
+def _env(tmp_path: Path) -> tuple[HostEnvironment, AccessScheduler]:
+    return HostEnvironment(tmp_path), AccessScheduler()
 
 
-def _compatible_binary(tmp_path: Path, name: str, reported_version: str) -> str:
-    executable = shutil.which(name)
-    if executable is None:
-        pytest.skip(f"{name} not installed")
-    wrapper = tmp_path / ".test-bin" / name
-    wrapper.parent.mkdir(exist_ok=True)
-    wrapper.write_text(
-        "#!/bin/sh\n"
-        f"if [ \"$1\" = --version ]; then printf '%s\\n' {shlex.quote(reported_version)}; "
-        f'else exec {shlex.quote(executable)} "$@"; fi\n',
-        encoding="utf-8",
-    )
-    wrapper.chmod(0o755)
-    return str(wrapper)
+def _require(*names: str) -> None:
+    """Skip where a search tool the sandbox image ships is not installed on the test host."""
+    for name in names:
+        if shutil.which(name) is None:
+            pytest.skip(f"{name} not installed")
 
 
 @pytest.mark.asyncio
@@ -679,13 +670,8 @@ async def test_every_path_tool_reports_its_subject_before_it_works(tmp_path: Pat
     """The activity row names what a call acts on, and a rejected target is not one."""
     env, scheduler = _env(tmp_path)
     (tmp_path / "report.txt").write_text("quarterly revenue\n", encoding="utf-8")
-    toolchain = SearchToolchain(
-        fd=_compatible_binary(tmp_path, "fd", "fd 10.5.0"),
-        ripgrep=_compatible_binary(tmp_path, "rg", "ripgrep 15.2.0"),
-    )
-    tools = {
-        tool.name: tool for tool in path_tools(env, scheduler=scheduler, search_toolchain=toolchain)
-    }
+    _require("fd", "rg")
+    tools = {tool.name: tool for tool in path_tools(env, scheduler=scheduler)}
     cases: list[tuple[str, BaseModel, str]] = [
         ("read", ReadArgs(path="report.txt"), "report.txt"),
         # The subject is reported once the target resolves, so a call that fails its own
@@ -754,8 +740,8 @@ async def test_find_is_stable_hidden_ignore_aware_and_never_follows_symlinks(
     (tmp_path / "real" / "nested.py").write_text("nested", encoding="utf-8")
     (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
 
-    toolchain = SearchToolchain(fd=_compatible_binary(tmp_path, "fd", "fd 10.5.0"))
-    result = await find_tool(env, scheduler, search_toolchain=toolchain).execute(
+    _require("fd")
+    result = await find_tool(env, scheduler).execute(
         FindArgs(pattern="*.py"), tool_runtime(tool_name="find")
     )
 
@@ -767,7 +753,7 @@ async def test_find_is_stable_hidden_ignore_aware_and_never_follows_symlinks(
     ]
     assert "link/nested.py" not in result.text_content
 
-    rooted = await find_tool(env, scheduler, search_toolchain=toolchain).execute(
+    rooted = await find_tool(env, scheduler).execute(
         FindArgs(pattern="real/**/*.py"), tool_runtime(tool_name="find")
     )
     assert rooted.text_content == "real/nested.py"
@@ -777,33 +763,15 @@ async def test_find_sorts_the_complete_match_set_before_applying_limit(tmp_path:
     env, scheduler = _env(tmp_path)
     for name in ("z.py", "b.py", "a.py", "m.py"):
         (tmp_path / name).write_text(name, encoding="utf-8")
-    toolchain = SearchToolchain(
-        fd=_compatible_binary(tmp_path, "fd", "fd 10.5.0"),
-        cache_root=tmp_path / "cache",
-    )
+    _require("fd")
 
-    result = await find_tool(env, scheduler, search_toolchain=toolchain).execute(
+    result = await find_tool(env, scheduler).execute(
         FindArgs(pattern="*.py", limit=2),
         tool_runtime(tool_name="find"),
     )
 
     assert result.text_content.splitlines()[:2] == ["a.py", "b.py"]
     assert "more matches exist" in result.text_content
-
-
-async def test_find_fails_closed_without_a_compatible_fd(tmp_path: Path) -> None:
-    env, scheduler = _env(tmp_path)
-    toolchain = SearchToolchain(
-        fd=str(tmp_path / "missing-fd"),
-        cache_root=tmp_path / "empty-cache",
-    )
-
-    result = await find_tool(env, scheduler, search_toolchain=toolchain).execute(
-        FindArgs(pattern="*"), tool_runtime(tool_name="find")
-    )
-
-    assert result.is_error is True
-    assert "fd>=10.5.0 is required" in result.text_content
 
 
 async def test_ls_lists_symlinks_without_following_and_applies_limit_after_sort(
@@ -912,7 +880,7 @@ async def test_bash_quota_overflow_latches_all_path_tools(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from dlightrag.engine.agent.environment import local
+    from dlightrag.engine.agent.environment import agentspace as local
 
     monkeypatch.setattr(local, "WORKSPACE_MAX_BYTES", 8)
     env, scheduler = _env(tmp_path)
@@ -941,12 +909,12 @@ async def test_bash_quota_overflow_latches_all_path_tools(
 async def test_grep_limits_json_matches_for_single_and_multiple_files(
     tmp_path: Path,
 ) -> None:
-    rg = _compatible_binary(tmp_path, "rg", "ripgrep 15.2.0")
+    _require("rg")
     env, scheduler = _env(tmp_path)
     (tmp_path / "single.txt").write_text(
         "".join(f"hit {i}\n" for i in range(1, 12)), encoding="utf-8"
     )
-    tool = grep_tool(env, scheduler, search_toolchain=SearchToolchain(ripgrep=rg))
+    tool = grep_tool(env, scheduler)
     # JSON events are normalized to workspace-relative path:line:text records.
     single = await tool.execute(GrepArgs(pattern="hit", path="single.txt", limit=3), tool_runtime())
 
@@ -967,11 +935,13 @@ async def test_grep_limits_json_matches_for_single_and_multiple_files(
     assert multi.text_content.count(":1:needle") + multi.text_content.count(":2:needle") <= 4
 
 
-async def test_grep_uses_argv_not_a_shell(tmp_path: Path) -> None:
-    fake = tmp_path / "rg"
+async def test_grep_uses_argv_not_a_shell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # `rg` is what the sandbox's PATH finds; a fake one first on this host's PATH records its argv.
+    fake = tmp_path / "fake-bin" / "rg"
+    fake.parent.mkdir()
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
     fake.write_text(
         "#!/bin/sh\n"
-        "if [ \"$1\" = --version ]; then echo 'ripgrep 15.2.0'; exit 0; fi\n"
         "printf '%s\\n' \"$@\" > argv.txt\n"
         'printf \'%s\\n\' \'{"type":"summary","data":{}}\'\n'
         "exit 1\n",
@@ -981,7 +951,7 @@ async def test_grep_uses_argv_not_a_shell(tmp_path: Path) -> None:
     env, scheduler = _env(tmp_path)
     (tmp_path / "hit.txt").write_text("needle", encoding="utf-8")
 
-    tool = grep_tool(env, scheduler, search_toolchain=SearchToolchain(ripgrep=str(fake)))
+    tool = grep_tool(env, scheduler)
     result = await tool.execute(GrepArgs(pattern="$(touch injected)"), tool_runtime())
     argv = (tmp_path / "argv.txt").read_text(encoding="utf-8").splitlines()
     assert result.is_error is False
@@ -993,7 +963,7 @@ async def test_grep_uses_argv_not_a_shell(tmp_path: Path) -> None:
 async def test_grep_searches_hidden_ignored_and_limits_matching_lines(
     tmp_path: Path,
 ) -> None:
-    rg = _compatible_binary(tmp_path, "rg", "ripgrep 15.2.0")
+    _require("rg")
     env, scheduler = _env(tmp_path)
     (tmp_path / "visible.txt").write_text(
         "needle one\nplain\nneedle two\nneedle three\n", encoding="utf-8"
@@ -1001,7 +971,7 @@ async def test_grep_searches_hidden_ignored_and_limits_matching_lines(
     (tmp_path / ".hidden.txt").write_text("hidden needle\n", encoding="utf-8")
     (tmp_path / "ignored.txt").write_text("ignored needle\n", encoding="utf-8")
     (tmp_path / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
-    tool = grep_tool(env, scheduler, search_toolchain=SearchToolchain(ripgrep=rg))
+    tool = grep_tool(env, scheduler)
     result = await tool.execute(
         GrepArgs(pattern="NEEDLE", ignore_case=True, limit=2), tool_runtime()
     )
@@ -1018,11 +988,11 @@ async def test_grep_searches_hidden_ignored_and_limits_matching_lines(
 async def test_grep_literal_flag_disables_regex_and_relative_paths_are_posix(
     tmp_path: Path,
 ) -> None:
-    rg = _compatible_binary(tmp_path, "rg", "ripgrep 15.2.0")
+    _require("rg")
     env, scheduler = _env(tmp_path)
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "dots.txt").write_text("a.b literal\naxb\n", encoding="utf-8")
-    tool = grep_tool(env, scheduler, search_toolchain=SearchToolchain(ripgrep=rg))
+    tool = grep_tool(env, scheduler)
     regex = await tool.execute(GrepArgs(pattern="a.b", path="sub"), tool_runtime())
     assert "axb" in regex.text_content
     literal = await tool.execute(GrepArgs(pattern="a.b", path="sub", literal=True), tool_runtime())
@@ -1080,9 +1050,10 @@ async def test_a_workspace_path_read_admits_no_evidence(tmp_path: Path) -> None:
     The summary names a note by exactly this call, so if a path read admitted
     Evidence, compaction would turn the Run's own working state into citations.
     """
-    from dlightrag.engine.answer.tools.composition import _resource_rows
+    from dlightrag.engine.agent.run.contract import EvidenceBacking
+    from dlightrag.engine.agent.run.wrappers import resource_evidence
 
-    environment = LocalExecutionEnvironment(tmp_path)
+    environment = HostEnvironment(tmp_path)
     note = tmp_path / "notes" / "plan.md"
     note.parent.mkdir()
     note.write_text("decided: keep the spill handles\n", encoding="utf-8")
@@ -1092,4 +1063,4 @@ async def test_a_workspace_path_read_admits_no_evidence(tmp_path: Path) -> None:
 
     assert "decided: keep the spill handles" in result.text_content
     assert result.effects.evidence_sources == ()
-    assert _resource_rows("read", result) == []
+    assert resource_evidence(EvidenceBacking("read"), result).items == ()

@@ -13,6 +13,7 @@ from typing import Any
 from docx import Document
 from PIL import Image
 
+from dlightrag.agent_modules.resources.tools import make_resource_reader, make_resource_viewer
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
@@ -26,7 +27,6 @@ from dlightrag.engine.agent.tools.files import (
     view_tool,
 )
 from dlightrag.engine.ai.media import decode_image_base64
-from dlightrag.engine.answer.tools.resources import make_resource_reader, make_resource_viewer
 from tests.support.tool_helpers import tool_runtime
 from tests.unit.conftest import answer_image_policy
 

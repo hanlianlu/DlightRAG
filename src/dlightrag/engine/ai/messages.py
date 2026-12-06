@@ -71,6 +71,18 @@ def message_text(content: object) -> str:
     return content if isinstance(content, str) else ""
 
 
+def carries_pixels(messages: list[dict[str, Any]]) -> bool:
+    """Return whether any request message states pixels rather than only text."""
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict) and block.get("type") in {"image_url", "input_image"}:
+                return True
+    return False
+
+
 def tool_call_message(call: ToolCall) -> dict[str, Any]:
     """Project one normalized tool call to its model-message shape.
 

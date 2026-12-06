@@ -17,8 +17,8 @@ from dlightrag.application.retrieval.execution import (
     canonical_retrieval_result,
 )
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
-from dlightrag.engine.ai.catalog import current_model_catalog_revision
 from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
+from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.rag.retrieval.models import (
     RetrievalOptions,
@@ -34,6 +34,7 @@ from dlightrag.engine.runtime.records import (
     RunAccessScope,
     run_request_fingerprint,
 )
+from tests.support.model_connections import static_source
 from tests.support.pg import PG_CONN_KWARGS, drop_database, skip_without_postgres
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -81,7 +82,6 @@ def _prepared(*, query: str = "quarterly report") -> dict[str, Any]:
             ),
         ),
         context_policy_revision=CONTEXT_POLICY_REVISION,
-        model_catalog_revision=current_model_catalog_revision(),
         idempotency_fingerprint=run_request_fingerprint(
             {"query": query, "workspaces": ["finance"]}
         ),
@@ -173,8 +173,6 @@ async def test_retrieval_acceptance_claim_and_terminal_result_use_the_generic_st
     assert claim.run.run_id == first.run.run_id
     with pytest.raises(RuntimeError, match="no Agent Session repository"):
         _ = claim.execution.session_repository
-    with pytest.raises(RuntimeError, match="no Answer progress store"):
-        _ = claim.execution.progress_store
     assert claim.execution.workspace_store is None
 
     assert (
@@ -304,7 +302,9 @@ class _RetrievalOperation:
     def warm(self, workspaces: Sequence[str]) -> None:
         assert tuple(workspaces) == ("finance",)
 
-    async def prepare_query_images(self, images: Sequence[Mapping[str, Any]]) -> list[str]:
+    async def prepare_query_images(
+        self, _bindings: Any, images: Sequence[Mapping[str, Any]]
+    ) -> list[str]:
         assert not images
         return []
 
@@ -332,7 +332,7 @@ async def test_registered_retrieval_executor_runs_through_the_real_pg_coordinato
         telemetry=NOOP_TELEMETRY,
         operation=cast(Any, operation),
         timeout_seconds=30,
-        model_invocation_fingerprint_for_role=lambda _role: _FINGERPRINT,
+        bindings=static_source(ModelSettings(model="extract-model")),
     )
     coordinator = RunCoordinator(
         store=store,

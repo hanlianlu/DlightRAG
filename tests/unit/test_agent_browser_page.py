@@ -20,14 +20,14 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from dlightrag.adapters.agent_browser.page import PlaywrightAgentPage
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     MAX_DIALOGS_PER_CALL,
     MAX_DOWNLOADS_PER_CALL,
     MAX_REFUSALS_PER_CALL,
     AgentBrowserError,
     PageLimits,
 )
-from dlightrag.engine.answer.agent_browser.passwords import (
+from dlightrag.engine.agent.run.agent_browser.passwords import (
     FilledPasswords,
 )
 from tests.support.agent_browser import client_connection

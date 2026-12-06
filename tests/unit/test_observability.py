@@ -46,7 +46,7 @@ async def test_noop_telemetry_accepts_updates_without_product_dependencies() -> 
 
 def test_answer_trace_output_states_the_answer() -> None:
     """One shaper, one shape: the answer a reviewer reads is always there."""
-    from dlightrag.engine.answer.execution.executor import answer_trace_output
+    from dlightrag.application.answer.execution.finish import answer_trace_output
 
     output = answer_trace_output("the answer", [], {})
     assert output["answer"] == "the answer"
@@ -113,7 +113,7 @@ _EXPECTED_TYPES: dict[str, set[str]] = {
 # anywhere but the code that executes the work produces the dangling-parent
 # traces this contract replaced.
 _RUN_ROOTS: dict[str, tuple[str, set[str]]] = {
-    "run-answer": ("engine/answer/execution/executor.py", {"session_id", "user_id"}),
+    "run-answer": ("application/answer/execution/executor.py", {"session_id", "user_id"}),
     "run-retrieval": ("application/retrieval/execution.py", {"user_id"}),
 }
 

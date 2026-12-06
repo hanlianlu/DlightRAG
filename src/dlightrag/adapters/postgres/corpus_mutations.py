@@ -20,6 +20,7 @@ from dlightrag.application.corpus_admin.mutations import (
     UploadLimits,
 )
 from dlightrag.application.runs import RunAdmissionScheduler
+from dlightrag.engine.ai.bindings import BindingsSource
 
 
 def build_corpus_mutations(
@@ -28,12 +29,14 @@ def build_corpus_mutations(
     store: CorpusMutationStore,
     workspace_exists: Callable[[str], Awaitable[bool]],
     coordinator: RunAdmissionScheduler,
+    bindings: BindingsSource | None = None,
 ) -> CorpusMutationService:
     """The service every PostgreSQL corpus-write surface submits through.
 
     `writable` follows the service role: a reader registers no Corpus Mutation
     executor, so it refuses a write at acceptance rather than staging bytes for a
-    Run it can never execute.
+    Run it can never execute. A process with no Model Bindings registry (the operator's)
+    passes no ``bindings``, and accepts only what calls no model (ADR 0127).
     """
     return CorpusMutationService(
         source_root=config.input_dir_path,
@@ -47,6 +50,7 @@ def build_corpus_mutations(
         workspace_exists=workspace_exists,
         writable=not config.is_reader,
         default_workspace=config.deployment.workspace_id,
+        bindings=bindings,
     )
 
 

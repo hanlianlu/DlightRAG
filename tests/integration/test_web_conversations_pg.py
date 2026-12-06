@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Integration tests for server-owned Web conversation command events on PostgreSQL 18.
+"""Integration tests for server-owned Web conversation command events on PostgreSQL.
 
 Exercises the real contract against a live database: the appended migration and its
 constraints, the sequence counter commands share with turns, the merged history page and
@@ -25,6 +25,9 @@ from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
 from dlightrag.adapters.postgres.web.web_conversations import (
     PGWebConversationStore,
 )
+from dlightrag.agent_modules.goals.goal import Goal, GoalPhase
+from dlightrag.agent_modules.goals.goal_service import GoalService
+from dlightrag.application.answer.records.envelope import accepted_input_envelope
 from dlightrag.application.web_conversations.models import (
     AgentspaceSnapshotChanges,
     CommandTone,
@@ -36,8 +39,6 @@ from dlightrag.application.web_conversations.models import (
     QueuedDeliveryGuard,
     queued_delivery_digest,
 )
-from dlightrag.engine.answer.goal_service import AnswerGoalService
-from dlightrag.engine.answer.runs.envelope import accepted_input_envelope
 from dlightrag.engine.runtime.records import (
     PreparedRunEnvelope,
     RunAccessScope,
@@ -894,7 +895,7 @@ async def test_the_goal_round_reads_its_scope_and_session_conversation(
 
 
 async def _answer_goal(pool: Any, conversation_id: str) -> Any:
-    goals = AnswerGoalService(store=PGAnswerGoalStore(pool=pool))
+    goals = GoalService(store=PGAnswerGoalStore(pool=pool))
     return await goals.create(
         owner_id=_OWNER,
         session_id=conversation_id,
@@ -989,7 +990,7 @@ async def test_a_goal_round_delivery_re_checks_the_goal_in_the_transaction(
     assert accepted is not None
     assert await store.pending_goal_round(_OWNER, conversation_id) is None
     assert await store.submission_exists(_OWNER, conversation_id, submission_id)
-    goals = AnswerGoalService(store=PGAnswerGoalStore(pool=pool))
+    goals = GoalService(store=PGAnswerGoalStore(pool=pool))
     stored = await goals.get(owner_id=_OWNER, session_id=conversation_id)
     assert stored is not None
     assert (stored.id, stored.rounds_started, stored.phase.value) == (goal.id, 1, "active")
@@ -1000,7 +1001,7 @@ async def test_a_goal_round_delivery_refuses_a_mixed_reserved_pair(pool: Any, st
     import hashlib
 
     conversation_id = await _conversation(store)
-    goals = AnswerGoalService(store=PGAnswerGoalStore(pool=pool))
+    goals = GoalService(store=PGAnswerGoalStore(pool=pool))
     goal = await goals.create(
         owner_id=_OWNER,
         session_id=conversation_id,
@@ -1081,7 +1082,7 @@ async def test_a_reserved_goal_round_is_refused_after_the_cap_dropped(
     import hashlib
 
     conversation_id = await _conversation(store)
-    goals = AnswerGoalService(store=PGAnswerGoalStore(pool=pool))
+    goals = GoalService(store=PGAnswerGoalStore(pool=pool))
     goal = await goals.create(
         owner_id=_OWNER,
         session_id=conversation_id,
@@ -1167,7 +1168,7 @@ async def test_a_goal_round_delivery_refuses_a_goal_that_moved(
     import hashlib
 
     conversation_id = await _conversation(store)
-    goals = AnswerGoalService(store=PGAnswerGoalStore(pool=pool))
+    goals = GoalService(store=PGAnswerGoalStore(pool=pool))
     goal = await goals.create(
         owner_id=_OWNER,
         session_id=conversation_id,
@@ -1310,7 +1311,7 @@ async def test_an_ensured_conversation_has_the_session_a_goal_hangs_from(
         conversation_id,
         conversation_id,
     )
-    goals = AnswerGoalService(store=PGAnswerGoalStore(pool=pool))
+    goals = GoalService(store=PGAnswerGoalStore(pool=pool))
     goal = await goals.create(
         owner_id=_OWNER,
         session_id=conversation_id,
@@ -1321,3 +1322,40 @@ async def test_an_ensured_conversation_has_the_session_a_goal_hangs_from(
     )
     assert goal.id == "goal-chosen-by-its-fire"
     assert await store.submission_seed(_OTHER_OWNER, conversation_id, attachment_limit=0) is None
+
+
+async def test_the_blocked_goals_of_every_owner_are_listed_and_no_other_goal(
+    pool: Any, store: Any
+) -> None:
+    """The goal Notices reconcile at a writer's start from this one query."""
+    goals = PGAnswerGoalStore(pool=pool)
+    mine, theirs, active = (
+        await _conversation(store),
+        await _conversation(store, _OTHER_OWNER),
+        await _conversation(store),
+    )
+
+    def goal(goal_id: str, phase: GoalPhase) -> Goal:
+        return Goal(
+            id=goal_id,
+            revision=1,
+            objective="finish the model",
+            phase=phase,
+            max_rounds=3,
+            rounds_started=1,
+            blocked_reason="needs a decision" if phase is GoalPhase.BLOCKED else None,
+        )
+
+    blocked_mine, blocked_theirs = (
+        goal("g-mine", GoalPhase.BLOCKED),
+        goal("g-theirs", GoalPhase.BLOCKED),
+    )
+    await goals.insert(owner_id=_OWNER, session_id=mine, goal=blocked_mine, run_id="")
+    await goals.insert(owner_id=_OTHER_OWNER, session_id=theirs, goal=blocked_theirs, run_id="")
+    await goals.insert(
+        owner_id=_OWNER, session_id=active, goal=goal("g-active", GoalPhase.ACTIVE), run_id=""
+    )
+
+    listed = {(item.owner_id, item.session_id): item.goal for item in await goals.list_blocked()}
+
+    assert listed == {(_OWNER, mine): blocked_mine, (_OTHER_OWNER, theirs): blocked_theirs}

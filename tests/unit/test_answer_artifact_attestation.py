@@ -17,7 +17,8 @@ import pytest
 
 from dlightrag.adapters.http.browser.presentation import build_answer_presentation
 from dlightrag.adapters.http.rest.models import AnswerArtifactResponse
-from dlightrag.application.answer.provenance import (
+from dlightrag.application.config.sections import DlightragConfig
+from dlightrag.application.provenance import (
     ATTESTATION_REASON_TEXT,
     ATTESTATION_REASONS,
     ArtifactAttestation,
@@ -30,7 +31,6 @@ from dlightrag.application.answer.provenance import (
     stamp_projected_artifacts,
     tool_calls_from_events,
 )
-from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.runs import RunEvent, RunToolCall
 from dlightrag.engine.agent.skill_reads import (
     RequiredRead,

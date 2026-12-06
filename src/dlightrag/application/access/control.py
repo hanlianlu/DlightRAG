@@ -41,10 +41,15 @@ class AccessAction:
     # explicitly granted rules) carry this action; ordinary readers/editors
     # never see tier, promotion state, or retry details.
     WORKSPACE_STORAGE_STATUS = "workspace.storage_status"
-    MODEL_CATALOGUE_WRITE = "model_catalogue.write"
+    # What an administrator decides about the deployment's models: its Model Connections and
+    # the capability catalogue. Deployment-wide, so a rule needs every workspace.
+    MODELS_MANAGE = "models.manage"
     # Reading and changing the Runtime Policies. Deployment-wide like the catalogue, so a rule
     # needs every workspace, and in no preset: a policy names the people it targets.
     RUNTIME_POLICY_MANAGE = "runtime_policy.manage"
+    # Reading the deployment's Notices (ADR 0131): the Model Bindings, an operator's note. Deployment-wide
+    # like the two above, so a rule needs every workspace, and only the admin preset carries it.
+    DEPLOYMENT_NOTICES_READ = "deployment_notices.read"
 
 
 # What a caller may do with a corpus it can reach, and nothing that changes it.

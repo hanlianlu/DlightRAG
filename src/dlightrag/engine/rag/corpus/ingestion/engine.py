@@ -24,7 +24,7 @@ from lightrag.utils import compute_mdhash_id
 from lightrag.utils_pipeline import normalize_document_file_path, resolve_sidecar_uri
 
 from dlightrag.engine.ai.telemetry import Telemetry
-from dlightrag.engine.dependencies import ParserUnavailableError
+from dlightrag.engine.dependencies import ParserUnavailableError, defer_cancellation
 from dlightrag.engine.rag.corpus.ingestion.document_embedding import (
     DocumentEmbeddingInput,
     RobustDocumentEmbedder,
@@ -51,10 +51,7 @@ from dlightrag.engine.rag.corpus.ingestion.paths import (
     stage_local_source,
 )
 from dlightrag.engine.rag.corpus.sources.factory import SourceRetrievalOptions
-from dlightrag.engine.rag.corpus.sources.source_contract import (
-    local_source_uri,
-    safe_source_filename,
-)
+from dlightrag.engine.rag.corpus.sources.source_contract import local_source_uri
 from dlightrag.engine.rag.lightrag.status import lightrag_status
 from dlightrag.engine.rag.retrieval.metadata_fields import (
     INGEST_FINALIZATION_COMPLETE_FIELD,
@@ -64,7 +61,8 @@ from dlightrag.engine.rag.retrieval.metadata_fields import (
     normalize_user_metadata,
 )
 from dlightrag.engine.rag.retrieval.visibility import ingest_finalization_complete
-from dlightrag.engine.rag.workspace.lifecycle import await_shared_cleanup, defer_cancellation
+from dlightrag.engine.rag.workspace.lifecycle import await_shared_cleanup
+from dlightrag.engine.sources import safe_source_filename
 
 logger = logging.getLogger(__name__)
 

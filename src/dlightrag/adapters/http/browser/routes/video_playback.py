@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import Field
 
 from dlightrag.adapters.http.browser.video_playback import VideoPlayer, resolve_video_playback
-from dlightrag.engine.answer.client_contracts import ClientContractModel
+from dlightrag.application.answer.client_contracts import ClientContractModel
 
 router = APIRouter()
 

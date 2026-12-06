@@ -38,8 +38,6 @@ _AGENTSPACE_PREFIXES = (
     "adapters/http/browser/conversation_models.py",
     "adapters/http/browser/routes/conversations.py",
     "engine/agent/",
-    "engine/answer/agentspace.py",
-    "engine/answer/execution_settings.py",
     "engine/runtime/agentspace.py",
 )
 

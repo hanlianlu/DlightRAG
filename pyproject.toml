@@ -2,7 +2,7 @@
 
 [project]
 name = "dlightrag"
-version = "3.0.9"
+version = "4.0.0"
 description = "An agent that runs long, reads deep, and remembers — frontier RAG and durable memory, with the harness that keeps both running"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -11,50 +11,50 @@ license-files = ["LICENSE", "NOTICE"]
 maintainers = [{ name = "HanlianLyu" }, { name = "hllyu" }]
 dependencies = [
     # Standalone workspace packages
-    "dlightrag-memory==3.0.9",
-    "dlightrag-observability==3.0.9",
+    "dlightrag-memory==4.0.0",
+    "dlightrag-observability==4.0.0",
     # Built-in model providers (batteries included)
-    "openai>=3.31.0",
-    "anthropic>=1.13.0",
-    "google-genai>=2.30.1",
-    "json-repair>=0.63.4",
+    "openai>=3.65.0",
+    "anthropic>=2.17.0",
+    "google-genai>=3.7.0",
+    "json-repair>=0.64.10",
     # Built-in RAG and source capabilities
     "lightrag-hku>=1.5.8",
-    "aiofiles>=24.1.0",
-    "aiobotocore>=3.9.1",
-    "azure-storage-blob>=12.30.3",
-    "botocore>=1.43.75",
+    "aiofiles>=25.1.0",
+    "aiobotocore>=3.10.0",
+    "azure-storage-blob>=12.31.1",
+    "botocore>=1.43.117",
     "lingua-language-detector>=2.2.0",
     # PostgreSQL
     "asyncpg>=0.32.0",
-    "numpy>=2.5.0",
-    "pgvector>=0.5.0",
+    "numpy>=2.5.5",
+    "pgvector>=0.5.1",
     # Config
-    "pydantic>=2.14.1",
-    "pydantic-settings>=2.15.0",
-    "python-dotenv>=1.2.1",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "python-dotenv>=1.2.4",
     "ruamel.yaml>=0.19.1",
     # Utils
-    "httpx>=0.28.1",
-    "pillow>=12.3.0",
+    "httpx>=0.29.0",
+    "pillow>=13.0.0",
     # Request-local lexical retrieval for Web Composer documents.
-    "bm25s>=0.3.13",
+    "bm25s>=0.3.17",
     # LightRAG paragraph_semantic chunker fallback
     "langchain-text-splitters",
     # MCP server
-    "mcp>=2.2.0",
+    "mcp>=2.3.0",
     # REST API server
-    "PyJWT>=2.14.0",
-    "fastapi>=0.143.0",
-    "uvicorn[standard]>=0.52.1",
-    "python-multipart>=0.0.22",
+    "PyJWT>=2.15.1",
+    "fastapi>=0.165.2",
+    "uvicorn[standard]>=0.55.0",
+    "python-multipart>=0.0.34",
     # Web frontend
-    "markdown-it-py[plugins]>=3.0",
+    "markdown-it-py[plugins]>=4.3.0",
     # Bare-URL autolinking for answer and Artifact Markdown; markdown-it-py's
     # own linkify rule is inert without it (ADR 0026).
     "linkify-it-py>=2.2.0",
-    "nh3>=0.3.7",
-    "pygments>=2.17",
+    "nh3>=0.3.8",
+    "pygments>=2.21.0",
     # Observability
     # The export belongs to dlightrag-observability, which owns its OpenTelemetry
     # dependencies; no module here imports an SDK directly.
@@ -62,29 +62,36 @@ dependencies = [
     "python-docx>=1.2.0",
     "defusedxml>=0.7.1",
     # Direct-text charset detection for answer resource reads.
-    "charset-normalizer>=3.4.0",
+    "charset-normalizer>=3.5.3",
     # Deterministic binary answer-resource readers (selected extras only).
-    "markitdown[docx,pdf,pptx,xlsx]>=0.1.8",
+    "markitdown[docx,pdf,pptx,xlsx]>=0.1.10",
     # Qualified PDF/DOCX/XLSX text; independent assets and offline fallback retained.
     "firecrawl-anydoc==0.2.5",
     # Content identification for published video Artifacts (ADR 0026); already
     # present as an anydoc dependency, declared here because publication imports it.
-    "magika>=0.6.2",
-    "pypdfium2>=5.13.0",
+    "magika>=1.0.3",
+    "pypdfium2>=5.15.2",
     # PDF Artifacts the Agent writes from its Workspace. Pure Python (fonttools,
     # defusedxml, Pillow); embeds the image's Noto Sans SC OTF as a subset. Shipping
     # it here keeps an Agent from fetching wheels and fonts into its Workspace.
-    "fpdf2>=2.8.9",
+    "fpdf2>=2.9.0",
     "openpyxl>=3.1.5",
-    "cryptography>=46.0.0",
+    "cryptography>=51.0.1",
     "jsonschema>=4.26.0",
-    "httpx2>=2.13.1",
+    "httpx2>=2.18.0",
     # The Agent Browser's Playwright client (ADR 0032). The pool image pins the same
     # version; scripts/verify_release_contract.py holds every pin together.
-    "playwright==1.65.1",
+    "playwright==1.65.2",
+    # The Agent's process sandbox client (ADR 0122). The server and execd images are tagged with the
+    # same release in docker-compose.yml and its server configuration; scripts/verify_release_contract.py
+    # holds every pin together.
+    "opensandbox==1.3.0",
     # The Public Suffix List behind an Agent Account's site (ADR 0034). Its snapshot ships in
     # the wheel and is never fetched or refreshed, so this pin is the list a deployment runs.
     "tldextract==5.4.0",
+    # Web Push encryption (RFC 8291 via http-ece) and VAPID signing (RFC 8292 via py-vapid)
+    # for Notices (ADR 0131 Decision 12).
+    "pywebpush>=2.5.0",
 ]
 
 [project.optional-dependencies]
@@ -99,18 +106,18 @@ dev = [
     # runtime dependency -- the image has no launchd, systemd or uv, and MinerU
     # runs on the host.
     "dlightrag-mineru",
-    "import-linter>=2.15",
-    "pre-commit>=4.6.0",
+    "import-linter>=2.17",
+    "pre-commit>=4.7.0",
     "pyright>=1.1.414",
-    "pytest>=9.0.2",
-    "pytest-asyncio>=1.3.0",
-    "pytest-cov>=7.0.0",
-    "pytest-playwright>=0.8.0",
-    "questionary>=2",
-    "rich>=13",
-    "pyyaml>=6.0.3",
-    "ruff>=0.16.8",
-    "shellcheck-py>=0.10",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "pytest-cov>=7.1.0",
+    "pytest-playwright>=0.10.0",
+    "questionary>=2.1.1",
+    "rich>=15.0.0",
+    "pyyaml>=6.0.4",
+    "ruff>=0.17.6",
+    "shellcheck-py>=0.11.0.1",
     # Tokenizes a Skill hub in its unit test. The budget is published in tokens, and a word
     # count misreads a Chinese hub by several times, so the measurement has to be real.
     "tiktoken>=0.14.0",
@@ -124,18 +131,26 @@ Issues = "https://github.com/hanlianlu/dlightrag/issues"
 [project.scripts]
 dlightrag-mcp = "dlightrag.adapters.mcp.cli:main"
 dlightrag-api = "dlightrag.adapters.http.server:main"
-dlight-tools = "dlightrag.engine.agent.environment.toolchain:main"
 dlightrag-workspace-audit = "dlightrag.adapters.postgres.workspace_audit:main"
 dlightrag-owner-data = "dlightrag.adapters.postgres.owner_data:main"
 dlightrag-rebuild-bm25 = "dlightrag.adapters.postgres.rebuild_bm25:main"
 dlightrag-rebuild-vdb = "dlightrag.adapters.postgres.rebuild_vdb:main"
+# ADR 0127 names this `dlightrag models apply`; the repo's convention is one script per tool.
+dlightrag-models = "dlightrag.adapters.models_cli:main"
+# An operator's word to the deployment's administrators (ADR 0131).
+dlightrag-notices = "dlightrag.adapters.notices_cli:main"
 # Resolves the title model's reasoning dialect, then writes MinerU's config (ADR 0054).
 dlightrag-mineru-title-aided = "dlightrag.engine.rag.corpus.mineru_title_aided:main"
 
 [build-system]
 # Forward-only policy: CI verifies new backend releases; do not add an upper bound.
-requires = ["uv_build>=0.11.21"]
+requires = ["uv_build>=0.13.13"]
 build-backend = "uv_build"
+
+[tool.uv]
+# LightRAG caps google-genai below 3 for its own Gemini binding, which DlightRAG never imports; our provider is
+# engine/ai/providers/gemini_native.py.
+override-dependencies = ["google-genai>=3.7.0"]
 
 [tool.uv.workspace]
 members = ["packages/memory", "packages/mineru", "packages/observability"]
@@ -159,13 +174,16 @@ ignore = ["E501", "B008"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# An async fixture runs on an event loop of its own scope, so a module-scoped fixture and the
+# module-loop tests of tests/integration share one loop.
+asyncio_default_fixture_loop_scope = "fixture-scope"
 testpaths = ["tests"]
 # chart-render is a directory of scripts, not a package: its tests import them by name.
 pythonpath = ["chart-render"]
 markers = [
     "e2e: Playwright-driven end-to-end UI tests",
     "integration: requires running PostgreSQL",
-    "e2e_pg18: opt-in PostgreSQL 18 + LightRAG smoke tests",
+    "e2e_pg: opt-in PostgreSQL + LightRAG smoke tests",
     "load_runtime: opt-in deterministic 10k-client RunRuntime load evidence",
 ]
 
@@ -183,17 +201,20 @@ id = "goal-domain-independence"
 name = "The Goal state and its tools name no Skill content, Tool package or Application module"
 type = "forbidden"
 source_modules = [
-    "dlightrag.engine.answer.goal",
-    "dlightrag.engine.answer.goal_service",
-    "dlightrag.engine.answer.tools.goals",
+    "dlightrag.agent_modules.goals.goal",
+    "dlightrag.agent_modules.goals.goal_service",
+    "dlightrag.agent_modules.goals.tools",
 ]
+# The Goal state is below its own tools (it names no tool file); another Module's tools are out of reach for every
+# Module: `agent-modules-are-independent`.
 forbidden_modules = [
+    "dlightrag.agent_modules.goals.tools",
     "dlightrag.engine.agent.skills",
     "dlightrag.engine.agent.skill_reads",
     "dlightrag.engine.agent.skill_delivery",
     "dlightrag.engine.agent.skill_protection",
     "dlightrag.engine.agent.builtin_skills",
-    "dlightrag.engine.answer.tools",
+    "dlightrag.engine.agent.run.children",
     "dlightrag.application",
 ]
 
@@ -201,9 +222,9 @@ forbidden_modules = [
 id = "goal-driver-names-no-skill-provider"
 name = "The goal round driver depends on the checkpoint interface, never a Skill implementation"
 type = "forbidden"
-source_modules = ["dlightrag.application.answer.goal_rounds"]
+source_modules = ["dlightrag.application.answer.continuation.goal_rounds"]
 forbidden_modules = [
-    "dlightrag.application.answer.provenance",
+    "dlightrag.application.provenance",
 ]
 
 [[tool.importlinter.contracts]]
@@ -277,21 +298,119 @@ id = "ai-module-independence"
 name = "AI remains provider-neutral and independent of product modules"
 type = "forbidden"
 source_modules = ["dlightrag.engine.ai"]
-forbidden_modules = ["dlightrag.application", "dlightrag.adapters", "dlightrag.engine.agent", "dlightrag.engine.answer", "dlightrag.engine.rag", "dlightrag.engine.runtime", "dlightrag_memory", "lightrag", "asyncpg", "fastapi", "mcp"]
+forbidden_modules = ["dlightrag.application", "dlightrag.adapters", "dlightrag.engine.agent", "dlightrag.agent_modules", "dlightrag.engine.documents", "dlightrag.engine.evidence", "dlightrag.engine.rag", "dlightrag.engine.runtime", "dlightrag.engine.web_sources", "dlightrag_memory", "lightrag", "asyncpg", "fastapi", "mcp"]
 
 [[tool.importlinter.contracts]]
 id = "agent-module-independence"
-name = "Agent may depend on AI but not product or RAG modules"
+name = "The agent harness depends on the engine libraries (AI, Runtime, Evidence, Markdown, Web sources, Documents) but not on a product, a Module, RAG or an adapter"
 type = "forbidden"
 source_modules = ["dlightrag.engine.agent"]
-forbidden_modules = ["dlightrag.application", "dlightrag.adapters", "dlightrag.engine.answer", "dlightrag.engine.rag", "dlightrag.engine.runtime", "dlightrag_memory", "lightrag", "asyncpg", "fastapi", "mcp"]
+forbidden_modules = [
+    "dlightrag.application",
+    "dlightrag.adapters",
+    "dlightrag.agent_modules",
+    "dlightrag.engine.rag",
+    "dlightrag_memory",
+    "lightrag",
+    "asyncpg",
+    "fastapi",
+    "mcp",
+]
+
+[[tool.importlinter.contracts]]
+id = "agent-kernel-below-the-run-layer"
+name = "The Agent kernel stays pure: it imports nothing of the Run layer, the durable runtime or Evidence"
+type = "forbidden"
+# Every package and module of `engine.agent` but `run`; `tests/unit/test_import_contracts.py` fails when a new
+# kernel module is not named here.
+source_modules = [
+    "dlightrag.engine.agent.builtin_skills",
+    "dlightrag.engine.agent.context",
+    "dlightrag.engine.agent.environment",
+    "dlightrag.engine.agent.sealed_artifact",
+    "dlightrag.engine.agent.session",
+    "dlightrag.engine.agent.skill_delivery",
+    "dlightrag.engine.agent.skill_protection",
+    "dlightrag.engine.agent.skill_reads",
+    "dlightrag.engine.agent.skill_subject",
+    "dlightrag.engine.agent.skills",
+    "dlightrag.engine.agent.tool_content",
+    "dlightrag.engine.agent.tools",
+]
+forbidden_modules = ["dlightrag.engine.agent.run", "dlightrag.engine.runtime", "dlightrag.engine.evidence"]
+
+[[tool.importlinter.contracts]]
+id = "web-sources-independence"
+name = "Web sources are an Engine library on AI: they import no harness, product, RAG, Evidence or adapter code"
+type = "forbidden"
+source_modules = ["dlightrag.engine.web_sources"]
+forbidden_modules = ["dlightrag.application", "dlightrag.adapters", "dlightrag.engine.agent", "dlightrag.agent_modules", "dlightrag.engine.documents", "dlightrag.engine.evidence", "dlightrag.engine.markdown", "dlightrag.engine.rag", "dlightrag.engine.runtime", "dlightrag_memory", "lightrag", "asyncpg", "fastapi", "mcp"]
+
+[[tool.importlinter.contracts]]
+id = "documents-independence"
+name = "Documents are an Engine library on AI: the conversion imports no harness, product, RAG, Evidence, Web sources or adapter code, so a caller with no Run converts a file as a Run does"
+type = "forbidden"
+source_modules = ["dlightrag.engine.documents"]
+forbidden_modules = ["dlightrag.application", "dlightrag.adapters", "dlightrag.engine.agent", "dlightrag.agent_modules", "dlightrag.engine.evidence", "dlightrag.engine.markdown", "dlightrag.engine.rag", "dlightrag.engine.runtime", "dlightrag.engine.web_sources", "dlightrag_memory", "lightrag", "asyncpg", "fastapi", "mcp"]
+
+[[tool.importlinter.contracts]]
+id = "engine-does-not-import-agent-modules"
+name = "The Engine names the Module contract, never a Module that composes into it"
+type = "forbidden"
+source_modules = ["dlightrag.engine"]
+forbidden_modules = ["dlightrag.agent_modules"]
+
+[[tool.importlinter.contracts]]
+id = "agent-modules-below-composition"
+name = "A Module is in-process code over the Engine: it imports no Application, adapter, composition root or transport driver"
+type = "forbidden"
+source_modules = ["dlightrag.agent_modules"]
+forbidden_modules = [
+    "dlightrag.application",
+    "dlightrag.adapters",
+    "dlightrag._compose",
+    "asyncpg",
+    "fastapi",
+    "mcp",
+    "playwright",
+    "opensandbox",
+]
+
+[[tool.importlinter.contracts]]
+id = "agent-modules-are-independent"
+name = "A Module imports no other Module: what two of them share is the harness's or a neutral leaf's"
+type = "independence"
+modules = ["dlightrag.agent_modules.*"]
+
+[[tool.importlinter.contracts]]
+id = "only-the-corpus-module-imports-rag"
+name = "Of the Modules, only the corpus Module imports RAG"
+type = "forbidden"
+source_modules = ["dlightrag.agent_modules"]
+forbidden_modules = ["dlightrag.engine.rag"]
+ignore_imports = ["dlightrag.agent_modules.corpus.** -> dlightrag.engine.rag.**"]
+
 
 [[tool.importlinter.contracts]]
 id = "rag-module-independence"
-name = "RAG runtime remains storage-neutral and independent of product modules"
+name = "RAG runtime remains storage-neutral and independent of product modules, Evidence included"
 type = "forbidden"
 source_modules = ["dlightrag.engine.rag"]
-forbidden_modules = ["dlightrag.application", "dlightrag.adapters", "dlightrag.engine.agent", "dlightrag.engine.answer", "dlightrag.engine.runtime", "dlightrag_memory", "asyncpg", "fastapi", "mcp"]
+forbidden_modules = ["dlightrag.application", "dlightrag.adapters", "dlightrag.engine.agent", "dlightrag.agent_modules", "dlightrag.engine.documents", "dlightrag.engine.evidence", "dlightrag.engine.runtime", "dlightrag.engine.web_sources", "dlightrag_memory", "asyncpg", "fastapi", "mcp"]
+
+[[tool.importlinter.contracts]]
+id = "evidence-independence"
+name = "Evidence is a typed record of what sources returned: it imports no retrieval, answer, kernel, application or adapter code"
+type = "forbidden"
+source_modules = ["dlightrag.engine.evidence"]
+forbidden_modules = ["dlightrag.application", "dlightrag.adapters", "dlightrag.engine.agent", "dlightrag.agent_modules", "dlightrag.engine.documents", "dlightrag.engine.rag", "dlightrag.engine.runtime", "dlightrag.engine.web_sources", "dlightrag_memory", "lightrag", "asyncpg", "fastapi", "mcp"]
+
+[[tool.importlinter.contracts]]
+id = "markdown-grammar-independence"
+name = "The Markdown grammar is a neutral owner: it imports nothing of the product above it"
+type = "forbidden"
+source_modules = ["dlightrag.engine.markdown"]
+forbidden_modules = ["dlightrag.application", "dlightrag.adapters", "dlightrag.engine.agent", "dlightrag.engine.ai", "dlightrag.agent_modules", "dlightrag.engine.documents", "dlightrag.engine.evidence", "dlightrag.engine.rag", "dlightrag.engine.runtime", "dlightrag.engine.web_sources", "dlightrag_memory", "lightrag", "asyncpg", "fastapi", "mcp"]
 
 [[tool.importlinter.contracts]]
 id = "engine-application-direction"
@@ -305,7 +424,7 @@ forbidden_modules = ["dlightrag.application"]
 id = "no-transport-internals"
 name = "Internal packages must not import transport layers"
 type = "forbidden"
-source_modules = ["dlightrag.engine.answer", "dlightrag.application"]
+source_modules = ["dlightrag.agent_modules", "dlightrag.application"]
 forbidden_modules = ["dlightrag.adapters.http", "dlightrag.adapters.mcp"]
 
 [[tool.importlinter.contracts]]
@@ -318,17 +437,42 @@ forbidden_modules = ["dlightrag.engine.rag.workspace.pool", "dlightrag.engine.ra
 
 [[tool.importlinter.contracts]]
 id = "answer-independence"
-name = "Answer execution has no access, adapter, or transport dependencies"
+name = "Answer is a use case on the harness and the Modules: it imports no Application package that imports it back, no adapter, no transport"
 type = "forbidden"
-source_modules = ["dlightrag.engine.answer"]
-forbidden_modules = ["dlightrag.application.access", "dlightrag.adapters.postgres", "dlightrag.adapters.http", "dlightrag.adapters.mcp", "asyncpg", "fastapi", "mcp"]
+source_modules = ["dlightrag.application.answer"]
+forbidden_modules = [
+    "dlightrag.application.access",
+    "dlightrag.application.config",
+    "dlightrag.application.corpus_admin",
+    "dlightrag.application.memory",
+    "dlightrag.application.policies",
+    "dlightrag.application.process_parts",
+    "dlightrag.application.provenance",
+    "dlightrag.application.retrieval",
+    "dlightrag.application.schedules",
+    "dlightrag.application.settings",
+    "dlightrag.application.web_conversations",
+    "dlightrag.adapters.postgres",
+    "dlightrag.adapters.http",
+    "dlightrag.adapters.mcp",
+    "asyncpg",
+    "fastapi",
+    "mcp",
+]
+
+[[tool.importlinter.contracts]]
+id = "answer-executor-is-the-top"
+name = "Nothing in Answer imports the executor: it assembles a Run out of the modules below it"
+type = "forbidden"
+source_modules = ["dlightrag.application.answer"]
+forbidden_modules = ["dlightrag.application.answer.execution.executor"]
 
 [[tool.importlinter.contracts]]
 id = "access-independence"
 name = "Access owns identity and authorization only"
 type = "forbidden"
 source_modules = ["dlightrag.application.access"]
-forbidden_modules = ["dlightrag.application.answer_runs", "dlightrag.application.config", "dlightrag.application.corpus_admin", "dlightrag.application.memory", "dlightrag.application.retrieval", "dlightrag.application.settings", "dlightrag.application.web_conversations", "dlightrag.adapters", "dlightrag.engine.answer", "dlightrag.engine.rag", "asyncpg", "fastapi", "mcp"]
+forbidden_modules = ["dlightrag.application.config", "dlightrag.application.corpus_admin", "dlightrag.application.memory", "dlightrag.application.retrieval", "dlightrag.application.settings", "dlightrag.application.web_conversations", "dlightrag.adapters", "dlightrag.engine.agent.run", "dlightrag.application.answer", "dlightrag.agent_modules", "dlightrag.engine.documents", "dlightrag.engine.evidence", "dlightrag.engine.rag", "dlightrag.engine.web_sources", "asyncpg", "fastapi", "mcp"]
 
 [[tool.importlinter.contracts]]
 id = "http-client-independence"
@@ -343,13 +487,6 @@ id = "retrieval-service-independence"
 name = "Application Retrieval owns inline retrieval"
 type = "forbidden"
 source_modules = ["dlightrag.application.retrieval"]
-forbidden_modules = ["dlightrag.application.access", "dlightrag.application.config", "dlightrag.application.settings", "dlightrag.adapters", "asyncpg", "fastapi", "mcp"]
-
-[[tool.importlinter.contracts]]
-id = "answer-service-independence"
-name = "Application Answer Runs owns durable run acceptance"
-type = "forbidden"
-source_modules = ["dlightrag.application.answer_runs"]
 forbidden_modules = ["dlightrag.application.access", "dlightrag.application.config", "dlightrag.application.settings", "dlightrag.adapters", "asyncpg", "fastapi", "mcp"]
 
 [[tool.importlinter.contracts]]
@@ -394,14 +531,14 @@ id = "runtime-independence"
 name = "Durable runtime remains storage and product-policy neutral"
 type = "forbidden"
 source_modules = ["dlightrag.engine.runtime"]
-forbidden_modules = ["dlightrag.application", "dlightrag.adapters.postgres", "dlightrag.engine.answer", "dlightrag.adapters.http", "dlightrag.adapters.mcp", "dlightrag.engine.rag", "asyncpg", "fastapi", "mcp"]
+forbidden_modules = ["dlightrag.application", "dlightrag.adapters.postgres", "dlightrag.engine.agent", "dlightrag.agent_modules", "dlightrag.engine.documents", "dlightrag.engine.evidence", "dlightrag.adapters.http", "dlightrag.adapters.mcp", "dlightrag.engine.rag", "dlightrag.engine.web_sources", "asyncpg", "fastapi", "mcp"]
 
 [[tool.importlinter.contracts]]
 id = "corpus-admin-independence"
 name = "Corpus Administration remains composition and adapter neutral"
 type = "forbidden"
 source_modules = ["dlightrag.application.corpus_admin"]
-forbidden_modules = ["dlightrag.application.answer_runs", "dlightrag.application.config", "dlightrag.application.settings", "dlightrag.adapters", "dlightrag.engine.answer", "asyncpg", "fastapi", "mcp"]
+forbidden_modules = ["dlightrag.application.config", "dlightrag.application.settings", "dlightrag.adapters", "dlightrag.engine.agent.run", "dlightrag.application.answer", "dlightrag.agent_modules", "dlightrag.engine.documents", "dlightrag.engine.evidence", "dlightrag.engine.web_sources", "asyncpg", "fastapi", "mcp"]
 
 [[tool.importlinter.contracts]]
 id = "application-no-adapters-or-inbound-transports"
@@ -415,21 +552,21 @@ id = "application-health-independence"
 name = "Application health remains composition and adapter neutral"
 type = "forbidden"
 source_modules = ["dlightrag.application.health"]
-forbidden_modules = ["dlightrag.application.answer_runs", "dlightrag.application.corpus_admin", "dlightrag.application.retrieval", "dlightrag.adapters", "dlightrag.engine.rag", "asyncpg", "fastapi", "mcp"]
+forbidden_modules = ["dlightrag.application.answer", "dlightrag.application.corpus_admin", "dlightrag.application.retrieval", "dlightrag.adapters", "dlightrag.engine.rag", "asyncpg", "fastapi", "mcp"]
 
 [[tool.importlinter.contracts]]
 id = "status-route-health-only"
 name = "Status routes consume Application health"
 type = "forbidden"
 source_modules = ["dlightrag.adapters.http.rest.routes.status"]
-forbidden_modules = ["dlightrag.engine.answer", "dlightrag.adapters.postgres"]
+forbidden_modules = ["dlightrag.engine.agent.run", "dlightrag.application.answer", "dlightrag.agent_modules", "dlightrag.engine.documents", "dlightrag.engine.evidence", "dlightrag.engine.web_sources", "dlightrag.adapters.postgres"]
 
 [[tool.importlinter.contracts]]
 id = "no-circular-foundation"
 name = "Configuration does not import projections, Answer, PostgreSQL, or Observability"
 type = "forbidden"
 source_modules = ["dlightrag.application.config"]
-forbidden_modules = ["dlightrag.application.settings", "dlightrag.application.answer_runs", "dlightrag.adapters.postgres", "dlightrag_observability", "dlightrag.engine.answer"]
+forbidden_modules = ["dlightrag.application.settings", "dlightrag.adapters.postgres", "dlightrag_observability", "dlightrag.engine.agent.run", "dlightrag.application.answer", "dlightrag.agent_modules", "dlightrag.engine.documents", "dlightrag.engine.evidence", "dlightrag.engine.web_sources"]
 
 [[tool.importlinter.contracts]]
 id = "transport-postgres-adapter-direction"
@@ -447,17 +584,42 @@ layers = ["dlightrag.application.settings", "dlightrag.application.config", "dli
 
 [[tool.importlinter.contracts]]
 id = "resources-below-tools"
-name = "The resource domain must not import the tool package"
+name = "The resource domain must not import the tool hosts"
 type = "forbidden"
-source_modules = ["dlightrag.engine.answer.resources"]
-forbidden_modules = ["dlightrag.engine.answer.tools"]
+source_modules = ["dlightrag.engine.agent.run.resources", "dlightrag.application.answer.resources"]
+forbidden_modules = ["dlightrag.engine.agent.run.children", "dlightrag.agent_modules"]
+# The resolver assembles a Run's resource registry from the model runtime (its one model-facing parameter), and that
+# runtime's Fast composer reads the profile-memory Module; admission, images and links name neither.
+ignore_imports = ["dlightrag.application.answer.resources.resolver -> dlightrag.application.answer.model_runtime"]
 
 [[tool.importlinter.contracts]]
 id = "tools-below-agent"
 name = "Tools are composed per run, never by importing the orchestrator"
 type = "forbidden"
-source_modules = ["dlightrag.engine.answer.tools"]
-forbidden_modules = ["dlightrag.engine.answer.orchestration", "dlightrag.engine.answer.execution", "dlightrag.engine.answer.runs"]
+# Every Module's `tools` module and the two Child tool files; `tests/unit/test_import_contracts.py` fails when a Module's
+# `tools` module is not named here (the wheel gate reads these names as written, so no wildcard).
+source_modules = [
+    "dlightrag.engine.agent.run.children.activity",
+    "dlightrag.engine.agent.run.children.subagents",
+    "dlightrag.agent_modules.agent_browser.tools",
+    "dlightrag.agent_modules.artifacts.tools",
+    "dlightrag.agent_modules.connections.tools",
+    "dlightrag.agent_modules.corpus.tools",
+    "dlightrag.agent_modules.goals.tools",
+    "dlightrag.agent_modules.profile_memory.tools",
+    "dlightrag.agent_modules.resources.tools",
+    "dlightrag.agent_modules.schedules.tools",
+    "dlightrag.agent_modules.web_search.tools",
+]
+forbidden_modules = [
+    "dlightrag.engine.agent.run.bindings",
+    "dlightrag.engine.agent.run.execution",
+    "dlightrag.engine.agent.run.orchestrator",
+    "dlightrag.engine.agent.run.request_context",
+    "dlightrag.agent_modules.connections.mcp_resource_host",
+    "dlightrag.application.answer.execution",
+    "dlightrag.application.answer.records",
+]
 
 [[tool.importlinter.contracts]]
 id = "playwright-adapter-only"
@@ -471,3 +633,12 @@ ignore_imports = [
     "dlightrag._compose -> dlightrag.adapters.agent_browser.live",
     "dlightrag._compose -> dlightrag.adapters.agent_browser.pool",
 ]
+
+[[tool.importlinter.contracts]]
+id = "opensandbox-adapter-only"
+name = "Only the OpenSandbox adapter imports the sandbox SDK; the engine names a port, not a product"
+type = "forbidden"
+source_modules = ["dlightrag.engine", "dlightrag.application", "dlightrag.adapters.http", "dlightrag.adapters.mcp", "dlightrag.adapters.postgres", "dlightrag.adapters.agent_browser"]
+forbidden_modules = ["opensandbox"]
+# Composition is the one place that names the adapter; the transports reach it through the package root.
+ignore_imports = ["dlightrag._compose -> dlightrag.adapters.opensandbox"]

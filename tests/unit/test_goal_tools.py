@@ -3,25 +3,21 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
 from pydantic import BaseModel
 
-from dlightrag.engine.agent.tools.contracts import AgentTool, ToolResult
-from dlightrag.engine.answer.goal import (
+from dlightrag.agent_modules.goals.goal import (
     BLOCKED_AFTER_ROUNDS,
     DEFAULT_MAX_ROUNDS,
     GOAL_INVALID_TRANSITION,
     GOAL_STALE_REVISION,
     Goal,
 )
-from dlightrag.engine.answer.goal_service import AnswerGoalService
-from dlightrag.engine.answer.tools.composition import (
-    CHILD_FORBIDDEN_TOOLS,
-    research_tool_declarations,
-)
-from dlightrag.engine.answer.tools.goals import (
+from dlightrag.agent_modules.goals.goal_service import GoalService
+from dlightrag.agent_modules.goals.tools import (
     GOAL_TOOL_NAMES,
     CreateGoalArgs,
     GetGoalArgs,
@@ -30,21 +26,26 @@ from dlightrag.engine.answer.tools.goals import (
     goal_tool_declarations,
     goal_tools,
 )
+from dlightrag.engine.agent.run.composer import child_forbidden_tools, compose
+from dlightrag.engine.agent.run.contract import NO_FACTS
+from dlightrag.engine.agent.tools.contracts import AgentTool, ToolResult
 from tests.support.goals import FakeGoalStore
+from tests.support.modules import registry_of
 from tests.support.tool_helpers import tool_runtime
+from tests.support.tool_shapes import ToolShape
 
 _OWNER = "owner-1"
 _SESSION = "session-1"
 _RUN = "run-1"
 
 
-def _service(*, goal_round: int | None = None) -> tuple[AnswerGoalService, FakeGoalStore]:
+def _service(*, goal_round: int | None = None) -> tuple[GoalService, FakeGoalStore]:
     store = FakeGoalStore()
-    return AnswerGoalService(store=store), store
+    return GoalService(store=store), store
 
 
 def _tools(
-    service: AnswerGoalService,
+    service: GoalService,
     *,
     goal_round: int | None = None,
     completion_refusal: Any = None,
@@ -64,7 +65,7 @@ async def _call(tool: AgentTool, args: BaseModel) -> ToolResult:
     return await tool.execute(args, tool_runtime(tool_name=tool.name))
 
 
-async def _seed(service: AnswerGoalService, **kwargs: int) -> Goal:
+async def _seed(service: GoalService, **kwargs: int) -> Goal:
     return await service.create(
         owner_id=_OWNER,
         session_id=_SESSION,
@@ -413,9 +414,11 @@ async def test_a_terminal_round_result_is_a_full_closing_brief() -> None:
 
 def test_goal_declarations_are_research_tools_a_child_never_holds() -> None:
     """The declaration surface matches the gate: opt-in for a Run, absent from every Child."""
-    names = {declaration.name for declaration in research_tool_declarations(goals=True)}
+    registry = registry_of(ToolShape(goals=True), Path())
+    held = {"goals": NO_FACTS}
+    names = {declaration.name for declaration in compose(registry, held).declarations}
     assert set(GOAL_TOOL_NAMES) <= names
-    assert set(GOAL_TOOL_NAMES) <= CHILD_FORBIDDEN_TOOLS
+    assert set(GOAL_TOOL_NAMES) <= child_forbidden_tools(registry)
 
-    child = {declaration.name for declaration in research_tool_declarations(goals=True, child=True)}
+    child = {declaration.name for declaration in compose(registry, held, child=True).declarations}
     assert not set(GOAL_TOOL_NAMES) & child

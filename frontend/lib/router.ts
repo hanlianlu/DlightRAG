@@ -3,6 +3,7 @@
 export type WebRoute =
   | {kind: 'new'}
   | {kind: 'conversation'; conversationId: string}
+  | {kind: 'notice'; noticeId: string | null}
   | {kind: 'not-found'};
 
 type NavigationSource = 'push' | 'replace' | 'pop';
@@ -42,6 +43,9 @@ interface NavigateOptions {
 const CONVERSATION_ROUTE_PATTERN = new URLPattern({
   pathname: '/web/conversations/:conversationId',
 });
+const NOTICE_ROUTE_PATTERN = new URLPattern({
+  pathname: '/web/notices/:noticeId',
+});
 
 export function newChatRoute(): WebRoute {
   return {kind: 'new'};
@@ -51,10 +55,17 @@ export function conversationRoute(conversationId: string): WebRoute {
   return {kind: 'conversation', conversationId};
 }
 
+export function noticeRoute(noticeId: string | null = null): WebRoute {
+  return {kind: 'notice', noticeId};
+}
+
 export function routePath(route: WebRoute): string {
   if (route.kind === 'new') return '/web/';
   if (route.kind === 'conversation') {
     return `/web/conversations/${encodeURIComponent(route.conversationId)}`;
+  }
+  if (route.kind === 'notice') {
+    return route.noticeId ? `/web/notices/${encodeURIComponent(route.noticeId)}` : '/web/notices';
   }
   return '/web/not-found';
 }
@@ -62,6 +73,17 @@ export function routePath(route: WebRoute): string {
 export function parseWebRoute(value: string | URL): WebRoute {
   const url = value instanceof URL ? value : new URL(value, 'http://dlightrag.local');
   if (url.pathname === '/web' || url.pathname === '/web/') return newChatRoute();
+  if (url.pathname === '/web/notices' || url.pathname === '/web/notices/') return noticeRoute(null);
+
+  const noticeMatch = NOTICE_ROUTE_PATTERN.exec(url);
+  const noticeId = noticeMatch?.pathname.groups.noticeId;
+  if (noticeId) {
+    try {
+      return noticeRoute(decodeURIComponent(noticeId));
+    } catch {
+      return {kind: 'not-found'};
+    }
+  }
 
   const match = CONVERSATION_ROUTE_PATTERN.exec(url);
   const conversationId = match?.pathname.groups.conversationId;
@@ -77,6 +99,9 @@ function routesEqual(left: WebRoute, right: WebRoute): boolean {
   if (left.kind !== right.kind) return false;
   if (left.kind === 'conversation' && right.kind === 'conversation') {
     return left.conversationId === right.conversationId;
+  }
+  if (left.kind === 'notice' && right.kind === 'notice') {
+    return left.noticeId === right.noticeId;
   }
   return true;
 }

@@ -38,36 +38,34 @@ from dlightrag.application.access.principal import (
     UserContext,
     owner_id_from_user,
 )
-from dlightrag.application.answer.provenance import attest_projected_artifacts
-from dlightrag.application.answer_runs.artifacts import (
+from dlightrag.application.answer.client_contracts import conversation_history_as_dicts
+from dlightrag.application.answer.execution.input import ResourceInput
+from dlightrag.application.answer.resources.links import answer_link_resources
+from dlightrag.application.answer.results import (
+    answer_parts_from_markdown,
+    project_answer_result,
+    project_artifact_sources,
+)
+from dlightrag.application.answer.service.contracts import AnswerRequest as ServiceAnswerRequest
+from dlightrag.application.answer.service.contracts import (
+    child_control_receipt_payload,
+    child_control_succeeded,
+)
+from dlightrag.application.answer.views.artifacts import (
     artifact_descriptor,
     published_artifact_descriptor,
 )
-from dlightrag.application.answer_runs.child_roster import (
+from dlightrag.application.answer.views.child_roster import (
     CHILD_ROSTER_PAGE_DEFAULT_LIMIT,
     CHILD_ROSTER_PAGE_MAX_LIMIT,
     ChildRosterCursorError,
     ChildRosterPageRequest,
 )
-from dlightrag.application.answer_runs.service import AnswerRequest as ServiceAnswerRequest
-from dlightrag.application.answer_runs.service import (
-    child_control_receipt_payload,
-    child_control_succeeded,
-)
 from dlightrag.application.config.sections import AnswerConfig
-from dlightrag.engine.answer.citations.sources import SourceDownloadLinkBuilder
-from dlightrag.engine.answer.client_contracts import conversation_history_as_dicts
-from dlightrag.engine.answer.execution.input import ResourceInput
-from dlightrag.engine.answer.resources.links import answer_link_resources
-from dlightrag.engine.answer.results import (
-    answer_parts_from_markdown,
-    project_answer_result,
-    project_artifact_sources,
-)
-from dlightrag.engine.rag.corpus.sources.source_contract import (
-    safe_source_filename,
-)
+from dlightrag.application.provenance import attest_projected_artifacts
+from dlightrag.engine.evidence.citations.sources import SourceDownloadLinkBuilder
 from dlightrag.engine.rag.retrieval.models import RetrievalOptions
+from dlightrag.engine.sources import safe_source_filename
 
 from .deps import (
     authorized_workspaces,
@@ -271,7 +269,7 @@ async def list_answer_artifacts(
 ) -> dict[str, Any]:
     application = get_application(request)
     owner_id = owner_id_from_user(user)
-    if await application.answers.list_artifacts(owner_id=owner_id, run_id=run_id) is None:
+    if await application.answers.artifacts.list(owner_id=owner_id, run_id=run_id) is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
     record = await application.runs.get(owner_id=owner_id, run_id=run_id)
     if record is None:
@@ -320,7 +318,7 @@ async def read_answer_artifact_presentation(
         or not artifact_presentation_available(descriptor)
     ):
         raise HTTPException(status_code=404, detail="artifact presentation not found")
-    blob = await application.answers.read_artifact(
+    blob = await application.answers.artifacts.read(
         owner_id=owner_id, run_id=run_id, resource_id=resource_id
     )
     if blob is None:
@@ -399,7 +397,7 @@ async def read_answer_artifact(
     # The Artifact's bytes are its publication, so a deployment that requires attestation does
     # not serve them: the refusal names the Run, the Artifact and the vocabulary's own reason.
     header = request.headers.get("range", "").strip()
-    total = await application.answers.artifact_size(
+    total = await application.answers.artifacts.size(
         owner_id=owner_id,
         run_id=run_id,
         resource_id=resource_id,
@@ -407,7 +405,7 @@ async def read_answer_artifact(
     if total is None:
         raise HTTPException(status_code=404, detail="artifact not found")
     offset, length, status_code, content_range = artifact_range(header, total)
-    stream = await application.answers.open_artifact(
+    stream = await application.answers.artifacts.open(
         owner_id=owner_id,
         run_id=run_id,
         resource_id=resource_id,
@@ -447,7 +445,7 @@ async def create_answer_run(
         workspaces=body.workspaces,
         all_workspaces=body.all_workspaces,
     )
-    creation = await application.answers.create(
+    creation = await application.answers.runs.create(
         request=_service_request(body, uploads, workspaces=workspaces),
         owner_id=owner_id_from_user(user),
         caller=user,
@@ -463,7 +461,7 @@ async def steer_answer_run(
     request: Request,
     user: UserContext = Depends(get_current_user),
 ) -> dict[str, Any]:
-    receipt = await get_application(request).answers.steer(
+    receipt = await get_application(request).answers.control.steer(
         owner_id=owner_id_from_user(user),
         run_id=run_id,
         instruction=body.content,
@@ -486,7 +484,7 @@ async def control_answer_child(
     submission_key: ChildCommandKey,
     user: UserContext = Depends(get_current_user),
 ) -> dict[str, Any]:
-    receipt = await get_application(request).answers.control_child(
+    receipt = await get_application(request).answers.control.child(
         owner_id=owner_id_from_user(user),
         run_id=str(run_id),
         child_session_id=str(child_session_id),
@@ -511,7 +509,7 @@ async def reply_to_answer_child(
     submission_key: ChildCommandKey,
     user: UserContext = Depends(get_current_user),
 ) -> dict[str, Any]:
-    receipt = await get_application(request).answers.reply_to_child(
+    receipt = await get_application(request).answers.control.reply(
         owner_id=owner_id_from_user(user),
         run_id=str(run_id),
         request_id=str(request_id),
@@ -536,7 +534,7 @@ async def _continue_answer_run(
     application = get_application(request)
     answers = application.answers
     owner_id = owner_id_from_user(user)
-    parent_workspaces = await answers.continuation_workspaces(owner_id=owner_id, run_id=run_id)
+    parent_workspaces = await answers.runs.continuation_workspaces(owner_id=owner_id, run_id=run_id)
     authorized_workspaces: Sequence[str] | None = None
     if parent_workspaces is not None:
         authorized_workspaces = await resolve_authorized_query_workspaces(
@@ -545,7 +543,7 @@ async def _continue_answer_run(
             workspaces=list(parent_workspaces),
             all_workspaces=False,
         )
-    method = answers.follow_up if operation == "follow-up" else answers.fork
+    method = answers.runs.follow_up if operation == "follow-up" else answers.runs.fork
     creation = await method(
         owner_id=owner_id,
         caller=user,
@@ -590,7 +588,7 @@ async def answer_run_transcript(
     limit: int = 20,
     user: UserContext = Depends(get_current_user),
 ) -> dict[str, Any]:
-    transcript = await get_application(request).answers.transcript_tail(
+    transcript = await get_application(request).answers.observation.transcript_tail(
         owner_id=owner_id_from_user(user), run_id=run_id, limit=limit
     )
     if transcript is None:
@@ -616,14 +614,14 @@ async def answer_run_children(
     answers = get_application(request).answers
     try:
         decoded_cursor = (
-            answers.child_roster_cursor_codec.decode(cursor) if cursor is not None else None
+            answers.observation.roster_cursors.decode(cursor) if cursor is not None else None
         )
         if decoded_cursor is not None and str(decoded_cursor.run_id) != run_id:
             raise ChildRosterCursorError("child-roster cursor belongs to another run")
         page_request = ChildRosterPageRequest(limit=limit, cursor=decoded_cursor)
     except (ChildRosterCursorError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
-    page = await answers.children(
+    page = await answers.observation.children(
         owner_id=owner_id_from_user(user), run_id=run_id, page=page_request
     )
     if page is None:
@@ -632,7 +630,7 @@ async def answer_run_children(
         "run_id": run_id,
         "children": [dict(child) for child in page.children],
         "next_cursor": (
-            answers.child_roster_cursor_codec.encode(page.next_cursor)
+            answers.observation.roster_cursors.encode(page.next_cursor)
             if page.next_cursor is not None
             else None
         ),
@@ -647,7 +645,7 @@ async def observe_answer_child(
     user: UserContext = Depends(get_current_user),
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> dict[str, Any]:
-    observation = await get_application(request).answers.observe_child(
+    observation = await get_application(request).answers.observation.child(
         owner_id=owner_id_from_user(user),
         run_id=run_id,
         child_session_id=child_session_id,

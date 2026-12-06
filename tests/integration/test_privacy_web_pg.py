@@ -88,14 +88,6 @@ class Deployment:
 async def deployed(mode: str) -> AsyncIterator[Deployment]:
     config = DlightragConfig(
         _env_file=None,
-        models={
-            "chat": {
-                "roles": {
-                    role: {"model": "fixture-model"}
-                    for role in ("extract", "query", "keyword", "vlm")
-                }
-            }
-        },
         access={
             "auth_mode": mode,
             "jwt_verification_key": JWT_KEY,

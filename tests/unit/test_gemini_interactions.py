@@ -51,7 +51,7 @@ from dlightrag.engine.ai.providers.gemini_native import (
 from dlightrag.engine.ai.reasoning import ReasoningConfigurationError
 from dlightrag.engine.ai.replay import bind_provider_replay
 from dlightrag.engine.ai.scheduler import ModelScheduler
-from dlightrag.engine.ai.settings import ModelRoleSettings, ModelSettings, RerankSettings
+from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.structured import StructuredOutput
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.ai.tool_model import ToolModel
@@ -65,7 +65,7 @@ from tests.support.loopback import (
 )
 
 _MODEL = "gemini-4-hydrogen"
-_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+_URL = "https://generativelanguage.googleapis.com/v1/interactions"
 _PAGE = base64.b64encode(b"\x89PNG\r\n\x1a\npage-two").decode()
 _PAGE_URL = f"data:image/png;base64,{_PAGE}"
 _VIEW = ToolDefinition(
@@ -816,27 +816,10 @@ def test_a_configured_temperature_is_refused_for_gemini() -> None:
     refused = "temperature is not supported for gemini"
     with pytest.raises(ValidationError, match=refused):
         _settings(temperature=0.2)
-    with pytest.raises(ValidationError, match=refused):
-        RerankSettings(provider="gemini", model=_MODEL, temperature=0.0)
-    with pytest.raises(ValidationError, match=refused):
-        ModelRoleSettings.model_validate(
-            {"default": {"provider": "gemini", "model": _MODEL, "temperature": 1.0}}
-        )
-    # A default on another provider is its own endpoint: it inherits neither the shipped
-    # OpenRouter URL nor that endpoint's sampling.
-    default = ModelRoleSettings.model_validate(
-        {"default": {"provider": "gemini", "model": _MODEL}}
-    ).default
-    assert (default.base_url, default.temperature, default.api_family) == (
-        None,
-        None,
-        "interactions",
-    )
 
 
 async def test_internal_sampling_defaults_never_reach_gemini() -> None:
-    # The image probe asks every provider for temperature 0, and a chat reranker scores
-    # at 0 wherever the wire samples.
+    # The image probe asks every provider for temperature 0.
     gemini = _Gemini(_interaction(_text("ok")))
     provider = _provider(gemini)
     try:
@@ -846,8 +829,6 @@ async def test_internal_sampling_defaults_never_reach_gemini() -> None:
 
     assert outcome.status == "supported"
     assert "temperature" not in json.dumps(gemini.bodies[0])
-    reranker = RerankSettings(provider="gemini", model=_MODEL, api_key="test-key")
-    assert reranker.scoring_model(_settings()).temperature is None
 
 
 async def test_only_safety_settings_and_service_tier_pass_through() -> None:
@@ -1024,8 +1005,8 @@ _OVERLOADED_RPC = {
 @pytest.mark.usefixtures("no_retry_pauses")
 @pytest.mark.parametrize(
     ("max_retries", "requests"),
-    # google-genai raises an attempts of 0 to 1 before its Interactions client reads it.
-    [(0, 2), (1, 2), (3, 4)],
+    # HttpRetryOptions.attempts counts the first request: max_retries retries are max_retries + 1 requests.
+    [(0, 1), (1, 2), (3, 4)],
 )
 @pytest.mark.parametrize("body", [_OVERLOADED, _OVERLOADED_RPC], ids=["interactions", "rpc"])
 async def test_an_overloaded_model_is_retried_then_deferred_as_an_outage(
@@ -1085,7 +1066,7 @@ async def test_the_endpoint_and_timeout_reach_the_wire() -> None:
         await provider.aclose()
 
     assert [str(request.url) for request in gemini.requests] == [
-        "https://gateway.example/gemini/v1beta/interactions"
+        "https://gateway.example/gemini/v1/interactions"
     ] * 2
     assert gemini.requests[0].extensions["timeout"]["read"] == 12.5
 

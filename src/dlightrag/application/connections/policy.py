@@ -6,9 +6,10 @@ from collections.abc import Iterable
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import Field, field_validator
 
 from dlightrag.engine.ai.settings import ServiceUrl
+from dlightrag.engine.endpoint_policy import EndpointPolicy
 
 #: The Web route a provider sends the browser back to after an authorization.
 OAUTH_CALLBACK_PATH = "/web/oauth/connections/mcp/callback"
@@ -147,8 +148,7 @@ def oauth_callback_problem(url: str) -> str | None:
     return None
 
 
-class ConnectionPolicy(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+class ConnectionPolicy(EndpointPolicy):
     oauth_callback_url: ServiceUrl | None = Field(default=None, max_length=2048)
     oauth_timeout: float = Field(default=300, ge=30, le=600)
     max_connections: int = Field(default=20, ge=1, le=100)
@@ -175,8 +175,6 @@ class ConnectionPolicy(BaseModel):
     connect_timeout: float = Field(default=10, ge=1, le=30)
     idle_timeout: float = Field(default=15, ge=1, le=60)
     max_response_bytes: int = Field(default=1048576, ge=1, le=4194304)
-    allow_private_hosts: tuple[str, ...] = ()
-    require_https: bool = True
 
     @field_validator("oauth_callback_url")
     @classmethod

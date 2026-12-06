@@ -17,10 +17,10 @@ from typing import Any
 
 from dlightrag.adapters.postgres.core._migrations import TableRequirement
 from dlightrag.adapters.postgres.core._operations import ConnectionPool, PostgresOperationRunner
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     BrowserHolder,
 )
-from dlightrag.engine.answer.agent_browser.live import (
+from dlightrag.engine.agent.run.agent_browser.live import (
     LiveControlState,
 )
 from dlightrag.engine.runtime.records import parse_run_id

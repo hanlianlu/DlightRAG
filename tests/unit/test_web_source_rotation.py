@@ -5,14 +5,14 @@ import asyncio
 
 import pytest
 
-from dlightrag.engine.answer.web_sources.contracts import (
+from dlightrag.engine.web_sources.contracts import (
     WebExtractResult,
     WebSearchHit,
     WebSearchRequest,
     WebSearchResult,
     WebSourceUnavailable,
 )
-from dlightrag.engine.answer.web_sources.rotation import RotatingWebSource
+from dlightrag.engine.web_sources.rotation import RotatingWebSource
 
 _HIT = WebSearchHit("https://a.example", "A", "fact", acquisition="exa_search")
 _RESULT = WebSearchResult((_HIT,), provider="exa")

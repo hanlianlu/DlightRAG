@@ -40,13 +40,13 @@ from dlightrag.adapters.agent_browser.driver import (
     proxy_page_refusal,
     starts_download,
 )
-from dlightrag.engine.answer.agent_browser.accounts import (
+from dlightrag.engine.agent.run.agent_browser.accounts import (
     account_site,
 )
-from dlightrag.engine.answer.agent_browser.block import (
+from dlightrag.engine.agent.run.agent_browser.block import (
     refused_on_navigation,
 )
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     MAX_DIALOGS_PER_CALL,
     MAX_DOWNLOADS_PER_CALL,
     MAX_REFUSALS_PER_CALL,
@@ -73,10 +73,10 @@ from dlightrag.engine.answer.agent_browser.contracts import (
     page_failure,
     refusal_failure,
 )
-from dlightrag.engine.answer.agent_browser.elision import (
+from dlightrag.engine.agent.run.agent_browser.elision import (
     elide,
 )
-from dlightrag.engine.answer.agent_browser.passwords import (
+from dlightrag.engine.agent.run.agent_browser.passwords import (
     FilledPasswords,
 )
 

@@ -8,14 +8,14 @@ import pytest
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
 from dlightrag.engine.agent.tools.files import BashArgs, ReadArgs, bash_tool, read_tool
+from tests.support.host_sandbox import HostEnvironment
 from tests.support.tool_helpers import tool_runtime
 
 
-def _env(root: Path) -> tuple[LocalExecutionEnvironment, AccessScheduler]:
+def _env(root: Path) -> tuple[HostEnvironment, AccessScheduler]:
     root.mkdir()
-    return LocalExecutionEnvironment(root), AccessScheduler()
+    return HostEnvironment(root), AccessScheduler()
 
 
 @pytest.mark.asyncio

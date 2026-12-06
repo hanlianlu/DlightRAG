@@ -20,6 +20,16 @@ under [Consequences](#consequences), which
 review on four axes — Standards, Spec, correctness and security, and performance —
 before the next one begins.
 
+Amended by [ADR 0127](0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md) (2026-12-04): the Agent Browser is no longer an automatic
+Extract step. A Web Extract chain has it only where the Model Bindings name it (`{adapter: browser}`), at the
+position they give it; nothing appends one for a deployment that has a browser, and publishing a chain
+that names it where the deployment has none is refused. The `answer.web_sources.extract_providers` setting
+this ADR extends is retired with the rest of that namespace.
+
+Superseded in part, once its slice 3 lands, by [ADR 0122](0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md):
+the browser pool's deployment shape (fixed `agent-browser-*` services behind a Squid proxy) will be replaced by a browser
+sandbox per Run, while the browser's contracts (the `browser` tool, the lease, the Agent Page and Accounts) stand.
+
 It amends four earlier statements, each revised when the slice that changes it
 lands:
 

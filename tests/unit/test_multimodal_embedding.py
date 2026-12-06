@@ -146,41 +146,6 @@ def test_generic_compatible_protocol_requires_an_explicit_base_url() -> None:
         )
 
 
-async def test_embedding_fingerprint_is_canonical_text_for_storage_ports() -> None:
-    embedder = MultimodalEmbedder(
-        model="private-model",
-        base_url="https://example.test/v1",
-        api_key="key",
-        dim=3,
-        provider=OpenAICompatibleEmbedProvider(),
-    )
-    try:
-        assert embedder.embedding_fingerprint == "test:test-model"
-    finally:
-        await embedder.aclose()
-
-
-async def test_embedding_fingerprint_includes_endpoint_identity() -> None:
-    embedder = _MultimodalEmbedder(
-        model="private-model",
-        base_url="https://example.test/v1",
-        api_key="key",
-        dim=3,
-        provider=OpenAICompatibleEmbedProvider(),
-        fingerprint=ModelEndpointFingerprint(
-            provider="test",
-            model="test-model",
-            endpoint_fingerprint="endpoint-hash",
-        ),
-        scheduler=ModelScheduler(max_concurrency=1),
-        telemetry=NOOP_TELEMETRY,
-    )
-    try:
-        assert embedder.embedding_fingerprint == "test:test-model@endpoint-hash"
-    finally:
-        await embedder.aclose()
-
-
 @pytest.mark.parametrize(
     ("provider", "model", "configured", "resolved"),
     [

@@ -116,9 +116,8 @@ class ContextPolicy:
     is covered instead by the provider's own rejection followed by compaction
     and a retry of the same turn; a rejection whose wording escapes the overflow
     matcher stays an explicit, diagnosable failure. Anchoring input measurement on
-    the provider's reported usage is deliberately owned by request composition
-    (:meth:`dlightrag.engine.answer.research.context.ContextAssembler.observe_provider_input`)
-    rather than by this policy, which stays a pure function of model facts.
+    the provider's reported usage is deliberately owned by the product's request
+    composition rather than by this policy, which stays a pure function of model facts.
     """
 
     requested_output_reserve_tokens: int = 16_384

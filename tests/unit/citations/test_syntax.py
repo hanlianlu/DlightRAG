@@ -2,9 +2,9 @@
 
 import pytest
 
-from dlightrag.engine.answer.citations.finalization import finalize_answer
-from dlightrag.engine.answer.citations.highlight import extract_all_citing_sentences
-from dlightrag.engine.answer.citations.syntax import parse_citations
+from dlightrag.application.answer.highlight_extraction import extract_all_citing_sentences
+from dlightrag.engine.evidence.citations.finalization import finalize_answer
+from dlightrag.engine.evidence.citations.syntax import parse_citations
 
 
 @pytest.mark.parametrize(
@@ -73,8 +73,8 @@ def test_highlighting_only_collects_real_citing_sentences() -> None:
 
 def test_unterminated_empty_quoted_table_row_is_safe_on_all_surfaces() -> None:
     from dlightrag.adapters.http.browser.presentation import render_answer_html
-    from dlightrag.engine.answer.citations.contracts import SourceReference
-    from dlightrag.engine.answer.citations.projection import link_public_citations
+    from dlightrag.engine.evidence.citations.contracts import SourceReference
+    from dlightrag.engine.evidence.citations.projection import link_public_citations
 
     text = "> | A | B |\n> |---|---|\n>  "
     source = SourceReference(
@@ -103,6 +103,22 @@ def test_unterminated_empty_quoted_table_row_is_safe_on_all_surfaces() -> None:
 def test_parser_terminator_does_not_change_original_markdown_html(text: str) -> None:
     from markdown_it import MarkdownIt
 
-    from dlightrag.engine.answer.markdown import answer_markdown
+    from dlightrag.engine.evidence.citations.syntax import citation_markdown
 
-    assert answer_markdown().render(text) == MarkdownIt("gfm-like", {"html": False}).render(text)
+    assert citation_markdown().render(text) == MarkdownIt("gfm-like", {"html": False}).render(text)
+
+
+def test_the_citation_syntax_is_a_plugin_the_grammar_is_given() -> None:
+    from dlightrag.engine.evidence.citations.syntax import citation_markdown
+    from dlightrag.engine.markdown.grammar import markdown_parser
+
+    def citations(parser) -> list[str]:  # noqa: ANN001
+        return [
+            token.type
+            for block in parser.parse("Revenue grew [1-2].")
+            for token in block.children or ()
+            if token.type == "citation"
+        ]
+
+    assert citations(markdown_parser()) == []
+    assert citations(citation_markdown()) == ["citation"]

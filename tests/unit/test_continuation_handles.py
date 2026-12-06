@@ -5,7 +5,7 @@ Two of them are handles the next turn reads by identity, and a Session Note is a
 it reads again — the file itself is what outlives the summary.
 """
 
-from dlightrag.engine.answer.continuation_handles import (
+from dlightrag.engine.agent.run.continuation_handles import (
     MAX_ARTIFACT_HANDLES,
     MAX_NAMED_SESSION_NOTES,
     MAX_SESSION_NOTE_PATH_CHARS,
@@ -170,17 +170,18 @@ def test_the_reserved_directory_the_prompt_teaches_is_the_one_the_rule_reads() -
     filter has the constant; a rename that moved only one of them would leave the
     habit pointing at a directory nothing recognizes.
     """
-    from dlightrag.engine.answer.prompts.agent import agent_control_prompt
+    from dlightrag.agent_modules.environment.module import RUN_NOTE_GUIDANCE
+    from dlightrag.application.answer.prompts.agent import agent_control_prompt
 
-    taught = agent_control_prompt(run_notes=True)
+    taught = agent_control_prompt((RUN_NOTE_GUIDANCE,))
 
     assert f"`{SESSION_NOTE_DIRECTORY}/`" in taught
-    assert f"`{SESSION_NOTE_DIRECTORY}/`" not in agent_control_prompt(run_notes=False)
+    assert f"`{SESSION_NOTE_DIRECTORY}/`" not in agent_control_prompt(())
 
 
 def test_a_published_artifact_renders_the_handle_a_later_turn_reads_it_with() -> None:
     """One handle family: the address is the path hashed, so it exists before the row."""
-    from dlightrag.engine.answer.publication import artifact_resource_id
+    from dlightrag.engine.agent.run.published_artifacts import artifact_resource_id
     from dlightrag.engine.runtime.agentspace import RunArtifactRecord
 
     record = RunArtifactRecord(
@@ -205,7 +206,10 @@ def test_every_product_is_taught_the_read_call() -> None:
     deck is read through the conversion view publication stored with it, since the
     adopting Run never converts what it adopts, so `read` reaches every product.
     """
-    from dlightrag.engine.answer.publication import artifact_read_call, artifact_resource_id
+    from dlightrag.engine.agent.run.published_artifacts import (
+        artifact_read_call,
+        artifact_resource_id,
+    )
     from dlightrag.engine.runtime.agentspace import RunArtifactRecord
 
     for path in ("reports/analysis.md", "reports/data.csv", "reports/model.xlsx"):

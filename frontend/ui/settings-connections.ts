@@ -544,9 +544,9 @@ class DlSettingsConnections extends LightElement {
   }
 
   #labelField(connection: Connection): TemplateResult {
-    return html`<label class=${styles.field}>
-      <span class=${styles.fieldLabel}>${msg('Label', {id: 'connections.label'})}</span>
-      <input class=${styles.input} .value=${connection.label}
+    return html`<label class="dl-field">
+      <span class="dl-field-label">${msg('Label', {id: 'connections.label'})}</span>
+      <input class="dl-input" .value=${connection.label}
         maxlength="100" @change=${(event: Event) => {
           const label = (event.target as HTMLInputElement).value;
           if (!label || label === connection.label) return;
@@ -560,8 +560,8 @@ class DlSettingsConnections extends LightElement {
 
   #endpointField(connection: Connection): TemplateResult {
     if (connection.authentication !== 'none' || this.editingEndpoint !== connection.connectionId) {
-      return html`<div class=${styles.field}>
-        <span class=${styles.fieldLabel}>${msg('Endpoint', {id: 'connections.endpoint'})}</span>
+      return html`<div class="dl-field">
+        <span class="dl-field-label">${msg('Endpoint', {id: 'connections.endpoint'})}</span>
         <span class=${styles.endpointRow}>
           <span class=${styles.endpoint}>${connection.endpoint}</span>
           ${connection.authentication === 'none' ? html`<button class="dl-btn" type="button"
@@ -572,16 +572,16 @@ class DlSettingsConnections extends LightElement {
       </div>`;
     }
     return html`<div class=${styles.stackTight}>
-      <label class=${styles.field}>
-        <span class=${styles.fieldLabel}>${msg('Endpoint', {id: 'connections.endpoint'})}</span>
-        <input class=${styles.input} type="url" maxlength="2048"
+      <label class="dl-field">
+        <span class="dl-field-label">${msg('Endpoint', {id: 'connections.endpoint'})}</span>
+        <input class="dl-input" type="url" maxlength="2048"
           data-endpoint=${connection.connectionId} .value=${connection.endpoint}>
       </label>
       <div class=${styles.actionsEnd}>
         <button class="dl-btn" type="button" @click=${() => {
           this.editingEndpoint = null;
         }}>${msg('Cancel', {id: 'connections.cancel'})}</button>
-        <button class="primary-btn" type="button"
+        <button class="dl-btn dl-btn-primary" type="button"
           @click=${(event: Event) => {
             const input = this.querySelector<HTMLInputElement>(`[data-endpoint="${connection.connectionId}"]`);
             if (!input?.reportValidity()) return;
@@ -652,14 +652,14 @@ class DlSettingsConnections extends LightElement {
         </label>
       </div>
       ${custom ? html`<span class=${styles.inline}>
-        <label class="${styles.field} ${styles.headerName}">
-          <span class=${styles.fieldLabel}>${msg('Credential header name', {id: 'connections.credentialHeaderName'})}</span>
-          <input class=${styles.input} maxlength="64" autocomplete="off" placeholder="X-Lark-MCP-TAT" required
+        <label class="dl-field ${styles.headerName}">
+          <span class="dl-field-label">${msg('Credential header name', {id: 'connections.credentialHeaderName'})}</span>
+          <input class="dl-input" maxlength="64" autocomplete="off" placeholder="X-Lark-MCP-TAT" required
             data-credential-header=${connection.connectionId} .value=${header}>
         </label>
-        <label class="${styles.field} ${styles.headerValue}">
-          <span class=${styles.fieldLabel}>${msg('Value prefix', {id: 'connections.credentialHeaderPrefix'})}</span>
-          <input class=${styles.input} maxlength="64" autocomplete="off" placeholder="Bearer "
+        <label class="dl-field ${styles.headerValue}">
+          <span class="dl-field-label">${msg('Value prefix', {id: 'connections.credentialHeaderPrefix'})}</span>
+          <input class="dl-input" maxlength="64" autocomplete="off" placeholder="Bearer "
             data-credential-prefix=${connection.connectionId} .value=${prefix}>
         </label>
       </span>` : nothing}
@@ -670,7 +670,7 @@ class DlSettingsConnections extends LightElement {
         )}</span>`
         : nothing}
       <span class=${styles.inline}>
-        <input class="${styles.input} ${styles.inlineInput}" type="password" autocomplete="off"
+        <input class="dl-input ${styles.inlineInput}" type="password" autocomplete="off"
           maxlength="8192" required aria-label=${msg('Credential value', {id: 'connections.credentialToken'})}
           data-credential-token=${connection.connectionId}>
         <button class="dl-btn" type="button"
@@ -770,12 +770,12 @@ class DlSettingsConnections extends LightElement {
     colliding = false,
   ): TemplateResult {
     return html`<span class=${styles.headerRow}>
-      <input class="${styles.input} ${styles.headerName} ${colliding ? styles.inputInvalid : ''}"
+      <input class="dl-input ${styles.headerName}"
         maxlength="64" autocomplete="off" aria-invalid=${String(colliding)}
         aria-label=${msg('Header name', {id: 'connections.statedHeaderName'})}
         data-header-name=${scope} data-index=${index} .value=${row[0]}
         @input=${(event: Event) => write(0, String((event.target as HTMLInputElement).value))}>
-      <input class="${styles.input} ${styles.headerValue}" maxlength="1024" autocomplete="off"
+      <input class="dl-input ${styles.headerValue}" maxlength="1024" autocomplete="off"
         aria-label=${msg('Header value', {id: 'connections.statedHeaderValue'})}
         data-header-value=${scope} data-index=${index} .value=${row[1]}
         @input=${(event: Event) => write(1, String((event.target as HTMLInputElement).value))}>
@@ -795,7 +795,7 @@ class DlSettingsConnections extends LightElement {
     // has no transport to edit, and the credential section above says where it stands.
     const editable = this.#authOf(connection) !== 'oauth';
     return html`<div class=${styles.credentialRow}>
-      <span class=${styles.tag}>${msg('credential', {id: 'connections.credentialTag'})}</span>
+      <span class="dl-tag">${msg('credential', {id: 'connections.credentialTag'})}</span>
       <span class=${styles.credentialName}>${name}:</span>
       <span class=${styles.credentialValue}>••••••</span>
       <span class=${styles.credentialOwn}>${editable
@@ -847,13 +847,13 @@ class DlSettingsConnections extends LightElement {
     );
     return html`<div class=${styles.headerSection}>
       <div class=${styles.stackTight}>
-        <span class=${styles.fieldLabel}>${msg('Request headers', {id: 'connections.requestHeaders'})}</span>
+        <span class="dl-field-label">${msg('Request headers', {id: 'connections.requestHeaders'})}</span>
         ${this.#headersHint()}
         ${connection.authentication === 'none' || connection.status === 'revoked'
           ? nothing
           : this.#credentialRow(connection)}
         ${rows.some(([name]) => collides(name))
-          ? html`<span class=${styles.collisionNote} role="status">${msg(
+          ? html`<span class="dl-field-error" role="status">${msg(
             'A row below names the credential\'s own header; the credential is sent last and would replace it.',
             {id: 'connections.headerCollision'},
           )}</span>`
@@ -875,7 +875,7 @@ class DlSettingsConnections extends LightElement {
           <button class="dl-btn" type="button"
             @click=${() => this.#setHeaderRows(connection, [...rows, ['', '']])}
             >${msg('Add header', {id: 'connections.addHeader'})}</button>
-          <button class="primary-btn" type="button" ?disabled=${this.busy}
+          <button class="dl-btn dl-btn-primary" type="button" ?disabled=${this.busy}
             @click=${(event: Event) => {
               const stated = this.#readHeaderRows(rows);
               if (stated === null) return;
@@ -978,20 +978,22 @@ class DlSettingsConnections extends LightElement {
         </div>
         ${this.#declarationCost(connection)}
         <div class=${styles.stackTight}>
-          <span class=${styles.fieldLabel}>${msg('Credential', {id: 'connections.credential'})}</span>
-          <div class=${styles.segmented}>
-            ${CREDENTIAL_TYPES.map((type) => html`
-              <button class="${styles.segment} ${type === credentialType(auth) ? styles.segmentActive : ''}" type="button"
-                aria-pressed=${String(type === credentialType(auth))}
-                @click=${() => {
-                  // Choosing a kind keeps the transport already chosen: a reader who moves from
-                  // OAuth back to a token does not silently lose the header they had stated.
-                  const chosen = type === STATIC_TOKEN
-                    ? (auth === 'header' ? 'header' : 'bearer')
-                    : type;
-                  this.draftAuth = {...this.draftAuth, [connection.connectionId]: chosen};
-                }}>${CREDENTIAL_TYPE_LABEL[type]()}</button>`)}
-          </div>
+          <fieldset class="dl-field">
+            <legend class="dl-field-label">${msg('Credential', {id: 'connections.credential'})}</legend>
+            <div class="dl-chips">
+              ${CREDENTIAL_TYPES.map((type) => html`
+                <label class="dl-chip"><input type="radio" name="credential-type-${connection.connectionId}"
+                  data-credential-type=${type} .checked=${type === credentialType(auth)}
+                  @change=${() => {
+                    // Choosing a kind keeps the transport already chosen: a reader who moves from
+                    // OAuth back to a token does not silently lose the header they had stated.
+                    const chosen = type === STATIC_TOKEN
+                      ? (auth === 'header' ? 'header' : 'bearer')
+                      : type;
+                    this.draftAuth = {...this.draftAuth, [connection.connectionId]: chosen};
+                  }}>${CREDENTIAL_TYPE_LABEL[type]()}</label>`)}
+            </div>
+          </fieldset>
           ${this.#authBlock(connection, auth)}
         </div>
         ${this.#endpointHeadersEditor(connection)}
@@ -1069,13 +1071,13 @@ class DlSettingsConnections extends LightElement {
               }}>${preset.label}</button>`)}
         </div>`}
       <div class=${styles.fields}>
-        <label class=${styles.field}>
-          <span class=${styles.fieldLabel}>${msg('Label', {id: 'connections.label'})}</span>
-          <input class=${styles.input} data-new-label required maxlength="100">
+        <label class="dl-field">
+          <span class="dl-field-label">${msg('Label', {id: 'connections.label'})}</span>
+          <input class="dl-input" data-new-label required maxlength="100">
         </label>
-        <label class=${styles.field}>
-          <span class=${styles.fieldLabel}>${msg('Endpoint', {id: 'connections.endpoint'})}</span>
-          <input class=${styles.input} data-new-endpoint type="url" required maxlength="2048"
+        <label class="dl-field">
+          <span class="dl-field-label">${msg('Endpoint', {id: 'connections.endpoint'})}</span>
+          <input class="dl-input" data-new-endpoint type="url" required maxlength="2048"
             placeholder="https://example.com/mcp">
         </label>
       </div>
@@ -1084,7 +1086,7 @@ class DlSettingsConnections extends LightElement {
         {id: 'connections.manualPath'},
       )}</span>
       <div class=${styles.stackTight}>
-        <span class=${styles.fieldLabel}>${msg('Request headers', {id: 'connections.requestHeaders'})}</span>
+        <span class="dl-field-label">${msg('Request headers', {id: 'connections.requestHeaders'})}</span>
         ${this.#headersHint()}
         ${this.newHeaders.map((row, index) => this.#statedHeaderRow(
           row,
@@ -1109,7 +1111,7 @@ class DlSettingsConnections extends LightElement {
       </div>
       <div class=${styles.footer}>
         <span class=${shared.hint}>${msg('Starts inactive.', {id: 'connections.startsInactive'})}</span>
-        <button class="primary-btn" type="button" ?disabled=${this.busy}
+        <button class="dl-btn dl-btn-primary" type="button" ?disabled=${this.busy}
           @click=${(event: Event) => {
             const label = this.querySelector<HTMLInputElement>('[data-new-label]');
             const endpoint = this.querySelector<HTMLInputElement>('[data-new-endpoint]');

@@ -15,7 +15,6 @@ import lightrag.constants as lightrag_constants
 import pytest
 
 from dlightrag.application.config.sections import DlightragConfig
-from dlightrag.engine.ai.settings import ModelRoleSettings
 
 # DlightRAG default -> the LightRAG constant it must not undercut.
 UPSTREAM_FLOORS: dict[str, tuple[str, str]] = {
@@ -24,10 +23,11 @@ UPSTREAM_FLOORS: dict[str, tuple[str, str]] = {
     "chunk_p_token_size": ("corpus.ingestion.chunk_token_size", "DEFAULT_CHUNK_P_SIZE"),
     "rag_pipeline_max_async": ("corpus.ingestion.pipeline.max_concurrency", "DEFAULT_MAX_ASYNC"),
     "embedding_func_max_async": (
-        "models.embedding.max_concurrency",
+        "models.lightrag.embedding_concurrency",
         "DEFAULT_EMBEDDING_FUNC_MAX_ASYNC",
     ),
-    "embedding_batch_num": ("models.embedding.batch_size", "DEFAULT_EMBEDDING_BATCH_NUM"),
+    "embedding_batch_num": ("models.lightrag.embedding_batch_size", "DEFAULT_EMBEDDING_BATCH_NUM"),
+    "default_llm_timeout": ("models.lightrag.llm_timeout", "DEFAULT_LLM_TIMEOUT"),
     "max_total_tokens": ("corpus.retrieval.max_total_tokens", "DEFAULT_MAX_TOTAL_TOKENS"),
     "max_entity_tokens": ("corpus.retrieval.max_entity_tokens", "DEFAULT_MAX_ENTITY_TOKENS"),
     "max_relation_tokens": ("corpus.retrieval.max_relation_tokens", "DEFAULT_MAX_RELATION_TOKENS"),
@@ -76,8 +76,3 @@ def test_default_is_not_below_lightrag(field_name: str, mapping: tuple[str, str]
         f"{field_name}={ours} is below LightRAG {constant_name}={upstream}. "
         "Raise it to at least the upstream value."
     )
-
-
-def test_shipped_llm_timeout_is_not_below_lightrag() -> None:
-    """The default role's timeout becomes LightRAG's ``default_llm_timeout``."""
-    assert ModelRoleSettings().default.timeout >= lightrag_constants.DEFAULT_LLM_TIMEOUT

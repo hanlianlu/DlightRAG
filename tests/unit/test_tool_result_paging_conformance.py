@@ -36,7 +36,6 @@ import pytest
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
 from dlightrag.engine.agent.skills import (
     LoadSkillInput,
     SkillCatalog,
@@ -48,6 +47,7 @@ from dlightrag.engine.agent.tools.capacity import fit_tool_result
 from dlightrag.engine.agent.tools.contracts import ToolResult, ToolResultCapacityError
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
 from dlightrag.engine.ai.tokens import estimate_tokens
+from tests.support.host_sandbox import HostEnvironment
 from tests.support.skills import SEALED_ENGINE, SEALED_SKILL, sealed_skills_root
 from tests.support.tool_helpers import tool_runtime
 
@@ -100,7 +100,7 @@ def _loader(
     return load_skill_tool(
         lambda: catalog,
         model_profile=profile,
-        environment=LocalExecutionEnvironment(workspace),
+        environment=HostEnvironment(workspace),
         scheduler=AccessScheduler(),
     )
 

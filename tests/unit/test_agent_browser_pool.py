@@ -9,14 +9,14 @@ from typing import Literal
 import pytest
 
 from dlightrag.adapters.agent_browser.pool import PooledBrowserProvider
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     BrowserHolder,
 )
-from dlightrag.engine.answer.agent_browser.run import (
+from dlightrag.engine.agent.run.agent_browser.run import (
     RunAgentBrowser,
 )
-from dlightrag.engine.answer.resources.registry import AgentBrowserRender, ResourceRegistry
+from dlightrag.engine.agent.run.resources.registry import AgentBrowserRender, ResourceRegistry
 from tests.support.agent_browser import FakeLeases, browser_settings, launch_recorder
 from tests.support.dns import public_dns
 from tests.support.resources import call, tools
@@ -117,7 +117,7 @@ async def test_a_read_goes_on_without_the_lease_store_and_says_the_browser_was_u
     async def blocked(url: str, **_kwargs: object) -> object:
         raise RuntimeError("HTTP 403")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", blocked)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.fetch_public_http", blocked)
     provider = pool(FakeLeases("claim"))
     browser = RunAgentBrowser(provider, HOLDER, browser_settings(wait=0))
     async with ResourceRegistry(

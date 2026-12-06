@@ -446,7 +446,7 @@ export class DlAgentSession extends LightElement {
       ${asked.length > 0 ? html`
         <section class=${styles.section}>
           <h4 class=${styles.label}>${msg('Questions', {id: 'agentSession.questions'})}</h4>
-          <ul class=${styles.history}>
+          <ul class=${styles.history} role="list">
             ${asked.map((question) => this.#asked(question))}
           </ul>
         </section>
@@ -455,7 +455,7 @@ export class DlAgentSession extends LightElement {
         <details class=${styles.fold}>
           <summary class=${styles.summary}>${icon('disclosure', {size: 'xs', className: styles.chevron})}
             ${msg(str`Instructions received · ${controls.length}`, {id: 'agentSession.instructionsReceived'})}</summary>
-          <ul class=${styles.history}>
+          <ul class=${styles.history} role="list">
             ${controls.map((record) => html`
               <li>
                 <p class=${styles.meta}>${[

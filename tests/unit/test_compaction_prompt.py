@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Compaction prompts keep one parsed shape and a distinct merge contract."""
 
-from dlightrag.engine.answer.prompts.compaction import (
+from dlightrag.engine.agent.run.compaction_prompt import (
     COMPACTION_SYSTEM_PROMPT,
     compaction_user_prompt,
 )

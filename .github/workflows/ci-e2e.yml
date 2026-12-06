@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 #
-# Manual-trigger E2E smoke tests against a real PostgreSQL 18 instance, built from
+# Manual-trigger E2E smoke tests against a real PostgreSQL 19 instance, built from
 # postgres/. Model calls are faked in tests.
 # Not part of the standard CI matrix — use `make ci-e2e` for local runs.
 
@@ -13,10 +13,10 @@ permissions:
   contents: read
 
 jobs:
-  e2e-pg18:
+  e2e-pg:
     runs-on: ubuntu-latest
     env:
-      RUN_E2E_PG18: '1'
+      RUN_E2E_PG: '1'
       PGHOST: localhost
       PGPORT: 5432
       PGUSER: dlightrag
@@ -30,17 +30,17 @@ jobs:
         with:
           context: postgres/
           load: true
-          tags: dlightrag-postgres:pg18
+          tags: dlightrag-postgres:pg19
           cache-from: type=gha,scope=postgres
           cache-to: type=gha,mode=max,scope=postgres
-      - name: Start PostgreSQL 18
+      - name: Start PostgreSQL 19
         run: |
           docker run --detach --name dlightrag-e2e-postgres \
             --publish 5432:5432 \
             --env POSTGRES_DB=dlightrag \
             --env POSTGRES_USER=dlightrag \
             --env POSTGRES_PASSWORD=dlightrag \
-            dlightrag-postgres:pg18 \
+            dlightrag-postgres:pg19 \
             postgres -c shared_preload_libraries=pg_textsearch,pg_jieba
           for _ in {1..60}; do
             docker exec dlightrag-e2e-postgres pg_isready -U dlightrag -d dlightrag \
@@ -49,20 +49,20 @@ jobs:
           done
           docker logs dlightrag-e2e-postgres
           exit 1
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: '3.14.10'
       - uses: actions/setup-node@v7
         with:
-          node-version: '26.13.1'
+          node-version: '26.14.0'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: uv sync --group dev
       - run: make frontend-install
       - run: uv run playwright install --with-deps chromium
       - run: make frontend-build
-      - run: uv run pytest tests/e2e -v --tb=long -m e2e_pg18
+      - run: uv run pytest tests/e2e -v --tb=long -m e2e_pg
       - name: Remove the PostgreSQL container
         if: always()
         run: docker rm --force dlightrag-e2e-postgres || true

@@ -18,13 +18,13 @@ from dlightrag.adapters.http.browser.markdown import (
 from dlightrag.adapters.http.browser.run_resources import rewrite_image_sources
 from dlightrag.adapters.http.browser.safe_html import sanitize_html_fragment
 from dlightrag.adapters.http.browser.video_playback import VideoPlaybackLink, video_playback_link
-from dlightrag.application.answer.provenance import ArtifactAttestationResponse
-from dlightrag.engine.answer.citations.contracts import (
+from dlightrag.application.answer.client_contracts import ClientContractModel
+from dlightrag.application.provenance import ArtifactAttestationResponse
+from dlightrag.engine.evidence.citations.contracts import (
     SourceReferencePayload,
 )
-from dlightrag.engine.answer.citations.syntax import Citation
-from dlightrag.engine.answer.client_contracts import ClientContractModel
-from dlightrag.engine.answer.reference import resolve_artifact_target
+from dlightrag.engine.evidence.citations.reference import resolve_artifact_target
+from dlightrag.engine.evidence.citations.syntax import Citation
 from dlightrag.engine.public_http import (
     validate_public_web_url,
 )

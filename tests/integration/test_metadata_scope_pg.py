@@ -136,11 +136,6 @@ async def writer_corpus(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterat
     from dlightrag.application.config.loading import set_config
     from dlightrag.application.config.sections import DlightragConfig
     from dlightrag.application.settings.projections import rag_settings
-    from dlightrag.engine.ai.settings import (
-        EmbeddingSettings,
-        ModelRoleSettings,
-        ModelSettings,
-    )
     from dlightrag.engine.rag.workspace.ports import CorpusRuntimeModels
 
     cfg = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
@@ -158,25 +153,7 @@ async def writer_corpus(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterat
         },
         models={
             "max_concurrency": 1,
-            "chat": ModelRoleSettings(
-                default=ModelSettings(
-                    provider="openai",
-                    model="ms-it-fake-llm",
-                    api_key="ms-it-fake-key",
-                    timeout=30,
-                )
-            ),
-            "embedding": EmbeddingSettings(
-                provider="voyage",
-                model="ms-it-fake",
-                api_key="ms-it-fake-key",
-                dim=8,
-                max_token_size=512,
-                max_concurrency=1,
-                batch_size=2,
-                startup_probe=False,
-            ),
-            "rerank": {"enabled": False},
+            "lightrag": {"embedding_concurrency": 1, "embedding_batch_size": 2},
         },
         corpus={
             "ingestion": {

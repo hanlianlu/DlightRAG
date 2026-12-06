@@ -94,6 +94,10 @@ class ScheduleStore(Protocol):
 
     async def delete(self, owner_id: str, schedule_id: str) -> bool: ...
 
+    async def platform_paused(self) -> tuple[Schedule, ...]:
+        """Every owner's Schedules that are paused with a reason: the ones the platform paused."""
+        ...
+
     async def claim_due(
         self,
         now: datetime,

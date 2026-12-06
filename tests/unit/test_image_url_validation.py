@@ -3,8 +3,8 @@
 
 import pytest
 
-from dlightrag.engine.answer.images import (
-    AnswerImageBudget,
+from dlightrag.engine.agent.run.images import (
+    RunImageBudget,
     _is_unsafe_host,
     _validate_image_url,
 )
@@ -122,9 +122,9 @@ class TestValidateImageUrl:
         assert _validate_image_url("https://8.8.8.8/photo.jpg", label="t11") is not None
 
 
-class TestAnswerImageBudgetUrlValidation:
+class TestRunImageBudgetUrlValidation:
     def test_http_url_rejected_in_add_user_image(self) -> None:
-        budget = AnswerImageBudget(
+        budget = RunImageBudget(
             max_images=3,
             max_total_bytes=12_000_000,
             max_bytes_per_image=3_000_000,
@@ -138,7 +138,7 @@ class TestAnswerImageBudgetUrlValidation:
         assert result is None
 
     def test_https_private_ip_rejected_in_add_user_image(self) -> None:
-        budget = AnswerImageBudget(
+        budget = RunImageBudget(
             max_images=3,
             max_total_bytes=12_000_000,
             max_bytes_per_image=3_000_000,
@@ -152,7 +152,7 @@ class TestAnswerImageBudgetUrlValidation:
         assert result is None
 
     def test_data_uri_passes_in_add_user_image(self) -> None:
-        budget = AnswerImageBudget(
+        budget = RunImageBudget(
             max_images=3,
             max_total_bytes=12_000_000,
             max_bytes_per_image=3_000_000,
@@ -170,7 +170,7 @@ class TestAnswerImageBudgetUrlValidation:
         assert result["type"] == "image_url"
 
     def test_https_domain_passes_in_add_user_image(self) -> None:
-        budget = AnswerImageBudget(
+        budget = RunImageBudget(
             max_images=3,
             max_total_bytes=12_000_000,
             max_bytes_per_image=3_000_000,
@@ -185,7 +185,7 @@ class TestAnswerImageBudgetUrlValidation:
         assert result["image_url"]["url"] == "https://cdn.example.com/chart.png"
 
     def test_http_rejected_in_dict_block(self) -> None:
-        budget = AnswerImageBudget(
+        budget = RunImageBudget(
             max_images=3,
             max_total_bytes=12_000_000,
             max_bytes_per_image=3_000_000,
@@ -202,7 +202,7 @@ class TestAnswerImageBudgetUrlValidation:
         assert result is None
 
     def test_https_private_ip_rejected_in_dict_block(self) -> None:
-        budget = AnswerImageBudget(
+        budget = RunImageBudget(
             max_images=3,
             max_total_bytes=12_000_000,
             max_bytes_per_image=3_000_000,
@@ -219,7 +219,7 @@ class TestAnswerImageBudgetUrlValidation:
         assert result is None
 
     def test_dlightrag_image_passes_in_dict_block(self) -> None:
-        budget = AnswerImageBudget(
+        budget = RunImageBudget(
             max_images=3,
             max_total_bytes=12_000_000,
             max_bytes_per_image=3_000_000,

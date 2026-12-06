@@ -1,24 +1,23 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-/** The dialog the sidebar's Scheduled row opens: every Schedule the owner has, one row each.
+/** The left column of the Scheduled dialog: every Schedule the owner has, one row each, above a pinned New schedule
+ * action.
  *
- * It follows the store, so a Schedule the Agent makes while it is open appears at once and one that is
- * deleted goes, and a reader who cannot see it is told the count again. A row says what the Schedule is and when it runs next or that it is not running, and opens
- * that Schedule's detail, which carries every action; this dialog only draws and asks. The detail and the
- * form open on top of it as native stacked modals, so what they close back to is the row that opened them.
+ * It follows the store, so a Schedule the Agent makes while the dialog is open appears at once and one that is
+ * deleted goes, and a reader who cannot see it is told the count again. A row says what the Schedule is and when it
+ * runs next or that it is not running, and asks the workspace to show it in the right pane.
  */
 
 import {msg, str} from '@lit/localize';
 import {html, nothing, type TemplateResult} from 'lit';
 import {repeat} from 'lit/directives/repeat.js';
 import type {Schedule} from '../api/schedules.ts';
-import {icon} from '../design-system/index.ts';
+import {icon, rovingFocusKeydown} from '../design-system/index.ts';
 import {getLocale} from '../i18n/locale.ts';
 import {raise} from '../lib/dom.ts';
 import {LightElement, StoreController} from '../lib/lit-host.ts';
 import {describeCadence, nextRunText} from '../lib/schedule-cadence.ts';
 import {type AppHandles, productionHandles} from '../stores/app-handles.ts';
 import styles from '../styles/schedule-dialogs.module.css';
-import {modalResult} from './modal.ts';
 import type {ScheduleIntent} from './schedule-section.ts';
 
 /** The row's second line: the cadence in words, then when it runs next, or that it is paused or done. */
@@ -46,15 +45,27 @@ function countText(count: number): string {
     : msg(str`${count} schedules`, {id: 'scheduleList.count.many'});
 }
 
+/** The status pill shown on a Schedule row and beside the detail pane title. */
+export function scheduleStateBadge(state: Schedule['state']): {label: string; tone: 'action' | 'active' | typeof nothing} {
+  switch (state) {
+    case 'paused':
+      return {label: msg('Paused', {id: 'scheduleSection.paused'}), tone: 'action'};
+    case 'completed':
+      return {label: msg('Done', {id: 'scheduleSection.done'}), tone: nothing};
+    case 'active':
+      return {label: msg('Active', {id: 'scheduleList.state.active'}), tone: 'active'};
+  }
+}
+
 export class DlScheduleList extends LightElement {
   static properties = {
     handles: {attribute: false},
-    shown: {state: true},
+    selectedId: {attribute: false},
   };
 
   declare handles: AppHandles;
-  /** The dialog is open: only then are its rows drawn. */
-  declare shown: boolean;
+  /** The Schedule currently active in the right pane, marked `aria-current="page"`. */
+  declare selectedId: string | null;
 
   /** The control that had focus at the last update was a row's, so a row that goes does not take focus with it. */
   #rowFocused = false;
@@ -62,25 +73,9 @@ export class DlScheduleList extends LightElement {
   constructor() {
     super();
     this.handles = productionHandles();
-    this.shown = false;
+    this.selectedId = null;
     /** Store reads: the Schedules, and whether the list has been read. */
     new StoreController(this, () => [this.handles.schedules]);
-  }
-
-  /** Open the dialog; resolves once it has closed and focus is back on `trigger`. */
-  async open(trigger: HTMLElement | null): Promise<void> {
-    const signal = this.lifetime;
-    if (signal.aborted || this.shown) return;
-    this.shown = true;
-    // A page left open holds a list gone stale (its "Next: …", its count, what the Agent has made since), so
-    // opening reads it again; one that was never read, or could not be, is read for the first time.
-    const store = this.handles.schedules;
-    void (store.listState === 'ready' ? store.refresh() : store.load());
-    await this.updateComplete;
-    const dialog = this.querySelector<HTMLDialogElement>('dialog');
-    if (!dialog) return;
-    await modalResult(this, dialog, () => { if (trigger?.isConnected) trigger.focus(); }, signal);
-    this.shown = false;
   }
 
   protected override willUpdate(): void {
@@ -90,36 +85,46 @@ export class DlScheduleList extends LightElement {
 
   protected override updated(): void {
     // The row that had focus is gone (its Schedule was deleted): focus goes to the list's entry, not to the page.
-    if (this.#rowFocused && !this.contains(document.activeElement)) void this.focusEntry();
+    if (this.#rowFocused && !this.contains(document.activeElement)) void this.focusEntry(this.selectedId);
   }
 
-  close(): void {
-    this.querySelector<HTMLDialogElement>('dialog')?.close();
-  }
-
-  /** Put focus on the first row, or on New schedule when there is none: where it goes when the row it was on is gone. */
-  async focusEntry(): Promise<void> {
+  /** Put focus on the chosen row, the first row, or New schedule when none is left. */
+  async focusEntry(preferredId: string | null = null): Promise<void> {
     await this.updateComplete;
-    (this.querySelector<HTMLElement>('[data-schedule-id] button') ?? this.querySelector<HTMLElement>('[data-new]'))?.focus();
+    const preferred = preferredId === null
+      ? null
+      : this.querySelector<HTMLElement>(`[data-schedule-id="${CSS.escape(preferredId)}"] button`);
+    const target = preferred
+      ?? this.querySelector<HTMLElement>('[data-schedule-id] button')
+      ?? this.querySelector<HTMLElement>('[data-new]:not(:disabled)');
+    target?.focus();
   }
 
   #ask(intent: ScheduleIntent, scheduleId: string | null, trigger: EventTarget | null): void {
     raise(this, 'dl-schedule-intent', {intent, scheduleId, trigger: trigger instanceof HTMLElement ? trigger : null});
   }
 
+  #listKeydown = (event: KeyboardEvent): void => {
+    const items = [...this.querySelectorAll<HTMLElement>('[data-schedule-id] button')];
+    if (items.includes(event.target as HTMLElement)) rovingFocusKeydown(event, items);
+  };
+
   #row(schedule: Schedule): TemplateResult {
     const id = schedule.scheduleId;
+    const badge = scheduleStateBadge(schedule.state);
     // The row is named by what it shows, both lines: a name that left the second out would not hold the
     // words a reader sees on it (WCAG 2.5.3), as the Settings rows' can only because their detail is hidden.
     return html`
       <li data-schedule-id=${id} data-state=${schedule.state}>
         <button type="button" class="dl-nav-item dl-nav-item--list"
+          aria-current=${this.selectedId === id ? 'page' : nothing}
           @click=${(event: Event) => { this.#ask('open', id, event.currentTarget); }}>
           <span class="dl-nav-item-text">
             <span class="dl-nav-item-label" data-name>${schedule.name}</span>
             <span class="dl-nav-item-detail" data-meta>${meta(schedule)}</span>
           </span>
-          <span class="dl-nav-item-disclosure" aria-hidden="true">${icon('disclosure', {size: 'sm'})}</span>
+          <span class="dl-tag ${styles.stateBadge}" data-state-badge data-tone=${badge.tone} aria-hidden="true">${badge.label}</span>
+          <span class="dl-nav-item-disclosure ${styles.rowDisclosure}" aria-hidden="true">${icon('disclosure', {size: 'sm'})}</span>
         </button>
       </li>`;
   }
@@ -147,19 +152,17 @@ export class DlScheduleList extends LightElement {
     const store = this.handles.schedules;
     const ready = store.listState === 'ready';
     return html`
-      <dialog class="confirm-dialog ${styles.dialog}" aria-labelledby="schedule-list-title">
-        ${this.shown ? html`
-          <div class=${styles.frame}>
-            <h2 id="schedule-list-title" class=${styles.title}>${msg('Scheduled', {id: 'scheduleSection.title'})}</h2>
-            <div class="dl-sr-only" role="status" data-count-status>${ready ? countText(store.schedules.length) : ''}</div>
-            <div class=${styles.body} data-body>${this.#body()}</div>
-            <div class="dl-dialog-actions ${styles.actions}">
-              <button type="button" data-close @click=${() => { this.close(); }}>${msg('Close', {id: 'scheduleDetail.close'})}</button>
-              <button type="button" class="dl-dialog-primary" data-new ?disabled=${!ready}
-                @click=${(event: Event) => { this.#ask('new', null, event.currentTarget); }}>${msg('New schedule', {id: 'scheduleSection.new'})}</button>
-            </div>
-          </div>` : nothing}
-      </dialog>`;
+      <header class=${styles.listHeader}>
+        <h2 id="schedules-title" class=${styles.listTitle}>${msg('Scheduled', {id: 'scheduleSection.title'})}</h2>
+      </header>
+      <div class="dl-sr-only" role="status" data-count-status>${ready ? countText(store.schedules.length) : ''}</div>
+      <div class=${styles.listBody} data-body @keydown=${this.#listKeydown}>${this.#body()}</div>
+      <div class=${styles.listFooter} data-list-footer>
+        <button type="button" class="dl-btn dl-btn-primary ${styles.newButton}" data-new ?disabled=${!ready}
+          @click=${(event: Event) => { this.#ask('new', null, event.currentTarget); }}>
+          ${icon('add', {size: 'xs'})}${msg('New schedule', {id: 'scheduleSection.new'})}
+        </button>
+      </div>`;
   }
 }
 

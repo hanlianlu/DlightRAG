@@ -21,7 +21,9 @@ from dlightrag.application.corpus_admin.mutations import (
 from dlightrag.engine.dependencies import ParserUnavailableError, TransientDependencyError
 from dlightrag.engine.runtime.coordinator import RunCoordinator
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime, run_envelope
+from tests.support.model_connections import static_source
 from tests.support.pg import skip_without_postgres
+from tests.support.workspace_leases import leasing
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -41,6 +43,7 @@ class _WorkspacePool:
     def __init__(self, runtimes: dict[str, Any]) -> None:
         self.runtimes = runtimes
         self.evict = AsyncMock()
+        leasing(self)
 
     async def acquire(self, workspace: str) -> Any:
         return self.runtimes[workspace]
@@ -148,6 +151,7 @@ async def test_ingest_owned_phase_faults_defer_without_leaking_capacity_or_diagn
             store=cast(Any, _projection_store()),
             corpus_root=_NO_CORPUS,
             workspace_exists=_listed,
+            bindings=static_source(),
         )
         coordinator = RunCoordinator(
             store=store,
@@ -210,6 +214,7 @@ async def test_transient_ingest_recovers_the_same_track_with_exponential_checkpo
             store=cast(Any, _projection_store()),
             corpus_root=_NO_CORPUS,
             workspace_exists=_listed,
+            bindings=static_source(),
         )
         coordinator = RunCoordinator(
             store=store,
@@ -287,6 +292,7 @@ async def test_ambiguous_destructive_phase_waits_for_repair_and_keeps_fifo(
             store=cast(Any, _projection_store()),
             corpus_root=_NO_CORPUS,
             workspace_exists=_listed,
+            bindings=static_source(),
         )
         coordinator = RunCoordinator(
             store=store,
@@ -383,6 +389,7 @@ async def test_public_track_reconciliation_does_not_repeat_source_admission(acti
             store=cast(Any, _projection_store()),
             corpus_root=_NO_CORPUS,
             workspace_exists=_listed,
+            bindings=static_source(),
         )
         coordinator = RunCoordinator(
             store=store,
@@ -434,6 +441,7 @@ async def test_missing_staged_source_fails_terminally_without_public_path() -> N
             store=cast(Any, _projection_store()),
             corpus_root=_NO_CORPUS,
             workspace_exists=_listed,
+            bindings=static_source(),
         )
         coordinator = RunCoordinator(
             store=store,
@@ -487,6 +495,7 @@ async def test_a_settled_local_run_removes_its_stage(tmp_path: Path) -> None:
             store=cast(Any, _projection_store()),
             corpus_root=tmp_path,
             workspace_exists=_listed,
+            bindings=static_source(),
         )
         coordinator = RunCoordinator(
             store=store,
@@ -540,6 +549,7 @@ async def test_a_run_an_executor_error_fails_removes_its_stage(tmp_path: Path) -
             store=cast(Any, _projection_store()),
             corpus_root=tmp_path,
             workspace_exists=_listed,
+            bindings=static_source(),
         )
         coordinator = RunCoordinator(
             store=store,

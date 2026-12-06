@@ -10,8 +10,8 @@ from unittest.mock import AsyncMock
 import pytest
 from PIL import Image
 
+from dlightrag.application.answer.resources.images import QueryImageDescriber
 from dlightrag.engine.ai.media import decode_image_base64
-from dlightrag.engine.answer.resources.images import QueryImageDescriber
 from tests.unit.conftest import answer_image_policy
 
 _PNG_B64 = (
@@ -159,17 +159,17 @@ async def test_query_image_vlm_receives_bounded_transport() -> None:
 async def test_query_image_budgeting_runs_off_event_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from dlightrag.engine.answer.images import AnswerImageBudget
+    from dlightrag.engine.agent.run.images import RunImageBudget
 
     loop_thread = threading.get_ident()
     budget_threads: list[int] = []
-    add_user_image = AnswerImageBudget.add_user_image
+    add_user_image = RunImageBudget.add_user_image
 
     def capture_budget(self, value, *, label):
         budget_threads.append(threading.get_ident())
         return add_user_image(self, value, label=label)
 
-    monkeypatch.setattr(AnswerImageBudget, "add_user_image", capture_budget)
+    monkeypatch.setattr(RunImageBudget, "add_user_image", capture_budget)
     describer = _describer(AsyncMock(return_value="bounded"), max_images=1)
 
     await describer.describe([_image_block()])

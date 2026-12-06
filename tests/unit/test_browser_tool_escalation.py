@@ -13,7 +13,12 @@ from typing import Any, cast
 
 import pytest
 
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.agent_modules.agent_browser.tools import (
+    HEADED,
+    BrowserToolHost,
+    browser_tool,
+)
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     AgentPage,
     BrowserHolder,
@@ -21,18 +26,13 @@ from dlightrag.engine.answer.agent_browser.contracts import (
     SessionState,
     browser_failure,
 )
-from dlightrag.engine.answer.agent_browser.passwords import (
+from dlightrag.engine.agent.run.agent_browser.passwords import (
     FilledPasswords,
 )
-from dlightrag.engine.answer.agent_browser.run import (
+from dlightrag.engine.agent.run.agent_browser.run import (
     RunAgentBrowser,
 )
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.tools.browser import (
-    HEADED,
-    BrowserToolHost,
-    browser_tool,
-)
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from tests.support.agent_browser import (
     FakeLease,
     FakePage,

@@ -21,7 +21,7 @@ from urllib.parse import quote, quote_plus
 import pytest
 from pydantic import SecretStr
 
-from dlightrag.engine.answer.agent_browser.accounts import (
+from dlightrag.engine.agent.run.agent_browser.accounts import (
     ACCOUNT_LABEL,
     PASSWORD_MIN_LENGTH,
     AgentAccount,
@@ -88,7 +88,7 @@ def test_a_site_is_read_from_the_bundled_list_with_no_socket_and_no_cache_file(
     script = f"""
 import json, sys
 sys.path[:0] = {_IMPORT_PATHS!r}
-from dlightrag.engine.answer.agent_browser.accounts import account_site
+from dlightrag.engine.agent.run.agent_browser.accounts import account_site
 
 sockets = []
 def refuse(event, args):

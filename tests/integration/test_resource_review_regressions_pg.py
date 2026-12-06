@@ -20,89 +20,89 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from docx import Document
 
+from dlightrag.adapters.postgres.core._version import ensure_postgres_major
 from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore
-from dlightrag.engine.agent.environment.confinement import ConfinementPolicy
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
-)
-from dlightrag.engine.agent.session.fold import PriorTurns, project_session_messages
-from dlightrag.engine.agent.session.ids import LaneId
-from dlightrag.engine.agent.tool_content import tool_content_attachments
-from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION
-from dlightrag.engine.ai.catalog import current_model_catalog_revision
-from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
-from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
-from dlightrag.engine.ai.providers import get_provider as real_get_provider
-from dlightrag.engine.ai.scheduler import ModelScheduler
-from dlightrag.engine.ai.settings import (
-    CHAT_MODEL_SELECTORS,
-    ModelRoleOverrides,
-    ModelRoleSettings,
-    ModelSettings,
-)
-from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
-from dlightrag.engine.answer.capabilities import RequestModelContext
-from dlightrag.engine.answer.errors import AnswerInputOverflowError
-from dlightrag.engine.answer.execution.executor import (
-    AnswerExecutor,
-    AnswerExecutorSettings,
-)
-from dlightrag.engine.answer.execution.input import (
+from dlightrag.application.answer.capabilities import RequestModelContext
+from dlightrag.application.answer.execution.contracts import AnswerExecutorSettings
+from dlightrag.application.answer.execution.executor import AnswerExecutor
+from dlightrag.application.answer.execution.input import (
     AnswerRunInput,
     PinnedModelProfile,
     model_reasoning_settings,
     new_resource_identity,
 )
-from dlightrag.engine.answer.execution.resources import (
+from dlightrag.application.answer.fast.composer import FastComposer
+from dlightrag.application.answer.highlights import SemanticHighlightSettings
+from dlightrag.application.answer.model_runtime import (
+    AnswerModelRuntime,
+    AnswerModelRuntimeSettings,
+)
+from dlightrag.application.answer.records.routing import RoutingAcceptance
+from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.application.answer.resources.resolver import (
     AnswerResourceResolver,
     AnswerResourceSettings,
 )
-from dlightrag.engine.answer.fast.session_host import ensure_session_lane
-from dlightrag.engine.answer.highlights import SemanticHighlightSettings
-from dlightrag.engine.answer.images import AnswerImageBudget, AnswerImagePolicy
-from dlightrag.engine.answer.model_runtime import (
-    AnswerModelRuntime,
-    AnswerModelRuntimeSettings,
-    WebSourceRuntimeSettings,
+from dlightrag.engine.agent.environment.layers import DeclaredLayers
+from dlightrag.engine.agent.run.attachment_replay import admit_durable_attachments
+from dlightrag.engine.agent.run.children.persistence import ResearchRunStore
+from dlightrag.engine.agent.run.children.runner import (
+    bound_child_dispatch_preparer,
+    bound_child_runner,
+    check_child_write,
 )
-from dlightrag.engine.answer.orchestration.orchestrator import AnswerOrchestrator
-from dlightrag.engine.answer.research.persistence import ResearchRunStore
-from dlightrag.engine.answer.research.runtime import (
-    FetchedResourceBuffer,
-    _bound_child_dispatch_preparer,
-    _bound_child_runner,
-    _check_child_write,
+from dlightrag.engine.agent.run.children.subagents import SubagentHost
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer
+from dlightrag.engine.agent.run.errors import RunInputOverflowError
+from dlightrag.engine.agent.run.execution.restore import (
+    restore_child_attachments,
+    restore_registry_fetches,
+    restore_selected_attachments,
 )
-from dlightrag.engine.answer.resources.models import (
+from dlightrag.engine.agent.run.images import RunImageBudget, RunImagePolicy
+from dlightrag.engine.agent.run.lanes import ensure_session_lane
+from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
+from dlightrag.engine.agent.run.resources.models import (
     ResourceAdmissionError,
     ResourceInput,
 )
-from dlightrag.engine.answer.resources.registry import (
+from dlightrag.engine.agent.run.resources.registry import (
     AgentBrowserRender,
     HostedExtract,
     ResourceRegistry,
 )
-from dlightrag.engine.answer.runs.routing import RoutingAcceptance
-from dlightrag.engine.answer.synthesizer import AnswerSynthesizer
-from dlightrag.engine.answer.tools.subagents import SubagentHost
-from dlightrag.engine.answer.web_sources.contracts import (
-    WebExtractResult,
-)
+from dlightrag.engine.agent.session.fold import PriorTurns, project_session_messages
+from dlightrag.engine.agent.session.ids import LaneId
+from dlightrag.engine.agent.tool_content import tool_content_attachments
+from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION
+from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
+from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
+from dlightrag.engine.ai.providers import get_provider as real_get_provider
+from dlightrag.engine.ai.scheduler import ModelScheduler
+from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS, ModelSettings
+from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
+from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION, Admission
 from dlightrag.engine.rag.retrieval.results import (
     RetrievalResult,
 )
 from dlightrag.engine.runtime.coordinator import RunCoordinator
+from dlightrag.engine.web_sources.contracts import (
+    WebExtractResult,
+)
 from tests.integration.run_runtime_pg_harness import run_envelope
 from tests.integration.test_attachment_replay_pg import (  # noqa: F401
     OWNER,
     drive,
-    executor,
     new_run,
     orchestrator,
     origin,
+    ports,
 )
-from tests.support.agent_browser import RecordingRenderer, inert_browser_host
+from tests.support.agent_browser import RecordingRenderer, inert_browsing
 from tests.support.dns import public_dns
+from tests.support.model_connections import StaticBindings, StaticBindingsSource
+from tests.support.modules import PORTLESS_MODULES, RESEARCH_ACCEPTED, corpus_hosts
+from tests.support.plans import fast_run_plan
 from tests.support.resources import pdf_bytes
 from tests.support.resources import png as png_bytes
 from tests.unit.conftest import answer_image_policy, answer_model_profile
@@ -123,7 +123,7 @@ async def pg():
 
     async with isolated_run_runtime("resource_review") as pair:
         async with pair[1].acquire() as conn:
-            assert int(await conn.fetchval("SHOW server_version_num")) >= 180000
+            await ensure_postgres_major(conn)
         yield pair
 
 
@@ -160,9 +160,9 @@ async def test_url_terminal_source_and_conversion_settle_together(
             media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         )
     )
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", fetch)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.fetch_public_http", fetch)
     monkeypatch.setattr(
-        "dlightrag.engine.answer.resources.converters._convert_markitdown",
+        "dlightrag.engine.documents.converters._convert_markitdown",
         lambda *a, **k: pytest.fail("terminal must not fall back"),
     )
     buffer = FetchedResourceBuffer()
@@ -199,7 +199,7 @@ async def test_url_terminal_source_and_conversion_settle_together(
             session,
             session_id,
             host,
-            host.prepare_run("read refusal", registry=registry),
+            host.prepare_run("read refusal"),
             fetched_buffer=buffer,
         )
         resource = registry.manifest()[0].resource_id
@@ -209,14 +209,14 @@ async def test_url_terminal_source_and_conversion_settle_together(
     async def forbidden(*args, **kwargs):
         raise AssertionError("settled refusal must not fetch or parse")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", forbidden)
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", forbidden)
+    monkeypatch.setattr(
+        "dlightrag.engine.agent.run.resources.registry.fetch_public_http", forbidden
+    )
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
     async with ResourceRegistry(resource_secret=b"url-refusal") as restored:
         if admission == "caller":
             assert restored.register(ResourceInput(url=url)) == resource
-        await executor(pg)._restore_registry_fetches(
-            restored, owner_id=OWNER, run_id=session.run_id
-        )
+        await restore_registry_fetches(*ports(pg), restored, owner_id=OWNER, run_id=session.run_id)
         assert restored.conversion_effects(resource) == effects
         assert (await restored.materialize(resource)) == data
         from tests.support.resources import call, tools
@@ -242,7 +242,7 @@ async def test_a_web_pdf_viewed_and_read_in_one_group_resumes_as_it_was_read(pg,
     fetch = AsyncMock(
         return_value=SimpleNamespace(content=content, final_url=url, media_type="text/html")
     )
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", fetch)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.fetch_public_http", fetch)
 
     async def extract(page: str) -> WebExtractResult:
         return WebExtractResult(
@@ -278,7 +278,7 @@ async def test_a_web_pdf_viewed_and_read_in_one_group_resumes_as_it_was_read(pg,
             session,
             session_id,
             host,
-            host.prepare_run("view and read the scan", registry=registry),
+            host.prepare_run("view and read the scan"),
             fetched_buffer=buffer,
         )
         (entry,) = registry.manifest()
@@ -290,11 +290,13 @@ async def test_a_web_pdf_viewed_and_read_in_one_group_resumes_as_it_was_read(pg,
     async def forbidden(*args, **kwargs):
         raise AssertionError("a resumed Run neither fetches nor extracts")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", forbidden)
+    monkeypatch.setattr(
+        "dlightrag.engine.agent.run.resources.registry.fetch_public_http", forbidden
+    )
     async with ResourceRegistry(
         resource_secret=b"scan", extract_chain=(HostedExtract(forbidden),)
     ) as resumed:
-        await executor(pg)._restore_registry_fetches(resumed, owner_id=OWNER, run_id=session.run_id)
+        await restore_registry_fetches(*ports(pg), resumed, owner_id=OWNER, run_id=session.run_id)
         from tests.support.resources import call, tools
 
         read, view = tools(resumed)
@@ -367,12 +369,12 @@ async def test_a_rendered_read_settles_and_a_resumed_run_reads_it_without_a_brow
                 )
             return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-        host = orchestrator(model, registry=registry, browser=inert_browser_host())
+        host = orchestrator(model, registry=registry, browsing=inert_browsing())
         await drive(
             session,
             session_id,
             host,
-            host.prepare_run("quote the page", registry=registry),
+            host.prepare_run("quote the page"),
             fetched_buffer=buffer,
         )
         (entry,) = registry.manifest()
@@ -393,11 +395,13 @@ async def test_a_rendered_read_settles_and_a_resumed_run_reads_it_without_a_brow
     async def forbidden(*args, **kwargs):
         raise AssertionError("a resumed Run neither fetches nor renders")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", forbidden)
+    monkeypatch.setattr(
+        "dlightrag.engine.agent.run.resources.registry.fetch_public_http", forbidden
+    )
     async with ResourceRegistry(
         resource_secret=b"quotes", page_renderer=forbidden, cursor_secret=b"c"
     ) as resumed:
-        await executor(pg)._restore_registry_fetches(resumed, owner_id=OWNER, run_id=session.run_id)
+        await restore_registry_fetches(*ports(pg), resumed, owner_id=OWNER, run_id=session.run_id)
         from tests.support.resources import call, tools
 
         read, _ = tools(resumed, rendered=True)
@@ -422,7 +426,7 @@ async def test_a_shell_read_through_the_chain_settles_its_bytes_and_rendering_to
     fetch = AsyncMock(
         return_value=SimpleNamespace(content=shell, final_url=_QUOTES_URL, media_type="text/html")
     )
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", fetch)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.fetch_public_http", fetch)
     renderer = RecordingRenderer({_QUOTES_URL: _QUOTES_PAGE})
     buffer = FetchedResourceBuffer()
 
@@ -447,12 +451,12 @@ async def test_a_shell_read_through_the_chain_settles_its_bytes_and_rendering_to
                 )
             return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-        host = orchestrator(model, registry=registry, browser=inert_browser_host())
+        host = orchestrator(model, registry=registry, browsing=inert_browsing())
         await drive(
             session,
             session_id,
             host,
-            host.prepare_run("quote the page", registry=registry),
+            host.prepare_run("quote the page"),
             fetched_buffer=buffer,
         )
         (entry,) = registry.manifest()
@@ -468,13 +472,15 @@ async def test_a_shell_read_through_the_chain_settles_its_bytes_and_rendering_to
     async def forbidden(*args, **kwargs):
         raise AssertionError("a resumed Run neither fetches nor renders")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", forbidden)
+    monkeypatch.setattr(
+        "dlightrag.engine.agent.run.resources.registry.fetch_public_http", forbidden
+    )
     async with ResourceRegistry(
         resource_secret=b"shell",
         extract_chain=(AgentBrowserRender(),),
         page_renderer=forbidden,
     ) as resumed:
-        await executor(pg)._restore_registry_fetches(resumed, owner_id=OWNER, run_id=session.run_id)
+        await restore_registry_fetches(*ports(pg), resumed, owner_id=OWNER, run_id=session.run_id)
         from tests.support.resources import call, tools
 
         read, _ = tools(resumed, rendered=True)
@@ -550,21 +556,21 @@ async def test_same_host_async_spawn_dispatch_retry_and_continuation_budget(
         host._child_model_resolver = cast(Any, lambda role: (child_model, None, child_profile))
         budget = host._image_budget
         assert budget is not None
-        persist = _check_child_write(
+        persist = check_child_write(
             partial(
                 store.upsert_child_session,
                 worker_id=session.worker_id,
                 fencing_epoch=session.fencing_epoch,
             )
         )
-        claim = _check_child_write(
+        claim = check_child_write(
             partial(
                 store.claim_child_session,
                 worker_id=session.worker_id,
                 fencing_epoch=session.fencing_epoch,
             )
         )
-        renew = _check_child_write(
+        renew = check_child_write(
             partial(
                 store.heartbeat_child_session,
                 worker_id=session.worker_id,
@@ -572,7 +578,7 @@ async def test_same_host_async_spawn_dispatch_retry_and_continuation_budget(
             )
         )
         assert persist and claim and renew
-        dispatch = _bound_child_dispatch_preparer(host)
+        dispatch = bound_child_dispatch_preparer(host)
 
         def retried_dispatch(*args):
             before = budget.count
@@ -588,7 +594,7 @@ async def test_same_host_async_spawn_dispatch_retry_and_continuation_budget(
             persist=persist,
             load_child=store.load_child_session,
             list_children=store.list_child_sessions,
-            finish_child=_check_child_write(
+            finish_child=check_child_write(
                 partial(
                     store.finish_child_session,
                     worker_id=session.worker_id,
@@ -596,7 +602,7 @@ async def test_same_host_async_spawn_dispatch_retry_and_continuation_budget(
                 )
             ),
             prepare_dispatch=retried_dispatch,
-            run_child=_bound_child_runner(
+            run_child=bound_child_runner(
                 telemetry=NOOP_TELEMETRY,
                 orchestrator=host,
                 repository=session.execution.session_repository,
@@ -607,15 +613,13 @@ async def test_same_host_async_spawn_dispatch_retry_and_continuation_budget(
                 claim_child=claim,
                 renew_child=renew,
                 load_child=store.load_child_session,
-                restore_child_attachments=lambda child, context: executor(
-                    pg
-                )._restore_child_attachments(session, child, context),
+                restore_child_attachments=lambda child, context: restore_child_attachments(
+                    *ports(pg), session, child, context
+                ),
             ),
         )
         host._subagent_host = subagents
-        await drive(
-            session, session_id, host, host.prepare_run("view and spawn", registry=registry)
-        )
+        await drive(session, session_id, host, host.prepare_run("view and spawn"))
         assert len(subagents.tasks) == 1
         outcomes = await asyncio.wait_for(asyncio.gather(*subagents.tasks.values()), 10)
         if max_images == 1 or child_context == 1024:
@@ -670,22 +674,22 @@ async def test_research_view_to_fast_uses_one_consuming_budget(
     snapshot = replace(
         await current.execution.session_repository.load(session_id), selected_lane_id=lane
     )
-    snapshots = await executor(pg)._restore_selected_attachments(current, snapshot)
+    snapshots = await restore_selected_attachments(*ports(pg), current, snapshot)
     messages = project_session_messages(snapshot.tree.ancestry(lane), snapshot.active_projection)
     resolver = _resource_resolver()
     profile = answer_model_profile(supports_images=vision)
     policy = answer_image_policy(max_images=max_images if vision else 0)
     capabilities = cast(Any, resolver._capabilities)
     capabilities.answer_image_policy.return_value = policy
-    from dlightrag.engine.answer.capabilities import RequestModelContext
+    from dlightrag.application.answer.capabilities import RequestModelContext
 
     models = RequestModelContext(query=profile, extract=profile, vlm=profile)
 
     async def confirm(models):
-        return models, resolver._capabilities.answer_capability_from_profile(profile)
+        return models, cast(Any, resolver._capabilities).answer_capability_from_profile(profile)
 
     # Current-image capability is independently confirmed, as at request ingress.
-    from dlightrag.engine.answer.image_capability import AnswerImageCapability
+    from dlightrag.application.answer.image_capability import AnswerImageCapability
 
     capabilities.answer_capability_from_profile.return_value = AnswerImageCapability(
         status="supported",
@@ -698,55 +702,49 @@ async def test_research_view_to_fast_uses_one_consuming_budget(
     )
     resolved = await resolver.resolve(
         resources=[ResourceInput(filename="own.png", content=png_bytes())] * own_images,
+        bindings=StaticBindings(),
         models=models,
         confirm_image_context=confirm,
-        resolved_mode="fast",
+        holds_tools=False,
     )
     assert resolved.image_budget is not None
-    seen = []
-
-    async def model(**kwargs):
-        seen.append(kwargs["messages"])
-
-        async def stream():
-            yield "generated fast response"
-
-        return stream()
 
     async def retrieve(*args, **kwargs):
         return RetrievalResult()
 
-    host = AnswerOrchestrator(
-        synthesizer=AnswerSynthesizer(image_policy=policy, model_profile=profile, model_func=model),
-        retrieve_knowledge_base=retrieve,
+    host = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(retrieve),
+        context_factory=ContextAssembler,
         model_profile=profile,
         image_budget=resolved.image_budget,
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="fast",
-        search_toolchain=SearchToolchain(),
     )
     try:
         if not vision or own_images + 2 > max_images:
-            with pytest.raises(AnswerInputOverflowError, match="image budget"):
-                host.admit_durable_attachments(messages, snapshots)
-            assert not seen
+            with pytest.raises(RunInputOverflowError, match="image budget"):
+                admit_durable_attachments(messages, snapshots, host._image_budget)
             return
-        host.admit_durable_attachments(messages, snapshots)
+        admit_durable_attachments(messages, snapshots, host._image_budget)
         assert resolved.image_budget.count == own_images + 2
-        _, stream = await host.answer_stream(
-            "Follow up",
-            conversation_history=PriorTurns(messages),
-            query_images=resolved.query_images,
+        sent = (
+            FastComposer(image_policy=policy, model_profile=profile)
+            .compose(
+                "Follow up",
+                Admission(),
+                conversation_history=PriorTurns(messages),
+                current_images=resolved.query_images,
+                image_budget=resolved.image_budget,
+            )
+            .messages
         )
-        assert stream is not None
-        _ = [part async for part in stream]
-        assert len(seen) == 1
-        assert sum(len(m.get("attachments", [])) for m in seen[0]) == 2
+        assert sum(len(m.get("attachments", [])) for m in sent) == 2
         assert (
             sum(
                 1
-                for m in seen[0]
-                for b in (m.get("content") if isinstance(m.get("content"), list) else ())
+                for m in sent
+                for b in (m["content"] if isinstance(m.get("content"), list) else ())
                 if b.get("type") == "image_url"
             )
             == own_images
@@ -772,16 +770,16 @@ class _ObservedExecutor:
             raise
 
 
-class _RecordingImagePolicy(AnswerImagePolicy):
+class _RecordingImagePolicy(RunImagePolicy):
     """Run image policy that records every created budget for no-recharge asserts."""
 
     __slots__ = ("_recorder",)
 
-    def __init__(self, recorder: list[AnswerImageBudget], **fields: Any) -> None:
+    def __init__(self, recorder: list[RunImageBudget], **fields: Any) -> None:
         super().__init__(**fields)
         object.__setattr__(self, "_recorder", recorder)
 
-    def new_budget(self) -> AnswerImageBudget:
+    def new_budget(self) -> RunImageBudget:
         budget = super().new_budget()
         self._recorder.append(budget)
         return budget
@@ -794,7 +792,7 @@ class _FastProjectionProvider:
         self.block = block
         self.started = asyncio.Event()
         self.wire_requests: list[dict[str, Any]] = []
-        self.budgets: list[AnswerImageBudget] = []
+        self.budgets: list[RunImageBudget] = []
 
     async def handler(self, request: Any) -> Any:
         import httpx2
@@ -824,7 +822,7 @@ def _http_bound_providers(recorder: _FastProjectionProvider):
         yield
 
 
-def _fast_role_settings() -> ModelRoleSettings:
+def _fast_role_bindings() -> StaticBindings:
     def one(role: str) -> ModelSettings:
         return ModelSettings(
             provider="openai",
@@ -833,35 +831,29 @@ def _fast_role_settings() -> ModelRoleSettings:
             max_retries=0,
         )
 
-    return ModelRoleSettings(
-        default=one("default"),
-        roles=ModelRoleOverrides(
-            extract=one("extract"),
-            keyword=one("keyword"),
-            query=one("query"),
-            vlm=one("vlm"),
-        ),
+    return StaticBindings(
+        one("default"),
+        extract=one("extract"),
+        keyword=one("keyword"),
+        query=one("query"),
+        vlm=one("vlm"),
     )
 
 
 def _fast_executor(pg, provider: _FastProjectionProvider, profile):
     policy = _RecordingImagePolicy(provider.budgets, **asdict(answer_image_policy(max_images=4)))
     runtime = AnswerModelRuntime(
-        settings=AnswerModelRuntimeSettings(
-            model_roles=_fast_role_settings(),
-            web_sources=WebSourceRuntimeSettings(),
-            query_image_limit=4,
-        ),
+        settings=AnswerModelRuntimeSettings(query_image_limit=4),
         scheduler=ModelScheduler(max_concurrency=1),
         telemetry=NOOP_TELEMETRY,
         answer_image_policy=lambda _profile: policy,
         vlm_image_policy=lambda _profile: policy,
-        vlm_profile=lambda: profile,
+        vlm_profile=lambda _bindings: profile,
     )
 
     class Capabilities:
         @staticmethod
-        def request_model_context(pinned):
+        def request_model_context(_bindings, pinned):
             return RequestModelContext(
                 query=pinned["query"], extract=pinned["extract"], vlm=pinned["vlm"]
             )
@@ -871,7 +863,7 @@ def _fast_executor(pg, provider: _FastProjectionProvider, profile):
             return policy
 
         @staticmethod
-        async def pinned_answer_context(models):
+        async def pinned_answer_context(_bindings, models):
             return models, None
 
     models = runtime
@@ -884,7 +876,7 @@ def _fast_executor(pg, provider: _FastProjectionProvider, profile):
         """A planner whose request is one token whatever history it is handed."""
 
         @staticmethod
-        def planner_for(_profile=None):
+        def planner_for(_bindings, _profile=None):
             def measure(messages: list[dict[str, Any]], projected_summary: str = "") -> int:
                 return 1
 
@@ -895,9 +887,9 @@ def _fast_executor(pg, provider: _FastProjectionProvider, profile):
             return {}
 
     return AnswerExecutor(
+        modules=(),
         store=pg[0],
         blob_store=PGRunBlobStore(pool=pg[1]),
-        pool=cast(Any, SimpleNamespace()),
         warm=lambda _workspaces: None,
         retrieve=retrieve,
         planning=cast(Any, Planning()),
@@ -927,12 +919,10 @@ def _fast_executor(pg, provider: _FastProjectionProvider, profile):
             ),
         ),
         telemetry=NOOP_TELEMETRY,
-        model_invocation_fingerprint_for_role=lambda role: ModelInvocationFingerprint(
-            "openai", f"projection-{role}", None, "chat_completion"
-        ),
+        bindings=StaticBindingsSource(_fast_role_bindings()),
         execution_environment="disabled",
-        shell_confinement=ConfinementPolicy(),
-        search_toolchain=SearchToolchain(),
+        agent_layers=DeclaredLayers(),
+        sandbox=None,
     )
 
 
@@ -954,12 +944,13 @@ async def _create_fast_continuation(pg, *, old_run_id, session_id, kind, profile
             for role in CHAT_MODEL_SELECTORS
         ),
         context_policy_revision=CONTEXT_POLICY_REVISION,
-        model_catalog_revision=current_model_catalog_revision(),
+        evidence_schema_revision=EVIDENCE_SCHEMA_REVISION,
         idempotency_fingerprint=f"fast-projection-{uuid.uuid7()}",
         resource_identity=new_resource_identity(),
         agent_session_id=session_id.value,
         agent_lane_id=lane.value,
         source_lane_id="main" if kind == "fork" else None,
+        fast_run_plan=fast_run_plan(),
         parent_run_id=old_run_id,
         continuation_kind=kind,
     )
@@ -1111,9 +1102,9 @@ async def test_cancelled_child_url_terminal_settles_source_for_parent_and_recove
         )
     )
     monkeypatch.setattr("anydoc.to_markdown_bytes", native)
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", fetch)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.fetch_public_http", fetch)
     monkeypatch.setattr(
-        "dlightrag.engine.answer.resources.converters._convert_markitdown",
+        "dlightrag.engine.documents.converters._convert_markitdown",
         lambda *a, **k: pytest.fail("cancelled conversion must not fall back"),
     )
     session, session_id = await new_run(pg[0])
@@ -1211,21 +1202,21 @@ async def test_cancelled_child_url_terminal_settles_source_for_parent_and_recove
                 answer_model_profile(supports_images=True),
             ),
         )
-        persist = _check_child_write(
+        persist = check_child_write(
             partial(
                 child_store.upsert_child_session,
                 worker_id=session.worker_id,
                 fencing_epoch=session.fencing_epoch,
             )
         )
-        claim = _check_child_write(
+        claim = check_child_write(
             partial(
                 child_store.claim_child_session,
                 worker_id=session.worker_id,
                 fencing_epoch=session.fencing_epoch,
             )
         )
-        renew = _check_child_write(
+        renew = check_child_write(
             partial(
                 child_store.heartbeat_child_session,
                 worker_id=session.worker_id,
@@ -1240,29 +1231,29 @@ async def test_cancelled_child_url_terminal_settles_source_for_parent_and_recove
             persist=persist,
             load_child=pg[0].load_child_session,
             list_children=pg[0].list_child_sessions,
-            finish_child=_check_child_write(
+            finish_child=check_child_write(
                 partial(
                     child_store.finish_child_session,
                     worker_id=session.worker_id,
                     fencing_epoch=session.fencing_epoch,
                 )
             ),
-            request_cancel=_check_child_write(
+            request_cancel=check_child_write(
                 partial(
                     child_store.request_child_cancellation,
                     worker_id=session.worker_id,
                     fencing_epoch=session.fencing_epoch,
                 )
             ),
-            release_children=_check_child_write(
+            release_children=check_child_write(
                 partial(
                     child_store.release_child_sessions,
                     worker_id=session.worker_id,
                     fencing_epoch=session.fencing_epoch,
                 )
             ),
-            prepare_dispatch=_bound_child_dispatch_preparer(host),
-            run_child=_bound_child_runner(
+            prepare_dispatch=bound_child_dispatch_preparer(host),
+            run_child=bound_child_runner(
                 telemetry=NOOP_TELEMETRY,
                 orchestrator=host,
                 repository=session.execution.session_repository,
@@ -1273,9 +1264,9 @@ async def test_cancelled_child_url_terminal_settles_source_for_parent_and_recove
                 claim_child=claim,
                 renew_child=renew,
                 load_child=pg[0].load_child_session,
-                restore_child_attachments=lambda child, context: executor(
-                    pg
-                )._restore_child_attachments(session, child, context),
+                restore_child_attachments=lambda child, context: restore_child_attachments(
+                    *ports(pg), session, child, context
+                ),
             ),
         )
         host._subagent_host = subagents
@@ -1283,7 +1274,7 @@ async def test_cancelled_child_url_terminal_settles_source_for_parent_and_recove
             session,
             session_id,
             host,
-            host.prepare_run("cancel child then read", registry=registry),
+            host.prepare_run("cancel child then read"),
             fetched_buffer=buffer,
         )
         resource = registry.manifest()[0].resource_id
@@ -1305,11 +1296,13 @@ async def test_cancelled_child_url_terminal_settles_source_for_parent_and_recove
     async def forbidden(*args, **kwargs):
         raise AssertionError("durable cancellation terminal must not fetch or parse")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", forbidden)
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", forbidden)
+    monkeypatch.setattr(
+        "dlightrag.engine.agent.run.resources.registry.fetch_public_http", forbidden
+    )
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
     async with ResourceRegistry(resource_secret=b"cancelled-url") as restored:
-        snapshots = await executor(pg)._restore_registry_fetches(
-            restored, owner_id=OWNER, run_id=session.run_id
+        snapshots = await restore_registry_fetches(
+            *ports(pg), restored, owner_id=OWNER, run_id=session.run_id
         )
         assert snapshots[resource] == data
         assert await restored.materialize(resource) == data

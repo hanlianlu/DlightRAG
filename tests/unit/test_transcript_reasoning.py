@@ -14,9 +14,9 @@ from typing import Any
 import pytest
 
 from dlightrag.adapters.postgres.runtime.run_store import _transcript_message
-from dlightrag.application.answer_runs.service import (
+from dlightrag.application.answer.service.transcript import (
     PUBLIC_REASONING_MAX_CHARS,
-    _public_transcript_message,
+    public_transcript_message,
 )
 from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER, ProtectedTextIndex
 from tests.unit.test_answer_service import (
@@ -108,7 +108,7 @@ def test_the_store_keeps_protected_text_in_reasoning_unmasked() -> None:
 
 @pytest.mark.parametrize("include_reasoning", [False, True], ids=["default", "activity"])
 def test_the_default_projection_states_no_reasoning(include_reasoning: bool) -> None:
-    projected = _public_transcript_message(
+    projected = public_transcript_message(
         _stored_assistant(),
         protected_skill_documents=frozenset(),
         include_reasoning=include_reasoning,
@@ -126,7 +126,7 @@ async def test_the_activity_page_states_masked_reasoning() -> None:
     store.transcript_rows = (_stored_assistant(f"I read the document: {_PROTECTED_PARAGRAPH}"),)
     service = _service(store=store, protected_text=_protected_index().mask)
 
-    page = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert page is not None
     (message,) = page.messages
@@ -141,7 +141,7 @@ async def test_the_activity_page_bounds_reasoning_without_marking_the_cut() -> N
     store.transcript_rows = (_stored_assistant(reasoning),)
     service = _service(store=store, protected_text=ProtectedTextIndex.empty().mask)
 
-    page = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert page is not None
     (message,) = page.messages
@@ -158,7 +158,7 @@ async def test_the_activity_page_states_no_reasoning_key_when_there_is_none(
     store.transcript_rows = (_stored_assistant(reasoning),)
     service = _service(store=store, protected_text=ProtectedTextIndex.empty().mask)
 
-    page = await service.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert page is not None
     (message,) = page.messages
@@ -172,7 +172,7 @@ async def test_the_transcript_tail_states_no_reasoning() -> None:
     store.transcript_rows = (_stored_assistant(),)
     service = _service(store=store, protected_text=ProtectedTextIndex.empty().mask)
 
-    tail = await service.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
+    tail = await service.observation.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert tail is not None
     (message,) = tail.messages
@@ -200,7 +200,7 @@ async def test_the_transcript_tail_states_no_reasoning_from_a_fallback_history()
     )
     service = _service(store=store, protected_text=ProtectedTextIndex.empty().mask)
 
-    tail = await service.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
+    tail = await service.observation.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
 
     assert tail is not None
     assert all("reasoning" not in message for message in tail.messages)
@@ -217,7 +217,7 @@ async def test_the_child_observation_states_no_reasoning() -> None:
     store.transcript_rows = (_stored_assistant(),)
     service = _service(store=store, protected_text=ProtectedTextIndex.empty().mask)
 
-    observation = await service.observe_child(
+    observation = await service.observation.child(
         owner_id=_OWNER, run_id="run-1", child_session_id="child-1"
     )
 
@@ -232,7 +232,9 @@ async def test_transcript_search_hits_state_no_reasoning() -> None:
     store.transcript_rows = ({**_stored_assistant(), "content": "Checked the filings."},)
     service = _service(store=store, protected_text=ProtectedTextIndex.empty().mask)
 
-    answer = await service.search_run_traces(owner_id=_OWNER, run_id="run-1", query="filings")
+    answer = await service.observation.search_traces(
+        owner_id=_OWNER, run_id="run-1", query="filings"
+    )
 
     assert answer is not None
     _, hits, _, _ = answer

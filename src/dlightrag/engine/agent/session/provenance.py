@@ -67,7 +67,7 @@ def _digests(
 def prompt_digests(
     messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] = ()
 ) -> PromptDigests:
-    """Digest a request that has no Request Snapshot, such as a Fast answer or a compaction."""
+    """Digest a request that has no Request Snapshot, such as a compaction's."""
     return _digests(canonical_json(list(messages)), canonical_json(list(tools)), messages)
 
 
@@ -82,10 +82,12 @@ def call_payload(
     role: str,
     prompt: PromptDigests,
     plan_digest: str | None = None,
+    answer_shape: str | None = None,
 ) -> dict[str, Any] | None:
     """The `call` object of one step, or None when no wrapper stated how it was made.
 
-    ``plan_digest`` names the immutable Plan a Research step ran under; a Fast answer has none.
+    ``plan_digest`` names the immutable Plan the step ran under, and ``answer_shape`` the shape
+    that Plan gives its Answer, so a reader of one entry can tell a Fast answer from an Agent turn.
     """
     if call is None:
         return None
@@ -94,6 +96,8 @@ def call_payload(
     payload["prompt"] = prompt.as_json()
     if plan_digest is not None:
         payload["plan_digest"] = plan_digest
+    if answer_shape is not None:
+        payload["answer_shape"] = answer_shape
     return payload
 
 
@@ -105,10 +109,16 @@ class PendingCall:
     prompt: PromptDigests
     holder: dict[str, Any] = field(default_factory=dict)
 
-    def payload(self, *, role: str, plan_digest: str | None = None) -> dict[str, Any] | None:
+    def payload(
+        self, *, role: str, plan_digest: str | None = None, answer_shape: str | None = None
+    ) -> dict[str, Any] | None:
         """The step's `call` once the attempt has ended, or None if the wrapper stated none."""
         return call_payload(
-            self.holder.get("call"), role=role, prompt=self.prompt, plan_digest=plan_digest
+            self.holder.get("call"),
+            role=role,
+            prompt=self.prompt,
+            plan_digest=plan_digest,
+            answer_shape=answer_shape,
         )
 
 

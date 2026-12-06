@@ -16,12 +16,12 @@ from dlightrag.application.connections.models import (
 )
 from dlightrag.application.connections.policy import ConnectionPolicy
 from dlightrag.application.connections.service import Connections
-from dlightrag.engine.agent.tools.contracts import ToolResult, declaration_tokens
-from dlightrag.engine.ai.messages import ToolDefinition
-from dlightrag.engine.answer.execution.connection_binding import (
+from dlightrag.engine.agent.run.bindings import (
     ResearchToolClaim,
     RunConnectionBinding,
 )
+from dlightrag.engine.agent.tools.contracts import ToolResult, declaration_tokens
+from dlightrag.engine.ai.messages import ToolDefinition
 from dlightrag.engine.credential_cipher import CredentialCipher
 from tests.support.tool_helpers import tool_runtime
 
@@ -260,7 +260,7 @@ async def test_whitespace_and_long_prefix_labels_never_share_a_token() -> None:
 
 
 def test_the_wire_refuses_two_connections_that_would_share_a_token() -> None:
-    from dlightrag.engine.answer.execution.connection_binding import (
+    from dlightrag.engine.agent.run.bindings import (
         ConnectionSurface,
         decode_connection_surface,
     )

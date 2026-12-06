@@ -266,7 +266,7 @@ through the secret masker below.
   masked log line followable (the basename is what a reader follows) while the
   digest is the correlation handle for a file whose name is not distinctive. The
   rule reads the key *and* the value, so it fires for any path-shaped name the
-  application logs (`search_toolchain.fd.path`, `cwd`, `workspace_directory`) while
+  application logs (`cwd`, `workspace_directory`) while
   an endpoint path such as `/v1/chat/completions`, a container path such as
   `/app/.venv/…`, and a sentence that merely mentions `/Users/` stay exportable.
 - **Exportable** is structural metadata — identifiers, counts, model and

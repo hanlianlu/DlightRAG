@@ -5,30 +5,30 @@ Only failures that cross a typed dependency boundary, or a small set of known
 client-library transport/status surfaces, are retryable.  Configuration,
 authentication, schema, input, context-capacity, and unknown failures remain
 non-retryable.
+
+Releasing a dependency has one rule of its own, ``defer_cancellation``: a cancellation does not cut
+the cleanup of what remains.
 """
 
 from __future__ import annotations
 
+import asyncio
 import ssl
-import sys
 from collections.abc import Mapping
 from types import ModuleType
 from typing import Any, Literal
 
 import httpx
+import httpx2
 
 # The OpenAI and Anthropic SDKs ship their own httpx fork. They wrap a failed
 # request, but an error while reading a streamed response reaches the caller as
 # the fork's own transport exception.
-_HTTP_CLIENTS: list[ModuleType] = [httpx]
-try:
-    import httpx2
-except ImportError:  # pragma: no cover - installed with the provider SDKs
-    pass
-else:
-    _HTTP_CLIENTS.append(httpx2)
+_HTTP_CLIENTS: tuple[ModuleType, ...] = (httpx, httpx2)
 
-type DependencyComponent = Literal["corpus_storage", "parser", "providers", "agent_workspace"]
+type DependencyComponent = Literal[
+    "corpus_storage", "parser", "providers", "agent_workspace", "agent_sandbox", "database"
+]
 
 
 class TransientDependencyError(RuntimeError):
@@ -70,6 +70,8 @@ _COMPONENT_NAMES: dict[DependencyComponent, str] = {
     "parser": "The document parser",
     "providers": "The model provider",
     "agent_workspace": "The Agent Workspace",
+    "agent_sandbox": "The Agent sandbox service",
+    "database": "The operational database",
 }
 
 
@@ -187,17 +189,22 @@ def classify_transient_dependency(
     context while retaining the original client exception.  Non-retryable
     markers win across the chain so an authentication or deterministic request
     rejection can never become retryable merely because a wrapper is present.
+
+    A typed boundary (:class:`TransientDependencyError`) has stated its own verdict: its message
+    is not scanned for words that mean refusal, and only what it names as its cause, not whatever
+    was being handled when it was raised, joins the chain behind it.
     """
 
     chain = tuple(_exception_chain(exc))
-    if any(_is_non_retryable(item) for item in chain):
+    if any(
+        _is_non_retryable(item, text=not isinstance(item, TransientDependencyError))
+        for item in chain
+    ):
         return None
     # A client transport or provider connection failure caused by a
     # misconfigured endpoint is not an outage. Typed boundaries decide for
     # themselves, so a wrapper such as CorpusUnavailableError still defers.
     misconfigured = any(_is_misconfigured_endpoint(item) for item in chain)
-    if not misconfigured and _is_transient_aiohttp_failure(exc):
-        return component_hint or "providers"
     for item in chain:
         if isinstance(item, TransientDependencyError):
             return item.component
@@ -252,7 +259,7 @@ def is_transient_request_failure(exc: BaseException, *, text_vetoes: bool = True
         for item in chain
     ):
         return False
-    return _is_transient_aiohttp_failure(exc) or any(
+    return any(
         isinstance(item, _TRANSIENT_HTTPX_ERRORS) or _status_code(item) in _RETRYABLE_STATUS_CODES
         for item in chain
     )
@@ -312,6 +319,8 @@ def dependency_component_from_checkpoint(
         ("parser", "parser_unavailable_attempt"),
         ("providers", "providers_unavailable_attempt"),
         ("agent_workspace", "agent_workspace_unavailable_attempt"),
+        ("agent_sandbox", "agent_sandbox_unavailable_attempt"),
+        ("database", "database_unavailable_attempt"),
     ):
         if key in checkpoint:
             return component  # type: ignore[return-value]
@@ -324,7 +333,9 @@ def _exception_chain(exc: BaseException):
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         yield current
-        current = current.__cause__ or current.__context__
+        current = current.__cause__ or (
+            None if isinstance(current, TransientDependencyError) else current.__context__
+        )
 
 
 def _is_non_retryable(exc: BaseException, *, text: bool = True) -> bool:
@@ -361,39 +372,6 @@ def _is_misconfigured_endpoint(exc: BaseException) -> bool:
     )
 
 
-def _is_transient_aiohttp_failure(exc: BaseException) -> bool:
-    """Whether aiohttp itself raised a broken connection, response, or proxy 5xx.
-
-    google-genai sends its async requests through aiohttp and raises aiohttp's
-    errors unwrapped. Libraries that wrap them (aiobotocore for S3, azure-core
-    for Azure Blob) own their failures, so an aiohttp error counts only when it
-    is the exception raised. aiohttp is looked up, not imported: if it was never
-    imported, no aiohttp error can be in the chain.
-    """
-
-    aiohttp: Any = sys.modules.get("aiohttp")
-    parser_errors: Any = sys.modules.get("aiohttp.http_exceptions")
-    if aiohttp is None or parser_errors is None:
-        return False
-    if isinstance(
-        exc,
-        aiohttp.ClientOSError  # every connector failure: refused, reset, DNS, proxy, TLS
-        | aiohttp.ClientConnectionResetError
-        | aiohttp.ServerDisconnectedError
-        | aiohttp.ServerTimeoutError,
-    ):
-        return True
-    if isinstance(exc, aiohttp.ClientPayloadError):
-        # A body the peer cut short, not one the client could not decode.
-        return any(
-            isinstance(item, parser_errors.ContentLengthError | parser_errors.TransferEncodingError)
-            for item in _exception_chain(exc)
-        )
-    if isinstance(exc, aiohttp.ClientResponseError):  # includes a proxy refusing CONNECT
-        return _status_code(exc) in _RETRYABLE_STATUS_CODES
-    return False
-
-
 def _anthropic_error_type(exc: BaseException) -> str | None:
     body = getattr(exc, "body", None)
     error = body.get("error") if isinstance(body, Mapping) else None
@@ -402,13 +380,6 @@ def _anthropic_error_type(exc: BaseException) -> str | None:
 
 
 def _status_code(exc: BaseException) -> int | None:
-    aiohttp: Any = sys.modules.get("aiohttp")
-    parser_errors: Any = sys.modules.get("aiohttp.http_exceptions")
-    if parser_errors is not None and isinstance(exc, parser_errors.HttpProcessingError):
-        return None  # an HTTP parser error code (400 for a truncated body), not a status
-    if aiohttp is not None and isinstance(exc, aiohttp.ClientResponseError):
-        status = getattr(exc, "status", None)  # .code is a deprecated alias
-        return status if isinstance(status, int) and not isinstance(status, bool) else None
     for value in (
         getattr(exc, "status_code", None),
         getattr(exc, "code", None),
@@ -422,6 +393,18 @@ def _status_code(exc: BaseException) -> int | None:
     return None
 
 
+def defer_cancellation(
+    first: asyncio.CancelledError | None,
+    current: asyncio.CancelledError,
+) -> asyncio.CancelledError:
+    """Record cancellation while allowing the remaining cleanup to run."""
+    task = asyncio.current_task()
+    if task is not None:
+        while task.cancelling():
+            task.uncancel()
+    return first if first is not None else current
+
+
 __all__ = [
     "MAX_DEPENDENCY_DEFERRALS",
     "DependencyComponent",
@@ -430,6 +413,7 @@ __all__ = [
     "ProviderUnavailableError",
     "TransientDependencyError",
     "classify_transient_dependency",
+    "defer_cancellation",
     "dependency_component_from_checkpoint",
     "is_transient_request_failure",
     "next_dependency_retry",

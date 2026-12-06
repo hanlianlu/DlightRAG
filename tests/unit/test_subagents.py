@@ -4,29 +4,16 @@
 import asyncio
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
-)
-from dlightrag.engine.agent.session.fold import PriorTurns, WorkingContextProjection
-from dlightrag.engine.agent.session.ids import EntryId, IntentId, OperationId, SessionId
-from dlightrag.engine.ai.messages import AssistantTurn
-from dlightrag.engine.ai.scheduler import ModelScheduler, model_call_scope
-from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
-from dlightrag.engine.answer.evidence import EvidenceLedger
-from dlightrag.engine.answer.orchestration.orchestrator import AnswerOrchestrator
-from dlightrag.engine.answer.research.runtime import (
-    FetchedResourceBuffer,
-    run_child_session,
-)
-from dlightrag.engine.answer.synthesizer import AnswerSynthesizer
-from dlightrag.engine.answer.tools.composition import compose_research_tools
-from dlightrag.engine.answer.tools.subagents import (
+from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.engine.agent.run.children.runner import run_child_session
+from dlightrag.engine.agent.run.children.subagents import (
     AskParentInput,
     ChildContextSnapshot,
     ChildControlInput,
@@ -36,13 +23,32 @@ from dlightrag.engine.answer.tools.subagents import (
     SubagentHost,
     child_guidance_tools,
     child_session_id,
-    subagent_declarations,
-    subagent_tools,
 )
+from dlightrag.engine.agent.run.composer import child_forbidden_tools
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer
+from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
+from dlightrag.engine.agent.session.fold import PriorTurns, WorkingContextProjection
+from dlightrag.engine.agent.session.ids import EntryId, IntentId, OperationId, SessionId
+from dlightrag.engine.ai.messages import AssistantTurn
+from dlightrag.engine.ai.scheduler import ModelScheduler, model_call_scope
+from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
+from dlightrag.engine.evidence.ledger import EvidenceLedger
 from dlightrag.engine.runtime.coordinator import LeaseLostError, RunCancellationObserved
+from tests.support.evidence import add_rows
 from tests.support.in_memory_session_repository import InMemoryAgentSessionRepository
+from tests.support.modules import (
+    PORTLESS_MODULES,
+    RESEARCH_ACCEPTED,
+    composed_tools,
+    corpus_hosts,
+    registry_of,
+    run_services,
+    subagent_declarations_of,
+    subagent_tools_of,
+)
 from tests.support.tool_helpers import tool_runtime
-from tests.unit.conftest import answer_image_policy, answer_model_profile
+from tests.support.tool_shapes import EVERYTHING
+from tests.unit.conftest import answer_model_profile
 
 
 def _spawn_input(objective: str) -> SpawnAgentInput:
@@ -375,7 +381,7 @@ async def test_wait_subagent_wakes_on_pending_question_without_settling(asker: s
         list_guidance=list_guidance,
         context_snapshot=_context_snapshot(parent_id),
     )
-    tools = {tool.name: tool for tool in subagent_tools(host=host)}
+    tools = {tool.name: tool for tool in subagent_tools_of(host)}
     spawned = await tools["spawn_agent"].execute(
         _spawn_input("investigate"),
         tool_runtime(call_id="wait-wake", tool_name="spawn_agent"),
@@ -418,7 +424,7 @@ async def test_continue_subagent_cannot_reauthorize_cancelled_children() -> None
         owner_id="owner",
         continue_child=continue_child,
     )
-    tool = next(item for item in subagent_tools(host=host) if item.name == "continue_subagent")
+    tool = next(item for item in subagent_tools_of(host) if item.name == "continue_subagent")
     result = await tool.execute(
         tool.input_model(child_session_id=SessionId.new().value, content="retry cancelled work"),
         tool_runtime(tool_name="continue_subagent"),
@@ -430,18 +436,12 @@ async def test_continue_subagent_cannot_reauthorize_cancelled_children() -> None
 
 
 def test_subagent_cancel_is_never_replayed_without_durable_reconciliation() -> None:
-    tools = {tool.name: tool for tool in subagent_tools(host=SubagentHost())}
+    tools = {tool.name: tool for tool in subagent_tools_of(SubagentHost())}
     assert tools["cancel_subagent"].replay_policy == "never"
 
 
 def test_child_outcome_durable_payload_round_trips_evidence_state() -> None:
-    evidence_state = {
-        "contexts": {
-            "chunks": [{"chunk_id": "c1", "content": "finding"}],
-            "entities": [],
-            "relationships": [],
-        }
-    }
+    evidence_state = _child_evidence_state("finding")
     outcome = ChildOutcome(
         status="succeeded",
         summary="finding",
@@ -462,13 +462,7 @@ async def test_notification_identity_tracks_child_operation_not_only_session() -
     parent_id = SessionId.new()
     child_id = SessionId.new().value
     parent_intent_id = IntentId.new().value
-    evidence_state = {
-        "contexts": {
-            "chunks": [{"chunk_id": "e1", "content": "finding"}],
-            "entities": [],
-            "relationships": [],
-        }
-    }
+    evidence_state = _child_evidence_state("finding", chunk_id="e1")
     operation = {"id": "operation-1"}
 
     async def list_children(**_kwargs: Any) -> tuple[dict[str, Any], ...]:
@@ -506,7 +500,7 @@ async def test_notification_identity_tracks_child_operation_not_only_session() -
 
     assert first and not replay and continued
     assert first[0][0] != continued[0][0]
-    assert len(ledger.contexts["chunks"]) == 1
+    assert len(ledger.passages) == 1
 
 
 async def test_a_result_the_parent_has_read_is_not_sent_to_it_again() -> None:
@@ -540,7 +534,7 @@ async def test_a_result_the_parent_has_read_is_not_sent_to_it_again() -> None:
         list_children=list_children,
         load_child=load_child,
     )
-    status = subagent_tools(host=host)[1]
+    status = subagent_tools_of(host)[1]
 
     async def pending() -> str:
         notifications = await host.completed_dispatch_notifications(seen=set())
@@ -596,7 +590,7 @@ async def test_a_notified_result_is_not_sent_again_when_a_sibling_continues() ->
         list_children=list_children,
         load_child=load_child,
     )
-    status = subagent_tools(host=host)[1]
+    status = subagent_tools_of(host)[1]
     seen: set[str] = set()
 
     ((notification_id, content),) = await host.completed_dispatch_notifications(seen=seen)
@@ -683,7 +677,7 @@ class _Fleet:
             context_snapshot=_context_snapshot(self.parent_id),
             merge_evidence=self.merge_evidence,
         )
-        self.tools = {tool.name: tool for tool in subagent_tools(host=self.host)}
+        self.tools = {tool.name: tool for tool in subagent_tools_of(self.host)}
 
     async def restart(self) -> None:
         """A new process over the same roster, its running children rebuilt from their rows."""
@@ -865,28 +859,9 @@ async def test_a_restarted_host_does_not_take_an_accepted_each_notification_agai
 
 
 def test_parent_tools_include_spawn_and_child_omits_it() -> None:
-    host = SubagentHost()
-    parent = compose_research_tools(
-        evidence=EvidenceLedger(),
-        trace={},
-        retrieve_knowledge_base=_retrieve,  # type: ignore[arg-type]
-        search_web=None,
-        injected_tools=[],
-        register_web_source=None,
-        subagent_host=host,
-        search_toolchain=SearchToolchain(),
-    )
-    child = compose_research_tools(
-        evidence=EvidenceLedger(),
-        trace={},
-        retrieve_knowledge_base=_retrieve,  # type: ignore[arg-type]
-        search_web=None,
-        injected_tools=[],
-        register_web_source=None,
-        subagent_host=host,
-        child=True,
-        search_toolchain=SearchToolchain(),
-    )
+    run = run_services(hosts=corpus_hosts(_retrieve), subagent_host=SubagentHost())
+    parent = composed_tools(run)
+    child = composed_tools(run, child=True)
     controls = {
         "subagent_status",
         "wait_subagent",
@@ -929,7 +904,7 @@ async def test_spawn_many_runs_children_in_parallel() -> None:
         run_child=run_child,
         context_snapshot=_context_snapshot(parent_id),
     )
-    result = await subagent_tools(host=host)[0].execute(
+    result = await subagent_tools_of(host)[0].execute(
         SpawnAgentInput(
             children=(
                 ChildRequest(objective="one"),
@@ -985,7 +960,7 @@ async def test_async_spawn_persists_full_envelope_before_returning_handles(
         run_child=run_child,
         context_snapshot=_context_snapshot(parent_id),
     )
-    spawn = subagent_tools(host=host)[0]
+    spawn = subagent_tools_of(host)[0]
     result = await spawn.execute(
         SpawnAgentInput(
             children=(ChildRequest(objective="investigate"), ChildRequest(objective="compare")),
@@ -1008,7 +983,7 @@ async def test_async_spawn_persists_full_envelope_before_returning_handles(
     assert [call["host_state"] for call in persisted] == [host_state, host_state]
 
     release.set()
-    waited = await subagent_tools(host=host)[2].execute(
+    waited = await subagent_tools_of(host)[2].execute(
         ChildControlInput(child_session_id=child_id),
         tool_runtime(tool_name="wait_subagent"),
     )
@@ -1104,7 +1079,7 @@ async def test_async_child_exception_terminalizes_without_failing_sibling() -> N
         run_child=run_child,
         context_snapshot=_context_snapshot(parent_id),
     )
-    result = await subagent_tools(host=host)[0].execute(
+    result = await subagent_tools_of(host)[0].execute(
         SpawnAgentInput(
             children=(ChildRequest(objective="fails"), ChildRequest(objective="survives"))
         ),
@@ -1143,7 +1118,7 @@ async def test_process_detach_does_not_terminalize_child_as_cancelled() -> None:
         run_child=run_child,
         context_snapshot=_context_snapshot(parent_id),
     )
-    await subagent_tools(host=host)[0].execute(
+    await subagent_tools_of(host)[0].execute(
         _spawn_input("survive restart"),
         tool_runtime(call_id="detach", tool_name="spawn_agent"),
     )
@@ -1155,7 +1130,7 @@ async def test_process_detach_does_not_terminalize_child_as_cancelled() -> None:
 
 
 def test_child_contracts_keep_what_recovery_compares() -> None:
-    tools = {tool.name: tool for tool in subagent_tools(host=SubagentHost())}
+    tools = {tool.name: tool for tool in subagent_tools_of(SubagentHost())}
 
     assert set(tools) == {
         "spawn_agent",
@@ -1175,16 +1150,15 @@ def test_child_contracts_keep_what_recovery_compares() -> None:
     )
 
 
-def test_spawn_agent_names_the_authority_a_child_never_holds() -> None:
-    from dlightrag.engine.answer.tools.composition import CHILD_FORBIDDEN_TOOLS
-
-    declarations = subagent_declarations()
+def test_spawn_agent_names_the_authority_a_child_never_holds(tmp_path: Path) -> None:
+    forbidden = child_forbidden_tools(registry_of(EVERYTHING, tmp_path))
+    declarations = subagent_declarations_of()
     description = declarations[0].description
     controls = {declaration.name for declaration in declarations}
 
     # The table is the rule; the description says it in words, and the two must agree.
-    assert CHILD_FORBIDDEN_TOOLS - controls
-    for name in CHILD_FORBIDDEN_TOOLS - controls:
+    assert forbidden - controls
+    for name in forbidden - controls:
         assert name in description
 
 
@@ -1199,7 +1173,7 @@ async def test_spawn_checks_parent_cancellation_before_starting_children() -> No
     )
 
     with pytest.raises(asyncio.CancelledError):
-        await subagent_tools(host=host)[0].execute(
+        await subagent_tools_of(host)[0].execute(
             _spawn_input("must not start"), tool_runtime(tool_name="spawn_agent")
         )
 
@@ -1228,7 +1202,7 @@ async def test_spawn_propagates_parent_cancel_and_finishes_persisted_child() -> 
         run_child=run_child,
         context_snapshot=_context_snapshot(parent_id),
     )
-    result = await subagent_tools(host=host)[0].execute(
+    result = await subagent_tools_of(host)[0].execute(
         _spawn_input("cancel in flight"), tool_runtime(tool_name="spawn_agent")
     )
     assert result.details is not None
@@ -1253,7 +1227,7 @@ async def test_cancel_tool_joins_a_known_in_process_child() -> None:
     await started.wait()
     host = SubagentHost(tasks={"child-1": task})
 
-    result = await subagent_tools(host=host)[3].execute(
+    result = await subagent_tools_of(host)[3].execute(
         ChildControlInput(child_session_id="child-1"),
         tool_runtime(tool_name="cancel_subagent"),
     )
@@ -1267,13 +1241,7 @@ async def test_terminal_persisted_spawn_replay_never_reenters_child_execution() 
     persist = AsyncMock()
     finish = AsyncMock()
     run_child = AsyncMock()
-    evidence_state = {
-        "contexts": {
-            "chunks": [{"chunk_id": "c1", "content": "persisted finding"}],
-            "entities": [],
-            "relationships": [],
-        }
-    }
+    evidence_state = _child_evidence_state("persisted finding")
 
     async def load_child(**kwargs: Any) -> dict[str, Any]:
         child_id = kwargs["child_session_id"]
@@ -1306,7 +1274,7 @@ async def test_terminal_persisted_spawn_replay_never_reenters_child_execution() 
         context_snapshot=_context_snapshot(parent_id),
     )
     ledger = _parent_ledger(host)
-    spawn, _status, wait = subagent_tools(host=host)[:3]
+    spawn, _status, wait = subagent_tools_of(host)[:3]
     runtime = tool_runtime(call_id="call-1", tool_name="spawn_agent")
     waits: list[Any] = []
     for _ in range(2):
@@ -1329,8 +1297,9 @@ async def test_terminal_persisted_spawn_replay_never_reenters_child_execution() 
         handles.append(waited.details["children"][0]["evidence_handles"])
     # Adoption is idempotent: the replayed finding enters the parent ledger once,
     # labelled with the call that dispatched it, and both reads cite it identically.
-    (row,) = ledger.contexts["chunks"]
-    assert row["_child_lineage"]["parent_call_id"] == "call-1"
+    (row,) = ledger.passages
+    assert row.provenance.child is not None
+    assert row.provenance.child.parent_call_id == "call-1"
     assert handles[0] == handles[1] == ledger.citation_handles()
     run_child.assert_not_awaited()
     finish.assert_not_awaited()
@@ -1344,13 +1313,7 @@ async def test_every_adoption_path_labels_child_evidence_with_the_dispatching_ca
     child_id = child_session_id(
         run_id="run", parent_session_id=parent_id, parent_intent_id=IntentId.new()
     ).value
-    evidence_state = {
-        "contexts": {
-            "chunks": [{"chunk_id": "c1", "content": "finding"}],
-            "entities": [],
-            "relationships": [],
-        }
-    }
+    evidence_state = _child_evidence_state("finding")
     outcome = ChildOutcome(
         status="succeeded",
         summary="Child finding.",
@@ -1384,7 +1347,7 @@ async def test_every_adoption_path_labels_child_evidence_with_the_dispatching_ca
         assert await host.completed_dispatch_notifications(seen=set())
     else:
         tool = {"status": 1, "wait": 2, "cancel": 3}[path]
-        await subagent_tools(host=host)[tool].execute(
+        await subagent_tools_of(host)[tool].execute(
             ChildControlInput(child_session_id=child_id),
             tool_runtime(call_id="call-control", tool_name=f"{path}_subagent"),
         )
@@ -1421,7 +1384,7 @@ async def test_wait_reports_child_outcome_and_usage() -> None:
         run_child=run_child,
         context_snapshot=_context_snapshot(parent_id),
     )
-    spawn, _status, wait = subagent_tools(host=host)[:3]
+    spawn, _status, wait = subagent_tools_of(host)[:3]
     spawned = await spawn.execute(
         _spawn_input("summarize filings"),
         tool_runtime(call_id="call-9", tool_name="spawn_agent"),
@@ -1475,7 +1438,7 @@ async def test_wait_adopts_child_evidence_into_the_parent() -> None:
         context_snapshot=_context_snapshot(parent_id),
         merge_evidence=adopted,
     )
-    spawn, _status, wait = subagent_tools(host=host)[:3]
+    spawn, _status, wait = subagent_tools_of(host)[:3]
     spawned = await spawn.execute(
         _spawn_input("find source"),
         tool_runtime(call_id="call-adopt", tool_name="spawn_agent"),
@@ -1515,7 +1478,7 @@ async def test_failed_child_is_recorded_failed() -> None:
         run_child=run_child,
         context_snapshot=_context_snapshot(parent_id),
     )
-    spawned = await subagent_tools(host=host)[0].execute(
+    spawned = await subagent_tools_of(host)[0].execute(
         _spawn_input("x"),
         tool_runtime(call_id="call-err", tool_name="spawn_agent"),
     )
@@ -1547,7 +1510,7 @@ async def test_a_child_that_cannot_be_prepared_leaves_none_of_its_siblings_persi
         run_child=AsyncMock(),
         context_snapshot=_context_snapshot(parent_id),
     )
-    spawn = subagent_tools(host=host)[0]
+    spawn = subagent_tools_of(host)[0]
 
     with pytest.raises(ValueError, match="cannot be prepared"):
         await spawn.execute(
@@ -1583,26 +1546,29 @@ def _child_orchestrator(
     *,
     retrieve_func: Any = None,
     subagent_host: SubagentHost | None = None,
-) -> AnswerOrchestrator:
+) -> RunOrchestrator:
     profile = answer_model_profile()
 
     async def retrieve(_query: str) -> Any:
         raise RuntimeError("child should not search in this test")
 
-    return AnswerOrchestrator(
-        synthesizer=AnswerSynthesizer(
-            image_policy=answer_image_policy(),
-            model_profile=profile,
-        ),
-        retrieve_knowledge_base=retrieve_func or retrieve,
-        search_web=None,
+    return RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(retrieve_func or retrieve),
+        context_factory=ContextAssembler,
         model_func=model_func,
         telemetry=NOOP_TELEMETRY,
         model_profile=profile,
         subagent_host=SubagentHost() if subagent_host is None else subagent_host,
-        resolved_mode="research",
-        search_toolchain=SearchToolchain(),
     )
+
+
+def _child_evidence_state(text: str, *, chunk_id: str = "c1") -> dict[str, Any]:
+    """The durable Evidence a Child that read one passage leaves behind."""
+    child = EvidenceLedger()
+    add_rows(child, [{"chunk_id": chunk_id, "content": text}])
+    return child.durable_state()
 
 
 def _parent_ledger(host: SubagentHost) -> EvidenceLedger:
@@ -1758,7 +1724,7 @@ async def test_child_renews_its_lease_while_a_provider_call_is_in_flight(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "dlightrag.engine.answer.research.runtime._CHILD_LEASE_HEARTBEAT_SECONDS", 0.005
+        "dlightrag.engine.agent.run.children.runner._CHILD_LEASE_HEARTBEAT_SECONDS", 0.005
     )
 
     renewed = asyncio.Event()
@@ -2041,7 +2007,7 @@ class _Controls:
             continue_child=self.control,
             reply_guidance=self.control,
         )
-        return next(tool for tool in subagent_tools(host=host) if tool.name == name)
+        return next(tool for tool in subagent_tools_of(host) if tool.name == name)
 
     async def call(self, name: str, target: str) -> Any:
         tool = self.tool(name)
@@ -2106,7 +2072,7 @@ async def test_a_host_without_a_roster_lists_the_children_it_started() -> None:
         outcomes={"child-a": ChildOutcome(status="succeeded", summary="done")},
         parent_call_ids={"child-a": "call", "child-b": "call"},
     )
-    status = next(tool for tool in subagent_tools(host=host) if tool.name == "subagent_status")
+    status = next(tool for tool in subagent_tools_of(host) if tool.name == "subagent_status")
 
     result = await status.execute(
         ChildControlInput(child_session_id="child-x"), tool_runtime(tool_name="subagent_status")

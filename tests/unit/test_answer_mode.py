@@ -3,13 +3,13 @@
 
 import pytest
 
-from dlightrag.engine.answer.client_contracts import AnswerRequestContract
-from dlightrag.engine.answer.errors import (
+from dlightrag.application.answer.client_contracts import AnswerRequestContract
+from dlightrag.application.answer.errors import (
     UnsupportedAnswerModeError,
     UnsupportedResourceCapabilityError,
 )
-from dlightrag.engine.answer.execution.input import AnswerRunRequest
-from dlightrag.engine.answer.mode import (
+from dlightrag.application.answer.execution.input import AnswerRunRequest
+from dlightrag.application.answer.mode import (
     ANSWER_MODES,
     ModeCapability,
     ModeResource,

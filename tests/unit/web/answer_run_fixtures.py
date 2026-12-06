@@ -2,18 +2,21 @@
 """Shared builders for durable Answer run state in Web tests."""
 
 import datetime
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import Any
 from uuid import uuid7
 
-from dlightrag.application.answer_runs.service import (
+from dlightrag.application.answer.records.envelope import accepted_input_envelope
+from dlightrag.application.answer.service import Answers
+from dlightrag.application.answer.service.artifacts import AnswerArtifacts
+from dlightrag.application.answer.service.contracts import (
     AnswerInputArtifact,
     AnswerRequest,
     AnswerRunAcceptor,
-    AnswerService,
     Caller,
     RunResourceDescriptor,
 )
+from dlightrag.application.answer.service.runs import AnswerRuns
 from dlightrag.application.runs import RunStatus, RunView
 from dlightrag.application.web_conversations.models import (
     AnswerTurnCreation,
@@ -21,12 +24,12 @@ from dlightrag.application.web_conversations.models import (
     LinkedTurn,
 )
 from dlightrag.application.web_conversations.service import WebAnswerSubmission
-from dlightrag.engine.answer.runs.envelope import accepted_input_envelope
 from dlightrag.engine.runtime.records import (
     PendingArtifact,
     PreparedRunEnvelope,
     RunAccessScope,
 )
+from tests.support.answers import answers_of
 from tests.support.resource_ids import attachment_ordinal
 
 NOW = datetime.datetime(2026, 8, 12, tzinfo=datetime.UTC)
@@ -35,19 +38,12 @@ TURN_ID = "00000000-0000-0000-0000-000000000010"
 SUBMISSION_ID = "00000000-0000-0000-0000-0000000000aa"
 
 
-class FakeAnswers(AnswerService):
-    """The durable Answer operations one Web conversation depends on."""
+class FakeRuns(AnswerRuns):
+    """Accepting a Run, the one thing a Web conversation asks of ``runs``."""
 
-    def __init__(
-        self,
-        artifacts: dict[tuple[str, int], AnswerInputArtifact] | None = None,
-        external_sources: dict[str, str] | None = None,
-    ) -> None:
-        self.artifacts = dict(artifacts or {})
-        self.external_sources = dict(external_sources or {})
+    def __init__(self) -> None:
         self.prepared: list[AnswerRequest] = []
         self.callers: list[Caller | None] = []
-        self.reads: list[tuple[str, str, int]] = []
 
     async def accept[T](
         self,
@@ -100,14 +96,27 @@ class FakeAnswers(AnswerService):
             references=(),
         )
 
-    async def read_run_resource(
+
+class FakeArtifacts(AnswerArtifacts):
+    """The stored uploads and fetched sources one Web conversation reads back."""
+
+    def __init__(
+        self,
+        stored: dict[tuple[str, int], AnswerInputArtifact] | None,
+        external_sources: dict[str, str] | None,
+    ) -> None:
+        self.stored = dict(stored or {})
+        self.external_sources = dict(external_sources or {})
+        self.reads: list[tuple[str, str, int]] = []
+
+    async def read_resource(
         self, *, owner_id: str, run_id: str, resource_id: str
     ) -> tuple[RunResourceDescriptor, bytes] | None:
         ordinal = attachment_ordinal(resource_id)
         if ordinal is None:
             return None
         self.reads.append((owner_id, run_id, ordinal))
-        stored = self.artifacts.get((run_id, ordinal))
+        stored = self.stored.get((run_id, ordinal))
         if stored is None:
             return None
         descriptor = RunResourceDescriptor(
@@ -121,9 +130,35 @@ class FakeAnswers(AnswerService):
         )
         return descriptor, stored.content
 
-    async def run_external_source_map(self, *, owner_id: str, run_id: str) -> dict[str, str]:
+    async def external_source_map(self, *, owner_id: str, run_id: str) -> dict[str, str]:
         del owner_id, run_id
         return dict(self.external_sources)
+
+
+@dataclass(frozen=True, slots=True)
+class FakeAnswers(Answers):
+    """The durable Answer operations one Web conversation depends on.
+
+    ``runs.prepared`` and ``runs.callers`` record what was accepted and for whom;
+    ``artifacts.reads`` records the uploads read back. The other services fail on use.
+    """
+
+    runs: FakeRuns
+    artifacts: FakeArtifacts
+
+
+def fake_answers(
+    stored: dict[tuple[str, int], AnswerInputArtifact] | None = None,
+    external_sources: dict[str, str] | None = None,
+) -> FakeAnswers:
+    plain = answers_of()
+    return FakeAnswers(
+        runs=FakeRuns(),
+        artifacts=FakeArtifacts(stored, external_sources),
+        control=plain.control,
+        observation=plain.observation,
+        feedback=plain.feedback,
+    )
 
 
 def input_artifact(
@@ -175,7 +210,6 @@ def run_request(**overrides: Any) -> dict[str, Any]:
             }
         ],
         "context_policy_revision": "m1-v1",
-        "model_catalog_revision": "2026-08-14",
         "idempotency_fingerprint": "test-public-request-hash",
         "image_descriptions": [],
         **overrides,

@@ -26,7 +26,6 @@ from dlightrag.engine.runtime.coordinator import (
 from dlightrag.engine.runtime.errors import RunExecutionError
 from dlightrag.engine.runtime.policy import MAX_RECLAIMS_WITHOUT_PROGRESS
 from dlightrag.engine.runtime.records import (
-    AlreadyCommittedTerminal,
     ClaimedRun,
     DeletedRun,
     Failed,
@@ -176,48 +175,6 @@ class _MemoryStore:
             from dlightrag.engine.runtime.records import RunExecutionContext
             from tests.support.in_memory_session_repository import InMemoryAgentSessionRepository
 
-            class _Progress:
-                def __init__(self, store, run_id):
-                    self._store = store
-                    self._run_id = run_id
-
-                async def load_stage(self, stage_intent_id):
-                    return None
-
-                async def settle_stage(self, **kwargs):
-                    from dlightrag.engine.runtime.progress import StageCommit
-
-                    row = self._store.runs[self._run_id]
-                    row["durable_progress_version"] = int(row["durable_progress_version"]) + 1
-                    return StageCommit(
-                        progress_version=int(row["durable_progress_version"]),
-                        stage_intent_id=kwargs["stage_intent_id"],
-                        evidence_count=0,
-                    )
-
-                async def settle_terminal(self, **kwargs):
-                    from dlightrag.engine.runtime.progress import StageTerminalCommit
-
-                    row = self._store.runs[self._run_id]
-                    row["durable_progress_version"] = int(row["durable_progress_version"]) + 1
-                    sequence = self._store._append(
-                        row,
-                        "done",
-                        {"status": "succeeded", "result": dict(kwargs["result"])},
-                    )
-                    row.update(
-                        status="succeeded",
-                        result=dict(kwargs["result"]),
-                        lease_owner=None,
-                        lease_live=False,
-                    )
-                    return StageTerminalCommit(
-                        progress_version=int(row["durable_progress_version"]),
-                        stage_intent_id=kwargs["stage_intent_id"],
-                        status="succeeded",
-                        terminal_event_sequence=sequence,
-                    )
-
             return ClaimedRun(
                 run=self._record(row),
                 execution=RunExecutionContext(
@@ -226,8 +183,7 @@ class _MemoryStore:
                     worker_id=worker_id,
                     lease_owner=worker_id,
                     fencing_epoch=int(row["fencing_epoch"]),
-                    session_repository=InMemoryAgentSessionRepository(),  # type: ignore[arg-type]
-                    progress_store=_Progress(self, str(row["run_id"])),  # type: ignore[arg-type]
+                    session_repository=InMemoryAgentSessionRepository(),
                 ),
             )
         return None
@@ -1509,78 +1465,17 @@ class TestReasoningBatching:
 
 
 class TestDurableProgress:
-    @pytest.mark.parametrize("status", ["succeeded", "cancelled"])
-    async def test_already_committed_terminal_skips_coordinator_finish_and_notifies(
-        self, status: str
-    ) -> None:
-        store = _MemoryStore()
-
-        async def body(session: RunSession) -> RunExecutionOutcome:
-            # Atomic executor terminals own their answer event; handing that
-            # outcome back must still disarm any local token timer.
-            await session.emit_token("superseded by atomic terminal")
-            row = store.runs[session.run_id]
-            terminal = store._finish(
-                row,
-                session.worker_id,
-                session.fencing_epoch,
-                status=status,
-                result={"answer": "atomic"} if status == "succeeded" else None,
-                event_type="done",
-                payload={
-                    "status": status,
-                    **({"result": {"answer": "atomic"}} if status == "succeeded" else {}),
-                },
-            )
-            return AlreadyCommittedTerminal(terminal)
-
-        executor = _Executor(body)
-        coordinator = _coordinator(store, executor, query_worker_concurrency=1)
-        store.add_run("run-a")
-        with coordinator._broker.waiter(_OWNER, "run-a") as notified:
-            await coordinator.start()
-            try:
-                await asyncio.wait_for(notified.wait(), timeout=2)
-                await _settle(lambda: not coordinator._runs)
-            finally:
-                await coordinator.aclose()
-
-        assert store.finish_success_calls == 0
-        assert store.token_append_calls == 0
-        assert executor.sessions[0].lease_lost is False
-        assert store.runs["run-a"]["status"] == status
-        assert [event.event_type for event in store.events["run-a"]] == ["done"]
-        assert not any(
-            task.get_name() == "answer-token-flush:run-a" and not task.done()
-            for task in asyncio.all_tasks()
-        )
-
-    @pytest.mark.parametrize("path", ["coordinator", "executor"])
     @pytest.mark.parametrize("status", ["succeeded", "failed", "cancelled"])
-    async def test_a_committed_success_on_either_path_tells_the_observer(
-        self, path: str, status: str
-    ) -> None:
+    async def test_a_committed_terminal_tells_the_observer(self, status: str) -> None:
         store = _MemoryStore()
         told: list[SettledRun] = []
 
         async def body(session: RunSession) -> RunExecutionOutcome:
-            if path == "coordinator":
-                if status == "succeeded":
-                    return Succeeded({"answer": "done"})
-                if status == "failed":
-                    return Failed("answer_failed", "It failed.")
-                raise RunCancellationObserved()
-            row = store.runs[session.run_id]
-            terminal = store._finish(
-                row,
-                session.worker_id,
-                session.fencing_epoch,
-                status=status,
-                result={"answer": "atomic"} if status == "succeeded" else None,
-                event_type="done",
-                payload={"status": status},
-            )
-            return AlreadyCommittedTerminal(terminal)
+            if status == "succeeded":
+                return Succeeded({"answer": "done"})
+            if status == "failed":
+                return Failed("answer_failed", "It failed.")
+            raise RunCancellationObserved()
 
         coordinator = _coordinator(store, _Executor(body), query_worker_concurrency=1)
         coordinator.observe_settled(told.append)
@@ -1598,7 +1493,7 @@ class TestDurableProgress:
             run_id="run-a",
             run_kind="answer",
             status=status,  # type: ignore[arg-type]
-            error_kind="answer_failed" if status == "failed" and path == "coordinator" else None,
+            error_kind="answer_failed" if status == "failed" else None,
         )
         assert told == [expected]
 

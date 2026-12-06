@@ -103,11 +103,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* A heading takes focus when a page opens; it is no control, so it draws no ring. */
-  .paneTitle:focus {
-    outline: none;
-  }
-
   /* The scroller is also the containing block of what a page positions out of sight (a visually
    * hidden status), so nothing a page draws can escape it and scroll the dialog around it. */
   .paneBody {

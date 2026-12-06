@@ -24,6 +24,15 @@
   "venv": ".venv",
   "pythonVersion": "3.14",
   "typeCheckingMode": "standard",
+  // Evidence is the typed record every source maps to, and the Module contract is what composes
+  // a Run's tools; both are held to strict from the start.
+  "strict": [
+    "src/dlightrag/engine/evidence",
+    "src/dlightrag/engine/agent/run/contract.py",
+    "src/dlightrag/engine/agent/run/composer.py",
+    "src/dlightrag/engine/agent/run/wrappers.py",
+    "src/dlightrag/agent_modules/*/module.py",
+  ],
   "reportIncompatibleMethodOverride": false,
   "executionEnvironments": [
     {

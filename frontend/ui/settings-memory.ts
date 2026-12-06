@@ -228,7 +228,7 @@ class DlSettingsMemory extends LightElement {
     const count = memory.activeCount ?? this.records?.length ?? null;
     const rows = this.records ?? [];
     return html`
-      <section class="${shared.card} ${shared.divided} ${styles.listCard}"
+      <section class="dl-list-card ${styles.listCard}"
                aria-labelledby="memory-list-title">
         <div class=${styles.listHeader}>
           <h4 id="memory-list-title" class=${styles.listTitle} tabindex="-1">${
@@ -238,11 +238,11 @@ class DlSettingsMemory extends LightElement {
         ${rows.length ? html`
           <div class=${styles.listWindow} data-memory-window role="region" tabindex="0"
                aria-labelledby="memory-list-title">
-            <ul class="${shared.list} ${shared.divided}">
+            <ul class="${shared.list} ${styles.divided}" role="list">
               ${repeat(rows, (record) => record.memoryId, (record) => html`
                 <li class=${styles.memory}>
                   <p class=${styles.text}>${record.body}</p>
-                  <span class=${styles.kind}>${memoryKindLabel(record.kind)}</span>
+                  <span class="dl-tag ${styles.kind}">${memoryKindLabel(record.kind)}</span>
                   <dl-icon-button class="${styles.forget} ${shared.iconAction}" name="close" size="sm"
                     aria-label=${msg('Forget this memory', {id: 'settings.memory.forget'})}
                     ?disabled=${this.pending || this.loading}

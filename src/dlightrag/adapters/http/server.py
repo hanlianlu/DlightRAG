@@ -23,7 +23,7 @@ from dlightrag.adapters.http.rest.middleware import (
 )
 from dlightrag.adapters.http.rest.models import ANSWER_REQUEST_PART_MAX_BYTES
 from dlightrag.adapters.http.rest.routes import router
-from dlightrag.engine.answer.client_contracts import MAX_QUERY_IMAGES
+from dlightrag.application.answer.client_contracts import MAX_QUERY_IMAGES
 
 if TYPE_CHECKING:
     from dlightrag.application.config.sections import DlightragConfig

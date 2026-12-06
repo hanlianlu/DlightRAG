@@ -1,15 +1,14 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-/** The dialog a Schedule opens into: what it is, when it runs next or why it does not, what it asks, the
- * actions on it, and its recent runs.
+/** The detail view inside the Scheduled workspace's right pane: what a Schedule is, when it runs next or why it does
+ * not, what it asks, the actions on it, and its recent runs.
  *
- * It follows the Schedule in the store, so a pause, a resume or an edit made from anywhere shows here at
- * once, and it closes when the Schedule is gone. It carries out nothing itself: an action is an intent that
- * the dialogs act on, the same one a row's quick actions raise. A run's Fire history is read here, newest
- * first and a page at a time, because nothing else shows it.
+ * It follows the Schedule in the store, so a pause, a resume or an edit made from anywhere shows here at once. It
+ * carries out nothing itself: an action is an intent that the workspace acts on. A run's Fire history is read here,
+ * newest first and a page at a time, and any in-flight read is cancelled when the selected Schedule changes.
  */
 
 import {msg, str} from '@lit/localize';
-import {html, nothing, type TemplateResult} from 'lit';
+import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import {listScheduleFires, type Schedule, type ScheduleFire} from '../api/schedules.ts';
 import {ApiError} from '../api/wire.ts';
 import {getLocale} from '../i18n/locale.ts';
@@ -21,7 +20,6 @@ import {describeCadence, nextRunText, slotText} from '../lib/schedule-cadence.ts
 import {browserZone} from '../lib/zoned-time.ts';
 import {type AppHandles, productionHandles} from '../stores/app-handles.ts';
 import styles from '../styles/schedule-dialogs.module.css';
-import {modalResult} from './modal.ts';
 import type {ScheduleIntent} from './schedule-section.ts';
 
 /** A prompt longer than this is folded to a few lines until the reader asks for the rest. */
@@ -58,13 +56,13 @@ function fireState(fire: ScheduleFire): {label: string; tone: Tone} {
 export class DlScheduleDetail extends LightElement {
   static properties = {
     handles: {attribute: false},
-    scheduleId: {state: true},
+    scheduleId: {attribute: false},
     expanded: {state: true},
     history: {state: true},
   };
 
   declare handles: AppHandles;
-  /** The Schedule shown, or null while the dialog is closed. */
+  /** The Schedule shown, or null when nothing is selected. */
   declare scheduleId: string | null;
   /** The whole prompt shows, not its first lines. */
   declare expanded: boolean;
@@ -87,45 +85,30 @@ export class DlScheduleDetail extends LightElement {
     super.disconnectedCallback();
   }
 
-  protected override updated(): void {
-    // A Schedule deleted from anywhere takes its dialog with it.
-    if (this.scheduleId !== null && this.handles.schedules.get(this.scheduleId) === null) this.close();
+  protected override willUpdate(changed: PropertyValues<this>): void {
+    if (changed.has('scheduleId')) {
+      this.expanded = false;
+      this.#reads.cancel();
+      this.history = {kind: 'loading'};
+      if (this.scheduleId !== null) void this.#read(null, true);
+    }
   }
 
   get shows(): string | null {
     return this.scheduleId;
   }
 
-  /** Open the dialog on a Schedule; resolves once it has closed and focus is back. */
-  async open(scheduleId: string, trigger: HTMLElement | null): Promise<void> {
-    const signal = this.lifetime;
-    if (signal.aborted || this.scheduleId !== null) return;
-    this.scheduleId = scheduleId;
-    this.expanded = false;
-    void this.#read(null);
-    await this.updateComplete;
-    const dialog = this.querySelector<HTMLDialogElement>('dialog');
-    if (!dialog) return;
-    await modalResult(this, dialog, () => { if (trigger?.isConnected) trigger.focus(); }, signal);
-    this.#reads.cancel();
-    this.scheduleId = null;
-  }
-
-  close(): void {
-    this.querySelector<HTMLDialogElement>('dialog')?.close();
-  }
-
   /** Read the history again, as after a run that has just added its newest line. */
   reload(): void {
-    if (this.scheduleId !== null) void this.#read(null);
+    if (this.scheduleId !== null) void this.#read(null, false);
   }
 
   /** Read one page of the Schedule's Fires: the first page replaces what was read, a later one follows it. */
-  async #read(cursor: string | null): Promise<void> {
+  async #read(cursor: string | null, reset = false): Promise<void> {
     const scheduleId = this.scheduleId;
     if (scheduleId === null) return;
     const before = this.history;
-    if (cursor === null && before.kind !== 'loaded') this.history = {kind: 'loading'};
+    if (reset || (cursor === null && before.kind !== 'loaded')) this.history = {kind: 'loading'};
     const signal = this.#reads.start();
     try {
       const page = await listScheduleFires(scheduleId, cursor, signal);
@@ -141,12 +124,16 @@ export class DlScheduleDetail extends LightElement {
     }
   }
 
-  #ask(intent: ScheduleIntent): void {
-    if (this.scheduleId !== null) raise(this, 'dl-schedule-intent', {intent, scheduleId: this.scheduleId, trigger: null});
+  #ask(intent: ScheduleIntent, trigger?: EventTarget | null): void {
+    if (this.scheduleId === null) return;
+    raise(this, 'dl-schedule-intent', {
+      intent,
+      scheduleId: this.scheduleId,
+      trigger: trigger instanceof HTMLElement ? trigger : null,
+    });
   }
 
   #open(conversationId: string): void {
-    this.close();
     raise(this, 'dl-conversation-select', {conversationId});
   }
 
@@ -177,9 +164,9 @@ export class DlScheduleDetail extends LightElement {
     const long = schedule.prompt.length > FOLDED_PROMPT_CHARS || schedule.prompt.split('\n').length > FOLDED_PROMPT_LINES;
     return html`
       <section class=${styles.section}>
-        <h3 class=${styles.caption}>${schedule.goalMaxRounds !== null
+        <h4 class="dl-field-label">${schedule.goalMaxRounds !== null
           ? msg('Goal objective', {id: 'schedules.objective'})
-          : msg('Prompt', {id: 'schedules.prompt'})}</h3>
+          : msg('Prompt', {id: 'schedules.prompt'})}</h4>
         <p class="${styles.promptText} ${long && !this.expanded ? styles.folded : ''}" data-prompt>${schedule.prompt}</p>
         ${long ? html`
           <button type="button" class="dl-text-action dl-text-action--disclosure" data-expand
@@ -196,15 +183,17 @@ export class DlScheduleDetail extends LightElement {
     return html`
       <div class=${styles.buttons}>
         ${done ? nothing : html`
-          <button type="button" class="dl-btn" data-action="run" ?disabled=${pending} @click=${() => { this.#ask('run'); }}>${
-            msg('Run now', {id: 'scheduleSection.run'})}</button>
+          <button type="button" class="dl-btn" data-action="run" ?disabled=${pending}
+            @click=${(event: Event) => { this.#ask('run', event.currentTarget); }}>${
+              msg('Run now', {id: 'scheduleSection.run'})}</button>
           <button type="button" class="dl-btn" data-action=${paused ? 'resume' : 'pause'} ?disabled=${pending}
-            @click=${() => { this.#ask(paused ? 'resume' : 'pause'); }}>${
+            @click=${(event: Event) => { this.#ask(paused ? 'resume' : 'pause', event.currentTarget); }}>${
               paused ? msg('Resume', {id: 'scheduleSection.resume'}) : msg('Pause', {id: 'scheduleSection.pause'})}</button>
-          <button type="button" class="dl-btn" data-action="edit" ?disabled=${pending} @click=${() => { this.#ask('edit'); }}>${
-            msg('Edit', {id: 'scheduleSection.edit'})}</button>`}
+          <button type="button" class="dl-btn" data-action="edit" ?disabled=${pending}
+            @click=${(event: Event) => { this.#ask('edit', event.currentTarget); }}>${
+              msg('Edit', {id: 'scheduleSection.edit'})}</button>`}
         <button type="button" class="dl-btn dl-btn-danger-text" data-action="delete" ?disabled=${pending}
-          @click=${() => { this.#ask('delete'); }}>${msg('Delete', {id: 'scheduleSection.delete'})}</button>
+          @click=${(event: Event) => { this.#ask('delete', event.currentTarget); }}>${msg('Delete', {id: 'scheduleSection.delete'})}</button>
       </div>`;
   }
 
@@ -219,7 +208,7 @@ export class DlScheduleDetail extends LightElement {
     if (history.kind === 'failed') {
       return html`
         <p class="dl-note" role="alert">${msg('Could not load the history.', {id: 'schedules.historyFailed'})}
-          <button type="button" class="dl-text-action" @click=${() => { void this.#read(null); }}>${msg('Retry', {id: 'scheduleSection.retry'})}</button></p>`;
+          <button type="button" class="dl-text-action" @click=${() => { void this.#read(null, true); }}>${msg('Retry', {id: 'scheduleSection.retry'})}</button></p>`;
     }
     if (history.kind === 'loading') {
       return html`<p class="dl-note" role="status">${msg('Loading history…', {id: 'schedules.historyLoading'})}</p>`;
@@ -227,7 +216,7 @@ export class DlScheduleDetail extends LightElement {
     if (history.items.length === 0) return html`<p class="dl-note">${msg('It has not run yet.', {id: 'scheduleDetail.noRuns'})}</p>`;
     const locale = getLocale();
     return html`
-      <ul class=${styles.fires} data-fires>
+      <ul class=${styles.fires} role="list" data-fires>
         ${history.items.map((fire) => {
           const state = fireState(fire);
           return html`
@@ -244,31 +233,24 @@ export class DlScheduleDetail extends LightElement {
           @click=${() => { void this.#read(history.nextCursor); }}>${msg('Show older', {id: 'schedules.older'})}</button>`}`;
   }
 
-  protected override render(): TemplateResult {
+  protected override render(): TemplateResult | typeof nothing {
     const schedule = this.scheduleId === null ? null : this.handles.schedules.get(this.scheduleId);
+    if (schedule === null) return nothing;
     return html`
-      <dialog class="confirm-dialog ${styles.dialog}" aria-labelledby="schedule-detail-title">
-        ${schedule === null ? nothing : html`
-          <div class=${styles.frame} data-detail=${schedule.scheduleId}>
-            <h2 id="schedule-detail-title" class=${styles.title}>${schedule.name}</h2>
-            <div class=${styles.body}>
-              <div class=${styles.lead}>
-                <p class=${styles.cadence} data-cadence>${describeCadence(schedule, getLocale())} · ${schedule.zone}</p>
-                ${this.#when(schedule)}
-                ${schedule.changedBy === 'agent' ? html`<p class="dl-note" data-changed-by>${msg('Last changed by the Agent.', {id: 'scheduleDetail.changedByAgent'})}</p>` : nothing}
-              </div>
-              ${this.#prompt(schedule)}
-              ${this.#actions(schedule)}
-              <section class=${styles.section}>
-                <h3 class=${styles.caption}>${msg('Recent runs', {id: 'scheduleDetail.recent'})}</h3>
-                ${this.#fires()}
-              </section>
-            </div>
-            <div class="dl-dialog-actions ${styles.actions}">
-              <button type="button" @click=${() => { this.close(); }}>${msg('Close', {id: 'scheduleDetail.close'})}</button>
-            </div>
-          </div>`}
-      </dialog>`;
+      <div class=${styles.detail} data-detail=${schedule.scheduleId}>
+        <div class=${styles.lead}>
+          <p class=${styles.cadence} data-cadence>${describeCadence(schedule, getLocale())} · ${schedule.zone}</p>
+          ${this.#when(schedule)}
+          ${schedule.changedBy === 'agent' ? html`<p class="dl-note" data-changed-by>${msg('Last changed by the Agent.', {id: 'scheduleDetail.changedByAgent'})}</p>` : nothing}
+          ${schedule.changedBy === 'system' ? html`<p class="dl-note" data-changed-by>${msg('Started by the deployment.', {id: 'scheduleDetail.changedBySystem'})}</p>` : nothing}
+        </div>
+        ${this.#prompt(schedule)}
+        ${this.#actions(schedule)}
+        <section class=${styles.section}>
+          <h4 class="dl-field-label">${msg('Recent runs', {id: 'scheduleDetail.recent'})}</h4>
+          ${this.#fires()}
+        </section>
+      </div>`;
   }
 }
 

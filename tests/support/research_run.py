@@ -4,8 +4,7 @@
 ``research_rig`` makes the collaborators an executor needs for a Run to reach its model, and the
 model records the tools it is offered and ends the Run, so what a test observes is what a provider
 would have been sent. An executor that composed other tools than the Run was accepted with is
-refused before the model is reached, as in production, and so is one whose model fingerprints are
-not the ones the Run was accepted with; ``failure`` says which way a Run ended.
+refused before the model is reached, as in production; ``failure`` says which way a Run ended.
 """
 
 from __future__ import annotations
@@ -19,14 +18,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from dlightrag.application.answer.capabilities import RequestModelContext
+from dlightrag.application.answer.execution.executor import AnswerExecutor
+from dlightrag.application.answer.fast.composer import FastComposer
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.ai.capacity import ModelProfile
-from dlightrag.engine.ai.settings import ModelSettings
-from dlightrag.engine.answer.capabilities import RequestModelContext
-from dlightrag.engine.answer.execution.executor import AnswerExecutor
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
+from dlightrag.engine.rag.retrieval.results import RetrievalResult
 from dlightrag.engine.runtime.coordinator import RunSession
 from dlightrag.engine.runtime.errors import RunExecutionError
-from dlightrag.engine.runtime.progress import StageCommit
+from tests.support.answer_driver import answer_image_policy
 from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 from tests.support.workspace_store import InMemoryWorkspaceStore
 
@@ -72,16 +72,8 @@ class ResearchRig:
             "reset_output",
         ):
             setattr(session, method, AsyncMock())
-        progress = MagicMock()
-        progress.load_stage = AsyncMock(return_value=None)
-        progress.settle_stage = AsyncMock(
-            return_value=StageCommit(
-                progress_version=1, stage_intent_id=MagicMock(), evidence_count=0
-            )
-        )
         session.execution.session_repository = MemoryAgentSessionRepository[Any](fencing_epoch=11)
         session.execution.workspace_store = InMemoryWorkspaceStore()
-        session.execution.progress_store = progress
         session.execution.fencing_epoch = 11
 
         with pytest.raises(RunExecutionError) as ended:
@@ -99,8 +91,8 @@ def research_rig(
 ) -> ResearchRig:
     """The collaborators for a Run routed to ``mode``, with ``registry`` for its Resources.
 
-    Its models answer with ``ModelSettings(model="test")`` for every role, which a Run accepted
-    with those settings pinned, and the executor is still given the fingerprints it pinned.
+    Its models answer with ``ModelSettings(model="test")`` for every role, which is what the
+    ``StaticBindings`` head a test accepts the Run on says.
     """
     (tmp_path / "corpus").mkdir()
     profile = ModelProfile(context_window_tokens=1_000_000)
@@ -137,21 +129,24 @@ def research_rig(
         async def stream_text(self, **_kwargs: Any) -> Any:
             raise AssertionError("the first model call ends the Run")
 
-    class _FastGeneration:
-        async def generate_stream(self, *_args: Any, **kwargs: Any) -> Any:
-            rig.offered.append({tool.name: tool for tool in kwargs.get("tools") or ()})
-            raise ModelCalled
+    async def fast_model(**kwargs: Any) -> Any:
+        rig.offered.append({tool.name: tool for tool in kwargs.get("tools") or ()})
+        raise ModelCalled
 
     runtime = MagicMock()
-    runtime.model_settings = MagicMock(return_value=ModelSettings(model="test"))
-    runtime.query_tool_model = MagicMock(return_value=_ResearchModel())
-    runtime.answer_synthesizer = MagicMock(return_value=_FastGeneration())
+    runtime.live_tool_model = MagicMock(return_value=_ResearchModel())
+    runtime.fast_composer = MagicMock(
+        return_value=FastComposer(image_policy=answer_image_policy(), model_profile=profile)
+    )
+    runtime.answer_completion = MagicMock(return_value=fast_model)
     rig.collaborators = {
         "store": store,
         "capabilities": capabilities,
         "resources": resources,
         "models": runtime,
         "planning": planning,
+        # A Fast Run reads what retrieval returned before its model is called, so it is a result.
+        "retrieve": AsyncMock(return_value=RetrievalResult()),
         "workspace_root": str(tmp_path / "workspaces"),
         "working_dir": str(tmp_path / "corpus"),
     }

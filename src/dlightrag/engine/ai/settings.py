@@ -19,20 +19,27 @@ from pydantic import (
     model_validator,
 )
 
-from dlightrag.engine.ai.capacity import ModelProfile
 from dlightrag.engine.ai.contracts import ApiFamily, ChatProvider, InputModality
 from dlightrag.engine.ai.reasoning import (
     ReasoningLevel,
-    ReasoningLevels,
-    ReasoningProfile,
     conflicting_reasoning_keys,
 )
+from dlightrag.engine.endpoint_policy import EndpointPolicy
 
 type ModelRole = Literal["extract", "keyword", "query", "vlm"]
 MODEL_ROLE_NAMES: tuple[ModelRole, ...] = ("extract", "keyword", "query", "vlm")
 # A selector includes the default endpoint, without making it a corpus role override.
 type ChatModelSelector = ModelRole | Literal["default"]
 CHAT_MODEL_SELECTORS: tuple[ChatModelSelector, ...] = (*MODEL_ROLE_NAMES, "default")
+type EmbeddingProvider = Literal[
+    "azure_cohere",
+    "cohere",
+    "gemini",
+    "jina",
+    "openai",
+    "openai_compatible",
+    "voyage",
+]
 type RerankStrategy = Literal[
     "chat_llm_reranker",
     "jina_reranker",
@@ -120,6 +127,9 @@ class ModelSettings(FrozenSettings):
     model: str
     api_key: str | None = Field(default=None, repr=False)
     base_url: ServiceUrl | None = None
+    #: The Model Connection these settings call through, when they came from one: the account a
+    #: call is billed to, which a step records. A name, never a credential (ADR 0127).
+    connection_id: str | None = None
     api_family: ApiFamily = "chat_completion"
     structured_output: Literal["auto", "json_schema", "json_object"] = "auto"
     temperature: float | None = Field(default=None, ge=0)
@@ -127,7 +137,10 @@ class ModelSettings(FrozenSettings):
     max_retries: int = Field(default=3, ge=0)
     reasoning: ReasoningLevel | None = None
     agentic_reasoning: ReasoningLevel | None = None
-    # Provider options may carry credentials, e.g. gateway request headers.
+    #: Credential-bearing HTTP headers a gateway needs, sent as real request headers on every
+    #: call. Never ``model_kwargs``, which the wires send in the request body.
+    request_headers: Mapping[str, str] = Field(default_factory=dict, repr=False)
+    # Provider options may carry credentials of their own, never request headers (above).
     model_kwargs: Mapping[str, Any] = Field(default_factory=dict, repr=False)
     agentic_model_kwargs: Mapping[str, Any] = Field(default_factory=dict, repr=False)
 
@@ -148,7 +161,7 @@ class ModelSettings(FrozenSettings):
     def _fold_provider(cls, value: Any) -> Any:
         return _canonical_provider(value)
 
-    @field_validator("model_kwargs", "agentic_model_kwargs", mode="after")
+    @field_validator("request_headers", "model_kwargs", "agentic_model_kwargs", mode="after")
     @classmethod
     def _freeze_mapping(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
         return freeze_settings_value(value)
@@ -162,6 +175,8 @@ class ModelSettings(FrozenSettings):
         if self.api_family == "interactions" and self.provider != "gemini":
             raise ValueError("interactions API family requires the gemini provider")
         _refuse_gemini_temperature(self.provider, self.temperature)
+        if self.provider == "gemini" and self.request_headers:
+            raise ValueError("gemini cannot send request headers")
         if self.provider == "anthropic" and self.structured_output == "json_object":
             raise ValueError("Anthropic native structured output requires json_schema")
         if self.reasoning is not None:
@@ -194,13 +209,7 @@ class ModelSettings(FrozenSettings):
             return self.agentic_reasoning
         return self.reasoning
 
-    @property
-    def has_explicit_auth(self) -> bool:
-        if "api_key" not in self.model_fields_set:
-            return False
-        return self.api_key is None or bool(self.api_key.strip())
-
-    @field_serializer("model_kwargs", "agentic_model_kwargs")
+    @field_serializer("request_headers", "model_kwargs", "agentic_model_kwargs")
     def _serialize_mappings(self, value: Mapping[str, Any]) -> dict[str, Any]:
         return thaw_settings_value(value)
 
@@ -214,175 +223,14 @@ class ModelSettings(FrozenSettings):
         }
 
 
-class ModelCatalogueReasoningSettings(FrozenSettings):
-    """Verified reasoning facts for one startup-configured endpoint."""
-
-    format: str
-    levels: ReasoningLevels
-
-    @model_validator(mode="after")
-    def _validate_format(self) -> Self:
-        self.as_reasoning_profile()
-        return self
-
-    def as_reasoning_profile(self) -> ReasoningProfile:
-        return ReasoningProfile(format=self.format, levels=self.levels)
-
-
-class ModelCatalogueProfileSettings(FrozenSettings):
-    """One complete startup-configured endpoint capability profile."""
-
-    context_window_tokens: int = Field(gt=0)
-    max_input_tokens: int | None
-    max_output_tokens: int | None
-    supports_images: bool
-    reasoning: ModelCatalogueReasoningSettings | None
-
-    @model_validator(mode="after")
-    def _validate_capacity(self) -> Self:
-        self.as_model_profile()
-        return self
-
-    def as_model_profile(self) -> ModelProfile:
-        return ModelProfile(
-            context_window_tokens=self.context_window_tokens,
-            max_input_tokens=self.max_input_tokens,
-            max_output_tokens=self.max_output_tokens,
-            supports_images=self.supports_images,
-            reasoning=(
-                self.reasoning.as_reasoning_profile() if self.reasoning is not None else None
-            ),
-        )
-
-
-class ModelCatalogueEntrySettings(FrozenSettings):
-    """One complete static model catalogue entry from startup configuration."""
-
-    provider: ChatProvider
-    model: str
-    base_url: ServiceUrl | None
-    profile: ModelCatalogueProfileSettings
-
-    @field_validator("provider", mode="before")
-    @classmethod
-    def _fold_provider(cls, value: Any) -> Any:
-        return _canonical_provider(value)
-
-    @field_validator("model")
-    @classmethod
-    def _validate_model(cls, value: str) -> str:
-        if not value or value != value.strip():
-            raise ValueError("model must be a non-empty canonical string")
-        return value
-
-    @field_validator("base_url")
-    @classmethod
-    def _validate_base_url(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        if not value or value != value.strip():
-            raise ValueError("base_url must be null or a valid HTTP(S) URL")
-        try:
-            parsed = urlsplit(value)
-            _ = parsed.port
-        except ValueError:
-            raise ValueError("base_url must be null or a valid HTTP(S) URL") from None
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
-            raise ValueError("base_url must be null or a valid HTTP(S) URL")
-        return value
-
-    def as_catalogue_data(self) -> dict[str, object]:
-        profile = self.profile.as_model_profile()
-        return {
-            "provider": self.provider,
-            "model": self.model,
-            "base_url": self.base_url,
-            "profile": {
-                "context_window_tokens": profile.context_window_tokens,
-                "max_input_tokens": profile.max_input_tokens,
-                "max_output_tokens": profile.max_output_tokens,
-                "supports_images": profile.supports_images,
-                "reasoning": (
-                    profile.reasoning.as_dict() if profile.reasoning is not None else None
-                ),
-            },
-        }
-
-
-class ModelRoleOverrides(FrozenSettings):
-    extract: ModelSettings | None = None
-    keyword: ModelSettings | None = None
-    query: ModelSettings | None = None
-    vlm: ModelSettings | None = None
-
-
-class ModelRoleSettings(FrozenSettings):
-    """Default chat model plus complete role overrides."""
-
-    default: ModelSettings = Field(
-        default_factory=lambda: ModelSettings(
-            provider="openai",
-            model="google/gemini-4-hydrogen",
-            base_url="https://openrouter.ai/api/v1",
-            temperature=1.0,
-        )
-    )
-    roles: ModelRoleOverrides = Field(default_factory=ModelRoleOverrides)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _merge_partial_default(cls, value: Any) -> Any:
-        """Let secret-only env input overlay the shipped default endpoint."""
-        if not isinstance(value, Mapping) or not isinstance(value.get("default"), Mapping):
-            return value
-        payload = dict(value)
-        shipped = cls.model_fields["default"].get_default(call_default_factory=True)
-        if not isinstance(shipped, ModelSettings):
-            raise TypeError("default model factory did not return ModelSettings")
-        supplied = dict(value["default"])
-        if _canonical_provider(supplied.get("provider", shipped.provider)) != shipped.provider:
-            # Another provider is another endpoint: the shipped model, URL and sampling do
-            # not describe it, so it stands alone.
-            return value
-        merged = {name: getattr(shipped, name) for name in ModelSettings.model_fields}
-        merged.update(supplied)
-        settings = ModelSettings.model_validate(merged)
-        object.__setattr__(settings, "__pydantic_fields_set__", set(supplied))
-        payload["default"] = settings
-        return payload
-
-    @property
-    def overrides(self) -> Mapping[ModelRole, ModelSettings]:
-        return MappingProxyType(
-            {
-                role: candidate
-                for role in MODEL_ROLE_NAMES
-                if (candidate := getattr(self.roles, role)) is not None
-                and candidate.has_explicit_auth
-            }
-        )
-
-    def resolve(self, role: ChatModelSelector) -> ModelSettings:
-        if role == "default":
-            return self.default
-        if role not in MODEL_ROLE_NAMES:
-            raise ValueError(f"unknown chat model selector: {role}")
-        return self.overrides.get(role, self.default)
-
-
 class EmbeddingSettings(FrozenSettings):
-    provider: Literal[
-        "azure_cohere",
-        "cohere",
-        "gemini",
-        "jina",
-        "openai",
-        "openai_compatible",
-        "voyage",
-    ] = "voyage"
+    provider: EmbeddingProvider = "voyage"
     model: str = "voyage-multimodal-3.5"
     api_key: str | None = Field(default=None, repr=False)
     base_url: ServiceUrl | None = None
+    #: The Model Connection these settings call through, when they came from one: a client of
+    #: another Connection is another client even at the same endpoint (ADR 0127).
+    connection_id: str | None = None
     dim: int = Field(default=1024, ge=1)
     max_token_size: int = Field(default=8192, ge=1)
     input_modality: InputModality = "auto"
@@ -395,7 +243,6 @@ class EmbeddingSettings(FrozenSettings):
 class RerankSettings(FrozenSettings):
     enabled: bool = True
     strategy: RerankStrategy = "chat_llm_reranker"
-    provider: ChatProvider | None = None
     model: str | None = None
     api_key: str | None = Field(default=None, repr=False)
     base_url: ServiceUrl | None = None
@@ -403,70 +250,37 @@ class RerankSettings(FrozenSettings):
     score_threshold: float | None = Field(default=None, ge=0)
     max_concurrency: int = Field(default=8, ge=1)
     batch_size: int = Field(default=8, ge=1)
-    temperature: float | None = Field(default=None, ge=0)
-    model_kwargs: Mapping[str, Any] = Field(default_factory=dict, repr=False)
 
-    @field_validator("provider", mode="before")
-    @classmethod
-    def _fold_provider(cls, value: Any) -> Any:
-        return _canonical_provider(value)
 
-    @field_validator("model_kwargs", mode="after")
-    @classmethod
-    def _freeze_mapping(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
-        return freeze_settings_value(value)
+class LightRagQueueSettings(FrozenSettings):
+    """The queues LightRAG sizes when a workspace is built. They are the process's, not a Model
+    Bindings revision's: a revision's own timeout applies inside its client (ADR 0127)."""
 
-    @field_serializer("model_kwargs")
-    def _serialize_model_kwargs(self, value: Mapping[str, Any]) -> dict[str, Any]:
-        return thaw_settings_value(value)
-
-    @model_validator(mode="after")
-    def _validate_sampling(self) -> Self:
-        _refuse_gemini_temperature(self.provider, self.temperature)
-        return self
-
-    @property
-    def has_explicit_auth(self) -> bool:
-        if "api_key" not in self.model_fields_set:
-            return False
-        return self.api_key is None or bool(self.api_key.strip())
-
-    def scoring_model(self, default: ModelSettings) -> ModelSettings:
-        """Resolve the independent chat reranker or reuse the default model."""
-        if not (self.provider and self.model and self.has_explicit_auth):
-            return default
-        return ModelSettings(
-            provider=self.provider,
-            model=self.model,
-            api_key=self.api_key,
-            base_url=self.base_url,
-            # Score deterministically where the wire samples; Gemini's takes no temperature.
-            temperature=None if self.provider == "gemini" else self.temperature or 0.0,
-            model_kwargs=self.model_kwargs,
-        )
+    #: Seconds a queued model call may take; LightRAG gives up on it at twice this.
+    llm_timeout: int = Field(default=240, ge=1)
+    embedding_timeout: int = Field(default=120, ge=1)
+    #: Concurrent embedding calls per workspace runtime.
+    embedding_concurrency: int = Field(default=16, ge=1)
+    embedding_batch_size: int = Field(default=64, ge=1)
 
 
 class ModelsSettings(FrozenSettings):
-    catalogue: tuple[ModelCatalogueEntrySettings, ...] = ()
-    chat: ModelRoleSettings = Field(default_factory=ModelRoleSettings)
-    embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
-    rerank: RerankSettings = Field(default_factory=RerankSettings)
-    max_concurrency: int = Field(default=16, ge=1)
+    """The process's model settings. Which endpoint, key and model each use calls is in the Model
+    Bindings (ADR 0127), not here."""
 
-    def catalogue_data(self) -> list[dict[str, object]]:
-        return [entry.as_catalogue_data() for entry in self.catalogue]
+    max_concurrency: int = Field(default=16, ge=1)
+    lightrag: LightRagQueueSettings = Field(default_factory=LightRagQueueSettings)
+    #: Which hosts an administrator may point a Model Connection at (ADR 0127).
+    endpoint_policy: EndpointPolicy = Field(default_factory=EndpointPolicy)
 
 
 __all__ = [
+    "EmbeddingProvider",
     "EmbeddingSettings",
     "FrozenSettings",
+    "LightRagQueueSettings",
     "MODEL_ROLE_NAMES",
-    "ModelCatalogueEntrySettings",
-    "ModelCatalogueProfileSettings",
-    "ModelCatalogueReasoningSettings",
     "ModelRole",
-    "ModelRoleOverrides",
-    "ModelRoleSettings",
     "ModelSettings",
     "ModelsSettings",
     "RerankSettings",

@@ -1,0 +1,157 @@
+{
+ "data": [
+  {
+   "data": {
+    "ASSET": 526431,
+    "CERT": 190,
+    "ENDEFYMD": "06/01/2010",
+    "ESTYMD": "07/22/1916",
+    "ID": "190",
+    "NAME": "Commercial Bank",
+    "NAMEHCR": "SYNOVUS FINANCIAL CORP",
+    "RSSDHCR": "1078846"
+   },
+   "score": 0
+  },
+  {
+   "data": {
+    "ASSET": 61204265,
+    "CERT": 873,
+    "ENDEFYMD": "01/02/2026",
+    "ESTYMD": "01/01/1888",
+    "ID": "873",
+    "NAME": "Synovus Bank",
+    "NAMEHCR": "SYNOVUS FINANCIAL CORP",
+    "RSSDHCR": "1078846"
+   },
+   "score": 0
+  },
+  {
+   "data": {
+    "ASSET": 80052000,
+    "CERT": 983,
+    "ENDEFYMD": "02/01/2026",
+    "ESTYMD": "03/05/1849",
+    "ID": "983",
+    "NAME": "Comerica Bank",
+    "NAMEHCR": "COMERICA INC",
+    "RSSDHCR": "1199844"
+   },
+   "score": 0
+  },
+  {
+   "data": {
+    "ASSET": 125335,
+    "CERT": 1596,
+    "ENDEFYMD": "02/01/2026",
+    "ESTYMD": "02/29/1908",
+    "ID": "1596",
+    "NAME": "Comerica Bank & Trust, National Association",
+    "NAMEHCR": "COMERICA INC",
+    "RSSDHCR": "1199844"
+   },
+   "score": 0
+  },
+  {
+   "data": {
+    "ASSET": 4370118,
+    "CERT": 2111,
+    "ENDEFYMD": "06/01/2010",
+    "ESTYMD": "02/17/1905",
+    "ID": "2111",
+    "NAME": "The National Bank of South Carolina",
+    "NAMEHCR": "SYNOVUS FINANCIAL CORP",
+    "RSSDHCR": "1078846"
+   },
+   "score": 0
+  },
+  {
+   "data": {
+    "ASSET": 2751335,
+    "CERT": 7220,
+    "ENDEFYMD": "10/31/2013",
+    "ESTYMD": "03/13/1929",
+    "ID": "7220",
+    "NAME": "Sterling National Bank",
+    "NAMEHCR": "STERLING BCORP",
+    "RSSDHCR": "1039454"
+   },
+   "score": 0
+  },
+  {
+   "data": {
+    "ASSET": 85895199,
+    "CERT": 18221,
+    "ENDEFYMD": "08/20/2026",
+    "ESTYMD": "01/01/1870",
+    "ID": "18221",
+    "NAME": "Webster Bank, National Association",
+    "NAMEHCR": "WEBSTER FINANCIAL CORP",
+    "RSSDHCR": "1145476"
+   },
+   "score": 0
+  },
+  {
+   "data": {
+    "ASSET": 209026000,
+    "CERT": 24735,
+    "ENDEFYMD": "03/10/2023",
+    "ESTYMD": "10/17/1983",
+    "ID": "24735",
+    "NAME": "Silicon Valley Bank",
+    "NAMEHCR": "SVB FINANCIAL GROUP",
+    "RSSDHCR": "1031449"
+   },
+   "score": 0
+  },
+  {
+   "data": {
+    "ASSET": 49421342,
+    "CERT": 28330,
+    "ENDEFYMD": "06/09/2021",
+    "ESTYMD": "01/01/1923",
+    "ID": "28330",
+    "NAME": "TCF National Bank",
+    "NAMEHCR": "TCF FINANCIAL CORP",
+    "RSSDHCR": "1201934"
+   },
+   "score": 0
+  },
+  {
+   "data": {
+    "ASSET": 29558731,
+    "CERT": 30337,
+    "ENDEFYMD": "02/01/2022",
+    "ESTYMD": "01/01/1895",
+    "ID": "30337",
+    "NAME": "Sterling National Bank",
+    "NAMEHCR": "STERLING BCORP",
+    "RSSDHCR": "3083291"
+   },
+   "score": 0
+  },
+  {
+   "data": {
+    "ASSET": 166864,
+    "CERT": 58373,
+    "ENDEFYMD": "10/31/2009",
+    "ESTYMD": "12/13/2006",
+    "ID": "58373",
+    "NAME": "TCF National Bank Arizona",
+    "NAMEHCR": "TCF FINANCIAL CORP",
+    "RSSDHCR": "2389941"
+   },
+   "score": 0
+  }
+ ],
+ "meta": {
+  "index": {
+   "createTimestamp": "2026-11-27T13:01:38Z",
+   "name": "institutions_20261127100007"
+  },
+  "total": 11
+ },
+ "totals": {
+  "count": 11
+ }
+}

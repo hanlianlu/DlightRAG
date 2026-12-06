@@ -2,19 +2,24 @@
 """Tests for how one research request is assembled from its memory."""
 
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
+from dlightrag.agent_modules.artifacts.module import ARTIFACT_PUBLICATION_GUIDANCE
+from dlightrag.agent_modules.profile_memory.memory import reserved_auto_recall_text
+from dlightrag.agent_modules.skills.module import SkillsModule
+from dlightrag.application.answer.execution.acceptance import research_history_input_measure
+from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.engine.agent.run.composer import compose
+from dlightrag.engine.agent.run.errors import RunInputOverflowError
+from dlightrag.engine.agent.run.images import RunImageBudget
+from dlightrag.engine.agent.run.resources.models import ResourceManifestEntry
 from dlightrag.engine.agent.session.fold import PriorTurns, WorkingContextProjection
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
 from dlightrag.engine.ai.tokens import estimate_messages_tokens
-from dlightrag.engine.answer.errors import AnswerInputOverflowError
-from dlightrag.engine.answer.evidence import EvidenceLedger
-from dlightrag.engine.answer.execution.acceptance import research_history_input_measure
-from dlightrag.engine.answer.images import AnswerImageBudget
-from dlightrag.engine.answer.memory import reserved_auto_recall_text
-from dlightrag.engine.answer.research.context import ContextAssembler
-from dlightrag.engine.answer.resources.models import ResourceManifestEntry
+from dlightrag.engine.evidence.ledger import EvidenceLedger
+from tests.support.evidence import add_rows
 
 _WINDOW = 80_000
 
@@ -69,7 +74,8 @@ def _long_history(turns: int, *, chars: int = 4_000) -> list[dict[str, Any]]:
 
 def _ledger(passages: int, *, chars: int = 2_000) -> EvidenceLedger:
     evidence = EvidenceLedger()
-    evidence.add_rows(
+    add_rows(
+        evidence,
         [
             {
                 "chunk_id": f"c{index}",
@@ -85,7 +91,7 @@ def _ledger(passages: int, *, chars: int = 2_000) -> EvidenceLedger:
                 },
             }
             for index in range(passages)
-        ]
+        ],
     )
     return evidence
 
@@ -97,7 +103,7 @@ _PIXEL_PNG_B64 = (
 
 def _pixel_ledger() -> EvidenceLedger:
     evidence = EvidenceLedger(
-        image_budget=AnswerImageBudget(
+        image_budget=RunImageBudget(
             max_images=1,
             max_total_bytes=24_000_000,
             max_bytes_per_image=3_000_000,
@@ -108,7 +114,8 @@ def _pixel_ledger() -> EvidenceLedger:
             min_quality=79,
         )
     )
-    evidence.add_rows(
+    add_rows(
+        evidence,
         [
             {
                 "chunk_id": "c0",
@@ -124,7 +131,7 @@ def _pixel_ledger() -> EvidenceLedger:
                     "source_download_locator": "file:///alpha/plate.png",
                 },
             }
-        ]
+        ],
     )
     return evidence
 
@@ -431,7 +438,7 @@ def test_control_output_rejects_input_that_exceeds_the_model_limit() -> None:
     )
     hard_limit = CONTEXT_POLICY.hard_input_limit(profile)
 
-    with pytest.raises(AnswerInputOverflowError, match="input limit"):
+    with pytest.raises(RunInputOverflowError, match="input limit"):
         assembler.output_allowance(
             [{"role": "user", "content": "x"}],
             additional_input_tokens=hard_limit,
@@ -453,40 +460,76 @@ def test_research_seed_measure_grows_when_memory_is_reserved() -> None:
     assert reserved([]) > empty([])
 
 
+def _seed_of(pins: dict[str, object], modules: Any) -> Any:
+    """The acceptance measure of a Run that holds the Modules the pins name."""
+    # The Skills Module stands last in every registry: it words the end of the Child sentence.
+    composition = compose((*modules, SkillsModule(None)), pins)
+    return research_history_input_measure(
+        model_profile=ModelProfile(context_window_tokens=_WINDOW),
+        context_policy=CONTEXT_POLICY,
+        query="What changed?",
+        query_images=None,
+        resource_manifest=(),
+        image_budget=None,
+        tools=composition.declarations,
+        sections=composition.system_sections(),
+    )([])
+
+
+def _run_of(**flags: Any) -> int:
+    return ContextAssembler(
+        model_profile=ModelProfile(context_window_tokens=_WINDOW),
+        query="What changed?",
+        history=PriorTurns(),
+        query_images=None,
+        resource_manifest=(),
+        **flags,
+    ).measure_control_input(evidence=EvidenceLedger(), working=WorkingContextProjection())
+
+
 def test_research_seed_measure_carries_the_connection_sentence_its_run_sends() -> None:
     """Acceptance measures the first request a Run sends, Connection sentence included."""
     from pydantic import BaseModel
 
-    from dlightrag.engine.agent.tools.contracts import (
-        ToolDeclaration,
+    from dlightrag.agent_modules.connections.module import (
+        CONNECTION_GUIDANCE,
+        ConnectionsModule,
+        ConnectionsPin,
     )
+    from dlightrag.engine.agent.tools.contracts import ToolDeclaration
 
     class Arguments(BaseModel):
         query: str
 
     def seed(tool_name: str) -> int:
-        return research_history_input_measure(
-            model_profile=ModelProfile(context_window_tokens=_WINDOW),
-            context_policy=CONTEXT_POLICY,
-            query="What changed?",
-            query_images=None,
-            resource_manifest=(),
-            image_budget=None,
-            tools=[ToolDeclaration(tool_name, "Search the workspace.", Arguments)],
-        )([])
+        tool = ToolDeclaration(tool_name, "Search the workspace.", Arguments)
+        return _seed_of({"connections": ConnectionsPin(tools=(tool,))}, (ConnectionsModule(),))
 
-    def run(connection_tools: bool) -> int:
-        return ContextAssembler(
-            model_profile=ModelProfile(context_window_tokens=_WINDOW),
-            query="What changed?",
-            history=PriorTurns(),
-            query_images=None,
-            resource_manifest=(),
-            connection_tools=connection_tools,
-        ).measure_control_input(evidence=EvidenceLedger(), working=WorkingContextProjection())
+    # Two names of one length, so only the system prompt tells the seeds apart: a Connection
+    # tool is the one carrying the prefix no other tool's name has.
+    assert (
+        seed("mcp__Notion__search") - seed("notion_search_tool_x")
+        == _run_of(system_sections=(CONNECTION_GUIDANCE,)) - _run_of()
+        > 0
+    )
 
-    # Two names of one length, so only the system prompt tells the seeds apart.
-    assert seed("mcp__Notion__search") - seed("notion_search_tool_x") == run(True) - run(False) > 0
+
+def test_research_seed_measure_carries_the_goal_section_its_run_sends() -> None:
+    """A Run with goal tools sends the Goals section, so acceptance reserves room for it."""
+    from dlightrag.agent_modules.goals.module import GOAL_GUIDANCE, GoalsModule
+    from dlightrag.agent_modules.goals.tools import goal_tool_declarations
+    from dlightrag.engine.agent.run.contract import NO_FACTS
+    from dlightrag.engine.agent.tools.contracts import declaration_tokens
+
+    modules = (GoalsModule(MagicMock()),)
+    grew = _seed_of({"goals": NO_FACTS}, modules) - _seed_of({}, modules)
+    sections = _run_of(system_sections=(GOAL_GUIDANCE,)) - _run_of()
+
+    # What a Run with goals reserves more is its three tools and the section its request carries.
+    # (The estimator rounds each piece, so the two sides may differ by a token.)
+    tools = declaration_tokens(tool.definition for tool in goal_tool_declarations())
+    assert abs(grew - (tools + sections)) <= 1
+    assert sections >= len(GOAL_GUIDANCE) // 8 > 0
 
 
 async def test_control_turn_projects_artifact_publication_as_one_capability() -> None:
@@ -496,7 +539,7 @@ async def test_control_turn_projects_artifact_publication_as_one_capability() ->
         history=PriorTurns(),
         query_images=None,
         resource_manifest=(),
-        artifact_publication=True,
+        system_sections=(ARTIFACT_PUBLICATION_GUIDANCE,),
     )
 
     messages = await assembler.control_turn(
@@ -603,7 +646,7 @@ async def test_evidence_images_stay_after_the_transcript() -> None:
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/"
         "x8AAwMCAO+/p9sAAAAASUVORK5CYII="
     )
-    budget = AnswerImageBudget(
+    budget = RunImageBudget(
         max_images=2,
         max_total_bytes=10_000,
         max_bytes_per_image=10_000,
@@ -625,7 +668,7 @@ async def test_evidence_images_stay_after_the_transcript() -> None:
         "image_data": png,
     }
     row["page_number"] = 3
-    ledger.add_rows([row])
+    add_rows(ledger, [row])
     await ledger.aflush_images()
     assembler = ContextAssembler(
         model_profile=ModelProfile(context_window_tokens=_WINDOW, supports_images=True),

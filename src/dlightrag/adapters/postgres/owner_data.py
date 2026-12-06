@@ -50,8 +50,8 @@ from dlightrag.adapters.postgres.owner_data_sweep import SweptPackage, sweep_exp
 from dlightrag.application.access.principal import owner_id_from_principal
 from dlightrag.application.config.loading import get_config, load_config, set_config
 from dlightrag.application.config.sections import DlightragConfig
+from dlightrag.engine.agent.run.agentspace import owner_shard, resolve_agentspace_root, run_root
 from dlightrag.engine.agent.skills import owner_skill_root
-from dlightrag.engine.answer.agentspace import owner_shard, resolve_agentspace_root, run_root
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +60,12 @@ _OWNER_COLUMN_BY_TABLE: dict[str, str] = {
     "web_conversations": "principal_id",
     "web_conversation_turns": "principal_id",
     "web_conversation_commands": "principal_id",
+    # A reader's receipts for Notices (ADR 0131): theirs even where the Notice is the deployment's.
+    "dlightrag_notice_reads": "reader_owner_id",
 }
+
+_NOTICES_TABLE = "dlightrag_notices"
+_FORGET_RESOLVER = "UPDATE dlightrag_notices SET resolved_by = NULL WHERE resolved_by = $1"
 
 #: Column-name fragments that mean "this value is a credential, not the person's data".
 #: An export withholds them and says so, because handing a working credential to
@@ -715,6 +720,10 @@ async def _delete_owner_rows(conn: Any, *, owner_id: str) -> dict[str, int]:
     """Delete every owner row, repeating passes so foreign keys order themselves."""
     planes = await owner_planes(conn)
     deleted: dict[str, int] = {}
+    if any(plane.table == _NOTICES_TABLE for plane in planes):
+        # A deployment Notice they marked Done is nobody's data but keeps who ended it: the
+        # Notice stays, resolved, and no longer names the person.
+        await conn.execute(_FORGET_RESOLVER, owner_id)
     for _ in range(_ERASE_PASS_LIMIT):
         removed_this_pass = 0
         skipped = False

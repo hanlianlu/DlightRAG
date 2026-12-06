@@ -13,7 +13,7 @@ from dlightrag.adapters.http.browser.deps import get_application
 from dlightrag.application.access.principal import (
     owner_id_from_user,
 )
-from dlightrag.application.answer_runs.child_roster import stamp
+from dlightrag.application.answer.views.child_roster import stamp
 from dlightrag.application.privacy import PrivacySettings
 
 router = APIRouter(prefix="/privacy")

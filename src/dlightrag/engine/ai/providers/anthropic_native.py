@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from typing import Any
 
-from anthropic import AsyncAnthropic
+from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 
 from dlightrag.engine.ai.messages import (
     AssistantTurn,
@@ -30,7 +30,7 @@ from dlightrag.engine.ai.structured import json_schema_from_response_format
 
 logger = logging.getLogger(__name__)
 
-_ANTHROPIC_TOP_LEVEL_KEYS = frozenset({"thinking", "output_config", "metadata", "extra_headers"})
+_ANTHROPIC_TOP_LEVEL_KEYS = frozenset({"thinking", "output_config", "metadata"})
 _DATA_URI_RE = re.compile(r"^data:(image/[^;]+);base64,(.+)$", re.DOTALL)
 
 
@@ -261,7 +261,7 @@ class AnthropicProvider(CompletionProvider):
 
     System messages extracted as ``system`` top-level parameter.
     Image data-URI converted to Anthropic base64 source format.
-    model_kwargs keys ``thinking``, ``metadata``, ``extra_headers`` routed to SDK top-level.
+    model_kwargs keys ``thinking``, ``metadata`` routed to SDK top-level.
     JSON schema response_format routed to ``output_config.format``.
     """
 
@@ -281,6 +281,8 @@ class AnthropicProvider(CompletionProvider):
                 base_url=self._base_url,
                 timeout=self._timeout,
                 max_retries=self._max_retries,
+                default_headers=self._request_headers or None,
+                http_client=DefaultAsyncHttpxClient(follow_redirects=False),
             )
         return self._client
 

@@ -1,0 +1,447 @@
+{
+  "case": "retrieve",
+  "description": "The ``/retrieve`` projection of the harbor retrieval result, as it is stored and then read back for a reader who may open every workspace, one who may open none, and one who is given no download links.",
+  "responses": {
+    "everything": {
+      "contexts": {
+        "chunks": [
+          {
+            "_workspace": "docs",
+            "chunk_id": "chunk-ledger-1",
+            "content": "The harbor authority logged 412 vessel calls in the first quarter.",
+            "file_path": "harbor_ledger.pdf",
+            "metadata": {
+              "title": "Harbor Ledger"
+            },
+            "page_number": 3,
+            "reference_id": "1",
+            "relevance_score": 0.91
+          },
+          {
+            "_workspace": "docs",
+            "chunk_id": "chunk-ledger-2",
+            "content": "Figure 2 charts vessel calls by month, peaking in March.",
+            "file_path": "harbor_ledger.pdf",
+            "image_mime_type": "image/png",
+            "image_url": "/images/docs/chunk-ledger-2?size=full",
+            "metadata": {
+              "title": "Harbor Ledger"
+            },
+            "page_number": 4,
+            "reference_id": "1",
+            "relevance_score": 0.83,
+            "thumbnail_url": "/images/docs/chunk-ledger-2?size=thumb"
+          },
+          {
+            "_workspace": "docs",
+            "chunk_id": "chunk-survey-1",
+            "content": "Dredging of the north channel finished in February.",
+            "file_path": "dredging_survey.docx",
+            "metadata": {
+              "title": "Dredging Survey"
+            },
+            "page_number": 1,
+            "reference_id": "2",
+            "relevance_score": 0.77
+          }
+        ],
+        "entities": [
+          {
+            "_workspace": "docs",
+            "description": "Operates the port and keeps the vessel-call ledger.",
+            "entity_name": "Harbor Authority",
+            "entity_type": "organization",
+            "file_path": "/corpus/harbor_ledger.pdf",
+            "source_id": "chunk-ledger-1"
+          }
+        ],
+        "relationships": [
+          {
+            "_workspace": "docs",
+            "description": "Commissioned the dredging of the channel.",
+            "file_path": "/corpus/dredging_survey.docx",
+            "keywords": "dredging, channel",
+            "source_id": "chunk-survey-1",
+            "src_id": "Harbor Authority",
+            "tgt_id": "North Channel",
+            "weight": 1.0
+          }
+        ]
+      },
+      "image_descriptions": [],
+      "sources": [
+        {
+          "chunks": [
+            {
+              "chunk_id": "chunk-ledger-1",
+              "chunk_idx": 1,
+              "content": "The harbor authority logged 412 vessel calls in the first quarter.",
+              "highlight_phrases": null,
+              "image_url": null,
+              "page_number": 3,
+              "thumbnail_url": null
+            },
+            {
+              "chunk_id": "chunk-ledger-2",
+              "chunk_idx": 2,
+              "content": "Figure 2 charts vessel calls by month, peaking in March.",
+              "highlight_phrases": null,
+              "image_url": "/images/docs/chunk-ledger-2?size=full",
+              "page_number": 4,
+              "thumbnail_url": "/images/docs/chunk-ledger-2?size=thumb"
+            }
+          ],
+          "cited_chunk_ids": null,
+          "download_url": "/files/raw/doc-ledger?workspace=docs",
+          "id": "1",
+          "source_uri": "local://docs/harbor_ledger.pdf",
+          "title": "harbor_ledger.pdf",
+          "type": null
+        },
+        {
+          "chunks": [
+            {
+              "chunk_id": "chunk-survey-1",
+              "chunk_idx": 1,
+              "content": "Dredging of the north channel finished in February.",
+              "highlight_phrases": null,
+              "image_url": null,
+              "page_number": 1,
+              "thumbnail_url": null
+            }
+          ],
+          "cited_chunk_ids": null,
+          "download_url": "/files/raw/doc-survey?workspace=docs",
+          "id": "2",
+          "source_uri": "local://docs/dredging_survey.docx",
+          "title": "dredging_survey.docx",
+          "type": null
+        }
+      ],
+      "trace": {
+        "chunk_candidates": 9,
+        "retrieval_mode": "mix"
+      }
+    },
+    "no_links": {
+      "contexts": {
+        "chunks": [
+          {
+            "_workspace": "docs",
+            "chunk_id": "chunk-ledger-1",
+            "content": "The harbor authority logged 412 vessel calls in the first quarter.",
+            "file_path": "harbor_ledger.pdf",
+            "metadata": {
+              "title": "Harbor Ledger"
+            },
+            "page_number": 3,
+            "reference_id": "1",
+            "relevance_score": 0.91
+          },
+          {
+            "_workspace": "docs",
+            "chunk_id": "chunk-ledger-2",
+            "content": "Figure 2 charts vessel calls by month, peaking in March.",
+            "file_path": "harbor_ledger.pdf",
+            "image_mime_type": "image/png",
+            "image_url": "/images/docs/chunk-ledger-2?size=full",
+            "metadata": {
+              "title": "Harbor Ledger"
+            },
+            "page_number": 4,
+            "reference_id": "1",
+            "relevance_score": 0.83,
+            "thumbnail_url": "/images/docs/chunk-ledger-2?size=thumb"
+          },
+          {
+            "_workspace": "docs",
+            "chunk_id": "chunk-survey-1",
+            "content": "Dredging of the north channel finished in February.",
+            "file_path": "dredging_survey.docx",
+            "metadata": {
+              "title": "Dredging Survey"
+            },
+            "page_number": 1,
+            "reference_id": "2",
+            "relevance_score": 0.77
+          }
+        ],
+        "entities": [
+          {
+            "_workspace": "docs",
+            "description": "Operates the port and keeps the vessel-call ledger.",
+            "entity_name": "Harbor Authority",
+            "entity_type": "organization",
+            "file_path": "/corpus/harbor_ledger.pdf",
+            "source_id": "chunk-ledger-1"
+          }
+        ],
+        "relationships": [
+          {
+            "_workspace": "docs",
+            "description": "Commissioned the dredging of the channel.",
+            "file_path": "/corpus/dredging_survey.docx",
+            "keywords": "dredging, channel",
+            "source_id": "chunk-survey-1",
+            "src_id": "Harbor Authority",
+            "tgt_id": "North Channel",
+            "weight": 1.0
+          }
+        ]
+      },
+      "image_descriptions": [],
+      "sources": [
+        {
+          "chunks": [
+            {
+              "chunk_id": "chunk-ledger-1",
+              "chunk_idx": 1,
+              "content": "The harbor authority logged 412 vessel calls in the first quarter.",
+              "highlight_phrases": null,
+              "image_url": null,
+              "page_number": 3,
+              "thumbnail_url": null
+            },
+            {
+              "chunk_id": "chunk-ledger-2",
+              "chunk_idx": 2,
+              "content": "Figure 2 charts vessel calls by month, peaking in March.",
+              "highlight_phrases": null,
+              "image_url": "/images/docs/chunk-ledger-2?size=full",
+              "page_number": 4,
+              "thumbnail_url": "/images/docs/chunk-ledger-2?size=thumb"
+            }
+          ],
+          "cited_chunk_ids": null,
+          "download_url": null,
+          "id": "1",
+          "source_uri": "local://docs/harbor_ledger.pdf",
+          "title": "harbor_ledger.pdf",
+          "type": null
+        },
+        {
+          "chunks": [
+            {
+              "chunk_id": "chunk-survey-1",
+              "chunk_idx": 1,
+              "content": "Dredging of the north channel finished in February.",
+              "highlight_phrases": null,
+              "image_url": null,
+              "page_number": 1,
+              "thumbnail_url": null
+            }
+          ],
+          "cited_chunk_ids": null,
+          "download_url": null,
+          "id": "2",
+          "source_uri": "local://docs/dredging_survey.docx",
+          "title": "dredging_survey.docx",
+          "type": null
+        }
+      ],
+      "trace": {
+        "chunk_candidates": 9,
+        "retrieval_mode": "mix"
+      }
+    },
+    "no_workspace": {
+      "contexts": {
+        "chunks": [
+          {
+            "_workspace": "docs",
+            "chunk_id": "chunk-ledger-1",
+            "content": "The harbor authority logged 412 vessel calls in the first quarter.",
+            "file_path": "harbor_ledger.pdf",
+            "metadata": {
+              "title": "Harbor Ledger"
+            },
+            "page_number": 3,
+            "reference_id": "1",
+            "relevance_score": 0.91
+          },
+          {
+            "_workspace": "docs",
+            "chunk_id": "chunk-ledger-2",
+            "content": "Figure 2 charts vessel calls by month, peaking in March.",
+            "file_path": "harbor_ledger.pdf",
+            "metadata": {
+              "title": "Harbor Ledger"
+            },
+            "page_number": 4,
+            "reference_id": "1",
+            "relevance_score": 0.83
+          },
+          {
+            "_workspace": "docs",
+            "chunk_id": "chunk-survey-1",
+            "content": "Dredging of the north channel finished in February.",
+            "file_path": "dredging_survey.docx",
+            "metadata": {
+              "title": "Dredging Survey"
+            },
+            "page_number": 1,
+            "reference_id": "2",
+            "relevance_score": 0.77
+          }
+        ],
+        "entities": [
+          {
+            "_workspace": "docs",
+            "description": "Operates the port and keeps the vessel-call ledger.",
+            "entity_name": "Harbor Authority",
+            "entity_type": "organization",
+            "file_path": "/corpus/harbor_ledger.pdf",
+            "source_id": "chunk-ledger-1"
+          }
+        ],
+        "relationships": [
+          {
+            "_workspace": "docs",
+            "description": "Commissioned the dredging of the channel.",
+            "file_path": "/corpus/dredging_survey.docx",
+            "keywords": "dredging, channel",
+            "source_id": "chunk-survey-1",
+            "src_id": "Harbor Authority",
+            "tgt_id": "North Channel",
+            "weight": 1.0
+          }
+        ]
+      },
+      "image_descriptions": [],
+      "sources": [
+        {
+          "chunks": [
+            {
+              "chunk_id": "chunk-ledger-1",
+              "chunk_idx": 1,
+              "content": "The harbor authority logged 412 vessel calls in the first quarter.",
+              "highlight_phrases": null,
+              "image_url": null,
+              "page_number": 3,
+              "thumbnail_url": null
+            },
+            {
+              "chunk_id": "chunk-ledger-2",
+              "chunk_idx": 2,
+              "content": "Figure 2 charts vessel calls by month, peaking in March.",
+              "highlight_phrases": null,
+              "image_url": null,
+              "page_number": 4,
+              "thumbnail_url": null
+            }
+          ],
+          "cited_chunk_ids": null,
+          "download_url": null,
+          "id": "1",
+          "source_uri": "local://docs/harbor_ledger.pdf",
+          "title": "harbor_ledger.pdf",
+          "type": null
+        },
+        {
+          "chunks": [
+            {
+              "chunk_id": "chunk-survey-1",
+              "chunk_idx": 1,
+              "content": "Dredging of the north channel finished in February.",
+              "highlight_phrases": null,
+              "image_url": null,
+              "page_number": 1,
+              "thumbnail_url": null
+            }
+          ],
+          "cited_chunk_ids": null,
+          "download_url": null,
+          "id": "2",
+          "source_uri": "local://docs/dredging_survey.docx",
+          "title": "dredging_survey.docx",
+          "type": null
+        }
+      ],
+      "trace": {
+        "chunk_candidates": 9,
+        "retrieval_mode": "mix"
+      }
+    }
+  },
+  "stored": {
+    "contexts": {
+      "chunks": [
+        {
+          "_workspace": "docs",
+          "chunk_id": "chunk-ledger-1",
+          "content": "The harbor authority logged 412 vessel calls in the first quarter.",
+          "file_path": "/corpus/harbor_ledger.pdf",
+          "full_doc_id": "doc-ledger",
+          "metadata": {
+            "source_download_locator": "/corpus/harbor_ledger.pdf",
+            "source_uri": "local://docs/harbor_ledger.pdf",
+            "title": "Harbor Ledger"
+          },
+          "page_number": 3,
+          "reference_id": "1",
+          "relevance_score": 0.91
+        },
+        {
+          "_has_visual_asset": true,
+          "_workspace": "docs",
+          "chunk_id": "chunk-ledger-2",
+          "content": "Figure 2 charts vessel calls by month, peaking in March.",
+          "file_path": "/corpus/harbor_ledger.pdf",
+          "full_doc_id": "doc-ledger",
+          "image_mime_type": "image/png",
+          "metadata": {
+            "source_download_locator": "/corpus/harbor_ledger.pdf",
+            "source_uri": "local://docs/harbor_ledger.pdf",
+            "title": "Harbor Ledger"
+          },
+          "page_number": 4,
+          "reference_id": "1",
+          "relevance_score": 0.83
+        },
+        {
+          "_workspace": "docs",
+          "chunk_id": "chunk-survey-1",
+          "content": "Dredging of the north channel finished in February.",
+          "file_path": "/corpus/dredging_survey.docx",
+          "full_doc_id": "doc-survey",
+          "metadata": {
+            "source_download_locator": "/corpus/dredging_survey.docx",
+            "source_uri": "local://docs/dredging_survey.docx",
+            "title": "Dredging Survey"
+          },
+          "page_number": 1,
+          "reference_id": "2",
+          "relevance_score": 0.77
+        }
+      ],
+      "entities": [
+        {
+          "_workspace": "docs",
+          "description": "Operates the port and keeps the vessel-call ledger.",
+          "entity_name": "Harbor Authority",
+          "entity_type": "organization",
+          "file_path": "/corpus/harbor_ledger.pdf",
+          "source_id": "chunk-ledger-1"
+        }
+      ],
+      "relationships": [
+        {
+          "_workspace": "docs",
+          "description": "Commissioned the dredging of the channel.",
+          "file_path": "/corpus/dredging_survey.docx",
+          "keywords": "dredging, channel",
+          "source_id": "chunk-survey-1",
+          "src_id": "Harbor Authority",
+          "tgt_id": "North Channel",
+          "weight": 1.0
+        }
+      ]
+    },
+    "image_descriptions": [],
+    "trace": {
+      "chunk_candidates": 9,
+      "retrieval_mode": "mix"
+    }
+  },
+  "synthetic_data": "Every name, number and passage here is invented for this test."
+}

@@ -1,0 +1,8 @@
+# Pigsty's PostgreSQL extension repository (https://pigsty.io/docs/repo/pgsql/), signed by
+# Ruohang Feng (Pigsty) <rh@vonng.com>, key 9592A7BC7A682E7333376E09E7935D8DB9BD8B20
+# (https://pigsty.io/docs/repo/gpg/). pigsty.pref lets only pg_jieba come from it.
+Types: deb
+URIs: https://repo.pigsty.io/apt/pgsql/trixie
+Suites: trixie
+Components: main
+Signed-By: /etc/apt/keyrings/pigsty.asc

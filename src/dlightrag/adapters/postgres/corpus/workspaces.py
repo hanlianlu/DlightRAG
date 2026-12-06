@@ -64,7 +64,9 @@ INSERT INTO dlightrag_workspace_meta (workspace, display_name, embedding_model)
 VALUES ($1, $2, $3)
 ON CONFLICT (workspace)
 DO UPDATE SET display_name = EXCLUDED.display_name,
-              embedding_model = EXCLUDED.embedding_model,
+              embedding_model = COALESCE(
+                  NULLIF(EXCLUDED.embedding_model, ''), dlightrag_workspace_meta.embedding_model
+              ),
               updated_at = NOW()
 """
 

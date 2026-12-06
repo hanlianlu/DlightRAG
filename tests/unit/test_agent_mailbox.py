@@ -12,14 +12,14 @@ import pytest
 from pydantic import SecretStr
 
 from dlightrag.adapters.agent_mailbox import S3AgentMailbox
-from dlightrag.engine.answer.agent_browser.accounts import (
+from dlightrag.engine.agent.run.agent_browser.accounts import (
     generate_password,
 )
-from dlightrag.engine.answer.agent_browser.mailbox import (
+from dlightrag.engine.agent.run.agent_browser.mailbox import (
     AgentMailboxError,
     summarize_mail,
 )
-from dlightrag.engine.answer.agent_browser.passwords import (
+from dlightrag.engine.agent.run.agent_browser.passwords import (
     PASSWORD_MASK,
     FilledPasswords,
 )

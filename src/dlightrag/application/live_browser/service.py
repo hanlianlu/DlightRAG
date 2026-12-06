@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 
-from dlightrag.engine.answer.agent_browser.contracts import browser_failure
+from dlightrag.engine.agent.run.agent_browser.contracts import browser_failure
 
 from .models import LiveScreenshot, LiveSession, LiveSessions, RunAttachmentReader
 
@@ -52,7 +52,7 @@ class LiveBrowserService:
         address a reader is ever told — so the address is resolved here and the bytes are
         served once, under the same no-store rule as the live routes.
         """
-        stored = await self._runs.latest_run_attachment(
+        stored = await self._runs.latest_attachment(
             owner_id=owner_id, run_id=run_id, safe_name=SCREENSHOT_ATTACHMENT_NAME
         )
         if stored is None:

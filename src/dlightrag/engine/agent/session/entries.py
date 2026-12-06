@@ -55,15 +55,12 @@ class UserMessageEntry(SessionEntry):
     """
 
     content: JsonValue
-    acceptance_id: str | None = None
     origin: Literal["child_notification"] | None = None
 
     entry_type: ClassVar[str] = "user_message"
 
     def canonical_payload(self) -> JsonValue:
         payload: dict[str, Any] = {"content": self.content}
-        if self.acceptance_id is not None:
-            payload["acceptance_id"] = self.acceptance_id
         if self.origin is not None:
             payload["origin"] = self.origin
         return payload
@@ -87,7 +84,6 @@ class AssistantMessageEntry(SessionEntry):
     cost: JsonValue | None = None
     provider_state: JsonValue | None = None
     call: JsonValue | None = None
-    acceptance_id: str | None = None
 
     entry_type: ClassVar[str] = "assistant_message"
 
@@ -119,8 +115,6 @@ class AssistantMessageEntry(SessionEntry):
             payload["provider_state"] = self.provider_state
         if self.call is not None:
             payload["call"] = self.call
-        if self.acceptance_id is not None:
-            payload["acceptance_id"] = self.acceptance_id
         return payload
 
 
@@ -310,6 +304,11 @@ def decode_entry_payload(
     payload: Mapping[str, Any],
     parent_entry_id: EntryId | None = None,
 ) -> SessionEntry:
+    """Decode one stored entry; a payload field this release no longer writes is ignored.
+
+    A message the Host turns of an earlier release wrote carries an ``acceptance_id``, which no
+    fold reads any more: whether a question was answered is read from the entries around it.
+    """
     common = {
         "entry_id": entry_id,
         "session_id": session_id,
@@ -324,7 +323,6 @@ def decode_entry_payload(
         return UserMessageEntry(
             **common,
             content=payload["content"],
-            acceptance_id=(str(payload["acceptance_id"]) if payload.get("acceptance_id") else None),
             origin=origin,
         )
     if entry_type == "assistant_message":
@@ -347,7 +345,6 @@ def decode_entry_payload(
             cost=payload.get("cost"),
             provider_state=payload.get("provider_state"),
             call=payload.get("call"),
-            acceptance_id=(str(payload["acceptance_id"]) if payload.get("acceptance_id") else None),
         )
     if entry_type == "tool_result":
         return ToolResultMessageEntry(

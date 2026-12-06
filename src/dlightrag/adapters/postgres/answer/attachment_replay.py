@@ -9,12 +9,12 @@ from dataclasses import asdict
 from typing import Any
 
 from dlightrag.adapters.postgres.runtime._lease import hold_run_lease
-from dlightrag.engine.agent.session.entries import SessionEntry, ToolResultMessageEntry
-from dlightrag.engine.agent.tool_content import ToolResourceAttachmentPart, encode_tool_content
-from dlightrag.engine.answer.attachment_replay import (
+from dlightrag.engine.agent.run.attachment_replay import (
     AttachmentOccurrence,
     AttachmentReplaySelection,
 )
+from dlightrag.engine.agent.session.entries import SessionEntry, ToolResultMessageEntry
+from dlightrag.engine.agent.tool_content import ToolResourceAttachmentPart, encode_tool_content
 from dlightrag.engine.runtime.coordinator import LeaseLostError
 from dlightrag.engine.runtime.records import RunFetchedResource
 from dlightrag.engine.runtime.settlements import EffectHostUpdate

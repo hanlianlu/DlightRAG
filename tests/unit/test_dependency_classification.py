@@ -4,7 +4,6 @@
 import asyncio
 import socket
 import ssl
-import warnings
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import ModuleType
@@ -16,7 +15,6 @@ import httpx
 import httpx2
 import openai
 import pytest
-from google import genai
 
 from dlightrag.application.errors import CorpusUnavailableError
 from dlightrag.engine.dependencies import (
@@ -50,6 +48,48 @@ def _http_error(status: int) -> httpx.HTTPStatusError:
 @pytest.mark.parametrize("status", [401, 403, 400, 413, 422])
 def test_auth_input_and_context_rejections_are_not_transient(status: int) -> None:
     assert classify_transient_dependency(_http_error(status)) is None
+
+
+def _authentication_error() -> openai.AuthenticationError:
+    response = httpx2.Response(401, request=httpx2.Request("POST", "https://provider.example"))
+    return openai.AuthenticationError("bad key", response=response, body=None)
+
+
+def test_a_typed_dependency_error_is_classified_by_its_type_and_not_by_its_words() -> None:
+    from dlightrag.application.model_connections.registry import ModelSecretsUnreadable
+    from dlightrag.engine.dependencies import TransientDependencyError
+
+    # The wording the registry once had to avoid: "credentials" reads as a refusal in a message.
+    wording = TransientDependencyError(
+        "providers", "Model credentials cannot be opened with the key ring"
+    )
+    assert classify_transient_dependency(wording) == "providers"
+    assert classify_transient_dependency(ModelSecretsUnreadable()) == "providers"
+    assert classify_transient_dependency(TransientDependencyError("providers", "unauthorized")) == (
+        "providers"
+    )
+
+
+def test_what_a_typed_dependency_error_was_raised_while_handling_does_not_veto_it() -> None:
+    from dlightrag.application.model_connections.registry import ModelSecretsUnreadable
+
+    try:
+        try:
+            raise _authentication_error()
+        except openai.AuthenticationError:
+            raise ModelSecretsUnreadable()  # noqa: B904 - the implicit context is the point
+    except ModelSecretsUnreadable as raised:
+        assert isinstance(raised.__context__, openai.AuthenticationError)
+        assert classify_transient_dependency(raised) == "providers"
+
+
+def test_what_a_typed_dependency_error_names_as_its_cause_still_vetoes_it() -> None:
+    from dlightrag.application.model_connections.registry import ModelSecretsUnreadable
+
+    caused = ModelSecretsUnreadable()
+    caused.__cause__ = _authentication_error()
+
+    assert classify_transient_dependency(caused) is None
 
 
 _RETRYABLE = [408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529]
@@ -569,273 +609,6 @@ async def test_a_real_tls_handshake_rejection_is_classified_by_its_reason(
     assert any(name in seen for name in reasons), seen
     assert is_transient_request_failure(failure) is transient
     assert (classify_transient_dependency(failure) == "providers") is transient
-
-
-# google-genai sends its async requests through aiohttp, so Gemini failures are
-# aiohttp's own connection errors and must follow the same rules.
-
-
-class _AsyncioWithoutPauses(ModuleType):
-    """asyncio as google-genai's client sees it, minus its sleeps."""
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(asyncio, name)
-
-    @staticmethod
-    async def sleep(_delay: float, result: object = None) -> object:
-        return result
-
-
-@pytest.fixture
-def gemini_reconnects_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Skip the 1-10 s pause before google-genai's one hard-coded aiohttp reconnect."""
-    from google.genai import _api_client
-
-    monkeypatch.setattr(_api_client, "asyncio", _AsyncioWithoutPauses("asyncio"))
-
-
-async def _gemini_failure(
-    base_url: str,
-    *,
-    stream: bool = False,
-    timeout_ms: int = 5_000,
-) -> BaseException:
-    client = genai.Client(
-        api_key="test-key",
-        http_options=genai.types.HttpOptions(
-            base_url=base_url,
-            timeout=timeout_ms,
-            retry_options=genai.types.HttpRetryOptions(attempts=1),
-        ),
-    )
-    try:
-        if stream:
-            chunks = await client.aio.models.generate_content_stream(
-                model="gemini-test", contents="hi"
-            )
-            async for _chunk in chunks:
-                pass
-        else:
-            await client.aio.models.generate_content(model="gemini-test", contents="hi")
-    except Exception as exc:  # noqa: BLE001 - the failure is the subject
-        return exc
-    finally:
-        await client.aio.aclose()
-    raise AssertionError("the request did not fail")
-
-
-async def _read_request(reader: asyncio.StreamReader) -> None:
-    received = b""
-    while b"\r\n\r\n" not in received:
-        chunk = await reader.read(65_536)
-        if not chunk:
-            return
-        received += chunk
-    head, _, body = received.partition(b"\r\n\r\n")
-    length = next(
-        (
-            int(line.split(b":")[1])
-            for line in head.split(b"\r\n")
-            if line.lower().startswith(b"content-length:")
-        ),
-        0,
-    )
-    while len(body) < length and (chunk := await reader.read(65_536)):
-        body += chunk
-
-
-async def _close_after_request(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    await reader.read(65_536)
-    writer.close()
-
-
-@pytest.mark.usefixtures("gemini_reconnects_at_once")
-async def test_a_real_gemini_connection_reset_is_a_provider_interruption() -> None:
-    async with loopback_server(reset_on_accept) as port:
-        failure = await _gemini_failure(f"https://127.0.0.1:{port}")
-
-    assert isinstance(failure, aiohttp.ClientConnectorError)
-    assert classify_transient_dependency(failure) == "providers"
-    assert classify_transient_dependency(failure, component_hint="providers") == "providers"
-
-
-@pytest.mark.usefixtures("gemini_reconnects_at_once")
-async def test_a_real_gemini_dns_failure_is_a_provider_interruption(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # aiohttp resolves through socket.getaddrinfo; a stopped service's name does
-    # not resolve until it is back.
-    resolve = socket.getaddrinfo
-
-    def unresolvable(host: object, *args: object, **kwargs: object) -> object:
-        if host == "gemini.invalid":
-            raise socket.gaierror(socket.EAI_NONAME, "nodename nor servname provided")
-        return resolve(host, *args, **kwargs)  # pyright: ignore[reportArgumentType]
-
-    monkeypatch.setattr(socket, "getaddrinfo", unresolvable)
-    failure = await _gemini_failure("https://gemini.invalid")
-
-    assert isinstance(failure, aiohttp.ClientConnectorDNSError)
-    assert classify_transient_dependency(failure) == "providers"
-    assert classify_transient_dependency(failure, component_hint="providers") == "providers"
-
-
-@pytest.mark.usefixtures("gemini_reconnects_at_once")
-async def test_a_real_gemini_server_disconnect_is_a_provider_interruption() -> None:
-    async with loopback_server(_close_after_request) as port:
-        failure = await _gemini_failure(f"http://127.0.0.1:{port}")
-
-    assert isinstance(failure, aiohttp.ServerDisconnectedError)
-    assert classify_transient_dependency(failure) == "providers"
-
-
-@pytest.mark.usefixtures("gemini_reconnects_at_once")
-async def test_a_real_gemini_misconfigured_endpoint_is_not_an_outage(tmp_path: Path) -> None:
-    server_tls = loopback_certificate(tmp_path).server_context()
-    async with loopback_server(_close_after_request, tls=server_tls) as port:
-        untrusted = await _gemini_failure(f"https://127.0.0.1:{port}")
-    async with loopback_server(_plain_http) as port:
-        plain_http = await _gemini_failure(f"https://127.0.0.1:{port}")
-
-    assert isinstance(untrusted, aiohttp.ClientConnectorCertificateError)
-    assert isinstance(plain_http, aiohttp.ClientConnectorSSLError)
-    for failure in (untrusted, plain_http):
-        assert classify_transient_dependency(failure) is None
-        assert classify_transient_dependency(failure, component_hint="providers") is None
-
-
-async def test_a_real_aiohttp_socket_read_timeout_is_transient() -> None:
-    release = asyncio.Event()
-
-    async def stall(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        await reader.read(1024)
-        await release.wait()
-        writer.close()
-
-    async with loopback_server(stall) as port:
-        try:
-            timeout = aiohttp.ClientTimeout(sock_read=0.2)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                with pytest.raises(aiohttp.ServerTimeoutError) as raised:
-                    async with session.get(f"http://127.0.0.1:{port}/") as response:
-                        await response.read()
-        finally:
-            release.set()
-
-    assert classify_transient_dependency(raised.value) == "providers"
-
-
-def _cut_short(framing: str, close: str) -> Callable[..., Awaitable[None]]:
-    """Answer 200, send part of the body, then close (FIN) or reset (RST)."""
-
-    async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        await _read_request(reader)
-        if framing == "content-length":
-            writer.write(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                b'Content-Length: 5000\r\n\r\n{"candidates": ['
-            )
-        else:
-            event = b'data: {"candidates": [{"content": {"parts": [{"text": "h"}]}}]}\n\n'
-            writer.write(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                b"Transfer-Encoding: chunked\r\n\r\n" + b"%x\r\n%s\r\n" % (len(event), event)
-            )
-        await writer.drain()
-        if close == "reset":
-            await reset_on_accept(reader, writer)
-        else:
-            writer.close()
-
-    return respond
-
-
-@pytest.mark.usefixtures("gemini_reconnects_at_once")
-@pytest.mark.parametrize("framing", ["content-length", "chunked"])
-@pytest.mark.parametrize("close", ["fin", "reset"])
-async def test_a_real_gemini_response_cut_short_is_a_provider_interruption(
-    framing: str,
-    close: str,
-) -> None:
-    # aiohttp reports a truncated body as ClientPayloadError over an HTTP parser
-    # error whose parser code (400) must not read as an HTTP 400 rejection.
-    async with loopback_server(_cut_short(framing, close)) as port:
-        failure = await _gemini_failure(f"http://127.0.0.1:{port}", stream=framing == "chunked")
-
-    assert isinstance(failure, aiohttp.ClientPayloadError)
-    assert classify_transient_dependency(failure) == "providers"
-    assert classify_transient_dependency(failure, component_hint="providers") == "providers"
-
-
-@pytest.mark.usefixtures("gemini_reconnects_at_once")
-async def test_a_real_gemini_response_it_cannot_decode_is_not_an_outage() -> None:
-    async def undecodable(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        await _read_request(reader)
-        body = b"not gzip at all"
-        writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n"
-            + f"Content-Length: {len(body)}\r\n\r\n".encode()
-            + body
-        )
-        await writer.drain()
-        writer.close()
-
-    async with loopback_server(undecodable) as port:
-        failure = await _gemini_failure(f"http://127.0.0.1:{port}")
-
-    assert isinstance(failure, aiohttp.ClientPayloadError)
-    assert classify_transient_dependency(failure, component_hint="providers") is None
-
-
-async def test_a_real_gemini_request_timeout_needs_the_providers_hint() -> None:
-    # google-genai bounds a request with aiohttp's total timeout, which raises a
-    # bare TimeoutError: only the Run's providers hint can name its component.
-    release = asyncio.Event()
-
-    async def stall(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        await _read_request(reader)
-        await release.wait()
-        writer.close()
-
-    async with loopback_server(stall) as port:
-        try:
-            failure = await _gemini_failure(f"http://127.0.0.1:{port}", timeout_ms=200)
-        finally:
-            release.set()
-
-    assert isinstance(failure, TimeoutError)
-    assert classify_transient_dependency(failure, component_hint="providers") == "providers"
-    assert classify_transient_dependency(failure) is None
-
-
-async def test_a_real_proxy_refusing_gemini_is_a_provider_interruption(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def refuse_connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        await reader.read(65_536)
-        writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-        await writer.drain()
-        writer.close()
-
-    async with loopback_server(refuse_connect) as port:
-        monkeypatch.delenv("NO_PROXY")
-        monkeypatch.delenv("no_proxy")
-        monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{port}")
-        failure = await _gemini_failure("https://gemini.example.test")
-
-    assert isinstance(failure, aiohttp.ClientHttpProxyError)
-    with warnings.catch_warnings():
-        # ClientResponseError.code is a deprecated alias of .status.
-        warnings.simplefilter("error", DeprecationWarning)
-        assert classify_transient_dependency(failure) == "providers"
-        assert is_transient_request_failure(failure) is True
-
-
-def test_an_aiohttp_connection_reset_raised_directly_is_transient() -> None:
-    reset = aiohttp.ClientConnectionResetError("Cannot write to closing transport")
-
-    assert classify_transient_dependency(reset) == "providers"
-    assert is_transient_request_failure(reset) is True
 
 
 async def _s3_failure(endpoint: str) -> BaseException:

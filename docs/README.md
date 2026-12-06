@@ -38,7 +38,8 @@ why the product is shaped this way; they are not required reading to operate it.
 
 [System](diagrams/system.svg) shows DlightRAG's service processes, the shared
 state they use, and the neighbours a deployment reaches;
-[architecture](diagrams/architecture.svg) shows the Python layers, the composition
-root, and the separately distributed packages. The Web frontend's own layers are
+[architecture](diagrams/architecture.svg) shows the Python layers with the agent
+harness at the centre and the Agent Modules plugged into it, the composition root,
+and the separately distributed packages. The Web frontend's own layers are
 in [Architecture](architecture.md#web-frontend-ownership).
 

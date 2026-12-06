@@ -1,20 +1,16 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """One budget rule for the model calls an Answer Run is accepted and executed under."""
 
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
 
-from dlightrag.engine.agent.session.fold import PriorTurns
-from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
-from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS, ChatModelSelector
-from dlightrag.engine.ai.tokens import estimate_messages_tokens
-from dlightrag.engine.answer.capabilities import RequestModelContext
-from dlightrag.engine.answer.errors import AnswerInputOverflowError
-from dlightrag.engine.answer.execution.acceptance import (
+from dlightrag.agent_modules.profile_memory.memory import reserved_auto_recall_text
+from dlightrag.application.answer.capabilities import RequestModelContext
+from dlightrag.application.answer.execution.acceptance import (
     FAST_GENERATION,
     FAST_PLANNER,
     RESEARCH_PLANNER,
@@ -24,23 +20,32 @@ from dlightrag.engine.answer.execution.acceptance import (
     ResearchSeed,
     accept_history,
     reserved_memory_text,
+    worst_case_recall_block,
 )
-from dlightrag.engine.answer.execution.executor import _worst_case_recall_block
-from dlightrag.engine.answer.execution.input import AnswerRunInput
-from dlightrag.engine.answer.history import (
+from dlightrag.application.answer.execution.input import AnswerRunInput
+from dlightrag.application.answer.fast.composer import FastComposer
+from dlightrag.application.answer.mode import ModeResource
+from dlightrag.application.answer.router import AnswerModeRouter
+from dlightrag.engine.agent.run.contract import Accepted
+from dlightrag.engine.agent.run.errors import RunInputOverflowError
+from dlightrag.engine.agent.run.history import (
     HistoryProjectionOverflowError,
     HistoryProjectionTarget,
     project_history,
 )
-from dlightrag.engine.answer.memory import reserved_auto_recall_text
-from dlightrag.engine.answer.mode import ModeResource
-from dlightrag.engine.answer.router import AnswerModeRouter
-from dlightrag.engine.answer.synthesizer import AnswerSynthesizer
+from dlightrag.engine.agent.session.fold import PriorTurns
+from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
+from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS, ChatModelSelector
+from dlightrag.engine.ai.tokens import estimate_messages_tokens
+from dlightrag.engine.evidence.model import Admission
 from dlightrag.engine.rag.retrieval.models import (
     RetrievalOptions,
 )
 from dlightrag.engine.rag.retrieval.planner import RetrievalPlanner
+from tests.support.assembly import assembled
 from tests.support.callers import ANONYMOUS as _ANON
+from tests.support.model_connections import static_source
+from tests.support.plans import fast_run_plan
 from tests.unit.conftest import answer_image_policy
 from tests.unit.test_answer_executor import _executor
 from tests.unit.test_answer_service import _Capabilities, _request, _service, _Store
@@ -81,7 +86,7 @@ class _Planning:
     def __init__(self) -> None:
         self.calls: list[tuple[ModelProfile, dict[str, Any]]] = []
 
-    def planner_for(self, model_profile: ModelProfile | None = None) -> Any:
+    def planner_for(self, bindings: Any, model_profile: ModelProfile | None = None) -> Any:
         assert model_profile is not None
         return _Planner(model_profile, self.calls)
 
@@ -102,7 +107,7 @@ def _budget(
     return AnswerHistoryBudget(
         query="Summarize the filing",
         profiles=profiles or _profiles(),
-        planner_for=planning.planner_for,
+        planner_for=lambda profile: planning.planner_for(None, profile),
         schema=dict(_SCHEMA),
         answer_image_policy=lambda _profile: answer_image_policy(),
         image_descriptions=("Image 1: a revenue chart",),
@@ -140,7 +145,9 @@ def test_fast_calls_are_measured_on_their_own_models_with_the_full_reserve() -> 
 
 def test_research_plans_preserving_the_query_and_only_its_seed_compacts() -> None:
     planning = _Planning()
-    seed = ResearchSeed(tools=(), query_images=None, resource_manifest=(), image_budget=None)
+    seed = ResearchSeed(
+        tools=(), sections=(), query_images=None, resource_manifest=(), image_budget=None
+    )
 
     planner, first_request = _budget(planning).research_targets(seed)
 
@@ -196,7 +203,9 @@ def test_a_routing_call_that_cannot_fit_resolves_auto_to_research() -> None:
         history=_HISTORY,
         requested_mode="auto",
         allowed_modes=frozenset({"fast", "research"}),
-        research=ResearchSeed(tools=(), query_images=None, resource_manifest=(), image_budget=None),
+        research=ResearchSeed(
+            tools=(), sections=(), query_images=None, resource_manifest=(), image_budget=None
+        ),
         mode_resources=(),
         web_search=False,
     )
@@ -211,7 +220,7 @@ def test_an_explicit_fast_request_that_cannot_hold_its_reserve_names_the_planner
         profiles=_profiles(extract=ModelProfile(context_window_tokens=30_000)),
     )
 
-    with pytest.raises(AnswerInputOverflowError, match=f"^{FAST_PLANNER} fixed input"):
+    with pytest.raises(RunInputOverflowError, match=f"^{FAST_PLANNER} fixed input"):
         accept_history(
             budget,
             history=(),
@@ -237,11 +246,11 @@ def test_execution_reserves_the_memory_acceptance_recorded(
     accepted = reserved_memory_text(enabled=recorded.get("profile_memory_enabled", True))
 
     assert accepted == (reserved_auto_recall_text() if reserves else "")
-    assert _worst_case_recall_block(recorded) == accepted
+    assert worst_case_recall_block(recorded) == accepted
 
 
 class _DistinctProfileCapabilities(_Capabilities):
-    def current_profiles(self) -> dict[ChatModelSelector, ModelProfile]:
+    def current_profiles(self, bindings: Any) -> dict[ChatModelSelector, ModelProfile]:
         return _profiles()
 
     def answer_image_policy(self, profile: ModelProfile, /) -> Any:
@@ -262,7 +271,7 @@ _FAST_QUERY = ModelProfile(context_window_tokens=200_000, max_output_tokens=16_0
 class _AffordableFastCapabilities(_DistinctProfileCapabilities):
     """The distinct-profile fixture with an extract and query call that can hold the reserve."""
 
-    def current_profiles(self) -> dict[ChatModelSelector, ModelProfile]:
+    def current_profiles(self, bindings: Any) -> dict[ChatModelSelector, ModelProfile]:
         return _profiles(extract=_FAST_EXTRACT, query=_FAST_QUERY)
 
 
@@ -272,8 +281,8 @@ async def test_acceptance_and_execution_measure_the_fast_requests_actually_sent(
     """Each side's Fast targets measure the requests the planner and answer model get.
 
     Both sides build their targets with one method, so comparing them with each other
-    proves nothing; each is compared with what the real planner and the real answer
-    synthesizer send for the same history, as the routing test does.
+    proves nothing; each is compared with what the real planner and the real Fast
+    composer send for the same history, as the routing test does.
     """
     built: list[tuple[HistoryProjectionTarget, ...]] = []
     fast_targets = AnswerHistoryBudget.fast_targets
@@ -297,7 +306,7 @@ async def test_acceptance_and_execution_measure_the_fast_requests_actually_sent(
         capabilities=capabilities,
         memory_capability=memory_on,
     )
-    await service.create(request=_request(mode="fast"), owner_id="owner-1", caller=_ANON)
+    await service.runs.create(request=_request(mode="fast"), owner_id="owner-1", caller=_ANON)
     prepared = store.created[0]["prepared_input"]
     accepted = AnswerRunInput.from_prepared_input(prepared)
 
@@ -309,7 +318,7 @@ async def test_acceptance_and_execution_measure_the_fast_requests_actually_sent(
     }
     executor._resources.resolve = AsyncMock(  # type: ignore[method-assign]
         return_value=SimpleNamespace(
-            models=capabilities.request_model_context(pinned),
+            models=capabilities.request_model_context(static_source().head(), pinned),
             current_images=[],
             resource_manifest=(),
             web_sources=None,
@@ -319,24 +328,26 @@ async def test_acceptance_and_execution_measure_the_fast_requests_actually_sent(
             current_image_count=0,
         )
     )
-    run = await executor.prepare_orchestrated_run(
+    run = await assembled(
+        executor,
+        bindings=cast(Any, static_source().head()),
         query=accepted.query,
         workspaces=list(accepted.workspaces),
         retrieval=RetrievalOptions(),
         filters=None,
         resources=None,
         pinned_image_descriptions=accepted.image_descriptions,
-        worst_case_memory=_worst_case_recall_block(prepared),
+        worst_case_memory=worst_case_recall_block(prepared),
         projected_history=PriorTurns(),
         model_profiles=pinned,
-        resolved_mode="fast",
         resource_identity=accepted.resource_identity,
         pinned_models=accepted.pinned_models,
+        accepted=Accepted(plan=fast_run_plan()),
     )
 
     summary = "Earlier conversation: the filing is for 2025."
     # The owner's standing memory block is what both sides reserve for generation.
-    memory = _worst_case_recall_block(prepared)
+    memory = worst_case_recall_block(prepared)
     assert memory
     planner_sent: list[list[dict[str, Any]]] = []
 
@@ -350,29 +361,22 @@ async def test_acceptance_and_execution_measure_the_fast_requests_actually_sent(
         schema=dict(_SCHEMA),
         current_image_descriptions=list(accepted.image_descriptions) or None,
     )
-    answer_sent: list[list[dict[str, Any]]] = []
-
-    async def answer_model(**kwargs: Any) -> AsyncIterator[str]:
-        answer_sent.append(kwargs["messages"])
-
-        async def tokens() -> AsyncIterator[str]:
-            yield "ok"
-
-        return tokens()
-
-    await AnswerSynthesizer(
-        image_policy=answer_image_policy(),
-        model_profile=pinned["query"],
-        model_func=answer_model,
-    ).generate_stream(
-        accepted.query,
-        {"chunks": [], "entities": [], "relationships": []},
-        conversation_history=PriorTurns(_HISTORY, episodic_summary=summary),
-        memory_text=memory,
-    )
+    answer_sent = [
+        FastComposer(
+            image_policy=answer_image_policy(),
+            model_profile=pinned["query"],
+        )
+        .compose(
+            accepted.query,
+            Admission(),
+            conversation_history=PriorTurns(_HISTORY, episodic_summary=summary),
+            memory_text=memory,
+        )
+        .messages
+    ]
 
     accepted_targets, executed_targets = built
-    assert executed_targets is run.fast_history_targets
+    assert run.fast is not None and executed_targets is run.fast.targets
     for planner, generation in (accepted_targets, executed_targets):
         assert (planner.name, generation.name) == (FAST_PLANNER, FAST_GENERATION)
         assert planner.measure_input(_HISTORY, summary) == estimate_messages_tokens(planner_sent[0])

@@ -12,4 +12,9 @@ class MemoryWriteRejectedError(Exception):
         self.public_message = public_message
 
 
-__all__ = ["MemoryWriteRejectedError"]
+class EmbeddingUnavailableError(Exception):
+    """The embedder cannot embed a query now, for a reason that is its configuration and not a
+    fault of the query: recall serves its exact and sparse legs without the dense one."""
+
+
+__all__ = ["EmbeddingUnavailableError", "MemoryWriteRejectedError"]

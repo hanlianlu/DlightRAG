@@ -489,12 +489,14 @@ class CompletionProvider(ABC):
         api_family: ApiFamily = "chat_completion",
         timeout: float = 120.0,
         max_retries: int = 3,
+        request_headers: Mapping[str, str] | None = None,
     ) -> None:
         self._api_key = api_key
         self._base_url = base_url
         self._api_family = api_family
         self._timeout = timeout
         self._max_retries = max_retries
+        self._request_headers = dict(request_headers or {})
         self.last_reasoning: str = ""
 
     @abstractmethod

@@ -34,7 +34,7 @@ from typing import Any
 from dlightrag_memory.consolidation import PlannedWrite
 
 from dlightrag.adapters.postgres.core._migrations import ForeignKeyRequirement, TableRequirement
-from dlightrag.engine.answer.memory import (
+from dlightrag.agent_modules.profile_memory.memory import (
     PendingSession,
     SessionMemoryPlan,
     SessionMemoryProgress,

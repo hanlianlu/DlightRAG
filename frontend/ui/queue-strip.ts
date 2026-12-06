@@ -197,7 +197,7 @@ export class DlQueueStrip extends LightElement {
       return html`
         <li class=${styles.row}>
           <input
-            class=${styles.input}
+            class="dl-input ${styles.input}"
             .value=${this.#draft}
             aria-label=${msg('Queued message', {id: 'queueStrip.messageAria'})}
             @input=${(event: Event) => {
@@ -264,7 +264,7 @@ export class DlQueueStrip extends LightElement {
           </button>
           ${this.#expanded
             ? html`
-              <ol class=${styles.list}>
+              <ol class=${styles.list} role="list">
                 ${repeat(this.#items, (item) => item.messageId, (item, index) => this.#row(item, index))}
               </ol>`
             : nothing}

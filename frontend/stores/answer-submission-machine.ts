@@ -80,7 +80,9 @@ const answerSubmissionMachine = setup({
         'conversation_missing',
       ].includes(error.kind)
         || error.status === 400 || error.status === 401 || error.status === 403
-        || error.status === 413 || error.status === 422;
+        || error.status === 413 || error.status === 422
+        // An administrator's Settings repair this, not a second send of the same draft.
+        || error.errorKind === 'no_model_configured';
     },
     conflictFailure: (_, params: {error: unknown}) => submissionError(params.error).status === 409,
     acceptedOutcome: (_, params: {output: unknown}) =>

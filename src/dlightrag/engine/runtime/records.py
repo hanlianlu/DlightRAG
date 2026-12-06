@@ -7,16 +7,13 @@ import json
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
-from dlightrag.engine.agent.session.ids import SessionId
-from dlightrag.engine.agent.session.repository import AgentSessionRepository
-from dlightrag.engine.agent.tools.contracts import DeclaredSource
 from dlightrag.engine.runtime.agentspace import AgentspaceStore
 from dlightrag.engine.runtime.contracts import RunKind, RunLane, RunPhase, RunStatus
 from dlightrag.engine.runtime.policy import MAX_RECLAIMS_WITHOUT_PROGRESS
-from dlightrag.engine.runtime.progress import RunProgressStore
-from dlightrag.engine.runtime.settlements import EffectHostUpdate, FetchedResourceSettlementUpdate
+from dlightrag.engine.runtime.settlements import FetchedResourceSettlementUpdate
+from dlightrag.engine.sources import DeclaredSource
 
 # Event labels are executor-owned. RunRuntime orders and persists them without
 # importing an operation-specific vocabulary.
@@ -154,9 +151,9 @@ class RunRecord:
 
     Durable progress replaces the checkpoint-era turn and recovery counters:
     ``durable_progress_version`` advances only on live fenced work — model
-    turn appends, compaction appends, live effect settlements, and Fast stage
-    settlements. Recovery prelude (interrupted ``never`` intents, contract
-    changes, workspace-epoch handoff) does not advance it.
+    turn appends, compaction appends, and live effect settlements. Recovery
+    prelude (interrupted ``never`` intents, contract changes, workspace-epoch
+    handoff) does not advance it.
     """
 
     run_id: str
@@ -284,6 +281,21 @@ class RunCreation:
     replayed: bool
 
 
+class SessionRepository(Protocol):
+    """The Session store a claimed Run carries: coherent reads and the atomic transaction.
+
+    The runtime only carries it from the claim to the executor, so it names none of the Session's
+    types. The agent kernel's ``AgentSessionRepository`` is what the executor reads it as, and the
+    kernel's repository satisfies this one.
+    """
+
+    async def load(self, session_id: Any) -> Any: ...
+
+    async def refresh(self, session_id: Any, *, previous: Any) -> Any: ...
+
+    async def transact(self, *, session_id: Any, fencing_epoch: int, transaction: Any) -> Any: ...
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class RunExecutionContext:
     """The immutable claim-bound execution surface one worker receives.
@@ -299,8 +311,7 @@ class RunExecutionContext:
     worker_id: str
     lease_owner: str
     fencing_epoch: int
-    _session_repository: AgentSessionRepository[EffectHostUpdate] | None
-    _progress_store: RunProgressStore | None
+    _session_repository: SessionRepository | None
     workspace_store: AgentspaceStore | None
 
     def __init__(
@@ -311,8 +322,7 @@ class RunExecutionContext:
         worker_id: str,
         lease_owner: str,
         fencing_epoch: int,
-        session_repository: AgentSessionRepository[EffectHostUpdate] | None = None,
-        progress_store: RunProgressStore | None = None,
+        session_repository: SessionRepository | None = None,
         workspace_store: AgentspaceStore | None = None,
     ) -> None:
         object.__setattr__(self, "owner_id", owner_id)
@@ -321,22 +331,14 @@ class RunExecutionContext:
         object.__setattr__(self, "lease_owner", lease_owner)
         object.__setattr__(self, "fencing_epoch", fencing_epoch)
         object.__setattr__(self, "_session_repository", session_repository)
-        object.__setattr__(self, "_progress_store", progress_store)
         object.__setattr__(self, "workspace_store", workspace_store)
 
     @property
-    def session_repository(self) -> AgentSessionRepository[EffectHostUpdate]:
-        """Return the Answer-owned Session binding for this claimed run."""
+    def session_repository(self) -> SessionRepository:
+        """Return the Session repository bound to this claimed run."""
         if self._session_repository is None:
             raise RuntimeError("claimed run has no Agent Session repository")
         return self._session_repository
-
-    @property
-    def progress_store(self) -> RunProgressStore:
-        """Return the Answer-owned progress binding for this claimed run."""
-        if self._progress_store is None:
-            raise RuntimeError("claimed run has no Answer progress store")
-        return self._progress_store
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,7 +347,6 @@ class ClaimedRun:
 
     run: RunRecord
     execution: RunExecutionContext
-    pinned_session_id: SessionId | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,26 +397,7 @@ class WaitingForRepair:
     checkpoint: Mapping[str, Any]
 
 
-@dataclass(frozen=True, slots=True)
-class AlreadyCommittedTerminal:
-    """Execution atomically committed a known terminal row and event."""
-
-    terminal: TerminalOutcome
-
-    def __post_init__(self) -> None:
-        terminal = self.terminal
-        if (
-            not terminal.committed
-            or terminal.status not in _TERMINAL_STATUSES
-            or terminal.event_sequence is None
-            or terminal.event_sequence < 1
-        ):
-            raise ValueError("already-committed execution outcome requires a known terminal")
-
-
-type RunExecutionOutcome = (
-    Succeeded | Failed | Deferred | WaitingForRepair | AlreadyCommittedTerminal
-)
+type RunExecutionOutcome = Succeeded | Failed | Deferred | WaitingForRepair
 
 
 @dataclass(frozen=True, slots=True)

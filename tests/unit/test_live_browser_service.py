@@ -7,9 +7,9 @@ from typing import Any
 
 import pytest
 
-from dlightrag.application.answer_runs.service import RunResourceDescriptor
+from dlightrag.application.answer.service.contracts import RunResourceDescriptor
 from dlightrag.application.live_browser.service import LiveBrowserService
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
 )
 
@@ -41,7 +41,7 @@ class FakeRuns:
         self.stored = stored or {}
         self.asked: list[tuple[str, str, str]] = []
 
-    async def latest_run_attachment(
+    async def latest_attachment(
         self, *, owner_id: str, run_id: str, safe_name: str
     ) -> tuple[RunResourceDescriptor, bytes] | None:
         self.asked.append((owner_id, run_id, safe_name))

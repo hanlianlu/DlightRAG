@@ -13,12 +13,12 @@ from pathlib import Path
 
 import pytest
 
-from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
-from dlightrag.engine.answer.publication import (
+from dlightrag.agent_modules.artifacts.publication import (
     ArtifactValidationError,
     prepare_artifact_attachment,
     validate_publication,
 )
+from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
 
 DOCUMENT = (
     "Every claim in a draft is checked against the passage it cites before the answer leaves "

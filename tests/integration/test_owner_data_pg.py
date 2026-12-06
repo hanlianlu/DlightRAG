@@ -21,6 +21,7 @@ from dlightrag_memory import Memory, MemoryOperation, MemoryProvenance
 from dlightrag_memory.postgres import PostgresMemoryStore
 
 from dlightrag.adapters.postgres.corpus.workspaces import PGWorkspaceRegistry
+from dlightrag.adapters.postgres.notices import PGNoticeStore
 from dlightrag.adapters.postgres.owner_data import (
     created_corpus_workspaces,
     erase_owner,
@@ -29,8 +30,16 @@ from dlightrag.adapters.postgres.owner_data import (
 from dlightrag.adapters.postgres.owner_data_corpora import corpus_deletion_deliverer
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
 from dlightrag.adapters.postgres.web.web_conversations import PGWebConversationStore
+from dlightrag.application.notices.core_types import (
+    OPERATOR_NOTE,
+    SCHEDULE_PAUSED,
+    OperatorNoteParams,
+    ScheduleParams,
+)
+from dlightrag.application.notices.model import DEPLOYMENT, Audience, Reader, Severity
+from dlightrag.application.notices.service import decide
+from dlightrag.engine.agent.run.agentspace import run_root
 from dlightrag.engine.agent.skills import owner_skill_root
-from dlightrag.engine.answer.agentspace import run_root
 from dlightrag.engine.runtime.records import (
     PendingArtifact,
     PreparedRunEnvelope,
@@ -111,6 +120,29 @@ async def _seed(pool: Any, *, workspace_root: Path, skills_root: Path) -> str:
             """,
             OWNER,
         )
+    # An owner's Notice and their receipt, the deployment's Notice they marked Done and that they
+    # and another reader have read, and another owner's Notice: the erase takes the first two and
+    # the owner's receipt, forgets who marked the deployment's Done, and leaves the rest.
+    notices = PGNoticeStore(pool=pool)
+    owned = SCHEDULE_PAUSED.draft(Audience.owned_by(OWNER), "s1", ScheduleParams(name="Weekly"))
+    deployment = OPERATOR_NOTE.draft(
+        DEPLOYMENT, "a", OperatorNoteParams(title="Maintenance"), severity=Severity.INFO
+    )
+    others = SCHEDULE_PAUSED.draft(
+        Audience.owned_by("someone-else"), "s9", ScheduleParams(name="Another owner")
+    )
+    for draft in (owned, deployment, others):
+        await notices.apply(draft, lambda standing, draft=draft: decide(standing, draft))
+    async with pool.acquire() as conn:
+        ids = {
+            str(row["key"]): str(row["notice_id"])
+            for row in await conn.fetch("SELECT notice_id, key FROM dlightrag_notices")
+        }
+    assert await notices.resolve_by(ids[deployment.key], Reader(OWNER, deployment=True))
+    for key in (owned.key, deployment.key):
+        await notices.mark_read(Reader(OWNER, deployment=True), ids[key])
+        await notices.mark_read(Reader("someone-else", deployment=True), ids[key])
+    await notices.mark_read(Reader("someone-else", deployment=True), ids[others.key])
     tree = run_root(workspace_root, OWNER, run_id)
     tree.mkdir(parents=True)
     shard = tree.parent
@@ -170,6 +202,7 @@ async def pool() -> AsyncIterator[Any]:
     try:
         await PGRunStore(pool=created).initialize()
         await PostgresMemoryStore(pool=created).initialize()
+        await PGNoticeStore(pool=created).initialize(validate_only=False)
         yield created
     finally:
         await created.close()
@@ -189,6 +222,14 @@ async def test_export_and_erase_leave_no_residue(pool: Any, tmp_path: Path) -> N
     assert exported.rows["web_conversations"] == 1
     assert exported.rows["dlightrag_memory_records"] == 1
     assert exported.blob_count == 1
+    # A Notice that is the owner's, and their receipts on it and on the deployment's.
+    assert exported.rows["dlightrag_notices"] == 1
+    assert exported.rows["dlightrag_notice_reads"] == 2
+    exported_notices = (exported.path / "dlightrag_notices.jsonl").read_text()
+    assert "Weekly" in exported_notices
+    # Nothing of another owner, nor of the deployment's, is in this owner's package.
+    assert "Another owner" not in exported_notices and "Maintenance" not in exported_notices
+    assert "someone-else" not in (exported.path / "dlightrag_notice_reads.jsonl").read_text()
     assert _MEMORY_BODY in (exported.path / "dlightrag_memory_records.jsonl").read_text()
     assert (exported.path / "skills" / "mine" / "SKILL.md").is_file()
     assert "sealed" not in (exported.path / "dlightrag_agent_accounts.jsonl").read_text()
@@ -218,6 +259,18 @@ async def test_export_and_erase_leave_no_residue(pool: Any, tmp_path: Path) -> N
         )
 
     assert residue == {}
+    assert erased.deleted["dlightrag_notices"] == 1
+    # The receipt on their own Notice went with it; the one on the deployment's is theirs to erase.
+    assert erased.deleted["dlightrag_notice_reads"] == 1
+    async with pool.acquire() as conn:
+        # The deployment's Notice is nobody's and another owner's is theirs, and another reader's
+        # receipts on both are theirs; the deployment's stays resolved but no longer names who.
+        assert await conn.fetchval("SELECT count(*) FROM dlightrag_notices") == 2
+        assert await conn.fetchval("SELECT count(*) FROM dlightrag_notice_reads") == 2
+        done = await conn.fetchrow(
+            "SELECT resolved_at, resolved_by FROM dlightrag_notices WHERE type = 'operator.note'"
+        )
+        assert (done["resolved_at"] is not None, done["resolved_by"]) == (True, None)
     assert erased.deleted["dlightrag_runs"] >= 1
     assert erased.deleted["dlightrag_agent_accounts"] == 1
     assert erased.telemetry_rows == 4

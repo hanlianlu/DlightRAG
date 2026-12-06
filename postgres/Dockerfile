@@ -1,39 +1,34 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-# PostgreSQL 18 with pgvector + pg_textsearch + pg_jieba for dlightrag.
+# PostgreSQL 19 with pgvector + pg_textsearch + pg_jieba for dlightrag.
+#
+# Every extension is an apt package; nothing is built from source. pgvector and
+# pg_textsearch come from PGDG, which the official image already configures. pg_jieba
+# comes from Pigsty's repository, whose key is vendored in apt/ and whose apt preference
+# admits that one package and nothing else.
 #
 # No Apache AGE: the graph lives in plain tables via LightRAG's
-# PGTableGraphStorage, so this image needs no graph extension, no
-# shared_preload_libraries entry, and no source build for one.
+# PGTableGraphStorage, so this image needs no graph extension.
 
-FROM pgvector/pgvector:pg18
+FROM postgres:19.0-trixie
 
-ARG PG_TEXTSEARCH_REF=v1.5.1
-ARG PG_JIEBA_REF=v2.0.1
+# Each extension is pinned to its latest stable upstream release; the trailing * takes the
+# repository's current packaging of it, so a rebuild of the same release still installs.
+ARG PGVECTOR_VERSION=0.8.7-*
+ARG PG_TEXTSEARCH_VERSION=1.6.0*
+ARG PG_JIEBA_VERSION=2.0.1-*
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential git ca-certificates postgresql-server-dev-18 libreadline-dev \
-    cmake \
-    && update-ca-certificates \
-    && git clone --branch ${PG_TEXTSEARCH_REF} --depth 1 https://github.com/timescale/pg_textsearch.git /tmp/pg_textsearch \
-    && cd /tmp/pg_textsearch \
-    && make install \
-    && cd / \
-    && rm -rf /tmp/pg_textsearch \
-    && git clone --branch ${PG_JIEBA_REF} --depth 1 --recurse-submodules https://github.com/jaiminpan/pg_jieba.git /tmp/pg_jieba \
-    && cd /tmp/pg_jieba \
-    && mkdir build \
-    && cd build \
-    && PG_SERVER_INCLUDEDIR="$(pg_config --includedir-server)" \
-    && PG_INCLUDEDIR="$(pg_config --includedir)" \
-    && cmake \
-        -DCMAKE_C_FLAGS="-I${PG_SERVER_INCLUDEDIR} -I${PG_INCLUDEDIR}" \
-        -DCMAKE_CXX_FLAGS="-I${PG_SERVER_INCLUDEDIR} -I${PG_INCLUDEDIR}" \
-        .. \
-    && make install \
-    && cd / \
-    && rm -rf /tmp/pg_jieba \
-    && apt-get purge -y build-essential git postgresql-server-dev-18 libreadline-dev cmake \
-    && apt-get autoremove -y \
+COPY apt/pigsty.asc /etc/apt/keyrings/pigsty.asc
+COPY apt/pigsty.sources /etc/apt/sources.list.d/pigsty.sources
+COPY apt/pigsty.pref /etc/apt/preferences.d/pigsty.pref
+
+RUN export DEBIAN_FRONTEND=noninteractive \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        "postgresql-${PG_MAJOR}-pgvector=${PGVECTOR_VERSION}" \
+        "postgresql-${PG_MAJOR}-pg-textsearch=${PG_TEXTSEARCH_VERSION}" \
+        "postgresql-${PG_MAJOR}-pg-jieba=${PG_JIEBA_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
 
 # Auto-create extensions on database init

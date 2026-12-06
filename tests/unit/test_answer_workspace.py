@@ -12,14 +12,16 @@ from typing import Any
 
 import pytest
 
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
-from dlightrag.engine.answer import agentspace as agentspace_module
-from dlightrag.engine.answer.agentspace import (
+from dlightrag.engine.agent.environment.agentspace import AgentspaceEnvironment
+from dlightrag.engine.agent.environment.execution import SandboxExecutionAdapter
+from dlightrag.engine.agent.environment.layers import DeclaredLayers
+from dlightrag.engine.agent.environment.sandbox import SandboxBinding
+from dlightrag.engine.agent.run import agentspace as agentspace_module
+from dlightrag.engine.agent.run.agentspace import (
     AgentspaceIntegrityError,
     AgentspaceReclaimer,
     AgentspaceUnavailable,
     agentspace_reclaimer,
-    bind_run_agentspace,
     copy_epoch_verified,
     epoch_paths,
     materialize_session_notes,
@@ -29,11 +31,12 @@ from dlightrag.engine.answer.agentspace import (
     run_root,
     write_spill_file,
 )
-from dlightrag.engine.answer.session_notes import SessionNotesPlane
+from dlightrag.engine.agent.run.session_notes import SessionNotesPlane
 from dlightrag.engine.runtime.agentspace import CommittedSpillRecord, SessionNoteRecord
 from dlightrag.engine.runtime.coordinator import LeaseLostError
 from dlightrag.engine.runtime.records import DeletedRun
 from dlightrag.engine.runtime.settlements import InventoryPathRecord
+from tests.support.host_sandbox import HostSandboxProvider, bind_run_agentspace
 from tests.support.workspace_store import InMemoryWorkspaceStore
 
 
@@ -104,27 +107,32 @@ def _assert_no_temp_recovery_tree(root: Path, destination: int) -> None:
 
 
 @pytest.mark.asyncio
-async def test_binding_without_an_adapter_still_binds_a_confined_environment(
+async def test_binding_opens_the_runs_sandbox_for_its_claim_with_its_pinned_egress(
     tmp_path: Path,
 ) -> None:
-    """The fallback adapter is confined, so no bind path is an unconfined one.
+    """The sandbox belongs to the claim: its Run, its fencing epoch and the egress it was accepted with.
 
-    Confinement is part of what an enabled execution environment *is* (ADR 0024): a
-    caller that binds without supplying an adapter gets a rooted environment under the
-    default policy rather than a host-authority one.
+    A recovered attempt binds at a later epoch and opens a sandbox of its own, which is what lets
+    the sweeper tell the earlier attempt's sandbox from the one in use (ADR 0122).
     """
+    provider = HostSandboxProvider()
     bound = await bind_run_agentspace(
         workspace_root=tmp_path,
         owner_id="owner",
-        run_id="run-confined",
-        fencing_epoch=1,
+        run_id="run-sandboxed",
+        fencing_epoch=3,
         recorded_epoch=None,
         store=InMemoryWorkspaceStore(),
+        execution_adapter=SandboxExecutionAdapter(DeclaredLayers(), provider),
+        egress="allowlist",
     )
 
-    environment = bound.environment
-    assert isinstance(environment, LocalExecutionEnvironment)
-    assert environment._confinement is not None  # pyright: ignore[reportPrivateUsage]
+    [spec] = provider.opened
+    assert spec.binding == SandboxBinding(
+        run_id="run-sandboxed", owner_id="owner", fencing_epoch=3, egress="allowlist"
+    )
+    assert spec.workspace == bound.workspace.resolve()
+    assert isinstance(bound.environment, AgentspaceEnvironment)
 
 
 @pytest.mark.asyncio
@@ -1065,7 +1073,7 @@ async def test_the_audit_reports_orphans_and_deletes_nothing(tmp_path: Path) -> 
     deployment does not own has to be countable before anything is asked to remove
     it. Both directories therefore still exist after the pass.
     """
-    from dlightrag.engine.answer.agentspace import audit_run_agentspaces
+    from dlightrag.engine.agent.run.agentspace import audit_run_agentspaces
 
     owner = "owner"
     live_id = str(uuid.uuid4())
@@ -1099,7 +1107,7 @@ def test_the_root_rule_follows_a_named_path_whatever_the_execution_mode(
     An unnamed root is the default path, and only an enabled configuration owns it;
     disabled does not invent it.
     """
-    from dlightrag.engine.answer.agentspace import (
+    from dlightrag.engine.agent.run.agentspace import (
         agentspace_reclaimer,
         resolve_agentspace_root,
     )
@@ -1109,7 +1117,7 @@ def test_the_root_rule_follows_a_named_path_whatever_the_execution_mode(
         named
     )
     assert resolve_agentspace_root(execution_environment="disabled", workspace_root=None) is None
-    default = resolve_agentspace_root(execution_environment="trust", workspace_root=None)
+    default = resolve_agentspace_root(execution_environment="sandbox", workspace_root=None)
     assert default is not None and default.is_absolute()
     assert agentspace_reclaimer(execution_environment="disabled", workspace_root=named) is not None
     assert agentspace_reclaimer(execution_environment="disabled", workspace_root=None) is None

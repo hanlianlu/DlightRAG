@@ -536,9 +536,8 @@ withholds the file: an unattested verdict is served beside the Artifacts it cove
 names no verifier (no Skill, a Skill that declares none, an unreadable declaration, a log that cannot
 name the Skill) is served the same way. It never turns a succeeded run into a failed one.
 
-`trace.agent_shell_confinement` states what the answering Agent's processes could be
-confined to on the host that produced the Run, in the same closed shape `/health`
-reports. A Research Run's `trace.agent_turns` counts its own model calls, and
+`trace.agent_shell_confinement` states what the answering Agent's processes ran in, in the
+same closed shape `/health` reports. A Research Run's `trace.agent_turns` counts its own model calls, and
 `trace.prompt_cache` aggregates their billed prompt and cache hits (`turns`,
 `prompt_tokens`, `cache_hit_tokens`, `cold_turns`); both count the attempt that finished
 the Run, so a Run recovered after a crash reports only the calls made after its recovery.
@@ -559,11 +558,23 @@ carries call metadata and the subject only, while full tool arguments and model-
 results live in the Session transcript, and in the training export where that Session is exported with
 the owner's consent ([ADR 0044](adr/0044-the-training-dataset-is-a-full-re-export-of-whole-consented-sessions.md)).
 
+`trace.agent_operations` is one record per Agent Operation the Run ran, in order, for every
+Answer, Fast included: `operation_id`, `purpose`, `status` and `usage`. `purpose` is
+`research` (a Research Run's first), `fast` (the one of a Fast Run), `follow_up`,
+`child_result`, `resumed` (an Operation an earlier attempt of the Run had accepted) or
+`publication_correction`, which also carries the `publication_outcome` the corrected publication
+ended with. `trace.usage` of a Research Run is `{usage_details, child_usage_details,
+inclusive_usage_details}`: the tokens its own Operations used, its Children's, and both; a Fast
+Run's is the `{usage_details, cost_details}` its one call stated. The trace's
+`memory_recall_record_count` and `memory_recall_chars` say what Profile Memory recall added to the
+request, and `query_image_description_count` how many descriptions of the current images it
+carried.
+
 ### In-process Application
 
 ```python
 from dlightrag.application.access.principal import DEPLOYMENT_OWNER_ID
-from dlightrag.application.answer_runs.service import AnswerRequest
+from dlightrag.application.answer.service.contracts import AnswerRequest
 from dlightrag.application.retrieval.service import RetrieveProjection, RetrieveRequest
 
 retrieval_run = await application.retrieval.create(
@@ -580,7 +591,7 @@ retrieved = await application.retrieval.wait(
     ),
 )
 
-answer = await application.answers.answer(
+answer = await application.answers.runs.answer(
     AnswerRequest(
         query="What changed?",
         workspaces=("default",),
@@ -589,7 +600,7 @@ answer = await application.answers.answer(
     owner_id=DEPLOYMENT_OWNER_ID,
 )
 
-async for event in application.answers.answer_stream(
+async for event in application.answers.runs.answer_stream(
     AnswerRequest(query="What changed?", workspaces=("default",)),
     owner_id=DEPLOYMENT_OWNER_ID,
 ):
@@ -600,9 +611,11 @@ async for event in application.answers.answer_stream(
 await only detaches and does not cancel its accepted Run. `RunService` exposes
 common status, listing, subscription, and cancellation.
 
-`AnswerService` owns Answer-specific steering, continuation, transcript, answer
-feedback, Child Session roster/observation, and child control/reply methods. There is no separate
-public Python SDK for remote callers.
+`application.answers` holds five services for what is Answer-specific: `runs` (accept, follow up,
+fork, wait, and the deployment's Answer capabilities), `artifacts` (Published Artifacts and a Run's
+resources), `control` (steering and Child control and reply), `observation` (the Child roster and
+observation, activity pages, the overview, step and trace search, and the transcript tail) and
+`feedback`. There is no separate public Python SDK for remote callers.
 
 ### MCP Server
 
@@ -633,8 +646,9 @@ Registered public tool names are:
 Run's stored result, the same rule as the REST and Web artifact routes; input
 uploads and fetched resources are not artifacts.
 
-Management operations are REST-only: Profile Memory, the model catalogue,
-storage status, corpus reset and resume, and child supervision. MCP argument
+Management operations are not MCP tools: Profile Memory, the model catalogue and
+Model Connections (REST, and the browser's routes for Settings), storage status,
+corpus reset and resume, and child supervision. MCP argument
 objects are not REST payloads; owner identity, resource permissions, and required
 idempotency keys still apply. The standalone Memory package's separately bound
 MCP server keeps its own four-tool contract.
@@ -642,7 +656,7 @@ MCP server keeps its own four-tool contract.
 ### Web
 
 Web routes under `/web/api/*` are browser contracts, not compatibility aliases
-for REST. `GET /web/api/bootstrap` (bootstrap contract version 6) returns
+for REST. `GET /web/api/bootstrap` (bootstrap contract version 7) returns
 authorized workspace state, Files target, attachment limits, image capability,
 the document types admitted by their extension (`answer_attachments.extensions`,
 the Engine's list above, which is what the composer offers),
@@ -651,7 +665,10 @@ caller and, when it is one of them, the level their Answers run at when they
 choose none (the deployment's own, lowered to the caller's `agent_effort_ceiling`)
 — and `answer_feedback_enabled`,
 whether the `answer_feedback` [Runtime Policy](#runtime-policies) offers this
-caller the thumbs under an answer — never bearer or edge tokens. Where the
+caller the thumbs under an answer, and `can_manage_models`, whether the caller holds
+`models.manage`, which is what Settings offers its Models page by (every
+[Model Connections](#model-connections) and [Model Bindings](#model-bindings) route checks the action
+itself) — never bearer or edge tokens. Where the
 deployment configured both halves of the browser channel it also returns
 `observability: {url, apiKey, service}`, the ClickStack ingestion address, key,
 and service name the page's RUM and session replay report under; the object is
@@ -898,7 +915,9 @@ the answer wrote it otherwise — no image is fetched to make a rewrite possible
 
 `/web/` is unpersisted New Chat;
 `/web/conversations/{conversation_id}` selects a durable owner-scoped
-conversation. The URL is authoritative for reload and browser history.
+conversation; `/web/notices/{notice_id}` loads the application shell and opens
+the Notices inbox focused on that Notice. The URL is authoritative for reload
+and browser history.
 
 A missing, expired, or rejected sign-in is answered by what the request is. A
 browser's top-level navigation (`Sec-Fetch-Mode: navigate`, GET, no
@@ -1153,7 +1172,7 @@ Use `query_images` only for visual retrieval against the knowledge base:
 
 Image support is a deployment capability. Discover it through REST
 `GET /health`, MCP `get_capabilities`, or
-`await application.answers.capabilities()`. Unsupported/unknown image input
+`await application.answers.runs.capabilities()`. Unsupported/unknown image input
 fails closed with `CURRENT_IMAGES_UNSUPPORTED` or
 `ANSWER_IMAGE_CAPABILITY_UNKNOWN`.
 
@@ -1230,8 +1249,8 @@ publication.
 | REST route | Contract |
 |---|---|
 | `GET /models/catalogue` | Effective runtime overlay with revision. |
-| `PUT /models/catalogue` | Upsert one complete endpoint profile under optimistic revision; requires `model_catalogue.write`. |
-| `DELETE /models/catalogue` | Remove one overlay entry under optimistic revision; requires `model_catalogue.write`. |
+| `PUT /models/catalogue` | Upsert one complete endpoint profile under optimistic revision; requires `models.manage`. |
+| `DELETE /models/catalogue` | Remove one overlay entry under optimistic revision; requires `models.manage`. |
 | `GET /memory` | Newest-first active records with `limit` 1–100 and sealed cursor; each names its `kind` and `origin_kind`. |
 | `POST /memory` | Remember one owner-scoped Profile Memory record of kind `preference`, `fact` or `experience`; 422 for a `supersedes_id` that is not an id. |
 | `POST /memory/fuse` | Replace 2–10 active records with one supplied sentence; `kind` is required when they differ; 422 for a `memory_ids` entry that is not an id. |
@@ -1322,6 +1341,71 @@ arguments before storage, with the same pointer to `memory_lookup`; the tool sch
 plain strings, because a Run's tool schemas are pinned when it is accepted. MCP adds
 `memory_fuse`, which the Agent never holds, and its `memory_undo` names a change id.
 
+## Model Connections
+
+A [Model Connection](security.md#model-connections) is an endpoint and the keys that call it. Every route
+needs `models.manage`, which ordinary callers never hold; the browser serves the same routes under
+`/web/api` (`/web/api/models/connections` and below), with the same payloads and answers, for Settings' Models page. They
+are not MCP tools
+([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)).
+A Run resolves its Connection's current keys on each call, so a rotation reaches a Run under way and a
+revoked Connection fails its next call as `model_connection_revoked`. A Connection the published [Model Bindings](#model-bindings) call is not retired,
+and rotating one without a `use` checks every use the bindings make of it. Credentials belong in `keys` and `headers`, never in the
+`base_url`'s path or query.
+
+| REST route | Contract |
+|---|---|
+| `GET /models/connections` | The deployment's [Model Connections](security.md#model-connections), oldest first: `{connections: [{connection_id, name, host, state, secret_version, key_tag, last_check, created_at, created_by, updated_at, updated_by}]}`. `host` is the endpoint's host and port, null for an SDK's own default; `state` is `active`, `retired` or `revoked`; `last_check` is `{at, outcome: ok\|failed, latency_ms, error_class}` or null (unchecked). A secret is write-only: no response carries a key, a header value or an envelope. Requires `models.manage`, as every route below does. |
+| `POST /models/connections` | Create a Connection from `{name, base_url, keys: [..], headers: {..}}` and answer 201 with it. `base_url` is null for an SDK's own endpoint, and otherwise passes the deployment's `models.endpoint_policy`; it never changes. 422 for a refused endpoint, name, key or header. |
+| `GET /models/connections/{connection_id}` | One Connection; 404 for an id none has. |
+| `PATCH /models/connections/{connection_id}` | Rename it: `{name}`. |
+| `POST /models/connections/{connection_id}/rotate` | Replace its secret from `{keys, headers, use?}`, one version on, and answer `{connection, failures}`. With a `use` it is checked for that use, without one for every wire the published bindings call it over; it is saved even when a check fails, and `failures` lists each call that failed as `{where, error_class}` (`where` is the place of the document that makes the call, `null` for a `use` the bindings do not make; the client words both). With nothing to check `last_check` is null and `failures` is empty. A `use` the Connection cannot serve (a fixed-host Web adapter on another endpoint, a pool for a wire that takes one key, headers the wire cannot send) is a 422 and saves nothing. 409 when the Connection changed meanwhile or is not `active`. |
+| `POST /models/connections/{connection_id}/check` | Make one real call over the wire `{use}` names and answer the Connection with its new `last_check`. A `use` is `{kind: chat, provider, model, api_family?, structured_output?}`, `{kind: embedding, provider, model, dim}`, `{kind: rerank, strategy, model}` or `{kind: web, adapter: exa\|tavily\|deepseek}`. |
+| `POST /models/connections/{connection_id}/retire` | Retire an `active` Connection; its secret stays until a later change erases it. |
+| `POST /models/connections/{connection_id}/revoke` | Erase its secret now and mark it `revoked`, which is final. |
+
+## Model Bindings
+
+[Model Bindings](security.md#model-connections) say which Connection's model each role calls and with what
+options. Every route needs `models.manage` and is served under `/web/api` as well. A reader replica reads them
+and cannot publish. An Answer, Retrieval or Corpus Mutation Run pins the revision that is the head when it is
+accepted and resolves its models through it to the end ([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)). A document is `{chat: {default, roles: {extract, keyword, query, vlm}}, embedding, rerank, web: {search, extract}}`:
+a chat role is a complete assignment or `"inherit"`, an assignment names its `connection` and states the engine's
+options without `api_key`, `base_url` or request headers, and an option left out takes the engine's default and is
+written into the revision. A revision is `sha256:` over the document's canonical JSON.
+
+| REST route | Contract |
+|---|---|
+| `GET /models/bindings` | The head: `{revision, document, connections, uses}`, with the views of the Connections it calls and, by Connection id, the places of the document that call each (a rerank that is turned off calls none). `revision` and `document` are null before the first publication, and `document` alone is null when this release cannot read the head: publishing over it, with that `revision` as `expected_revision`, replaces it. |
+| `GET /models/bindings/revisions` | Every revision, newest first: `{revisions: [{revision, parent_revision, published_at, published_by}]}`. |
+| `GET /models/bindings/revisions/{revision}` | One revision with its `document`; 404 for one never published. |
+| `POST /models/bindings/publish` | Publish `{expected_revision, document}` over the head the writer read (`expected_revision` is null before the first publication) and answer the new head as `{revision, document, connections, uses, published}`; `published` is false where the document is the head already (nothing is made or audited). It refuses at the first failing step with 422 and `results: [{where, step, reason}]`: `validation` (a document the schema refuses, such as an empty model name; a Connection that is missing, not `active`, or cannot serve its use; or a document that would not read back from storage as written, such as a `-0.0`; in the free-form options `model_kwargs` and `agentic_model_kwargs` a whole number written as a float, at any depth, is stored as the integer, so `1.0` and `1` are one value and one revision), `catalogue` (a reasoning level the catalogue cannot resolve), `embedding` (a model or dimension that would put the stored vectors, or Memory's column, in another space, naming each workspace and vector target), `live_check` (the real call over a wire the head does not already make, with the failure's class). 409 with `error_kind: "bindings_revision_conflict"` when the head moved, naming the current revision; 503 when the baselines the stored vectors recorded cannot be read, so that nothing is published on a guess (try again). |
+| `POST /models/bindings/restore` | Publish an old revision again: `{revision, expected_revision}`. It is checked and answered as any publication is, and keeps the revision it had: a Connection the revision names that is gone, retired or revoked is refused with a 422 that lists each place, as a publication's refusal does. 404 only for a revision that was never published. |
+
+## Notices (Web Inbox)
+
+A Notice is a typed pointer at durable state that waits on an owner or the deployment's
+administrators ([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)).
+The inbox is Web-only; writes carry the Web's double-submit CSRF token (`X-CSRF-Token`).
+Every route is scoped to the signed-in owner, plus deployment Notices when the caller holds
+`deployment_notices.read`.
+
+| Web route | Contract |
+|---|---|
+| `GET /web/api/notices?state=open\|resolved&locale=&cursor=&limit=` | `{notices: [Notice], next_cursor}` newest opening first, rendered server-side in `locale` (`en` or `zh`, defaulting to `en`). Each Notice carries `{notice_id, type, audience, severity, title, body, target, resolution, opened_seq, opened_at, last_raised_at, occurrences, resolved_at, read}`. |
+| `GET /web/api/notices/summary` | `{unread: {action, alert, info}}` for open Notices the reader sees; the sidebar badge counts `action + alert` (`info` is not counted). |
+| `POST /web/api/notices/{notice_id}/read` | Mark one Notice read for this reader (204); 404 if the reader cannot see it. |
+| `POST /web/api/notices/read` | Mark every open Notice opened at or before `{up_to_opened_seq}` (or `{opened_seq}`) read for this reader (204), leaving Notices opened after the listing unread. |
+| `POST /web/api/notices/{notice_id}/done` | Resolve a `reader`-resolved Notice for its whole audience (204); 409 for a `producer`-resolved Notice; 404 if unseen. |
+| `PUT /web/api/push/subscription` | Register or renew the caller's Web Push subscription `{endpoint, keys: {p256dh, auth}, locale}` (CSRF-protected); refuses endpoints outside `notices.push.endpoint_hosts` (422) and returns 503 when Web Push is disabled. |
+| `DELETE /web/api/push/subscription` | Delete the caller's Web Push subscription `{endpoint}` (204, CSRF-protected). |
+| `GET /web/notices` | Page route: serves the Web application shell and opens the Notices dialog. |
+| `GET /web/notices/{notice_id}` | Page route: serves the Web application shell and opens the Notices dialog focused on `notice_id`. |
+| `GET /web/sw.js` | Self-contained Web Push service worker scoped to `/web/` (`push` and `notificationclick` only; no `fetch` handler, no cache). |
+| `GET /web/manifest.webmanifest` | Web application manifest (`start_url` and `scope` `/web/`, `display: standalone`, 192px and 512px PNG icons) for Home Screen installation. |
+
+`GET /web/api/bootstrap` exposes `push_enabled` and `push_vapid_public_key` when the deployment has a key ring, a VAPID key pair, and `notices.push` enabled.
+
 ## Runtime Policies
 
 A Runtime Policy is a setting an administrator changes while the deployment runs. It is kept
@@ -1344,13 +1428,15 @@ decides a request, until an administrator `PUT`s a valid one: the rating routes 
 that was already accepted is answered without reading a policy. The bootstrap keeps the page
 loading, offering no thumbs and no effort.
 
-Three policies are registered:
+These policies are registered:
 
 | Key | Value | Code default | Decides |
 |---|---|---|---|
 | `answer_feedback` | `true` or `false` | `true` | Whether an owner is offered the thumbs under an answered message ([Answer Feedback](domain-language.md)). |
 | `agent_effort_ceiling` | `"low"`, `"high"` or `"max"` | `"max"` (no ceiling) | The highest agent effort an Answer's agents may run at, for the callers the policy reaches (see [Request Fields](#request-fields)). |
 | `active_answer_runs` | a whole number of 1 or more, or `null` | `null` (no limit) | How many Answers one owner may have queued or running at once. |
+| `sandbox_egress` | `"open"` or `"allowlist"` | `"open"` | How far the Agent's processes may reach out from their sandbox: the public network, or only the operator's `answer.agent.sandbox.egress_allow` domains. The non-public ranges are denied either way. Read when an Answer is accepted and pinned into its Run. |
+| `notices` | an object, strict (a number is not read from a string; a field not listed is refused): `push` (`true` or `false`), `push_coalesce_seconds` (a whole number, 0 to 3600), `push_hourly_cap` (a whole number, 1 to 60) and `retention_days` (a whole number, 7 to 3650) | `{"push": true, "push_coalesce_seconds": 120, "push_hourly_cap": 6, "retention_days": 90}` | The deployment's [Notices](domain-language.md#notices) ([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)): how long a resolved Notice is kept before the sweep of a writer's upkeep deletes it (`retention_days`), and the settings of Web Push that a later release reads (`push`, `push_coalesce_seconds`, `push_hourly_cap`). A plain document, with no rules: it is the deployment's own, not a caller's, and a `PUT` replaces all of it (`runtime_policy.manage`). Read where it is used, never cached. A stored document that no longer fits is unreadable: the sweep deletes nothing until it is replaced. |
 
 A targeted policy's document is a default and ordered rules:
 
@@ -1423,9 +1509,9 @@ wall clock of the IANA `zone`, or `at`, one UTC instant; the other is null. `sta
 `paused` or `completed` (a single time that has fired); `pause_reason` says why the platform paused
 one, and is null when its owner did,
 and `next_fire_at` is null once nothing is left to fire. `goal_max_rounds` is null unless each
-fire starts a goal whose objective is the `prompt`. `changed_by` is `owner` or `agent`: who last
-made, edited or resumed it, so what the Agent wrote can be told from what its owner did (pausing,
-deleting and running now leave it). Every time is UTC ISO 8601 with a `Z`. A Schedule never shows
+fire starts a goal whose objective is the `prompt`. `changed_by` is `owner`, `agent` or `system`: who last
+made, edited or resumed it, so what the Agent wrote, and what the deployment started for its owner,
+can be told from what the owner did (pausing, deleting and running now leave it). Every time is UTC ISO 8601 with a `Z`. A Schedule never shows
 the identity it acts as.
 
 `POST /schedules` takes `name`, `prompt`, `workspaces` (at least one), `zone`, and exactly one of
@@ -1463,16 +1549,57 @@ The Web adapter serves the same operations, answering the same shapes, under
 `.../run`, `GET .../fires`, and `POST /web/api/schedules/preview`. Its writes carry the Web's
 double-submit token like every other owner write.
 
+## Notices
+
+A [Notice](domain-language.md#notices) is a typed pointer at something that needs a person
+([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)).
+The harness raises these, each after the change it tells of has committed, and each is resolved
+by the producer when the condition no longer holds:
+
+| Type | Audience | Severity | Raised when | Resolved when | Points at |
+|---|---|---|---|---|---|
+| `schedule.paused` | owner | `action` | the platform pauses a Schedule (it has a `pause_reason`) | the owner resumes or deletes it | the Schedule |
+| `schedule.fire_failed` | owner | `info`; `action` for a one-time Schedule | a Fire ends `failed` or `refused` without pausing its Schedule; the parameters hold the Fire's `error_kind`, never its message | the owner marks it Done, a later Fire succeeds, or the Schedule is deleted or paused | the Schedule |
+| `goal.blocked` | owner | `action` | a write leaves a goal `blocked` | the goal is resumed, cleared or replaced | the goal's conversation |
+| `connection.needs_authorization` | owner | `action` | an enabled Personal Connection's refresh records `needs-auth`; a disabled one raises none, since disabling is the owner's choice | a refresh finds it working, it is authorized again, disabled, revoked or deleted | Settings, Connections |
+| `models.unavailable` | deployment | `alert`; `action` while `unconfigured` | the Model Bindings head cannot serve (`/health` `models.state` of `unconfigured`, `unreadable` or `sealed_unreadable`), as every process reads it from the database | it can | Settings, Models |
+| `models.embedding_mismatch` | deployment | `alert` | a workspace build is refused because the embedding is not the one its corpus holds; one process's finding, per workspace | the workspace builds, or the administrator marks it Done | Settings, Models |
+| `operator.note` | deployment | as given | an operator posts one | the administrator marks it Done | none |
+| `notices.overflow` | owner or deployment | `alert` | an audience already holds 200 open Notices and a new one would be kept | the audience is under 200 again | none |
+
+An audience keeps at most 200 open Notices; one past that is not kept, and `notices.overflow` says so
+once. A Notice that is raised again while open counts an occurrence; one raised at a higher severity,
+or within 24 hours of its resolution, opens again and is unread again. Each producer that sees a whole
+state also states what its Notices should be from durable state when a writer starts and every hour, so
+a raise or a resolve lost with a process is repaired; that never undoes what happened after the state
+was read. What only one process can see (`models.embedding_mismatch`) is not stated that way. A resolved Notice is deleted `retention_days` after it was resolved
+(the Runtime Policy `notices`).
+
+A caller reads the Notices that are theirs (their own owner's) and, holding
+`deployment_notices.read`, the deployment's. `Application.notices` serves them in process: `reader`
+(who the caller is, and whether they hold the Action), `list` (open or resolved, newest opening first,
+the words rendered in the caller's locale, paged by `before_seq`), `summary` (the unread open Notices
+by severity), `mark_read`, `mark_all_read` (what a listing showed, up to its newest `opened_seq`) and `done` (refused with a 409 for a Notice whose producer
+resolves it). Writers also deliver `action` and `alert` openings over Web Push (`Application.push`) on a 15-second loop.
+
+`dlightrag-notices post TITLE [--body TEXT] [--severity info|action|alert]` raises one `operator.note`
+for the deployment's administrators, so work that runs outside the product (a batch on the host, a
+backup, a local gate) can tell them. The title is at most 80 characters and the body 160; each post is
+its own Notice. `dlightrag-notices rotate-push-key` replaces the sealed VAPID key pair and drops
+all existing push subscriptions (each browser re-subscribes on its next load). Both commands run on
+a writer, apply the Notices schema if it is missing, and exit non-zero where nothing was stored or
+where no key ring is configured.
+
 ## Health And Errors
 
 `GET /health` is liveness: it returns in-process state without model, parser,
 corpus, or database I/O. Its bounded `components` map distinguishes `process`,
 `operational_state`, `run_coordinator`, `cancellation_listener`,
-`corpus_storage`, `parser`, `providers`, and `agent_workspace`; details and
+`corpus_storage`, `parser`, `providers`, `agent_workspace`, `agent_sandbox`, and `database`; details and
 warnings use fixed sanitized text. The four LightRAG storage class names and
-`answer_image_capability` are also reported, as is `agent_shell_confinement`: what an
-Agent's processes can be confined to on this host, one of `disabled` (no Agent
-environment), `unavailable` (no kernel seam), or `landlock:abiN`. `agent_browser`
+`answer_image_capability` are also reported, as is `agent_shell_confinement`: what the
+Agent's processes run in, one of `disabled` (no Agent environment), `opensandbox:docker` or
+`opensandbox:kubernetes`, with `+kata` when a secure runtime is configured. `agent_browser`
 reports `{"state": "configured" | "disabled", "endpoints": <n>, "sandbox": <bool>,
 "accounts": <bool>, "registration": <bool>, "mailbox": <bool>}` from configuration alone:
 `sandbox` is the configured `chromium_sandbox`, whether browsers launch inside Chromium's own
@@ -1484,7 +1611,11 @@ register, the same answer as `registration.allowed` of the
 names an endpoint and never reaches the pool or the bucket, so a pool that is down is seen in
 its containers' own health, not here ([Operations](operations.md#agent-browser-pool)), and a
 mailbox that cannot be read is seen as the `inbox` call's reason
-([Agent Mailbox](operations.md#agent-mailbox)). Degraded state remains HTTP 200.
+([Agent Mailbox](operations.md#agent-mailbox)). `models` reports whether the Model Bindings can serve:
+`{"state": "ready", "revision": "sha256:..."}`, or a `state` of `unconfigured`, `unreadable`,
+`seed_failed` (with `failures`, each `{where, step}` in fixed words and at most ten of the `failure_count`; the reasons go to the log, never a key), `embedding_mismatch` (with a `detail`) or `sealed_unreadable` (with the head's `revision`: the key ring cannot open one of its Connections)
+([Operations](operations.md#model-configuration)); it does not change `status`. Degraded state
+remains HTTP 200.
 
 `GET /ready` checks only the authority required to durably admit and coordinate
 Runs: Application Operational State plus the injected writable Operational
@@ -1516,14 +1647,23 @@ below. Stable answer error kinds are:
 - `invalid_tool_configuration`, `unsupported_answer_mode`, `routing_failed`,
   `tool_contract_changed`, `run_abandoned`, `workspace_integrity_error`, and
   `run_execution_failed`;
+- `model_connection_revoked`, which ends an Answer or Retrieval Run whose Model
+  Connection was revoked since it was accepted: an administrator enters the key
+  again in Settings, and the question is asked again;
+- `no_model_configured`, a refusal at acceptance: the deployment has no Model
+  Bindings it can read, and a submission that calls a model (an Answer, a
+  Retrieval, an ingest, replace, retry or delete) answers HTTP 503 with `no
+  model is configured; an administrator sets one in Settings`, which the browser
+  shows without Retry. A keyed retry of what was already accepted still replays,
+  and `reset` and `delete_workspace`, which call no model, are accepted;
 - `ANSWER_STREAM_FAILED`; and
 - `active_run_limit`, a refusal at acceptance, never the end of a Run: HTTP 429 on REST and the
   Web, where the caller already has as many Answers in progress as the `active_answer_runs`
   [Runtime Policy](#runtime-policies) lets them.
 
 Stable top-level Retrieval terminal error kinds are `retrieval_timeout`,
-`retrieval_failed`, `retrieval_model_changed`,
-`retrieval_context_policy_changed`, `retrieval_input_incompatible`, and
+`retrieval_failed`, `retrieval_context_policy_changed`,
+`retrieval_input_incompatible`, `model_connection_revoked`, and
 `retrieval_input_missing`. `run_abandoned` is common to both durable Query kinds.
 `dependency_unavailable` ends any Run, Corpus Mutations included, whose
 dependency outages already deferred it ten times. A Corpus Mutation defers when
@@ -1543,7 +1683,7 @@ application timeout. Top-level Retrieval applies
 `corpus.retrieval.timeout` only during claimed
 execution and reports `retrieval_timeout` terminally. Explicit transient corpus
 or provider interruptions defer Retrieval and Answer, and an Agentspace
-volume that does not answer defers Answer, with a durable bounded
+volume or an Agent sandbox service that does not answer defers Answer, with a durable bounded
 retry checkpoint, release Query compute capacity, and later resume the same
 Run; the eleventh would fail it as `dependency_unavailable` instead. Authentication, unsupported configuration/schema, invalid input,
 deterministic model rejection, context overflow, and unknown exceptions remain

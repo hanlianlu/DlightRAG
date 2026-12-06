@@ -51,6 +51,7 @@ from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.structured import StructuredOutput
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
+from tests.support.model_connections import Deployment
 from tests.support.model_provider import (
     ProviderRequest,
     RecordingProvider,
@@ -196,6 +197,7 @@ def test_a_model_call_states_the_allowlist_and_nothing_a_reader_could_trace_to_a
         model_kwargs={"top_p": 0.9, "extra_headers": {"Authorization": "Bearer SECRET-HEADER"}},
         queued_seconds=0.0126,
         duration_seconds=1.5004,
+        connection_id="6f1c2a9e-0f3b-4a52-9f44-5a1f1c2d3e4f",
     )
     stated = call.as_json()
 
@@ -208,6 +210,8 @@ def test_a_model_call_states_the_allowlist_and_nothing_a_reader_could_trace_to_a
         "endpoint_fingerprint": fingerprint.endpoint_fingerprint,
         "api_family": "chat_completion",
         "served_model": "query-model-2026-10",
+        # The account the call went through, so usage groups by it; no key and no key tag.
+        "connection_id": "6f1c2a9e-0f3b-4a52-9f44-5a1f1c2d3e4f",
     }
     assert stated["params"] == {
         "temperature": 0.5,
@@ -246,6 +250,7 @@ def test_the_timings_are_whole_non_negative_milliseconds(seconds: float, millise
         model_kwargs={},
         queued_seconds=seconds,
         duration_seconds=seconds,
+        connection_id=None,
     )
     stated = call.as_json()
 
@@ -326,6 +331,7 @@ def test_a_call_payload_adds_what_only_the_committer_knows_and_no_token_count() 
         model_kwargs={},
         queued_seconds=0.0,
         duration_seconds=0.25,
+        connection_id=None,
     )
     prompt = prompt_digests([{"role": "system", "content": "S"}])
 
@@ -664,7 +670,12 @@ _REQUEST_SECONDS = 0.05
 
 
 def _asker(
-    monkeypatch: pytest.MonkeyPatch, provider: RecordingProvider, way: str, *, slots: int
+    monkeypatch: pytest.MonkeyPatch,
+    provider: RecordingProvider,
+    way: str,
+    *,
+    slots: int,
+    settings: ModelSettings | None = None,
 ) -> Callable[[], Awaitable[ModelCall]]:
     """One way a step is asked for, as a function that asks once and returns the call it states.
 
@@ -672,7 +683,7 @@ def _asker(
     of a compaction summary and the stream of a Fast answer. All run under a real scheduler of
     ``slots`` slots, over the scripted provider.
     """
-    settings = ModelSettings(provider="openai", model="m")
+    settings = settings or ModelSettings(provider="openai", model="m")
     if way == "answer-stream":
         answers = _completion_model(monkeypatch, provider, settings, slots=slots)
 
@@ -774,3 +785,30 @@ async def test_the_time_a_fallen_back_attempt_took_is_not_part_of_the_call(
     # took went neither into the duration nor into a wait.
     assert call.duration_ms >= 45
     assert spent - call.duration_ms >= 190
+
+
+@pytest.mark.parametrize("way", _WAYS)
+async def test_a_step_names_the_connection_its_call_went_through_and_holds_no_key(
+    monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    deployment = await Deployment().start()
+    document = deployment.document()
+    await deployment.publish_directly(document)
+    registry = deployment.registry
+    # The settings a Run resolves from its pinned revision, and the keys they were opened with.
+    settings = (await registry.at(document.revision)).chat("default")
+    account = (await registry.open_connection(deployment.ids["chat"])).secret
+    messages = [{"role": "user", "content": "q"}]
+
+    call = await _asker(
+        monkeypatch, RecordingProvider(reply=_answer), way, slots=1, settings=settings
+    )()
+    step = call_payload(call, role="query", prompt=prompt_digests(messages))
+
+    assert step is not None
+    assert settings.api_key == "sk-chat-1"
+    assert step["model"]["connection_id"] == deployment.ids["chat"]
+    recorded = canonical(step)
+    held = [key.get_secret_value() for key in account.keys]
+    held += [value.get_secret_value() for value in account.headers.values()]
+    assert held and all(value not in recorded for value in (*held, account.key_tag))

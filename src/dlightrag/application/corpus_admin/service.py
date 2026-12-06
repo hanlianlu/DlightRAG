@@ -391,7 +391,9 @@ class FailedFileSnapshot(TypedDict):
 class CorpusAdminSettings:
     default_workspace_id: str
     default_display_name: str
-    default_embedding_model: str
+    #: The embedding model the default workspace is registered under, read when it is: the Model
+    #: Bindings head's, or empty where there is none. Display metadata, which nothing consults.
+    default_embedding_model: Callable[[], str]
     read_only: bool
 
 
@@ -466,7 +468,7 @@ class CorpusAdmin:
                 await self._maintenance.register_workspace(
                     workspace=default_workspace,
                     display_name=self._settings.default_display_name,
-                    embedding_model=self._settings.default_embedding_model,
+                    embedding_model=self._settings.default_embedding_model(),
                 )
         except CorpusSchemaError as exc:
             raise StorageSchemaError(str(exc)) from exc
@@ -487,7 +489,7 @@ class CorpusAdmin:
         default_record: WorkspaceRecord = {
             "workspace": default_workspace,
             "display_name": self._settings.default_display_name,
-            "embedding_model": self._settings.default_embedding_model,
+            "embedding_model": self._settings.default_embedding_model(),
             "created_at": None,
             "updated_at": None,
         }
@@ -572,7 +574,7 @@ class CorpusAdmin:
         return {
             "workspace": workspace,
             "display_name": display_name or workspace,
-            "embedding_model": runtime.settings.embedding.model,
+            "embedding_model": runtime.embedding_model,
         }
 
     async def file_panel_snapshot(

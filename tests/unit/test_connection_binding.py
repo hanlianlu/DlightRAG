@@ -6,15 +6,15 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import BaseModel
 
-from dlightrag.application.answer_runs.service import AnswerConnectionsChangedError
+from dlightrag.application.answer.execution.input import AnswerRunInput
+from dlightrag.application.answer.service.contracts import AnswerConnectionsChangedError
 from dlightrag.application.connections.models import BoundResearchConnections
-from dlightrag.engine.agent.tools.contracts import ToolDeclaration
-from dlightrag.engine.answer.execution.connection_binding import (
+from dlightrag.engine.agent.run.bindings import (
     RunConnectionBinding,
     StaleConnectionBindingError,
     decode_connection_bindings,
 )
-from dlightrag.engine.answer.execution.input import AnswerRunInput
+from dlightrag.engine.agent.tools.contracts import ToolDeclaration
 from tests.support.callers import ANONYMOUS as _ANON
 from tests.unit.test_answer_service import (
     _record,
@@ -49,7 +49,7 @@ async def test_acceptance_pins_tools_and_input_for_research_capable_modes(mode):
     store = _Store()
     binding = bound()
     binder = AsyncMock(return_value=binding)
-    await _service(store=store, bind_research=binder).create(
+    await _service(store=store, bind_research=binder).runs.create(
         request=_request(mode=mode), owner_id="owner-1", caller=_ANON
     )
     binder.assert_awaited_once_with(owner_id="owner-1")
@@ -72,7 +72,7 @@ async def test_fast_never_binds_and_keyed_replay_keeps_original_pins():
     binder = AsyncMock(side_effect=AssertionError("must not bind"))
     store = _Store()
     service = _service(store=store, bind_research=binder)
-    await service.create(request=_request(mode="fast"), owner_id="owner-1", caller=_ANON)
+    await service.runs.create(request=_request(mode="fast"), owner_id="owner-1", caller=_ANON)
     assert store.created[0]["connection_bindings"] == ()
     assert (
         AnswerRunInput.from_prepared_input(
@@ -83,7 +83,7 @@ async def test_fast_never_binds_and_keyed_replay_keeps_original_pins():
     from dlightrag.engine.runtime.records import RunCreation
 
     replay_store = _Store(replay=RunCreation(run=_record(), replayed=True))
-    await _service(store=replay_store, bind_research=binder).create(
+    await _service(store=replay_store, bind_research=binder).runs.create(
         request=_request(mode="research"),
         owner_id="owner-1",
         idempotency_key="original",
@@ -112,12 +112,14 @@ async def test_stale_binding_rebuild_is_bounded_and_does_not_repeat_resource_pre
     service = _service(store=store, resources=resources, retrieval=retrieval, bind_research=binder)
     if churn:
         with pytest.raises(AnswerConnectionsChangedError):
-            await service.create(
+            await service.runs.create(
                 request=_request(mode="research"), owner_id="owner-1", caller=_ANON
             )
         assert not store.created
     else:
-        await service.create(request=_request(mode="research"), owner_id="owner-1", caller=_ANON)
+        await service.runs.create(
+            request=_request(mode="research"), owner_id="owner-1", caller=_ANON
+        )
         accepted = store.created[0]
         assert accepted["connection_bindings"] == bound(2).bindings
         plan = AnswerRunInput.from_prepared_input(accepted["prepared_input"]).agent_run_plan
@@ -164,26 +166,25 @@ async def test_only_research_offers_connection_tools_restored_under_the_session_
     shape, and the restored tools are what the Research model is offered. A Run routed to
     Fast never restores them.
     """
+    from dlightrag.agent_modules.connections.module import ConnectionsModule
+    from tests.support.model_connections import static_source
+    from tests.support.modules import registry_of, replacing
     from tests.support.research_run import research_rig
+    from tests.support.tool_shapes import ToolShape
     from tests.unit.test_answer_executor import _executor
-    from tests.unit.test_answer_service import _fingerprint
 
     binding = bound()
     resolver = AsyncMock(return_value=tuple(tool.bind(AsyncMock()) for tool in binding.tools))
     rig = research_rig(tmp_path=tmp_path, planning=_Retrieval(), mode=mode)
-    executor = _executor(
-        **rig.collaborators,
-        model_invocation_fingerprint_for_role=_fingerprint,
-        connection_tool_resolver=resolver,
+    modules = replacing(
+        registry_of(ToolShape(environment=True), tmp_path),
+        ConnectionsModule(AsyncMock(return_value=binding), restore_tools=resolver),
     )
+    executor = _executor(**rig.collaborators, bindings=static_source(), modules=modules)
     accepted_store = _Store()
-    # Acceptance pins the Agent Plan this executor composes, as the composition root wires it.
-    service = _service(
-        store=accepted_store,
-        bind_research=AsyncMock(return_value=binding),
-        research_tool_declarations=executor.research_tool_declarations,
-    )
-    await service.create(request=_request(mode="research"), owner_id="owner-1", caller=_ANON)
+    # Acceptance pins the Agent Plan these Modules compose, as the composition root wires it.
+    service = _service(store=accepted_store, modules=modules)
+    await service.runs.create(request=_request(mode="research"), owner_id="owner-1", caller=_ANON)
     payload = {
         **accepted_store.created[0]["prepared_input"],
         "owner_id": "model-forged",
@@ -224,7 +225,7 @@ async def test_concurrent_key_winner_replays_before_stale_rebind():
 
     store = ConcurrentStore()
     binder = AsyncMock(side_effect=[bound(), AssertionError("Replay must not rebind")])
-    result = await _service(store=store, bind_research=binder).create(
+    result = await _service(store=store, bind_research=binder).runs.create(
         request=_request(mode="research"),
         owner_id="owner-1",
         idempotency_key="same",
@@ -287,7 +288,7 @@ async def test_pin_writer_checks_a_research_acceptance_against_its_heads():
 async def test_a_pinned_surface_accepts_the_shared_resource_tools_and_keeps_its_bytes() -> None:
     """A Run with an enabled Connection pins the three reads and their attributed surface."""
     from dlightrag.application.connections.models import BoundConnectionSurface
-    from dlightrag.engine.answer.execution.connection_binding import ConnectionSurface
+    from dlightrag.engine.agent.run.bindings import ConnectionSurface
 
     surface = (
         BoundConnectionSurface(
@@ -303,7 +304,7 @@ async def test_a_pinned_surface_accepts_the_shared_resource_tools_and_keeps_its_
         return_value=replace(bound(), surface=surface, resource_tools_available=True)
     )
     store = _Store()
-    await _service(store=store, bind_research=binder).create(
+    await _service(store=store, bind_research=binder).runs.create(
         request=_request(mode="research"), owner_id="owner-1", caller=_ANON
     )
 

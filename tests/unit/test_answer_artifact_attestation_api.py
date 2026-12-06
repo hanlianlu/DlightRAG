@@ -121,10 +121,10 @@ async def _stream(blob: bytes) -> AsyncIterator[bytes]:
 
 def _install(_app: FastAPI, config: DlightragConfig) -> Any:
     created = application_double(config)
-    created.answers.list_artifacts.return_value = ()
-    created.answers.read_artifact.return_value = _CONTENT
-    created.answers.artifact_size.return_value = len(_CONTENT)
-    created.answers.open_artifact.side_effect = lambda **_: _stream(_CONTENT)
+    created.answers.artifacts.list.return_value = ()
+    created.answers.artifacts.read.return_value = _CONTENT
+    created.answers.artifacts.size.return_value = len(_CONTENT)
+    created.answers.artifacts.open.side_effect = lambda **_: _stream(_CONTENT)
     created.runs.get.return_value = _settled_run()
     created.web_conversations.turn_for_run.return_value = linked_turn(_settled_run())
     _replays(created)

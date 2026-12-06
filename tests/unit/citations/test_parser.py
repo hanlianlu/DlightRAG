@@ -1,10 +1,11 @@
-from dlightrag.engine.answer.citations.contracts import CITATION_PATTERN, DOC_CITATION_PATTERN
-from dlightrag.engine.answer.citations.indexer import CitationIndexer
-from dlightrag.engine.answer.citations.parser import (
+from dlightrag.engine.evidence.citations.contracts import CITATION_PATTERN, DOC_CITATION_PATTERN
+from dlightrag.engine.evidence.citations.indexer import CitationIndexer
+from dlightrag.engine.evidence.citations.parser import (
     claimless_chunk_ids,
     clean_invalid_citations,
     extract_cited_chunks,
 )
+from tests.support.evidence import index, passages
 
 
 def test_citation_pattern_matches_ref_chunk():
@@ -54,10 +55,11 @@ def test_citation_pattern_no_match():
 
 def test_clean_invalid_citations():
     indexer = CitationIndexer()
-    indexer.build_index(
+    index(
+        indexer,
         [
             {"chunk_id": "c1", "reference_id": "1", "content": "text"},
-        ]
+        ],
     )
     text = "Valid [1-1] and invalid [1-99] and [2-1]."
     cleaned = clean_invalid_citations(indexer, text)
@@ -75,16 +77,17 @@ def test_claimless_chunk_ids_spots_heading_only_excerpts():
         {"chunk_id": "figure", "content": "### Figure 1", "image_data": "iVBOR"},
     ]
 
-    assert claimless_chunk_ids(contexts) == frozenset({"title", "nested"})
+    assert claimless_chunk_ids(passages(contexts)) == frozenset({"title", "nested"})
 
 
 def test_claimless_citation_is_degraded_to_its_document():
     indexer = CitationIndexer()
-    indexer.build_index(
+    index(
+        indexer,
         [
             {"chunk_id": "title", "reference_id": "1", "content": "# Growing Like China"},
             {"chunk_id": "abstract", "reference_id": "1", "content": "Firms self-finance."},
-        ]
+        ],
     )
 
     cleaned = clean_invalid_citations(
@@ -98,10 +101,11 @@ def test_claimless_citation_is_degraded_to_its_document():
 
 def test_huge_chunk_index_stays_text_without_raising():
     indexer = CitationIndexer()
-    indexer.build_index(
+    index(
+        indexer,
         [
             {"chunk_id": "c1", "reference_id": "1", "content": "text"},
-        ]
+        ],
     )
     marker = f"[1-{'9' * 5000}]"
 
@@ -111,12 +115,13 @@ def test_huge_chunk_index_stays_text_without_raising():
 
 def test_extract_cited_chunks():
     indexer = CitationIndexer()
-    indexer.build_index(
+    index(
+        indexer,
         [
             {"chunk_id": "c1", "reference_id": "1", "content": "text1"},
             {"chunk_id": "c2", "reference_id": "1", "content": "text2"},
             {"chunk_id": "c3", "reference_id": "2", "content": "text3"},
-        ]
+        ],
     )
     text = "See [1-1] and [2-1]."
     cited = extract_cited_chunks(indexer, text)
@@ -128,12 +133,13 @@ def test_extract_cited_chunks():
 
 def test_attachment_citations_flow_through_indexing_and_cleanup():
     indexer = CitationIndexer()
-    indexer.build_index(
+    index(
+        indexer,
         [
             {"chunk_id": "a1", "reference_id": "att-1", "content": "first"},
             {"chunk_id": "a2", "reference_id": "att-1", "content": "second"},
             {"chunk_id": "b1", "reference_id": "att-12", "content": "other"},
-        ]
+        ],
     )
     text = "All [att-1], exact [att-12-1], invalid [att-1-9] and [att-99]."
 
@@ -174,12 +180,13 @@ class TestExtractCitedChunksDocLevel:
 
     def test_doc_level_maps_to_all_chunks(self):
         indexer = CitationIndexer()
-        indexer.build_index(
+        index(
+            indexer,
             [
                 {"reference_id": "1", "chunk_id": "c1", "content": "text1"},
                 {"reference_id": "1", "chunk_id": "c2", "content": "text2"},
                 {"reference_id": "2", "chunk_id": "c3", "content": "text3"},
-            ]
+            ],
         )
         result = extract_cited_chunks(indexer, "Based on [1].")
         assert "1" in result
@@ -191,19 +198,21 @@ class TestCleanInvalidCitationsDocLevel:
 
     def test_keeps_valid_doc_citation(self):
         indexer = CitationIndexer()
-        indexer.build_index(
+        index(
+            indexer,
             [
                 {"reference_id": "1", "chunk_id": "c1", "content": "text"},
-            ]
+            ],
         )
         assert "[1]" in clean_invalid_citations(indexer, "See [1].")
 
     def test_removes_invalid_doc_citation(self):
         indexer = CitationIndexer()
-        indexer.build_index(
+        index(
+            indexer,
             [
                 {"reference_id": "1", "chunk_id": "c1", "content": "text"},
-            ]
+            ],
         )
         cleaned = clean_invalid_citations(indexer, "See [99].")
         assert "[99]" not in cleaned

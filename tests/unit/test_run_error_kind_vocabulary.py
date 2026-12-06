@@ -11,13 +11,13 @@ server vocabulary here.
 import re
 from pathlib import Path
 
-from dlightrag.engine.answer import errors as answer_errors
-from dlightrag.engine.answer import image_capability
-from dlightrag.engine.answer.errors import (
+from dlightrag.application.answer import errors as answer_errors
+from dlightrag.application.answer import image_capability
+from dlightrag.application.answer.errors import (
     AnswerResourceAdmissionError,
-    InvalidToolConfigurationError,
     UnsupportedResourceCapabilityError,
 )
+from dlightrag.engine.agent.run.errors import InvalidToolConfigurationError
 
 _RUN_ERRORS = Path(__file__).resolve().parents[2] / "frontend/lib/run-errors.ts"
 

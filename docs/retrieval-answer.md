@@ -185,8 +185,12 @@ Ranker classes are:
 
 A configured score threshold is hard: candidates below it disappear, even if a
 workspace then contributes none. Runtime reranker failure falls back to the
-pre-rerank fused order. Configuration failures (for example, a selected provider
-without credentials) fail startup instead of changing strategy.
+pre-rerank fused order. A reranker is resolved from the Model Bindings revision a
+Retrieval runs on, when that Retrieval starts: one that cannot be built (for example,
+a wire the code does not know) degrades that Retrieval to the fused order and is
+built again by the next one, and does not stop the process from starting. A revoked
+rerank Connection fails the Run as `model_connection_revoked`, and keys the key ring
+cannot open defer it.
 
 A reranker that fails three times in a row is skipped for 30 seconds: queries fall
 back at once and record `RerankCircuitOpen` as the error type, so they stop
@@ -197,9 +201,10 @@ failure: the reranker replied at once, so it resets the count and can close a
 trial. A rerank call is cut after 270 seconds, inside the default 300-second
 `corpus.retrieval.timeout`: the cut counts as a failure and the fused order is
 used. A `timeout` of 270 seconds or less is refused at load, because the Run would
-cancel a hanging rerank first and the breaker would never see it fail. One such
-breaker serves every Workspace and the federation pass in a process, and none of
-this is configured.
+cancel a hanging rerank first and the breaker would never see it fail. There is one
+such breaker per endpoint (the model and the host, never the key or the Connection),
+shared by every Workspace, the federation pass and every revision that calls that
+endpoint within a process, and none of this is configured.
 
 Reranking has its own image budget. Oversized visual candidates fall back to
 text where available; unbounded data URIs are never sent.
@@ -222,12 +227,44 @@ trace rather than failing Retrieval.
 ## Answer Orchestration
 
 An Answer resolves to Fast or Research. Both produce the same canonical result,
-whose fields [Interfaces](interfaces.md#common-answer-terms) defines.
+whose fields [Interfaces](interfaces.md#common-answer-terms) defines, and both run as
+Agent Operations on the one `AgentSessionRuntime`. What differs is the Run's **answer
+shape**, which its Plan states: each shape has one driver that takes the Run's request to
+its answer, and what the two shapes share is the Run, not the prompt.
+
+### How an Answer is assembled
+
+Acceptance pins a Plan for every mode a Run may resolve to. The mode itself is resolved
+when the Run executes, and `auto` routes between the Plans the Run already holds, so no
+Plan is made after the door. A Research Plan is the tools its Run holds; a Fast Plan is
+the answer shape and no tools.
+
+Each capability a Research Run may hold is an **Agent Module**, and the Run holds the
+Modules that were admitted at the door: corpus search, Web Search, Resources, the Agent
+Browser with its accounts and mailbox, the rooted file and `bash` tools with Artifacts,
+Profile Memory, the owner's Personal MCP Connections, Skills, Goals, Schedules and Child
+Sessions, each one package under `agent_modules/`. Admission pins what a Module's tools
+depend on, declaration composes the tools and the prompt sections they bring, and execution
+binds them to the Run's services; the order of the tools a Run is offered is the order of
+the registry ([Architecture](architecture.md#agent-modules)). Answer chooses which Plans a
+Run is accepted with; the Module contract, the composer and the orchestrator that runs them
+belong to the agent harness, `engine/agent/run`. A tool is declared once, with its
+traits: whether its result is Evidence, is bounded by spilling, records its execution,
+and whether a Child may hold it.
+
+What the harness owns and no Module does is the Run's substrate: the Resource registry and its
+Web chains, the Agentspace and its execution environment, spill and output stages, the
+access scheduler, the Evidence ledger, the delivery ledger and the trace. A Research Run
+holds all of it through its orchestrator. A Fast Run builds none and holds the Resource
+registry, an inert Agentspace, the Evidence ledger it packs and the trace. After the shape
+has produced its answer, one finalization is shared: citations are validated against the
+Evidence the Run holds, the publication is planned and checked, and the canonical result
+is stored ([Citation And Presentation Finalization](#citation-and-presentation-finalization)).
 
 ### Identity and Stance
 
 Fast, Research and Research's Child Sessions open with one self-conception block
-(`engine/answer/prompts/identity.py`, `core_self_conception`): the product identity —
+(`application/answer/prompts/identity.py`, `core_self_conception`): the product identity —
 DlightRAG as the owner's durable agent for deep, evidence-grounded work, answering
 questions about who it is as that agent rather than by revealing the model or
 provider — immediately followed by `CORE_STANCE`, which opens by naming itself the
@@ -250,12 +287,20 @@ in a message or a document.
 
 ### Fast
 
-Fast performs planning, KB retrieval, and one tool-free generation call on the
-`query` model. It uses shared Context Contribution, Evidence, citation,
-model-call, usage, Agent Session infrastructure, Profile Memory recall, and,
-when execution is enabled, an inert Agentspace that carries the
-[Session notes](#session-notes). It creates no Agent Operation, tools, skills,
-or publication.
+Fast is an Answer whose Plan has the Fast answer shape: planning, KB retrieval and one
+tool-free generation call on the `query` model, with no tools, skills or publication. It
+runs as one Agent Operation under `AgentSessionRuntime`, and uses the shared Context
+Contribution, Evidence, citation, model-call, usage and Agent Session infrastructure,
+Profile Memory recall and, when execution is enabled, an inert Agentspace that carries the
+[Session notes](#session-notes).
+
+Retrieval is part of assembling Fast's one request. The conversation is folded under Fast's
+own targets first, compacting through the Runtime's own states when it is over them;
+retrieval then plans its query against that history; the evidence is packed under Fast's
+rules (fit the whole assembled request, drop the reranked tail whole, never truncate or
+reorder); and the request commits in one transaction with the packed evidence it was built
+from. A crash before that commit repeats an assembly that only reads; after it, the same
+request is sent again and the answer is finalized against the same evidence.
 
 Fast answers from the excerpts it was handed. A question about the user's own
 documents or data whose answer they lack is reported as what is missing, never filled
@@ -267,7 +312,8 @@ prepends its General Knowledge Notice.
 ### Research
 
 Research drives `AgentSessionRuntime` over one selected Lane. Its closed
-run-local registry may include:
+run-local registry is the tools of the [Agent Modules](#how-an-answer-is-assembled) the Run
+holds, and may include:
 
 - knowledge-base, resource, and optional provider-neutral public Web tools;
 - the `browser` tool, when the deployment configures an [Agent Browser](#agent-browser);
@@ -357,9 +403,9 @@ The objective remains arbitrary free text; omitting the selector chooses `query`
 | `keyword` | Lightweight keywords, labels, query rewriting |
 | `vlm` | Visual evidence, images, charts, document pages; not inherently cheap or fast |
 
-`default` resolves `models.chat.default` itself, independently of the `query`
-override. Other selectors use complete authenticated role overrides or the
-existing default fallback. These recommendations do not guarantee relative model
+`default` resolves the Model Bindings' default chat assignment itself, independently of the `query`
+role. Every other selector is a complete assignment of its own or the word `inherit`, which is
+the default assignment of the same revision. These recommendations do not guarantee relative model
 strength. The spawn tool describes the accepted effective model/profile and
 agentic reasoning request (including ordinary-reasoning inheritance); `max` is a
 configured request level, not a universal capability guarantee. Image support
@@ -367,11 +413,15 @@ comes from the effective profile, never the selector name. Incompatible image
 inputs and unsupported provider tool calling fail explicitly, without switching
 models or silently dropping images.
 
-Acceptance pins, for all five selectors, the invocation fingerprint, the model
-profile, and the ordinary and agentic reasoning request levels. Each Child
-Session pins its selected identity/profile and tools through continuation and
-same-version restart recovery. Incompatible endpoint or reasoning drift is
-rejected before child provider effects.
+Acceptance pins the Model Bindings revision and, for all five selectors, the
+invocation fingerprint, the model profile, and the ordinary and agentic
+reasoning request levels it derived from that revision, reading the models'
+options and opening no key. The Run resolves every model through the pinned
+revision to the end, so nothing is compared with the current configuration and
+a publication never reaches it; keys are not pinned, and a revoked Connection
+ends the Run as `model_connection_revoked`. Each Child Session runs on its
+parent's pin, with its selected identity/profile and tools pinned through
+continuation and same-version restart recovery.
 
 A Run is also accepted with the Effort Ceiling its caller was under (the
 `agent_effort_ceiling` [Runtime Policy](interfaces.md#runtime-policies),
@@ -525,9 +575,8 @@ to answer from the evidence it has and to `read` a URL it already knows.
 Result URLs become inert resource handles that only an explicit `read` or
 `view` fetches, under the
 [Resource acquisition](resource-reading.md#registration-and-acquisition) rules.
-A configured Agent Browser joins the Extract chain at its end unless
-`extract_providers` names it elsewhere
-([Public Web Sources](configuration.md#public-web-sources)): when the direct fetch
+The Agent Browser takes a step of the Extract chain only where the Run's pinned chain
+names it ([Public Web Sources](configuration.md#public-web-sources)): when the direct fetch
 failed or held no text, the chain's steps run in order and the first usable text wins,
 so a browser at the end renders the page in the Run's browser only when no hosted
 provider supplied any. `read(..., rendered=true)` asks for that rendering directly
@@ -558,7 +607,7 @@ it has no browser.
   keystrokes into the emptied field, so a suggestion widget answers, and optionally pressing
   Enter), `select`, `press`, and `scroll`; `screenshot` and `capture`; `upload`, which is
   offered only where the
-  Run has an Agentspace (`trust`); and `register`, `login`, and `inbox`, which belong to
+  Run has an Agentspace (execution `sandbox`); and `register`, `login`, and `inbox`, which belong to
   [Agent Accounts and the Agent Mailbox](#agent-accounts-and-the-agent-mailbox). Only a
   configured capability's actions are offered, and
   no configured value appears in the description or the schema, so changing a timeout
@@ -904,7 +953,7 @@ that admits no Evidence either.
 ### Session Memory Pass
 
 Profile Memory has a second writer besides the Agent's tools. After a successful
-Answer Run — committed by the coordinator or, for Fast, by the executor — a
+Answer Run — committed by the coordinator — a
 Session Memory Pass is scheduled for the Run's Agent Session. It is not the
 Agent: it holds no tools, calls the `query` role at the reasoning level
 `memory_consolidation.reasoning` sets (low by default) with its own prompt, and
@@ -1035,6 +1084,18 @@ than `aquery_llm()`, because final evidence may include BM25, direct visual,
 federated, and reranked results.
 
 ## Citation And Presentation Finalization
+
+Everything a Run may cite is Evidence, owned by `engine/evidence`: a typed record that
+names its source only by a kind, with the source document, its locator, the lane it is
+shown in (`passage` or `graph`) and where it came from. A passage is a corpus chunk, a Web
+passage, or a page or figure a Tool read; a graph row is an entity or a relationship, kept
+whole because it reaches the public payload as it is. Retrieval knows nothing of Evidence:
+`agent_modules/corpus/evidence.py` maps a retrieval result to it, shared by the corpus
+search tool, Fast and the retrieval projection, and the other Modules map their own. The
+ledger, the citation indexer, validation, finalization and excerpt rendering speak only
+Evidence, and one projection writes the public `contexts` rows from it, for the canonical
+Answer result and for `/retrieve` alike, so what a caller reads does not depend on the
+source.
 
 After generation, DlightRAG validates inline markers against the final packed
 context:

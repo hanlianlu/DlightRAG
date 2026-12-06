@@ -7,6 +7,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from dlightrag.engine.ai.bindings import (
+    ConnectionRevokedError,
+    EmbeddingSpaceChangedError,
+    ModelCredentialsUnreadableError,
+    UnpinnedModelCallError,
+)
+from dlightrag.engine.dependencies import ProviderUnavailableError
 from dlightrag.engine.rag.retrieval.models import (
     MetadataFilter,
     MetadataScope,
@@ -373,6 +380,43 @@ async def test_unified_retriever_lightrag_failure_falls_back_to_bm25() -> None:
     assert result.trace.get("lightrag_error") is True
     assert len(result.contexts["chunks"]) == 2
     assert [c["chunk_id"] for c in result.contexts["chunks"]] == ["bm25-a", "bm25-b"]
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        ConnectionRevokedError("revoked"),
+        EmbeddingSpaceChangedError("another space"),
+        ModelCredentialsUnreadableError("providers", "the ring cannot open the keys"),
+        UnpinnedModelCallError(),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+async def test_a_refused_model_call_is_not_answered_by_bm25(refusal: Exception) -> None:
+    """The fallback is for a provider that is trouble. A revoked Connection ends the Run, keys the
+    ring cannot open defer it, and a missing pin or another vector space is a bug that must
+    surface, whatever BM25 would have found."""
+    backend = AsyncMock()
+    backend.aretrieve.side_effect = refusal
+    bm25 = AsyncMock()
+    bm25.search.return_value = [{"chunk_id": "bm25-a"}]
+    retriever = UnifiedRetriever(backend=backend, bm25=bm25, stores=AsyncMock())
+
+    with pytest.raises(type(refusal)):
+        await retriever.aretrieve("query", top_k=5)
+
+
+async def test_a_provider_outage_still_falls_back_to_bm25() -> None:
+    backend = AsyncMock()
+    backend.aretrieve.side_effect = ProviderUnavailableError()
+    bm25 = AsyncMock()
+    bm25.search.return_value = [{"chunk_id": "bm25-a"}]
+    retriever = UnifiedRetriever(backend=backend, bm25=bm25, stores=AsyncMock())
+
+    result = await retriever.aretrieve("query", top_k=5)
+
+    assert result.trace.get("lightrag_error_type") == "ProviderUnavailableError"
+    assert [c["chunk_id"] for c in result.contexts["chunks"]] == ["bm25-a"]
 
 
 async def test_unified_retriever_bm25_failure_continues_without_bm25(

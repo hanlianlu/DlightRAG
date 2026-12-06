@@ -14,7 +14,8 @@ from dataclasses import fields
 
 import pytest
 
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.agent_modules.agent_browser.tools import BrowserToolHost
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     AgentBrowserSettings,
     BrowserHolder,
@@ -22,10 +23,9 @@ from dlightrag.engine.answer.agent_browser.contracts import (
     SessionState,
     StorageState,
 )
-from dlightrag.engine.answer.agent_browser.run import (
+from dlightrag.engine.agent.run.agent_browser.run import (
     RunAgentBrowser,
 )
-from dlightrag.engine.answer.tools.browser import BrowserToolHost
 from tests.support.agent_browser import FakeLease, FakeProvider, browser_settings
 
 HOLDER = BrowserHolder("owner", "11111111-1111-1111-1111-111111111111", "worker-1", 3)

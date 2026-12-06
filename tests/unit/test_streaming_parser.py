@@ -3,8 +3,9 @@
 
 import pytest
 
-from dlightrag.engine.answer.citations.indexer import CitationIndexer
-from dlightrag.engine.answer.citations.streaming import AnswerStream
+from dlightrag.engine.evidence.citations.indexer import CitationIndexer
+from dlightrag.engine.evidence.citations.streaming import AnswerStream
+from tests.support.evidence import index
 
 
 @pytest.mark.asyncio
@@ -57,7 +58,8 @@ class TestAnswerStreamCitationValidation:
     async def test_invalid_citations_cleaned_with_indexer(self) -> None:
         """When indexer is provided, invalid citations are removed from answer."""
         indexer = CitationIndexer()
-        indexer.build_index(
+        index(
+            indexer,
             [
                 {
                     "chunk_id": "c1",
@@ -65,7 +67,7 @@ class TestAnswerStreamCitationValidation:
                     "content": "Real content.",
                     "file_path": "/docs/report.pdf",
                 },
-            ]
+            ],
         )
 
         async def fake_stream():

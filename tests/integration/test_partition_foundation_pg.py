@@ -148,11 +148,6 @@ async def writer_corpus(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterat
     from dlightrag.application.config.loading import set_config
     from dlightrag.application.config.sections import DlightragConfig
     from dlightrag.application.settings.projections import rag_settings
-    from dlightrag.engine.ai.settings import (
-        EmbeddingSettings,
-        ModelRoleSettings,
-        ModelSettings,
-    )
     from dlightrag.engine.rag.workspace.ports import CorpusRuntimeModels
 
     cfg = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
@@ -170,25 +165,7 @@ async def writer_corpus(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterat
         },
         models={
             "max_concurrency": 1,
-            "chat": ModelRoleSettings(
-                default=ModelSettings(
-                    provider="openai",
-                    model="pf-it-fake-llm",
-                    api_key="pf-it-fake-key",
-                    timeout=30,
-                )
-            ),
-            "embedding": EmbeddingSettings(
-                provider="voyage",
-                model="pf-it-fake",
-                api_key="pf-it-fake-key",
-                dim=8,
-                max_token_size=512,
-                max_concurrency=1,
-                batch_size=2,
-                startup_probe=False,
-            ),
-            "rerank": {"enabled": False},
+            "lightrag": {"embedding_concurrency": 1, "embedding_batch_size": 2},
         },
         corpus={
             "ingestion": {
@@ -675,7 +652,10 @@ async def test_metadata_indexes_are_workspace_leading_and_planner_usable(
         )
         assert [str(row["doc_id"]) for row in matches] == ["doc-pct"]
 
-        # Canonical JSONB containment uses the GIN jsonb_path_ops index.
+        # Canonical JSONB containment uses the GIN jsonb_path_ops index. As with the
+        # trigram probe, the compact fixture leaves the workspace-leading B-tree near-tied
+        # with the GIN for the full predicate (PostgreSQL 19 picks the B-tree), so the
+        # probe drops the workspace clause to isolate the expression the GIN serves.
         async with conn.transaction():
             await conn.execute("SET LOCAL enable_indexscan = off")
             await conn.execute("SET LOCAL enable_seqscan = off")
@@ -683,10 +663,8 @@ async def test_metadata_indexes_are_workspace_leading_and_planner_usable(
                 """
                 EXPLAIN (VERBOSE, COSTS OFF)
                 SELECT doc_id FROM dlightrag_doc_metadata
-                WHERE workspace = $1
-                  AND custom_metadata_search @> $2::jsonb
+                WHERE custom_metadata_search @> $1::jsonb
                 """,
-                _WORKSPACE_A,
                 '{"department": "finance"}',
             )
         plan_text = "\n".join(str(row[0]) for row in plans)

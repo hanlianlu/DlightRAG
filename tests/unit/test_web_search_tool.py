@@ -15,12 +15,12 @@ async def test_searches_that_add_nothing_say_so_after_a_streak_and_a_find_resets
     passed half a million tokens. The result states the streak; it refuses nothing."""
     from types import SimpleNamespace
 
-    from dlightrag.engine.answer.tools.search import _BARREN_SEARCH_STREAK, _search_open_web
+    from dlightrag.agent_modules.web_search.tools import _BARREN_SEARCH_STREAK, _search_open_web
 
     new_chunks = {"value": 0}
 
     class _Ledger:
-        def add_rows(self, rows: list[Any]) -> Any:
+        def add(self, admission: Any, *, carried_by_tool: bool = False) -> Any:
             return SimpleNamespace(new_chunks=new_chunks["value"], dropped_rows=0)
 
         async def aflush_images(self) -> None:

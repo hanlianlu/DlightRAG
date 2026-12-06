@@ -6,6 +6,7 @@ import pytest
 
 from dlightrag.adapters.postgres.core._errors import (
     guard_payload,
+    is_transient_postgres_failure,
     is_unrepresentable_payload,
 )
 from dlightrag.engine.agent.session.repository import UnrepresentablePayloadError
@@ -22,6 +23,28 @@ def test_nul_refusals_are_classified_as_payload_problems() -> None:
     )
     assert not is_unrepresentable_payload(asyncpg.exceptions.UniqueViolationError("duplicate"))
     assert not is_unrepresentable_payload(ValueError("not a database error"))
+
+
+def test_a_failure_the_same_transaction_can_get_past_is_transient() -> None:
+    """The connection going away and PostgreSQL rolling a transaction back beside another are the
+    database being briefly out. A value it refuses, or a row it already holds, is not."""
+    for transient in (
+        ConnectionResetError("connection reset by peer"),
+        TimeoutError(),
+        asyncpg.exceptions.ConnectionDoesNotExistError("connection was closed"),
+        asyncpg.exceptions.InterfaceError("connection is closed"),
+        asyncpg.exceptions.AdminShutdownError("terminating connection"),
+        asyncpg.exceptions.SerializationError("could not serialize access"),
+        asyncpg.exceptions.DeadlockDetectedError("deadlock detected"),
+    ):
+        assert is_transient_postgres_failure(transient), type(transient).__name__
+    for settled in (
+        asyncpg.exceptions.UniqueViolationError("duplicate"),
+        asyncpg.exceptions.CheckViolationError("check"),
+        asyncpg.exceptions.UntranslatableCharacterError("unsupported Unicode escape sequence"),
+        ValueError("not a database error"),
+    ):
+        assert not is_transient_postgres_failure(settled), type(settled).__name__
 
 
 @pytest.mark.asyncio

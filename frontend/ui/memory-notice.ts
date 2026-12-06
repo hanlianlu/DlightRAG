@@ -309,7 +309,7 @@ export class DlMemoryNotice extends LightElement {
              role="dialog" aria-labelledby="${this.#id}-title" data-placement=${this.placement} ?hidden=${!open}>
           <p class=${styles.title} id="${this.#id}-title">${
             msg('Remembered from this conversation', {id: 'memoryNotice.title'})}</p>
-          <ul class=${styles.list}>
+          <ul class=${styles.list} role="list">
             ${repeat(changes, (change) => change.changeId, (change) => this.#row(change))}
           </ul>
           <button type="button" class=${styles.manage} data-manage @click=${this.#manage}>${
@@ -323,7 +323,7 @@ export class DlMemoryNotice extends LightElement {
     const waiting = this.busy.has(change.changeId);
     return html`
       <li class=${styles.row} data-change=${change.changeId}>
-        <span class=${styles.kind}>${memoryKindLabel(change.kind)}</span>
+        <span class="dl-tag ${styles.kind}">${memoryKindLabel(change.kind)}</span>
         <p class=${styles.text}>${change.body}</p>
         ${change.undone ? html`
           <span class=${styles.done}>${msg('Undone', {id: 'memoryNotice.undone'})}</span>

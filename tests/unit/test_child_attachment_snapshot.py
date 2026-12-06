@@ -8,14 +8,14 @@ from typing import Any
 
 import pytest
 
+from dlightrag.engine.agent.run.attachment_replay import AttachmentOccurrence
+from dlightrag.engine.agent.run.children.subagents import ChildContextSnapshot
 from dlightrag.engine.agent.session.ids import EntryId, SessionId
 from dlightrag.engine.agent.tool_content import (
     ToolResourceAttachmentPart,
     VisualSource,
     tool_content_message_fields,
 )
-from dlightrag.engine.answer.attachment_replay import AttachmentOccurrence
-from dlightrag.engine.answer.tools.subagents import ChildContextSnapshot
 
 
 def snapshot_values() -> dict[str, Any]:

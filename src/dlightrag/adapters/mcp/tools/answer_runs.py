@@ -29,15 +29,15 @@ from dlightrag.application.access.control import (
 from dlightrag.application.access.scope import (
     current_request_scope,
 )
-from dlightrag.application.answer_runs.service import AnswerRequest as ServiceAnswerRequest
+from dlightrag.application.answer.client_contracts import conversation_history_as_dicts
+from dlightrag.application.answer.mode import AnswerMode
+from dlightrag.application.answer.resources.links import answer_link_resources
+from dlightrag.application.answer.results import project_answer_result
+from dlightrag.application.answer.service.contracts import AnswerRequest as ServiceAnswerRequest
 from dlightrag.application.retrieval.service import RetrieveProjection, retrieval_response_payload
 from dlightrag.application.runs import (
     RunView,
 )
-from dlightrag.engine.answer.client_contracts import conversation_history_as_dicts
-from dlightrag.engine.answer.mode import AnswerMode
-from dlightrag.engine.answer.resources.links import answer_link_resources
-from dlightrag.engine.answer.results import project_answer_result
 from dlightrag.engine.rag.retrieval.models import MetadataFilter, RetrievalOptions
 
 
@@ -113,7 +113,7 @@ async def answer_tool(
         workspaces=args.workspaces,
         all_workspaces=args.all_workspaces,
     )
-    creation = await application.answers.create(
+    creation = await application.answers.runs.create(
         request=ServiceAnswerRequest(
             query=args.query,
             effort=args.effort,
@@ -238,7 +238,7 @@ async def steer_answer_run_tool(
     run_id: Annotated[str, Field(description="Run id")],
     instruction: Annotated[str, Field(min_length=1, max_length=20_000)],
 ) -> dict[str, Any]:
-    receipt = await (await mcp_server._ensure_application()).answers.steer(
+    receipt = await (await mcp_server._ensure_application()).answers.control.steer(
         owner_id=mcp_server._owner_id(), run_id=run_id, instruction=instruction
     )
     if receipt is None:
@@ -278,7 +278,7 @@ async def _mcp_continuation(
 ) -> dict[str, Any]:
     application = await mcp_server._ensure_application()
     owner_id = mcp_server._owner_id()
-    parent_workspaces = await application.answers.continuation_workspaces(
+    parent_workspaces = await application.answers.runs.continuation_workspaces(
         owner_id=owner_id, run_id=run_id
     )
     authorized_workspaces: list[str] | None = None
@@ -288,7 +288,7 @@ async def _mcp_continuation(
             workspaces=list(parent_workspaces),
             all_workspaces=False,
         )
-    method = application.answers.fork if fork else application.answers.follow_up
+    method = application.answers.runs.fork if fork else application.answers.runs.follow_up
     creation = await method(
         owner_id=owner_id,
         caller=current_request_scope(),
@@ -337,7 +337,7 @@ async def get_answer_transcript_tool(
     run_id: Annotated[str, Field(description="Run id")],
     limit: Annotated[int, Field(default=20, ge=1, le=100)] = 20,
 ) -> dict[str, Any]:
-    transcript = await (await mcp_server._ensure_application()).answers.transcript_tail(
+    transcript = await (await mcp_server._ensure_application()).answers.observation.transcript_tail(
         owner_id=mcp_server._owner_id(), run_id=run_id, limit=limit
     )
     if transcript is None:
@@ -375,7 +375,7 @@ async def list_answer_artifacts_tool(
 ) -> dict[str, Any]:
     application = await mcp_server._ensure_application()
     owner_id = mcp_server._owner_id()
-    if await application.answers.list_artifacts(owner_id=owner_id, run_id=run_id) is None:
+    if await application.answers.artifacts.list(owner_id=owner_id, run_id=run_id) is None:
         raise ToolRejection(f"Answer run not found: {run_id}")
     record = await application.runs.get(owner_id=owner_id, run_id=run_id)
     if record is None:
@@ -410,7 +410,7 @@ async def read_answer_artifact_tool(
     application = await mcp_server._ensure_application()
     owner_id = mcp_server._owner_id()
     start = max(0, offset)
-    chunk = await application.answers.read_artifact(
+    chunk = await application.answers.artifacts.read(
         owner_id=owner_id,
         run_id=run_id,
         resource_id=resource_id,

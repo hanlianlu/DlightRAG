@@ -3,6 +3,11 @@
 /* Settings → Profile Memory: the stored memories, one row each, and the note shown while it is off. */
 
 @layer features {
+  /* The stored memories put a hairline between them. */
+  .divided > * + * {
+    border-block-start: 1px solid var(--color-border-subtle);
+  }
+
   .info {
     align-items: flex-start;
     background: var(--color-bg-hover);
@@ -36,11 +41,6 @@
     font-weight: 400;
     line-height: var(--line-height-control);
     margin: 0;
-  }
-
-  /* A heading is focused after a change that removes the row the reader was on; it is no control. */
-  .listTitle:focus {
-    outline: none;
   }
 
   /* The page is a window: the switch holds its top, the Clear action its foot, and the card between
@@ -111,16 +111,10 @@
     white-space: pre-wrap;
   }
 
+  /* The kind is a `.dl-tag`; the row's grid says where it stands. */
   .kind {
-    border: 1px solid var(--color-border-subtle);
-    border-radius: var(--radius-pill);
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
     grid-area: kind;
     justify-self: start;
-    line-height: var(--line-height-control);
-    padding-inline: var(--space-tight);
-    white-space: nowrap;
   }
 
   .forget {

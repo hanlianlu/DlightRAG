@@ -6,13 +6,14 @@ import re
 
 import pytest
 
+from dlightrag.adapters.postgres.core._version import ensure_postgres_major
 from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore
+from dlightrag.engine.agent.run.execution.restore import restore_registry_fetches
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
+from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
 from dlightrag.engine.agent.session.entries import ToolResultMessageEntry
 from dlightrag.engine.agent.tool_content import tool_content_attachments
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
-from dlightrag.engine.answer.execution.executor import AnswerExecutor
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.resources.snapshots import ConversionSnapshot
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime
 from tests.integration.test_attachment_replay_pg import (  # noqa: F401
     OWNER,
@@ -29,7 +30,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 async def pg():
     async with isolated_run_runtime("format_routes") as pair:
         async with pair[1].acquire() as conn:
-            assert int(await conn.fetchval("SHOW server_version_num")) >= 180000
+            await ensure_postgres_major(conn)
         yield pair
 
 
@@ -67,9 +68,7 @@ async def test_format_route_host_settlement_and_recovery(pg, monkeypatch, kind):
             return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
         host = orchestrator(model, registry=registry)
-        settled = await drive(
-            session, session_id, host, host.prepare_run("read then view", registry=registry)
-        )
+        settled = await drive(session, session_id, host, host.prepare_run("read then view"))
         first = await registry.read(resource, max_window_tokens=1000)
         effects = registry.conversion_effects(resource)
         snapshot = ConversionSnapshot.restore(
@@ -93,13 +92,11 @@ async def test_format_route_host_settlement_and_recovery(pg, monkeypatch, kind):
     async def forbidden(*args, **kwargs):
         raise AssertionError("settled conversion cannot be rerun")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", forbidden)
-    executor = object.__new__(AnswerExecutor)
-    executor._store, executor._blob_store = store, PGRunBlobStore(pool=pool)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
     async with ResourceRegistry(resource_secret=b"format", cursor_secret=b"cursor") as restored:
         assert restored.register(source) == resource
-        returned = await executor._restore_registry_fetches(
-            restored, owner_id=OWNER, run_id=session.run_id
+        returned = await restore_registry_fetches(
+            store, PGRunBlobStore(pool=pool), restored, owner_id=OWNER, run_id=session.run_id
         )
         assert await restored.read(resource, max_window_tokens=1000) == first
         assert restored.conversion_effects(resource) == effects

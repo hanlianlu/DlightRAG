@@ -15,6 +15,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -123,6 +124,40 @@ def entry(
 
 
 # ----------------------------------------------------------------------------- the matrix
+
+
+def test_a_candidate_sends_a_temperature_only_where_the_matrix_states_one() -> None:
+    """Sampling is never defaulted, as some model APIs refuse it: the extract-role candidates and the
+    judge ask for 0, the query role for its own 0.7, and the rest send none."""
+    states = {name: config.temperature for name, config in harness.CONFIGS.items()}
+
+    assert {name for name, value in states.items() if value is None} == {
+        "glm-flash",
+        "gemini-flash",
+        "sonnet",
+    }
+    assert [states[name] for name in ("ds-flash-off", "ds-flash-on", "ds-pro")] == [0.0] * 3
+    assert [states["query-role"], states["query-pass"]] == [0.7, 0.7]
+    assert harness.JUDGE_CONFIG.temperature == 0.0
+    assert harness.CandidateConfig("c", "m", "https://x.example", "auto").temperature is None
+    assert harness.CONFIGS["sonnet"].settings("key", timeout=5.0).temperature is None
+    assert harness.CONFIGS["ds-pro"].settings("key", timeout=5.0).temperature == 0.0
+
+
+async def test_the_keys_are_not_asked_for_where_there_is_no_key_ring(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def database(_config: Any) -> Any:
+        raise AssertionError("the database was asked")
+
+    monkeypatch.setattr(harness, "standalone_registry", database)
+
+    with pytest.raises(
+        RuntimeError, match=r"no key ring at .*connection-keyring\.json: .*application container"
+    ):
+        await harness.connection_keys(
+            SimpleNamespace(working_dir_path=tmp_path), {harness.DEEPSEEK_URL}
+        )
 
 
 # ------------------------------------------------------------------------------- one run

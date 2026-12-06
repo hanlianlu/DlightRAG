@@ -47,7 +47,7 @@ needs a filesystem every process shares, a document parser, and a model provider
 **Runtime:** Python 3.14 (the checkout accepts any 3.14 — `.python-version` names the minor, so a
 machine is not blocked on a patch it cannot install; CI and the image run 3.14.10, the newest patch,
 and the MinerU sidecar venv uses 3.13, which
-MinerU supports) · PostgreSQL 18 ecosystem · Apache-2.0
+MinerU supports) · PostgreSQL 19 ecosystem · Apache-2.0
 
 LightRAG's storage legs are PostgreSQL — KV, vector, graph and document status. The
 one optional exception is the vector leg: a writer deployment may replace it with
@@ -70,10 +70,10 @@ Module and storage ownership is in [Architecture](docs/architecture.md).
 
 | Path | PostgreSQL | Parser | Security |
 |---|---|---|---|
-| Local Docker | Compose PG18 | Self-hosted MinerU by default, or Compose Docling | Loopback, `auth_mode: none` |
-| Native API | Compose or external PG18 | Any reachable MinerU or Docling | Local or explicit auth |
-| Shared service | Managed or self-hosted PG18 | Independently operated parser | `jwt`; `simple` is one owner |
-| Enterprise | Managed PG18 | Independently operated parser | `jwt` with Access Rules and workspace creators |
+| Local Docker | Compose PG19 | Self-hosted MinerU by default, or Compose Docling | Loopback, `auth_mode: none` |
+| Native API | Compose or external PG19 | Any reachable MinerU or Docling | Local or explicit auth |
+| Shared service | Managed or self-hosted PG19 | Independently operated parser | `jwt`; `simple` is one owner |
+| Enterprise | Managed PG19 | Independently operated parser | `jwt` with Access Rules and workspace creators |
 
 The parser runs outside the DlightRAG application container, and every process of a
 deployment mounts one shared `deployment.working_dir`
@@ -94,7 +94,7 @@ cd dlightrag
 uv run prerequisite_setup.py
 ```
 
-The wizard configures models, parser, secrets, and the local stack. It defaults to
+The wizard configures models, parser, secrets (it generates the sandbox service's API key and the PostgreSQL password, which Compose requires), and the local stack. It defaults to
 self-hosted MinerU and is safe to rerun.
 
 ### Manual setup
@@ -109,17 +109,10 @@ mkdir -p "${HOME}/.dlightrag/skills"
 The last command prepares the default read-only operator Skills bind source; when
 `COMPOSE_GLOBAL_SKILLS_DIR` selects another host path, create that directory
 instead. `docker compose` reads `.env` for the three services that need it, so the
-copy is not optional. Add the keys required by your `config.yaml` model blocks:
-
-```bash
-DLIGHTRAG_MODELS__CHAT__DEFAULT__API_KEY=...
-DLIGHTRAG_MODELS__EMBEDDING__API_KEY=...
-DLIGHTRAG_MODELS__CHAT__ROLES__EXTRACT__API_KEY=...
-DLIGHTRAG_MODELS__CHAT__ROLES__KEYWORD__API_KEY=...
-DLIGHTRAG_MODELS__CHAT__ROLES__QUERY__API_KEY=...
-DLIGHTRAG_MODELS__CHAT__ROLES__VLM__API_KEY=...
-DLIGHTRAG_MODELS__RERANK__API_KEY=...
-```
+copy is not optional. Model endpoints and keys are not in `.env`: after `docker compose up -d` set them
+in Settings → Models, or apply a document with `dlightrag-models apply`
+([Model Connections and Bindings](docs/configuration.md#model-connections-and-bindings)). Set `DLIGHTRAG_STORAGE__POSTGRES__PASSWORD` in it too
+(generate one with `openssl rand -hex 32`): Compose refuses to start without it.
 
 Choose one parser; DlightRAG reads exactly one `corpus.sidecars` block.
 
@@ -146,9 +139,9 @@ If PostgreSQL is the container that never settles — it restarts forever with
 not on its data: `make postgres-recover` repairs it without rebuilding the database
 ([PostgreSQL](docs/postgresql.md#startup-recovery)).
 
-The first `up` builds the PostgreSQL image from `postgres/`: it compiles
-`pg_textsearch` and `pg_jieba` against PostgreSQL 18, so it takes a few minutes
-once per machine. The application and browser-pool images are multi-stage builds
+The first `up` builds the PostgreSQL image from `postgres/`: PostgreSQL 19 with
+`pgvector`, `pg_textsearch` and `pg_jieba` installed as apt packages, in about a
+minute once per machine. The application and browser-pool images are multi-stage builds
 (frontend, a Rust toolchain, fonts) and their first build is slow too.
 
 Everything works without `.env.mineru`; it exists for overrides. The template is safe
@@ -213,8 +206,8 @@ host alias with loopback. Put local sources under
 its own corpus files under `./dlightrag_storage/corpus/<workspace>`.
 
 The `charts` and `interactive-html` Skills shell out to `echarts-render` and
-`html-report`; the image puts both on `PATH`, and `make chart-render-link` does the
-same for a native process. Rasterizing needs the image's `resvg` and Noto Sans SC
+`html-report`; the image puts both on `PATH`, and an Agent's processes run in a sandbox of
+the image. Rasterizing needs the image's `resvg` and Noto Sans SC
 ([Chart rendering](docs/operations.md#agent-chart-rendering) covers a source
 install, including `scripts/install-chart-tools.sh` for Linux x86_64).
 
@@ -305,7 +298,7 @@ ingress WAF, rate limiter, TLS terminator, or identity provider. See
 ## Development
 
 Node 26 (the pin in `Dockerfile` and CI) drives the frontend and chart tooling, and
-`ci-full`/`ci-e2e` want a running PostgreSQL 18. `make ci` installs what it needs.
+`ci-full`/`ci-e2e` want a running PostgreSQL 19. `make ci` installs what it needs.
 
 ```bash
 make sync-dev    # uv sync --locked --group dev

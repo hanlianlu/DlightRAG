@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Startup validation for optional trusted local execution."""
+"""Startup validation for the optional Agent execution environment."""
 
 from pathlib import Path
 
@@ -10,13 +10,11 @@ from dlightrag.application.config.sections import (
     AgentBrowserConfig,
     AgentExecutionConfig,
     AgentMailboxConfig,
-    AnswerSectionSettings,
     DlightragConfig,
     MemoryConsolidationConfig,
-    WebSourcesConfig,
 )
 from dlightrag.application.settings.projections import agent_browser_settings
-from dlightrag.engine.answer.execution_settings import (
+from dlightrag.engine.agent.run.execution_settings import (
     default_local_agentspace_root,
     validate_agent_execution,
 )
@@ -60,9 +58,9 @@ def test_disabled_ignores_workspace_root(tmp_path: Path) -> None:
     )
 
 
-def test_trust_without_root_uses_home_default(tmp_path: Path) -> None:
+def test_an_enabled_environment_without_a_root_uses_the_home_default(tmp_path: Path) -> None:
     resolved = validate_agent_execution(
-        execution_environment="trust",
+        execution_environment="sandbox",
         workspace_root=None,
         working_dir=str(tmp_path / "corpus"),
     )
@@ -71,10 +69,10 @@ def test_trust_without_root_uses_home_default(tmp_path: Path) -> None:
     assert resolved.is_dir()
 
 
-def test_trust_rejects_a_relative_root(tmp_path: Path) -> None:
+def test_an_enabled_environment_rejects_a_relative_root(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="absolute path"):
         validate_agent_execution(
-            execution_environment="trust",
+            execution_environment="sandbox",
             workspace_root="relative/workspaces",
             working_dir=str(tmp_path / "corpus"),
         )
@@ -89,7 +87,7 @@ def test_workspace_root_must_not_overlap_working_dir(tmp_path: Path) -> None:
         },
         answer={
             "agent": AgentExecutionConfig(
-                execution_environment="trust", workspace_root=str(corpus / "nested")
+                execution_environment="sandbox", workspace_root=str(corpus / "nested")
             ),
         },
     )
@@ -101,35 +99,66 @@ def test_workspace_root_must_not_overlap_working_dir(tmp_path: Path) -> None:
         )
 
 
-def test_search_tool_configuration_defaults_and_absolute_paths() -> None:
-    default = AgentExecutionConfig()
-    assert default.fd_path == "fd"
-    assert default.ripgrep_path == "rg"
-    assert default.search_tool_cache_root is None
-    assert default.search_tool_auto_install is False
+def test_the_sandbox_is_the_default_and_trust_is_gone() -> None:
+    """There is no mode that runs an Agent process beside the application, and no alias for one."""
+    assert AgentExecutionConfig().execution_environment == "sandbox"
+    with pytest.raises(ValidationError, match="execution_environment"):
+        AgentExecutionConfig.model_validate({"execution_environment": "trust"})
 
-    configured = AgentExecutionConfig.model_validate(
-        {
-            "fd_path": "/opt/bin/fd",
-            "ripgrep_path": "/opt/bin/rg",
-            "search_tool_cache_root": "/var/cache/dlightrag-tools",
-            "search_tool_auto_install": True,
-        }
-    )
-    assert configured.search_tool_auto_install is True
+
+def test_the_sandbox_section_defaults_to_one_core_two_gigabytes_and_an_hour() -> None:
+    sandbox = AgentExecutionConfig().sandbox
+    assert (sandbox.cpu, sandbox.memory, sandbox.ttl_seconds) == ("1", "2Gi", 3600)
+    assert sandbox.image == "dlightrag:local"
+    assert sandbox.storage.backend == "host"
+    assert sandbox.egress_allow == ()
+
+
+def test_kata_is_the_only_secure_runtime_and_gvisor_is_refused() -> None:
+    """The server refuses gVisor together with a network policy, and every sandbox has one."""
+    kata = AgentExecutionConfig.model_validate({"sandbox": {"secure_runtime": "kata"}}).sandbox
+    assert kata.secure_runtime == "kata"
+    with pytest.raises(ValidationError, match="secure_runtime"):
+        AgentExecutionConfig.model_validate({"sandbox": {"secure_runtime": "gvisor"}})
+
+
+def test_the_sandbox_api_key_is_a_secret_that_never_renders() -> None:
+    sandbox = AgentExecutionConfig.model_validate({"sandbox": {"api_key": "s3cret-key"}}).sandbox
+    assert sandbox.api_key == "s3cret-key"
+    assert "s3cret-key" not in repr(sandbox)
+
+
+def test_the_egress_allow_list_reads_the_environments_comma_separated_run() -> None:
+    sandbox = AgentExecutionConfig.model_validate(
+        {"sandbox": {"egress_allow": " PyPI.org, files.pythonhosted.org ,,pypi.org"}}
+    ).sandbox
+    assert sandbox.egress_allow == ("pypi.org", "files.pythonhosted.org")
+
+
+@pytest.mark.parametrize("name", ["Has_Underscore", "-leading", "trailing-", "has space"])
+def test_a_volume_name_the_sandbox_service_cannot_reference_is_refused(name: str) -> None:
+    with pytest.raises(ValidationError, match="agentspaces_volume") as refused:
+        AgentExecutionConfig.model_validate({"sandbox": {"storage": {"agentspaces_volume": name}}})
+    assert "project name" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "key", ["fd_path", "ripgrep_path", "search_tool_cache_root", "search_tool_auto_install"]
+)
+def test_the_search_tools_are_the_sandbox_images_and_their_old_settings_are_gone(key: str) -> None:
+    """`rg` and `fd` are what the sandbox image's PATH finds; naming one is refused, with no alias."""
+    with pytest.raises(ValidationError, match=key):
+        AgentExecutionConfig.model_validate({key: "anything"})
 
 
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("fd_path", "relative/bin/fd"),
-        ("ripgrep_path", "relative/bin/rg"),
-        ("search_tool_cache_root", "relative-cache"),
         ("skills_root", "skills"),
         ("owner_skills_root", "owner_skills"),
     ],
 )
-def test_configured_tool_and_skill_roots_must_be_absolute(field: str, value: str) -> None:
+def test_configured_skill_roots_must_be_absolute(field: str, value: str) -> None:
     with pytest.raises(ValidationError):
         AgentExecutionConfig.model_validate({field: value})
 
@@ -386,16 +415,3 @@ def test_a_malformed_pool_address_is_refused_naming_the_setting_and_never_echoin
 
     assert field in str(caught.value)
     assert "secret-host" not in str(caught.value)
-
-
-def test_naming_the_browser_without_a_configured_pool_is_refused() -> None:
-    with pytest.raises(
-        ValidationError,
-        match="answer.web_sources.extract_providers names 'browser' but answer.agent.browser",
-    ):
-        AnswerSectionSettings(web_sources=WebSourcesConfig(extract_providers=("browser",)))
-
-
-def test_the_browser_is_an_extract_provider_and_never_a_search_provider() -> None:
-    with pytest.raises(ValidationError, match="search_providers"):
-        WebSourcesConfig(search_providers=("browser",))  # pyright: ignore[reportArgumentType]

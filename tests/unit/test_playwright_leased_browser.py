@@ -11,15 +11,15 @@ import pytest
 from dlightrag.adapters.agent_browser import leased_browser, page
 from dlightrag.adapters.agent_browser.leased_browser import PlaywrightLeasedBrowser
 from dlightrag.adapters.agent_browser.page import PlaywrightAgentPage
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     BrowserHolder,
     PageLimits,
 )
-from dlightrag.engine.answer.agent_browser.passwords import (
+from dlightrag.engine.agent.run.agent_browser.passwords import (
     FilledPasswords,
 )
-from dlightrag.engine.answer.agent_browser.run import (
+from dlightrag.engine.agent.run.agent_browser.run import (
     RunAgentBrowser,
 )
 from tests.support.agent_browser import (

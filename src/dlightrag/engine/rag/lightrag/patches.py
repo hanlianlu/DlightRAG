@@ -1,13 +1,13 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Runtime-gated LightRAG compatibility patches.
+"""Runtime-gated LightRAG patches.
 
-MinerU parser hygiene: current LightRAG MinerU IR builder serializes unknown
-content-list item types as body text. Two consequences are patched at the parser
-boundary: (1) figure blocks MinerU emits as ``chart`` are aliased to ``image``
-so they reach the drawing/VLM sidecar path instead of being dropped;
-(2) headers and footers are removed so they do not pollute chunks, KG
-extraction, BM25, and citations. LightRAG already removes printed page-number
-items.
+MinerU parser hygiene: LightRAG's MinerU IR builder indexes whatever the content
+list holds, so two gaps are patched at the parser boundary: (1) a table, equation
+or formula that carries an image but no payload is re-tagged ``image`` so the
+pixels reach the drawing/VLM sidecar path instead of an empty chunk; (2) discarded
+blocks, headers and footers are removed so they do not pollute chunks, KG
+extraction, BM25, and citations. LightRAG itself maps ``chart`` blocks to
+drawings and removes printed page-number items.
 
 Docling request options: LightRAG's Docling client builds a fixed multipart
 body, so the code/formula preset and PDF heading-level inference are unreachable

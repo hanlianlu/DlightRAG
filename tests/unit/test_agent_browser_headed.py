@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 
 from dlightrag.adapters.agent_browser.pool import PooledBrowserProvider
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     BrowserHolder,
 )

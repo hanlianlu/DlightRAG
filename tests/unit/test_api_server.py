@@ -27,7 +27,7 @@ from dlightrag.application.access.principal import (
     UserContext,
     owner_id_from_principal,
 )
-from dlightrag.application.answer_runs.child_roster import (
+from dlightrag.application.answer.views.child_roster import (
     ChildRosterCursor,
     ChildRosterCursorCodec,
     ChildRosterPage,
@@ -67,7 +67,8 @@ from dlightrag.application.runs import (
     RunView,
 )
 from dlightrag.application.settings.projections import authentication_settings
-from dlightrag.engine.answer.errors import AnswerInputOverflowError
+from dlightrag.engine.agent.run.errors import RunInputOverflowError
+from dlightrag.engine.ai.bindings import NoModelConfiguredError
 from dlightrag.engine.runtime.records import (
     RunAccessScope,
     RunCreation,
@@ -196,7 +197,7 @@ def mock_config_no_auth_override(test_config: DlightragConfig):
 def mock_application(_api_app: FastAPI, test_config):
     """Create an Application-shaped test double with explicit services."""
     from dlightrag.adapters.postgres.corpus.corpus import PGReadinessProbe
-    from dlightrag.engine.answer.image_capability import (
+    from dlightrag.application.answer.image_capability import (
         AnswerImageCapability,
         answer_image_capability_summary,
     )
@@ -248,10 +249,12 @@ def mock_application(_api_app: FastAPI, test_config):
     )
     application.runs.list.return_value = (_queued_run_record(),)
     answers = application.answers
-    answers.create.return_value = RunCreation(run=_queued_run_record(), replayed=False)
-    answers.list_artifacts.return_value = ()
-    answers.children.return_value = ChildRosterPage(children=(), next_cursor=None, fetched_rows=0)
-    answers.child_roster_cursor_codec = ChildRosterCursorCodec(b"api-server-children")
+    answers.runs.create.return_value = RunCreation(run=_queued_run_record(), replayed=False)
+    answers.artifacts.list.return_value = ()
+    answers.observation.children.return_value = ChildRosterPage(
+        children=(), next_cursor=None, fetched_rows=0
+    )
+    answers.observation.roster_cursors = ChildRosterCursorCodec(b"api-server-children")
     corpora.list_workspaces.return_value = ["default"]
     corpora.alist_workspace_records.return_value = [
         {
@@ -718,10 +721,10 @@ class TestJWTAuth:
 
         assert response.status_code == expected_status
         if expected_status == 202:
-            run_input = mock_application.answers.create.await_args.kwargs["request"]
+            run_input = mock_application.answers.runs.create.await_args.kwargs["request"]
             assert list(run_input.workspaces) == allowed
         else:
-            mock_application.answers.create.assert_not_awaited()
+            mock_application.answers.runs.create.assert_not_awaited()
 
     @pytest.mark.usefixtures("_patch_application")
     async def test_jwt_expired_token(
@@ -1307,31 +1310,14 @@ class TestHealthEndpoint:
 
         probe = AsyncMock(return_value="off")
         monkeypatch.setattr(pg_pool, "run_once", probe)
-        mock_application.health.set_search_toolchain(
-            {
-                "fd": {
-                    "path": "/usr/local/bin/fd",
-                    "version": "10.5.0",
-                    "sha256": "a" * 64,
-                },
-                "rg": {
-                    "path": "/usr/local/bin/rg",
-                    "version": "15.2.0",
-                    "sha256": "b" * 64,
-                },
-            }
-        )
         app.state.application = mock_application
         resp = await client.get("/health")
         assert resp.status_code == 200
         body = resp.json()
         assert body["status"] == "healthy"
         assert "rag_initialized" in body
-        # An operator reads what an Agent's processes can be confined to here, so an
-        # unconfined host is stated rather than assumed (ADR 0024).
-        assert body["agent_shell_confinement"] in {"disabled", "unavailable"} or body[
-            "agent_shell_confinement"
-        ].startswith("landlock:abi")
+        # An operator reads what an Agent's processes run in here (ADR 0122).
+        assert body["agent_shell_confinement"] in {"disabled", "opensandbox:docker"}
         assert body["storage"]["doc_status"] == "PGDocStatusStorage"
         assert set(body["components"]) == {
             "process",
@@ -1342,6 +1328,8 @@ class TestHealthEndpoint:
             "parser",
             "providers",
             "agent_workspace",
+            "agent_sandbox",
+            "database",
         }
         assert "postgres" not in body
         probe.assert_not_awaited()
@@ -1350,8 +1338,7 @@ class TestHealthEndpoint:
         assert cap["effective_max_images"] == 8
         assert cap["configured_ceiling"] == 8
         assert cap["model"] == "test-model"
-        assert body["search_toolchain"]["fd"]["version"] == "10.5.0"
-        assert body["search_toolchain"]["rg"]["sha256"] == "b" * 64
+        assert "search_toolchain" not in body
 
     async def test_health_reports_whether_an_agent_browser_is_configured_without_probing_it(
         self,
@@ -1391,6 +1378,21 @@ class TestHealthEndpoint:
             "mailbox": True,
         }
         probe.assert_not_awaited()
+
+    async def test_health_says_where_a_seed_failed_in_fixed_words_never_in_free_text(
+        self, client: AsyncClient, mock_application, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dlightrag.application.health import SeedFailure
+
+        app.state.application = mock_application
+        mock_application.health.set_model_bindings_head("unconfigured", None)
+        mock_application.health.set_model_seed_failures([SeedFailure("chat", "live_check")] * 12)
+
+        models = (await client.get("/health")).json()["models"]
+
+        assert models["state"] == "seed_failed" and models["failure_count"] == 12
+        assert models["failures"] == [{"where": "chat", "step": "live_check"}] * 10
+        assert "reasons" not in models
 
 
 # ---------------------------------------------------------------------------
@@ -1813,7 +1815,7 @@ class TestAnswerEndpoint:
             },
         )
         assert resp.status_code == 202
-        answer_request = mock_application.answers.create.await_args.kwargs["request"]
+        answer_request = mock_application.answers.runs.create.await_args.kwargs["request"]
         assert answer_request.filters is not None
         assert answer_request.filters.author == "Ada"
 
@@ -1829,7 +1831,7 @@ class TestAnswerEndpoint:
             },
         )
         assert resp.status_code == 202
-        answer_request = mock_application.answers.create.await_args.kwargs["request"]
+        answer_request = mock_application.answers.runs.create.await_args.kwargs["request"]
         assert answer_request.retrieval.chunk_top_k == 12
         assert answer_request.semantic_highlights is False
 
@@ -1845,7 +1847,7 @@ class TestAnswerEndpoint:
             },
         )
         assert resp.status_code == 202
-        answer_request = mock_application.answers.create.await_args.kwargs["request"]
+        answer_request = mock_application.answers.runs.create.await_args.kwargs["request"]
         assert answer_request.semantic_highlights is True
 
     async def test_answer_rejects_query_images_and_accepts_attachment_links(
@@ -1859,7 +1861,7 @@ class TestAnswerEndpoint:
             json={"query": "What is shown?", "query_images": query_images},
         )
         assert rejected.status_code == 422
-        mock_application.answers.create.assert_not_awaited()
+        mock_application.answers.runs.create.assert_not_awaited()
 
         resp = await client.post(
             "/answer",
@@ -1870,7 +1872,7 @@ class TestAnswerEndpoint:
         )
 
         assert resp.status_code == 202
-        answer_request = mock_application.answers.create.await_args.kwargs["request"]
+        answer_request = mock_application.answers.runs.create.await_args.kwargs["request"]
         assert [resource.url for resource in answer_request.resources] == [
             "https://example.com/report.pdf"
         ]
@@ -1891,7 +1893,7 @@ class TestAnswerEndpoint:
         )
 
         assert resp.status_code == 202
-        answer_request = mock_application.answers.create.await_args.kwargs["request"]
+        answer_request = mock_application.answers.runs.create.await_args.kwargs["request"]
         assert list(answer_request.history) == history
 
     async def test_json_enforces_link_count_limit(
@@ -1910,20 +1912,33 @@ class TestAnswerEndpoint:
 
         assert resp.status_code == 413
         assert "2" in resp.json()["detail"]
-        mock_application.answers.create.assert_not_awaited()
+        mock_application.answers.runs.create.assert_not_awaited()
 
     async def test_answer_service_unavailable_503(
         self, client: AsyncClient, mock_config: DlightragConfig, mock_application
     ) -> None:
-        mock_application.answers.create.side_effect = ApplicationClosedError("RAG not ready")
+        mock_application.answers.runs.create.side_effect = ApplicationClosedError("RAG not ready")
         app.state.application = mock_application
         resp = await client.post("/answer", json={"query": "hello"})
         assert resp.status_code == 503
 
+    async def test_answer_where_no_model_is_configured_is_503_with_the_administrators_words(
+        self, client: AsyncClient, mock_config: DlightragConfig, mock_application
+    ) -> None:
+        mock_application.answers.runs.create.side_effect = NoModelConfiguredError()
+        app.state.application = mock_application
+
+        response = await client.post("/answer", json={"query": "hello"})
+
+        assert response.status_code == 503
+        assert response.json()["detail"] == (
+            "no model is configured; an administrator sets one in Settings"
+        )
+
     async def test_answer_admission_limit_is_rejected_before_acceptance(
         self, client: AsyncClient, mock_config: DlightragConfig, mock_application
     ) -> None:
-        mock_application.answers.create.side_effect = RunAdmissionLimitExceededError()
+        mock_application.answers.runs.create.side_effect = RunAdmissionLimitExceededError()
         app.state.application = mock_application
 
         response = await client.post("/answer", json={"query": "hello"})
@@ -1934,7 +1949,7 @@ class TestAnswerEndpoint:
     async def test_answer_runtime_unavailable_503(
         self, client: AsyncClient, mock_config: DlightragConfig, mock_application
     ) -> None:
-        mock_application.answers.create.side_effect = RunRuntimeUnavailableError(
+        mock_application.answers.runs.create.side_effect = RunRuntimeUnavailableError(
             "Answer runtime is unavailable"
         )
         app.state.application = mock_application
@@ -1947,7 +1962,7 @@ class TestAnswerEndpoint:
     async def test_answer_input_rejection_uses_unprocessable_entity(
         self, client: AsyncClient, mock_config: DlightragConfig, mock_application
     ) -> None:
-        mock_application.answers.create.side_effect = AnswerInputOverflowError(
+        mock_application.answers.runs.create.side_effect = RunInputOverflowError(
             "The answer input is too large."
         )
         app.state.application = mock_application
@@ -1985,7 +2000,7 @@ class TestAnswerMultipart:
         )
 
         assert resp.status_code == 202
-        answer_request = mock_application.answers.create.await_args.kwargs["request"]
+        answer_request = mock_application.answers.runs.create.await_args.kwargs["request"]
         link, upload = answer_request.resources
         assert link.url == "https://example.com/a.pdf"
         assert upload.content == b"%PDF-body"
@@ -1997,7 +2012,7 @@ class TestAnswerMultipart:
     ) -> None:
         import json as json_mod
 
-        from dlightrag.engine.answer.client_contracts import (
+        from dlightrag.application.answer.client_contracts import (
             MAX_HISTORY_CONTENT_CHARS,
             MAX_HISTORY_MESSAGES,
         )
@@ -2023,7 +2038,7 @@ class TestAnswerMultipart:
         )
 
         assert response.status_code == 202
-        answer_request = mock_application.answers.create.await_args.kwargs["request"]
+        answer_request = mock_application.answers.runs.create.await_args.kwargs["request"]
         assert len(answer_request.history) == MAX_HISTORY_MESSAGES
 
     async def test_multipart_requires_exactly_one_request_part(
@@ -2056,7 +2071,7 @@ class TestAnswerMultipart:
                 "detail": "body.request: Exactly one JSON request part is required",
                 "error_type": "validation",
             }
-        mock_application.answers.create.assert_not_awaited()
+        mock_application.answers.runs.create.assert_not_awaited()
 
     async def test_multipart_rejects_wrong_part_name(
         self, client: AsyncClient, mock_config: DlightragConfig, mock_application
@@ -2079,7 +2094,7 @@ class TestAnswerMultipart:
         assert wrong_name.json()["detail"] == "body: Unexpected multipart field(s): documents"
         assert text_attachment.status_code == 422
         assert text_attachment.json()["detail"] == "body.attachments: Must be an uploaded file"
-        mock_application.answers.create.assert_not_awaited()
+        mock_application.answers.runs.create.assert_not_awaited()
 
     async def test_multipart_malformed_request_part_is_422(
         self, client: AsyncClient, mock_config: DlightragConfig, mock_application
@@ -2094,7 +2109,7 @@ class TestAnswerMultipart:
         assert resp.status_code == 422
         # Located inside the request part, as the shared handler names every body field.
         assert resp.json()["detail"].startswith("body.request: ")
-        mock_application.answers.create.assert_not_awaited()
+        mock_application.answers.runs.create.assert_not_awaited()
 
     async def test_multipart_enforces_count_limit(
         self, client: AsyncClient, mock_config: DlightragConfig, mock_application
@@ -2110,7 +2125,7 @@ class TestAnswerMultipart:
         )
 
         assert resp.status_code == 413
-        mock_application.answers.create.assert_not_awaited()
+        mock_application.answers.runs.create.assert_not_awaited()
 
     async def test_multipart_enforces_per_item_limit(
         self, client: AsyncClient, mock_config: DlightragConfig, mock_application
@@ -2126,7 +2141,7 @@ class TestAnswerMultipart:
         )
 
         assert resp.status_code == 413
-        mock_application.answers.create.assert_not_awaited()
+        mock_application.answers.runs.create.assert_not_awaited()
 
     async def test_multipart_enforces_total_limit(
         self, client: AsyncClient, mock_config: DlightragConfig, mock_application
@@ -2145,7 +2160,7 @@ class TestAnswerMultipart:
         )
 
         assert resp.status_code == 413
-        mock_application.answers.create.assert_not_awaited()
+        mock_application.answers.runs.create.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -2528,7 +2543,7 @@ class TestAnswerRunChildren:
         from uuid import UUID
 
         run_id = "0199a0a0-0000-7000-8000-000000000077"
-        codec = mock_application.answers.child_roster_cursor_codec
+        codec = mock_application.answers.observation.roster_cursors
         continuation = ChildRosterCursor(
             run_id=UUID(run_id),
             created_at=datetime.datetime(2026, 3, 4, 5, 6, 7, tzinfo=datetime.UTC),
@@ -2544,7 +2559,7 @@ class TestAnswerRunChildren:
                 fetched_rows=2,
             )
 
-        mock_application.answers.children.side_effect = children_side_effect
+        mock_application.answers.observation.children.side_effect = children_side_effect
         app.state.application = mock_application
 
         first = await client.get(f"/answer/{run_id}/children")
@@ -2580,7 +2595,7 @@ class TestAnswerRunChildren:
             assert resp.status_code == 422
         resp = await client.get(f"/answer/{run_id}/children", params={"cursor": "AAAA.BBBB"})
         assert resp.status_code == 422
-        mock_application.answers.children.assert_not_awaited()
+        mock_application.answers.observation.children.assert_not_awaited()
 
     @pytest.mark.usefixtures("_patch_application")
     async def test_children_cross_run_cursor_is_422_before_storage(
@@ -2592,7 +2607,7 @@ class TestAnswerRunChildren:
         from uuid import UUID
 
         run_id = "0199a0a0-0000-7000-8000-000000000077"
-        codec = mock_application.answers.child_roster_cursor_codec
+        codec = mock_application.answers.observation.roster_cursors
         foreign = codec.encode(
             ChildRosterCursor(
                 run_id=UUID("0199a0a0-0000-7000-8000-000000000080"),
@@ -2605,7 +2620,7 @@ class TestAnswerRunChildren:
         resp = await client.get(f"/answer/{run_id}/children", params={"cursor": foreign})
 
         assert resp.status_code == 422
-        mock_application.answers.children.assert_not_awaited()
+        mock_application.answers.observation.children.assert_not_awaited()
 
     @pytest.mark.usefixtures("_patch_application")
     async def test_children_unknown_run_is_404(
@@ -2615,7 +2630,7 @@ class TestAnswerRunChildren:
         mock_application,
     ) -> None:
         run_id = "0199a0a0-0000-7000-8000-000000000077"
-        mock_application.answers.children.return_value = None
+        mock_application.answers.observation.children.return_value = None
         app.state.application = mock_application
 
         resp = await client.get(f"/answer/{run_id}/children")
@@ -2886,7 +2901,7 @@ async def test_the_app_admits_answer_history_with_the_shared_body_cap(
 async def test_the_app_still_refuses_a_body_over_the_shared_json_budget(
     mock_config: DlightragConfig,
 ) -> None:
-    from dlightrag.engine.answer.client_contracts import (
+    from dlightrag.application.answer.client_contracts import (
         MAX_HISTORY_CONTENT_CHARS,
         MAX_HISTORY_MESSAGES,
         MAX_QUERY_IMAGES,
@@ -2912,7 +2927,7 @@ async def test_the_app_still_refuses_a_body_over_the_shared_json_budget(
 async def test_the_app_admits_the_fixed_retrieve_image_contract(
     mock_config: DlightragConfig,
 ) -> None:
-    from dlightrag.engine.answer.client_contracts import MAX_QUERY_IMAGES
+    from dlightrag.application.answer.client_contracts import MAX_QUERY_IMAGES
 
     set_config(mock_config)
     image_sized_body = (

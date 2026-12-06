@@ -22,7 +22,6 @@ import tiktoken
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
 from dlightrag.engine.agent.skills import (
     _MAX_DESCRIPTION_CHARS,
     _MAX_HUB_TOKENS,
@@ -34,6 +33,7 @@ from dlightrag.engine.agent.skills import (
 )
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
 from dlightrag.engine.ai.tokens import estimate_tokens
+from tests.support.host_sandbox import HostEnvironment
 from tests.support.skills import SEALED_ENGINE, SEALED_SKILL, sealed_skills_root
 from tests.support.tool_helpers import tool_runtime
 
@@ -280,7 +280,7 @@ async def test_a_packaged_script_arrives_in_pages_that_reconstruct_it_or_as_one_
     tool = load_skill_tool(
         lambda: catalog,
         model_profile=_PAGING_PROFILE,
-        environment=LocalExecutionEnvironment(tmp_path / "workspace"),
+        environment=HostEnvironment(tmp_path / "workspace"),
         scheduler=AccessScheduler(),
     )
     marker = f"--- {_ENGINE[0]}/{_ENGINE[1]} ---\n"

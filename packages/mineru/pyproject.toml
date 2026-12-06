@@ -2,7 +2,7 @@
 
 [project]
 name = "dlightrag-mineru"
-version = "3.0.9"
+version = "4.0.0"
 description = "Host-side MinerU sidecar manager: install, launch, and background-service it"
 requires-python = ">=3.14"
 license = "Apache-2.0"
@@ -17,7 +17,7 @@ dlightrag-mineru = "dlightrag_mineru.cli:main"
 
 [build-system]
 # Forward-only policy: CI verifies new backend releases; do not add an upper bound.
-requires = ["uv_build>=0.11.21"]
+requires = ["uv_build>=0.13.13"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]

@@ -6,6 +6,8 @@ tests/integration/test_memory_pg.py.
 """
 
 from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -19,13 +21,8 @@ from dlightrag_memory import (
 from dlightrag_memory.postgres import PostgresMemoryStore
 from pydantic import BaseModel, ValidationError
 
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
-)
-from dlightrag.engine.agent.tools.contracts import ToolDeclaration
-from dlightrag.engine.answer.evidence import EvidenceLedger
-from dlightrag.engine.answer.tools.composition import compose_research_tools
-from dlightrag.engine.answer.tools.memory import (
+from dlightrag.agent_modules.profile_memory.module import MemoryAccess, ProfileMemoryModule
+from dlightrag.agent_modules.profile_memory.tools import (
     ForgetInput,
     LookupInput,
     MemoryHost,
@@ -39,7 +36,11 @@ from dlightrag.engine.answer.tools.memory import (
     undo_declaration,
     undo_tool,
 )
+from dlightrag.engine.agent.run.contract import RunFacts
+from dlightrag.engine.agent.tools.contracts import ToolDeclaration
+from tests.support.modules import composed_tools, corpus_hosts, registry_of, run_services
 from tests.support.tool_helpers import tool_runtime
+from tests.support.tool_shapes import ToolShape
 
 
 async def _retrieve(_query: str) -> object:
@@ -57,32 +58,19 @@ def _host(*, enabled: bool = True) -> MemoryHost:
         session_id="22222222-2222-2222-2222-222222222222",
         memory=Memory(PostgresMemoryStore(pool_factory=_unreachable_pool)),
         enabled=enabled,
+        epoch=0,
+        capability_current=None,
     )
 
 
 def test_child_can_recall_but_cannot_mutate_profile() -> None:
-    host = MemoryHost()
-    parent = compose_research_tools(
-        evidence=EvidenceLedger(),
-        trace={},
-        retrieve_knowledge_base=_retrieve,  # type: ignore[arg-type]
-        search_web=None,
-        injected_tools=[],
-        register_web_source=None,
-        memory_host=host,
-        search_toolchain=SearchToolchain(),
+    registry = registry_of(ToolShape(memory=True), Path())
+    run = run_services(
+        hosts=corpus_hosts(_retrieve),
+        facts=RunFacts(resolved={ProfileMemoryModule.key: MemoryAccess(True)}),
     )
-    child = compose_research_tools(
-        evidence=EvidenceLedger(),
-        trace={},
-        retrieve_knowledge_base=_retrieve,  # type: ignore[arg-type]
-        search_web=None,
-        injected_tools=[],
-        register_web_source=None,
-        memory_host=host,
-        child=True,
-        search_toolchain=SearchToolchain(),
-    )
+    parent = composed_tools(run, registry=registry)
+    child = composed_tools(run, registry=registry, child=True)
     mutations = {"memory_remember", "memory_forget", "memory_undo"}
     assert {*mutations, "memory_lookup"} <= {tool.name for tool in parent}
     assert {tool.name for tool in child} & mutations == set()
@@ -99,12 +87,10 @@ async def test_disabled_or_stale_capability_rejects_tools() -> None:
     assert result.is_error
     assert (result.details or {})["memory_operation"]["outcome"] == "rejected"
 
-    stale = _host()
-
     async def no_longer_current(**_kwargs) -> bool:
         return False
 
-    stale.capability_current = no_longer_current
+    stale = replace(_host(), capability_current=no_longer_current)
     forgotten = await forget_tool(host=stale).execute(
         ForgetInput(memory_id="33333333-3333-3333-3333-333333333333"), tool_runtime()
     )
@@ -182,14 +168,12 @@ class _ScriptedStore:
 
 
 async def _forget(store: _ScriptedStore, **arguments: Any) -> Any:
-    host = _host()
-    host.memory = cast(Memory, store)
+    host = replace(_host(), memory=cast(Memory, store))
     return await forget_tool(host=host).execute(ForgetInput(**arguments), tool_runtime())
 
 
 async def _undo(store: _ScriptedStore, **arguments: Any) -> Any:
-    host = _host()
-    host.memory = cast(Memory, store)
+    host = replace(_host(), memory=cast(Memory, store))
     return await undo_tool(host=host).execute(UndoInput(**arguments), tool_runtime())
 
 

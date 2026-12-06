@@ -216,8 +216,8 @@ async def test_people_hold_the_workspaces_they_create_and_see_no_one_elses(
     with pytest.raises(AccessDeniedError):
         await access.check(alice, AccessAction.WORKSPACE_STORAGE_STATUS, workspace="alice_notes")
     with pytest.raises(AccessDeniedError):
-        await access.check(alice, AccessAction.MODEL_CATALOGUE_WRITE)
-    await access.check(admin, AccessAction.MODEL_CATALOGUE_WRITE)
+        await access.check(alice, AccessAction.MODELS_MANAGE)
+    await access.check(admin, AccessAction.MODELS_MANAGE)
     with pytest.raises(AccessDeniedError):
         await access.check(alice, AccessAction.RUNTIME_POLICY_MANAGE, workspace="alice_notes")
 
@@ -326,7 +326,7 @@ async def test_common_user_preset_allows_corpus_edits_but_not_workspace_admin(
     with pytest.raises(AccessDeniedError):
         await access_control.check(user, AccessAction.WORKSPACE_RESET, workspace="finance")
     with pytest.raises(AccessDeniedError):
-        await access_control.check(user, AccessAction.MODEL_CATALOGUE_WRITE)
+        await access_control.check(user, AccessAction.MODELS_MANAGE)
 
 
 async def test_admin_preset_allows_every_action(test_config: DlightragConfig) -> None:
@@ -338,7 +338,7 @@ async def test_admin_preset_allows_every_action(test_config: DlightragConfig) ->
         AccessAction.WORKSPACE_CREATE,
         AccessAction.WORKSPACE_RESET,
         AccessAction.WORKSPACE_DELETE,
-        AccessAction.MODEL_CATALOGUE_WRITE,
+        AccessAction.MODELS_MANAGE,
         AccessAction.RUNTIME_POLICY_MANAGE,
     ):
         await access_control.check(user, action, workspace="finance")
@@ -481,8 +481,9 @@ def test_two_presets_state_a_place_and_not_a_role() -> None:
         AccessAction.WORKSPACE_RESET,
         AccessAction.WORKSPACE_DELETE,
         AccessAction.WORKSPACE_STORAGE_STATUS,
-        AccessAction.MODEL_CATALOGUE_WRITE,
+        AccessAction.MODELS_MANAGE,
         AccessAction.RUNTIME_POLICY_MANAGE,
+        AccessAction.DEPLOYMENT_NOTICES_READ,
     ):
         assert operator_only not in common_user
 

@@ -4,6 +4,11 @@
  * workspaces.module.css — CSS Module for workspace popover JS-generated DOM.
  */
 
+/* The popover is as wide as a workspace name, its radio and a count. */
+.workspacePopover {
+  width: clamp(220px, 22vw, 280px);
+}
+
 .workspacePopoverAll {
   color: var(--color-accent-text);
   width: 100%;

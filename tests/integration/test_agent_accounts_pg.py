@@ -8,7 +8,6 @@ an assertion, so a failure reports a count or a flag and never the value.
 
 from __future__ import annotations
 
-import json
 from collections.abc import AsyncIterator
 from dataclasses import asdict
 from pathlib import Path
@@ -22,14 +21,14 @@ from dlightrag.adapters.postgres.answer.agent_accounts import (
     PGAgentAccountSettingsStore,
     PGAgentAccountStore,
 )
-from dlightrag.engine.answer.agent_browser.accounts import (
+from dlightrag.application.key_ring_maintenance import KeyRingMaintenance
+from dlightrag.engine.agent.run.agent_browser.accounts import (
     ACCOUNT_LABEL,
     AgentAccountsBinding,
     RunAgentAccounts,
     StoredAgentAccount,
     generate_password,
     owner_alias,
-    reseal_agent_accounts,
 )
 from dlightrag.engine.credential_cipher import CredentialCipher
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime
@@ -44,20 +43,10 @@ from tests.integration.test_agent_accounts_browser import (
 )
 from tests.support.agent_browser import StubMailbox
 from tests.support.dns import public_dns
+from tests.support.model_connections import ring
 from tests.support.pg import skip_without_postgres
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
-
-KEYS = {
-    "test": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=",
-    "next": "YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI=",
-    "gone": "Y2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2M=",
-}
-
-
-def ring(active: str, *keys: str) -> CredentialCipher:
-    ring = {"active": active, "keys": {key: KEYS[key] for key in keys}}
-    return CredentialCipher(SecretStr(json.dumps(ring)))
 
 
 @pytest.fixture(autouse=True)
@@ -121,7 +110,7 @@ async def row_of(pool: Any, owner: str, site: str) -> Any:
 async def test_accounts_are_owner_scoped_and_a_reset_replaces_the_envelope_of_the_same_account(
     pool: Any,
 ) -> None:
-    store, cipher = PGAgentAccountStore(pool=pool), ring("test", "test")
+    store, cipher = PGAgentAccountStore(pool=pool), ring("old", "old")
 
     first = await register(store, cipher, "alice", "shop.example")
     await register(store, cipher, "alice", "other.example")
@@ -155,7 +144,7 @@ async def test_an_account_names_an_email_or_a_username(pool: Any) -> None:
 async def test_an_account_keeps_when_it_was_registered_and_records_the_logins_that_fill_it(
     pool: Any,
 ) -> None:
-    store, cipher = PGAgentAccountStore(pool=pool), ring("test", "test")
+    store, cipher = PGAgentAccountStore(pool=pool), ring("old", "old")
     await register(store, cipher, "alice", "shop.example")
     registered = await row_of(pool, "alice", "shop.example")
     assert registered["last_used_at"] is None
@@ -182,7 +171,7 @@ async def test_an_account_keeps_when_it_was_registered_and_records_the_logins_th
 async def test_a_login_marks_the_account_it_filled_and_never_one_that_was_replaced_or_removed(
     pool: Any,
 ) -> None:
-    store, cipher = PGAgentAccountStore(pool=pool), ring("test", "test")
+    store, cipher = PGAgentAccountStore(pool=pool), ring("old", "old")
     await register(store, cipher, "alice", "shop.example")
     await register(store, cipher, "bob", "shop.example")
     filled = await store.account(owner_id="alice", site="shop.example")
@@ -205,7 +194,7 @@ async def test_a_login_marks_the_account_it_filled_and_never_one_that_was_replac
 async def test_an_owner_lists_and_removes_only_their_own_accounts_in_the_order_of_their_sites(
     pool: Any,
 ) -> None:
-    store, cipher = PGAgentAccountStore(pool=pool), ring("test", "test")
+    store, cipher = PGAgentAccountStore(pool=pool), ring("old", "old")
     for owner, site in (
         ("alice", "b.example"),
         ("alice", "a.example"),
@@ -257,7 +246,7 @@ async def test_new_sign_ups_are_on_until_the_owner_turns_them_off_and_the_switch
 
 
 async def test_reseal_moves_retired_envelopes_and_skips_ones_no_key_opens(pool: Any) -> None:
-    store, old = PGAgentAccountStore(pool=pool), ring("test", "test")
+    store, old = PGAgentAccountStore(pool=pool), ring("old", "old")
     readable = {
         owner: (site, await register(store, old, owner, site))
         for owner, site in (("alice", "one.example"), ("bob", "two.example"))
@@ -273,13 +262,14 @@ async def test_reseal_moves_retired_envelopes_and_skips_ones_no_key_opens(pool: 
         for o, s in [("alice", "one.example"), ("bob", "two.example")]
     }
 
-    rotated = ring("next", "test", "next")
-    resealed = await reseal_agent_accounts(store, rotated, limit=2)
+    rotated = ring("new", "old", "new")
+    upkeep = KeyRingMaintenance(stores=(store,), cipher=rotated, page_size=2)
+    resealed = sum([await upkeep.maintain() for _ in range(4)])
 
     assert resealed == 2
     for owner, (site, password) in readable.items():
         row, was = await row_of(pool, owner, site), before[(owner, site)]
-        assert row["key_id"] == "next" and row["encrypted_envelope"] != was["encrypted_envelope"]
+        assert row["key_id"] == "new" and row["encrypted_envelope"] != was["encrypted_envelope"]
         # The account is the same one, only sealed anew: nothing the owner did to it moved.
         moved = ("account_id", "created_at", "updated_at", "last_used_at")
         assert [row[name] for name in moved] == [was[name] for name in moved]
@@ -293,18 +283,18 @@ async def test_reseal_moves_retired_envelopes_and_skips_ones_no_key_opens(pool: 
         assert account is not None and session.password(account) == password
     assert (await row_of(pool, "carol", "lost.example"))["key_id"] == "gone"
     assert [(await row_of(pool, o, "bad.example"))["key_id"] for o in ("aaron", "dave")] == [
-        "test",
-        "test",
+        "old",
+        "old",
     ]
     # What is left under a retired key opens for nobody, and a second pass moves nothing.
-    assert await reseal_agent_accounts(store, rotated, limit=2) == 0
+    assert sum([await upkeep.maintain() for _ in range(4)]) == 0
 
 
 async def test_a_reset_saved_between_the_read_and_the_reseal_wins(pool: Any) -> None:
-    store, old = PGAgentAccountStore(pool=pool), ring("test", "test")
+    store, old = PGAgentAccountStore(pool=pool), ring("old", "old")
     await register(store, old, "alice", "shop.example")
-    rotated = ring("next", "test", "next")
-    (read,) = await store.sealed_under(key_ids=rotated.retired_key_ids, limit=10)
+    rotated = ring("new", "old", "new")
+    (read,) = await store.sealed_under(key_ids=rotated.retired_key_ids, after=None, limit=10)
     binding = (read.owner_id, read.site, read.account_id)
     password = rotated.open(read.envelope, label=ACCOUNT_LABEL, binding=binding)
 

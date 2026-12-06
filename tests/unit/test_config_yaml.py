@@ -30,8 +30,7 @@ storage:
   postgres:
     host: yaml-db
 models:
-  embedding:
-    dim: 768
+  max_concurrency: 4
 corpus:
   retrieval:
     top_k: 41
@@ -46,7 +45,7 @@ corpus:
 
     assert config.deployment.workspace == "yaml-space"
     assert config.storage.postgres.host == "yaml-db"
-    assert config.models.embedding.dim == 768
+    assert config.models.max_concurrency == 4
     assert config.corpus.retrieval.top_k == 43
 
 
@@ -57,14 +56,10 @@ def test_yaml_1_2_keeps_plain_reasoning_levels_as_strings(
         """
 deployment:
   workspace: no
-models:
-  chat:
-    default:
-      model: reasoning-model
+answer:
+  agent:
+    memory_consolidation:
       reasoning: off
-      agentic_reasoning: max
-  rerank:
-    enabled: false
 """,
         encoding="utf-8",
     )
@@ -74,9 +69,7 @@ models:
     config = DlightragConfig()
 
     assert config.deployment.workspace == "no"
-    assert config.models.chat.default.reasoning == "off"
-    assert config.models.chat.default.agentic_reasoning == "max"
-    assert config.models.rerank.enabled is False
+    assert config.answer.agent.memory_consolidation.reasoning == "off"
 
 
 def test_yaml_1_1_directive_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -103,33 +96,6 @@ def test_yaml_1_2_rejects_duplicate_mapping_keys(
 
     with pytest.raises(DuplicateKeyError, match="duplicate key"):
         DlightragConfig()
-
-
-def test_incomplete_yaml_role_falls_back_but_explicit_null_is_keyless(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "config.yaml").write_text(
-        """
-models:
-  chat:
-    default:
-      model: default-model
-    roles:
-      query:
-        model: incomplete-query
-      keyword:
-        model: local-keyword
-        api_key: null
-""",
-        encoding="utf-8",
-    )
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setitem(DlightragConfig.model_config, "env_file", None)
-
-    roles = DlightragConfig().models.chat
-
-    assert roles.resolve("query").model == "default-model"
-    assert roles.resolve("keyword").model == "local-keyword"
 
 
 def test_constructor_overrides_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -217,9 +183,6 @@ def test_shipped_config_yaml_gives_the_memory_pass_its_own_low_reasoning_level(
     config = DlightragConfig()
 
     assert config.answer.agent.memory_consolidation.reasoning == "low"
-    # It is not the query role's: that role keeps reasoning off for ordinary calls.
-    assert config.models.chat.roles.query is not None
-    assert config.models.chat.roles.query.reasoning == "off"
 
 
 def test_unit_runs_ignore_the_checkout_config(

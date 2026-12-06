@@ -41,7 +41,16 @@ from playwright.sync_api import (
 
 from dlightrag.adapters.http.server import create_app
 from dlightrag.application.access.workspaces import WorkspaceRecord
-from dlightrag.application.answer_runs.service import AgentEffortOffer, RunResourceDescriptor
+from dlightrag.application.answer.capabilities import AnswerCapabilities
+from dlightrag.application.answer.client_contracts import AnswerEffort
+from dlightrag.application.answer.execution.input import (
+    AnswerRunInput,
+    AttachmentReference,
+    PinnedModelProfile,
+    new_resource_identity,
+)
+from dlightrag.application.answer.image_capability import AnswerImageCapability
+from dlightrag.application.answer.service.contracts import AgentEffortOffer, RunResourceDescriptor
 from dlightrag.application.config.loading import set_config
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.corpus_admin.file_panel import FilePanelCursorCodec
@@ -70,24 +79,10 @@ from dlightrag.application.web_conversations.models import (
 )
 from dlightrag.application.web_conversations.service import WebAnswerDelivery, WebAnswerSubmission
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
-from dlightrag.engine.ai.catalog import MODEL_CATALOG_REVISION
 from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
 from dlightrag.engine.ai.media import MODEL_IMAGE_MAX_PIXELS
-from dlightrag.engine.ai.settings import (
-    MODEL_ROLE_NAMES,
-    EmbeddingSettings,
-    ModelRoleSettings,
-    ModelSettings,
-)
-from dlightrag.engine.answer.capabilities import AnswerCapabilities
-from dlightrag.engine.answer.client_contracts import AnswerEffort
-from dlightrag.engine.answer.execution.input import (
-    AnswerRunInput,
-    AttachmentReference,
-    PinnedModelProfile,
-    new_resource_identity,
-)
-from dlightrag.engine.answer.image_capability import AnswerImageCapability
+from dlightrag.engine.ai.settings import MODEL_ROLE_NAMES
+from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION
 from tests.support.application_double import application_double, delegate
 from tests.support.config_helpers import mutate_config
 from tests.support.resource_ids import attachment_ordinal
@@ -146,7 +141,7 @@ def _run_request(
             for role in MODEL_ROLE_NAMES
         ),
         context_policy_revision=CONTEXT_POLICY_REVISION,
-        model_catalog_revision=MODEL_CATALOG_REVISION,
+        evidence_schema_revision=EVIDENCE_SCHEMA_REVISION,
         idempotency_fingerprint=idempotency_fingerprint,
         resource_identity=new_resource_identity(),
     ).as_request()
@@ -639,21 +634,6 @@ def e2e_base_url(
     working_directory = tempfile.TemporaryDirectory(prefix="dlightrag-e2e-")
     application_config = DlightragConfig(
         deployment={"working_dir": working_directory.name},
-        models={
-            "chat": ModelRoleSettings(
-                default=ModelSettings(
-                    model="google/gemini-4-hydrogen",
-                    base_url="https://openrouter.ai/api/v1",
-                    api_key="test",
-                )
-            ),
-            "embedding": EmbeddingSettings(
-                provider="voyage",
-                model="voyage-multimodal-3.5",
-                api_key="test",
-                startup_probe=False,
-            ),
-        },
     )
     mutate_config(application_config, "answer.generation.image_max_pixels", MODEL_IMAGE_MAX_PIXELS)
     mutate_config(application_config, "answer.generation.max_attachments", 6)
@@ -710,12 +690,12 @@ def e2e_base_url(
         failure_kind=None,
     )
     application.runs.subscribe.side_effect = _events
-    application.answers.capabilities.return_value = AnswerCapabilities(
+    application.answers.runs.capabilities.return_value = AnswerCapabilities(
         answer=answer_image_capability,
         vlm_status="unknown",
     )
     # The bootstrap offers exactly what this deployment can apply.
-    application.answers.agent_effort_offer.return_value = AgentEffortOffer(
+    application.answers.runs.agent_effort_offer.return_value = AgentEffortOffer(
         ("low", "high", "max"), None
     )
     # Answer feedback is offered, as in a deployment whose policy nobody has edited.

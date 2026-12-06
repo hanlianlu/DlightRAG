@@ -136,4 +136,24 @@ class RerankBreaker:
         logger.info("Rerank circuit closed; the reranker answered the trial call")
 
 
-__all__ = ["RerankBreaker", "RerankCircuitOpen"]
+class RerankBreakers:
+    """One breaker per reranker endpoint, for the process.
+
+    A down reranker is noticed once however many Runs, workspaces and Model Bindings revisions
+    call it, and an endpoint that fails does not hold back another that is healthy. The endpoint
+    is named by what the caller calls it (model and host, never a key), so a rotation, or a
+    revision that names the same endpoint again, shares the breaker.
+    """
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._breakers: dict[str, RerankBreaker] = {}
+
+    def for_endpoint(self, endpoint: str) -> RerankBreaker:
+        breaker = self._breakers.get(endpoint)
+        if breaker is None:
+            breaker = self._breakers[endpoint] = RerankBreaker(clock=self._clock)
+        return breaker
+
+
+__all__ = ["RerankBreaker", "RerankBreakers", "RerankCircuitOpen"]

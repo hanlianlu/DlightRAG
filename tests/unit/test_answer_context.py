@@ -1,19 +1,27 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Tests for answer-context packing with one shared image budget."""
 
-from dlightrag.engine.answer.images import AnswerImageBudget
-from dlightrag.engine.answer.synthesis_context import AnswerContextPacker
-from dlightrag.engine.rag.retrieval.results import (
-    RetrievalContexts,
+from typing import Any
+
+from dlightrag.application.answer.synthesis_context import (
+    AnswerContextPacker,
+    PackedAnswerContext,
 )
+from dlightrag.engine.agent.run.images import RunImageBudget
+from dlightrag.engine.evidence.model import GraphItem, PassageItem
+from tests.support.evidence import admission
 
 _PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
 )
 
 
-def _budget(*, max_images: int, max_total_bytes: int = 24_000_000) -> AnswerImageBudget:
-    return AnswerImageBudget(
+def _sent(chunk: PassageItem) -> bool | None:
+    return None if chunk.visual is None else chunk.visual.sent
+
+
+def _budget(*, max_images: int, max_total_bytes: int = 24_000_000) -> RunImageBudget:
+    return RunImageBudget(
         max_images=max_images,
         max_total_bytes=max_total_bytes,
         max_bytes_per_image=3_000_000,
@@ -25,8 +33,20 @@ def _budget(*, max_images: int, max_total_bytes: int = 24_000_000) -> AnswerImag
     )
 
 
+def _chunks(packed: PackedAnswerContext) -> list[PassageItem]:
+    return [item for item in packed.admission.items if isinstance(item, PassageItem)]
+
+
+def _graph(packed: PackedAnswerContext, kind: str) -> list[dict[str, object]]:
+    return [
+        dict(item.row)
+        for item in packed.admission.items
+        if isinstance(item, GraphItem) and item.kind == kind
+    ]
+
+
 def test_packer_skips_image_only_chunks_when_image_budget_is_exhausted() -> None:
-    contexts: RetrievalContexts = {
+    contexts: dict[str, Any] = {
         "chunks": [
             {
                 "chunk_id": "visual-1",
@@ -46,18 +66,18 @@ def test_packer_skips_image_only_chunks_when_image_budget_is_exhausted() -> None
         "relationships": [],
     }
 
-    packed = AnswerContextPacker().pack(contexts, image_budget=_budget(max_images=0))
+    packed = AnswerContextPacker().pack(admission(**contexts), image_budget=_budget(max_images=0))
 
-    assert [c["chunk_id"] for c in packed.contexts["chunks"]] == ["text-1"]
-    assert packed.image_blocks_by_context_key == {}
+    assert [c.chunk_id for c in _chunks(packed)] == ["text-1"]
+    assert packed.image_blocks_by_key == {}
     assert packed.trace["answer_context_images_skipped"] == 1
-    assert packed.contexts["entities"] == [
+    assert _graph(packed, "entity") == [
         {"entity_name": "Figure", "description": "Skipped", "source_id": "visual-1"}
     ]
 
 
 def test_packer_keeps_text_when_chunk_image_does_not_fit() -> None:
-    contexts: RetrievalContexts = {
+    contexts: dict[str, Any] = {
         "chunks": [
             {
                 "chunk_id": "mixed-1",
@@ -71,18 +91,18 @@ def test_packer_keeps_text_when_chunk_image_does_not_fit() -> None:
         "relationships": [],
     }
 
-    packed = AnswerContextPacker().pack(contexts, image_budget=_budget(max_images=0))
+    packed = AnswerContextPacker().pack(admission(**contexts), image_budget=_budget(max_images=0))
 
-    assert [c["chunk_id"] for c in packed.contexts["chunks"]] == ["mixed-1"]
-    assert packed.image_blocks_by_context_key == {}
-    assert packed.contexts["chunks"][0]["content"] == "The chart shows revenue growth."
-    assert packed.contexts["chunks"][0]["_answer_image_sent"] is False
+    assert [c.chunk_id for c in _chunks(packed)] == ["mixed-1"]
+    assert packed.image_blocks_by_key == {}
+    assert _chunks(packed)[0].text == "The chart shows revenue growth."
+    assert _sent(_chunks(packed)[0]) is False
     assert packed.trace["answer_context_images_skipped"] == 1
-    assert packed.contexts["entities"][0]["entity_name"] == "Revenue"
+    assert _graph(packed, "entity")[0]["entity_name"] == "Revenue"
 
 
 def test_packer_keeps_fitting_image_blocks_by_context_key() -> None:
-    contexts: RetrievalContexts = {
+    contexts: dict[str, Any] = {
         "chunks": [
             {
                 "chunk_id": "visual-1",
@@ -96,11 +116,11 @@ def test_packer_keeps_fitting_image_blocks_by_context_key() -> None:
         "relationships": [],
     }
 
-    packed = AnswerContextPacker().pack(contexts, image_budget=_budget(max_images=1))
+    packed = AnswerContextPacker().pack(admission(**contexts), image_budget=_budget(max_images=1))
 
-    assert [c["chunk_id"] for c in packed.contexts["chunks"]] == ["visual-1"]
-    assert packed.image_blocks_by_context_key["visual-1"]["type"] == "image_url"
-    assert packed.contexts["chunks"][0]["_answer_image_sent"] is True
+    assert [c.chunk_id for c in _chunks(packed)] == ["visual-1"]
+    assert packed.image_blocks_by_key["visual-1"]["type"] == "image_url"
+    assert _sent(_chunks(packed)[0]) is True
     assert packed.trace["answer_context_images_sent"] == 1
 
 
@@ -124,7 +144,7 @@ def test_packer_uses_one_shared_budget_for_every_source() -> None:
     }
 
     packed = AnswerContextPacker().pack(
-        {"chunks": [attachment, rag], "entities": [], "relationships": []},
+        admission([attachment, rag]),
         image_budget=_budget(max_images=1),
     )
 
@@ -134,14 +154,14 @@ def test_packer_uses_one_shared_budget_for_every_source() -> None:
     assert "answer_context_composer_images_sent" not in packed.trace
     assert "answer_context_rag_images_sent" not in packed.trace
     # Both chunks keep their text regardless of image budget.
-    assert [row["chunk_id"] for row in packed.contexts["chunks"]] == [
+    assert [row.chunk_id for row in _chunks(packed)] == [
         "attachment-visual",
         "rag-visual",
     ]
 
 
 def test_federated_same_chunk_id_keeps_distinct_image_blocks() -> None:
-    contexts: RetrievalContexts = {
+    contexts: dict[str, Any] = {
         "chunks": [
             {
                 "chunk_id": "shared-hash",
@@ -164,9 +184,9 @@ def test_federated_same_chunk_id_keeps_distinct_image_blocks() -> None:
         "relationships": [],
     }
 
-    packed = AnswerContextPacker().pack(contexts, image_budget=_budget(max_images=2))
+    packed = AnswerContextPacker().pack(admission(**contexts), image_budget=_budget(max_images=2))
 
-    assert set(packed.image_blocks_by_context_key) == {
+    assert set(packed.image_blocks_by_key) == {
         "legal:shared-hash",
         "finance:shared-hash",
     }
@@ -174,7 +194,7 @@ def test_federated_same_chunk_id_keeps_distinct_image_blocks() -> None:
 
 
 def test_packer_retains_mix_graph_independently_of_chunk_sources() -> None:
-    contexts: RetrievalContexts = {
+    contexts: dict[str, Any] = {
         "chunks": [
             {
                 "chunk_id": "kept",
@@ -204,11 +224,9 @@ def test_packer_retains_mix_graph_independently_of_chunk_sources() -> None:
         ],
     }
 
-    packed = AnswerContextPacker().pack(contexts, image_budget=_budget(max_images=1))
+    packed = AnswerContextPacker().pack(admission(**contexts), image_budget=_budget(max_images=1))
 
-    assert packed.contexts["entities"] == contexts["entities"]
-    assert packed.contexts["relationships"] == contexts["relationships"]
-    assert packed.contexts["entities"] is not contexts["entities"]
-    assert packed.contexts["relationships"] is not contexts["relationships"]
+    assert _graph(packed, "entity") == contexts["entities"]
+    assert _graph(packed, "relationship") == contexts["relationships"]
     assert packed.trace["answer_context_input_chunks"] == 1
     assert packed.trace["answer_context_chunks"] == 1

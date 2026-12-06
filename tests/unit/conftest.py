@@ -19,20 +19,20 @@ from dlightrag_observability.otlp import (
     start_log_export,
     start_telemetry,
 )
-from opentelemetry.sdk._logs import ReadableLogRecord
-from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
+from opentelemetry.sdk.logs import ReadableLogRecord
+from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from dlightrag.application.answer.capabilities import AnswerCapabilities
+from dlightrag.application.answer.image_capability import AnswerImageCapability
+from dlightrag.engine.agent.run.images import RunImagePolicy
 from dlightrag.engine.agent.skills import builtin_skills_root
 from dlightrag.engine.ai.capacity import ModelProfile
 from dlightrag.engine.ai.media import MODEL_IMAGE_MAX_PIXELS
 from dlightrag.engine.ai.providers.base import provider_usage_buckets
 from dlightrag.engine.ai.structured_transport import JSON_SCHEMA_TRANSPORT_CACHE
 from dlightrag.engine.ai.telemetry import SPAN_TYPES
-from dlightrag.engine.answer.capabilities import AnswerCapabilities
-from dlightrag.engine.answer.image_capability import AnswerImageCapability
-from dlightrag.engine.answer.images import AnswerImagePolicy
 from tests.support.skills import sealed_skills_root
 
 
@@ -68,7 +68,7 @@ def sealed_report_packaged(
     )
 
 
-def answer_image_policy(**overrides: int) -> AnswerImagePolicy:
+def answer_image_policy(**overrides: int) -> RunImagePolicy:
     """Shipped answer transport policy for tests; images off unless opted in."""
     fields: dict[str, int] = {
         "max_images": 0,
@@ -80,7 +80,7 @@ def answer_image_policy(**overrides: int) -> AnswerImagePolicy:
         "quality": 89,
         "min_quality": 79,
     }
-    return AnswerImagePolicy(**(fields | overrides))
+    return RunImagePolicy(**(fields | overrides))
 
 
 def answer_model_profile(**overrides: int | bool | None) -> ModelProfile:

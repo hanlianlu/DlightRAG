@@ -22,7 +22,7 @@ def watch(event, args):
     if event == "import" and args[0] == "onnxruntime":
         seen.append(os.environ.get("ORT_DISABLE_TELEMETRY"))
 sys.addaudithook(watch)
-from dlightrag.engine.answer.resources import converters
+from dlightrag.engine.documents import converters
 converters.disable_model_telemetry()
 import onnxruntime
 print(json.dumps(seen))

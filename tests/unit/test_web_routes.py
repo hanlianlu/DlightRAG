@@ -20,8 +20,9 @@ from dlightrag.application.access.principal import (
     DEPLOYMENT_OWNER_ID,
     owner_id_from_principal,
 )
-from dlightrag.application.access.workspaces import WorkspaceRecord
-from dlightrag.application.answer_runs.service import AgentEffortOffer
+from dlightrag.application.access.workspaces import AccessGate, WorkspaceRecord
+from dlightrag.application.answer.image_capability import AnswerImageCapability
+from dlightrag.application.answer.service.contracts import AgentEffortOffer
 from dlightrag.application.config.sections import (
     AccessControlConfig,
     AccessControlRuleConfig,
@@ -42,7 +43,6 @@ from dlightrag.application.corpus_admin.workspace_catalog import (
 from dlightrag.application.runs import RunAdmissionLimitExceededError
 from dlightrag.application.settings.projections import access_settings
 from dlightrag.engine.agent.skills import SkillCatalog, builtin_skills_root, owner_skill_root
-from dlightrag.engine.answer.image_capability import AnswerImageCapability
 from tests.support.application_double import application_double
 from tests.support.config_helpers import mutate_config
 from tests.unit.conftest import answer_capabilities
@@ -126,7 +126,7 @@ class _Creators:
 def mock_application(test_config: DlightragConfig):
     """Create an Application-shaped Web route test double."""
     application = application_double(test_config)
-    application.answers.capabilities.return_value = answer_capabilities(
+    application.answers.runs.capabilities.return_value = answer_capabilities(
         AnswerImageCapability(
             status="supported",
             configured_ceiling=8,
@@ -138,7 +138,7 @@ def mock_application(test_config: DlightragConfig):
         )
     )
     # The bootstrap offers exactly what this deployment can apply.
-    application.answers.agent_effort_offer.return_value = AgentEffortOffer(
+    application.answers.runs.agent_effort_offer.return_value = AgentEffortOffer(
         ("low", "high", "max"), None
     )
     # Answer feedback is offered, as in a deployment whose policy nobody has edited.
@@ -1132,7 +1132,7 @@ class TestWebBootstrap:
 
         assert response.status_code == 200
         assert response.json() == {
-            "contract_version": 6,
+            "contract_version": 7,
             "workspaces": [
                 {
                     "workspace": "default",
@@ -1171,7 +1171,78 @@ class TestWebBootstrap:
                 "default": None,
             },
             "answer_feedback_enabled": True,
+            "can_manage_models": True,
+            "push_enabled": False,
+            "push_vapid_public_key": None,
         }
+
+    async def test_offers_the_models_page_only_to_a_caller_who_holds_models_manage(
+        self, client: AsyncClient, test_config: DlightragConfig, mock_application
+    ) -> None:
+        """Under `jwt` the page is a hint of what the routes grant: a reader's rule does not name it."""
+        team = "https://team.cloudflareaccess.com"
+        mutate_config(test_config, "access.auth_mode", "jwt")
+        mutate_config(
+            test_config, "access.jwt_verification_key", "test-only-web-jwt-key-32-bytes!!"
+        )
+        token = jwt.encode(
+            {
+                "iss": team,
+                "sub": "alice",
+                "exp": datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=1),
+            },
+            "test-only-web-jwt-key-32-bytes!!",
+            algorithm="HS256",
+        )
+
+        async def offered(actions: list[str], workspaces: list[str]) -> bool:
+            mutate_config(
+                test_config,
+                "access.control",
+                AccessControlConfig(
+                    rules=[
+                        AccessControlRuleConfig(
+                            claim="iss", value=team, workspaces=workspaces, actions=actions
+                        )
+                    ],
+                ),
+            )
+            mock_application.access_control = access_control_from_settings(
+                access_settings(test_config), creators=_Creators({})
+            )
+            response = await client.get(
+                "/web/api/bootstrap", headers={"Authorization": f"Bearer {token}"}
+            )
+            assert response.status_code == 200
+            return response.json()["can_manage_models"]
+
+        every_action = [*_READ_ONLY_ACTIONS, AccessAction.MODELS_MANAGE]
+        assert await offered(_READ_ONLY_ACTIONS, ["*"]) is False
+        # The action is deployment-wide: a rule that names one workspace does not grant it.
+        assert await offered(every_action, ["default"]) is False
+        assert await offered(every_action, ["*"]) is True
+
+    async def test_a_check_that_fails_offers_no_models_page_and_does_not_fail_the_snapshot(
+        self,
+        client: AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        check = AccessGate.check
+
+        async def failing(self: AccessGate, action: str, **kwargs: Any) -> None:
+            if action == AccessAction.MODELS_MANAGE:
+                raise RuntimeError("the access source is unreachable")
+            await check(self, action, **kwargs)
+
+        monkeypatch.setattr(AccessGate, "check", failing)
+
+        with caplog.at_level("WARNING"):
+            response = await client.get("/web/api/bootstrap")
+
+        assert response.status_code == 200
+        assert response.json()["can_manage_models"] is False
+        assert any("Models page is not offered" in record.message for record in caplog.records)
 
     async def test_carries_the_browser_channel_where_both_its_settings_are_set(
         self, client: AsyncClient, test_config: DlightragConfig
@@ -2282,7 +2353,7 @@ class TestSourcePresentation:
 
     def test_page_number_and_download_are_projected(self) -> None:
         from dlightrag.adapters.http.browser.presentation import build_answer_presentation
-        from dlightrag.engine.answer.citations.contracts import (
+        from dlightrag.engine.evidence.citations.contracts import (
             ChunkSnippet,
             SourceReferencePayload,
         )
@@ -2319,7 +2390,7 @@ class TestSourcePresentation:
     ) -> None:
         """The control renders the deployment's own offer, never a fixed three levels."""
         application = web_app.state.application
-        application.answers.agent_effort_offer.return_value = AgentEffortOffer(("low",), None)
+        application.answers.runs.agent_effort_offer.return_value = AgentEffortOffer(("low",), None)
 
         response = await client.get("/web/api/bootstrap")
 

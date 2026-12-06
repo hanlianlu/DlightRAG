@@ -69,11 +69,6 @@ class _Deployment:
 
     def config(self, workspace: str) -> Any:
         from dlightrag.application.config.sections import DlightragConfig
-        from dlightrag.engine.ai.settings import (
-            EmbeddingSettings,
-            ModelRoleSettings,
-            ModelSettings,
-        )
 
         return DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
             deployment={"workspace": workspace, "working_dir": str(self.working_dir)},
@@ -90,25 +85,7 @@ class _Deployment:
             },
             models={
                 "max_concurrency": 1,
-                "chat": ModelRoleSettings(
-                    default=ModelSettings(
-                        provider="openai",
-                        model="reset-cfg-fake-llm",
-                        api_key="reset-cfg-fake-key",
-                        timeout=30,
-                    )
-                ),
-                "embedding": EmbeddingSettings(
-                    provider="voyage",
-                    model="reset-cfg-fake",
-                    api_key="reset-cfg-fake-key",
-                    dim=_DIM,
-                    max_token_size=512,
-                    max_concurrency=1,
-                    batch_size=2,
-                    startup_probe=False,
-                ),
-                "rerank": {"enabled": False},
+                "lightrag": {"embedding_concurrency": 1, "embedding_batch_size": 2},
             },
             corpus={
                 "ingestion": {"chunk_token_size": 128, "pipeline": {"max_concurrency": 1}},

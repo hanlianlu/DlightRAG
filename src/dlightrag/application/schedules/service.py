@@ -17,6 +17,9 @@ from datetime import datetime, timedelta
 
 from dlightrag.application.access.principal import UserContext, owner_id_from_user
 from dlightrag.application.config.sections import SchedulesSettings
+from dlightrag.application.notices.core_types import SCHEDULE_PAUSED
+from dlightrag.application.notices.model import NoticeDraft
+from dlightrag.application.notices.sink import NO_NOTICES, NoticeSink
 from dlightrag.application.schedules.cadence import Cadence
 from dlightrag.application.schedules.errors import ScheduleStateError
 from dlightrag.application.schedules.firing import ScheduleFirer
@@ -27,6 +30,11 @@ from dlightrag.application.schedules.model import (
     Schedule,
     ScheduleState,
     Target,
+)
+from dlightrag.application.schedules.notices import (
+    paused_draft,
+    resolve_fire_failed,
+    resolve_paused,
 )
 from dlightrag.application.schedules.store import DueFire, ScheduleStore
 
@@ -44,11 +52,13 @@ class ScheduleService:
         firer: ScheduleFirer,
         settings: SchedulesSettings,
         clock: Clock | None = None,
+        notices: NoticeSink = NO_NOTICES,
     ) -> None:
         self._store = store
         self._firer = firer
         self._settings = settings
         self._clock = store.now if clock is None else clock
+        self._notices = notices
 
     async def create(
         self,
@@ -101,6 +111,13 @@ class ScheduleService:
     async def now(self) -> datetime:
         """The instant Schedules are decided by: the database's, the same for every process."""
         return await self._clock()
+
+    async def principal_of(self, owner_id: str) -> UserContext | None:
+        """The identity the owner's latest human turn kept, or ``None`` when there is none from the last day.
+
+        What a Schedule the deployment makes for the owner acts as (ADR 0126): the owner, as they last signed in.
+        """
+        return await self._store.principal_of(owner_id)
 
     async def get(self, user: UserContext, schedule_id: str) -> Schedule | None:
         return await self._store.get(owner_id_from_user(user), schedule_id)
@@ -206,11 +223,27 @@ class ScheduleService:
             max_active=self._settings.max_active_per_owner,
             changed_by=changed_by,
         )
+        if resumed is not None:
+            await resolve_paused(self._notices, owner_id, schedule_id)
         return resumed or await self._store.get(owner_id, schedule_id)
 
     async def delete(self, user: UserContext, schedule_id: str) -> bool:
         """Remove a Schedule and its Fires. The conversations its Runs wrote stay."""
-        return await self._store.delete(owner_id_from_user(user), schedule_id)
+        owner_id = owner_id_from_user(user)
+        deleted = await self._store.delete(owner_id, schedule_id)
+        if deleted:
+            await resolve_paused(self._notices, owner_id, schedule_id)
+            await resolve_fire_failed(self._notices, owner_id, schedule_id)
+        return deleted
+
+    async def reconcile_notices(self) -> None:
+        """Make the Notices say what the database says: the Schedules the platform paused, and no
+        other. Run at a writer's start and every hour, so a pause whose raise was lost with its
+        process is told."""
+        await self._notices.reconcile(SCHEDULE_PAUSED.name, self._paused_drafts)
+
+    async def _paused_drafts(self) -> list[NoticeDraft]:
+        return [paused_draft(item) for item in await self._store.platform_paused()]
 
     async def run_now(self, user: UserContext, schedule_id: str) -> Fire | None:
         """Fire once now, under every rule a clock fire meets, as the caller.

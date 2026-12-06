@@ -15,7 +15,7 @@ the code owns, and a deployment that wants a different span changes one number.
 |---|---|---|---|
 | Terminal Answer Runs: row, events, transcript, Agentspace Inventory | `runtime.run_retention_days` (365 default, ≥1) from `finished_at` | Hourly retention pass, bounded `SKIP LOCKED` batches; deletes the rows and cascades | `docs/run-runtime.md` (Retention) |
 | Terminal Retrieval and Corpus Mutation Runs | 7 days | Same pass | `docs/run-runtime.md` |
-| Agentspace tree (its files, `notes/`, `artifacts/`, `tmp/`, spills) | 7 days after `finished_at`, independently of the Run clock | Agentspace reclaimer sweep, guarded by the Run's row | `_TREE_RETENTION` in `engine/answer/agentspace.py` |
+| Agentspace tree (its files, `notes/`, `artifacts/`, `tmp/`, spills) | 7 days after `finished_at`, independently of the Run clock | Agentspace reclaimer sweep, guarded by the Run's row | `_TREE_RETENTION` in `engine/agent/run/agentspace.py` |
 | Agent Session and its entries | While a routed Run references it; the lane history follows the Run clock | Retention pass and the row cascade | `docs/domain-language.md` (Agent Session) |
 | Conversation | A turn lives with its Run; a conversation with no turns left is deleted | Hourly sweep | `docs/run-runtime.md` |
 | Blobs (Artifacts, attachments, fetched bytes) | No clock of their own: removed when the last referencing row goes | Row cascade | ADR 0010 |

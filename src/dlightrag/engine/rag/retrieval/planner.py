@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from dlightrag.engine.ai.bindings import ConnectionRevokedError
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ContextPolicy, ModelProfile
 from dlightrag.engine.ai.messages import message_text
 from dlightrag.engine.ai.structured import StructuredOutput
@@ -365,6 +366,9 @@ class RetrievalPlanner:
                 structured_output=structured_output,
                 max_tokens=max_tokens,
             )
+        except ConnectionRevokedError:
+            # An administrator took this account away: no query is planned in its place.
+            raise
         except Exception:
             logger.warning(
                 "RetrievalPlanner LLM call failed (%.1fs); planning without the model",

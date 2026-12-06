@@ -26,6 +26,27 @@ from dlightrag.adapters.agent_browser.pool import (
 )
 from dlightrag.adapters.postgres.runtime.browser_leases import PGAgentBrowserLeaseStore
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
+from dlightrag.agent_modules.resources.tools import make_resource_reader
+from dlightrag.engine.agent.run.agent_browser.contracts import (
+    AgentBrowserSettings,
+    BrowserHolder,
+)
+from dlightrag.engine.agent.run.agent_browser.run import (
+    RunAgentBrowser,
+    RunBrowsing,
+)
+from dlightrag.engine.agent.run.children.runner import (
+    bound_child_dispatch_preparer,
+    bound_child_runner,
+    check_child_write,
+)
+from dlightrag.engine.agent.run.children.subagents import SubagentHost
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, ResearchRuntimeEffects
+from dlightrag.engine.agent.run.execution.restore import (
+    restore_child_attachments,
+    restore_registry_fetches,
+)
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.session.entries import ToolResultMessageEntry
 from dlightrag.engine.agent.session.ids import LaneId, SessionId
 from dlightrag.engine.agent.session.operation import OperationCompleted
@@ -35,31 +56,13 @@ from dlightrag.engine.agent.tool_content import tool_content_text
 from dlightrag.engine.agent.tools.files import ResourceReadRequest
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
-from dlightrag.engine.answer.agent_browser.contracts import (
-    AgentBrowserSettings,
-    BrowserHolder,
-)
-from dlightrag.engine.answer.agent_browser.run import (
-    RunAgentBrowser,
-)
-from dlightrag.engine.answer.research.runtime import (
-    FetchedResourceBuffer,
-    ResearchRuntimeEffects,
-    _bound_child_dispatch_preparer,
-    _bound_child_runner,
-    _check_child_write,
-)
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.tools.browser import BrowserToolHost
-from dlightrag.engine.answer.tools.resources import make_resource_reader
-from dlightrag.engine.answer.tools.subagents import SubagentHost
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime
 from tests.integration.test_attachment_replay_pg import (
     OWNER,
     drive,
-    executor,
     new_run,
     orchestrator,
+    ports,
 )
 from tests.support.agent_browser import (
     Served,
@@ -240,9 +243,7 @@ def attempt_of(
     host = orchestrator(
         model,
         registry=registry,
-        browser=BrowserToolHost(
-            run, registry, make_resource_reader(registry, 4000), idle_accounts()
-        ),
+        browsing=RunBrowsing(run, idle_accounts()),
     )
     return run, registry, buffer, host
 
@@ -303,7 +304,7 @@ async def test_captures_and_downloads_settle_with_their_call_and_restore_without
                 session,
                 session_id,
                 host,
-                host.prepare_run("search", registry=registry),
+                host.prepare_run("search"),
                 fetched_buffer=buffer,
             )
         finally:
@@ -342,12 +343,14 @@ async def test_captures_and_downloads_settle_with_their_call_and_restore_without
     async def forbidden(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("a resumed Run neither converts nor browses")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", forbidden)
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", forbidden)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
+    monkeypatch.setattr(
+        "dlightrag.engine.agent.run.resources.registry.fetch_public_http", forbidden
+    )
     async with ResourceRegistry(
         resource_secret=b"browser-run", cursor_secret=b"browser-cursor", page_renderer=forbidden
     ) as resumed:
-        await executor(pg)._restore_registry_fetches(resumed, owner_id=OWNER, run_id=session.run_id)
+        await restore_registry_fetches(*ports(pg), resumed, owner_id=OWNER, run_id=session.run_id)
         read = make_resource_reader(resumed, 4000)
         for resource_id, original in ((download_id, "read-download"), (capture_id, "read-capture")):
             again = await read(
@@ -399,7 +402,7 @@ def children_of(
     store = pg[0]
 
     def fenced(write: Any, **extra: Any) -> Any:
-        return _check_child_write(
+        return check_child_write(
             partial(
                 write, worker_id=session.worker_id, fencing_epoch=session.fencing_epoch, **extra
             )
@@ -416,8 +419,8 @@ def children_of(
         finish_child=fenced(store.finish_child_session),
         request_cancel=fenced(store.request_child_cancellation),
         release_children=fenced(store.release_child_sessions),
-        prepare_dispatch=_bound_child_dispatch_preparer(host),
-        run_child=_bound_child_runner(
+        prepare_dispatch=bound_child_dispatch_preparer(host),
+        run_child=bound_child_runner(
             close_agent_page=run.close_page,
             telemetry=NOOP_TELEMETRY,
             orchestrator=host,
@@ -429,9 +432,9 @@ def children_of(
             claim_child=fenced(store.claim_child_session),
             renew_child=fenced(store.heartbeat_child_session),
             load_child=store.load_child_session,
-            restore_child_attachments=lambda child, context: executor(
-                pg
-            )._restore_child_attachments(session, child, context),
+            restore_child_attachments=lambda child, context: restore_child_attachments(
+                *ports(pg), session, child, context
+            ),
         ),
     )
     host._subagent_host = subagents
@@ -523,7 +526,7 @@ async def test_two_children_browse_in_parallel_without_interfering(pg) -> None:
                 session,
                 session_id,
                 host,
-                host.prepare_run("browse two sites", registry=registry),
+                host.prepare_run("browse two sites"),
                 fetched_buffer=buffer,
             )
             outcomes = await asyncio.wait_for(asyncio.gather(*subagents.tasks.values()), 30)
@@ -595,7 +598,7 @@ async def test_a_childs_page_closes_when_its_drive_is_cancelled(pg) -> None:
                 session,
                 session_id,
                 host,
-                host.prepare_run("cancel the browsing child", registry=registry),
+                host.prepare_run("cancel the browsing child"),
                 fetched_buffer=buffer,
             )
             (outcome,) = await asyncio.wait_for(asyncio.gather(*subagents.tasks.values()), 30)
@@ -647,7 +650,7 @@ async def test_a_pending_call_settles_unknown_and_resumes_with_no_page(pg) -> No
             call("open", "navigate", url=f"{SHOP}/"), call("stall", "navigate", url=f"{SHOP}/slow")
         )
         run, registry, buffer, host = attempt_of(first, web, session, navigation=30)
-        prepared = host.prepare_run("browse", registry=registry)
+        prepared = host.prepare_run("browse")
         runtime = runtime_of(session, session_id, host, prepared, buffer)
         accepted = await runtime.accept(
             session_id=session_id,
@@ -689,7 +692,7 @@ async def test_a_pending_call_settles_unknown_and_resumes_with_no_page(pg) -> No
             lambda _last: "done",
         )
         run2, registry2, buffer2, host2 = attempt_of(second, web, resumed)
-        prepared2 = host2.prepare_run("browse", registry=registry2)
+        prepared2 = host2.prepare_run("browse")
         again = runtime_of(resumed, session_id, host2, prepared2, buffer2)
         accepted2 = await again.accept(
             session_id=session_id,

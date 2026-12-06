@@ -1,7 +1,7 @@
 PYTHON_LINT_PATHS = packages/ src/ tests/ scripts/ chart-render/ prerequisite_setup.py
 PYTHON_SECURITY_PATHS = packages/ src/ scripts/ chart-render/ prerequisite_setup.py
 
-.PHONY: mineru-install mineru-api mineru-title-aided mineru-service-install mineru-service-start mineru-service-stop mineru-service-status mineru-service-logs mineru-service-uninstall hyperdx-bootstrap hyperdx-up hyperdx-down hyperdx-status hyperdx-logs hyperdx-reset hooks sync-dev lint lint-security format-check typecheck architecture-check shellcheck-all frontend-install frontend-typecheck frontend-lint frontend-test frontend-browser-install frontend-browser-test frontend-browser-cross-engine-install frontend-browser-cross-engine-test frontend-build frontend-audit frontend-ci chart-render-install chart-render-link fonts chart-render-test release-check platform-check release export-traces workspace-wheels test-unit runtime-faults runtime-pg18 load-runtime validate-runtime ci ci-full test-e2e ci-e2e dev-reset postgres-recover eval-serve
+.PHONY: mineru-install mineru-api mineru-title-aided mineru-service-install mineru-service-start mineru-service-stop mineru-service-status mineru-service-logs mineru-service-uninstall hyperdx-bootstrap hyperdx-up hyperdx-down hyperdx-status hyperdx-logs hyperdx-reset hooks sync-dev lint lint-security format-check typecheck architecture-check shellcheck-all frontend-install frontend-typecheck frontend-lint frontend-test frontend-browser-install frontend-browser-test frontend-browser-cross-engine-install frontend-browser-cross-engine-test frontend-build frontend-audit frontend-ci chart-render-install fonts chart-render-test release-check platform-check release export-traces workspace-wheels test-unit runtime-faults runtime-pg load-runtime validate-runtime ci ci-full test-e2e ci-e2e dev-reset postgres-recover backup restore eval-serve
 
 mineru-install:
 	uv run dlightrag-mineru install
@@ -161,14 +161,6 @@ chart-render-install:
 fonts:
 	scripts/install-fonts.sh "$(CURDIR)/.chart-tools/fonts/dlightrag"
 
-# Put the two chart commands on the project environment's PATH, the way the image puts
-# them on bin/ over lib/echarts-render, so a native Run reaches them from its bash.
-chart-render-link: chart-render-install
-	@scripts_dir="$$(uv run python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')"; \
-	ln -sf "$(CURDIR)/chart-render/echarts_render.py" "$$scripts_dir/echarts-render"; \
-	ln -sf "$(CURDIR)/chart-render/html_report.py" "$$scripts_dir/html-report"; \
-	echo "linked echarts-render and html-report into $$scripts_dir"
-
 chart-render-test: chart-render-install
 	node --test "chart-render/test/*.test.cjs"
 
@@ -183,9 +175,9 @@ runtime-faults:
 	uv run python -c 'import asyncio; from tests.support.pg import require_postgres; asyncio.run(require_postgres())'
 	uv run pytest tests/unit tests/integration/test_corpus_mutation_runs_pg.py tests/integration/test_corpus_mutation_phase_faults_pg.py tests/integration/test_run_runtime_lane_independence_pg.py tests/integration/test_run_runtime_query_plans_pg.py tests/integration/test_retrieval_runs_pg.py tests/integration/test_answer_runs_pg.py -q --tb=short
 
-# Public default-storage convergence with fake models and the supported PG18 image.
-runtime-pg18:
-	RUN_E2E_PG18=1 uv run pytest tests/e2e/test_pg18_lightrag_smoke.py -m e2e_pg18 -q --tb=short
+# Public default-storage convergence with fake models and the supported PostgreSQL image.
+runtime-pg:
+	RUN_E2E_PG=1 uv run pytest tests/e2e/test_pg_lightrag_smoke.py -m e2e_pg -q --tb=short
 
 # Expensive deterministic control-plane campaign; intentionally excluded from CI.
 load-runtime:
@@ -195,8 +187,8 @@ load-runtime:
 	if [ $$status -ne 0 ]; then echo "RUN_RUNTIME_LOAD FAIL pytest_exit=$$status"; fi; \
 	exit $$status
 
-validate-runtime: runtime-faults runtime-pg18 load-runtime
-	@echo "RunRuntime failure, PG18, and load validation passed; see .test-results/load-runtime/."
+validate-runtime: runtime-faults runtime-pg load-runtime
+	@echo "RunRuntime failure, PostgreSQL, and load validation passed; see .test-results/load-runtime/."
 
 # Training data of the owners who contribute (Settings > Privacy), read-only against the
 # deployment's PostgreSQL. Nothing is exported for an owner who has not turned it on. ARGS goes to
@@ -222,6 +214,17 @@ dev-reset:
 postgres-recover:
 	scripts/postgres-recover.sh
 
+# Back up what the Compose deployment keeps outside git (the database and every application volume)
+# from the running stack into ~/dlightrag-backups/<UTC date and time>/, with a SHA-256 manifest;
+# `make restore BACKUP=<folder>` puts it into this checkout's volumes, on this machine or a new one,
+# and refuses a volume that already holds data unless FORCE=1. The secrets file .env is never in a
+# backup. docs/operations.md (Backup And Moving To Another Machine) is the procedure.
+backup:
+	scripts/backup.sh
+
+restore:
+	FORCE="$(FORCE)" scripts/restore.sh "$(BACKUP)"
+
 # An app for the Skill routing eval (docs/skills-routing-eval.md), on a database of its own.
 # The deployment signs callers in with Cloudflare JWT, which a driver script cannot present, so this
 # app runs with auth_mode none; and it must never touch the owner's data, so it gets its own database,
@@ -236,9 +239,8 @@ EVAL_PORT ?= 8110
 EVAL_DB ?= dlightrag_eval
 EVAL_ENV ?= .env
 
-# The eval Agent runs the same Skill the image ships: it needs the chart commands on the
-# environment's PATH, the way `chart-render-link` puts them there for a native Run.
-eval-serve: chart-render-link
+# The eval Agent's processes run in sandboxes of the image, which carries the chart commands.
+eval-serve:
 	docker exec $(PG_SERVICE) psql -U dlightrag -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$(EVAL_DB)'" | grep -q 1 || docker exec $(PG_SERVICE) psql -U dlightrag -d postgres -q -c "CREATE DATABASE $(EVAL_DB)"
 	docker exec $(PG_SERVICE) psql -U dlightrag -d $(EVAL_DB) -q -c "CREATE EXTENSION IF NOT EXISTS vector"
 	rm -rf /tmp/dlightrag-eval && mkdir -p /tmp/dlightrag-eval
@@ -262,7 +264,7 @@ ci-full: ci
 test-e2e: frontend-build chart-render-install
 	uv run pytest tests/e2e/ -v -m e2e --tb=short
 
-# Full + E2E: needs PostgreSQL 18; model calls are faked in tests
+# Full + E2E: needs PostgreSQL 19; model calls are faked in tests
 ci-e2e: ci-full test-e2e
-	RUN_E2E_PG18=1 uv run pytest tests/e2e -v --tb=short -m e2e_pg18
+	RUN_E2E_PG=1 uv run pytest tests/e2e -v --tb=short -m e2e_pg
 	@echo "CI (e2e) passed."

@@ -41,6 +41,8 @@ from dlightrag.adapters.postgres.runtime.run_store import (
     run_columns,
     run_record,
 )
+from dlightrag.application.answer.records.envelope import accepted_input_envelope
+from dlightrag.application.answer.records.routing import RoutingAcceptance
 from dlightrag.application.runs import RunView
 from dlightrag.application.web_conversations.models import (
     RUN_ACTIVITY_MAX_LIMIT,
@@ -76,9 +78,7 @@ from dlightrag.application.web_conversations.models import (
     WebRunActivity,
     queued_delivery_digest,
 )
-from dlightrag.engine.answer.execution.connection_binding import RunConnectionBinding
-from dlightrag.engine.answer.runs.envelope import accepted_input_envelope
-from dlightrag.engine.answer.runs.routing import RoutingAcceptance
+from dlightrag.engine.agent.run.bindings import RunConnectionBinding
 from dlightrag.engine.runtime.contracts import RunStatus
 from dlightrag.engine.runtime.errors import RunSchemaError
 from dlightrag.engine.runtime.records import (

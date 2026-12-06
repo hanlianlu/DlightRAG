@@ -7,7 +7,6 @@ from typing import Any, cast
 
 import pytest
 
-from dlightrag._compose import _memory_embedder
 from dlightrag.adapters.postgres.core._pool import pg_pool
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
 from dlightrag.adapters.postgres.web.web_conversations import PGWebConversationStore
@@ -15,7 +14,15 @@ from dlightrag.application import application as application_module
 from dlightrag.application.access.control import (
     AllowAllAccessControl,
 )
-from dlightrag.application.answer_runs.service import AnswerService
+from dlightrag.application.answer.capabilities import AnswerCapabilityCoordinator
+from dlightrag.application.answer.execution.input import (
+    PinnedModelProfile,
+    model_reasoning_settings,
+    new_resource_identity,
+    validate_active_answer_input,
+)
+from dlightrag.application.answer.model_runtime import AnswerModelRuntime
+from dlightrag.application.answer.service import Answers
 from dlightrag.application.application import (
     Application,
     ApplicationClosedError,
@@ -23,38 +30,29 @@ from dlightrag.application.application import (
 )
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.corpus_admin.service import CorpusAdmin
-from dlightrag.application.errors import StorageSchemaError
-from dlightrag.application.health import ApplicationHealth
+from dlightrag.application.errors import ApplicationUnavailableError, StorageSchemaError
+from dlightrag.application.health import ApplicationHealth, SeedFailure
 from dlightrag.application.memory.service import MemoryService
 from dlightrag.application.policies.service import (
     RuntimePolicies,
 )
 from dlightrag.application.privacy import Privacy
+from dlightrag.application.process_parts import ProcessHost, ProcessPart
 from dlightrag.application.retrieval.execution import (
     PinnedRetrievalModel,
     validate_active_retrieval_input,
 )
 from dlightrag.application.retrieval.service import RetrievalService
-from dlightrag.application.settings.projections import model_settings_for_role
 from dlightrag.application.skills import identity_protection
 from dlightrag.application.web_conversations.models import WebConversationSchemaError
 from dlightrag.application.web_conversations.service import WebConversationService
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
-from dlightrag.engine.ai.catalog import current_model_catalog_revision
 from dlightrag.engine.ai.fingerprints import (
-    ModelInvocationFingerprint,
     model_invocation_fingerprint,
 )
 from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS
-from dlightrag.engine.answer.capabilities import AnswerCapabilityCoordinator
-from dlightrag.engine.answer.execution.input import (
-    PinnedModelProfile,
-    model_reasoning_settings,
-    new_resource_identity,
-    validate_active_answer_input,
-)
-from dlightrag.engine.answer.model_runtime import AnswerModelRuntime
 from dlightrag.engine.dependencies import ParserUnavailableError, ProviderUnavailableError
+from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION
 from dlightrag.engine.rag.workspace.pool import WorkspaceUnavailableError
 from dlightrag.engine.rag.workspace.ports import CorpusSchemaError
 from dlightrag.engine.rag.workspace.workspaces import normalize_workspace
@@ -64,6 +62,8 @@ from dlightrag.engine.runtime.errors import (
     RunSchemaError,
 )
 from tests.support.config_helpers import mutate_config
+from tests.support.model_connections import StaticBindings
+from tests.support.plans import fast_run_plan
 
 _CLOSE_ORDER = [
     "close:corpora",
@@ -74,7 +74,8 @@ _CLOSE_ORDER = [
     "close:retrieval",
     "close:models",
     "close:pool",
-    "close:memory_embedder",
+    "close:lightrag_models",
+    "close:embedding_clients",
 ]
 
 
@@ -122,31 +123,14 @@ class _Capabilities(_Collaborator):
     def __init__(self, recorder: _Recorder) -> None:
         super().__init__(recorder, "capabilities")
 
-    def resolve_profiles(self) -> None:
-        self._record("resolve_profiles")
+    async def probe_rerank(self, bindings: object) -> None:
+        # Overlaps the default workspace's warm-up, like the chat probe.
+        pass
 
-    async def probe_rerank(self) -> None:
-        self._record("probe_rerank")
-
-    async def probe_chat(self) -> None:
+    async def probe_chat(self, bindings: object) -> None:
         # Overlaps the default workspace's warm-up, so where it lands among the
         # recorded events is not a contract; its own test pins the overlap.
         pass
-
-
-class _SearchToolchain:
-    def __init__(self, recorder: _Recorder) -> None:
-        self._recorder = recorder
-        self.error: Exception | None = None
-        self.provenance = {
-            "fd": {"path": "/bin/fd", "version": "10.5.0", "sha256": "a" * 64},
-            "rg": {"path": "/bin/rg", "version": "15.2.0", "sha256": "b" * 64},
-        }
-
-    async def ensure(self) -> None:
-        self._recorder.add("search_toolchain:ensure")
-        if self.error is not None:
-            raise self.error
 
 
 class _Pool(_Collaborator):
@@ -196,6 +180,12 @@ class _MemoryStore(_Collaborator):
     async def initialize(self) -> None:
         self._record("initialize")
 
+    async def verify(self) -> None:
+        self._record("verify")
+
+    async def restate_fingerprints(self, rule: Any) -> None:
+        self._record("restate_fingerprints")
+
 
 class _CancellationListener:
     def __init__(self, recorder: _Recorder) -> None:
@@ -231,6 +221,17 @@ class _Coordinator(_Collaborator):
     async def aclose(self) -> None:
         self.is_started = False
         await super().aclose()
+
+
+class _WriterLock(_Collaborator):
+    def __init__(self, recorder: _Recorder) -> None:
+        super().__init__(recorder, "writer_lock")
+        self.start_error: Exception | None = None
+
+    async def start(self) -> None:
+        self._record("start")
+        if self.start_error is not None:
+            raise self.start_error
 
 
 class _RaceExecution(_Collaborator):
@@ -302,11 +303,6 @@ class _Retrieval(_Collaborator):
     def __init__(self, recorder: _Recorder) -> None:
         super().__init__(recorder, "retrieval")
 
-    def planner_for(self, model_profile: object | None = None) -> object:
-        del model_profile
-        self._record("planner_for")
-        return object()
-
 
 class _WebConversations(_Collaborator):
     def __init__(self, recorder: _Recorder) -> None:
@@ -316,12 +312,63 @@ class _WebConversations(_Collaborator):
         self._record("start_retention")
 
 
+class _ModelConnections(_Collaborator):
+    def __init__(self, recorder: _Recorder) -> None:
+        super().__init__(recorder, "model_connections")
+
+    async def start(self, *, validate_only: bool = False) -> None:
+        self._record(f"start:{validate_only}")
+
+
+class _ModelBindingsRegistry(_Collaborator):
+    def __init__(self, recorder: _Recorder, head: StaticBindings | None = None) -> None:
+        super().__init__(recorder, "model_bindings_registry")
+        self._head = head
+
+    def head(self) -> StaticBindings | None:
+        return self._head
+
+    async def start(self, *, validate_only: bool = False) -> None:
+        self._record(f"start:{validate_only}")
+
+
+class _ModelSeed(_Collaborator):
+    def __init__(self, recorder: _Recorder, failures: tuple[SeedFailure, ...] = ()) -> None:
+        super().__init__(recorder, "model_seed")
+        self._failures = failures
+
+    async def apply(self) -> tuple[SeedFailure, ...]:
+        self._record("apply")
+        return self._failures
+
+
 class _Maintenance(_Collaborator):
     def __init__(self, recorder: _Recorder) -> None:
-        super().__init__(recorder, "agent_account_maintenance")
+        super().__init__(recorder, "key_ring_maintenance")
 
     def start(self) -> None:
         self._record("start")
+
+
+class _ProcessPart(_Collaborator):
+    """A process part that records when it starts, stops and closes, and what it was told."""
+
+    layers = ()
+
+    def __init__(self, recorder: _Recorder, name: str = "process_part") -> None:
+        super().__init__(recorder, name)
+        self.name = name
+        self.host: ProcessHost | None = None
+
+    def start(self, host: ProcessHost) -> None:
+        self.host = host
+        self._record("start")
+
+    async def stop(self) -> None:
+        self._recorder.add(f"close:{self._name}:stop")
+
+    async def close(self) -> None:
+        self._recorder.add(f"close:{self._name}:close")
 
 
 class _SessionMemoryPasses(_Collaborator):
@@ -341,10 +388,11 @@ class _Parts:
         self.capabilities = _Capabilities(self.recorder)
         self.pool = _Pool(self.recorder)
         self.models = _Collaborator(self.recorder, "models")
+        self.lightrag_models = _Collaborator(self.recorder, "lightrag_models")
+        self.embedding_clients = _Collaborator(self.recorder, "embedding_clients")
         self.run_store = _RunStore(self.recorder)
         self.web_store = _WebStore(self.recorder)
         self.memory_store = _MemoryStore(self.recorder)
-        self.memory_embedder = _Collaborator(self.recorder, "memory_embedder")
         self.agent_execution = _Collaborator(self.recorder, "agent_execution")
         self.coordinator = _Coordinator(self.recorder)
         self.cancellation_listener = _CancellationListener(self.recorder)
@@ -358,8 +406,12 @@ class _Parts:
         self.agent_accounts = object()
         self.goals = object()
         self.web_conversations = _WebConversations(self.recorder)
-        self.search_toolchain: _SearchToolchain | None = None
-        self.agent_account_maintenance: _Maintenance | None = None
+        self.key_ring_maintenance: _Maintenance | None = None
+        self.writer_lock: _WriterLock | None = None
+        self.model_connections: _ModelConnections | None = None
+        self.model_bindings_registry: _ModelBindingsRegistry | None = None
+        self.model_seed: _ModelSeed | None = None
+        self.process_parts: tuple[ProcessPart, ...] = ()
         self.session_memory_passes: _SessionMemoryPasses | None = None
 
     def application(
@@ -370,9 +422,6 @@ class _Parts:
         recover_goal_rounds: Callable[[], Awaitable[None]] | None = None,
         look_schedules: Callable[[], Awaitable[None]] | None = None,
     ) -> Application:
-        def current_fingerprint(role: str) -> ModelInvocationFingerprint:
-            return model_invocation_fingerprint(model_settings_for_role(config, cast(Any, role)))
-
         async def validate_active_runs() -> None:
             # Deliberately strict injected validator: Application propagates its failures.
             # Production composition's per-Answer isolation is exercised by the PG tests.
@@ -382,16 +431,9 @@ class _Parts:
                 if not isinstance(prepared, Mapping):
                     raise IncompatibleActiveRunError("incompatible durable input schema")
                 if kind == "answer":
-                    validate_active_answer_input(
-                        prepared,
-                        model_invocation_fingerprint_for_role=cast(Any, current_fingerprint),
-                        model_settings_for_role=config.models.chat.resolve,
-                    )
+                    validate_active_answer_input(prepared)
                 elif kind == "retrieval":
-                    validate_active_retrieval_input(
-                        prepared,
-                        model_invocation_fingerprint_for_role=current_fingerprint,
-                    )
+                    validate_active_retrieval_input(prepared)
                 else:
                     raise IncompatibleActiveRunError("incompatible durable input schema")
 
@@ -402,6 +444,8 @@ class _Parts:
                 capabilities=cast(AnswerCapabilityCoordinator, self.capabilities),
                 pool=cast(Any, self.pool),
                 models=cast(AnswerModelRuntime, self.models),
+                lightrag_models=cast(Any, self.lightrag_models),
+                embedding_clients=cast(Any, self.embedding_clients),
                 run_store=cast(PGRunStore, self.run_store),
                 web_store=cast(PGWebConversationStore, self.web_store),
                 coordinator=cast(RunCoordinator, self.coordinator),
@@ -413,16 +457,19 @@ class _Parts:
                 privacy=cast(Privacy, self.privacy),
                 retrieval=cast(RetrievalService, self.retrieval),
                 runs=cast(Any, self.runs),
-                answers=cast(AnswerService, self.answers),
+                answers=cast(Answers, self.answers),
                 skill_protection=identity_protection(),
                 memory=cast(MemoryService, self.memory),
                 memory_store=cast(Any, self.memory_store),
-                memory_embedder=cast(Any, self.memory_embedder),
                 web_conversations=cast(WebConversationService, self.web_conversations),
                 agent_accounts=cast(Any, self.agent_accounts),
                 goals=cast(Any, self.goals),
-                search_toolchain=cast(Any, self.search_toolchain),
-                agent_account_maintenance=cast(Any, self.agent_account_maintenance),
+                key_ring_maintenance=cast(Any, self.key_ring_maintenance),
+                writer_lock=cast(Any, self.writer_lock),
+                model_connections=cast(Any, self.model_connections),
+                model_bindings_registry=cast(Any, self.model_bindings_registry),
+                model_seed=cast(Any, self.model_seed),
+                process_parts=cast(Any, self.process_parts),
                 close_agent_execution=self.agent_execution.aclose,
                 **(
                     {"recover_goal_rounds": recover_goal_rounds}
@@ -443,34 +490,33 @@ class _Parts:
         )
 
 
-def _requirement(
-    config: DlightragConfig, *, run_kind: str = "answer", **overrides: Any
-) -> dict[str, Any]:
+def _requirement(*, run_kind: str = "answer", **overrides: Any) -> dict[str, Any]:
     """One active run pinned to exactly this deployment's policy and models."""
+    bindings = StaticBindings()
     prepared = {
         "query": "why",
         "workspaces": ["default"],
         "context_policy_revision": CONTEXT_POLICY_REVISION,
-        "model_catalog_revision": current_model_catalog_revision(),
+        "evidence_schema_revision": EVIDENCE_SCHEMA_REVISION,
         "idempotency_fingerprint": "test-fingerprint",
         "resource_identity": new_resource_identity(),
         "pinned_models": [
             PinnedModelProfile(
                 role=role,
-                fingerprint=model_invocation_fingerprint(config.models.chat.resolve(role)),
+                fingerprint=model_invocation_fingerprint(bindings.options(role)),
                 profile=ModelProfile(context_window_tokens=200_000, max_output_tokens=32_000),
-                reasoning_settings=model_reasoning_settings(config.models.chat.resolve(role)),
+                reasoning_settings=model_reasoning_settings(bindings.options(role)),
             ).as_json()
             for role in CHAT_MODEL_SELECTORS
         ],
+        "fast_run_plan": fast_run_plan().canonical_payload(),
         **overrides,
     }
     return {"run_kind": run_kind, "prepared_input": prepared}
 
 
-def _retrieval_requirement(
-    config: DlightragConfig, *, with_images: bool = False, **overrides: Any
-) -> dict[str, Any]:
+def _retrieval_requirement(*, with_images: bool = False, **overrides: Any) -> dict[str, Any]:
+    bindings = StaticBindings()
     roles = ("extract", "vlm") if with_images else ("extract",)
     prepared = {
         "query": "why",
@@ -484,12 +530,11 @@ def _retrieval_requirement(
             [{"type": "image_url", "image_url": {"url": "data:x"}}] if with_images else []
         ),
         "context_policy_revision": CONTEXT_POLICY_REVISION,
-        "model_catalog_revision": current_model_catalog_revision(),
         "idempotency_fingerprint": "test-fingerprint",
         "pinned_models": [
             PinnedRetrievalModel(
                 role=role,
-                fingerprint=model_invocation_fingerprint(model_settings_for_role(config, role)),
+                fingerprint=model_invocation_fingerprint(bindings.options(role)),
                 profile=ModelProfile(context_window_tokens=200_000),
             ).as_json()
             for role in roles
@@ -497,35 +542,6 @@ def _retrieval_requirement(
         **overrides,
     }
     return {"run_kind": "retrieval", "prepared_input": prepared}
-
-
-def test_memory_dense_leg_reuses_root_embedding_settings(
-    test_config: DlightragConfig, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    captured: dict[str, Any] = {}
-    expected = object()
-
-    def create(settings: Any, *, scheduler: Any, telemetry: Any) -> object:
-        captured.update(settings=settings, scheduler=scheduler, telemetry=telemetry)
-        return expected
-
-    monkeypatch.setattr("dlightrag.engine.ai.embedding.create_embedding_model", create)
-    scheduler = object()
-    telemetry = object()
-
-    assert (
-        _memory_embedder(
-            test_config,
-            scheduler=cast(Any, scheduler),
-            telemetry=cast(Any, telemetry),
-        )
-        is expected
-    )
-    assert captured == {
-        "settings": test_config.models.embedding,
-        "scheduler": scheduler,
-        "telemetry": telemetry,
-    }
 
 
 async def test_application_exposes_only_typed_services_and_closes_in_dependency_order(
@@ -537,14 +553,12 @@ async def test_application_exposes_only_typed_services_and_closes_in_dependency_
     await application.astart()
 
     assert parts.recorder.started() == [
-        "capabilities:resolve_profiles",
         "run_store:initialize:False",
         "web_store:initialize:False",
         "memory_store:initialize",
+        "memory_store:restate_fingerprints",
         "run_store:iter_active_run_requirements",
         "corpora:initialize",
-        "retrieval:planner_for",
-        "capabilities:probe_rerank",
         f"pool:acquire:{normalize_workspace(test_config.deployment.workspace)}",
         "corpora:start_promotion_worker",
         "listener:start",
@@ -561,6 +575,39 @@ async def test_application_exposes_only_typed_services_and_closes_in_dependency_
     await application.aclose()
 
     assert parts.recorder.closed() == _CLOSE_ORDER
+    assert application.health.is_closed is True
+
+
+async def test_a_writer_holds_the_vector_rebuild_lock_from_before_any_store_opens_to_after_all_close(
+    test_config: DlightragConfig,
+) -> None:
+    parts = _Parts()
+    parts.writer_lock = _WriterLock(parts.recorder)
+    application = parts.application(test_config)
+
+    await application.astart()
+    await application.aclose()
+
+    assert parts.recorder.events[0] == "writer_lock:start"
+    assert parts.recorder.events[-1] == "close:writer_lock"
+    assert parts.recorder.closed()[:-1] == _CLOSE_ORDER
+
+
+async def test_a_writer_whose_lock_is_held_by_a_rebuild_does_not_start(
+    test_config: DlightragConfig,
+) -> None:
+    parts = _Parts()
+    parts.writer_lock = _WriterLock(parts.recorder)
+    parts.writer_lock.start_error = ApplicationUnavailableError("a rebuild holds the lock")
+    application = parts.application(test_config)
+
+    with pytest.raises(ApplicationUnavailableError, match="a rebuild holds the lock"):
+        await application.astart()
+
+    # Nothing else began, what was composed is closed, and the lock's own close runs last.
+    assert parts.recorder.started() == ["writer_lock:start"]
+    assert parts.recorder.events[-1] == "close:writer_lock"
+    assert application.health.is_ready is False
     assert application.health.is_closed is True
 
 
@@ -764,11 +811,11 @@ async def test_the_schedule_look_never_starts_where_a_fire_could_not_become_a_tu
         await application.aclose()
 
 
-async def test_agent_account_maintenance_runs_from_the_stores_start_to_the_applications_close(
+async def test_key_ring_maintenance_runs_from_the_stores_start_to_the_applications_close(
     test_config: DlightragConfig,
 ) -> None:
     parts = _Parts()
-    parts.agent_account_maintenance = _Maintenance(parts.recorder)
+    parts.key_ring_maintenance = _Maintenance(parts.recorder)
     application = parts.application(test_config)
 
     await application.astart()
@@ -776,14 +823,143 @@ async def test_agent_account_maintenance_runs_from_the_stores_start_to_the_appli
     # It needs the table the run stores create, and runs before anything starts claiming Runs.
     started = parts.recorder.started()
     assert (
-        started.index("agent_account_maintenance:start")
-        == started.index("memory_store:initialize") + 1
+        started.index("key_ring_maintenance:start")
+        == started.index("memory_store:restate_fingerprints") + 1
     )
-    assert started.index("agent_account_maintenance:start") < started.index("coordinator:start")
+    assert started.index("key_ring_maintenance:start") < started.index("coordinator:start")
 
     await application.aclose()
 
-    assert parts.recorder.closed()[0] == "close:agent_account_maintenance"
+    assert parts.recorder.closed()[0] == "close:key_ring_maintenance"
+
+
+async def test_model_connections_start_before_anything_calls_a_model_and_before_the_key_ring_upkeep(
+    test_config: DlightragConfig,
+) -> None:
+    parts = _Parts()
+    parts.model_connections = _ModelConnections(parts.recorder)
+    parts.key_ring_maintenance = _Maintenance(parts.recorder)
+    application = parts.application(test_config)
+
+    await application.astart()
+
+    # The registry reads them, and the upkeep re-seals their envelopes only once they exist.
+    started = parts.recorder.started()
+    assert started.index("model_connections:start:False") < started.index("memory_store:initialize")
+    assert started.index("model_connections:start:False") < started.index(
+        "key_ring_maintenance:start"
+    )
+    await application.aclose()
+
+
+async def test_the_model_bindings_registry_starts_after_the_connections_it_reads_and_before_what_calls_a_model(
+    test_config: DlightragConfig,
+) -> None:
+    parts = _Parts()
+    parts.model_connections = _ModelConnections(parts.recorder)
+    parts.model_bindings_registry = _ModelBindingsRegistry(parts.recorder)
+    application = parts.application(test_config)
+
+    await application.astart()
+
+    started = parts.recorder.started()
+    registry = started.index("model_bindings_registry:start:False")
+    assert started.index("model_connections:start:False") < registry
+    # Memory's schema and the corpora need the embedding or a chat model.
+    for consumer in (
+        "memory_store:initialize",
+        "corpora:initialize",
+    ):
+        assert registry < started.index(consumer)
+    await application.aclose()
+    assert "close:model_bindings_registry" in parts.recorder.closed()
+
+
+async def test_the_first_start_seed_is_applied_once_the_registry_is_up_and_before_what_calls_a_model(
+    test_config: DlightragConfig,
+) -> None:
+    parts = _Parts()
+    parts.model_bindings_registry = _ModelBindingsRegistry(parts.recorder)
+    parts.model_seed = _ModelSeed(parts.recorder, (SeedFailure("chat", "live_check"),))
+    application = parts.application(test_config)
+
+    await application.astart()
+
+    started = parts.recorder.started()
+    seed = started.index("model_seed:apply")
+    assert started.index("model_bindings_registry:start:False") < seed
+    for consumer in (
+        "memory_store:initialize",
+        "corpora:initialize",
+    ):
+        assert seed < started.index(consumer)
+    assert parts.health.models == {
+        "state": "seed_failed",
+        "failures": [{"where": "chat", "step": "live_check"}],
+        "failure_count": 1,
+    }
+    await application.aclose()
+
+
+async def test_a_process_part_runs_from_startup_and_ends_around_the_runs_it_serves(
+    test_config: DlightragConfig,
+) -> None:
+    parts = _Parts()
+    part = _ProcessPart(parts.recorder)
+    parts.process_parts = (part,)
+    application = parts.application(test_config)
+
+    await application.astart()
+
+    started = parts.recorder.started()
+    assert started.count("process_part:start") == 1
+    assert started.index("process_part:start") < started.index("coordinator:start")
+    assert part.host is not None and part.host.web_enabled is True
+
+    await application.aclose()
+
+    closed = parts.recorder.closed()
+    # Its background work stops before the Run coordinator does, and what a Run still draining may
+    # ask for is let go once the coordinator and Agent execution have closed.
+    assert closed.index("close:process_part:stop") < closed.index("close:coordinator")
+    assert closed.index("close:agent_execution") < closed.index("close:process_part:close")
+    assert closed.index("close:coordinator") < closed.index("close:process_part:close")
+
+
+async def test_a_process_part_is_told_whether_this_process_serves_the_web_and_is_still_ended(
+    test_config: DlightragConfig,
+) -> None:
+    "Whether a part runs its work is its own decision: the host says what this process serves."
+    parts = _Parts()
+    part = _ProcessPart(parts.recorder)
+    parts.process_parts = (part,)
+    application = parts.application(test_config, web_enabled=False)
+
+    await application.astart()
+    await application.aclose()
+
+    assert part.host is not None and part.host.web_enabled is False
+    assert {"close:process_part:stop", "close:process_part:close"} <= set(parts.recorder.closed())
+
+
+async def test_process_parts_start_in_registry_order_and_end_in_reverse(
+    test_config: DlightragConfig,
+) -> None:
+    parts = _Parts()
+    parts.process_parts = (
+        _ProcessPart(parts.recorder, "first"),
+        _ProcessPart(parts.recorder, "second"),
+    )
+    application = parts.application(test_config)
+
+    await application.astart()
+    await application.aclose()
+
+    started = parts.recorder.started()
+    assert started.index("first:start") < started.index("second:start")
+    closed = parts.recorder.closed()
+    assert closed.index("close:second:stop") < closed.index("close:first:stop")
+    assert closed.index("close:second:close") < closed.index("close:first:close")
 
 
 async def test_the_session_memory_sweep_starts_last_and_stops_before_the_runs_do(
@@ -845,34 +1021,6 @@ async def test_close_stops_live_run_producer_before_execution_adapter(
     )
 
 
-async def test_search_toolchain_is_preflighted_before_readiness(
-    test_config: DlightragConfig,
-) -> None:
-    parts = _Parts()
-    parts.search_toolchain = _SearchToolchain(parts.recorder)
-    application = parts.application(test_config)
-
-    await application.astart()
-
-    assert parts.recorder.started()[0] == "search_toolchain:ensure"
-    assert application.health.search_toolchain["fd"]["version"] == "10.5.0"
-    await application.aclose()
-
-
-async def test_search_toolchain_preflight_failure_closes_startup(
-    test_config: DlightragConfig,
-) -> None:
-    parts = _Parts()
-    parts.search_toolchain = _SearchToolchain(parts.recorder)
-    parts.search_toolchain.error = RuntimeError("fd unavailable")
-    application = parts.application(test_config)
-
-    with pytest.raises(RuntimeError, match="fd unavailable"):
-        await application.astart()
-
-    assert application.health.is_closed is True
-
-
 async def test_a_reader_validates_the_durable_schema_it_does_not_own(
     test_config: DlightragConfig,
 ) -> None:
@@ -884,6 +1032,10 @@ async def test_a_reader_validates_the_durable_schema_it_does_not_own(
     started = parts.recorder.started()
     assert "run_store:initialize:True" in started
     assert "web_store:initialize:True" in started
+    # A reader only follows the schema a writer set up, and restates nothing in it.
+    assert "memory_store:verify" in started
+    assert "memory_store:initialize" not in started
+    assert "memory_store:restate_fingerprints" not in started
 
 
 async def test_a_non_web_process_does_not_start_conversation_retention(
@@ -945,6 +1097,7 @@ async def test_cancelling_startup_closes_every_initialized_collaborator(
     test_config: DlightragConfig,
 ) -> None:
     parts = _Parts()
+    parts.model_bindings_registry = _ModelBindingsRegistry(parts.recorder, head=StaticBindings())
     application = parts.application(test_config)
     warm_started = asyncio.Event()
     chat_probe_cancelled = asyncio.Event()
@@ -953,7 +1106,7 @@ async def test_cancelling_startup_closes_every_initialized_collaborator(
         warm_started.set()
         await asyncio.Event().wait()
 
-    async def pending_chat_probe() -> None:
+    async def pending_chat_probe(_bindings: object) -> None:
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
@@ -970,7 +1123,14 @@ async def test_cancelling_startup_closes_every_initialized_collaborator(
         await startup
 
     assert chat_probe_cancelled.is_set()
-    assert parts.recorder.closed() == _CLOSE_ORDER
+    # The registry closes where the Application closes it: after the Retrieval service and before
+    # the models whose Runs resolve through it.
+    models_at = _CLOSE_ORDER.index("close:models")
+    assert parts.recorder.closed() == [
+        *_CLOSE_ORDER[:models_at],
+        "close:model_bindings_registry",
+        *_CLOSE_ORDER[models_at:],
+    ]
     assert application.health.is_closed is True
 
 
@@ -979,9 +1139,9 @@ async def test_active_runs_pinned_to_this_deployment_start_normally(
 ) -> None:
     parts = _Parts()
     parts.run_store.requirements = (
-        _requirement(test_config),
-        _retrieval_requirement(test_config),
-        _retrieval_requirement(test_config, with_images=True),
+        _requirement(),
+        _retrieval_requirement(),
+        _retrieval_requirement(with_images=True),
     )
     application = parts.application(test_config)
 
@@ -996,7 +1156,6 @@ async def test_irrelevant_retrieval_capability_drift_does_not_block_startup(
     parts = _Parts()
     parts.run_store.requirements = (
         _retrieval_requirement(
-            test_config,
             capability_facts={"rerank_supports_vision": "obsolete-probe-value"},
         ),
     )
@@ -1010,7 +1169,12 @@ async def test_irrelevant_retrieval_capability_drift_does_not_block_startup(
     ("override", "detail"),
     [
         pytest.param({"context_policy_revision": "stale"}, "context policy", id="policy"),
-        pytest.param({"model_catalog_revision": "stale"}, "model catalog", id="model-catalog"),
+        pytest.param({"evidence_schema_revision": "stale"}, "Evidence in another", id="evidence"),
+        pytest.param({"evidence_schema_revision": None}, "durable input schema", id="no-evidence"),
+        pytest.param({"fast_run_plan": None}, "pinned a plan", id="no-plan"),
+        pytest.param(
+            {"fast_run_plan": {"schema_version": 2}}, "durable input schema", id="old-plan"
+        ),
         pytest.param({"pinned_models": "not-an-array"}, "durable input schema", id="schema"),
         pytest.param({"pinned_models": []}, "durable input schema", id="roles"),
         # A Run mints its handles from its own identity; without it a resume could
@@ -1026,7 +1190,7 @@ async def test_an_injected_answer_validation_failure_closes_startup(
     test_config: DlightragConfig, override: dict[str, Any], detail: str
 ) -> None:
     parts = _Parts()
-    parts.run_store.requirements = (_requirement(test_config, **override),)
+    parts.run_store.requirements = (_requirement(**override),)
     application = parts.application(test_config)
 
     with pytest.raises(IncompatibleActiveRunError, match=detail):
@@ -1039,7 +1203,6 @@ async def test_an_injected_answer_validation_failure_closes_startup(
     ("override", "detail"),
     [
         pytest.param({"context_policy_revision": "stale"}, "context policy", id="policy"),
-        pytest.param({"model_catalog_revision": "stale"}, "model catalog", id="model-catalog"),
         pytest.param({"pinned_models": "not-an-array"}, "durable input schema", id="schema"),
         pytest.param({"pinned_models": []}, "durable input schema", id="roles"),
     ],
@@ -1048,42 +1211,12 @@ async def test_an_incompatible_active_retrieval_fails_startup(
     test_config: DlightragConfig, override: dict[str, Any], detail: str
 ) -> None:
     parts = _Parts()
-    parts.run_store.requirements = (_retrieval_requirement(test_config, **override),)
+    parts.run_store.requirements = (_retrieval_requirement(**override),)
 
     with pytest.raises(IncompatibleActiveRunError, match=detail):
         await parts.application(test_config).astart()
 
     assert parts.recorder.closed() == _CLOSE_ORDER
-
-
-async def test_an_active_retrieval_on_another_model_endpoint_fails_startup(
-    test_config: DlightragConfig,
-) -> None:
-    requirement = _retrieval_requirement(test_config)
-    prepared = requirement["prepared_input"]
-    foreign = dict(prepared["pinned_models"][0])
-    foreign["fingerprint"] = {**foreign["fingerprint"], "model": "some-other-model"}
-    prepared["pinned_models"] = [foreign]
-    parts = _Parts()
-    parts.run_store.requirements = (requirement,)
-
-    with pytest.raises(IncompatibleActiveRunError, match="another model invocation"):
-        await parts.application(test_config).astart()
-
-
-async def test_an_injected_answer_endpoint_validation_failure_closes_startup(
-    test_config: DlightragConfig,
-) -> None:
-    requirement = _requirement(test_config)
-    prepared = requirement["prepared_input"]
-    foreign = dict(prepared["pinned_models"][0])
-    foreign["fingerprint"] = {**foreign["fingerprint"], "model": "some-other-model"}
-    prepared["pinned_models"] = [foreign, *prepared["pinned_models"][1:]]
-    parts = _Parts()
-    parts.run_store.requirements = (requirement,)
-
-    with pytest.raises(IncompatibleActiveRunError, match="another model invocation"):
-        await parts.application(test_config).astart()
 
 
 async def test_a_failed_default_workspace_degrades_instead_of_closing(
@@ -1145,44 +1278,41 @@ async def test_a_default_workspace_that_fails_for_good_closes_startup(
 
 
 @pytest.mark.parametrize("warm_up", ["settles", "fails"])
-async def test_the_chat_probes_run_beside_the_default_workspace_warm_up(
+async def test_the_head_probes_run_beside_the_default_workspace_warm_up(
     test_config: DlightragConfig, warm_up: str
 ) -> None:
-    """A workspace is built with the rerank verdict while the chat probes are still
-    running, startup waits for them, and a failed warm-up leaves none running."""
+    """The head's chat and rerank probes are still running while the workspace warms up, startup
+    waits for them, and a failed warm-up leaves none running."""
     parts = _Parts()
-    rerank_probed = False
-    chat_probe = "idle"
-    chat_started = asyncio.Event()
-    chat_released = asyncio.Event()
-    seen: dict[str, object] = {}
+    states = {"chat": "idle", "rerank": "idle"}
+    started = {name: asyncio.Event() for name in states}
+    released = asyncio.Event()
+    seen: dict[str, str] = {}
 
-    async def probe_rerank() -> None:
-        nonlocal rerank_probed
-        await asyncio.sleep(0)
-        rerank_probed = True
+    def probe(name: str) -> Callable[[object], Awaitable[None]]:
+        async def run(_bindings: object) -> None:
+            states[name] = "running"
+            started[name].set()
+            try:
+                await released.wait()
+            except asyncio.CancelledError:
+                states[name] = "cancelled"
+                raise
+            states[name] = "finished"
 
-    async def probe_chat() -> None:
-        nonlocal chat_probe
-        chat_probe = "running"
-        chat_started.set()
-        try:
-            await chat_released.wait()
-        except asyncio.CancelledError:
-            chat_probe = "cancelled"
-            raise
-        chat_probe = "finished"
+        return run
 
     async def acquire(_workspace: str) -> object:
-        await chat_started.wait()
-        seen.update(rerank_probed=rerank_probed, chat_probe=chat_probe)
+        await asyncio.gather(*(event.wait() for event in started.values()))
+        seen.update(states)
         if warm_up == "fails":
             raise CorpusSchemaError("workspace schema missing")
-        chat_released.set()
+        released.set()
         return object()
 
-    parts.capabilities.probe_rerank = probe_rerank  # type: ignore[method-assign]
-    parts.capabilities.probe_chat = probe_chat  # type: ignore[method-assign]
+    parts.capabilities.probe_rerank = probe("rerank")  # type: ignore[method-assign]
+    parts.capabilities.probe_chat = probe("chat")  # type: ignore[method-assign]
+    parts.model_bindings_registry = _ModelBindingsRegistry(parts.recorder, head=StaticBindings())
     parts.pool.acquire = acquire  # type: ignore[method-assign]
     application = parts.application(test_config)
     tasks_before = asyncio.all_tasks()
@@ -1194,12 +1324,12 @@ async def test_the_chat_probes_run_beside_the_default_workspace_warm_up(
         else:
             await application.astart()
 
-    assert seen == {"rerank_probed": True, "chat_probe": "running"}
+    assert seen == {"chat": "running", "rerank": "running"}
     if warm_up == "fails":
-        assert chat_probe == "cancelled"
+        assert set(states.values()) == {"cancelled"}
         assert asyncio.all_tasks() <= tasks_before
     else:
-        assert chat_probe == "finished"
+        assert set(states.values()) == {"finished"}
         assert application.health.components["providers"]["status"] == "healthy"
         await application.aclose()
 
@@ -1210,10 +1340,11 @@ async def test_a_failed_capability_probe_degrades_providers_without_failing_star
 ) -> None:
     parts = _Parts()
 
-    async def failed() -> None:
+    async def failed(*_bindings: object) -> None:
         raise RuntimeError("probe failed")
 
     setattr(parts.capabilities, failing_probe, failed)
+    parts.model_bindings_registry = _ModelBindingsRegistry(parts.recorder, head=StaticBindings())
     application = parts.application(test_config)
 
     await application.astart()
@@ -1423,3 +1554,41 @@ async def test_close_defers_cancellation_until_every_collaborator_is_closed(
         await application.aclose()
 
     assert parts.recorder.closed() == _CLOSE_ORDER
+
+
+async def test_a_default_workspace_the_embedding_cannot_serve_degrades_and_names_the_rebuild(
+    test_config: DlightragConfig, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The process is up without the workspace, so Settings can show /health's
+    ``embedding_mismatch`` and the rebuild hint; it does not exit."""
+    from lightrag.exceptions import EmbeddingBaselineMismatchError
+
+    from dlightrag._compose import _workspace_build_failure
+
+    parts = _Parts()
+    mismatch = EmbeddingBaselineMismatchError(
+        workspace="default",
+        mismatches=[
+            {
+                "target": "chunks",
+                "recorded_model": "old",
+                "recorded_dim": 8,
+                "expected_model": "new",
+                "expected_dim": 8,
+            }
+        ],
+    )
+    parts.pool.acquire_error = _workspace_build_failure(
+        mismatch, workspace_id="default", health=parts.health
+    )
+    application = parts.application(test_config)
+
+    with caplog.at_level("ERROR"):
+        await application.astart()
+
+    assert application.health.is_closed is False
+    assert application.health.warnings == ("Corpus storage unavailable",)
+    assert "dlightrag-rebuild-vdb" in caplog.text
+    assert "coordinator:start" in parts.recorder.started()
+    parts.health.set_model_bindings_head("ready", "sha256:abc")
+    assert parts.health.models["state"] == "embedding_mismatch"

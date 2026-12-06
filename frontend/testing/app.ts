@@ -7,7 +7,7 @@ import {DEFAULT_CHANGES} from './workspaces.ts';
 
 /** The bootstrap payload as the wire carries it. */
 export const bootstrap = {
-  contract_version: 6,
+  contract_version: 7,
   workspaces: [
     {workspace: 'default', display_name: 'Default', embedding_model: 'embed-test', changes: [...DEFAULT_CHANGES]},
   ],
@@ -28,6 +28,7 @@ export const bootstrap = {
   active_html_preview_enabled: true,
   agent_effort: {levels: ['low', 'high', 'max'], default: 'high'},
   answer_feedback_enabled: true,
+  can_manage_models: true,
 } as const;
 
 /** The page's reads at start: the bootstrap, and a conversation list holding `conversations`. */

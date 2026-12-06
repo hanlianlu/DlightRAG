@@ -16,9 +16,32 @@ import httpx2
 import pytest
 from pydantic import BaseModel
 
+from dlightrag.agent_modules.artifacts.tools import attach_artifact_tool
+from dlightrag.agent_modules.connections.module import ConnectionsModule, ConnectionsResolved
+from dlightrag.application.answer.research.context import ContextAssembler
 from dlightrag.engine.agent.environment.access import AccessScheduler
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
+from dlightrag.engine.agent.run.attachment_replay import (
+    admit_durable_attachment_messages,
+    hydrate_attachment_messages,
+)
+from dlightrag.engine.agent.run.contract import RunFacts
+from dlightrag.engine.agent.run.effects import (
+    FetchedResourceBuffer,
+    ResearchRuntimeEffects,
+    _build_effect_host_update,
+    provider_attempt_detail,
+)
+from dlightrag.engine.agent.run.execution.operations import (
+    RunRuntimeControls,
+    run_tool_event_sink,
+)
+from dlightrag.engine.agent.run.images import RunImageBudget
+from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
+from dlightrag.engine.agent.run.published_artifacts import PublicationLimits
+from dlightrag.engine.agent.run.resources.models import ResourceManifestEntry
+from dlightrag.engine.agent.run.resources.registry import (
+    FetchedResourceBytes,
+    ResourceEffectOwner,
 )
 from dlightrag.engine.agent.session.effects import EffectIntent
 from dlightrag.engine.agent.session.entries import (
@@ -34,7 +57,11 @@ from dlightrag.engine.agent.session.ids import (
     OperationId,
     SessionId,
 )
-from dlightrag.engine.agent.session.operation import OperationCompleted, ToolBatchItem
+from dlightrag.engine.agent.session.operation import (
+    OperationCompleted,
+    OperationFailed,
+    ToolBatchItem,
+)
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.session.registers import RequestSnapshot
 from dlightrag.engine.agent.session.repository import AgentSessionSnapshot
@@ -56,39 +83,22 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolRuntime,
     already_in_source_order,
 )
+from dlightrag.engine.ai.bindings import MODEL_CONNECTION_REVOKED, ConnectionRevokedError
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
 from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.ai.tokens import estimate_tokens
-from dlightrag.engine.answer.evidence import EvidenceLedger
-from dlightrag.engine.answer.images import AnswerImageBudget
-from dlightrag.engine.answer.orchestration.orchestrator import (
-    AnswerOrchestrator,
-    _admit_durable_attachment_messages,
-    _hydrate_attachment_messages,
-)
-from dlightrag.engine.answer.publication import PublicationLimits
-from dlightrag.engine.answer.research.runtime import (
-    AnswerRuntimeControls,
-    FetchedResourceBuffer,
-    ResearchRuntimeEffects,
-    _answer_runtime_event_sink,
-    _build_effect_host_update,
-    provider_attempt_detail,
-)
-from dlightrag.engine.answer.resources.models import ResourceManifestEntry
-from dlightrag.engine.answer.resources.registry import (
-    FetchedResourceBytes,
-    ResourceEffectOwner,
-)
-from dlightrag.engine.answer.tools.artifacts import attach_artifact_tool
+from dlightrag.engine.dependencies import TransientDependencyError
+from dlightrag.engine.evidence.ledger import EvidenceLedger
 from dlightrag.engine.rag.retrieval.results import (
     RetrievalResult,
 )
 from dlightrag.engine.runtime.coordinator import RunCancellationObserved
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
+from tests.support.evidence import add_rows
 from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
+from tests.support.modules import PORTLESS_MODULES, RESEARCH_ACCEPTED, corpus_hosts
 from tests.unit.conftest import OtlpExport, answer_model_profile
 
 
@@ -641,8 +651,8 @@ async def test_a_steer_after_a_streamed_completion_replaces_the_draft_it_continu
         tools=(),
         fencing_epoch=1,
         holder="run",
-        event_sink=_answer_runtime_event_sink(cast(Any, session)),
-        controls=AnswerRuntimeControls(reader=read_controls, acknowledge=acknowledge, run_id="run"),
+        event_sink=run_tool_event_sink(cast(Any, session)),
+        controls=RunRuntimeControls(reader=read_controls, acknowledge=acknowledge, run_id="run"),
     )
     session_id = SessionId.new()
     accepted = await runtime.accept(
@@ -1045,7 +1055,7 @@ async def test_answer_event_sink_publishes_tool_identity_outcome_and_elapsed() -
         async def emit_tool_event(self, kind: str, payload: object) -> None:
             recorded.append((kind, dict(cast(Any, payload))))
 
-    sink = _answer_runtime_event_sink(cast(Any, _Recorder()))
+    sink = run_tool_event_sink(cast(Any, _Recorder()))
     settlement = {
         "entry_id": "entry-1",
         "tool_name": "mcp_connection_hash",
@@ -1089,7 +1099,7 @@ async def test_a_cut_settlement_reaches_the_durable_tool_end_and_an_uncut_one_do
         async def emit_tool_event(self, kind: str, payload: object) -> None:
             recorded.append((kind, dict(cast(Any, payload))))
 
-    sink = _answer_runtime_event_sink(cast(Any, _Recorder()))
+    sink = run_tool_event_sink(cast(Any, _Recorder()))
     for call_id, extra in (("cut", {"observed_truncated": True}), ("whole", {})):
         await sink(
             AgentSessionEvent(
@@ -1214,7 +1224,7 @@ async def test_a_tools_read_fact_reaches_the_durable_progress_event_and_nothing_
         async def emit_tool_event(self, kind: str, payload: object) -> None:
             recorded.append((kind, dict(cast(Any, payload))))
 
-    sink = _answer_runtime_event_sink(cast(Any, _Recorder()))
+    sink = run_tool_event_sink(cast(Any, _Recorder()))
     for event in emitted:
         await sink(event)
 
@@ -1246,14 +1256,14 @@ async def test_research_host_uses_runtime_instead_of_a_second_answer_interpreter
         raise AssertionError("provider did not request a Tool")
 
     profile = answer_model_profile()
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(Any, SimpleNamespace()),  # Fast-only collaborator is unused.
-        retrieve_knowledge_base=retrieve,
+    orchestrator = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(retrieve),
+        context_factory=ContextAssembler,
         model_func=model,
         model_profile=profile,
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="research",
-        search_toolchain=SearchToolchain(),
     )
     prepared = orchestrator.prepare_run("question")
     plan = AgentRunPlan.from_tools(
@@ -1374,7 +1384,7 @@ def test_recovery_fails_honestly_on_excess_visual_evidence() -> None:
             ],
         }
     ]
-    budget = AnswerImageBudget(
+    budget = RunImageBudget(
         max_images=1,
         max_total_bytes=len(image),
         max_bytes_per_image=len(image),
@@ -1386,10 +1396,10 @@ def test_recovery_fails_honestly_on_excess_visual_evidence() -> None:
     )
     snapshots = {"first": image, "second": image}
 
-    from dlightrag.engine.answer.errors import AnswerInputOverflowError
+    from dlightrag.engine.agent.run.errors import RunInputOverflowError
 
-    with pytest.raises(AnswerInputOverflowError, match="image budget"):
-        _admit_durable_attachment_messages(messages, snapshots, budget)
+    with pytest.raises(RunInputOverflowError, match="image budget"):
+        admit_durable_attachment_messages(messages, snapshots, budget)
     assert budget.count == 1
     assert budget.used_bytes == len(image)
 
@@ -1411,7 +1421,7 @@ def test_durable_tool_attachment_is_hydrated_for_provider_projection() -> None:
         }
     ]
 
-    _hydrate_attachment_messages(messages, {"res-image": b"image-bytes"})
+    hydrate_attachment_messages(messages, {"res-image": b"image-bytes"})
 
     assert messages[0]["attachments"][0]["data_url"] == ("data:image/png;base64,aW1hZ2UtYnl0ZXM=")
 
@@ -1460,15 +1470,15 @@ async def test_research_runtime_effects_convert_one_resource_tool_to_host_delta(
         )
 
     profile = answer_model_profile()
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(Any, SimpleNamespace()),
-        retrieve_knowledge_base=retrieve,
+    orchestrator = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(retrieve),
+        context_factory=ContextAssembler,
         model_func=model,
         model_profile=profile,
         telemetry=NOOP_TELEMETRY,
         resource_reader=read_resource,
-        resolved_mode="research",
-        search_toolchain=SearchToolchain(),
     )
     prepared = orchestrator.prepare_run("read the attachment")
     plan = AgentRunPlan.from_tools(
@@ -1572,15 +1582,15 @@ async def test_research_reads_run_at_once_yet_cite_and_settle_in_source_order() 
         )
 
     profile = answer_model_profile()
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(Any, SimpleNamespace()),
-        retrieve_knowledge_base=retrieve,
+    orchestrator = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(retrieve),
+        context_factory=ContextAssembler,
         model_func=model,
         model_profile=profile,
         telemetry=NOOP_TELEMETRY,
         resource_reader=read_resource,
-        resolved_mode="research",
-        search_toolchain=SearchToolchain(),
     )
     prepared = orchestrator.prepare_run("read both attachments")
     plan = AgentRunPlan.from_tools(
@@ -1690,15 +1700,15 @@ async def test_provider_overflow_compacts_shrinks_and_retries_through_host_effec
 
     profile = answer_model_profile()
     question = "Large question " + "x" * 40_000
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(Any, SimpleNamespace()),
-        retrieve_knowledge_base=retrieve,
+    orchestrator = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(retrieve),
+        context_factory=ContextAssembler,
         model_func=model,
         stream_model_func=stream_model,
         model_profile=profile,
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="research",
-        search_toolchain=SearchToolchain(),
     )
     prepared = orchestrator.prepare_run(question)
     plan = replace(
@@ -1789,10 +1799,10 @@ async def test_attached_resources_pin_their_earlier_handles_for_recovery() -> No
     """
     import hashlib
 
+    from dlightrag.engine.agent.run.resource_settlement import attached_resource_update
     from dlightrag.engine.agent.tools.contracts import (
         ResourceAttachmentBytes,
     )
-    from dlightrag.engine.answer.resource_settlement import attached_resource_update
 
     content = b"%PDF-1.7 adopted"
     fetched = attached_resource_update(
@@ -1862,15 +1872,15 @@ async def test_each_research_request_extends_the_previous_transcript_prefix() ->
         )
 
     profile = answer_model_profile()
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(Any, SimpleNamespace()),
-        retrieve_knowledge_base=retrieve,
+    orchestrator = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(retrieve),
+        context_factory=ContextAssembler,
         model_func=model,
         stream_model_func=cast(Any, None),
         model_profile=profile,
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="research",
-        search_toolchain=SearchToolchain(),
     )
     prepared = orchestrator.prepare_run("What changed?")
     plan = AgentRunPlan.from_tools(
@@ -1957,6 +1967,8 @@ async def _drive_research_run(
     query_images: list[dict[str, Any]] | None = None,
     injected_tools: tuple[AgentTool, ...] = (),
     memory_text: str = "",
+    retrieve: Any = _one_fact,
+    ends: type = OperationCompleted,
 ) -> Any:
     """Drive one Research Run over a shared Session the way the executor does.
 
@@ -1965,17 +1977,19 @@ async def _drive_research_run(
     into its result.
     """
     profile = answer_model_profile()
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(Any, SimpleNamespace()),
-        retrieve_knowledge_base=_one_fact,
+    orchestrator = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(retrieve),
+        context_factory=ContextAssembler,
         model_func=model,
         stream_model_func=cast(Any, None),
-        injected_tools=list(injected_tools),
+        facts=RunFacts(
+            resolved={ConnectionsModule.key: ConnectionsResolved(tools=tuple(injected_tools))}
+        ),
         model_profile=profile,
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="research",
         resource_manifest=resource_manifest,
-        search_toolchain=SearchToolchain(),
     )
     orchestrator.bind_recall(memory_text)
     prepared = orchestrator.prepare_run(question, query_images=query_images)
@@ -2012,7 +2026,9 @@ async def _drive_research_run(
         plan=plan,
     )
     final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
-    assert isinstance(final.state, OperationCompleted)
+    assert isinstance(final.state, ends)
+    if ends is not OperationCompleted:
+        return final.state
     orchestrator.restore_runtime_snapshot(prepared, final.context.snapshot)
     return prepared
 
@@ -2112,6 +2128,60 @@ class _ChatEndpoint:
                 ],
             },
         )
+
+
+@pytest.mark.asyncio
+async def test_a_revoked_connection_in_a_knowledge_base_search_ends_the_run_with_its_kind() -> None:
+    async def revoked(_query: str) -> RetrievalResult:
+        raise ConnectionRevokedError("model_connection_revoked: Connection c1 was revoked")
+
+    repository = MemoryAgentSessionRepository[EffectHostUpdate]()
+    requests: list[list[dict[str, Any]]] = []
+
+    failed = await _drive_research_run(
+        repository,
+        SessionId.new(),
+        "What changed?",
+        model=_search_first(requests),
+        retrieve=revoked,
+        ends=OperationFailed,
+    )
+
+    assert failed.kind == MODEL_CONNECTION_REVOKED
+    assert len(requests) == 1, "the model is not asked again, nor told its search failed"
+
+
+@pytest.mark.asyncio
+async def test_an_outage_in_a_knowledge_base_search_defers_the_run_and_a_plain_failure_does_not() -> (
+    None
+):
+    async def outage(_query: str) -> RetrievalResult:
+        raise TransientDependencyError("providers", "the key ring is unavailable")
+
+    async def broken(_query: str) -> RetrievalResult:
+        raise ValueError("a corrupt index")
+
+    requests: list[list[dict[str, Any]]] = []
+    with pytest.raises(TransientDependencyError):
+        await _drive_research_run(
+            MemoryAgentSessionRepository[EffectHostUpdate](),
+            SessionId.new(),
+            "What changed?",
+            model=_search_first(requests),
+            retrieve=outage,
+        )
+    assert len(requests) == 1
+
+    # Any other failure is still the model's to read: the tool failed, and the Run goes on.
+    answered: list[list[dict[str, Any]]] = []
+    await _drive_research_run(
+        MemoryAgentSessionRepository[EffectHostUpdate](),
+        SessionId.new(),
+        "What changed?",
+        model=_search_first(answered),
+        retrieve=broken,
+    )
+    assert len(answered) == 2
 
 
 @pytest.mark.asyncio
@@ -2254,15 +2324,15 @@ async def test_a_compaction_that_covers_the_question_restates_it_after_the_summa
         return stream()
 
     profile = answer_model_profile()
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(Any, SimpleNamespace()),
-        retrieve_knowledge_base=_one_fact,
+    orchestrator = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(_one_fact),
+        context_factory=ContextAssembler,
         model_func=model,
         stream_model_func=summarize,
         model_profile=profile,
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="research",
-        search_toolchain=SearchToolchain(),
     )
     prepared = orchestrator.prepare_run(question)
     plan = AgentRunPlan.from_tools(
@@ -2387,9 +2457,9 @@ def test_a_stale_or_pixel_bearing_request_has_no_cache_reference() -> None:
     follow-up after a pause is not a regression; and pixels re-rendered after the
     transcript are billed but never reusable.
     """
+    from dlightrag.engine.agent.run.effects import _reusable_prompt_tokens
     from dlightrag.engine.agent.session.entries import AssistantMessageEntry
     from dlightrag.engine.agent.session.registers import RequestSnapshot
-    from dlightrag.engine.answer.research.runtime import _reusable_prompt_tokens
 
     now = datetime.now(UTC)
 
@@ -2424,7 +2494,62 @@ def test_a_stale_or_pixel_bearing_request_has_no_cache_reference() -> None:
     assert _reusable_prompt_tokens(recent, request(), requested_at=now) == 33_000
     assert _reusable_prompt_tokens(recent, request(picture), requested_at=now) is None
     assert (
-        _reusable_prompt_tokens(previous(timedelta(minutes=10)), request(), requested_at=now)
+        _reusable_prompt_tokens(
+            previous(timedelta(minutes=10)),
+            request(),
+            requested_at=now,
+        )
+        is None
+    )
+
+
+def test_a_fast_answer_is_not_the_prefix_a_research_turn_reuses() -> None:
+    """A Fast answer's request is not a Research prefix: it states the shape it ran under, and the
+    anchor passes over it to the Agent turn before it."""
+    from dlightrag.engine.agent.run.effects import _reusable_prompt_tokens
+    from dlightrag.engine.agent.session.entries import AssistantMessageEntry
+    from dlightrag.engine.agent.session.registers import RequestSnapshot
+
+    now = datetime.now(UTC)
+    session_id = SessionId.new()
+
+    def answer(tokens: int, shape: str) -> AssistantMessageEntry:
+        return AssistantMessageEntry(
+            entry_id=EntryId.new(),
+            session_id=session_id,
+            timestamp=now - timedelta(seconds=30),
+            content="answer",
+            stop_reason="stop",
+            usage={"prompt_tokens": tokens},
+            call={"answer_shape": shape},
+        )
+
+    request = RequestSnapshot.from_values(
+        operation_id=OperationId.new(),
+        turn_number=1,
+        plan_digest="a" * 64,
+        model_role="query",
+        messages=[{"role": "user", "content": "next"}],
+        tools=[],
+        tool_choice="auto",
+        max_tokens=None,
+    )
+    agent_turn, fast_turn = answer(33_000, "research"), answer(5_000, "fast")
+
+    assert (
+        _reusable_prompt_tokens(
+            SimpleNamespace(entries=[agent_turn, fast_turn]),
+            request,
+            requested_at=now,
+        )
+        == 33_000
+    )
+    assert (
+        _reusable_prompt_tokens(
+            SimpleNamespace(entries=[fast_turn]),
+            request,
+            requested_at=now,
+        )
         is None
     )
 
@@ -2439,7 +2564,7 @@ def test_a_stale_or_pixel_bearing_request_has_no_cache_reference() -> None:
 def test_prompt_cache_counters_land_in_the_run_trace_and_warn_once_per_cold_turn(
     caplog: pytest.LogCaptureFixture, input_key: str, cache_key: str
 ) -> None:
-    from dlightrag.engine.answer.research.runtime import _record_prompt_cache
+    from dlightrag.engine.agent.run.effects import _record_prompt_cache
 
     trace: dict[str, Any] = {}
 
@@ -2484,7 +2609,7 @@ def test_a_turn_that_reuses_only_the_system_prompt_and_tools_is_cold() -> None:
     Such a turn was exempt as a Run's first, and its hit was never zero, so neither
     half of the old rule fired while it reused 0.8k-7.8k of a 70k-244k prompt.
     """
-    from dlightrag.engine.answer.research.runtime import _record_prompt_cache
+    from dlightrag.engine.agent.run.effects import _record_prompt_cache
 
     trace: dict[str, Any] = {}
 
@@ -2506,7 +2631,7 @@ def test_a_turn_that_reuses_only_the_system_prompt_and_tools_is_cold() -> None:
 
 
 def test_a_provider_that_reports_no_usage_records_no_cache_turn() -> None:
-    from dlightrag.engine.answer.research.runtime import _record_prompt_cache
+    from dlightrag.engine.agent.run.effects import _record_prompt_cache
 
     trace: dict[str, Any] = {"prompt_cache": {"turns": 0, "cold_turns": 0}}
 
@@ -2516,7 +2641,7 @@ def test_a_provider_that_reports_no_usage_records_no_cache_turn() -> None:
 
 
 def test_one_tool_result_gets_one_absolute_evidence_capacity() -> None:
-    from dlightrag.engine.answer.research.runtime import _evidence_render_budget
+    from dlightrag.engine.agent.run.effects import _evidence_render_budget
 
     result = ToolResult.text("status")
     budget = _evidence_render_budget(capacity_tokens=40_000, result=result, pending_rows=4)
@@ -2540,10 +2665,11 @@ def test_one_tool_result_gets_one_absolute_evidence_capacity() -> None:
 
 
 def test_the_freeze_splice_keeps_a_continuation_last() -> None:
-    from dlightrag.engine.answer.research.runtime import _with_admitted_evidence
+    from dlightrag.engine.agent.run.effects import _with_admitted_evidence
 
     ledger = EvidenceLedger()
-    ledger.add_rows(
+    add_rows(
+        ledger,
         [
             {
                 "chunk_id": "c1",
@@ -2552,7 +2678,7 @@ def test_the_freeze_splice_keeps_a_continuation_last() -> None:
                 "content": "a passage the tool did not carry",
                 "metadata": {"source_type": "file", "title": "doc.txt"},
             }
-        ]
+        ],
     )
     continuation = "[more text available; cursor=abc]"
     result = ToolResult(
@@ -2575,10 +2701,11 @@ def test_the_freeze_splice_keeps_a_continuation_last() -> None:
 
 
 def test_a_refused_freeze_returns_the_rows_to_the_next_tool_result() -> None:
-    from dlightrag.engine.answer.research.runtime import _with_admitted_evidence
+    from dlightrag.engine.agent.run.effects import _with_admitted_evidence
 
     ledger = EvidenceLedger()
-    ledger.add_rows(
+    add_rows(
+        ledger,
         [
             {
                 "chunk_id": "c1",
@@ -2587,7 +2714,7 @@ def test_a_refused_freeze_returns_the_rows_to_the_next_tool_result() -> None:
                 "content": "passage behind a refused result",
                 "metadata": {"source_type": "file"},
             }
-        ]
+        ],
     )
     # A Tool body the durable store cannot keep: the freeze is retracted so the
     # passage renders with a later Tool result instead of vanishing with this one.
@@ -2611,7 +2738,7 @@ def test_a_refused_freeze_returns_the_rows_to_the_next_tool_result() -> None:
 def test_a_provider_without_cache_counters_is_not_a_cold_turn(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from dlightrag.engine.answer.research.runtime import _record_prompt_cache
+    from dlightrag.engine.agent.run.effects import _record_prompt_cache
 
     trace: dict[str, Any] = {}
 
@@ -2637,7 +2764,7 @@ def test_a_provider_without_cache_counters_is_not_a_cold_turn(
 @pytest.mark.asyncio
 async def test_a_note_settlement_promotes_the_working_copy_and_states_the_reason() -> None:
     """Memory is best effort: the Tool batch promotes, and a refusal lands on the trace."""
-    from dlightrag.engine.answer.session_notes import SESSION_NOTES_DEGRADED_KEY
+    from dlightrag.engine.agent.run.session_notes import SESSION_NOTES_DEGRADED_KEY
 
     class _Plane:
         def __init__(self, reason: str | None) -> None:

@@ -8,7 +8,7 @@ step rows that feed them.
 
 import datetime
 
-from dlightrag.application.answer_runs.timeline import RunTimelineStep, decision_marks
+from dlightrag.application.answer.views.timeline import RunTimelineStep, decision_marks
 
 _T0 = datetime.datetime(2026, 8, 12, 12, 0, 0, tzinfo=datetime.UTC)
 

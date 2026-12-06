@@ -8,8 +8,11 @@
 .ingest-target {
     align-items: center;
     display: flex;
-    gap: var(--space-tight);
-    position: relative;
+}
+
+/* The popover is as wide as a workspace name and a radio. */
+.popover {
+    width: clamp(200px, 20vw, 260px);
 }
 
 .ingest-target-pill {
@@ -50,7 +53,7 @@
     transition: transform var(--duration-control);
 }
 
-.ingest-target.open .ingest-target-caret {
+.ingest-target-pill[aria-expanded='true'] .ingest-target-caret {
     transform: rotate(180deg);
 }
 

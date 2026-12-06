@@ -42,17 +42,17 @@ from dlightrag.adapters.http.browser.deps import get_live_browser_service
 from dlightrag.application.access.principal import (
     owner_id_from_user,
 )
+from dlightrag.application.answer.client_contracts import model_dump_json_safe
 from dlightrag.application.live_browser.models import LiveSession
 from dlightrag.application.live_browser.service import LiveBrowserService
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
 )
-from dlightrag.engine.answer.agent_browser.live import (
+from dlightrag.engine.agent.run.agent_browser.live import (
     LiveControlState,
     LiveInput,
     LiveUpdate,
 )
-from dlightrag.engine.answer.client_contracts import model_dump_json_safe
 
 router = APIRouter()
 

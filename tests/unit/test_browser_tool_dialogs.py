@@ -12,18 +12,18 @@ from typing import Any
 
 import pytest
 
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.agent_modules.agent_browser.tools import BrowserToolHost, browser_tool
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     MAX_DIALOGS_PER_CALL,
     BrowserHolder,
     PageDialog,
     PageEvents,
     SessionState,
 )
-from dlightrag.engine.answer.agent_browser.run import (
+from dlightrag.engine.agent.run.agent_browser.run import (
     RunAgentBrowser,
 )
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.tools.browser import BrowserToolHost, browser_tool
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from tests.support.agent_browser import (
     FakeLease,
     FakePage,

@@ -17,9 +17,7 @@ Docling leaves every heading at level 1, so LightRAG's deliberately faithful IR
 builder collapses every chunk's ``parent_headings`` to the document title alone.
 It is always forwarded on the standard pipeline (the VLM pipeline,
 ``DOCLING_PIPELINE=vlm``, never receives it): turning it off only degrades the
-corpus. Needs
-docling-serve >= 1.30.0 (docling-jobkit >= 3.3.0); older services accept the
-field and drop it silently. See docs/configuration.md.
+corpus. docling-serve honors it. See docs/configuration.md.
 
 A forwarded option also joins LightRAG's fixed pipeline constants, which exist
 so that a change to the request shape invalidates every cached bundle on its

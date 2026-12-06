@@ -17,9 +17,12 @@ import pytest
 from anthropic import AsyncAnthropic
 from openai import APIStatusError, AsyncOpenAI
 
+from dlightrag.agent_modules.resources.tools import make_resource_viewer
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
+from dlightrag.engine.agent.run.resources.models import ResourceInput
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.tool_content import (
     tool_content_attachments,
     tool_content_message_fields,
@@ -43,9 +46,6 @@ from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.ai.tool_model import ToolModel
-from dlightrag.engine.answer.resources.models import ResourceInput
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.tools.resources import make_resource_viewer
 from tests.support.resources import call, pdf_bytes
 from tests.unit.conftest import answer_image_policy
 
@@ -64,8 +64,8 @@ _VIEW_TOOL = ToolDefinition(
     parameters={"type": "object", "properties": {"locator": {"type": "string"}}},
 )
 _MODELS = {
-    "openai": "gpt-4o",
-    "anthropic": "claude-sonnet-4-20250514",
+    "openai": "gpt-5.4",
+    "anthropic": "claude-sonnet-5-5",
 }
 _ENTRYPOINTS = (
     "complete",
@@ -166,7 +166,7 @@ def _openai_complete_json() -> dict[str, Any]:
         "id": "chatcmpl-1",
         "object": "chat.completion",
         "created": 1,
-        "model": "gpt-4o",
+        "model": "gpt-5.4",
         "choices": [
             {
                 "index": 0,
@@ -314,7 +314,7 @@ def _openai_stream_sse() -> bytes:
             "id": "chatcmpl-1",
             "object": "chat.completion.chunk",
             "created": 1,
-            "model": "gpt-4o",
+            "model": "gpt-5.4",
             "choices": [
                 {
                     "index": 0,
@@ -327,7 +327,7 @@ def _openai_stream_sse() -> bytes:
             "id": "chatcmpl-1",
             "object": "chat.completion.chunk",
             "created": 1,
-            "model": "gpt-4o",
+            "model": "gpt-5.4",
             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13},
         },
@@ -342,7 +342,7 @@ def _anthropic_complete_json() -> dict[str, Any]:
         "type": "message",
         "role": "assistant",
         "content": [{"type": "text", "text": _MODEL_TEXT}],
-        "model": "claude-sonnet-4-20250514",
+        "model": "claude-sonnet-5-5",
         "stop_reason": "end_turn",
         "stop_sequence": None,
         "usage": {"input_tokens": 11, "output_tokens": 2},
@@ -360,7 +360,7 @@ def _anthropic_stream_sse() -> bytes:
                     "type": "message",
                     "role": "assistant",
                     "content": [],
-                    "model": "claude-sonnet-4-20250514",
+                    "model": "claude-sonnet-5-5",
                     "stop_reason": None,
                     "stop_sequence": None,
                     "usage": {"input_tokens": 11, "output_tokens": 0},
@@ -595,7 +595,7 @@ async def _invoke(
 
 async def test_unknown_invoke_entrypoint_fails_closed() -> None:
     with pytest.raises(AssertionError, match="unhandled entrypoint 'not_an_entrypoint'"):
-        await _invoke(object(), "not_an_entrypoint", [], "gpt-4o")
+        await _invoke(object(), "not_an_entrypoint", [], "gpt-5.4")
 
 
 @pytest.mark.parametrize("provider_name", ["openai", "anthropic"])
@@ -1349,7 +1349,7 @@ async def test_openai_plain_text_complete_has_no_follow_up_user_turn() -> None:
     capture = _HttpCapture("openai")
     provider = _provider("openai", capture)
     try:
-        result = await provider.complete([{"role": "user", "content": "look"}], "gpt-4o")
+        result = await provider.complete([{"role": "user", "content": "look"}], "gpt-5.4")
     finally:
         await provider.aclose()
     assert result == _MODEL_TEXT
@@ -1361,7 +1361,7 @@ async def test_openai_plain_text_complete_has_no_follow_up_user_turn() -> None:
 async def test_completion_model_replays_same_model_anthropic_thinking_bytes() -> None:
     settings = ModelSettings(
         provider="anthropic",
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         api_key="test-key",
         max_retries=0,
     )
@@ -1415,13 +1415,13 @@ async def test_completion_model_replays_same_model_anthropic_thinking_bytes() ->
 async def test_completion_model_strips_cross_model_anthropic_thinking() -> None:
     source = ModelSettings(
         provider="anthropic",
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         api_key="test-key",
         max_retries=0,
     )
     target = ModelSettings(
         provider="anthropic",
-        model="claude-opus-4-20250514",
+        model="claude-opus-5-5",
         api_key="test-key",
         max_retries=0,
     )
@@ -1472,7 +1472,7 @@ async def test_anthropic_multipage_view_uses_two_rendered_pages_through_tool_mod
     capture = _HttpCapture("anthropic")
     settings = ModelSettings(
         provider="anthropic",
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         api_key="test-key",
         max_retries=0,
     )

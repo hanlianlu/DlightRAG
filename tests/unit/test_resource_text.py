@@ -3,16 +3,16 @@
 
 import pytest
 
-from dlightrag.engine.ai.tokens import estimate_tokens
-from dlightrag.engine.answer.resources.formatting import format_resource_read
-from dlightrag.engine.answer.resources.models import (
+from dlightrag.engine.agent.run.resources.formatting import format_resource_read
+from dlightrag.engine.agent.run.resources.models import (
     ResourceDecodeError,
     ResourceInput,
     ResourceReadResult,
     TextWindowLocator,
 )
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.resources.text import decode_text
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
+from dlightrag.engine.agent.run.resources.text import decode_text
+from dlightrag.engine.ai.tokens import estimate_tokens
 
 _WINDOW_TOKENS = 100
 

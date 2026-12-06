@@ -1,24 +1,42 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 # DlightRAG - multimodal RAG
 
-ARG UV_VERSION=0.13.9
+ARG UV_VERSION=0.13.13
 
-FROM python:3.14.10-slim-bookworm AS uv-bin
+FROM python:3.14.10-slim-trixie AS uv-bin
 ARG UV_VERSION
 RUN python -m pip install --no-cache-dir "uv==${UV_VERSION}"
 
-# Resolve current upstream releases at build time. The installer rejects assets
-# without GitHub-published SHA-256 provenance and enforces DlightRAG's static minima.
-FROM python:3.14.10-slim-bookworm AS search-tools
+# The Agent's search tools. Agent processes run in a sandbox of this same image, so these are the
+# `rg` and `fd` they find on their PATH, and the one place their versions are decided (ADR 0122).
+# Each archive is checked against the SHA-256 GitHub publishes for it; raise a version and its two
+# digests together.
+FROM python:3.14.10-slim-trixie AS search-tools
+ARG TARGETARCH
+ARG RIPGREP_VERSION=16.0.0
+ARG FD_VERSION=10.5.2
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
-COPY src/dlightrag/engine/agent/environment/toolchain.py /tmp/toolchain.py
-RUN python /tmp/toolchain.py install --allow-runtime-download \
-    --cache-root /tmp/search-tool-cache --bin-dir /search-tools
+RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+        amd64) arch=x86_64; \
+            rg_sha=165451eaf35f977c0bd6cff1fb93e4fcce0ebd87e90a4b5e976507baf50f4a03; \
+            fd_sha=985e24041e9ef6e9a38e9e088743405dde23d7220aa96740f091862167d9ff28 ;; \
+        arm64) arch=aarch64; \
+            rg_sha=0b0bddcfaf42be1f3c56bf929d70defd1a2d96f2577aecbd7029a3734ddb4740; \
+            fd_sha=4b144f38bd7352cd4c95020b58e8e575476e60edcdf1dc5e0733e3d01efba6dd ;; \
+        *) echo "no pinned rg/fd for this architecture" >&2; exit 1 ;; \
+    esac \
+    && mkdir -p /search-tools /tmp/dl && cd /tmp/dl \
+    && curl -fsSLo rg.tar.gz "https://github.com/BurntSushi/ripgrep/releases/download/${RIPGREP_VERSION}/ripgrep-${RIPGREP_VERSION}-${arch}-unknown-linux-gnu.tar.gz" \
+    && curl -fsSLo fd.tar.gz "https://github.com/sharkdp/fd/releases/download/v${FD_VERSION}/fd-v${FD_VERSION}-${arch}-unknown-linux-gnu.tar.gz" \
+    && echo "${rg_sha}  rg.tar.gz" | sha256sum -c - \
+    && echo "${fd_sha}  fd.tar.gz" | sha256sum -c - \
+    && tar -xzf rg.tar.gz --strip-components=1 -C /search-tools --wildcards '*/rg' \
+    && tar -xzf fd.tar.gz --strip-components=1 -C /search-tools --wildcards '*/fd'
 
 # Match GitHub Actions so one npm version produces the same cross-platform lock behavior.
-FROM node:26.13.1-slim AS frontend
+FROM node:26.14.0-slim AS frontend
 WORKDIR /app
 COPY frontend/package.json frontend/package-lock.json frontend/
 RUN --mount=type=cache,target=/root/.npm npm --prefix frontend ci
@@ -26,7 +44,7 @@ COPY frontend/ frontend/
 # Vite writes HTML and hashed assets into ../src/dlightrag/adapters/http/browser/static/app, which the wheel picks up.
 RUN npm --prefix frontend run build
 
-FROM python:3.14.10-slim-bookworm AS builder
+FROM python:3.14.10-slim-trixie AS builder
 
 WORKDIR /app
 ENV UV_LINK_MODE=copy
@@ -39,10 +57,10 @@ COPY pyproject.toml uv.lock ./
 COPY packages/memory/pyproject.toml packages/memory/pyproject.toml
 COPY packages/mineru/pyproject.toml packages/mineru/pyproject.toml
 COPY packages/observability/pyproject.toml packages/observability/pyproject.toml
-# Deps only — binary-only (UV_NO_BUILD): never compile an sdist; the slim base has
-# no toolchain, so a missing wheel fails fast. Keep it off the project build below.
+# Deps only — prefer wheels; pure-Python `http-ece` (via pywebpush) publishes only an sdist.
+# The slim base has no C toolchain, so any native package missing a wheel still fails fast.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    UV_HTTP_TIMEOUT=300 UV_NO_BUILD=1 uv sync --frozen --no-dev --no-install-workspace
+    UV_HTTP_TIMEOUT=300 uv sync --frozen --no-dev --no-install-workspace
 
 COPY LICENSE NOTICE README.md ./
 COPY packages/ packages/
@@ -59,7 +77,7 @@ RUN TIKTOKEN_CACHE_DIR=/opt/tiktoken /app/.venv/bin/python -c "import tiktoken; 
 # release because upstream publishes no linux-aarch64 binary. The binary links its crates
 # statically, so the license files of every crate the locked build used ship with it, one
 # directory per crate.
-FROM rust:1.100.0-slim-bookworm AS resvg
+FROM rust:1.100.1-slim-trixie AS resvg
 ARG RESVG_VERSION=0.50.0
 RUN cargo install --locked resvg --version ${RESVG_VERSION} --root /out \
     && mkdir -p /out/licenses \
@@ -71,7 +89,7 @@ RUN cargo install --locked resvg --version ${RESVG_VERSION} --root /out \
 # Charts: ECharts draws on the image's node, so only echarts.min.js and its licenses ship, beside
 # the two commands (echarts-render, html-report), the one palette and house theme they share, and
 # the report runtime.
-FROM node:26.13.1-slim AS chart-render
+FROM node:26.14.0-slim AS chart-render
 WORKDIR /build
 COPY chart-render/package.json chart-render/package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund \
@@ -88,7 +106,7 @@ RUN chmod 755 /out/echarts_render.py /out/html_report.py
 # commit and one source-sans commit and checked by digest. A remote ADD arrives 0600, unreadable to
 # app, and ADD --chmod leaves its parent directory closed, so the files are opened here before the
 # final stage copies them; scripts/install-fonts.sh installs this same set on a development machine.
-FROM python:3.14.10-slim-bookworm AS fonts
+FROM python:3.14.10-slim-trixie AS fonts
 ARG NOTO_CJK=https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans
 ARG SOURCE_SANS=https://raw.githubusercontent.com/adobe-fonts/source-sans/87b37a2daaed80fcb8e8ccb0085c4d72ddade12e
 ADD --checksum=sha256:faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9 ${NOTO_CJK}/SubsetOTF/SC/NotoSansSC-Regular.otf /fonts/NotoSansSC-Regular.otf
@@ -105,7 +123,7 @@ ADD --checksum=sha256:7978291fc1bf314db887e0366853b33c5cf2e964c7b95cfb9ce403a6ec
 ADD --checksum=sha256:56af9b9c6715597e458284a474dc118a50a4150e9d547c70f7b4a33c3e6a9328 ${SOURCE_SANS}/LICENSE.md /fonts/LICENSE-source-sans-3.md
 RUN chmod 755 /fonts && chmod 644 /fonts/*
 
-FROM python:3.14.10-slim-bookworm
+FROM python:3.14.10-slim-trixie
 LABEL maintainer="HanlianLyu"
 
 WORKDIR /app
@@ -117,6 +135,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=frontend /usr/local/bin/node /usr/local/bin/node
 COPY --from=search-tools /search-tools/fd /search-tools/rg /usr/local/bin/
+# The least the search tools rely on (fd 10.5.0, ripgrep 15.2.0): a build that pins less fails here, not
+# in a Run.
+RUN test "$(printf '%s\n' 15.2.0 "$(rg --version | sed -n '1s/^ripgrep \([0-9.]*\).*/\1/p')" | sort -V | head -n 1)" = 15.2.0 \
+    && test "$(printf '%s\n' 10.5.0 "$(fd --version | sed 's/^fd //')" | sort -V | head -n 1)" = 10.5.0
 # Charts: echarts-render draws with ECharts on the node above and rasterizes with resvg, in the
 # fonts the image ships.
 COPY --from=resvg /out/bin/resvg /usr/local/bin/resvg
@@ -133,9 +155,9 @@ RUN groupadd --gid 1000 app && useradd --uid 1000 --gid app --create-home app \
     /home/app/.dlightrag/skills /home/app/.dlightrag/owner_skills
 
 # The venv stays root-owned, read-only for app. Dependencies are the lockfile's, preflighted rather
-# than installed at runtime: neither the service (LightRAG's pipmaster) nor an Agent process, if
-# Landlock is unavailable and it runs unconfined, can change what the image ships. Bytecode is
-# compiled in the builder, so nothing needs to write here.
+# than installed at runtime: neither the service (LightRAG's pipmaster) nor an Agent process, which
+# runs in a sandbox of this same image, can change what the image ships. Bytecode is compiled in the
+# builder, so nothing needs to write here.
 COPY --from=builder /app/.venv /app/.venv
 # The tiktoken encoding file baked in the builder stage: root-owned, read-only for app (it
 # never writes it). TIKTOKEN_CACHE_DIR points every process of the image at it.
@@ -145,6 +167,11 @@ ENV PATH="/app/.venv/bin:$PATH" \
     TIKTOKEN_CACHE_DIR=/opt/tiktoken
 
 EXPOSE 8100 8101
+
+# The sandbox's privilege floor and Landlock (ADR 0122): execd reads this file in every sandbox made
+# from this image. It is root-owned and read-only for app, so no process of an Agent can loosen it.
+COPY docker/opensandbox-isolation.toml /etc/opensandbox/isolation.toml
+ENV EXECD_ISOLATION_CONFIG=/etc/opensandbox/isolation.toml
 
 USER app
 
@@ -174,6 +201,7 @@ RUN printf '%s' '<h1>冒烟测试 Smoke</h1><figure class="chart" data-chart="a"
 # silence.
 RUN python -c "import io, logging; from fpdf import FPDF; d = '/usr/local/share/fonts/dlightrag/'; faces = {'latin': ('SourceSans3-Regular.ttf', 'SourceSans3-Bold.ttf'), 'sc': ('NotoSansSC-Regular.otf', 'NotoSansSC-Bold.otf'), 'jp': ('NotoSansJP-Regular.otf', 'NotoSansJP-Bold.otf'), 'kr': ('NotoSansKR-Regular.otf', 'NotoSansKR-Bold.otf')}; pages = {'latin': 'English Ångström Straße ẞ français œuvre Ÿ español ñ ¿Qué? Türkçe ıİşğ Polski ąćęłńóśźż Čeština řčšžůě Magyar őű Română șț', 'sc': '中文 简体 臺灣 单位：个 · 来源：测试', 'jp': '日本語 かな 直骨海 東京都', 'kr': '한국어 서울 대한민국'}; log = io.StringIO(); logging.getLogger().addHandler(logging.StreamHandler(log)); p = FPDF(); p.add_page(); [p.add_font(f, s, d + v) for f, pair in faces.items() for s, v in (('', pair[0]), ('B', pair[1]))]; [(p.set_font(f, 'B', 12), p.set_fallback_fonts([o for o in faces if o != f], exact_match=False), p.cell(text=t), p.ln(8)) for f, t in pages.items()]; assert p.output(); assert 'missing the following glyphs' not in log.getvalue(), log.getvalue()" \
     && ! touch /app/.venv/.app-may-not-write 2>/dev/null
+
 
 # Default image role; deployments can override it for MCP or maintenance commands.
 CMD ["dlightrag-api"]

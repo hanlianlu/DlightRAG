@@ -26,6 +26,7 @@ from dlightrag.application.access.control import AccessAction
 from dlightrag.application.access.principal import (
     owner_id_from_user,
 )
+from dlightrag.application.answer.client_contracts import ClientContractModel
 from dlightrag.application.skills import owner_skills_directory, skills_bundle_factory
 from dlightrag.engine.agent.skills import (
     OWNER_MAX_SKILLS,
@@ -35,7 +36,6 @@ from dlightrag.engine.agent.skills import (
     read_owner_skill,
     set_owner_skill_enabled,
 )
-from dlightrag.engine.answer.client_contracts import ClientContractModel
 
 router = APIRouter()
 

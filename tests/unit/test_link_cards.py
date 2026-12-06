@@ -9,14 +9,14 @@ from typing import Any
 
 import pytest
 
-from dlightrag.engine.answer.links.cards import (
+from dlightrag.application.answer.links.cards import (
     MAX_CARDS,
     MAX_READS,
     LinkCard,
     collect_link_cards,
     project_link_cards,
 )
-from dlightrag.engine.answer.markdown import link_targets
+from dlightrag.engine.evidence.citations.markdown import link_targets
 
 
 @dataclass
@@ -54,7 +54,9 @@ def serve(monkeypatch: pytest.MonkeyPatch) -> Callable[[Any], Any]:
     """Answer the card reader's anonymous prefix reads with a scripted fetch."""
 
     def install(fetch: Any) -> Any:
-        monkeypatch.setattr("dlightrag.engine.answer.links.cards.fetch_public_http_prefix", fetch)
+        monkeypatch.setattr(
+            "dlightrag.application.answer.links.cards.fetch_public_http_prefix", fetch
+        )
         return fetch
 
     return install
@@ -238,13 +240,13 @@ async def test_a_read_is_anonymous_and_bounded_by_its_deadline(serve) -> None:
             raise AssertionError("a read past the deadline must be abandoned")
 
     slow = serve(_Slow())
-    started = asyncio.get_event_loop().time()
+    started = asyncio.get_running_loop().time()
 
     cards = await collect_link_cards(
         "See https://example.com/one https://example.com/two", deadline=0.05
     )
 
-    elapsed = asyncio.get_event_loop().time() - started
+    elapsed = asyncio.get_running_loop().time() - started
 
     assert cards == ()
     assert slow.started == 2

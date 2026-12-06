@@ -98,7 +98,6 @@
   --color-control-surface: rgb(41 37 36 / 56%);
   --color-control-border-hover: rgb(210 182 97 / 22%);
   --color-control-ring: rgb(210 182 97 / 64%);
-  --color-control-ring-soft: var(--color-accent-surface);
   --color-selected-row: rgb(120 113 108 / 13%);
   --color-row-alt: var(--color-stone-800);
   --color-row-hover-faint: rgb(255 255 255 / 2%);
@@ -175,7 +174,6 @@
   --color-control-surface: rgb(214 211 209 / 56%);
   --color-control-border-hover: rgb(126 108 55 / 30%);
   --color-control-ring: rgb(87 74 36 / 80%);
-  --color-control-ring-soft: rgb(126 108 55 / 20%);
   --color-selected-row: rgb(126 108 55 / 16%);
   --color-row-alt: rgb(68 64 60 / 6%);
   --color-row-hover-faint: rgb(68 64 60 / 5%);

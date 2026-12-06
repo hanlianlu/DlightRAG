@@ -4,7 +4,7 @@
 import datetime
 from typing import Any
 
-from dlightrag.engine.answer.client_contracts import ClientContractModel
+from dlightrag.application.answer.client_contracts import ClientContractModel
 
 
 class WebFileItem(ClientContractModel):

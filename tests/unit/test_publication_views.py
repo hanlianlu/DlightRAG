@@ -11,19 +11,19 @@ from collections.abc import AsyncIterator
 import pytest
 from PIL import Image
 
-from dlightrag.engine.answer.execution import executor
-from dlightrag.engine.answer.execution.executor import _publication_views, _stage_publications
-from dlightrag.engine.answer.execution.lineage import RetainedResourceLoader
-from dlightrag.engine.answer.publication import (
-    PublicationPlan,
-    StagedArtifact,
-    artifact_resource_id,
+from dlightrag.agent_modules.artifacts.publication import PublicationPlan, StagedArtifact
+from dlightrag.application.answer.execution import finish
+from dlightrag.application.answer.execution.finish import publication_views, stage_publications
+from dlightrag.engine.agent.run.execution.lineage import RetainedResourceLoader
+from dlightrag.engine.agent.run.published_artifacts import artifact_resource_id
+from dlightrag.engine.agent.run.resources.lineage import ASSET_KIND, SNAPSHOT_KIND
+from dlightrag.engine.agent.run.resources.models import (
+    ResourceConversionRefusedError,
+    ResourceInput,
 )
-from dlightrag.engine.answer.resources.converters import ConversionLimitError
-from dlightrag.engine.answer.resources.lineage import ASSET_KIND, SNAPSHOT_KIND
-from dlightrag.engine.answer.resources.models import ResourceInput
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.resources.snapshots import ConversionSnapshot
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
+from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
+from dlightrag.engine.documents.converters import ConversionLimitError
 from dlightrag.engine.runtime.records import RunFetchedResource
 
 _SESSION = "01930000-0000-7000-8000-000000000001"
@@ -95,7 +95,7 @@ async def test_publication_converts_what_a_later_read_needs_a_view_for() -> None
     )
 
     async with ResourceRegistry(resource_secret=_SECRET) as registry:
-        views = await _publication_views((report, broken, table, notes), registry=registry)
+        views = await publication_views((report, broken, table, notes), registry=registry)
 
     # A Markdown product is decoded later and needs no view; a product that cannot
     # be converted keeps none, and the products after it still get theirs.
@@ -103,7 +103,7 @@ async def test_publication_converts_what_a_later_read_needs_a_view_for() -> None
     assert all(view.resource_id == rid for rid, view in views.items())
     assert "Q1" in views[table.resource_id].text
 
-    publications, _descriptors, _sources = _stage_publications(
+    publications, _descriptors, _sources = stage_publications(
         plan=PublicationPlan(answer="See the report.", artifacts=(report, broken, table, notes)),
         answer="See the report.",
         session_id=_SESSION,
@@ -125,12 +125,12 @@ async def test_publication_waits_for_views_within_one_conversions_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     table = _staged("reports/data.csv", "text/csv", b"quarter,revenue\nQ1,11\n")
-    monkeypatch.setattr(executor, "MAX_CONVERSION_SECONDS", 0.0)
+    monkeypatch.setattr(finish, "MAX_CONVERSION_SECONDS", 0.0)
 
     async with ResourceRegistry(resource_secret=_SECRET) as registry:
         # A spent budget publishes the product without a view instead of waiting.
-        assert await _publication_views((table,), registry=registry) == {}
-        with pytest.raises(ConversionLimitError):
+        assert await publication_views((table,), registry=registry) == {}
+        with pytest.raises(ResourceConversionRefusedError):
             await registry.conversion_view(
                 table.resource_id,
                 table.content,
@@ -159,10 +159,10 @@ async def test_a_cancelled_publication_stops_waiting_but_the_registry_joins_its_
         finished.append("joined")
         raise ConversionLimitError("conversion total budget exhausted")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", native)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", native)
     table = _staged("reports/data.csv", "text/csv", b"quarter,revenue\nQ1,11\n")
     registry = ResourceRegistry(resource_secret=_SECRET)
-    publishing = asyncio.create_task(_publication_views((table,), registry=registry))
+    publishing = asyncio.create_task(publication_views((table,), registry=registry))
     await started.wait()
 
     publishing.cancel()

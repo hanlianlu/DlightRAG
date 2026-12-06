@@ -1,6 +1,7 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 
 import {expect} from '@esm-bundle/chai';
+import {defineDesignSystemElements} from '../design-system/index.ts';
 import {productionHandles} from '../stores/app-handles.ts';
 import type {DlWorkspaceScope} from './workspace-scope.ts';
 import './workspace-scope.ts';
@@ -12,6 +13,8 @@ import type {ToastRequestDetail} from './toast.ts';
 import {buttonNamed, waitFor} from '../testing/dom.ts';
 import type {WorkspacePage} from '../api/workspaces.ts';
 import {DEFAULT_CHANGES, EVERY_CHANGE} from '../testing/workspaces.ts';
+
+defineDesignSystemElements();
 
 const {ingest: ingestStore, workspaces: workspaceStore} = productionHandles();
 
@@ -418,7 +421,7 @@ it('uses native dialog popover controls and restores ingest-trigger focus', asyn
   expect(popover.hidden).to.equal(false);
   expect(popover.querySelector('[role="option"]')).to.equal(null);
   expect(document.activeElement).to.equal(
-    popover.querySelector('[data-ingest-workspace-choice][aria-pressed="true"]'),
+    popover.querySelector('[data-ingest-workspace-choice][aria-current="true"]'),
   );
 
   document.dispatchEvent(new KeyboardEvent('keydown', {

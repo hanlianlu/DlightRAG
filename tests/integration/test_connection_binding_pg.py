@@ -1,6 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Personal Research bindings at the owner and actual PostgreSQL acceptance seams."""
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -153,12 +154,12 @@ async def test_actual_accept_run_pins_restore_old_generation_and_prevent_gc():
 
     import asyncpg
 
-    from dlightrag.engine.agent.session.ids import IntentId
-    from dlightrag.engine.agent.tools.contracts import ToolRuntime
-    from dlightrag.engine.answer.execution.connection_binding import (
+    from dlightrag.engine.agent.run.bindings import (
         ResearchToolClaim,
         StaleConnectionBindingError,
     )
+    from dlightrag.engine.agent.session.ids import IntentId
+    from dlightrag.engine.agent.tools.contracts import ToolRuntime
     from tests.integration.run_runtime_pg_harness import run_envelope
 
     async with isolated_run_runtime("binding_accept") as (runs, pool):
@@ -321,7 +322,7 @@ async def test_snapshot_publication_gc_accept_race_cannot_leave_dangling_pin():
     from dataclasses import replace
     from uuid import uuid7
 
-    from dlightrag.engine.answer.execution.connection_binding import StaleConnectionBindingError
+    from dlightrag.engine.agent.run.bindings import StaleConnectionBindingError
     from tests.integration.run_runtime_pg_harness import run_envelope
 
     async with isolated_run_runtime("binding_gc") as (runs, pool):
@@ -410,13 +411,13 @@ async def test_same_owner_binding_across_application_rest_mcp_and_web(
         RequestScope,
         request_scope_context,
     )
-    from dlightrag.application.answer_runs.service import AnswerRequest
+    from dlightrag.application.answer.execution.input import AnswerRunInput
+    from dlightrag.application.answer.service.contracts import AnswerRequest
     from dlightrag.application.config.loading import set_config
     from dlightrag.application.web_conversations.service import (
         WebAnswerSubmission,
         WebConversationService,
     )
-    from dlightrag.engine.answer.execution.input import AnswerRunInput
     from tests.integration.test_answer_run_api_pg import (
         _ALICE,
         _ANON,
@@ -442,7 +443,7 @@ async def test_same_owner_binding_across_application_rest_mcp_and_web(
         owner = owner_id_from_user(user)
         set_config(test_config)
         if surface == "application":
-            created = await application.answers.create(
+            created = await application.answers.runs.create(
                 request=AnswerRequest(query="q", workspaces=("default",), mode=mode),
                 owner_id=owner,
                 caller=user,
@@ -581,7 +582,7 @@ async def test_disable_reenable_or_retirement_cannot_accept_old_activation(mutat
     from dataclasses import replace
     from uuid import uuid7
 
-    from dlightrag.engine.answer.execution.connection_binding import StaleConnectionBindingError
+    from dlightrag.engine.agent.run.bindings import StaleConnectionBindingError
     from tests.integration.run_runtime_pg_harness import run_envelope
 
     async with isolated_run_runtime("binding_epoch") as (runs, pool):
@@ -623,7 +624,7 @@ async def test_every_accepting_path_validates_normalized_binding_before_commit(p
     from dataclasses import replace
     from uuid import uuid7
 
-    from dlightrag.engine.answer.execution.connection_binding import StaleConnectionBindingError
+    from dlightrag.engine.agent.run.bindings import StaleConnectionBindingError
     from tests.integration.run_runtime_pg_harness import run_envelope
 
     async with isolated_run_runtime("binding_invalid") as (runs, pool):
@@ -725,9 +726,13 @@ async def test_like_labelled_connections_bind_apart_and_a_rename_leaves_pins_alo
     from unittest.mock import AsyncMock
     from uuid import uuid7
 
-    from dlightrag.engine.answer.execution.connection_binding import ResearchToolClaim
-    from dlightrag.engine.answer.tools.composition import research_tool_declarations
+    from dlightrag.agent_modules.connections.module import ConnectionsPin
+    from dlightrag.engine.agent.run.bindings import ResearchToolClaim
+    from dlightrag.engine.agent.run.composer import compose
+    from dlightrag.engine.agent.run.contract import NO_FACTS
     from tests.integration.run_runtime_pg_harness import run_envelope
+    from tests.support.modules import registry_of
+    from tests.support.tool_shapes import ToolShape
 
     owner: dict[str, Any] = {"owner_id": "a"}
 
@@ -766,9 +771,15 @@ async def test_like_labelled_connections_bind_apart_and_a_rename_leaves_pins_alo
         assert accepted == {first: "mcp__Notion__read", second: hashed}
         run_tools = [
             tool.name
-            for tool in research_tool_declarations(
-                resource_read=True, environment=True, injected=bound.tools
-            )
+            for tool in compose(
+                registry_of(ToolShape(environment=True), Path()),
+                {
+                    "corpus": NO_FACTS,
+                    "resources": NO_FACTS,
+                    "environment": NO_FACTS,
+                    "connections": ConnectionsPin(tools=tuple(bound.tools)),
+                },
+            ).declarations
         ]
         assert {"read", "mcp__Notion__read", hashed} <= set(run_tools)
         assert len(run_tools) == len(set(run_tools))

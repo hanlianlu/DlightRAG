@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The Agent's way to an owner's Schedules: the Schedule service, as the owner's latest human turn.
 
-The engine's Schedule tools name a port, ``AnswerScheduleService``; this is its implementation. It
+The Schedules Module's tools name a port, ``RunSchedules``; this is its implementation. It
 adds nothing to what an owner may do and takes nothing away: every call goes through
 ``ScheduleService`` as the caller ``OwnerCallers`` kept from the owner's latest human turn, so the
 minimum interval, the cap on active Schedules, cadence validation and the refusal to edit a
@@ -16,14 +16,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Protocol
 
-from dlightrag.application.access.principal import Principal, UserContext, owner_id_from_user
-from dlightrag.application.errors import ApplicationConflictError, ApplicationInputError
-from dlightrag.application.schedules.cadence import zone_of
-from dlightrag.application.schedules.errors import ScheduleLimitError
-from dlightrag.application.schedules.model import Schedule, Target
-from dlightrag.application.schedules.service import ScheduleService
-from dlightrag.application.schedules.store import ScheduleStore
-from dlightrag.engine.answer.tools.schedules import (
+from dlightrag.agent_modules.schedules.tools import (
     SCHEDULE_INVALID,
     SCHEDULE_LIMIT,
     SCHEDULE_NOT_FOUND,
@@ -33,6 +26,13 @@ from dlightrag.engine.answer.tools.schedules import (
     ScheduleRecord,
     ScheduleRefusal,
 )
+from dlightrag.application.access.principal import Principal, UserContext, owner_id_from_user
+from dlightrag.application.errors import ApplicationConflictError, ApplicationInputError
+from dlightrag.application.schedules.cadence import zone_of
+from dlightrag.application.schedules.errors import ScheduleLimitError
+from dlightrag.application.schedules.model import Schedule, Target
+from dlightrag.application.schedules.service import ScheduleService
+from dlightrag.application.schedules.store import ScheduleStore
 
 _NOT_YOURS = "the user has no Schedule with this id; read list_schedules for the ids"
 _GOAL_SCHEDULE = (

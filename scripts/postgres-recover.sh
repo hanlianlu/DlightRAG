@@ -12,7 +12,7 @@
 # created but never flushed to disk: the size is right and every byte is NUL. PostgreSQL cannot
 # parse that and refuses to start. Two files can be in that state:
 #
-#   /var/lib/postgresql/18/docker/postmaster.pid    in the data volume
+#   /var/lib/postgresql/<major>/docker/postmaster.pid   in the data volume
 #   /var/run/postgresql/.s.PGSQL.5432.lock          in the container's own layer
 #
 # This script backs up and removes the one in the data volume when it carries no readable PID, then
@@ -123,7 +123,7 @@ docker run -i --rm \
     -v "${backup_dir}:/backup" \
     --entrypoint sh "${image}" -s <<'REPAIR' || repair_status=$?
 set -eu
-lock=/pgdata/18/docker/postmaster.pid
+lock="/pgdata/${PG_MAJOR}/docker/postmaster.pid" # PG_MAJOR comes from the image
 if [ ! -e "${lock}" ]; then
     echo "postmaster.pid: absent"
     exit 0

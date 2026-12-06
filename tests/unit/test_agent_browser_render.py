@@ -15,7 +15,7 @@ from playwright.async_api import Error as PlaywrightError
 
 from dlightrag.adapters.agent_browser.driver import network_failure, proxy_page_refusal
 from dlightrag.adapters.agent_browser.leased_browser import PlaywrightLeasedBrowser
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     AgentBrowserFailure,
 )

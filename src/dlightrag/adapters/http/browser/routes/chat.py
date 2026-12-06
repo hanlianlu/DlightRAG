@@ -57,28 +57,33 @@ from dlightrag.application.access.principal import (
     Principal,
     owner_id_from_user,
 )
-from dlightrag.application.answer.provenance import (
-    ArtifactAttestation,
-    attest_projected_artifacts,
-    run_attestation,
+from dlightrag.application.answer.feedback import (
+    FEEDBACK_NOTE_LIMIT,
+    FEEDBACK_REASONS,
+    AnswerFeedback,
+    FeedbackValue,
 )
-from dlightrag.application.answer_runs.artifacts import (
-    artifact_descriptor,
-    published_artifact_descriptor,
+from dlightrag.application.answer.results import (
+    project_answer_result,
+    project_artifact_sources,
 )
-from dlightrag.application.answer_runs.child_roster import (
-    CHILD_ROSTER_PAGE_DEFAULT_LIMIT,
-    CHILD_ROSTER_PAGE_MAX_LIMIT,
-    ChildRosterCursorError,
-    ChildRosterPageRequest,
-    stamp,
-)
-from dlightrag.application.answer_runs.service import (
+from dlightrag.application.answer.service.contracts import (
     ACTIVITY_PAGE_DEFAULT_LIMIT,
     ACTIVITY_PAGE_MAX_LIMIT,
     ActiveRunLimitError,
     child_control_receipt_payload,
     child_control_succeeded,
+)
+from dlightrag.application.answer.views.artifacts import (
+    artifact_descriptor,
+    published_artifact_descriptor,
+)
+from dlightrag.application.answer.views.child_roster import (
+    CHILD_ROSTER_PAGE_DEFAULT_LIMIT,
+    CHILD_ROSTER_PAGE_MAX_LIMIT,
+    ChildRosterCursorError,
+    ChildRosterPageRequest,
+    stamp,
 )
 from dlightrag.application.corpus_admin.service import workspace_ids_for_names
 from dlightrag.application.errors import (
@@ -88,6 +93,11 @@ from dlightrag.application.errors import (
 )
 from dlightrag.application.policies.service import (
     ANSWER_FEEDBACK,
+)
+from dlightrag.application.provenance import (
+    ArtifactAttestation,
+    attest_projected_artifacts,
+    run_attestation,
 )
 from dlightrag.application.runs import IdempotencyKeyConflict, RunAdmissionLimitExceededError
 from dlightrag.application.web_conversations.models import (
@@ -100,18 +110,9 @@ from dlightrag.application.web_conversations.service import (
     WebAnswerSubmission,
     WebConversationService,
 )
-from dlightrag.engine.answer.citations.sources import SourceDownloadLinkBuilder
-from dlightrag.engine.answer.errors import AnswerInputError
-from dlightrag.engine.answer.feedback import (
-    FEEDBACK_NOTE_LIMIT,
-    FEEDBACK_REASONS,
-    AnswerFeedback,
-    FeedbackValue,
-)
-from dlightrag.engine.answer.results import (
-    project_answer_result,
-    project_artifact_sources,
-)
+from dlightrag.engine.agent.run.errors import RunInputError
+from dlightrag.engine.ai.bindings import NoModelConfiguredError
+from dlightrag.engine.evidence.citations.sources import SourceDownloadLinkBuilder
 
 logger = logging.getLogger(__name__)
 
@@ -205,7 +206,7 @@ async def _start_answer_run(
     application = get_application(request)
     cfg = application.config
     # Enforce the probed answer capability at admission (pre-acceptance 4xx).
-    capability = (await application.answers.capabilities()).answer
+    capability = (await application.answers.runs.capabilities()).answer
     body = await parse_web_answer_request(
         request,
         max_attachments=cfg.answer.generation.max_attachments,
@@ -324,14 +325,14 @@ async def answer_run_children(
     answers = get_application(request).answers
     try:
         decoded_cursor = (
-            answers.child_roster_cursor_codec.decode(cursor) if cursor is not None else None
+            answers.observation.roster_cursors.decode(cursor) if cursor is not None else None
         )
         if decoded_cursor is not None and str(decoded_cursor.run_id) != run_id:
             raise ChildRosterCursorError("child-roster cursor belongs to another run")
         page_request = ChildRosterPageRequest(limit=limit, cursor=decoded_cursor)
     except (ChildRosterCursorError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
-    page = await answers.children(
+    page = await answers.observation.children(
         owner_id=owner_id_from_user(user),
         run_id=run_id,
         page=page_request,
@@ -348,7 +349,7 @@ async def answer_run_children(
         "run_finished_at": stamp(turn.run.finished_at),
         "children": [dict(child) for child in page.children],
         "next_cursor": (
-            answers.child_roster_cursor_codec.encode(page.next_cursor)
+            answers.observation.roster_cursors.encode(page.next_cursor)
             if page.next_cursor is not None
             else None
         ),
@@ -366,7 +367,7 @@ async def observe_answer_child(
     user = getattr(request.state, "user_context", None)
     if await conversation_service.turn_for_run(user, run_id) is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
-    observation = await get_application(request).answers.observe_child(
+    observation = await get_application(request).answers.observation.child(
         owner_id=owner_id_from_user(user),
         run_id=run_id,
         child_session_id=child_session_id,
@@ -389,7 +390,7 @@ async def answer_run_trace_search(
     user = getattr(request.state, "user_context", None)
     if await conversation_service.turn_for_run(user, run_id) is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
-    answer = await get_application(request).answers.search_run_traces(
+    answer = await get_application(request).answers.observation.search_traces(
         owner_id=owner_id_from_user(user),
         run_id=run_id,
         query=q,
@@ -431,7 +432,7 @@ async def answer_run_activity(
     user = getattr(request.state, "user_context", None)
     if await conversation_service.turn_for_run(user, run_id) is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
-    page = await get_application(request).answers.activity_page(
+    page = await get_application(request).answers.observation.activity_page(
         owner_id=owner_id_from_user(user),
         run_id=run_id,
         child_session_id=child,
@@ -462,7 +463,7 @@ async def answer_run_feedback(
     application = get_application(request)
     if not await application.policies.value_for(ANSWER_FEEDBACK, user):
         return {"run_id": run_id, "enabled": False, "feedback": []}
-    given = await application.answers.answer_feedback(
+    given = await application.answers.feedback.given(
         owner_id=owner_id_from_user(user), run_id=run_id
     )
     if given is None:
@@ -488,7 +489,7 @@ async def record_answer_feedback(
     if await conversation_service.turn_for_run(user, run_id) is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
     await _require_feedback_offered(request, user)
-    kept = await get_application(request).answers.record_feedback(
+    kept = await get_application(request).answers.feedback.record(
         owner_id=owner_id_from_user(user),
         run_id=run_id,
         agent=body.agent,
@@ -518,7 +519,7 @@ async def retract_answer_feedback(
     user = getattr(request.state, "user_context", None)
     if await conversation_service.turn_for_run(user, run_id) is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
-    await get_application(request).answers.retract_feedback(
+    await get_application(request).answers.feedback.retract(
         owner_id=owner_id_from_user(user), run_id=run_id, agent=agent, sequence=sequence
     )
 
@@ -536,7 +537,7 @@ async def control_answer_child(
     if await conversation_service.turn_for_run(user, run_id) is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
     try:
-        receipt = await get_application(request).answers.control_child(
+        receipt = await get_application(request).answers.control.child(
             owner_id=owner_id_from_user(user),
             run_id=run_id,
             child_session_id=child_session_id,
@@ -567,7 +568,7 @@ async def reply_to_answer_child(
     if await conversation_service.turn_for_run(user, run_id) is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
     try:
-        receipt = await get_application(request).answers.reply_to_child(
+        receipt = await get_application(request).answers.control.reply(
             owner_id=owner_id_from_user(user),
             run_id=run_id,
             request_id=request_id,
@@ -683,7 +684,7 @@ async def answer_artifact_data(
         raise HTTPException(status_code=404, detail="Artifact not found")
     owner = owner_id_from_user(user)
     application = get_application(request)
-    total = await application.answers.artifact_size(
+    total = await application.answers.artifacts.size(
         owner_id=owner, run_id=run_id, resource_id=resource_id
     )
     if total is None:
@@ -691,7 +692,7 @@ async def answer_artifact_data(
     offset, length, status_code, content_range = artifact_range(
         request.headers.get("range", "").strip(), total
     )
-    stream = await application.answers.open_artifact(
+    stream = await application.answers.artifacts.open(
         owner_id=owner,
         run_id=run_id,
         resource_id=resource_id,
@@ -733,7 +734,7 @@ async def answer_artifact_presentation(
     if not artifact_presentation_available(descriptor):
         raise HTTPException(status_code=404, detail="Artifact presentation not found")
     application = get_application(request)
-    blob = await application.answers.read_artifact(
+    blob = await application.answers.artifacts.read(
         owner_id=owner_id_from_user(user), run_id=run_id, resource_id=resource_id
     )
     if blob is None:
@@ -909,7 +910,7 @@ def _command_error(
     )
 
 
-def _rejected_input(exc: AnswerInputError) -> HTTPException:
+def _rejected_input(exc: RunInputError) -> HTTPException:
     """Admission refused the request's input: say why, with its stable kind."""
     return _command_error(422, "invalid_request", exc.public_message, error_kind=exc.error_kind)
 
@@ -945,7 +946,7 @@ def _answer_command(*, unavailable: str, reuse: str = "request") -> Iterator[Non
         if kind is None:
             raise
         raise _command_error(exc.status_code, kind, str(exc.detail)) from exc
-    except AnswerInputError as exc:
+    except RunInputError as exc:
         raise _rejected_input(exc) from None
     except ApplicationInputError as exc:
         raise _command_error(422, "invalid_request", str(exc)) from None
@@ -972,6 +973,10 @@ def _answer_command(*, unavailable: str, reuse: str = "request") -> Iterator[Non
         raise _command_error(
             429, "service_unavailable", str(exc), error_kind=exc.error_kind
         ) from None
+    except NoModelConfiguredError as exc:
+        # Settings repairs this, not a retry: the message is the one an administrator acts on, and
+        # its kind lets the page leave Retry off.
+        raise _command_error(503, "service_unavailable", str(exc), error_kind=exc.kind) from None
     except ApplicationUnavailableError as exc:
         # As the shared handler does: a translated outage keeps its cause's traceback.
         logger.warning(

@@ -50,7 +50,13 @@ from dlightrag.application.access.workspaces import (
     NoQueryableWorkspacesError,
     WorkspaceRecord,
 )
-from dlightrag.application.answer_runs.service import ActiveRunLimitError
+from dlightrag.application.answer.client_contracts import (
+    MAX_HISTORY_MESSAGES,
+    MAX_QUERY_IMAGES,
+    AnswerAttachmentLink,
+    QueryImage,
+)
+from dlightrag.application.answer.service.contracts import ActiveRunLimitError
 from dlightrag.application.application import Application, ApplicationClosedError
 from dlightrag.application.config.loading import get_config
 from dlightrag.application.config.sections import DlightragConfig
@@ -67,16 +73,8 @@ from dlightrag.application.errors import (
 from dlightrag.application.runs import (
     RunView,
 )
-from dlightrag.engine.answer.client_contracts import (
-    MAX_HISTORY_MESSAGES,
-    MAX_QUERY_IMAGES,
-    AnswerAttachmentLink,
-    QueryImage,
-)
-from dlightrag.engine.answer.errors import (
-    AnswerInputError,
-    InvalidToolConfigurationError,
-)
+from dlightrag.engine.agent.run.errors import InvalidToolConfigurationError, RunInputError
+from dlightrag.engine.ai.bindings import NoModelConfiguredError
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +164,7 @@ _REJECTIONS: tuple[type[BaseException], ...] = (
     ApplicationNotFoundError,
     ApplicationConflictError,
     ApplicationUnavailableError,
+    NoModelConfiguredError,
 )
 
 
@@ -213,7 +212,7 @@ class DlightRAGMCPServer(MCPServer):
             elif isinstance(inner, ValidationError) and _is_argument_validation(exc):
                 logger.warning("MCP tool '%s' rejected its arguments", name)
                 text = f"Error: {invalid_fields(inner)}"
-            elif isinstance(inner, AnswerInputError):
+            elif isinstance(inner, RunInputError):
                 logger.warning("MCP tool '%s' rejected: %s", name, inner)
                 text = f"Error [{inner.error_kind}]: {inner.public_message}"
             elif isinstance(inner, ActiveRunLimitError):

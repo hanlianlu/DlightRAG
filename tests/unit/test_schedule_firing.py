@@ -13,16 +13,23 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from dlightrag.agent_modules.goals.goal import Goal, GoalPhase
+from dlightrag.agent_modules.goals.goal_service import GoalService
 from dlightrag.application.access.control import AccessSubject, AllowAllAccessControl
 from dlightrag.application.access.principal import UserContext, owner_id_from_user
-from dlightrag.application.answer.goal_rounds import GoalRoundDriver, goal_round_prompt
-from dlightrag.application.answer_runs.service import (
+from dlightrag.application.answer.continuation.goal_rounds import (
+    GoalRoundDriver,
+    goal_round_prompt,
+)
+from dlightrag.application.answer.service.contracts import (
     ActiveRunLimitError,
     AnswerConnectionsChangedError,
     AnswerRequestError,
 )
 from dlightrag.application.config.sections import SchedulesSettings
 from dlightrag.application.errors import ApplicationNotFoundError
+from dlightrag.application.notices.core_types import SCHEDULE_FIRE_FAILED, SCHEDULE_PAUSED
+from dlightrag.application.notices.model import Audience, Severity
 from dlightrag.application.runs import (
     IdempotencyKeyConflict,
     RunAdmissionLimitExceededError,
@@ -44,10 +51,9 @@ from dlightrag.application.schedules.model import (
 )
 from dlightrag.application.schedules.service import ScheduleService
 from dlightrag.application.web_conversations.models import ConversationSubmissionConflict
-from dlightrag.engine.answer.goal import Goal, GoalPhase
-from dlightrag.engine.answer.goal_service import AnswerGoalService
 from dlightrag.engine.runtime.coordinator import SettledRun
 from tests.support.goals import FakeGoalStore
+from tests.support.notices import RecordingSink
 from tests.support.schedules import Clock, FakeScheduleStore
 
 USER = UserContext(user_id="dave", auth_mode="jwt", claims={"iss": "https://issuer"})
@@ -144,9 +150,10 @@ class World:
     store: FakeScheduleStore
     turns: FakeTurns
     runs: FakeRuns
-    goals: AnswerGoalService
+    goals: GoalService
     goal_store: FakeGoalStore
     firer: ScheduleFirer
+    notices: RecordingSink
 
     async def schedule(
         self,
@@ -192,7 +199,8 @@ def _world(access: AllowAllAccessControl | None = None) -> World:
     store = FakeScheduleStore(clock)
     runs = FakeRuns()
     turns, goal_store = FakeTurns(runs), FakeGoalStore()
-    goals = AnswerGoalService(store=goal_store)
+    goals = GoalService(store=goal_store)
+    notices = RecordingSink()
     firer = ScheduleFirer(
         store=store,
         turns=turns,
@@ -201,8 +209,9 @@ def _world(access: AllowAllAccessControl | None = None) -> World:
         access=access or AllowAllAccessControl(),
         settings=SETTINGS,
         clock=clock,
+        notices=notices,
     )
-    return World(clock, store, turns, runs, goals, goal_store, firer)
+    return World(clock, store, turns, runs, goals, goal_store, firer, notices)
 
 
 @pytest.fixture
@@ -1253,3 +1262,94 @@ async def test_a_manual_fire_on_a_single_time_leaves_its_state_alone(world: Worl
 
     assert started is not None and started.state is FireState.STARTED
     assert world.current(schedule).state is ScheduleState.ACTIVE
+
+
+# -- what the owner is told (ADR 0131) -------------------------------------------------------
+
+
+async def _fail_once(world: World, schedule: Schedule, error_kind: str = "model_error") -> None:
+    await world.firer.look()
+    run_id = world.fires(schedule)[-1].run_id or ""
+    world.runs.finish(run_id, "failed", error_kind=error_kind)
+    await world.firer.settle(_settled(run_id, "failed"))
+    world.clock.advance(hours=1)
+
+
+async def test_a_schedule_the_platform_pauses_raises_one_notice_for_its_owner(world: World) -> None:
+    schedule = await world.schedule(workspaces=("alpha",))
+    world.store.spent = 1_000
+
+    await world.firer.look()
+
+    (raised,) = world.notices.raised
+    assert raised.type == SCHEDULE_PAUSED.name
+    assert raised.audience == Audience.owned_by(OWNER)
+    assert raised.key == SCHEDULE_PAUSED.key(schedule.schedule_id)
+    assert raised.severity is Severity.ACTION
+    assert raised.target is not None and raised.target.ref == schedule.schedule_id
+
+
+async def test_the_failure_that_reaches_the_streak_tells_of_the_pause_and_not_of_the_failure(
+    world: World,
+) -> None:
+    schedule = await world.schedule()
+
+    for _ in range(3):
+        await _fail_once(world, schedule)
+
+    types = [draft.type for draft in world.notices.raised]
+    assert types == [SCHEDULE_FIRE_FAILED.name, SCHEDULE_FIRE_FAILED.name, SCHEDULE_PAUSED.name]
+    # The pause ends the failure Notice: it would only say the same thing again.
+    assert world.notices.resolved[-1] == (
+        Audience.owned_by(OWNER),
+        SCHEDULE_FIRE_FAILED.key(schedule.schedule_id),
+    )
+
+
+async def test_a_failed_fire_that_pauses_nothing_raises_an_info_notice_with_only_its_kind(
+    world: World,
+) -> None:
+    schedule = await world.schedule()
+
+    await _fail_once(world, schedule, error_kind="model_error")
+
+    (raised,) = world.notices.raised
+    assert raised.type == SCHEDULE_FIRE_FAILED.name
+    assert raised.severity is Severity.INFO
+    params = raised.params.model_dump(mode="json")
+    assert params["error_kind"] == "model_error"
+    assert set(params) == {"name", "error_kind", "slot"}
+
+
+async def test_a_one_time_schedule_whose_fire_failed_waits_on_its_owner(world: World) -> None:
+    schedule = await world.schedule(at=FIRST_SLOT)
+
+    await _fail_once(world, schedule)
+
+    (raised,) = world.notices.raised
+    assert raised.severity is Severity.ACTION
+
+
+async def test_a_fire_that_succeeds_resolves_the_failure_notice(world: World) -> None:
+    schedule = await world.schedule()
+    await _fail_once(world, schedule)
+
+    await world.firer.look()
+    run_id = world.fires(schedule)[-1].run_id or ""
+    world.runs.finish(run_id)
+    await world.firer.settle(_settled(run_id))
+
+    assert world.notices.resolved == [
+        (Audience.owned_by(OWNER), SCHEDULE_FIRE_FAILED.key(schedule.schedule_id))
+    ]
+
+
+async def test_a_sink_that_fails_changes_nothing_about_how_the_fire_ended(world: World) -> None:
+    schedule = await world.schedule()
+    world.notices.fails = True
+
+    for _ in range(3):
+        await _fail_once(world, schedule)
+
+    assert world.states(schedule) == ["failed", "failed", "failed"]
+    assert world.current(schedule).state is ScheduleState.PAUSED

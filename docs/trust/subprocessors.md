@@ -15,12 +15,12 @@ has a value.
 
 | Vendor | Purpose | Data it receives | Region | Default | Config |
 |---|---|---|---|---|---|
-| OpenRouter | Chat model (default role) | The Run's prompts and tool results, bounded by the model's context | US | On | `models.chat.default.base_url` |
-| DeepSeek | `extract` / `keyword` / `query` / `vlm` roles | Conversation text for extraction, planning, keyword and image work | **China** (`api.deepseek.com`) | On in the shipped config | `models.chat.roles.*` |
-| DeepSeek | Web search and fetch | The search query, or the URL to fetch | **China** (`api.deepseek.com`) | Only when a key is configured | `answer.web_sources.deepseek` |
-| Voyage AI | Embeddings and rerank | Document chunks, memory queries, retrieval passages | US | On | `models.embedding`, `models.rerank` |
-| Exa | Web search | The search query | US | Only when a key is configured | `answer.web_sources.exa` |
-| Tavily | Web search | The search query | US | Only when a key is configured | `answer.web_sources.tavily` |
+| OpenRouter | Chat model (default role) | The Run's prompts and tool results, bounded by the model's context | US | Only when an administrator binds a Connection to it | the default chat assignment's Connection |
+| DeepSeek | `extract` / `keyword` / `query` / `vlm` roles | Conversation text for extraction, planning, keyword and image work | **China** (`api.deepseek.com`) | Only when an administrator binds a Connection to it | the `extract`, `keyword`, `query` and `vlm` assignments' Connections |
+| DeepSeek | Web search and fetch | The search query, or the URL to fetch | **China** (`api.deepseek.com`) | Only when an administrator binds a Connection to it | a `deepseek` position in a Web chain |
+| Voyage AI | Embeddings and rerank | Document chunks, memory queries, retrieval passages | US | Only when an administrator binds a Connection to it | the embedding and reranker Connections |
+| Exa | Web search | The search query | US | Only when an administrator binds a Connection to it | an `exa` position in a Web chain |
+| Tavily | Web search | The search query | US | Only when an administrator binds a Connection to it | a `tavily` position in a Web chain |
 | MinerU | Document parsing | Uploaded documents | Self-hosted sidecar by default; the vendor's cloud only if configured | Self-hosted | `corpus.sidecars.mineru` |
 | Docling | Document parsing (alternative) | Uploaded documents | Self-hosted container | Off | `corpus.sidecars.docling` |
 | Object storage (S3-compatible) | Agent Mailbox objects | Mail bodies the Agent sends and receives | Deployment's bucket region | Off unless a bucket is named | `answer.agent.mailbox.bucket` |

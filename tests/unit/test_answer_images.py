@@ -8,6 +8,7 @@ from dataclasses import FrozenInstanceError
 import pytest
 from PIL import Image
 
+from dlightrag.engine.agent.run.images import RunImageBudget, RunImagePolicy
 from dlightrag.engine.ai.media import (
     ImagePayloadBudget,
     bounded_embedding_image_data_uri,
@@ -15,7 +16,6 @@ from dlightrag.engine.ai.media import (
     decode_image_base64,
     flatten_image_to_rgb,
 )
-from dlightrag.engine.answer.images import AnswerImageBudget, AnswerImagePolicy
 
 _PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
@@ -23,7 +23,7 @@ _PNG_B64 = (
 
 
 def test_answer_image_policy_is_frozen_and_creates_fresh_budgets() -> None:
-    policy = AnswerImagePolicy(
+    policy = RunImagePolicy(
         max_images=1,
         max_total_bytes=10_000,
         max_bytes_per_image=10_000,
@@ -46,7 +46,7 @@ def test_answer_image_policy_is_frozen_and_creates_fresh_budgets() -> None:
 
 
 def test_answer_image_budget_bounds_base64_images() -> None:
-    budget = AnswerImageBudget(
+    budget = RunImageBudget(
         max_images=1,
         max_total_bytes=10_000,
         max_bytes_per_image=10_000,
@@ -67,7 +67,7 @@ def test_answer_image_budget_bounds_base64_images() -> None:
 
 
 def test_answer_image_budget_passes_user_url_without_bytes_count() -> None:
-    budget = AnswerImageBudget(
+    budget = RunImageBudget(
         max_images=2,
         max_total_bytes=1,
         max_bytes_per_image=1,
@@ -88,7 +88,7 @@ def test_answer_image_budget_passes_user_url_without_bytes_count() -> None:
 def test_answer_image_budget_bounds_dict_data_uri_blocks() -> None:
     raw = _png_bytes((16, 16))
     data_uri = f"data:image/png;base64,{base64.b64encode(raw).decode('ascii')}"
-    budget = AnswerImageBudget(
+    budget = RunImageBudget(
         max_images=2,
         max_total_bytes=10_000,
         max_bytes_per_image=10_000,
@@ -113,7 +113,7 @@ def test_answer_image_budget_bounds_dict_data_uri_blocks() -> None:
 
 
 def test_answer_image_budget_rejects_invalid_base64() -> None:
-    budget = AnswerImageBudget(
+    budget = RunImageBudget(
         max_images=2,
         max_total_bytes=10_000,
         max_bytes_per_image=10_000,
@@ -131,7 +131,7 @@ def test_answer_image_budget_rejects_invalid_base64() -> None:
 def test_answer_image_budget_rejects_image_over_pixel_limit_without_consuming_budget() -> None:
     raw = _png_bytes((11, 10))
     data_uri = f"data:image/png;base64,{base64.b64encode(raw).decode('ascii')}"
-    budget = AnswerImageBudget(
+    budget = RunImageBudget(
         max_images=2,
         max_total_bytes=10_000,
         max_bytes_per_image=10_000,
@@ -150,7 +150,7 @@ def test_answer_image_budget_rejects_image_over_pixel_limit_without_consuming_bu
 def test_answer_image_budget_accepts_image_at_pixel_limit() -> None:
     raw = _png_bytes((10, 10))
     data_uri = f"data:image/png;base64,{base64.b64encode(raw).decode('ascii')}"
-    budget = AnswerImageBudget(
+    budget = RunImageBudget(
         max_images=1,
         max_total_bytes=10_000,
         max_bytes_per_image=10_000,

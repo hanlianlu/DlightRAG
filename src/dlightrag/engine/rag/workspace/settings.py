@@ -334,21 +334,16 @@ class RagSettings(FrozenSettings):
     input_root: Path = Path("dlightrag_storage/corpus")
     read_only: bool = False
 
+    # LightRAG sizes its queues when a workspace is built, so these are the process's settings;
+    # which model each call reaches is the Model Bindings revision it is pinned to.
     @property
-    def model_roles(self):
-        return self.models.chat
+    def llm_queue_timeout(self) -> int:
+        """The time a queued model call may take before LightRAG gives up on it, for every role."""
+        return self.models.lightrag.llm_timeout
 
     @property
-    def embedding(self):
-        return self.models.embedding
-
-    @property
-    def rerank(self):
-        return self.models.rerank
-
-    @property
-    def rerank_scoring_model(self):
-        return self.models.rerank.scoring_model(self.models.chat.default)
+    def embedding_queue_timeout(self) -> int:
+        return self.models.lightrag.embedding_timeout
 
     @property
     def rag_pipeline_max_async(self):
@@ -356,11 +351,11 @@ class RagSettings(FrozenSettings):
 
     @property
     def embedding_func_max_async(self):
-        return self.models.embedding.max_concurrency
+        return self.models.lightrag.embedding_concurrency
 
     @property
     def embedding_batch_num(self):
-        return self.models.embedding.batch_size
+        return self.models.lightrag.embedding_batch_size
 
     @property
     def parser_rules(self):

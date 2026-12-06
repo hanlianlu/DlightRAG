@@ -2,14 +2,21 @@
 """Real Answer Host/Agent settlements restore adopted views and located pixels."""
 
 from dataclasses import asdict
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
+from dlightrag.agent_modules.resources.tools import make_resource_reader, make_resource_viewer
+from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.engine.agent.run.attachment_replay import (
+    admit_durable_attachment_messages,
+    hydrate_attachment_messages,
 )
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, ResearchRuntimeEffects
+from dlightrag.engine.agent.run.execution.restore import restore_registry_fetches
+from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
+from dlightrag.engine.agent.run.resources.models import ResourceInput
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.session.entries import ToolResultMessageEntry
 from dlightrag.engine.agent.session.ids import LaneId, SessionId
 from dlightrag.engine.agent.session.operation import OperationCompleted
@@ -23,19 +30,10 @@ from dlightrag.engine.agent.tool_content import (
 )
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
-from dlightrag.engine.answer.execution.executor import AnswerExecutor
-from dlightrag.engine.answer.orchestration.orchestrator import (
-    AnswerOrchestrator,
-    _admit_durable_attachment_messages,
-    _hydrate_attachment_messages,
-)
-from dlightrag.engine.answer.research.runtime import FetchedResourceBuffer, ResearchRuntimeEffects
-from dlightrag.engine.answer.resources.models import ResourceInput
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.tools.resources import make_resource_reader, make_resource_viewer
 from dlightrag.engine.runtime.records import RunFetchedResource
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
 from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
+from tests.support.modules import PORTLESS_MODULES, RESEARCH_ACCEPTED, corpus_hosts
 from tests.support.resources import call, docx_images, pdf_bytes, tools
 from tests.unit.conftest import answer_image_policy, answer_model_profile
 from tests.unit.test_research_runtime_migration import _Session
@@ -111,19 +109,19 @@ async def test_host_settlement_restores_conversion_and_derivative_without_repars
         async def retrieve(*args, **kwargs):
             raise AssertionError("no corpus access")
 
-        orchestrator = AnswerOrchestrator(
-            synthesizer=cast(Any, SimpleNamespace()),
-            retrieve_knowledge_base=retrieve,
+        orchestrator = RunOrchestrator(
+            modules=PORTLESS_MODULES,
+            accepted=RESEARCH_ACCEPTED,
+            hosts=corpus_hosts(retrieve),
+            context_factory=ContextAssembler,
             model_func=model,
             model_profile=profile,
             image_budget=answer_image_policy(max_images=8).new_budget(),
             telemetry=NOOP_TELEMETRY,
             resource_reader=make_resource_reader(registry, 4000),
             resource_viewer=make_resource_viewer(registry),
-            resolved_mode="research",
-            search_toolchain=SearchToolchain(),
         )
-        prepared = orchestrator.prepare_run("read then view", registry=registry)
+        prepared = orchestrator.prepare_run("read then view")
         plan = AgentRunPlan.from_tools(
             prepared.tools,
             model_role="query",
@@ -190,22 +188,19 @@ async def test_host_settlement_restores_conversion_and_derivative_without_repars
     async def forbidden(*args, **kwargs):
         raise AssertionError("recovery cannot reselect or rerun a converter")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", forbidden)
-    executor = object.__new__(AnswerExecutor)
-    executor._store = cast(Any, stored)
-    executor._blob_store = cast(Any, stored)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
     async with ResourceRegistry(resource_secret=b"identity", cursor_secret=b"cursor") as registry:
         assert registry.register(source) == resource_id
-        restored = await executor._restore_registry_fetches(
-            registry, owner_id="owner", run_id="run"
+        restored = await restore_registry_fetches(
+            cast(Any, stored), cast(Any, stored), registry, owner_id="owner", run_id="run"
         )
         read, _ = tools(registry)
         result = await call(read, resource_id=resource_id)
         assert "extraction_status=" in result.text_content
         messages = [{"role": "tool", **tool_content_message_fields(parts)}]
         replay_budget = answer_image_policy(max_images=1).new_budget()
-        admissions = _admit_durable_attachment_messages(messages, restored, replay_budget)
-        _hydrate_attachment_messages(messages, restored, admissions=admissions)
+        admissions = admit_durable_attachment_messages(messages, restored, replay_budget)
+        hydrate_attachment_messages(messages, restored, admissions=admissions)
         assert messages[0]["attachments"][0]["data_url"].startswith("data:image/")
         assert replay_budget.count == 1
         assert messages[0]["attachments"][0]["source"] == asdict(attachment.source)

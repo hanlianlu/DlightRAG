@@ -124,9 +124,26 @@ a.dl-btn {
     text-decoration: none;
 }
 
+/* A button's face may hold an icon beside its words (an add mark before the label, a chevron after it). The
+ * icon is a block, which the native button's own flow would stack over the text, so a face that holds one
+ * lays its content out as a row, still centred as a native button centres it. A feature that wants the
+ * words and the mark apart says `justify-content`. */
+.dl-btn:has(> .dl-icon) {
+    align-items: center;
+    display: inline-flex;
+    gap: var(--space-inline);
+    justify-content: center;
+}
+
 /* Destructive text affordance on the shared button geometry. */
 .dl-btn-danger-text {
     color: var(--color-danger);
+}
+
+.dl-dialog-actions button:focus-visible,
+.dl-btn:focus-visible {
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: 2px;
 }
 
 .dl-dialog-actions button:disabled,
@@ -142,6 +159,22 @@ a.dl-btn {
     color: var(--color-text-primary);
 }
 
+/* The one affirmative action among plain ones: the action fill on the plain button's own geometry, so it
+ * differs from its neighbours in colour and in nothing else. Height, padding, weight and the focus ring are
+ * the face's, and a disabled one dims and takes no hover with the rest. It composes with `.dl-btn`, which
+ * is also what lets it outrank the face a dialog's action row gives its buttons without a class. */
+.dl-btn.dl-btn-primary {
+    background: var(--color-action-bg);
+    border-color: var(--color-action-border);
+    color: var(--color-on-action);
+}
+
+.dl-btn.dl-btn-primary:hover:not(:disabled) {
+    background: var(--color-action-bg-hover);
+    border-color: var(--color-action-border-hover);
+    color: var(--color-on-action);
+}
+
 .dl-dialog-actions .dl-dialog-danger {
     background: var(--color-danger-bg);
     border-color: transparent;
@@ -154,26 +187,6 @@ a.dl-btn {
     color: var(--color-on-danger);
 }
 
-/* The dialog's one affirmative action, beside its plain ones: the action fill on the same geometry as
- * theirs, so it differs from them in colour and in nothing else. A disabled one dims and takes no hover
- * with the rest of the row. */
-.dl-dialog-actions .dl-dialog-primary {
-    background: var(--color-action-bg);
-    border-color: var(--color-action-border);
-    color: var(--color-on-action);
-}
-
-.dl-dialog-actions .dl-dialog-primary:focus-visible {
-    outline: 2px solid var(--focus-ring-color);
-    outline-offset: 2px;
-}
-
-.dl-dialog-actions .dl-dialog-primary:hover:not(:disabled) {
-    background: var(--color-action-bg-hover);
-    border-color: var(--color-action-border-hover);
-    color: var(--color-on-action);
-}
-
 /* === Text action === */
 
 /* A control whose face is its own words: unlike `.dl-btn`, nothing is drawn around it, so it can
@@ -181,7 +194,12 @@ a.dl-btn {
  * record's skipped-read disclosure. The feature owns where it stands and what it says; the
  * primitive owns the face: caption type, the accent text role, one line, the WCAG 2.2 target-size
  * floor, the focus ring, and the hover both themes can show (Mineral Light has no darker gold, so
- * hover underlines). */
+ * hover underlines).
+ *
+ * The hit target is `--size-button`, the one ladder every control reads: a chip is that tall, and this
+ * control reaches it with an invisible extension of its own, as `dl-switch` does, so a caption line keeps
+ * its layout while a tap beside the words still lands. The product raises `--size-button` to the control
+ * hit target below 1200px, which is where a finger is the pointer; the primitive states no breakpoint. */
 .dl-text-action {
     align-items: center;
     appearance: none;
@@ -196,7 +214,14 @@ a.dl-btn {
     line-height: var(--line-height-control);
     min-block-size: var(--size-target-min);
     padding: 0;
+    position: relative;
     white-space: nowrap;
+}
+
+.dl-text-action::before {
+    content: '';
+    inset: min(0px, calc((100% - var(--size-button)) / 2));
+    position: absolute;
 }
 
 .dl-text-action:focus-visible {
@@ -350,7 +375,11 @@ a.dl-btn {
     cursor: pointer;
     display: inline-flex;
     font-size: var(--font-size-caption);
-    min-block-size: var(--size-target-min);
+    justify-content: center;
+
+    /* A short word ("On") is no narrower than the chip is tall, so a finger finds it as it finds a tall one. */
+    min-block-size: var(--size-button);
+    min-inline-size: var(--size-button);
     padding-inline: var(--space-component);
     position: relative;
     transition:
@@ -396,6 +425,97 @@ a.dl-btn {
     .dl-chip:has(input:checked) {
         background: Highlight;
         border-color: Highlight;
+        color: HighlightText;
+    }
+}
+
+/* === Tabs === */
+
+/* A tablist on native buttons: a `.dl-tabs` element with `role="tablist"` around `.dl-tab` buttons with
+ * `role="tab"`. The owner names the tablist, says which tab is selected (`aria-selected`, with a roving
+ * `tabindex`: 0 on the selected tab, -1 on the rest), what each one controls (`aria-controls`), and what a
+ * change does. The primitive owns the segmented bar: its border and corners, one equal column per tab, the
+ * hover, the selected look, the control height, and the focus ring.
+ *
+ * The selected tab wears the navigation item's selected look (`--color-selected-row` under primary text)
+ * rather than the chip's gold: a tab, like a navigation item, says which page of the same place is
+ * showing, where a chip says which value was chosen. That tint is the row's own, and on the dark page it sits
+ * about 1.03:1 from the hover tint, so it cannot be the only cue: the selected tab also carries the accent
+ * indicator along its foot, which neither a hover nor a focus ring draws. A tab does not clip, so the
+ * keyboard ring is drawn outside it like every other control's; the first and last tab round their outer
+ * corners to the bar's own radius less its border instead, which keeps a selected tab's fill inside the
+ * border without a clip. */
+.dl-tabs {
+    border: 1px solid var(--color-border-strong);
+    border-radius: var(--radius-control);
+    display: grid;
+    grid-auto-columns: 1fr;
+    grid-auto-flow: column;
+    inline-size: fit-content;
+    max-inline-size: 100%;
+}
+
+.dl-tab {
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    color: var(--color-text-muted);
+    cursor: pointer;
+    font: inherit;
+    font-size: var(--font-size-detail);
+    min-block-size: var(--size-button);
+    min-inline-size: 0;
+    overflow: hidden;
+    padding-inline: var(--space-component);
+    text-overflow: ellipsis;
+    transition:
+        background var(--duration-control) var(--easing-standard),
+        color var(--duration-control) var(--easing-standard);
+    white-space: nowrap;
+}
+
+.dl-tab + .dl-tab {
+    border-inline-start: 1px solid var(--color-border-strong);
+}
+
+.dl-tab:first-child {
+    border-end-start-radius: calc(var(--radius-control) - 1px);
+    border-start-start-radius: calc(var(--radius-control) - 1px);
+}
+
+.dl-tab:last-child {
+    border-end-end-radius: calc(var(--radius-control) - 1px);
+    border-start-end-radius: calc(var(--radius-control) - 1px);
+}
+
+.dl-tab:focus-visible {
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: 2px;
+}
+
+.dl-tab:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+}
+
+.dl-tab:hover:not(:disabled) {
+    background: var(--color-bg-hover);
+    color: var(--color-text-primary);
+}
+
+.dl-tab[aria-selected='true'],
+.dl-tab[aria-selected='true']:hover:not(:disabled) {
+    background: var(--color-selected-row);
+    box-shadow: inset 0 -2px 0 var(--color-accent-action);
+    color: var(--color-text-primary);
+}
+
+@media (forced-colors: active) {
+    /* Forced colors drop the tint and the shadow, so the tab that is showing says so with the system
+     * highlight. */
+    .dl-tab[aria-selected='true'],
+    .dl-tab[aria-selected='true']:hover:not(:disabled) {
+        background: Highlight;
         color: HighlightText;
     }
 }
@@ -489,6 +609,39 @@ a.dl-btn {
     font-size: var(--font-size-caption);
 }
 
+/* A count that waits on the reader (the sidebar's Notices row and the compact drawer's opener): a filled
+ * pill so it reads apart from a neutral status count like Scheduled's. Action waits on the reader on the
+ * action role; `data-tone="alert"` marks something broken on the danger role. The row's accessible name
+ * carries the meaning in words, never the colour alone. */
+.dl-nav-item-status--count {
+    align-items: center;
+    background: var(--color-action-bg);
+    border-radius: var(--radius-pill);
+    color: var(--color-on-action);
+    display: inline-flex;
+    font-size: var(--font-size-caption);
+    font-weight: 600;
+    justify-content: center;
+    line-height: var(--line-height-control);
+    min-block-size: 1.25rem;
+    min-inline-size: 1.25rem;
+    padding-inline: var(--space-inline);
+}
+
+.dl-nav-item-status--count[data-tone='alert'] {
+    background: var(--color-danger-bg);
+    color: var(--color-on-danger);
+}
+
+@media (forced-colors: active) {
+    .dl-nav-item-status--count,
+    .dl-nav-item-status--count[data-tone='alert'] {
+        background: Highlight;
+        border: 1px solid Highlight;
+        color: HighlightText;
+    }
+}
+
 .dl-nav-item-disclosure {
     color: var(--color-text-subtle);
     display: none;
@@ -533,6 +686,7 @@ a.dl-btn {
     border-radius: var(--radius-card);
     list-style: none;
     margin: 0;
+    min-inline-size: 0;
     overflow: clip;
     padding: 0;
 }
@@ -599,7 +753,7 @@ a.dl-btn {
 }
 
 label.dl-dialog-checkbox:has(input:focus-visible) {
-    outline: 2px solid var(--color-control-ring);
+    outline: 2px solid var(--focus-ring-color);
     outline-offset: 2px;
 }
 
@@ -629,6 +783,45 @@ label.dl-dialog-checkbox--row:has(input:focus-visible) {
     outline-offset: -2px;
 }
 
+/* === Field ===
+ *
+ * A labelled control and what is said about it: `.dl-field` stacks them (a `label`, a `div`, or a `fieldset`
+ * around a group of radios, whose `legend` is the label), `.dl-field-label` is the quiet name over the control
+ * or the value, and `.dl-field-error` is the line under it when the control's content is refused. The label is
+ * caption-sized and muted so that the control and what is in it carry the form. The error is detail-sized,
+ * not caption-sized: it is the one line a field has that the reader must act on, and caption text reads at
+ * about 11px, too small to carry a refusal. A `role="alert"` or `aria-describedby` link is the owner's. The one
+ * column may shrink below its control's intrinsic width, so a text field never widens its field. */
+.dl-field {
+    /* A field in a row that is taller than it is keeps its label on its control, not spread over the row. */
+    align-content: start;
+    border: 0;
+    display: grid;
+    gap: var(--space-inline);
+    grid-template-columns: minmax(0, 1fr);
+    min-inline-size: 0;
+}
+
+/* A fieldset's legend is not a grid item, so the gap does not part it from the control: its margin does,
+ * by the same measure. */
+fieldset.dl-field > legend {
+    margin-block-end: var(--space-inline);
+}
+
+.dl-field-label {
+    color: var(--color-text-muted);
+    font-size: var(--font-size-caption);
+    font-weight: 500;
+    margin: 0;
+}
+
+.dl-field-error {
+    color: var(--color-danger);
+    font-size: var(--font-size-detail);
+    line-height: var(--line-height-control);
+    margin: 0;
+}
+
 .dl-input,
 .dl-dialog-input {
     background: var(--color-bg-subtle);
@@ -639,7 +832,6 @@ label.dl-dialog-checkbox--row:has(input:focus-visible) {
     font-size: var(--font-size-detail);
     height: var(--size-button);
     line-height: var(--line-height-control);
-    outline: none;
     padding-block: 0;
     padding-inline: var(--space-component);
 }
@@ -650,16 +842,29 @@ label.dl-dialog-checkbox--row:has(input:focus-visible) {
     width: 100%;
 }
 
-textarea.dl-dialog-input {
+textarea:is(.dl-input, .dl-dialog-input) {
     height: auto;
     min-height: calc(var(--size-button) * 2);
     padding-block: var(--space-tight);
     resize: vertical;
 }
 
-.dl-input:focus,
-.dl-dialog-input:focus {
-    border-color: var(--color-accent-border);
+/* A field whose content is refused says so on its border as well as in its error line. The border is the
+ * danger colour, 3:1 against the field and the surface in both themes; focused, the ring covers it, and the
+ * error line (`.dl-field-error`) and `aria-invalid` carry the state for the reader typing and for assistive
+ * technology, as they do under forced colors, which draw every border in one colour. */
+:is(.dl-input, .dl-dialog-input)[aria-invalid='true'] {
+    border-color: var(--color-danger);
+}
+
+/* A field takes the focus ring on its own border, inside its box: a field stands in a scrolling dialog body
+ * or popover, and a ring drawn outside it would be cut at that scroll edge. The 2px ring covers the 1px
+ * border and the first pixel of the padding, so it reads against the surface outside the field and the field
+ * fill inside it, which `ui/geometry.browser.test.ts` measures at 3:1 in both themes. */
+.dl-input:focus-visible,
+.dl-dialog-input:focus-visible {
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: -2px;
 }
 
 /* One quiet line that says what is happening, or what is missing. */
@@ -667,6 +872,78 @@ textarea.dl-dialog-input {
     color: var(--color-text-muted);
     font-size: var(--font-size-caption);
     line-height: var(--line-height-control);
+}
+
+/* A small status word on a pill: what a row is (a kind, a state, "credential"), set in line with the row's
+ * own words and carrying no action. Neutral by default (muted caption text on a hairline); semantic tones
+ * (`data-tone="alert" | "action" | "active"`) add a tinted surface and matching border/ink that hold AA
+ * contrast in both themes and collapse to system colours under forced colors. */
+.dl-tag {
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-pill);
+    color: var(--color-text-muted);
+    display: inline-block;
+    font-size: var(--font-size-caption);
+    line-height: var(--line-height-control);
+    padding-inline: var(--space-tight);
+    white-space: nowrap;
+}
+
+.dl-tag[data-tone='alert'] {
+    background: var(--color-danger-surface);
+    border-color: var(--color-danger);
+    color: var(--color-danger);
+}
+
+.dl-tag[data-tone='action'] {
+    background: var(--color-action-bg-subtle);
+    border-color: var(--color-accent-border);
+    color: var(--color-accent-text);
+}
+
+.dl-tag[data-tone='active'] {
+    background: var(--color-bg-hover);
+    border-color: var(--color-border-strong);
+    color: var(--color-text-secondary);
+}
+
+@media (forced-colors: active) {
+    .dl-tag[data-tone='alert'],
+    .dl-tag[data-tone='action'] {
+        background: Canvas;
+        border-color: Highlight;
+        color: CanvasText;
+    }
+
+    .dl-tag[data-tone='active'] {
+        background: Canvas;
+        border-color: CanvasText;
+        color: CanvasText;
+    }
+}
+
+/* A 6px semantic dot marking an unread item without visual clutter: action-toned by default,
+ * danger-toned under `data-tone="alert"`, and system Highlight under forced colors. Decorative;
+ * the owning row carries the unread state in text or attributes. */
+.dl-unread-dot {
+    background: var(--color-accent-action);
+    block-size: 6px;
+    border-radius: var(--radius-circle);
+    display: inline-block;
+    flex: none;
+    inline-size: 6px;
+}
+
+.dl-unread-dot[data-tone='alert'] {
+    background: var(--color-danger);
+}
+
+@media (forced-colors: active) {
+    .dl-unread-dot,
+    .dl-unread-dot[data-tone='alert'] {
+        background: Highlight;
+        forced-color-adjust: none;
+    }
 }
 
 /* The words a reader searched for, marked where they appear. */
@@ -696,6 +973,18 @@ textarea.dl-dialog-input {
     top: auto;
 }
 
+/* The picker is the positioned wrapper its panel anchors to: the panel opens below its trigger, as every other
+ * anchored surface does. The element owns the open state and its attributes (design-system/elements/picker.ts). */
+dl-picker {
+    display: inline-flex;
+    position: relative;
+}
+
+/* The element sets `hidden` on its panel once it is upgraded; until then, or without it, the panel is not shown. */
+dl-picker:not([open]) > [data-picker-panel] {
+    display: none;
+}
+
 /* === Shared popovers === */
 
 .dl-popover {
@@ -710,14 +999,6 @@ textarea.dl-dialog-input {
     overscroll-behavior: contain;
     padding: var(--space-tight);
     z-index: 1000;
-}
-
-.dl-popover--workspace {
-    width: clamp(220px, 22vw, 280px);
-}
-
-.dl-popover--ingest {
-    width: clamp(200px, 20vw, 260px);
 }
 
 .dl-popover[hidden] {
@@ -757,7 +1038,8 @@ textarea.dl-dialog-input {
 /* === Popover choice marker ===
  *
  * The ring a popover row's choice wears: one ring in both states, the accent dot inside it when
- * the row states that it is pressed. The search scope and the Files panel's ingest target both
+ * the row states that it is chosen: `aria-current="true"` on the one choice of a single-choice list (the
+ * picker states it), `aria-pressed="true"` on a row that toggles among several (the search scope). The search scope and the Files panel's ingest target both
  * draw it, so the drawing lives here and not in either feature's module; one drawing is what
  * keeps the two lists looking like the same control. */
 .dl-popover-radio {
@@ -769,7 +1051,7 @@ textarea.dl-dialog-input {
     width: var(--size-radio);
 }
 
-.dl-popover-item[aria-pressed='true'] .dl-popover-radio {
+.dl-popover-item:is([aria-pressed='true'], [aria-current='true']) .dl-popover-radio {
     background: radial-gradient(
         circle at 50% 50%,
         var(--color-accent-action) 0 calc(var(--size-radio) * 0.23),
@@ -787,24 +1069,11 @@ textarea.dl-dialog-input {
     padding: var(--space-tight) 0 0;
 }
 
+/* A `.dl-input` that shares its line with the button beside it: the field's face, flexing, and a tighter inset. */
 .dl-popover-input {
-    background: var(--color-bg-subtle);
-    border: 1px solid var(--color-border-subtle);
-    border-radius: var(--radius-control);
-    color: var(--color-text-primary);
     flex: 1;
-    font: inherit;
-    font-size: var(--font-size-detail);
-    height: var(--size-button);
-    line-height: var(--line-height-control);
     min-width: 0;
-    outline: none;
-    padding-block: 0;
     padding-inline: var(--space-tight);
-}
-
-.dl-popover-input:focus {
-    border-color: var(--color-accent-border);
 }
 
 .dl-popover-input::placeholder {

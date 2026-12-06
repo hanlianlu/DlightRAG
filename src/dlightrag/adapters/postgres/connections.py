@@ -32,6 +32,7 @@ from dlightrag.application.connections.models import (
     ConnectionsError,
     DispatchCredentials,
     GrantRefreshClaim,
+    NeedsAuthorization,
     OAuthFlow,
     PinnedCatalogue,
     PinnedToolFact,
@@ -42,15 +43,15 @@ from dlightrag.application.connections.models import (
 )
 from dlightrag.application.connections.naming import name_catalogue
 from dlightrag.application.connections.policy import ConnectionPolicy, GrantKind, StatedHeaders
-from dlightrag.engine.agent.session.effects import canonical_json, schema_digest
-from dlightrag.engine.agent.session.operation import ToolEffectPending, decode_operation_state
-from dlightrag.engine.agent.tools.contracts import ToolRuntime
-from dlightrag.engine.answer.execution.connection_binding import (
+from dlightrag.engine.agent.run.bindings import (
     ResearchToolClaim,
     RunConnectionBinding,
     StaleConnectionBindingError,
     decode_connection_bindings,
 )
+from dlightrag.engine.agent.session.effects import canonical_json, schema_digest
+from dlightrag.engine.agent.session.operation import ToolEffectPending, decode_operation_state
+from dlightrag.engine.agent.tools.contracts import ToolRuntime
 
 logger = logging.getLogger(__name__)
 
@@ -425,6 +426,24 @@ class PGConnectionsStore(PostgresOperationRunner):
                     owner_id,
                 )
                 return revision, tuple(_stored(row) for row in rows)
+
+        return await self._run(operation)
+
+    async def needs_authorization(self) -> tuple[NeedsAuthorization, ...]:
+        async def operation(conn: Any) -> tuple[NeedsAuthorization, ...]:
+            rows = await conn.fetch(
+                """SELECT owner_id,connection_id,label FROM dlightrag_connection_heads
+                WHERE tombstoned_at IS NULL AND enabled AND observed_status='needs-auth'
+                ORDER BY owner_id,connection_id"""
+            )
+            return tuple(
+                NeedsAuthorization(
+                    owner_id=str(row["owner_id"]),
+                    connection_id=str(row["connection_id"]),
+                    label=str(row["label"]),
+                )
+                for row in rows
+            )
 
         return await self._run(operation)
 
@@ -1162,9 +1181,11 @@ class PGConnectionsStore(PostgresOperationRunner):
 
         await self._run_once(operation)
 
-    async def rotation_candidates(
-        self, *, key_ids: Sequence[str], limit: int
+    async def sealed_under(
+        self, *, key_ids: Sequence[str], after: tuple[str, ...] | None, limit: int
     ) -> tuple[StoredGrant, ...]:
+        owner_id, connection_id, grant_id = after or ("", "", "")
+
         async def operation(conn: Any) -> tuple[StoredGrant, ...]:
             rows = await conn.fetch(
                 """SELECT r.*,g.endpoint_json FROM dlightrag_connection_grants r
@@ -1172,8 +1193,12 @@ class PGConnectionsStore(PostgresOperationRunner):
                 JOIN dlightrag_connection_generations g ON (g.owner_id,g.connection_id,g.generation)=(h.owner_id,h.connection_id,h.head_generation)
                 WHERE r.status='active' AND r.encrypted_envelope IS NOT NULL AND r.key_id=ANY($1::text[])
                 AND (r.refresh_expires_at IS NULL OR r.refresh_expires_at<=clock_timestamp())
-                AND g.grant_id=r.grant_id ORDER BY r.owner_id,r.connection_id,r.grant_id LIMIT $2""",
+                AND (r.owner_id,r.connection_id,r.grant_id)>($2,$3,$4)
+                AND g.grant_id=r.grant_id ORDER BY r.owner_id,r.connection_id,r.grant_id LIMIT $5""",
                 list(key_ids),
+                owner_id,
+                connection_id,
+                grant_id,
                 limit,
             )
             return tuple(
@@ -1193,7 +1218,7 @@ class PGConnectionsStore(PostgresOperationRunner):
 
         return await self._run_once(operation)
 
-    async def reencrypt_grant(self, *, grant: StoredGrant, key_id: str, envelope: str) -> bool:
+    async def reseal(self, grant: StoredGrant, /, *, key_id: str, envelope: str) -> bool:
         # Cosmetic rotation must not discard an externally rotated refresh token.
         # A lease can start after selection; recheck it in the head-locked CAS.
         async def operation(conn: Any) -> bool:

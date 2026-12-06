@@ -3,31 +3,53 @@
 
 ``TextEmbedder`` keeps dense recall optional and backend-independent;
 ``NullEmbedder`` is the zero-configuration default for standalone hosts
-(sparse + exact legs only). ``BM25Languages`` decides which language each fact
-is indexed under; ``ChineseAndEnglish`` is the standalone default.
-``SearchCandidate`` is the leg-tagged candidate a storage adapter returns in
-per-leg rank order. PostgreSQL-specific connection and migration shapes live in
-``_storage.pg``, not here.
+(sparse + exact legs only). ``vector_space`` names the space an embedder writes
+in, the identity every stored vector carries. ``BM25Languages`` decides which
+language each fact is indexed under; ``ChineseAndEnglish`` is the standalone
+default. ``SearchCandidate`` is the leg-tagged candidate a storage adapter
+returns in per-leg rank order. PostgreSQL-specific connection and migration
+shapes live in ``_storage.pg``, not here.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 
 from dlightrag_memory.models import MemoryRecord
 
 type Vector = Sequence[float]
 
+#: Marks a fingerprint as a vector space; what an embedder stated before it existed does not carry it.
+_SPACE_PREFIX = "space:"
+
+
+def vector_space(model: str, dim: int) -> str:
+    """The identity of the space an embedder's vectors are in: its model and dimension.
+
+    A vector from another model of the same dimension raises no error where it is compared,
+    so this pair, and nothing about where the model is served from, is what two vectors must
+    share to be compared. A second account or a gateway for the same model keeps the space.
+    """
+    return f"{_SPACE_PREFIX}{model}@{dim}"
+
 
 class TextEmbedder(Protocol):
     """Produce one embedding space for memory bodies.
 
-    ``embedding_fingerprint`` identifies the embedding model; an adapter
+    ``embedding_fingerprint`` is the space's ``vector_space``; an adapter
     stores it with every vector so a model change invalidates the dense index
-    instead of silently comparing across spaces. ``relevance_floor`` is the
+    instead of silently comparing across spaces. An embedder whose space can
+    change mid-process reports the space an ``embed_*`` call starts in: the
+    adapter reads the fingerprint and starts the call with nothing between,
+    so the vector it stores is in the space it recorded. ``dim`` is ``0``
+    where there is no space to embed in. ``embed_query`` raises
+    ``EmbeddingUnavailableError`` where the embedder is out of reach by its
+    configuration (no credentials), so recall serves without the dense leg;
+    ``embed_documents`` raises what it was given, since a write does not go on
+    without its vector. ``relevance_floor`` is the
     cosine similarity at or above which a query and a remembered fact are
     related in this space; ``None`` means the model is uncalibrated, so dense
     similarity alone never makes a fact relevant.
@@ -39,11 +61,22 @@ class TextEmbedder(Protocol):
     @property
     def relevance_floor(self) -> float | None: ...
 
-    dim: int
+    @property
+    def dim(self) -> int: ...
 
     async def embed_documents(self, texts: Sequence[str]) -> Sequence[Vector]: ...
 
     async def embed_query(self, text: str) -> Vector: ...
+
+
+@runtime_checkable
+class ChangingEmbedder(Protocol):
+    """An embedder whose space can change, or appear, after the store is built: it says when.
+
+    The subscriber must be quick; it runs wherever the embedder learns of the change.
+    """
+
+    def on_change(self, subscriber: Callable[[], None]) -> None: ...
 
 
 class NullEmbedder:
@@ -116,10 +149,12 @@ class SearchCandidate:
 
 __all__ = [
     "BM25Languages",
+    "ChangingEmbedder",
     "ChineseAndEnglish",
     "NullEmbedder",
     "SearchCandidate",
     "SearchLeg",
     "TextEmbedder",
     "Vector",
+    "vector_space",
 ]

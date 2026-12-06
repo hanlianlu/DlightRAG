@@ -15,10 +15,11 @@ _EXTENSION_VERSIONS_SQL = (
 )
 
 # DlightRAG's PostgreSQL major is a hard runtime requirement, not a tunable:
-# pgvector halfvec, pg_textsearch, and pg_jieba are all pinned to the PG18
-# ecosystem. It is a named constant (not config) so it cannot be
-# lowered into a cryptic runtime failure.
-REQUIRED_POSTGRES_MAJOR = 18
+# the image (postgres/Dockerfile) installs pgvector, pg_textsearch and pg_jieba
+# built for PostgreSQL 19, and the data directory is tied to that major. It is
+# a named constant (not config) so it cannot be lowered into a cryptic runtime
+# failure.
+REQUIRED_POSTGRES_MAJOR = 19
 
 
 def parse_server_version_num(value: str | int) -> int:

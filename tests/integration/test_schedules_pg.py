@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Integration tests for Schedules and their Fires on PostgreSQL 18 (ADR 0103).
+"""Integration tests for Schedules and their Fires on PostgreSQL (ADR 0103).
 
 The queue is the database, so the contract worth testing is the one only a database can keep: that
 two processes claiming at the same moment write one Fire for a slot, that a Fire's ending and its
@@ -153,7 +153,7 @@ async def test_keeping_an_identity_drops_the_records_nobody_can_use_any_more(
     assert [row["owner_id"] for row in kept] == [OWNER]
 
 
-async def test_a_schedule_says_who_last_wrote_it_and_only_two_values_hold(
+async def test_a_schedule_says_who_last_wrote_it_and_only_three_values_hold(
     store: PGScheduleStore, pool: Any
 ) -> None:
     made = await store.create(replace(_schedule(), changed_by="agent"), max_active=20)
@@ -169,6 +169,10 @@ async def test_a_schedule_says_who_last_wrote_it_and_only_two_values_hold(
     )
     assert resumed is not None and resumed.changed_by == "agent"
     assert (await store.get(OWNER, made.schedule_id)) == resumed
+    # The deployment's own one-off Schedules (ADR 0126) say so, and read back as such.
+    deployed = await store.create(replace(_schedule(), changed_by="system"), max_active=20)
+    assert deployed.changed_by == "system"
+    assert (await store.get(OWNER, deployed.schedule_id)) == deployed
 
     async with pool.acquire() as conn:
         with pytest.raises(asyncpg.CheckViolationError, match="changed_by_check"):
@@ -356,6 +360,25 @@ async def test_a_paused_schedule_is_not_claimed_and_resume_keeps_its_place(
     )
     assert resumed.next_fire_at == created.next_fire_at
     assert (await store.claim_due(NOW, limit=20, fires_kept=200, plan=_plan())).schedules == 1
+
+
+async def test_the_schedules_the_platform_paused_are_every_owners_that_hold_a_reason(
+    store: PGScheduleStore,
+) -> None:
+    by_platform = await store.create(_schedule(), max_active=20)
+    by_owner = await store.create(_schedule(), max_active=20)
+    other = await store.create(_schedule(owner=owner_id_from_user(OTHER)), max_active=20)
+    still_active = await store.create(_schedule(), max_active=20)
+    await store.pause(OWNER, by_platform.schedule_id, reason="it failed three times in a row")
+    await store.pause(OWNER, by_owner.schedule_id, reason=None)
+    await store.pause(other.owner_id, other.schedule_id, reason="over its ceiling")
+
+    paused = await store.platform_paused()
+
+    assert {item.schedule_id for item in paused} == {by_platform.schedule_id, other.schedule_id}
+    assert still_active.schedule_id not in {item.schedule_id for item in paused}
+    await store.resume(OWNER, by_platform.schedule_id, principal=USER, max_active=20)
+    assert {item.schedule_id for item in await store.platform_paused()} == {other.schedule_id}
 
 
 async def test_an_owner_holds_at_most_the_allowed_active_schedules(store: PGScheduleStore) -> None:

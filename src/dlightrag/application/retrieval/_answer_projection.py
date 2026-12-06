@@ -4,16 +4,19 @@
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from dlightrag.agent_modules.corpus.evidence import corpus_evidence
+from dlightrag.application.answer.capabilities import AnswerCapabilityCoordinator
+from dlightrag.application.answer.model_runtime import AnswerModelRuntime
+from dlightrag.application.answer.resources.images import prepare_query_images
 from dlightrag.application.retrieval.service import ProjectedRetrieval, RetrieveProjection
-from dlightrag.engine.answer.capabilities import AnswerCapabilityCoordinator
-from dlightrag.engine.answer.citations.source_builder import build_sources
-from dlightrag.engine.answer.citations.sources import (
+from dlightrag.engine.ai.bindings import Bindings
+from dlightrag.engine.evidence.citations.source_builder import build_sources
+from dlightrag.engine.evidence.citations.sources import (
     SourceDownloadLinkBuilder,
-    project_contexts_for_client,
     project_source_payloads,
 )
-from dlightrag.engine.answer.model_runtime import AnswerModelRuntime
-from dlightrag.engine.answer.resources.images import prepare_query_images
+from dlightrag.engine.evidence.model import PassageItem
+from dlightrag.engine.evidence.public import public_contexts
 from dlightrag.engine.rag.retrieval.results import (
     RetrievalResult,
 )
@@ -31,13 +34,13 @@ class AnswerQueryImagePreparer:
         self._capabilities = capabilities
         self._models = models
 
-    async def __call__(self, images: Sequence[Mapping[str, Any]]) -> list[str]:
+    async def __call__(self, bindings: Bindings, images: Sequence[Mapping[str, Any]]) -> list[str]:
         if not images:
             return []
-        await self._capabilities.refresh_vlm()
+        await self._capabilities.refresh_vlm(bindings)
         return await prepare_query_images(
             query_images=[dict(image) for image in images],
-            describer=self._models.query_image_describer(),
+            describer=self._models.query_image_describer(bindings),
         )
 
 
@@ -46,9 +49,13 @@ def project_answer_retrieval(
     projection: RetrieveProjection,
 ) -> ProjectedRetrieval:
     """Reuse Answer's canonical source/context projection for retrieval readers."""
+    items = corpus_evidence(result.contexts).items
     sources = build_sources(
-        result.contexts,
+        [item for item in items if isinstance(item, PassageItem)],
         image_url_prefix=projection.image_url_prefix,
+    )
+    visual_workspaces = (
+        set(projection.visual_workspaces) if projection.visual_workspaces is not None else None
     )
     source_payloads = project_source_payloads(
         sources,
@@ -58,16 +65,12 @@ def project_answer_retrieval(
             if projection.downloadable_workspaces is not None
             else None
         ),
-        visual_workspaces=(
-            set(projection.visual_workspaces) if projection.visual_workspaces is not None else None
-        ),
+        visual_workspaces=visual_workspaces,
     )
-    contexts = project_contexts_for_client(
-        result.contexts,
+    contexts = public_contexts(
+        items,
         image_url_prefix=projection.image_url_prefix,
-        visual_workspaces=(
-            set(projection.visual_workspaces) if projection.visual_workspaces is not None else None
-        ),
+        visual_workspaces=visual_workspaces,
     )
     return ProjectedRetrieval(
         contexts=contexts,

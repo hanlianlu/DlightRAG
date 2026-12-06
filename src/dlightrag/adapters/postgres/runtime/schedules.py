@@ -98,7 +98,7 @@ CREATE TABLE IF NOT EXISTS dlightrag_schedules (
                AND (state <> 'completed' OR next_fire_at IS NULL)),
     CONSTRAINT dlightrag_schedules_pause_check
         CHECK ((state = 'paused') OR pause_reason IS NULL),
-    CONSTRAINT dlightrag_schedules_changed_by_check CHECK (changed_by IN ('owner', 'agent'))
+    CONSTRAINT dlightrag_schedules_changed_by_check CHECK (changed_by IN ('owner', 'agent', 'system'))
 )
 """
 
@@ -300,6 +300,11 @@ WHERE owner_id = $1 AND updated_at > NOW() - INTERVAL '1 day'
 
 _LIST = """
 SELECT * FROM dlightrag_schedules WHERE owner_id = $1 ORDER BY created_at, schedule_id
+"""
+
+_LIST_PLATFORM_PAUSED = """
+SELECT * FROM dlightrag_schedules
+WHERE state = 'paused' AND pause_reason IS NOT NULL ORDER BY owner_id, schedule_id
 """
 
 _EDIT = """
@@ -581,8 +586,12 @@ def _schedule_from_row(row: Any) -> Schedule:
         resumed_at=row["resumed_at"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
-        changed_by="agent" if row["changed_by"] == "agent" else "owner",
+        changed_by=_changed_by(str(row["changed_by"])),
     )
+
+
+def _changed_by(value: str) -> ChangedBy:
+    return "agent" if value == "agent" else "system" if value == "system" else "owner"
 
 
 def _mode(value: str) -> ScheduleMode:
@@ -688,6 +697,12 @@ class PGScheduleStore(PostgresOperationRunner):
     async def list(self, owner_id: str) -> tuple[Schedule, ...]:
         async def operation(conn: Any) -> tuple[Schedule, ...]:
             return tuple(_schedule_from_row(row) for row in await conn.fetch(_LIST, owner_id))
+
+        return await self._run(operation)
+
+    async def platform_paused(self) -> tuple[Schedule, ...]:
+        async def operation(conn: Any) -> tuple[Schedule, ...]:
+            return tuple(_schedule_from_row(row) for row in await conn.fetch(_LIST_PLATFORM_PAUSED))
 
         return await self._run(operation)
 

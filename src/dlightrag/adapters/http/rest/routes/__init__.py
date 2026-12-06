@@ -9,7 +9,9 @@ from .files import router as files_router
 from .images import router as images_router
 from .memory import router as memory_router
 from .metadata import router as metadata_router
+from .model_bindings import router as model_bindings_router
 from .model_catalogue import router as model_catalogue_router
+from .model_connections import router as model_connections_router
 from .rag import router as rag_router
 from .runs import router as runs_router
 from .schedules import router as schedules_router
@@ -28,6 +30,8 @@ router.include_router(files_router)
 router.include_router(metadata_router)
 router.include_router(memory_router)
 router.include_router(schedules_router)
+router.include_router(model_bindings_router)
 router.include_router(model_catalogue_router)
+router.include_router(model_connections_router)
 
 __all__ = ["router"]

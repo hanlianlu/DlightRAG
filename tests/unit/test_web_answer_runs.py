@@ -32,18 +32,25 @@ from dlightrag.adapters.http.streaming.answer_stream import follow_frames
 from dlightrag.application.access.principal import (
     owner_id_from_user,
 )
-from dlightrag.application.answer_runs.child_roster import (
-    ChildRosterCursor,
-    ChildRosterCursorCodec,
-    ChildRosterPage,
-    ChildRosterPageRequest,
+from dlightrag.application.answer.errors import (
+    ACTIVE_RUN_LIMIT_MESSAGE,
+    CurrentImagePayloadError,
+    UnsupportedAnswerModeError,
+    UnsupportedResourceCapabilityError,
 )
-from dlightrag.application.answer_runs.service import (
+from dlightrag.application.answer.feedback import AnswerFeedback, Judgement
+from dlightrag.application.answer.service.contracts import (
     ActiveRunLimitError,
     ActivityPage,
     AnswerConnectionsChangedError,
     AnswerRequestError,
     RunResourceDescriptor,
+)
+from dlightrag.application.answer.views.child_roster import (
+    ChildRosterCursor,
+    ChildRosterCursorCodec,
+    ChildRosterPage,
+    ChildRosterPageRequest,
 )
 from dlightrag.application.application import ApplicationClosedError
 from dlightrag.application.config.sections import DlightragConfig
@@ -67,13 +74,7 @@ from dlightrag.application.web_conversations.service import (
     WebAnswerSubmission,
     WebConversationService,
 )
-from dlightrag.engine.answer.errors import (
-    ACTIVE_RUN_LIMIT_MESSAGE,
-    CurrentImagePayloadError,
-    UnsupportedAnswerModeError,
-    UnsupportedResourceCapabilityError,
-)
-from dlightrag.engine.answer.feedback import AnswerFeedback, Judgement
+from dlightrag.engine.ai.bindings import NoModelConfiguredError
 from tests.support.application_double import application_double
 from tests.support.callers import signed_in
 from tests.unit.conftest import answer_capabilities
@@ -82,9 +83,9 @@ from tests.unit.web.answer_run_fixtures import (
     RUN_ID,
     SUBMISSION_ID,
     TURN_ID,
-    FakeAnswers,
     answer_run,
     answer_turn_creation,
+    fake_answers,
     input_artifact,
     linked_turn,
     run_request,
@@ -153,13 +154,17 @@ def application(test_config: DlightragConfig) -> Any:
     # events; a double that leaves this unconfigured hands the derivation an awaitable.
     created.runs.subscribe.return_value = _event_log()
     answers = created.answers
-    answers.capabilities.return_value = answer_capabilities()
-    answers.steer.return_value = SimpleNamespace(run_id=RUN_ID, control_sequence=1, kind="steer")
-    answers.children.return_value = ChildRosterPage(children=(), next_cursor=None, fetched_rows=0)
-    answers.child_roster_cursor_codec = ChildRosterCursorCodec(b"web-children-test")
-    answers.observe_child.return_value = None
-    answers.control_child.return_value = None
-    answers.reply_to_child.return_value = None
+    answers.runs.capabilities.return_value = answer_capabilities()
+    answers.control.steer.return_value = SimpleNamespace(
+        run_id=RUN_ID, control_sequence=1, kind="steer"
+    )
+    answers.observation.children.return_value = ChildRosterPage(
+        children=(), next_cursor=None, fetched_rows=0
+    )
+    answers.observation.roster_cursors = ChildRosterCursorCodec(b"web-children-test")
+    answers.observation.child.return_value = None
+    answers.control.child.return_value = None
+    answers.control.reply.return_value = None
     # Answer feedback is offered, as in a deployment whose policy nobody has edited.
     created.policies.value_for.return_value = True
     created.corpora.alist_workspace_records.return_value = [{"workspace": "default"}]
@@ -195,6 +200,23 @@ async def test_submission_admission_limit_is_typed_and_precedes_202(
     assert response.json() == {
         "kind": "service_unavailable",
         "message": "Deployment-wide nonterminal admission limit reached",
+    }
+
+
+async def test_submission_where_no_model_is_configured_says_so_under_a_kind_of_its_own(
+    client: AsyncClient, service: Any
+) -> None:
+    """Settings repairs this and a second send does not: the words are the administrator's, and
+    the kind lets the page leave Retry off."""
+    service.start_answer.side_effect = NoModelConfiguredError()
+
+    response = await client.post("/web/api/answer", json=_BODY)
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "kind": "service_unavailable",
+        "message": "no model is configured; an administrator sets one in Settings",
+        "error_kind": "no_model_configured",
     }
 
 
@@ -315,7 +337,7 @@ async def test_submission_lookup_service_scopes_the_store_read_to_the_owner() ->
     )
     service = WebConversationService(
         store=store,
-        answers=FakeAnswers(),
+        answers=fake_answers(),
         max_attachments=6,
         cursor_secret=b"web-answer-runs-cursor-test",
     )
@@ -330,7 +352,7 @@ async def test_submission_lookup_rejects_a_malformed_id_before_storage() -> None
     store = AsyncMock()
     service = WebConversationService(
         store=store,
-        answers=FakeAnswers(),
+        answers=fake_answers(),
         max_attachments=6,
         cursor_secret=b"web-answer-runs-cursor-test",
     )
@@ -361,7 +383,7 @@ async def test_service_replays_before_preparing_resolved_run_input() -> None:
         replayed=True,
     )
     store.replay_answer_turn.return_value = existing
-    answers = FakeAnswers()
+    answers = fake_answers()
     service = WebConversationService(
         store=store,
         answers=answers,
@@ -379,7 +401,7 @@ async def test_service_replays_before_preparing_resolved_run_input() -> None:
 
     assert isinstance(submission, WebAnswerSubmission)
     assert submission.run.status == "running"
-    assert answers.prepared == []
+    assert answers.runs.prepared == []
     store.create_answer_turn.assert_not_awaited()
 
 
@@ -419,7 +441,7 @@ async def test_start_answer_passes_requested_skill_into_the_prepared_request() -
         )
     )
     store.create_answer_turn.return_value = answer_turn_creation(conversation_id=_CID)
-    answers = FakeAnswers()
+    answers = fake_answers()
     service = WebConversationService(
         store=store,
         answers=answers,
@@ -437,8 +459,8 @@ async def test_start_answer_passes_requested_skill_into_the_prepared_request() -
     )
 
     assert submission is not None
-    assert len(answers.prepared) == 1
-    prepared = answers.prepared[0]
+    assert len(answers.runs.prepared) == 1
+    prepared = answers.runs.prepared[0]
     assert prepared.query == "Check this plan"
     assert prepared.requested_skill == "review"
     # A first submission follows nothing, so it states no lineage and is not a
@@ -474,7 +496,7 @@ async def test_a_composer_submission_records_lineage_and_keeps_its_own_parameter
     )
     store.live_answer_run.return_value = None
     store.create_answer_turn.return_value = answer_turn_creation(conversation_id=_CID)
-    answers = FakeAnswers()
+    answers = fake_answers()
     service = WebConversationService(
         store=store,
         answers=answers,
@@ -492,7 +514,7 @@ async def test_a_composer_submission_records_lineage_and_keeps_its_own_parameter
         effort="high",
     )
 
-    prepared = answers.prepared[0]
+    prepared = answers.runs.prepared[0]
     assert prepared.parent_run_id == RUN_ID
     assert prepared.continuation_kind == "follow_up"
     assert prepared.mode == "mix"
@@ -509,9 +531,9 @@ async def test_service_fork_opens_a_new_conversation_from_the_named_runs_state()
         answer_run(status="succeeded"), conversation_id=_CID
     )
     answers = AsyncMock()
-    answers.continuation_request.return_value = SimpleNamespace()
+    answers.runs.continuation_request.return_value = SimpleNamespace()
     marker = web_answer_submission(conversation_id=_CID)
-    answers.accept.return_value = marker
+    answers.runs.accept.return_value = marker
     service = WebConversationService(
         store=store,
         answers=answers,
@@ -530,9 +552,11 @@ async def test_service_fork_opens_a_new_conversation_from_the_named_runs_state()
     assert result is marker
     # A Fork branches at the state the named Run settled at, so no answer joins the
     # context and no history is injected: the fold at the Fork Point is the context.
-    assert answers.continuation_request.await_args.kwargs["include_answer"] is False
-    assert answers.continuation_request.await_args.kwargs["authorized_workspaces"] == ("default",)
-    acceptor = answers.accept.await_args.kwargs["acceptor"]
+    assert answers.runs.continuation_request.await_args.kwargs["include_answer"] is False
+    assert answers.runs.continuation_request.await_args.kwargs["authorized_workspaces"] == (
+        "default",
+    )
+    acceptor = answers.runs.accept.await_args.kwargs["acceptor"]
     assert acceptor.conversation_id != _CID
     assert acceptor.create_conversation is True
 
@@ -547,7 +571,7 @@ async def test_first_submission_uses_one_stable_server_conversation_and_atomic_s
         return answer_turn_creation(conversation_id=kwargs["conversation_id"])
 
     store.create_answer_turn.side_effect = create_turn
-    answers = FakeAnswers()
+    answers = fake_answers()
     service = WebConversationService(
         store=store,
         answers=answers,
@@ -570,8 +594,8 @@ async def test_first_submission_uses_one_stable_server_conversation_and_atomic_s
     assert store.replay_answer_turn.await_args.kwargs["conversation_id"] == generated_id
     assert store.create_answer_turn.await_args.kwargs["conversation_id"] == generated_id
     assert store.create_answer_turn.await_args.kwargs["create_conversation"] is True
-    assert answers.prepared[0].agent_session_id == generated_id
-    assert answers.prepared[0].agent_lane_id == "main"
+    assert answers.runs.prepared[0].agent_session_id == generated_id
+    assert answers.runs.prepared[0].agent_lane_id == "main"
 
 
 async def test_replaying_first_submission_returns_its_created_conversation_before_preparation() -> (
@@ -587,7 +611,7 @@ async def test_replaying_first_submission_returns_its_created_conversation_befor
         )
 
     store.replay_answer_turn.side_effect = replay_turn
-    answers = FakeAnswers()
+    answers = fake_answers()
     service = WebConversationService(
         store=store,
         answers=answers,
@@ -608,7 +632,7 @@ async def test_replaying_first_submission_returns_its_created_conversation_befor
         submission.conversation.conversation_id
         == (store.replay_answer_turn.await_args.kwargs["conversation_id"])
     )
-    assert answers.prepared == []
+    assert answers.runs.prepared == []
     store.submission_seed.assert_not_awaited()
     store.create_answer_turn.assert_not_awaited()
 
@@ -709,7 +733,7 @@ async def test_an_unavailable_fork_is_a_typed_service_failure(
 async def test_an_answer_runtime_outage_before_acceptance_is_a_typed_failure(
     client: AsyncClient, application: Any, service: Any
 ) -> None:
-    application.answers.capabilities.side_effect = ApplicationClosedError()
+    application.answers.runs.capabilities.side_effect = ApplicationClosedError()
 
     response = await client.post("/web/api/answer", json=_BODY)
 
@@ -719,7 +743,7 @@ async def test_an_answer_runtime_outage_before_acceptance_is_a_typed_failure(
         "message": "Answer submission is temporarily unavailable",
     }
     # The outage is the runtime's, not a call the real signature refused.
-    application.answers.capabilities.assert_awaited_once_with()
+    application.answers.runs.capabilities.assert_awaited_once_with()
     service.start_answer.assert_not_awaited()
 
 
@@ -940,7 +964,7 @@ async def test_the_service_accepts_a_submission_and_a_fork_for_the_reader_who_ma
     )
     store.create_answer_turn.return_value = answer_turn_creation(conversation_id=_CID)
     store.live_answer_run.return_value = None
-    answers = FakeAnswers()
+    answers = fake_answers()
     service = WebConversationService(
         store=store,
         answers=answers,
@@ -956,7 +980,7 @@ async def test_the_service_accepts_a_submission_and_a_fork_for_the_reader_who_ma
         workspaces=["default"],
     )
     forked_answers = AsyncMock()
-    forked_answers.continuation_request.return_value = SimpleNamespace()
+    forked_answers.runs.continuation_request.return_value = SimpleNamespace()
     forked_service = WebConversationService(
         store=store,
         answers=forked_answers,
@@ -971,14 +995,14 @@ async def test_the_service_accepts_a_submission_and_a_fork_for_the_reader_who_ma
         authorized_workspaces=("default",),
     )
 
-    assert answers.callers == [reader]
-    assert forked_answers.accept.await_args.kwargs["caller"] == reader
+    assert answers.runs.callers == [reader]
+    assert forked_answers.runs.accept.await_args.kwargs["caller"] == reader
 
 
 async def test_an_invalid_request_is_an_editable_command_failure(
     client: AsyncClient, service: Any
 ) -> None:
-    from dlightrag.application.answer_runs.service import AnswerRequestError
+    from dlightrag.application.answer.service.contracts import AnswerRequestError
 
     service.start_answer.side_effect = AnswerRequestError(
         "at least one canonical workspace is required"
@@ -1108,7 +1132,7 @@ async def test_web_child_roster_passes_a_validated_page_request(
 ) -> None:
     from uuid import UUID
 
-    codec = application.answers.child_roster_cursor_codec
+    codec = application.answers.observation.roster_cursors
     cursor = ChildRosterCursor(
         run_id=UUID(RUN_ID),
         created_at=datetime.datetime(2026, 3, 4, 5, 6, 7, tzinfo=datetime.UTC),
@@ -1123,7 +1147,7 @@ async def test_web_child_roster_passes_a_validated_page_request(
 
     assert resp.status_code == 200
     assert resp.json()["next_cursor"] is None
-    kwargs = application.answers.children.await_args.kwargs
+    kwargs = application.answers.observation.children.await_args.kwargs
     page = kwargs["page"]
     assert isinstance(page, ChildRosterPageRequest)
     assert page.limit == 10
@@ -1146,7 +1170,7 @@ async def test_web_child_roster_rejects_a_cursor_from_another_run(
 ) -> None:
     from uuid import UUID
 
-    codec = application.answers.child_roster_cursor_codec
+    codec = application.answers.observation.roster_cursors
     foreign = ChildRosterCursor(
         run_id=UUID("0199a0a0-0000-7000-8000-000000000080"),
         created_at=datetime.datetime(2026, 3, 4, 5, 6, 7, tzinfo=datetime.UTC),
@@ -1157,7 +1181,7 @@ async def test_web_child_roster_rejects_a_cursor_from_another_run(
     resp = await client.get(f"/web/api/answer/{RUN_ID}/children", params={"cursor": token})
 
     assert resp.status_code == 422
-    application.answers.children.assert_not_awaited()
+    application.answers.observation.children.assert_not_awaited()
 
 
 async def test_web_child_roster_unknown_run_is_404_before_cursor_validation(
@@ -1168,7 +1192,7 @@ async def test_web_child_roster_unknown_run_is_404_before_cursor_validation(
     resp = await client.get(f"/web/api/answer/{RUN_ID}/children", params={"cursor": "not-a-token"})
 
     assert resp.status_code == 404
-    application.answers.children.assert_not_awaited()
+    application.answers.observation.children.assert_not_awaited()
 
 
 async def test_web_observes_and_controls_a_child(client: AsyncClient, application: Any) -> None:
@@ -1181,8 +1205,8 @@ async def test_web_observes_and_controls_a_child(client: AsyncClient, applicatio
             "result": None,
         }
     )
-    application.answers.observe_child.return_value = observation
-    application.answers.control_child.return_value = SimpleNamespace(
+    application.answers.observation.child.return_value = observation
+    application.answers.control.child.return_value = SimpleNamespace(
         run_id=RUN_ID,
         child_session_id="child-1",
         request_id=None,
@@ -1193,7 +1217,7 @@ async def test_web_observes_and_controls_a_child(client: AsyncClient, applicatio
         control_sequence=4,
         consumed_at=None,
     )
-    application.answers.reply_to_child.return_value = SimpleNamespace(
+    application.answers.control.reply.return_value = SimpleNamespace(
         run_id=RUN_ID,
         child_session_id="child-1",
         request_id="req-1",
@@ -1219,7 +1243,7 @@ async def test_web_observes_and_controls_a_child(client: AsyncClient, applicatio
 
     assert observed.status_code == 200
     assert observed.json()["controls"][0]["origin"] == "user"
-    assert application.answers.observe_child.await_args.kwargs["with_transcript"] is False
+    assert application.answers.observation.child.await_args.kwargs["with_transcript"] is False
     assert steered.status_code == 202
     assert steered.json()["outcome"] == "queued"
     assert replied.status_code == 202
@@ -1229,7 +1253,7 @@ async def test_web_observes_and_controls_a_child(client: AsyncClient, applicatio
 async def test_web_reads_a_page_of_the_main_and_of_a_child_transcript(
     client: AsyncClient, application: Any
 ) -> None:
-    application.answers.activity_page.return_value = ActivityPage(
+    application.answers.observation.activity_page.return_value = ActivityPage(
         messages=({"sequence": 7, "role": "user", "content": "inspect"},),
         next_before=7,
         running=True,
@@ -1246,7 +1270,7 @@ async def test_web_reads_a_page_of_the_main_and_of_a_child_transcript(
         "next_before": 7,
         "running": True,
     }
-    asked = [call.kwargs for call in application.answers.activity_page.await_args_list]
+    asked = [call.kwargs for call in application.answers.observation.activity_page.await_args_list]
     assert [(item["child_session_id"], item["before"], item["limit"]) for item in asked] == [
         (None, 9, 5),
         ("child-1", None, 30),
@@ -1256,7 +1280,7 @@ async def test_web_reads_a_page_of_the_main_and_of_a_child_transcript(
 async def test_web_transcript_page_of_an_unknown_child_is_not_found(
     client: AsyncClient, application: Any
 ) -> None:
-    application.answers.activity_page.return_value = None
+    application.answers.observation.activity_page.return_value = None
 
     response = await client.get(f"/web/api/answer/{RUN_ID}/transcript", params={"child": "missing"})
 
@@ -1284,7 +1308,7 @@ def _judgement(**overrides: Any) -> AnswerFeedback:
 async def test_web_keeps_a_judgement_and_states_it_back(
     client: AsyncClient, application: Any
 ) -> None:
-    application.answers.record_feedback.return_value = _judgement()
+    application.answers.feedback.record.return_value = _judgement()
 
     response = await client.put(
         _FEEDBACK_URL,
@@ -1301,7 +1325,7 @@ async def test_web_keeps_a_judgement_and_states_it_back(
         "note": "no source",
         "updated_at": "2026-08-12T09:30:00Z",
     }
-    assert application.answers.record_feedback.await_args.kwargs == {
+    assert application.answers.feedback.record.await_args.kwargs == {
         "owner_id": _ANONYMOUS,
         "run_id": RUN_ID,
         "agent": "main",
@@ -1315,7 +1339,7 @@ async def test_web_keeps_a_judgement_and_states_it_back(
 async def test_web_lists_the_judgements_given_to_a_run(
     client: AsyncClient, application: Any
 ) -> None:
-    application.answers.answer_feedback.return_value = (
+    application.answers.feedback.given.return_value = (
         _judgement(sequence=2, value="up", reasons=(), note=None),
         _judgement(),
     )
@@ -1345,7 +1369,7 @@ async def test_web_lists_the_judgements_given_to_a_run(
             },
         ],
     }
-    application.answers.answer_feedback.assert_awaited_once_with(owner_id=_ANONYMOUS, run_id=RUN_ID)
+    application.answers.feedback.given.assert_awaited_once_with(owner_id=_ANONYMOUS, run_id=RUN_ID)
 
 
 async def test_web_retracts_a_judgement_without_a_body_whether_or_not_it_was_given(
@@ -1355,7 +1379,7 @@ async def test_web_retracts_a_judgement_without_a_body_whether_or_not_it_was_giv
 
     assert response.status_code == 204
     assert response.content == b""
-    application.answers.retract_feedback.assert_awaited_once_with(
+    application.answers.feedback.retract.assert_awaited_once_with(
         owner_id=_ANONYMOUS, run_id=RUN_ID, agent="main", sequence=7
     )
 
@@ -1383,15 +1407,15 @@ async def test_web_feedback_of_a_run_the_reader_does_not_own_is_not_found(
     assert response.status_code == 404
     assert response.json()["detail"] == "Answer run not found"
     application.policies.value_for.assert_not_awaited()
-    application.answers.record_feedback.assert_not_awaited()
-    application.answers.retract_feedback.assert_not_awaited()
-    application.answers.answer_feedback.assert_not_awaited()
+    application.answers.feedback.record.assert_not_awaited()
+    application.answers.feedback.retract.assert_not_awaited()
+    application.answers.feedback.given.assert_not_awaited()
 
 
 async def test_web_feedback_of_a_run_the_service_does_not_know_is_not_found(
     client: AsyncClient, application: Any
 ) -> None:
-    application.answers.answer_feedback.return_value = None
+    application.answers.feedback.given.return_value = None
 
     response = await client.get(_FEEDBACK_URL)
 
@@ -1401,13 +1425,13 @@ async def test_web_feedback_of_a_run_the_service_does_not_know_is_not_found(
 async def test_web_judgement_that_cannot_be_kept_is_a_422_and_a_missing_message_a_404(
     client: AsyncClient, application: Any
 ) -> None:
-    application.answers.record_feedback.side_effect = AnswerRequestError(
+    application.answers.feedback.record.side_effect = AnswerRequestError(
         "a thumbs-down needs at least one reason or a note"
     )
     refused = await client.put(_FEEDBACK_URL, json={**_JUDGEMENT, "reasons": []})
 
-    application.answers.record_feedback.side_effect = None
-    application.answers.record_feedback.return_value = None
+    application.answers.feedback.record.side_effect = None
+    application.answers.feedback.record.return_value = None
     missing = await client.put(_FEEDBACK_URL, json=_JUDGEMENT)
 
     assert refused.status_code == 422
@@ -1450,7 +1474,7 @@ async def test_web_judgement_with_a_shape_the_wire_does_not_have_keeps_nothing(
     response = await client.put(_FEEDBACK_URL, json=body)
 
     assert response.status_code == 422
-    application.answers.record_feedback.assert_not_awaited()
+    application.answers.feedback.record.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -1462,13 +1486,13 @@ async def test_web_retraction_names_the_message_it_takes_back(
     response = await client.delete(_FEEDBACK_URL, params=params)
 
     assert response.status_code == 422
-    application.answers.retract_feedback.assert_not_awaited()
+    application.answers.feedback.retract.assert_not_awaited()
 
 
 async def test_web_child_control_terminal_is_conflict(
     client: AsyncClient, application: Any
 ) -> None:
-    application.answers.control_child.return_value = SimpleNamespace(
+    application.answers.control.child.return_value = SimpleNamespace(
         run_id=RUN_ID,
         child_session_id="child-1",
         action="steer",
@@ -1583,7 +1607,7 @@ async def test_general_artifact_route_returns_markdown_presentation(
         stored_result(answer=""), answer=f"[View report](artifact:{_REPORT_RESOURCE})"
     )
     service.turn_for_run.return_value = linked_turn(answer_run(status="succeeded", result=result))
-    application.answers.read_artifact.return_value = b"# Title\n\nBody"
+    application.answers.artifacts.read.return_value = b"# Title\n\nBody"
 
     response = await client.get(
         f"/web/api/answer/{RUN_ID}/artifacts/{_REPORT_RESOURCE}/presentation"
@@ -1596,7 +1620,7 @@ async def test_general_artifact_route_returns_markdown_presentation(
     assert "<h1>Title</h1>" in body["parts"][0]["html"]
     assert "<p>Body</p>" in body["parts"][0]["html"]
     assert "role" not in body["artifacts"][0]
-    application.answers.read_artifact.assert_awaited_once()
+    application.answers.artifacts.read.assert_awaited_once()
 
 
 async def test_markdown_artifact_uses_its_own_settled_bindings(
@@ -1610,7 +1634,7 @@ async def test_markdown_artifact_uses_its_own_settled_bindings(
     result["artifact_bindings"] = {target: _REPORT_RESOURCE}
     markdown = "[Data][d]\n\n[d]: artifact:data.md\n\n`[Example](artifact:data.md)`"
     service.turn_for_run.return_value = linked_turn(answer_run(status="succeeded", result=result))
-    application.answers.read_artifact.return_value = markdown.encode()
+    application.answers.artifacts.read.return_value = markdown.encode()
 
     response = await client.get(
         f"/web/api/answer/{RUN_ID}/artifacts/{_REPORT_RESOURCE}/presentation"
@@ -1644,7 +1668,7 @@ async def test_markdown_artifact_presentation_projects_its_own_citation_sources(
     ]
     result["artifact_sources"] = {_REPORT_RESOURCE: [source]}
     service.turn_for_run.return_value = linked_turn(answer_run(status="succeeded", result=result))
-    application.answers.read_artifact.return_value = b"# Analysis\n\nGrounded detail [1-1]."
+    application.answers.artifacts.read.return_value = b"# Analysis\n\nGrounded detail [1-1]."
 
     response = await client.get(
         f"/web/api/answer/{RUN_ID}/artifacts/{_REPORT_RESOURCE}/presentation"
@@ -1665,12 +1689,12 @@ async def test_browser_artifact_data_is_attachment_nosniff_and_no_store(
     result["artifacts"][0]["presentation"] = "html"
     result["artifacts"][0]["filename"] = "report.html"
     service.turn_for_run.return_value = linked_turn(answer_run(status="succeeded", result=result))
-    application.answers.artifact_size.return_value = 13
+    application.answers.artifacts.size.return_value = 13
 
     async def stream():
         yield b"<h1>HTML</h1>"
 
-    application.answers.open_artifact.return_value = stream()
+    application.answers.artifacts.open.return_value = stream()
 
     response = await client.get(f"/web/api/answer/{RUN_ID}/artifacts/{_REPORT_RESOURCE}")
 
@@ -1689,12 +1713,12 @@ async def test_browser_svg_artifact_is_inline_only_under_an_inert_document_polic
         media_type="image/svg+xml", presentation="image", filename="chart.svg"
     )
     service.turn_for_run.return_value = linked_turn(answer_run(status="succeeded", result=result))
-    application.answers.artifact_size.return_value = 46
+    application.answers.artifacts.size.return_value = 46
 
     async def stream():
         yield b'<svg xmlns="http://www.w3.org/2000/svg"></svg>'
 
-    application.answers.open_artifact.return_value = stream()
+    application.answers.artifacts.open.return_value = stream()
 
     response = await client.get(f"/web/api/answer/{RUN_ID}/artifacts/{_REPORT_RESOURCE}")
 
@@ -1745,14 +1769,14 @@ async def test_general_artifact_presentation_rejects_an_unavailable_descriptor(
     result = _with_artifact(stored_result())
     result["artifacts"][0]["status"] = "unavailable"
     service.turn_for_run.return_value = linked_turn(answer_run(status="succeeded", result=result))
-    application.answers.read_artifact.return_value = b"must not be read"
+    application.answers.artifacts.read.return_value = b"must not be read"
 
     response = await client.get(
         f"/web/api/answer/{RUN_ID}/artifacts/{_REPORT_RESOURCE}/presentation"
     )
 
     assert response.status_code == 404
-    application.answers.read_artifact.assert_not_awaited()
+    application.answers.artifacts.read.assert_not_awaited()
 
 
 async def test_cancelling_an_unowned_run_never_reaches_answer_service(
@@ -1809,7 +1833,7 @@ async def scoped_client(application: Any):
     app = create_app()
     application.web_conversations = WebConversationService(
         store=store,
-        answers=FakeAnswers(),
+        answers=fake_answers(),
         max_attachments=6,
         cursor_secret=b"web-answer-runs-cursor-test",
     )
@@ -2441,7 +2465,7 @@ async def test_terminal_attachment_is_read_through_the_answer_service() -> None:
     store.find_turn_by_run.return_value = linked_turn(
         answer_run(status="succeeded", result=stored_result())
     )
-    answers = FakeAnswers({(RUN_ID, 0): input_artifact(content=b"content")})
+    answers = fake_answers({(RUN_ID, 0): input_artifact(content=b"content")})
     service = WebConversationService(
         store=store,
         answers=answers,
@@ -2455,7 +2479,7 @@ async def test_terminal_attachment_is_read_through_the_answer_service() -> None:
     descriptor, content = stored
     assert content == b"content"
     assert descriptor.filename == "notes.txt"
-    assert answers.reads == [(_ANONYMOUS, RUN_ID, 0)]
+    assert answers.artifacts.reads == [(_ANONYMOUS, RUN_ID, 0)]
 
 
 async def test_a_stored_answer_image_is_addressed_on_our_own_origin() -> None:
@@ -2464,7 +2488,7 @@ async def test_a_stored_answer_image_is_addressed_on_our_own_origin() -> None:
     store.find_turn_by_run.return_value = linked_turn(
         answer_run(status="succeeded", result=stored_result(f"重画：\n\n![图]({stored_url})\n"))
     )
-    answers = FakeAnswers(external_sources={stored_url: "res-view-1"})
+    answers = fake_answers(external_sources={stored_url: "res-view-1"})
     service = WebConversationService(
         store=store,
         answers=answers,
@@ -2528,7 +2552,7 @@ async def test_every_projection_of_one_answer_carries_the_same_image_address() -
 async def test_an_unowned_run_never_reads_an_input_artifact() -> None:
     store = AsyncMock()
     store.find_turn_by_run.return_value = None
-    answers = FakeAnswers({(RUN_ID, 0): input_artifact(content=b"content")})
+    answers = fake_answers({(RUN_ID, 0): input_artifact(content=b"content")})
     service = WebConversationService(
         store=store,
         answers=answers,
@@ -2537,7 +2561,7 @@ async def test_an_unowned_run_never_reads_an_input_artifact() -> None:
     )
 
     assert await service.run_resource(None, RUN_ID, "attachment-0") is None
-    assert answers.reads == []
+    assert answers.artifacts.reads == []
 
 
 async def test_history_attachments_load_from_the_run_that_accepted_them() -> None:
@@ -2569,7 +2593,7 @@ async def test_history_attachments_load_from_the_run_that_accepted_them() -> Non
     store.replay_answer_turn.return_value = None
     store.create_answer_turn.return_value = None
     store.live_answer_run.return_value = None
-    answers = FakeAnswers(
+    answers = fake_answers(
         {
             (origin_run_id, 3): input_artifact(
                 content=b"prior-bytes",
@@ -2595,7 +2619,7 @@ async def test_history_attachments_load_from_the_run_that_accepted_them() -> Non
         workspaces=["default"],
     )
 
-    request = answers.prepared[0]
+    request = answers.runs.prepared[0]
     # The carried reference is re-ordinalled for this run, while its bytes stay
     # addressed by the run and ordinal that accepted them.
     (carried,) = request.history_resources

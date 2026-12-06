@@ -1,6 +1,6 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 
-import {msg} from '@lit/localize';
+import {msg, str} from '@lit/localize';
 import {html, nothing, type TemplateResult} from 'lit';
 import {getWebBootstrap, type WebBootstrap} from '../api/bootstrap.ts';
 import type {AnswerArtifact} from '../api/conversations.ts';
@@ -8,6 +8,7 @@ import type {MemoryOperationEvent} from '../api/memory.ts';
 import {onSignedOut} from '../api/wire.ts';
 import {getWorkspacesPage} from '../api/workspaces.ts';
 import {icon} from '../design-system/index.ts';
+import {getLocale} from '../i18n/locale.ts';
 import {focusedElement} from '../lib/dom.ts';
 import {authRefusal} from '../lib/errors.ts';
 import {LatestRequest} from '../lib/latest-request.ts';
@@ -62,7 +63,7 @@ import './toast.ts';
 import './workspace-scope.ts';
 
 const EMPTY_BOOTSTRAP: WebBootstrap = {
-  contractVersion: 6,
+  contractVersion: 7,
   workspaces: [],
   primaryWorkspace: '',
   activeWorkspaces: [],
@@ -81,6 +82,9 @@ const EMPTY_BOOTSTRAP: WebBootstrap = {
   activeHtmlPreviewEnabled: true,
   agentEffort: {levels: [], default: null},
   answerFeedbackEnabled: false,
+  canManageModels: false,
+  pushEnabled: false,
+  pushVapidPublicKey: null,
   observability: null,
 };
 
@@ -163,6 +167,9 @@ export class DlApp extends LightElement {
         this.#canvas()?.close(false);
       },
       closeDrawer: async () => { await this.#conversationSidebar()?.close(false); },
+      openNotice: (noticeId: string | null) => {
+        void this.#conversationSidebar()?.openNotices(noticeId);
+      },
     },
   });
   #pendingFork: string | null = null;
@@ -194,8 +201,9 @@ export class DlApp extends LightElement {
     this.lightboxOpen = false;
     this.nativeModalOpen = false;
     this.#ready = new Promise((resolve) => { this.#resolveReady = resolve; });
-    // The open conversation's title and the Chat's view of it follow the conversation store.
-    new StoreController(this, () => [this.handles.conversations]);
+    // The open conversation's title, the Chat's view, and the compact drawer opener's notice count
+    // follow the conversation and notice stores.
+    new StoreController(this, () => [this.handles.conversations, this.handles.notices]);
   }
 
   get ready(): Promise<WebBootstrap> {
@@ -292,6 +300,11 @@ export class DlApp extends LightElement {
         bootstrap.defaultWorkspace,
       );
       this.bootState = 'ready';
+      void this.handles.notices.configurePush(
+        bootstrap.pushEnabled,
+        bootstrap.pushVapidPublicKey,
+        getLocale(),
+      );
       await this.updateComplete;
       const callbackReturn = new URL(window.location.href);
       if (callbackReturn.searchParams.get('settings') === 'connections') {
@@ -384,7 +397,11 @@ export class DlApp extends LightElement {
                     id="conversation-sidebar-open"
                     class="dl-icon-button"
                     type="button"
-                    aria-label=${msg('Open conversations', {id: 'conversationSidebar.openConversations'})}
+                    aria-label=${this.handles.notices.waitingCount > 0
+                      ? msg(str`Open conversations, ${this.handles.notices.waitingCount} notices waiting`, {
+                        id: 'conversationSidebar.openConversationsWithNotices',
+                      })
+                      : msg('Open conversations', {id: 'conversationSidebar.openConversations'})}
                     aria-controls="chat-sidebar"
                     aria-expanded=${this.conversationExpanded ? 'true' : 'false'}
                     aria-hidden=${conversationModal ? 'true' : nothing}
@@ -394,6 +411,11 @@ export class DlApp extends LightElement {
                     }}
                   >
                     ${icon('panel-expand', {size: 'md'})}
+                    ${this.handles.notices.waitingCount > 0
+                      ? html`<span class="dl-nav-item-status dl-nav-item-status--count" data-count
+                          data-tone=${this.handles.notices.hasAlert ? 'alert' : nothing}
+                          aria-hidden="true">${this.handles.notices.waitingCount}</span>`
+                      : nothing}
                   </button>
                   <span class="topbar-scope-label" ?inert=${shellModal}>${msg('Search in:', {id: 'app.searchIn'})}</span>
                   <dl-workspace-scope class="workspace-selector" id="workspace-selector"
@@ -444,10 +466,18 @@ export class DlApp extends LightElement {
           .shellInert=${shellModal || this.lightboxOpen}></dl-toast-region>
         <dl-notification-offer class="notify-offer" id="notify-offer" role="group"
           aria-label=${msg('Answer notifications', {id: 'app.answerNotificationsLabel'})} .running=${this.chatRunning}
-          ?inert=${shellModal}></dl-notification-offer>
+          ?inert=${shellModal}
+          @dl-notifications-granted=${() => {
+            void this.handles.notices.configurePush(
+              bootstrap.pushEnabled,
+              bootstrap.pushVapidPublicKey,
+              getLocale(),
+            );
+          }}></dl-notification-offer>
         <dl-run-notifications .handles=${this.handles} ?enabled=${ready}></dl-run-notifications>
         <dl-settings-dialog
           .handles=${this.handles}
+          .canManageModels=${bootstrap.canManageModels}
           .deleteAllConversations=${this.#requestDeleteAllConversations}
         ></dl-settings-dialog>
         ${this.#dialogs()}

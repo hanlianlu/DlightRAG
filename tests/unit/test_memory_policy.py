@@ -26,8 +26,7 @@ from dlightrag_memory.policy import (
 )
 from dlightrag_memory.ports import SearchCandidate
 
-from dlightrag.engine.ai.tokens import estimate_tokens
-from dlightrag.engine.answer.memory import (
+from dlightrag.agent_modules.profile_memory.memory import (
     MEMORY_BODY_LIMIT,
     RECALL_CHAR_BUDGET,
     RECALL_TOP_K,
@@ -40,6 +39,7 @@ from dlightrag.engine.answer.memory import (
     render_auto_recall,
     reserved_auto_recall_text,
 )
+from dlightrag.engine.ai.tokens import estimate_tokens
 
 
 def _provenance() -> MemoryProvenance:

@@ -84,14 +84,27 @@ Interaction behavior (the product-wide menu contract):
   a typed letter moves to the next choice whose label starts with it;
 - Enter or Space applies a choice and closes the menu;
 - Escape closes and restores trigger focus;
-- outside pointer click closes while preserving the clicked target's natural focus;
+- a click outside closes while preserving the clicked target's natural focus, and so
+  does focus moving to an element outside;
 - a choice applies immediately without reload or a server request.
 
-The generic popover dismissal helper owns the menu lifecycle. The design
-system's `dl-menu` element applies the in-menu keys, and its
-`menuButtonFocus()` maps the button's keys, so the theme, answer mode, agent
-effort, and conversation actions menus behave identically. The workspace and
-file pickers are dialogs, but reuse the same `rovingFocusKeydown()` step.
+Every popover that opens from a trigger closes by one contract, the design
+system's `Dismissal` (`design-system/elements/dismissal.ts`): a click outside
+(armed on the next task, so the opening click does not close it, and heard in the
+capture phase), focus moving outside, and Escape, which is taken in the capture
+phase before the page sees it. That holds inside a dialog too: an open popover is
+the first thing Escape closes and the dialog closes on the next, and the Escape that
+cancels an IME composition is the composition's. The product's `TriggerPopover`
+(the search scope, the memory notice, the theme menu) and the `dl-picker` element
+both close through it, and `ui/popover-dismissal.browser.test.ts` runs the same
+scenarios over the two. The design system's `dl-menu` element applies the in-menu
+keys, and its `menuButtonFocus()` maps the button's keys, so the theme, answer mode,
+agent effort, and conversation actions menus behave identically. The Files panel's
+workspace picker is the design system's `dl-picker` element (a single choice,
+closed by choosing, with focus returned to its trigger, and its chosen row marked
+`aria-current`); the search scope toggles several workspaces and stays open, so it
+is a dialog on `TriggerPopover` (its rows are `aria-pressed`) that reuses the same
+`rovingFocusKeydown()` step.
 
 Semantic icon geometry is generated from the pinned, generation-only `lucide-static` package into the checked-in design-system registry. Production bundles retain only selected geometry rendered with `currentColor`; controls own accessible names and the repository NOTICE records the Lucide license. No runtime icon dependency is loaded. The stroke weight is `1.5` stated in the glyph's own 24-unit viewBox rather than in CSS pixels — a quarter lighter than Lucide's `2` — and the 12px step keeps a `2`-unit floor, so the ladder carries 1.00/1.00/1.25/1.50px of ink and only the 12px step states a weight of its own. One 24-unit master geometry serves every step: the weight is a function of the size and no step ships a second optical drawing, because one grid and one weight rule are what keep every mark in a single design language. The 16/20px steps therefore render at a fractional scale (2/3, 5/6) and take the engine's antialiasing; that is the accepted cost of scaling one master grid, not a defect to patch per size.
 
@@ -244,6 +257,14 @@ Markdown takes a type token, and stylelint rejects a raw `px`, `rem` or `em`
 there. Markdown headings and inline code stay in `em` because they scale with
 the text they sit in.
 
+There are two typefaces, `--font-body` and `--font-mono`, and stylelint takes a
+`font-family` of `var(--font-*)` or `inherit` and nothing else. The monospace
+stack is one list for identifiers, commands, endpoints and code: `ui-monospace`
+(SF Mono in Safari), `'SF Mono'`, `SFMono-Regular`, Menlo, `'Cascadia Mono'`,
+Consolas and `'Liberation Mono'`, closed by the `monospace` generic, so every
+desktop engine lands on a purpose-made face before the generic. The reset sets it
+on `code`, `kbd`, `samp` and `pre`.
+
 Under a touch pointer (`(pointer: coarse)`) every text-entry control (a text-like
 `input`, `textarea`, `select`) is at least 16px (`--font-size-touch-entry`), because
 iOS Safari zooms the page in when a smaller field takes focus and leaves it
@@ -264,7 +285,18 @@ square at every viewport. This keeps Soft contained surfaces from rounding the
 application silhouette or opening dark corner wedges.
 
 A chip row (`.dl-chips` of `.dl-chip`) is the choice among a handful of short options laid out: radios for one
-choice, checkboxes for several. A native `<select>` is not used in the product.
+choice, checkboxes for several. A native `<select>` is not used in the product; a choice among many is the
+anchored single-choice picker (`dl-picker`), and `ui/components.structure.test.ts` fails on a `<select`.
+
+A few small controls are primitives, so no page draws its own: `.dl-tabs` of `.dl-tab` is the tablist, a segmented
+bar at the control height whose selected tab wears the navigation item's selected tint (a tab says which page is
+showing, as a navigation item does) and whose arrows are `rovingFocusKeydown` in its horizontal orientation;
+`.dl-btn-primary` composes with `.dl-btn` for the one committing action; `.dl-tag` is the small status pill;
+`.dl-field` with `.dl-field-label` and `.dl-field-error` is a labelled control and its refusal, the error at the
+detail size because caption type is too small to carry it. Every one takes the same 2px `--focus-ring-color`
+ring, and stylelint rejects any other colour on an `outline`. A text field draws that ring inside its box, over
+its border, because it stands in scrolling bodies that would cut a ring drawn outside it; the ring of a button
+and of a field are measured at 3:1 against what adjoins them in both themes.
 
 Inspector and Artifact Canvas use nested local `dl-split-layout` elements on
 wide screens. The design-system element owns axis layout, pointer and keyboard
@@ -513,7 +545,7 @@ grows and changes under its reader, which a window holds better than a nav colum
   focus to it.
 - **Schedules dialog.** The confirm dialog's face at 35rem, as the detail and the form wear it: a title
   ("Scheduled"), a body that scrolls inside the dialog's height, and a footer that stays, with Close and
-  New schedule (`.dl-dialog-primary`, offered once the list has been read). It reads the list each time it
+  New schedule (`.dl-btn.dl-btn-primary`, offered once the list has been read). It reads the list each time it
   opens, so a tab left open shows what is true now. While it reads, and when the read failed (with a Retry,
   `.dl-text-action`), and when there is no Schedule (one sentence: nothing is scheduled yet, ask the Agent in
   a chat or add one here), it says so in one `.dl-note` paragraph. It follows the store, so a Schedule the
@@ -560,7 +592,8 @@ that owns its data and reports a short summary for its navigation row.
   Docked surfaces inside the dialog (the navigation, the pages, their cards) cast no shadow: the dialog
   is the one overlapping surface, and the notice is the one thing that floats over it, as a toast.
 - **Navigation.** `<nav aria-label="Settings">` holds three labelled groups: Agent (Connections, Agent
-  Accounts, Profile Memory, Skills), Data (Conversation Sessions, Privacy), and General (Language). Each
+  Accounts, Profile Memory, Skills), Data (Conversation Sessions, Privacy), and General (Language), and a fourth, Deployment,
+  for a reader who may manage models (see Models below). Each
   item is a native `.dl-nav-item` button with an icon, its label, and a short status (`1/2`, `3`, `5`,
   `18`; none for Language, for Privacy, or for Memory while it is off). A page with no figure to show
   still says its state in full ("On", "Off") on a phone's list and to assistive technology. The page that
@@ -589,6 +622,29 @@ that owns its data and reports a short summary for its navigation row.
   stored memories scroll in the card between them, so the pane beside the description never scrolls and the
   list's title, its status, Load more and Clear keep their places. That scrolling box is a named, focusable
   region, so a keyboard reaches it, and a page that opens again opens on the newest memories.
+- **Models.** A fourth group, Deployment, holds the one page that is not the reader's own: Models, shown only where
+  the bootstrap says the reader holds `models.manage` (`can_manage_models`), whatever page a request names. Its three
+  panes, Connections, Roles and History, are the `.dl-tabs` bar (`role="tablist"`): ArrowLeft and ArrowRight, Home and
+  End move among the tabs and wrap, the tab focus lands on is the one that shows, and the panes stay mounted while one
+  shows. Connections
+  lists each account with its host, key tag, last test and the places of the published document that call it, and holds
+  Test, Rotate, Rename, Retire and Revoke; a key or a header value is a `type="password"` field that is never filled, is
+  read once when its form is sent, and is never in a reply, and Revoke asks first, saying Runs using it will fail on their
+  next call. A command that goes through is told as a toast, as on every Settings page; a refusal, and the result of a
+  test, stay at the card or form that asked. Roles edits a draft of the published document, a card for the chat models
+  (the default and each role, which is the default's or its own), embedding, rerank, and each Web chain, with a model
+  field that offers what the catalogue knows on that endpoint and takes any name. No native `<select>` is drawn: a choice
+  among five or fewer is a row of chips (a radio group named by its legend), and a longer one, and the Connection of
+  an assignment, is the design system's anchored picker. The reader is told the name of a provider or a level
+  ("OpenAI-compatible", "Extra high"), never the value the document states, and a model's options open from a disclosure.
+  A Web chain is ordered and trimmed with icon buttons, and a provider is added by one button each; focus follows the
+  provider that moved (to the opposite control where its own has nothing left to do), lands on the provider that stood
+  after a removed one, and on Add where none does. Publish shows what it would change, names the revision the draft was read
+  from, lists each place a refusal names, and, when someone else published first, keeps the draft and offers to load theirs.
+  History lists every revision ever published, newest first, on a bordered list card: who published it and when, and a
+  `Published` tag on the head. View is a disclosure, named by the word it shows and the revision, that opens what the
+  revision holds against what is published now, which is also what restoring it would change; Restore publishes it again over the
+  head the reader saw, and is judged, and refused, as any publication is.
 - **Text.** Small text is `--color-text-muted` or stronger: `--color-text-subtle` reads at 3.65 to 1 on the
   dark surface and 3.82 to 1 on the light one, below the 4.5 to 1 that small text needs, so group labels,
   statuses and column headings keep their rank through size and weight instead. A browser check measures

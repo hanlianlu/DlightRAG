@@ -23,6 +23,7 @@ from lightrag.utils_pipeline import (
 from PIL import Image
 
 from dlightrag.application.config.sections import DlightragConfig
+from dlightrag.engine.ai.bindings import current_pin, pinned_to
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.dependencies import ParserUnavailableError, classify_transient_dependency
 from dlightrag.engine.rag.corpus.ingestion.document_embedding import (
@@ -41,6 +42,7 @@ from dlightrag.engine.rag.corpus.ingestion.errors import ParserInputPlacementErr
 from dlightrag.engine.rag.corpus.ingestion.paths import local_source_path
 from dlightrag.engine.rag.retrieval.metadata_fields import PARSER_INPUT_SHA256_FIELD
 from dlightrag.engine.rag.retrieval.visibility import ingest_finalization_complete
+from tests.support.model_connections import lightrag_models
 
 
 def _sha256(content: bytes) -> str:
@@ -555,6 +557,41 @@ async def test_required_product_document_finalizer_fault_replays_before_readines
     committed = deps["metadata_index"].upsert.await_args.args[1]
     assert committed[_FINALIZATION_COMPLETE_KEY] is True
     assert committed["source_uri"] == "local://default/report.pdf"
+
+
+async def test_the_run_that_starts_a_drain_pins_it_for_the_documents_of_every_run() -> None:
+    """LightRAG lets one owner drain a workspace's pipeline and answers the others at once, so
+    the revision a document is extracted on is that of the Run whose task started the drain,
+    and the Run that only waits for its documents to settle never extracts anything."""
+    engine, deps = _make_engine()
+    draining, release = asyncio.Event(), asyncio.Event()
+    drains: list[str | None] = []
+
+    async def pipeline() -> None:
+        if draining.is_set():
+            return  # another owner holds the pipeline: its drain is the one that processes
+        draining.set()
+        drains.append(current_pin())
+        await release.wait()
+
+    deps["lightrag"].apipeline_process_enqueue_documents.side_effect = pipeline
+    settled: list[str] = []
+
+    async def settle(doc_id: str) -> None:
+        settled.append(doc_id)
+
+    async def run(revision: str, doc_id: str) -> None:
+        with pinned_to(revision):
+            await engine._process_enqueued([doc_id], settle)
+
+    first = asyncio.create_task(run("sha256:first", "doc-first"))
+    await draining.wait()
+    await run("sha256:second", "doc-second")
+    release.set()
+    await first
+
+    assert drains == ["sha256:first"]
+    assert sorted(settled) == ["doc-first", "doc-second"]
 
 
 async def test_document_ingest_labels_bm25_chunk_languages(tmp_path: Path) -> None:
@@ -4042,18 +4079,15 @@ async def test_recovery_after_a_stop_finalizes_only_what_was_not_published(
     the one LightRAG processed after the stop replays only DlightRAG's finalization.
     """
     from dlightrag.application.settings.projections import rag_settings
-    from dlightrag.engine.ai.scheduler import ModelScheduler
     from dlightrag.engine.ai.telemetry import NoopTelemetry
-    from dlightrag.engine.rag.retrieval.rerank_breaker import RerankBreaker
     from dlightrag.engine.rag.workspace.workspace_rag import WorkspaceRag
 
     service = WorkspaceRag(
         workspace_id="default",
         settings=rag_settings(test_config),
         backend=cast(Any, SimpleNamespace(workspace_id="default", read_only=False)),
-        scheduler=ModelScheduler(max_concurrency=1),
+        models=lightrag_models(),
         telemetry=NoopTelemetry(),
-        rerank_breaker=RerankBreaker(),
     )
     input_root = service._workspace_input_root()
     engine, deps, state = _archiving_engine(input_root, monkeypatch)

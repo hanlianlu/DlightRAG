@@ -10,7 +10,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from dlightrag.application.retrieval.execution import PinnedRetrievalModel, RetrievalExecutor
+from dlightrag.application.retrieval.execution import (
+    PinnedRetrievalModel,
+    RetrievalExecutor,
+    RetrievalRunInput,
+)
 from dlightrag.application.retrieval.service import (
     ProjectedRetrieval,
     RetrievalInputError,
@@ -19,9 +23,10 @@ from dlightrag.application.retrieval.service import (
     RetrieveRequest,
 )
 from dlightrag.application.runs import IdempotencyKeyConflict
+from dlightrag.engine.ai.bindings import ConnectionRevokedError, NoModelConfiguredError
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
-from dlightrag.engine.ai.catalog import current_model_catalog_revision
 from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
+from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY, NoopTelemetry
 from dlightrag.engine.dependencies import DependencyRetriesExhausted, ProviderUnavailableError
 from dlightrag.engine.rag.retrieval.results import (
@@ -40,6 +45,12 @@ from dlightrag.engine.runtime.records import (
 from dlightrag.engine.runtime.records import (
     IdempotencyKeyConflict as RuntimeIdempotencyKeyConflict,
 )
+from tests.support.model_connections import (
+    StaticBindings,
+    StaticBindingsSource,
+    StaticRerankers,
+    static_source,
+)
 
 _OWNER = "owner-1"
 _FINGERPRINT = ModelInvocationFingerprint(
@@ -49,6 +60,13 @@ _FINGERPRINT = ModelInvocationFingerprint(
     api_family="chat_completion",
 )
 _PROFILE = ModelProfile(context_window_tokens=128_000, supports_images=True)
+
+
+def _pinned_head() -> Any:
+    """A head whose models are the ones `_prepared` pins: a Run with no pin resolves at it."""
+    return static_source(ModelSettings(model="query-model"))
+
+
 _NOW = datetime.datetime(2026, 8, 14, tzinfo=datetime.UTC)
 
 
@@ -64,8 +82,8 @@ class _Planner:
 
 
 class _Planners:
-    def planner_for(self, model_profile: ModelProfile | None = None) -> Any:
-        del model_profile
+    def planner_for(self, bindings: Any, model_profile: ModelProfile | None = None) -> Any:
+        del bindings, model_profile
         return _Planner()
 
     async def aclose(self) -> None:
@@ -126,8 +144,6 @@ def test_retrieval_claim_exposes_no_answer_owned_execution_facilities() -> None:
 
     with pytest.raises(RuntimeError, match="no Agent Session repository"):
         _ = context.session_repository
-    with pytest.raises(RuntimeError, match="no Answer progress store"):
-        _ = context.progress_store
 
 
 def _record(
@@ -171,8 +187,9 @@ def _record(
     )
 
 
-def _service(*, store: Any, coordinator: Any) -> RetrievalService:
+def _service(*, store: Any, coordinator: Any, bindings: Any = None) -> RetrievalService:
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=AsyncMock(),
         planners=_Planners(),
         schema_lookup=AsyncMock(return_value={}),
@@ -190,8 +207,8 @@ def _service(*, store: Any, coordinator: Any) -> RetrievalService:
             query_image_limit=3,
         ),
         telemetry=NoopTelemetry(),
-        model_profile_for_role=lambda _role: _PROFILE,
-        model_invocation_fingerprint_for_role=lambda _role: _FINGERPRINT,
+        bindings=bindings or static_source(),
+        model_profile_for_role=lambda _bindings, _role: _PROFILE,
     )
     service.bind_runtime(store=store, coordinator=coordinator)
     return service
@@ -225,7 +242,7 @@ async def test_create_pins_normalized_recovery_input_and_seven_day_retention() -
     assert envelope.payload["bm25_query"] == "quarterly"
     assert envelope.payload["query_images"] == [image]
     assert envelope.payload["context_policy_revision"] == CONTEXT_POLICY_REVISION
-    assert envelope.payload["model_catalog_revision"] == current_model_catalog_revision()
+    assert "model_catalog_revision" not in envelope.payload
     assert "capability_facts" not in envelope.payload
     assert {item["role"] for item in envelope.payload["pinned_models"]} == {"extract", "vlm"}
     assert {item["fingerprint"]["api_family"] for item in envelope.payload["pinned_models"]} == {
@@ -235,6 +252,55 @@ async def test_create_pins_normalized_recovery_input_and_seven_day_retention() -
     assert len(envelope.accepted_input["query_image_digests"][0]) == 64
     assert "query_images" not in envelope.accepted_input
     assert envelope.accepted_input["result_projection"] == "retrieval_v1"
+
+
+async def test_create_pins_the_model_bindings_revision_the_head_holds_at_the_door() -> None:
+    source = StaticBindingsSource(StaticBindings(revision="sha256:one"))
+    store = _Store()
+    service = _service(store=store, coordinator=_Coordinator(), bindings=source)
+    request = RetrieveRequest(query="report", workspaces=("finance",))
+    pinned: list[object] = []
+
+    # Each acceptance reads the head at its own door.
+    for revision in ("sha256:one", "sha256:two"):
+        source.publish(StaticBindings(revision=revision))
+        await service.create(request=request, owner_id=_OWNER)
+        assert store.envelope is not None
+        pinned.append(store.envelope.payload["model_bindings_revision"])
+
+    assert pinned == ["sha256:one", "sha256:two"]
+
+
+async def test_create_is_refused_without_a_readable_head_and_a_replay_is_not() -> None:
+    source = StaticBindingsSource(StaticBindings())
+    store = _Store()
+    service = _service(store=store, coordinator=_Coordinator(), bindings=source)
+    request = RetrieveRequest(query="report", workspaces=("finance",))
+    accepted = await service.create(request=request, owner_id=_OWNER, idempotency_key="key-1")
+    store.envelope = None
+    store.replay = RunCreation(run=_record(run_id=accepted.run.run_id), replayed=True)
+
+    source.unconfigure()
+    with pytest.raises(NoModelConfiguredError, match="an administrator sets one in Settings"):
+        await service.create(request=request, owner_id=_OWNER)
+    assert store.envelope is None
+    # A keyed submission already accepted is answered from what was accepted, with no model asked.
+    replayed = await service.create(request=request, owner_id=_OWNER, idempotency_key="key-1")
+    assert replayed.replayed and replayed.run.run_id == accepted.run.run_id
+    assert store.envelope is None
+
+
+async def test_a_retrieval_input_accepted_before_the_pin_existed_still_loads() -> None:
+    store = _Store()
+    await _service(store=store, coordinator=_Coordinator()).create(
+        request=RetrieveRequest(query="report", workspaces=("finance",)), owner_id=_OWNER
+    )
+    assert store.envelope is not None
+    prepared = dict(store.envelope.payload)
+
+    assert RetrievalRunInput.from_prepared_input(prepared).model_bindings_revision == "sha256:test"
+    prepared.pop("model_bindings_revision")
+    assert RetrievalRunInput.from_prepared_input(prepared).model_bindings_revision is None
 
 
 @pytest.mark.parametrize(
@@ -340,7 +406,6 @@ def _prepared(*, query_images: list[dict[str, Any]] | None = None) -> dict[str, 
         "query_images": query_images or [],
         "pinned_models": pins,
         "context_policy_revision": CONTEXT_POLICY_REVISION,
-        "model_catalog_revision": current_model_catalog_revision(),
         "idempotency_fingerprint": "fingerprint",
     }
 
@@ -378,7 +443,7 @@ async def test_executor_uses_two_phases_and_stores_no_projection_or_image_bytes(
         telemetry=NOOP_TELEMETRY,
         operation=cast(Any, operation),
         timeout_seconds=30,
-        model_invocation_fingerprint_for_role=lambda _role: _FINGERPRINT,
+        bindings=_pinned_head(),
     )
 
     outcome = await executor.execute(session)  # type: ignore[arg-type]
@@ -392,26 +457,88 @@ async def test_executor_uses_two_phases_and_stores_no_projection_or_image_bytes(
     operation.retrieve_result.assert_awaited_once()
 
 
-async def test_executor_rejects_model_catalog_drift_before_operation() -> None:
-    operation = SimpleNamespace(
-        warm=Mock(),
-        prepare_query_images=AsyncMock(return_value=[]),
-        retrieve_result=AsyncMock(),
-    )
-    prepared = _prepared()
-    prepared["model_catalog_revision"] = "stale-catalog"
-    executor = RetrievalExecutor(
+def _executor_over(operation: Any, bindings: Any = None, **overrides: Any) -> RetrievalExecutor:
+    return RetrievalExecutor(
         telemetry=NOOP_TELEMETRY,
         operation=cast(Any, operation),
         timeout_seconds=30,
-        model_invocation_fingerprint_for_role=lambda _role: _FINGERPRINT,
+        bindings=bindings or _pinned_head(),
+        **overrides,
     )
 
-    with pytest.raises(RunExecutionError) as raised:
-        await executor.execute(_Session(prepared))  # type: ignore[arg-type]
 
-    assert raised.value.kind == "retrieval_model_catalog_changed"
-    operation.warm.assert_not_called()
+def _operation(**overrides: Any) -> SimpleNamespace:
+    return SimpleNamespace(
+        **{
+            "warm": Mock(),
+            "prepare_query_images": AsyncMock(return_value=[]),
+            "retrieve_result": AsyncMock(return_value=RetrievalResult()),
+            **overrides,
+        }
+    )
+
+
+async def test_a_run_continues_on_its_pinned_revision_after_a_publication() -> None:
+    operation = _operation()
+    source = StaticBindingsSource(StaticBindings(revision="sha256:old"))
+    prepared = {**_prepared(), "model_bindings_revision": "sha256:old"}
+    source.publish(StaticBindings(revision="sha256:new"))
+
+    outcome = await _executor_over(operation, source).execute(_Session(prepared))  # type: ignore[arg-type]
+
+    assert isinstance(outcome, Succeeded)
+    assert operation.retrieve_result.await_args.kwargs["bindings"].revision == "sha256:old"
+
+
+async def test_a_run_accepted_before_the_pin_resolves_at_the_head_or_defers_without_one() -> None:
+    operation = _operation()
+    source = StaticBindingsSource(
+        StaticBindings(ModelSettings(model="query-model"), revision="sha256:head")
+    )
+
+    await _executor_over(operation, source).execute(_Session(_prepared()))  # type: ignore[arg-type]
+    assert operation.retrieve_result.await_args.kwargs["bindings"].revision == "sha256:head"
+
+    source.unconfigure()
+    outcome = await _executor_over(operation, source, now=lambda: _NOW).execute(
+        _Session(_prepared())  # type: ignore[arg-type]
+    )
+    assert isinstance(outcome, Deferred)
+    assert outcome.checkpoint["dependency_deferrals"] == 1
+
+
+async def test_a_run_accepted_before_the_pin_is_incompatible_where_the_head_runs_other_models() -> (
+    None
+):
+    """Only a Run that has no pin compares what it was accepted with against the head, and the
+    old terminal "start a new one" answers a difference; a pinned Run never compares."""
+    operation = _operation()
+    other = StaticBindings(ModelSettings(model="another-model"), revision="sha256:other")
+    source = StaticBindingsSource(other)
+
+    with pytest.raises(RunExecutionError) as refused:
+        await _executor_over(operation, source).execute(_Session(_prepared()))  # type: ignore[arg-type]
+    assert refused.value.kind == "retrieval_input_incompatible"
+    operation.retrieve_result.assert_not_awaited()
+
+    pinned = {**_prepared(), "model_bindings_revision": "sha256:other"}
+    outcome = await _executor_over(operation, source).execute(_Session(pinned))  # type: ignore[arg-type]
+    assert isinstance(outcome, Succeeded)
+
+
+async def test_a_revoked_connection_is_a_terminal_failure_with_its_kind() -> None:
+    bindings = StaticBindings(ModelSettings(model="query-model"))
+    operation = _operation(
+        retrieve_result=AsyncMock(side_effect=lambda *_a, bindings, **_k: bindings.chat("extract"))
+    )
+    bindings.fail_with = ConnectionRevokedError("revoked")
+
+    outcome = await _executor_over(operation, StaticBindingsSource(bindings)).execute(
+        _Session(_prepared())  # type: ignore[arg-type]
+    )
+
+    assert isinstance(outcome, Failed)
+    assert outcome.error_kind == "model_connection_revoked"
 
 
 async def test_executor_timeout_is_a_terminal_public_failure() -> None:
@@ -430,7 +557,7 @@ async def test_executor_timeout_is_a_terminal_public_failure() -> None:
             ),
         ),
         timeout_seconds=0.001,
-        model_invocation_fingerprint_for_role=lambda _role: _FINGERPRINT,
+        bindings=_pinned_head(),
     )
 
     with pytest.raises(RunExecutionError) as raised:
@@ -449,7 +576,7 @@ async def test_executor_defers_provider_unavailability_with_bounded_backoff() ->
         telemetry=NOOP_TELEMETRY,
         operation=cast(Any, operation),
         timeout_seconds=30,
-        model_invocation_fingerprint_for_role=lambda _role: _FINGERPRINT,
+        bindings=_pinned_head(),
         now=lambda: _NOW,
     )
 
@@ -472,7 +599,7 @@ async def test_executor_stops_a_run_whose_outages_spent_its_deferrals() -> None:
         telemetry=NOOP_TELEMETRY,
         operation=cast(Any, operation),
         timeout_seconds=30,
-        model_invocation_fingerprint_for_role=lambda _role: _FINGERPRINT,
+        bindings=_pinned_head(),
         now=lambda: _NOW,
     )
     session = _Session(
@@ -497,7 +624,7 @@ async def test_executor_keeps_unknown_failure_terminal() -> None:
         telemetry=NOOP_TELEMETRY,
         operation=cast(Any, operation),
         timeout_seconds=30,
-        model_invocation_fingerprint_for_role=lambda _role: _FINGERPRINT,
+        bindings=_pinned_head(),
     )
 
     outcome = await executor.execute(_Session(_prepared()))  # type: ignore[arg-type]
@@ -518,7 +645,7 @@ async def test_executor_defers_corpus_unavailability_with_bounded_backoff() -> N
         telemetry=NOOP_TELEMETRY,
         operation=cast(Any, operation),
         timeout_seconds=30,
-        model_invocation_fingerprint_for_role=lambda _role: _FINGERPRINT,
+        bindings=_pinned_head(),
         now=lambda: _NOW,
     )
 

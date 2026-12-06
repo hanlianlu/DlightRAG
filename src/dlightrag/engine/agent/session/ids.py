@@ -38,8 +38,8 @@ class SessionId:
     """One agent session identity, pinned at acceptance for Research runs.
 
     ``deterministic`` exists for the callers that must be idempotent by
-    construction: a child session and a Fast stage derive their identity from the
-    fact that authorizes them rather than from a fresh draw.
+    construction: a child session derives its identity from the
+    fact that authorizes it rather than from a fresh draw.
     """
 
     value: str
@@ -175,23 +175,6 @@ class ProjectionId:
         return self.value
 
 
-@dataclass(frozen=True, slots=True)
-class StageIntentId:
-    """One durable Fast stage identity, deterministic over run and stage name."""
-
-    value: str
-
-    def __post_init__(self) -> None:
-        _require_canonical_uuid(self.value, "StageIntentId")
-
-    @classmethod
-    def deterministic(cls, *, run_id: str, name: str) -> Self:
-        return cls(deterministic_uuid(seed=run_id, name=name))
-
-    def __str__(self) -> str:
-        return self.value
-
-
 __all__ = [
     "AttemptId",
     "EntryId",
@@ -200,7 +183,6 @@ __all__ = [
     "OperationId",
     "ProjectionId",
     "SessionId",
-    "StageIntentId",
     "deterministic_uuid",
     "new_uuid7",
 ]

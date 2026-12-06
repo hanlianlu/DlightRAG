@@ -5,36 +5,49 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.errors import ApplicationClosedError
+from dlightrag.application.process_parts import ProcessHost
 from dlightrag.application.skills import SkillProtection
 
 if TYPE_CHECKING:
+    from dlightrag.agent_modules.goals.goal_service import GoalService
     from dlightrag.application.access.control import AccessControl
-    from dlightrag.application.agent_accounts import AgentAccountMaintenance, AgentAccounts
-    from dlightrag.application.answer_runs.service import AnswerService
+    from dlightrag.application.agent_accounts import AgentAccounts
+    from dlightrag.application.answer.service import Answers
     from dlightrag.application.connections.service import Connections
     from dlightrag.application.corpus_admin.mutations import CorpusMutationService
     from dlightrag.application.corpus_admin.service import CorpusAdmin
     from dlightrag.application.health import ApplicationHealth, HealthComponentName
+    from dlightrag.application.key_ring_maintenance import KeyRingMaintenance
     from dlightrag.application.live_browser.service import LiveBrowserService
     from dlightrag.application.memory.service import MemoryService
     from dlightrag.application.model_catalogue.service import ModelCatalogueAdmin
+    from dlightrag.application.model_connections.apply import ApplyResult, ModelsApplier
+    from dlightrag.application.model_connections.document import ModelsDocument
+    from dlightrag.application.model_connections.publication import ModelBindingsAdmin
+    from dlightrag.application.model_connections.registry import ModelBindingsRegistry
+    from dlightrag.application.model_connections.secret import ConnectionSecret
+    from dlightrag.application.model_connections.seed import ModelSeed
+    from dlightrag.application.model_connections.service import ModelConnections
+    from dlightrag.application.notices.push import PushService
+    from dlightrag.application.notices.service import Notices
+    from dlightrag.application.notices.upkeep import NoticeUpkeep
     from dlightrag.application.policies.service import (
         RuntimePolicies,
     )
     from dlightrag.application.privacy import Privacy
+    from dlightrag.application.process_parts import ProcessPart
     from dlightrag.application.retrieval.service import RetrievalService
     from dlightrag.application.runs import RunService
     from dlightrag.application.schedules.service import ScheduleService
     from dlightrag.application.web_conversations.service import WebConversationService
-    from dlightrag.engine.answer.goal_service import AnswerGoalService
     from dlightrag.engine.dependencies import DependencyComponent
-
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +61,7 @@ _LATE_COORDINATOR_START = "Run coordinator start after a late cancellation liste
 _GOAL_RECOVERY_INTERVAL_SECONDS = 60.0
 _GOAL_RECOVERY_TASK = "Goal recovery sweep"
 _SCHEDULE_LOOK_TASK = "Schedule look"
+_NOTICE_UPKEEP_TASK = "Notice upkeep"
 
 
 def _noop_initialize_process(_config: DlightragConfig) -> None:
@@ -60,6 +74,22 @@ async def _noop_close_process() -> None:
 
 def _noop_start_process() -> None:
     return None
+
+
+class SandboxSweeperLifecycle(Protocol):
+    """A periodic task this process starts and stops."""
+
+    def start(self) -> None: ...
+
+    async def aclose(self) -> None: ...
+
+
+class WriterLockLifecycle(Protocol):
+    """A writer's hold on the lock that keeps an offline vector rebuild from running beside it."""
+
+    async def start(self) -> None: ...
+
+    async def aclose(self) -> None: ...
 
 
 class RunStoreLifecycle(Protocol):
@@ -76,6 +106,10 @@ class _ApplicationComponents:
     capabilities: Any
     pool: Any
     models: Any
+    #: The model functions every workspace's LightRAG is handed, and the clients behind them.
+    lightrag_models: Any
+    #: The embedding clients LightRAG's workspaces and Memory lease; closed after both.
+    embedding_clients: Any
     run_store: RunStoreLifecycle
     web_store: Any
     coordinator: Any
@@ -87,22 +121,39 @@ class _ApplicationComponents:
     privacy: Privacy
     retrieval: RetrievalService
     runs: RunService
-    answers: AnswerService
+    answers: Answers
     memory: MemoryService
     memory_store: Any
-    memory_embedder: Any
     web_conversations: WebConversationService
     agent_accounts: AgentAccounts
     #: The Session goal's durable service; the harness projects it to clients without reading
     #: round Run rows. Every components value must inject it: goal continuation is product state,
     #: not an optional integration.
-    goals: AnswerGoalService
+    goals: GoalService
     #: The live preview of a Run's leased browser; None only where none was composed.
     live_browser: LiveBrowserService | None = None
+    #: A writer's shared hold on the vector-rebuild lock, taken before it writes anything and
+    #: released last (ADR 0127); None in a reader process, which writes no vectors.
+    writer_lock: WriterLockLifecycle | None = None
     connections: Connections | None = None
-    agent_account_maintenance: AgentAccountMaintenance | None = None
-    search_toolchain: Any | None = None
+    #: A writer's re-sealing of every envelope under a retired key ring key; None in a reader process.
+    key_ring_maintenance: KeyRingMaintenance | None = None
+    #: The periodic kill of Agent sandboxes whose Run no longer holds one (ADR 0122); None where
+    #: execution is disabled and in a reader process.
+    sandbox_sweeper: SandboxSweeperLifecycle | None = None
+    #: What the capabilities that left the shared files do with this process (ADR 0124): started
+    #: with it in registry order, stopped before the Run coordinator and closed after Agent
+    #: execution, each in the reverse order.
+    process_parts: tuple[ProcessPart, ...] = ()
     model_catalogue: ModelCatalogueAdmin | None = None
+    model_connections: ModelConnections | None = None
+    #: What an administrator does with the Model Bindings, and the process's reading of them.
+    model_bindings: ModelBindingsAdmin | None = None
+    model_bindings_registry: ModelBindingsRegistry | None = None
+    #: Applies a document of Connections and Model Bindings, as `dlightrag-models apply` does.
+    model_applier: ModelsApplier | None = None
+    #: The first-start seed a writer applies when it finds no Model Bindings head.
+    model_seed: ModelSeed | None = None
     corpus_mutations: CorpusMutationService | None = None
     initialize_process: Callable[[DlightragConfig], None] = _noop_initialize_process
     close_agent_execution: Callable[[], Awaitable[None]] = _noop_close_process
@@ -115,6 +166,13 @@ class _ApplicationComponents:
     look_schedules: Callable[[], Awaitable[None]] = _noop_close_process
     #: The owner-facing Schedule service; None only where none was composed.
     schedules: ScheduleService | None = None
+    #: What needs an owner or an administrator (ADR 0131); None only where none was composed.
+    notices: Notices | None = None
+    #: Web Push key management, subscriptions, and delivery (ADR 0131 Decision 12).
+    push: PushService | None = None
+    #: A writer's reconciliation of every producer's Notices from durable state, and the sweep of
+    #: what retention no longer keeps; None in a reader process and where none was composed.
+    notice_upkeep: NoticeUpkeep | None = None
     close_session_memory_passes: Callable[[], Awaitable[None]] = _noop_close_process
     close_process: Callable[[], Awaitable[None]] = _noop_close_process
     #: The reader content gate, composed by :mod:`dlightrag._compose`. A components value
@@ -143,6 +201,8 @@ class Application:
         self._memory_janitor: asyncio.Task[None] | None = None
         self._goal_recovery_task: asyncio.Task[None] | None = None
         self._schedule_look_task: asyncio.Task[None] | None = None
+        self._notice_upkeep_task: asyncio.Task[None] | None = None
+        self._push_delivery_task: asyncio.Task[None] | None = None
         self._late_coordinator_start: asyncio.Task[None] | None = None
 
     @property
@@ -156,7 +216,7 @@ class Application:
         return self._components.health
 
     @property
-    def answers(self) -> AnswerService:
+    def answers(self) -> Answers:
         return self._open().answers
 
     @property
@@ -215,6 +275,41 @@ class Application:
         return catalogue
 
     @property
+    def model_connections(self) -> ModelConnections:
+        """The deployment's Model Connections: where models are called and with what key."""
+        service = self._open().model_connections
+        if service is None:
+            raise RuntimeError("Model Connections are unavailable")
+        return service
+
+    @property
+    def model_bindings(self) -> ModelBindingsAdmin:
+        """The deployment's Model Bindings: which Connection's model each role calls."""
+        service = self._open().model_bindings
+        if service is None:
+            raise RuntimeError("Model Bindings are unavailable")
+        return service
+
+    async def apply_models(
+        self, document: ModelsDocument, secrets: Mapping[str, ConnectionSecret], *, actor: str
+    ) -> ApplyResult:
+        """Apply a document of Connections and Model Bindings in a process that serves nothing
+        (`dlightrag-models apply`): only what applying reads is started, and closed again."""
+        components = self._open()
+        catalogue, connections = components.model_catalogue, components.model_connections
+        registry, applier = components.model_bindings_registry, components.model_applier
+        if catalogue is None or connections is None or registry is None or applier is None:
+            raise RuntimeError("Model configuration is unavailable")
+        try:
+            await catalogue.start()
+            await connections.start()
+            await registry.start()
+            return await applier.apply(document, secrets, actor=actor)
+        finally:
+            await registry.aclose()
+            await catalogue.aclose()
+
+    @property
     def corpora(self) -> CorpusAdmin:
         return self._open().corpora
 
@@ -248,7 +343,7 @@ class Application:
         return self._open().web_conversations
 
     @property
-    def goals(self) -> AnswerGoalService:
+    def goals(self) -> GoalService:
         """The Session goal service: the durable phase a round continues under."""
         return self._open().goals
 
@@ -258,6 +353,22 @@ class Application:
         service = self._open().schedules
         if service is None:
             raise RuntimeError("Schedules are unavailable")
+        return service
+
+    @property
+    def notices(self) -> Notices:
+        """What needs a person: the Notices a reader sees, and the sink their producers raise to."""
+        service = self._open().notices
+        if service is None:
+            raise RuntimeError("Notices are unavailable")
+        return service
+
+    @property
+    def push(self) -> PushService:
+        """Web Push VAPID key, subscriptions, and delivery (ADR 0131 Decision 12)."""
+        service = self._open().push
+        if service is None:
+            raise RuntimeError("Web Push is unavailable")
         return service
 
     def _open(self) -> _ApplicationComponents:
@@ -277,7 +388,7 @@ class Application:
         store, recovery, or default-workspace fault only degrades the process.
         """
         components = self._components
-        from dlightrag.engine.answer.execution_settings import validate_agent_execution
+        from dlightrag.engine.agent.run.execution_settings import validate_agent_execution
 
         validate_agent_execution(
             execution_environment=self._config.answer.agent.execution_environment,
@@ -286,34 +397,47 @@ class Application:
         )
         components.initialize_process(self._config)
         try:
-            await self._initialize_search_toolchain()
+            # First, before any store is opened: a rebuild that holds the lock ends this start.
+            if components.writer_lock is not None:
+                await components.writer_lock.start()
             catalogue_ready = await self._initialize_model_catalogue()
-            components.capabilities.resolve_profiles()
+            await self._start_model_bindings()
             await self._initialize_run_stores()
             if components.connections is not None:
                 await components.connections.start(validate_only=self._config.is_reader)
-            if components.agent_account_maintenance is not None:
-                components.agent_account_maintenance.start()
+            if components.notices is not None:
+                await components.notices.start(validate_only=self._config.is_reader)
+            if components.push is not None and not self._config.is_reader:
+                await components.push.ensure_vapid_key()
+            if components.key_ring_maintenance is not None:
+                components.key_ring_maintenance.start()
+            if components.sandbox_sweeper is not None:
+                components.sandbox_sweeper.start()
+            self._start_process_parts()
             await self._validate_active_runs()
             corpora_ready = await self._initialize_corpora()
-            # Bind the retrieval-planner LLM; this does not make a model call.
-            components.retrieval.planner_for()
             # Vision probes run once at startup, not from health endpoints. A
             # provider interruption degrades capability health without taking
-            # down durable Run admission. A workspace is built with the rerank
-            # verdict, so that probe settles first; the others are not read while
-            # one is built, and overlap its warm-up.
+            # down durable Run admission. The head's models, chat and rerank, are
+            # the ones to probe, and they overlap the default workspace's warm-up;
+            # a deployment with none has nothing to ask yet, and a head published
+            # later is probed when something first needs its capability.
             capabilities = components.capabilities
-            rerank_probed = await self._probe_providers(capabilities.probe_rerank)
-            chat_probes = asyncio.create_task(self._probe_providers(capabilities.probe_chat))
+            registry = components.model_bindings_registry
+            head = registry.head() if registry is not None else None
+            probes = [
+                asyncio.create_task(self._probe_providers(partial(probe, head)))
+                for probe in (capabilities.probe_chat, capabilities.probe_rerank)
+                if head is not None
+            ]
             try:
                 degraded = await self._warm_default_workspace()
             except BaseException:
-                chat_probes.cancel()
-                await asyncio.gather(chat_probes, return_exceptions=True)
+                for probe in probes:
+                    probe.cancel()
+                await asyncio.gather(*probes, return_exceptions=True)
                 raise
-            chat_probed = await chat_probes
-            if rerank_probed and chat_probed:
+            if probes and all(await asyncio.gather(*probes)):
                 components.health.mark_component_healthy("providers")
             self._start_promotion_worker()
             await self._start_run_coordinator()
@@ -322,6 +446,8 @@ class Application:
             self._start_goal_recovery()
             self._start_schedule_look()
             await self._start_memory_janitor()
+            self._start_notice_upkeep()
+            self._start_push_delivery()
             # Last, once the stores it reads are initialized: the sweep for Sessions whose pass a
             # restart or a failed model call lost. A store that is not ready only costs it a look.
             components.start_session_memory_passes()
@@ -348,13 +474,18 @@ class Application:
         else:
             components.health.mark_not_ready()
 
-    async def _initialize_search_toolchain(self) -> None:
-        """Fail startup before admission when required path executables are unusable."""
-        toolchain = self._components.search_toolchain
-        if toolchain is None or self._config.answer.agent.execution_environment == "disabled":
-            return
-        await toolchain.ensure()
-        self._components.health.set_search_toolchain(toolchain.provenance)
+    def _start_process_parts(self) -> None:
+        """Start what the process parts run in the background; each decides, from the host, whether
+        this process is the one that runs it."""
+        components = self._components
+        host = ProcessHost(
+            web_enabled=self._web_enabled,
+            models=components.models,
+            bindings=components.model_bindings_registry,
+            schedules=components.schedules,
+        )
+        for part in components.process_parts:
+            part.start(host)
 
     async def _initialize_model_catalogue(self) -> bool:
         """Synchronize the runtime overlay before resolving any model profile."""
@@ -378,6 +509,19 @@ class Application:
             )
             return False
         return True
+
+    async def _start_model_bindings(self) -> None:
+        """Start the Model Bindings registry, and apply the first-start seed, before anything that
+        calls a model: the capability profiles, Memory's schema and the corpora (ADR 0127). The
+        catalogue it is checked against is already synchronized."""
+        components = self._components
+        validate_only = self._config.is_reader
+        if components.model_connections is not None:
+            await components.model_connections.start(validate_only=validate_only)
+        if components.model_bindings_registry is not None:
+            await components.model_bindings_registry.start(validate_only=validate_only)
+            if components.model_seed is not None:
+                components.health.set_model_seed_failures(await components.model_seed.apply())
 
     async def _probe_providers(self, probe: Callable[[], Awaitable[None]]) -> bool:
         """Run one startup capability probe; a failure degrades providers, never startup."""
@@ -403,6 +547,7 @@ class Application:
         """
         from dlightrag.engine.runtime.errors import RunSchemaError
 
+        from .memory.fingerprints import restated_space
         from .web_conversations.models import WebConversationSchemaError
 
         components = self._components
@@ -414,6 +559,9 @@ class Application:
                 await components.memory_store.verify()
             else:
                 await components.memory_store.initialize()
+                # Once the store has its schema, and before anything serves recall. It never
+                # raises: a failure only turns Memory's dense leg off until the next start.
+                await components.memory_store.restate_fingerprints(restated_space)
         except RunSchemaError, WebConversationSchemaError:
             raise
         except Exception as exc:
@@ -452,18 +600,25 @@ class Application:
 
         Building a workspace reaches corpus storage and, when it probes image
         embedding, the model provider: a transient outage of either is no reason
-        to refuse to start, while any other failure is.
+        to refuse to start, while any other failure is. Neither is a workspace whose
+        vectors are not in the embedding it is served with: a rebuild is the remedy,
+        and Settings must be up to show it, so that degrades corpus storage too.
         """
         from dlightrag.engine.dependencies import classify_transient_dependency
         from dlightrag.engine.rag.workspace.ports import CorpusSchemaError
 
-        from .errors import StorageSchemaError
+        from .errors import CorpusEmbeddingMismatchError, StorageSchemaError
 
         workspace = self._config.deployment.workspace_id
         try:
             await self._components.pool.acquire(workspace)
         except CorpusSchemaError as exc:
             raise StorageSchemaError(str(exc)) from exc
+        except CorpusEmbeddingMismatchError as exc:
+            # The process stays up without the workspace, as for any other: /health names the
+            # state, and an administrator in Settings can see it and rebuild.
+            logger.error("The default workspace is not served: %s", exc)
+            return "corpus_storage"
         except Exception as exc:
             component = classify_transient_dependency(exc)
             if component is None:
@@ -696,6 +851,75 @@ class Application:
             except Exception:
                 logger.warning("Memory retention failed", exc_info=True)
 
+    def _start_notice_upkeep(self) -> None:
+        """Start the writer's reconciliation and sweep of Notices; a reader writes none."""
+        if self._components.notice_upkeep is None or self._closed:
+            return
+        if self._notice_upkeep_task is None:
+            self._notice_upkeep_task = asyncio.create_task(
+                self._notice_upkeep_forever(), name=_NOTICE_UPKEEP_TASK
+            )
+
+    async def _notice_upkeep_forever(self) -> None:
+        """Reconcile at the start and then every maintenance interval; a failed pass costs that
+        pass, never the loop."""
+        from dlightrag.engine.runtime.coordinator import MAINTENANCE_SECONDS
+
+        upkeep = self._components.notice_upkeep
+        while upkeep is not None:
+            try:
+                await upkeep.run()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("Notice upkeep failed", exc_info=True)
+            await asyncio.sleep(MAINTENANCE_SECONDS)
+
+    async def _stop_notice_upkeep(self) -> None:
+        task = self._notice_upkeep_task
+        self._notice_upkeep_task = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            return
+
+    def _start_push_delivery(self) -> None:
+        """Start the writer's 15-second Web Push delivery loop; a reader sends none."""
+        if self._components.push is None or self._config.is_reader or self._closed:
+            return
+        if self._push_delivery_task is None:
+            self._push_delivery_task = asyncio.create_task(
+                self._push_delivery_forever(), name="dlightrag-web-push-delivery"
+            )
+
+    async def _push_delivery_forever(self) -> None:
+        """Claim due subscriptions every 15 seconds and deliver pending Notices."""
+        from dlightrag.application.notices.push import PUSH_DELIVERY_INTERVAL_SECONDS
+
+        push = self._components.push
+        while push is not None:
+            try:
+                await push.deliver_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("Web Push delivery look failed", exc_info=True)
+            await asyncio.sleep(PUSH_DELIVERY_INTERVAL_SECONDS)
+
+    async def _stop_push_delivery(self) -> None:
+        task = self._push_delivery_task
+        self._push_delivery_task = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            return
+
     async def _stop_memory_janitor(self) -> None:
         task = self._memory_janitor
         self._memory_janitor = None
@@ -729,7 +953,7 @@ class Application:
 
     async def _close_components(self) -> None:
         """Run the one shared shutdown sequence every close caller joins."""
-        from dlightrag.engine.rag.workspace.lifecycle import defer_cancellation
+        from dlightrag.engine.dependencies import defer_cancellation
 
         components = self._components
         cancellation: asyncio.CancelledError | None = None
@@ -747,12 +971,21 @@ class Application:
                 else _noop_close_process,
             ),
             (
-                "Agent Account maintenance",
-                components.agent_account_maintenance.aclose
-                if components.agent_account_maintenance is not None
+                "key ring maintenance",
+                components.key_ring_maintenance.aclose
+                if components.key_ring_maintenance is not None
                 else _noop_close_process,
             ),
+            (
+                "Agent sandbox sweeper",
+                components.sandbox_sweeper.aclose
+                if components.sandbox_sweeper is not None
+                else _noop_close_process,
+            ),
+            *((f"{part.name} (stop)", part.stop) for part in reversed(components.process_parts)),
             ("memory janitor", self._stop_memory_janitor),
+            ("Web Push delivery", self._stop_push_delivery),
+            ("Notice upkeep", self._stop_notice_upkeep),
             ("goal recovery sweep", self._stop_goal_recovery),
             ("schedule look", self._stop_schedule_look),
             ("Session Memory Passes", components.close_session_memory_passes),
@@ -760,6 +993,7 @@ class Application:
             ("corpus admin promotion worker", components.corpora.aclose),
             ("the durable run coordinator", components.coordinator.aclose),
             ("Agent execution", components.close_agent_execution),
+            *((f"{part.name} (close)", part.close) for part in reversed(components.process_parts)),
             (
                 "Connections",
                 components.connections.aclose
@@ -775,10 +1009,27 @@ class Application:
                 if components.model_catalogue is not None
                 else _noop_close_process,
             ),
+            (
+                "the Model Bindings registry",
+                components.model_bindings_registry.aclose
+                if components.model_bindings_registry is not None
+                else _noop_close_process,
+            ),
             ("the Answer model runtime", components.models.aclose),
             ("the workspace pool", components.pool.aclose),
-            ("the memory embedder", components.memory_embedder.aclose),
+            ("the LightRAG model clients", components.lightrag_models.aclose),
+            # Last of the clients: the workspaces just closed lease them, and so does Memory,
+            # whose callers (Agent execution, the Session Memory Passes, the coordinator) were
+            # closed above.
+            ("the embedding clients", components.embedding_clients.aclose),
             ("process resources", components.close_process),
+            # Last: until every store and client is closed this process can still write.
+            (
+                "the vector-rebuild lock",
+                components.writer_lock.aclose
+                if components.writer_lock is not None
+                else _noop_close_process,
+            ),
         ):
             try:
                 await close()

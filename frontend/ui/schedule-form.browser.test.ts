@@ -7,6 +7,7 @@ import {
   asked,
   choose,
   chosen,
+  detailOpen,
   editFormOpen,
   field,
   mountSidebar,
@@ -39,11 +40,15 @@ function forming(extra: Parameters<typeof serving>[0] = {}, schedules: Parameter
       ...(request.body as object),
       schedule_id: 'schedule-digest',
     }), {status: 201}),
+    'GET /web/api/schedules/schedule-digest/fires': () => Response.json({fires: [], next_cursor: null}),
+    'GET /web/api/schedules/schedule-filing-watch/fires': () => Response.json({fires: [], next_cursor: null}),
+    'GET /web/api/schedules/schedule-often/fires': () => Response.json({fires: [], next_cursor: null}),
+    'GET /web/api/schedules/schedule-launch/fires': () => Response.json({fires: [], next_cursor: null}),
     ...extra,
   }, schedules);
 }
 
-/** Open the form for a new Schedule, through the list's New schedule, on a page with one workspace. */
+/** Open the inline form for a new Schedule, through the list's New schedule, on a page with one workspace. */
 async function newForm() {
   const mounted = await mountSidebar();
   useWorkspaces(mounted.handles, ['alpha'], ['alpha']);
@@ -61,25 +66,27 @@ async function previewed(api: Wire, body: unknown): Promise<void> {
   await waitFor(() => JSON.stringify(previewBody(api)) === JSON.stringify(body), 1000);
 }
 
-/** The form has closed and given focus back to the row of the list it was opened from. */
-async function closedAround(sidebar: HTMLElement, schedule: string, dialog: HTMLDialogElement): Promise<void> {
-  await waitFor(() => !dialog.open && document.activeElement === rowButton(sidebar, schedule));
-  await sidebar.querySelector('dl-schedule-form')!.updateComplete;
+/** The inline edit form has exited back to Detail for `schedule` and restored focus to its Edit button. */
+async function returnedToDetail(sidebar: HTMLElement, schedule: string, dialog: HTMLDialogElement): Promise<void> {
+  await waitFor(() => dialog.querySelector('dl-schedule-form') === null);
+  await detailOpen(sidebar, schedule);
+  await waitFor(() => document.activeElement === dialog.querySelector('dl-schedule-detail [data-action="edit"]'));
 }
 
 function submit(dialog: HTMLDialogElement): void {
-  dialog.querySelector<HTMLFormElement>('form')!.requestSubmit();
+  dialog.querySelector<HTMLFormElement>('dl-schedule-form form')!.requestSubmit();
 }
 
 function problem(dialog: HTMLDialogElement): string | undefined {
-  return dialog.querySelector('[data-problem]')?.textContent?.trim();
+  return dialog.querySelector('dl-schedule-form [data-problem]')?.textContent?.trim();
 }
 
 it('asks a name, a prompt and when, with everything else defaulted, and creates the Schedule', async () => {
   const api = forming();
-  const {sidebar, shell, dialog, add} = await newForm();
+  const {sidebar, shell, dialog} = await newForm();
 
-  expect(dialog.querySelector('h2')!.textContent).to.equal('New schedule');
+  expect(sidebar.querySelectorAll('dl-schedule-dialogs dialog[open]')).to.have.length(1);
+  expect(dialog.querySelector('#schedule-pane-title')!.textContent).to.equal('New schedule');
   expect(document.activeElement).to.equal(field(dialog, 'name'));
   expect(chosen(field<HTMLElement>(dialog, 'frequency'))).to.equal('daily');
   expect(field(dialog, 'time').value).to.equal('09:00');
@@ -117,7 +124,11 @@ it('asks a name, a prompt and when, with everything else defaulted, and creates 
     max_tokens_per_day: 1_500_000,
   });
   expect(noticeOf(shell)).to.equal('Saved Digest.');
-  await waitFor(() => !dialog.open && document.activeElement === add);
+  // Creating a Schedule selects it, switches the right pane to its Detail, and focuses its row.
+  await detailOpen(sidebar, 'schedule-digest');
+  expect(dialog.querySelector('#schedule-pane-title')!.textContent).to.equal('Digest');
+  expect(rowButton(sidebar, 'schedule-digest').getAttribute('aria-current')).to.equal('page');
+  await waitFor(() => document.activeElement === rowButton(sidebar, 'schedule-digest'));
 });
 
 it('compiles each frequency to the cron it means, and asks the server what that reads as', async () => {
@@ -150,7 +161,7 @@ it('compiles each frequency to the cron it means, and asks the server what that 
   await previewed(api, {zone, cron: '30 7 * * 0'});
   // Sunday is the last day left, so it stays.
   chips[6]!.click();
-  await dialog.closest('dl-schedule-form')!.updateComplete;
+  await dialog.querySelector('dl-schedule-form')!.updateComplete;
   expect(chips[6]!.checked).to.equal(true);
 
   choose(frequency, 'monthly');
@@ -285,8 +296,8 @@ it('shows the reason a cadence would be refused in the line that reads it back, 
   submit(dialog);
   await waitFor(() => problem(dialog) === refusal.detail);
 
-  expect(dialog.open).to.equal(true);
-  expect(dialog.querySelector<HTMLButtonElement>('button[type=submit]')!.disabled).to.equal(false);
+  expect(dialog.querySelector('dl-schedule-form')).not.to.equal(null);
+  expect(dialog.querySelector<HTMLButtonElement>('dl-schedule-form button[type=submit]')!.disabled).to.equal(false);
   expect(asked(api, 'POST', '/web/api/schedules')).to.have.length(1);
 });
 
@@ -309,7 +320,7 @@ it('reads a stored cadence back into the frequency it is, shows the Schedule bei
 
   const open = async () => await editFormOpen(sidebar, 'schedule-filing-watch');
   let dialog = await open();
-  expect(dialog.querySelector('h2')!.textContent).to.equal('Edit schedule');
+  expect(dialog.querySelector('#schedule-pane-title')!.textContent).to.equal('Edit schedule');
   expect(field(dialog, 'name').value).to.equal('Filing watch');
   expect(chosen(field<HTMLElement>(dialog, 'frequency'))).to.equal('weekly');
   expect(field(dialog, 'time').value).to.equal('08:00');
@@ -317,7 +328,7 @@ it('reads a stored cadence back into the frequency it is, shows the Schedule bei
     [true, false, false, true, false, false, false],
   );
   expect(dialog.querySelector('[data-zone-toggle]')!.textContent).to.equal('Europe/Stockholm');
-  expect(dialog.querySelector('button[type=submit]')!.textContent).to.equal('Save');
+  expect(dialog.querySelector('dl-schedule-form button[type=submit]')!.textContent).to.equal('Save');
   // What it was made as stays: its mode is the goal's, and where its runs go and whether it is a goal are not offered.
   dialog.querySelector<HTMLButtonElement>('[data-advanced]')!.click();
   await waitFor(() => field(dialog, 'ceiling') !== null);
@@ -326,16 +337,18 @@ it('reads a stored cadence back into the frequency it is, shows the Schedule bei
   expect(field(dialog, 'target')).to.equal(null);
   expect(field(dialog, 'goal')).to.equal(null);
 
-  // Nothing changed: saving closes it and asks nothing of the server.
+  // Nothing changed: saving exits back to Detail and asks nothing of the server.
   submit(dialog);
-  await closedAround(sidebar, 'schedule-filing-watch', dialog);
+  await returnedToDetail(sidebar, 'schedule-filing-watch', dialog);
   expect(asked(api, 'PATCH', '/web/api/schedules/schedule-filing-watch')).to.have.length(0);
 
   dialog = await open();
   type(field(dialog, 'name'), 'Filing digest');
   dialog.querySelector<HTMLInputElement>('[data-day="3"]')!.click();
   submit(dialog);
+  await returnedToDetail(sidebar, 'schedule-filing-watch', dialog);
   await waitFor(() => sidebar.querySelector('dl-schedule-list [data-schedule-id]')!.textContent!.includes('Filing digest'));
+  expect(dialog.querySelector('#schedule-pane-title')!.textContent).to.equal('Filing digest');
 
   expect(asked(api, 'PATCH', '/web/api/schedules/schedule-filing-watch')[0]!.body).to.deep.equal({name: 'Filing digest', cron: '0 8 * * 1,3,4'});
 });
@@ -350,8 +363,8 @@ it('reads a cron that is no preset as Custom, and a one-time Schedule as the dat
   let dialog = await edit('schedule-often');
   expect(chosen(field<HTMLElement>(dialog, 'frequency'))).to.equal('custom');
   expect(field(dialog, 'cron').value).to.equal('0 */4 * * *');
-  dialog.querySelector<HTMLButtonElement>('button[type=button]:not([data-advanced]):not([data-zone-toggle])')!.click();
-  await closedAround(sidebar, 'schedule-often', dialog);
+  dialog.querySelector<HTMLButtonElement>('[data-form-cancel]')!.click();
+  await returnedToDetail(sidebar, 'schedule-often', dialog);
 
   dialog = await edit('schedule-launch');
   expect(chosen(field<HTMLElement>(dialog, 'frequency'))).to.equal('once');

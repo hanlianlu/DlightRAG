@@ -84,6 +84,7 @@ class _FusedEmbedder:
     """A multimodal provider that fuses every description-image pair into ``_FUSED``."""
 
     supports_images = True
+    dim = _DIM
 
     def __init__(self) -> None:
         self.fused: list[tuple[str, tuple[int, int]]] = []
@@ -96,6 +97,22 @@ class _FusedEmbedder:
 
     async def embed_texts(self, texts: Sequence[str], *, context: str = "document") -> Any:
         raise AssertionError("restoration must fuse the drawing, never fall back to text")
+
+
+def _embedding_settings() -> Any:
+    """The embedding the rebuild embeds with, which the Model Bindings head states in service."""
+    from dlightrag.engine.ai.settings import EmbeddingSettings
+
+    return EmbeddingSettings(
+        provider="voyage",
+        model="rr-it-fake",
+        api_key="rr-it-fake-key",
+        dim=_DIM,
+        max_token_size=512,
+        max_concurrency=1,
+        batch_size=2,
+        startup_probe=False,
+    )
 
 
 @dataclass
@@ -117,7 +134,6 @@ async def writer(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_Wri
     from dlightrag.application.config.loading import set_config
     from dlightrag.application.config.sections import DlightragConfig
     from dlightrag.application.settings.projections import rag_settings
-    from dlightrag.engine.ai.settings import EmbeddingSettings, ModelRoleSettings, ModelSettings
     from dlightrag.engine.rag.workspace.ports import CorpusRuntimeModels
 
     database = f"dlightrag_rebuild_restore_{uuid.uuid4().hex[:12]}"
@@ -137,25 +153,7 @@ async def writer(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_Wri
         },
         models={
             "max_concurrency": 1,
-            "chat": ModelRoleSettings(
-                default=ModelSettings(
-                    provider="openai",
-                    model="rr-it-fake-llm",
-                    api_key="rr-it-fake-key",
-                    timeout=30,
-                )
-            ),
-            "embedding": EmbeddingSettings(
-                provider="voyage",
-                model="rr-it-fake",
-                api_key="rr-it-fake-key",
-                dim=_DIM,
-                max_token_size=512,
-                max_concurrency=1,
-                batch_size=2,
-                startup_probe=False,
-            ),
-            "rerank": {"enabled": False},
+            "lightrag": {"embedding_concurrency": 1, "embedding_batch_size": 2},
         },
         corpus={
             "ingestion": {"chunk_token_size": 128, "pipeline": {"max_concurrency": 1}},
@@ -283,7 +281,11 @@ async def test_rebuild_restores_a_fused_drawing_vector_in_postgres(
     assert before[drawing_id] != pytest.approx(_FUSED)
 
     # The rebuild's own tool holds the storages its setup would open.
-    tool = rebuild_vdb.DlightRAGRebuildTool(writer.config, embedding_func=lightrag.embedding_func)
+    tool = rebuild_vdb.DlightRAGRebuildTool(
+        writer.config,
+        embedding=_embedding_settings(),
+        embedding_func=lightrag.embedding_func,
+    )
     tool.graph = lightrag.chunk_entity_relation_graph
     tool.entities_vdb = lightrag.entities_vdb
     tool.relationships_vdb = lightrag.relationships_vdb

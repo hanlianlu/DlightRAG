@@ -20,10 +20,14 @@ import type {
   ConversationRetryDetail,
   DlConversationList,
 } from './conversation-list.ts';
+import type {DlNoticesDialog} from './notices-dialog.ts';
+import type {NoticesIntentDetail} from './notices-section.ts';
 import type {DlScheduleDialogs} from './schedule-dialogs.ts';
 import type {ScheduleIntentDetail} from './schedule-section.ts';
 import {requestToast} from './toast-request.ts';
 import './conversation-list.ts';
+import './notices-dialog.ts';
+import './notices-section.ts';
 import './schedule-dialogs.ts';
 import './schedule-section.ts';
 import {type FocusRestorer, modalResult } from './modal.ts';
@@ -466,6 +470,16 @@ export class DlConversationSidebar extends LightElement {
     void this.querySelector<DlScheduleDialogs>('dl-schedule-dialogs')?.handle(event.detail);
   };
 
+  #noticesIntent = (event: CustomEvent<NoticesIntentDetail>): void => {
+    event.stopPropagation();
+    void this.openNotices(event.detail.noticeId, event.detail.trigger);
+  };
+
+  /** Open the Notices inbox dialog, optionally focusing a deep-linked Notice. */
+  async openNotices(noticeId: string | null = null, trigger: HTMLElement | null = null): Promise<void> {
+    await this.querySelector<DlNoticesDialog>('dl-notices-dialog')?.open(trigger, noticeId);
+  }
+
   #requestSettings = (): void => {
     raise(this, 'dl-settings-request');
   };
@@ -510,6 +524,11 @@ export class DlConversationSidebar extends LightElement {
             ${icon('panel-collapse', {size: 'sm'})}
           </button>
         </div>
+        <dl-notices-section
+          .handles=${this.handles}
+          .enabled=${this.enabled}
+          @dl-notices-intent=${this.#noticesIntent}
+        ></dl-notices-section>
         <dl-schedule-section
           .handles=${this.handles}
           .enabled=${this.enabled}
@@ -545,6 +564,11 @@ export class DlConversationSidebar extends LightElement {
 
   #conversationDialogs(): TemplateResult {
     return html`
+      <dl-notices-dialog
+        .handles=${this.handles}
+        @dl-conversation-select=${this.#selectConversation}
+        @dl-schedule-intent=${this.#scheduleIntent}
+      ></dl-notices-dialog>
       <dl-schedule-dialogs
         .handles=${this.handles}
         @dl-conversation-select=${this.#selectConversation}

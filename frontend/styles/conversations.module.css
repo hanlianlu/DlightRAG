@@ -71,9 +71,17 @@
     margin-right: var(--space-tight);
 }
 
+:global(#conversation-sidebar-open:has([data-count])) {
+    gap: var(--space-inline);
+    min-width: var(--size-button);
+    padding-inline: var(--space-inline);
+    width: auto;
+}
+
 /* The content column starts `--space-component` in: the list's inset here, and the nav rows' and
  * Recents' beside it. Every pill then starts on it, and a control's `--space-tight` of padding (a nav
- * item's, a conversation's) puts an icon and a title on one x. The Scheduled row is one such nav row. */
+ * item's, a conversation's) puts an icon and a title on one x. Notices and Scheduled are such nav rows. */
+:global(dl-notices-section),
 :global(dl-schedule-section) {
     flex: 0 0 auto;
     padding: 0 var(--space-component);
@@ -223,21 +231,9 @@
     color: var(--color-danger);
 }
 
+/* The rename field is a `.dl-input` in a row that is also the row's own space, so it may shrink below its width. */
 :global(.conversation-row input) {
-    background: var(--color-bg-subtle);
-    border: 1px solid var(--color-border-subtle);
-    border-radius: var(--radius-control);
-    color: var(--color-text-primary);
-    font: inherit;
-    font-size: var(--font-size-detail);
     min-width: 0;
-    outline: none;
-    padding: var(--space-tight);
-}
-
-/* The row already tints on :focus-within, so a ring here would be a third layer. */
-:global(.conversation-row input:focus) {
-    border-color: var(--color-accent-border);
 }
 
 :global(.conversation-lineage) {
@@ -337,7 +333,7 @@
  * ring; nav items and icon buttons draw their own, and inputs signal focus with their border. */
 :global(#chat-sidebar button:not(.dl-nav-item, .dl-icon-button):focus-visible),
 :global(.dl-dialog-actions button:focus-visible) {
-    outline: 2px solid var(--color-control-ring);
+    outline: 2px solid var(--focus-ring-color);
     outline-offset: 2px;
 }
 

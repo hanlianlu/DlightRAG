@@ -498,8 +498,8 @@ def test_markdown_artifact_presentation_badges_nothing_for_a_projected_citation(
 def test_projected_citation_inside_a_table_cell_keeps_its_cell():
     """A table row must survive a source title that contains a pipe."""
     from dlightrag.adapters.http.browser.presentation import render_answer_html
-    from dlightrag.engine.answer.citations.contracts import SourceReference
-    from dlightrag.engine.answer.citations.projection import link_public_citations
+    from dlightrag.engine.evidence.citations.contracts import SourceReference
+    from dlightrag.engine.evidence.citations.projection import link_public_citations
 
     source = SourceReference(
         id="10",
@@ -674,7 +674,7 @@ def test_both_autolinking_passes_bound_an_address_identically():
     Trimming belongs to the shared boundary, so one address cannot span two
     different character ranges depending on which pass found it.
     """
-    from dlightrag.engine.answer.markdown import link_targets
+    from dlightrag.engine.evidence.citations.markdown import link_targets
 
     for text in ("https://example.com/x*。", "见https://example.com/x*。"):
         assert link_targets(text) == ["https://example.com/x"]

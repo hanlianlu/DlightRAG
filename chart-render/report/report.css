@@ -816,7 +816,8 @@ figure.chart[data-profile='narrow'] .chart-title {
 }
 
 .table-wrap th,
-.table-wrap .num {
+.table-wrap .num,
+.table-wrap .label {
   white-space: nowrap;
 }
 

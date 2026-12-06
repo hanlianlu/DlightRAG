@@ -6,19 +6,19 @@ from pydantic import ValidationError
 
 from dlightrag.adapters.http.rest.models import AnswerRequest, RetrieveRequest
 from dlightrag.adapters.mcp.contracts import AnswerInput, RetrieveInput
-from dlightrag.application.corpus_admin.service import (
-    IngestSpec,
-    ingest_kwargs_from_spec,
-    ingest_spec_from_payload,
-)
-from dlightrag.engine.answer.citations.contracts import SourceReference, SourceReferencePayload
-from dlightrag.engine.answer.client_contracts import (
+from dlightrag.application.answer.client_contracts import (
     MAX_HISTORY_CONTENT_CHARS,
     MAX_HISTORY_MESSAGES,
     AnswerAttachmentLink,
     ConversationMessage,
     conversation_history_as_dicts,
 )
+from dlightrag.application.corpus_admin.service import (
+    IngestSpec,
+    ingest_kwargs_from_spec,
+    ingest_spec_from_payload,
+)
+from dlightrag.engine.evidence.citations.contracts import SourceReference, SourceReferencePayload
 from dlightrag.engine.rag.corpus.contracts import IngestDocument
 
 

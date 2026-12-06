@@ -30,7 +30,7 @@ def test_workspace_audit_main_says_nothing_was_deleted(
 ) -> None:
     """The operator's command must be read-only and must say so."""
     from dlightrag.adapters.postgres import workspace_audit
-    from dlightrag.engine.answer.agentspace import RunAgentspaceAudit
+    from dlightrag.engine.agent.run.agentspace import RunAgentspaceAudit
 
     async def audit(**_kwargs: object) -> RunAgentspaceAudit:
         return RunAgentspaceAudit(roots=3, orphans=("ab/one", "cd/two"), unreadable=0)

@@ -8,11 +8,8 @@ from pydantic import SecretStr
 
 from dlightrag.engine.credential_cipher import CredentialCipher, KeyRingError, UnreadableEnvelope
 
-from .models import ConnectionsError, CredentialAccess
+from .models import GRANT_LABEL, ConnectionsError, CredentialAccess
 from .policy import credential_header_problem
-
-#: A Grant's envelope is sealed under this label, so it never opens as an Agent Account.
-GRANT_LABEL = "dlightrag-connection-v1"
 
 #: What ``bearer`` and ``oauth`` state: one instance of one rule, ``Authorization`` with ``Bearer``.
 DEFAULT_CREDENTIAL_HEADER = "Authorization"
@@ -32,11 +29,6 @@ class GrantCipher:
 
     def __init__(self, cipher: CredentialCipher) -> None:
         self._cipher = cipher
-
-    @property
-    def retired_key_ids(self) -> tuple[str, ...]:
-        """Keys the ring keeps only to open older grants until they are re-encrypted."""
-        return self._cipher.retired_key_ids
 
     def encrypt(
         self, secret: SecretStr, *, owner_id: str, connection_id: str, grant_id: str

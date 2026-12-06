@@ -71,7 +71,7 @@ An owner-scoped Run with `run_kind=retrieval` and `lane=query` that returns corp
 _Avoid_: Fast Answer, inline Retrieval, `QueryRun`
 
 **Fast Answer**:
-A durable Answer Run that plans, retrieves, and generates without an Agent Operation, tools, skills, or publication. It shares Context Contribution, Evidence, citation, the Agent Session, an inert Agentspace (to hold the Session's notes), and Profile Memory recall. Its Host turn still commits User and Assistant Entries to the routed Agent Session.
+A durable Answer Run whose Plan has the Fast answer shape: no tools, skills, or publication, its retrieval part of assembling its one request, and one model call. It runs as one Agent Operation under the same runtime as Research, and shares Context Contribution, Evidence, citation, the Agent Session, an inert Agentspace (to hold the Session's notes), and Profile Memory recall. Its turn commits User and Assistant Entries to the routed Agent Session.
 _Avoid_: Retrieval, non-durable fast path
 
 **Web Conversation**:
@@ -196,6 +196,22 @@ _Avoid_: Answer Run, linear journal, thread
 The narrow Host-facing read/transaction seam for immutable Session snapshots. Runtime mutations go through exact-register CAS transactions; Hosts do not receive append/fork/archive storage shortcuts.
 _Avoid_: generic store, lifecycle hook registry, mutable transcript
 
+**Agent Run Plan**:
+What an Answer Run is accepted with for one mode it may resolve to: its Answer Shape, the tools its Run holds with the model role, model identity and prompt revision they run under, and the bounded policies of its provider attempts, compactions and queued inputs. Acceptance pins a Plan for every mode in the Valid Mode Set, so `auto` routes between Plans the Run already holds, and execution compares the tools it composes with the Plan before any effect.
+_Avoid_: tool list, run config, execution plan
+
+**Answer Shape**:
+Which Answer a Plan makes: `research`, an agent with the tools its Modules gave the Run, or `fast`, one model call over retrieved Evidence with no tools. It decides the request composer, how history is projected, the compaction targets, and the model call; each shape has one driver on the shared Agent runtime. It is not the Answer Mode a caller chooses: `auto` resolves to a shape.
+_Avoid_: mode (the caller's selector), path, pipeline
+
+**Agent Harness**:
+The Engine owner that runs a Run, in two parts: the Kernel (Session, Plan, tools, Skills, environment) and the Run layer (the Module contract and its composer, the executor's parts, Child Sessions, the orchestrator and the Run's substrate). It names no product, no Module and no RAG; Modules plug into its contract, and Answer builds a Run's executor from its parts.
+_Avoid_: agent framework, orchestrator (one part of it), Run runtime (the durable lifecycle library beside it)
+
+**Agent Module**:
+One capability an Answer Run may hold, behind one contract: admission at the door pins what the Run depends on, declaration gives its tools and the prompt sections it adds, and execution binds them to the Run's services. The registry's order is the order of the tools. It is in-process composition inside one image, not a plugin: nothing is discovered, versioned between Modules and the core, isolated or hot-loaded. What the harness owns beside its Modules, the Run's substrate, is not a Module.
+_Avoid_: plugin, extension, tool provider, skill (an Agent Skill is a package of instructions, not a capability of the Run)
+
 **Child Session**:
 A first-class Agent Session inside one parent Answer Run. `spawn_agent` durably accepts it into the Subagent Roster and returns its handle at once; the Child then runs asynchronously beside its parent until it settles, and the parent follows it through status, wait, read, and roster observation. It has explicit parent/call lineage, ContextSnapshot, bounded depth and concurrency, pinned plan/model/tool allowlist/budget/Host state, and an independently renewed lease. Its tool allowlist is its parent's composition minus the Run's authority — roster controls, durable owner memory writes, and publication — while an explicit `tools` list only narrows it and never fails the spawn (ADR 0025). Targeted steer applies only to its current Operation; continue starts a new Operation on the same Child Session; `ask_parent` is one correlated guidance wait until reply, expiry, or cancellation; observation is the public transcript, control, question, and result projection.
 _Avoid_: child run, detached job, mission, background swarm
@@ -264,12 +280,26 @@ _Avoid_: slash command, admin action
 ## Schedules
 
 **Schedule**:
-An owner's durable record of one turn to start on the clock: its prompt, mode and workspaces, where each fire's turn goes (a new conversation each time, or the one conversation the Schedule keeps), and a cadence, either a five-field recurrence read on the wall clock of an IANA zone the owner chose or one instant. A Schedule is `active` while it fires, `paused` when its owner or a stated reason stopped it (three consecutive Fires that failed or were refused, a refused Fire that only the owner can change, a daily token ceiling reached), and `completed` once a single time has started its Run (one whose Fire started nothing waits paused, with the reason, for its owner to name another time). It acts as whoever last created, edited or resumed it, and only while that identity is still its owner: a Run it starts takes the owner's authority at that moment, never at creation. With a round cap it is a goal Schedule: each fire starts a Goal whose objective is the prompt, and the fire's Run is the Goal's round 1. A Schedule belongs to one owner, is not shared, and is not a service identity. The Agent creates and manages them through its Schedule tools on a turn a person started, acting as the owner's latest human turn, never with a goal or a token ceiling of its own, and a Schedule records whether its owner or the Agent last made, edited or resumed it ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md)).
+An owner's durable record of one turn to start on the clock: its prompt, mode and workspaces, where each fire's turn goes (a new conversation each time, or the one conversation the Schedule keeps), and a cadence, either a five-field recurrence read on the wall clock of an IANA zone the owner chose or one instant. A Schedule is `active` while it fires, `paused` when its owner or a stated reason stopped it (three consecutive Fires that failed or were refused, a refused Fire that only the owner can change, a daily token ceiling reached), and `completed` once a single time has started its Run (one whose Fire started nothing waits paused, with the reason, for its owner to name another time). It acts as whoever last created, edited or resumed it, and only while that identity is still its owner: a Run it starts takes the owner's authority at that moment, never at creation. With a round cap it is a goal Schedule: each fire starts a Goal whose objective is the prompt, and the fire's Run is the Goal's round 1. A Schedule belongs to one owner, is not shared, and is not a service identity. The Agent creates and manages them through its Schedule tools on a turn a person started, acting as the owner's latest human turn, never with a goal or a token ceiling of its own, and a Schedule records whether its owner, the Agent or the deployment itself (a one-off Schedule it starts for an owner) last made, edited or resumed it ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md)).
 _Avoid_: cron job, task, automation, trigger, service account
 
 **Fire**:
 What one slot of a Schedule did, recorded under a key unique to that slot so the slot is taken once however many processes look: `pending` until its Run is started, `started` while the Run works, then `succeeded`, `failed`, `cancelled`, or one of the states that started nothing, each with its reason: `refused` (the owner lost access, the daily token ceiling was reached), `skipped_busy` (the previous Run, or the goal it left running, was still working), `skipped_limit` (a run limit was reached) and `missed` (slots that passed while nothing was looking, collapsed into one Fire, the latest of which runs late only within half its interval). A skipped or missed Fire is never queued: the next slot is the next chance. A Fire's Run starts under an idempotency key built from the slot, so a retry replays the Run it created.
 _Avoid_: job, execution, trigger event, queued run
+
+## Notices
+
+**Notice**:
+A typed pointer at something that needs a person, kept in PostgreSQL and read by the person it is for ([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)): a Schedule the platform paused, a goal waiting for its owner, a Personal Connection whose sign-in stopped working, the models not being available, or a word an operator posted. It stores its type, a key, a severity (`info`, `action` or `alert`) and the type's typed parameters, never its words and never a model's text; the words are rendered in the reader's locale when they are read. It is never the record of the thing it points at: that stays where it is, and a Notice names the place to act (a conversation, a Schedule, a section of Settings). A Notice is open until its producer resolves it, because the condition no longer holds, or, for a type its reader ends, until the reader marks it Done; one is kept 90 days after it is resolved by default. Raising the same key again counts an occurrence of the open Notice and tells nobody twice; a higher severity, or a raise within a day of a resolution, opens it again and makes it unread.
+_Avoid_: alert (what the observability stack raises), notification (a Child's result), message, toast, reminder
+
+**Notice type**:
+One kind of Notice, registered at composition: its name (`schedule.paused`), the shape of its parameters, which severities and audiences it may have, whether its producer or its reader resolves it, its words in each locale, and the kind of place it may point at. A type that names a parameter that does not exist, or lacks a locale, fails when it is built.
+_Avoid_: category, template, channel
+
+**Audience**:
+Who a Notice is for: one owner, or the deployment's administrators. An owner reads only their own Notices; the deployment's need the Action `deployment_notices.read`, which only the `admin` preset carries (under `auth_mode: none` or `simple` the one operator holds every Action).
+_Avoid_: recipient, subscriber, role
 
 ## Long-Term Memory
 
@@ -302,7 +332,7 @@ How an Undo names its target. A caller that holds a change id names it; the Agen
 _Avoid_: undo stack, history rewind, revision number, change id in a tool result
 
 **Memory Operation Receipt**:
-The replay-stable result of one Memory Operation: change identity, action, outcome, affected record identities, safe body, provenance, and supersede/undo links. Answer projects it into a durable product event; Agent Core never interprets it.
+The replay-stable result of one Memory Operation: change identity, action, outcome, affected record identities, safe body, provenance, and supersede/undo links. Answer projects it into a durable product event; the agent harness never interprets it.
 _Avoid_: parsed tool prose, telemetry payload, UI-only notification
 
 **Memory Operation Journal**:
@@ -329,7 +359,7 @@ is a separate repair view.
 _Avoid_: full file snapshot, OFFSET page, workspace catalog scan, retention window
 
 **Session Memory Pass**:
-The background consolidation of one Agent Session's conversation into Session-contributed Memory Records. A successful Answer Run of the Session — committed by the coordinator or, for Fast, by the executor itself — triggers it; it reads the main-Session entries past the Session's watermark, however few, and reads on in batches under its one claim until it has caught up with the Session, so no new text waits for a later Run. For each batch a `query`-role call at the reasoning level `memory_consolidation.reasoning` sets (low by default) decides add, update, fuse, or drop against the owner's existing records, and one such call adds at most `session_record_limit` records; updating or fusing records the owner already holds never counts, whichever Session wrote them. Each call is also shown, as context only, the last five rounds of the Session just before its batch (user turns whole, assistant turns cut to their first 500 characters), which an earlier pass already judged, and never text from a period when the owner's Profile Memory was off. It reads only the Session's own user and assistant turns, never a tool result, a Child Session, a Child's notification (the result or question a Run hands its agent as a user message), a Session Note, or an injected recall block. It is not the Agent: it holds no tools and produces a verdict, which it stores before applying so that a retry resumes the verdict rather than asking the model again. Zero records is its ordinary outcome, and it never fails the Run that triggered it.
+The background consolidation of one Agent Session's conversation into Session-contributed Memory Records. A successful Answer Run of the Session — committed by the coordinator — triggers it; it reads the main-Session entries past the Session's watermark, however few, and reads on in batches under its one claim until it has caught up with the Session, so no new text waits for a later Run. For each batch a `query`-role call at the reasoning level `memory_consolidation.reasoning` sets (low by default) decides add, update, fuse, or drop against the owner's existing records, and one such call adds at most `session_record_limit` records; updating or fusing records the owner already holds never counts, whichever Session wrote them. Each call is also shown, as context only, the last five rounds of the Session just before its batch (user turns whole, assistant turns cut to their first 500 characters), which an earlier pass already judged, and never text from a period when the owner's Profile Memory was off. It reads only the Session's own user and assistant turns, never a tool result, a Child Session, a Child's notification (the result or question a Run hands its agent as a user message), a Session Note, or an injected recall block. It is not the Agent: it holds no tools and produces a verdict, which it stores before applying so that a retry resumes the verdict rather than asking the model again. Zero records is its ordinary outcome, and it never fails the Run that triggered it.
 _Avoid_: automatic injection hook, transcript promotion, periodic summarizer, second transcript, Session Note, memory daemon
 
 **Session Memory Sweep**:
@@ -420,15 +450,11 @@ _Avoid_: parallel-safe tool, readOnlyHint, side-effect-free when referring to th
 A monotonically increasing run fact advanced only by live fenced execution boundaries that recovery must not repeat.
 _Avoid_: Heartbeat, phase, turn count, recovery interrupt, Agentspace Epoch handoff
 
-**Fast Stage**:
-A deterministic Answer Run progress boundary inside Fast. Fast shares the Agent Session Entry Tree through a HostTurnReservation but creates no Agent Operation.
-_Avoid_: Agent step, retrieval request, Session replacement
-
 ## Evidence And Resources
 
 **Evidence**:
-Citable, run-scoped source material with durable identity and content/locator integrity. Within one Answer Run it reaches the model inside the Tool result that admitted it, frozen at that position; source handles recorded by a compaction keep text Evidence re-readable.
-_Avoid_: Summary, agent prose
+Citable, run-scoped source material with durable identity and content/locator integrity, held as a typed record that names its source only by a kind: a passage (a corpus chunk, a Web passage, a page or figure a Tool read) or a graph row, with its source document, locator and provenance. A source maps its own result to it, and one projection writes the public `contexts` rows from it, so a caller reads the same whichever source produced it. Within one Answer Run it reaches the model inside the Tool result that admitted it, frozen at that position; source handles recorded by a compaction keep text Evidence re-readable.
+_Avoid_: Summary, agent prose, retrieval row
 
 **Web Resource**:
 A run-scoped public HTTP(S) source admitted from a caller, Web Search, or an Agent-selected URL and represented by a Resource Handle. Admission origin and acquisition method are independent provenance facts; the Agent Browser's acquisitions are `browser_render`, `browser_capture`, and `browser_download`. Within one Answer Run, the same normalized URL resolves to its first successfully admitted durable snapshot rather than silently refetching mutable content. A Rendered Read appends a second representation to it without replacing that snapshot, while a Browser Capture or a browser download is a Resource of its own. Raw Bash output is model context, not Web Evidence.
@@ -493,7 +519,7 @@ The fenced terminal transaction that makes staged Agentspace files owner-visible
 _Avoid_: Staging, Spill settlement, a second model call
 
 **Agent Loop**:
-The product-neutral turn cycle driven by one durable Agent Session: it stops when the model emits no tool call or cancellation is observed, and a provider error produces an error stop. Its only lifecycle observations are Agent Session events — ephemeral while a turn runs, committed at each settlement — because one loop means one event vocabulary. Research hosts it through durable boundaries; Fast does not enter it.
+The product-neutral turn cycle driven by one durable Agent Session: it stops when the model emits no tool call or cancellation is observed, and a provider error produces an error stop. Its only lifecycle observations are Agent Session events — ephemeral while a turn runs, committed at each settlement — because one loop means one event vocabulary. Every Answer runs on it as an Operation, Fast's under a Plan with no tools.
 _Avoid_: Agent Event, Tool Turn Executor, workflow engine, max-agent-turn policy, READY protocol, Fast Answer
 
 ## Execution And Agentspace
@@ -541,8 +567,12 @@ _Avoid_: system prompt, DlightRAG instruction, capability grant
 ### Current execution and Agentspace concepts
 
 **Execution Environment**:
-The adapter behind exactly two modes: `disabled` and `trust`. Trust runs the Agent's processes in the host user's authority **confined to its Agentspace**: the corpus, the deployment's configuration, the project tree, and other Runs' Agentspaces are outside the process view, while the toolchain's runtime stays readable. The allow-list is code, capabilities declare the layers they need, and one that overlaps the corpus or the project tree fails composition. Network egress is the deployment's to enforce, because a path list cannot enforce it.
-_Avoid_: implicit downgrade, permission catalog, approval prompt, shell-command filtering as a security boundary
+The adapter behind exactly two modes: `disabled` and `sandbox`. Sandbox keeps the Agent's file tools in the application, on the Agentspace volume, and runs its processes in a **Run Sandbox**: the corpus, the deployment's configuration, the project tree, other Runs' Agentspaces and the application's environment are not in it. The mount list is code, capabilities declare the read-only layers they need, and one that overlaps the corpus or the project tree fails composition. Egress is a policy the sandbox service enforces, pinned into the Run, and the non-public ranges are denied in every profile. There is no mode that runs an Agent process beside the application, and a sandbox service that does not answer defers the Run.
+_Avoid_: implicit downgrade, host-process fallback, permission catalog, approval prompt, shell-command filtering as a security boundary
+
+**Run Sandbox**:
+The container one Run's processes (`bash`, Skill scripts, the search tools' `rg` and `fd`) run in, created by the deployment's sandbox service on the Run's first process, shared by the Run's Agent Sessions (a Child shares its parent's, as it shares its Agentspace), and killed when the Run settles. It mounts the Run's Agentspace epoch read-write and each declared layer read-only, at the paths the application uses, and carries the Run's id and fencing epoch so a sweep can kill one whose lease is gone. No process state outlives it: a recovered attempt starts another over the same Agentspace epoch.
+_Avoid_: shell, container pool, per-owner sandbox
 
 **Agent Browser**:
 The Run-scoped browser capability: one browser per Research Run, leased from a pool the deployment runs, with a short-lived anonymous context for each Rendered Read and an Agent Page for each Agent Session that opens one. It is a deployment capability reached through tools, never a Connection or a process of the Agent, and the deployment's network, not DlightRAG, confines what it reaches. Fast never has one.
@@ -569,7 +599,7 @@ An address DlightRAG mints on the Agent Mailbox's domain for one account: determ
 _Avoid_: alias on its own (a Resource Handle also has aliases), temporary address, the owner's email
 
 **Agent Skill**:
-A progressively disclosed `SKILL.md` package discovered from packaged built-ins, the operator-global root, or one owner's published skills. A name belongs to the tier that owns it: a built-in keeps its name, a global Skill keeps any name a built-in does not hold, and an owner's Skill keeps what is left, so a Skill whose name is already served is a conflict and is not served itself ([ADR 0047](adr/0047-a-skill-name-belongs-to-the-tier-that-owns-it.md)). Metadata is projected first; the framework reads contained references only through `load_skill` and never executes Skill code. What an Agent's own processes may read is the roots the capability declares to the Execution Environment (ADR 0024): the operator-global root and the Run owner's own shard, never the shared parent and never a sibling owner's. Users write their own skills only through the validated `publish_skill` tool. An owner can turn one of their own Skills off without deleting it, through `set_skill_enabled` or Settings, which also lists, reads and deletes them: it stays stored and counts toward the quota, a `.disabled` file in its directory marks it, and a republish keeps it off. A Skill that is off is not served, so a name it was holding is free for a lower tier, `load_skill` refuses it as disabled, and when nothing else serves its name the catalog still names it, without its description, as disabled by its owner. Only the owner's own tier can be turned off, never a built-in or global Skill. What lives under a skill root is picked up without a restart: `load_skill` resolves names as they are when it is called, so a published Skill is loadable at once and one turned off is not, while the catalog the Run was started with, a stable part of its prompt prefix (ADR 0015), lists either change from the next Run. A Skill's frontmatter may declare `required_reads`: the Skill-relative documents a Run that loads it must read (one `path`, or an `any_of` list where reading any one satisfies the entry, each with a `when`), and a declaration naming a file the Skill does not carry is refused like an unhonourable `attestation`. Whether a Run read each one to the end is derived from the `load_skill` read fact on its durable events and published as evidence beside the Artifact's attestation, never as a gate ([ADR 0057](adr/0057-a-skill-names-what-a-run-must-read.md)).
+A progressively disclosed `SKILL.md` package discovered from packaged built-ins, the operator-global root, or one owner's published skills. A name belongs to the tier that owns it: a built-in keeps its name, a global Skill keeps any name a built-in does not hold, and an owner's Skill keeps what is left, so a Skill whose name is already served is a conflict and is not served itself ([ADR 0047](adr/0047-a-skill-name-belongs-to-the-tier-that-owns-it.md)). Metadata is projected first; the framework reads contained references only through `load_skill` and never executes Skill code. What an Agent's own processes may read is the roots the capability declares to the Execution Environment (ADR 0024, ADR 0122): the operator-global root and the Run owner's own shard, never the shared parent and never a sibling owner's. Users write their own skills only through the validated `publish_skill` tool. An owner can turn one of their own Skills off without deleting it, through `set_skill_enabled` or Settings, which also lists, reads and deletes them: it stays stored and counts toward the quota, a `.disabled` file in its directory marks it, and a republish keeps it off. A Skill that is off is not served, so a name it was holding is free for a lower tier, `load_skill` refuses it as disabled, and when nothing else serves its name the catalog still names it, without its description, as disabled by its owner. Only the owner's own tier can be turned off, never a built-in or global Skill. What lives under a skill root is picked up without a restart: `load_skill` resolves names as they are when it is called, so a published Skill is loadable at once and one turned off is not, while the catalog the Run was started with, a stable part of its prompt prefix (ADR 0015), lists either change from the next Run. A Skill's frontmatter may declare `required_reads`: the Skill-relative documents a Run that loads it must read (one `path`, or an `any_of` list where reading any one satisfies the entry, each with a `when`), and a declaration naming a file the Skill does not carry is refused like an unhonourable `attestation`. Whether a Run read each one to the end is derived from the `load_skill` read fact on its durable events and published as evidence beside the Artifact's attestation, never as a gate ([ADR 0057](adr/0057-a-skill-names-what-a-run-must-read.md)).
 _Avoid_: owner Profile Memory, marketplace plugin, arbitrary extension
 
 **Outbound MCP Tool**:
@@ -606,8 +636,20 @@ the Agent Session, and it states no retention policy.
 _Avoid_: Provider, Model Profile, Responses dialect, ZDR mode
 
 **Application Configuration**:
-The non-secret operator choices that govern DlightRAG product behavior and integrations independently of how a process is packaged or scheduled.
+The non-secret operator choices that govern DlightRAG product behavior and integrations independently of how a process is packaged or scheduled. Which models are called, and with which keys, is not among them: that is the Model Bindings.
 _Avoid_: credentials, container topology, duplicated environment override
+
+**Model Connection**:
+One account at one endpoint, kept in PostgreSQL: a name, a `base_url` that never changes (`null` is the SDK's own endpoint), one or more interchangeable keys and any credential-bearing request headers a gateway needs. Its secret is sealed under the deployment key ring and never returned; a rotation changes the keys and not the Connection, and a revocation erases them. It says nothing about how it is called: the same Connection serves several chat roles, an embedding, a reranker and a Web provider, each over its own wire. Only a caller holding `models.manage` sees one.
+_Avoid_: Connection (unqualified: that is a Personal Connection), provider, API key setting, credential
+
+**Model Bindings**:
+The one typed document that says which Model Connection's model each use calls and with what options: the default chat model and the `extract`, `keyword`, `query` and `vlm` roles (each a complete assignment or `inherit`, never a missing key that falls back), the embedding, the reranker, and the ordered Web Search and Extract chains. It is edited as a draft and published whole, after a real call for each new Connection and wire.
+_Avoid_: model config, role overrides, `models.chat`
+
+**Bindings Revision**:
+One published, immutable version of the Model Bindings, named by the SHA-256 of its canonical content; the head is the revision new work pins. Publishing moves the head by compare-and-swap and reaches every process. An Answer, Retrieval or Corpus Mutation Run pins the head's revision when it is accepted and resolves its models through it to the end, including after a restart, so a publication changes later Runs only. A Run accepted before revisions existed has none and resolves at the head.
+_Avoid_: model fingerprint (what a step records of one model), configuration version, Model Catalogue revision
 
 **Runtime Policy**:
 An admin-edited setting of the deployment, stored in PostgreSQL and read on every request, so a change applies on the next request, with no restart. A **targeted** policy has a default and ordered rules that match a caller's verified JWT claims; the first rule that matches decides, otherwise the default holds. A caller whose claims are not verified only meets the default. There are three, and they decide at different moments: `answer_feedback` when a reader rates, and `agent_effort_ceiling` and `active_answer_runs` once, when an Answer is accepted, after which the Run carries what they said.
@@ -636,9 +678,12 @@ _Avoid_: Migration, Workspace reset, compatibility cutover
 | Retrieval | One durable Query-lane Run returning LightRAG mix plus metadata, BM25, visual fusion, and rerank evidence | [Retrieval and Answer](retrieval-answer.md) |
 | Run | Common durable lifecycle for Retrieval, Answer, and Corpus Mutation across REST, MCP, Web, Python, and evaluation | [Run runtime](run-runtime.md) |
 | Answer Run | A Query-lane Run that resolves Fast or Research and generates an Answer | [Retrieval and Answer](retrieval-answer.md#answer-orchestration) |
+| Agent Harness | The Engine owner that runs a Run; Modules plug into its contract and Answer builds an executor from its parts | [Architecture](architecture.md#the-harness-the-modules-and-answer) |
+| Agent Module | One capability a Run may hold: admitted at the door, declared as tools and prompt sections, bound to the Run's services | [Architecture](architecture.md#agent-modules) |
 | Resource | Answer attachment or public link, read as bounded text or viewed as images on demand; later Runs in the same Session can adopt it | [Resource reading](resource-reading.md) |
 | Published Artifact | Owner-visible Research output authorized by a settled root attachment and validated at publication | this document |
 | Goal | One durable objective a Session carries; the platform continues it automatically and the Agent decides completion | [Goal mode](adr/0077-goal-mode-continues-automatically-and-pause-stops-the-running-round.md) |
 | Schedule | An owner's record of one turn to start on the clock; each slot is one Fire, taken once through the database | [Schedules](run-runtime.md#schedules) |
+| Notice | A typed pointer at something that needs a person, for one owner or the deployment's administrators | [ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md) |
 | Source | Durable provenance and download contract for an ingested document | [Interfaces](interfaces.md#sources) |
 

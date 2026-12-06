@@ -342,7 +342,7 @@ def test_workspace_wheel_verifier_rejects_answer_import_of_postgres_adapter(
     _write_workspace_artifacts(
         tmp_path,
         root_additional_sources={
-            "engine/answer/example.py": "from dlightrag.adapters.postgres import answer_runs\n"
+            "application/answer/example.py": "from dlightrag.adapters.postgres import answer_runs\n"
         },
     )
 
@@ -381,7 +381,7 @@ def test_workspace_wheel_verifier_still_refuses_a_module_outside_the_wildcard_ig
 
 @pytest.mark.parametrize(
     "config_source",
-    ["import dlightrag.engine.answer\n", "from dlightrag.engine import answer\n"],
+    ["import dlightrag.application.answer\n", "from dlightrag.application import answer\n"],
 )
 def test_workspace_wheel_verifier_enforces_root_source_contract(
     tmp_path: Path, config_source: str
@@ -395,7 +395,7 @@ def test_workspace_wheel_verifier_enforces_root_source_contract(
 
     assert completed.returncode == 1
     assert (
-        "forbidden import dlightrag.engine.answer in dlightrag/application/config/probe.py"
+        "forbidden import dlightrag.application.answer in dlightrag/application/config/probe.py"
         in completed.stderr
     )
 

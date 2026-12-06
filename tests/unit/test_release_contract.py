@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The release contract holds the Agent Browser's Playwright pin in every place it is written."""
+"""The release contract holds the Agent Browser's Playwright pin and the sandbox's OpenSandbox pin in every place each is written."""
 
 import shutil
 from pathlib import Path
@@ -52,41 +52,79 @@ def test_the_repository_as_committed_holds_one_playwright_version(repository: Pa
 @pytest.mark.parametrize(
     ("name", "old", "new", "complaint"),
     [
-        ("pyproject.toml", '"playwright==1.65.1"', '"playwright==1.65.2"', "uv.lock resolves"),
-        ("pyproject.toml", '"playwright==1.65.1"', '"playwright>=1.65.1"', "exactly once"),
+        ("pyproject.toml", '"playwright==1.65.2"', '"playwright==1.65.3"', "uv.lock resolves"),
+        ("pyproject.toml", '"playwright==1.65.2"', '"playwright>=1.65.2"', "exactly once"),
         (
             "uv.lock",
-            'name = "playwright"\nversion = "1.65.1"',
+            'name = "playwright"\nversion = "1.65.2"',
             'name = "playwright"\nversion = "1.62.0"',
             "uv.lock resolves",
         ),
         (
             "agent-browser/browser/Dockerfile",
-            "ARG PLAYWRIGHT_VERSION=1.65.1",
+            "ARG PLAYWRIGHT_VERSION=1.65.2",
             "ARG PLAYWRIGHT_VERSION=1.62.0",
             "Dockerfile",
         ),
         (
             "agent-browser/browser/package.json",
-            '"playwright":"1.65.1"',
+            '"playwright":"1.65.2"',
             '"playwright":"1.62.0"',
             "package.json",
         ),
         (
             "agent-browser/browser/package-lock.json",
-            '"node_modules/playwright": {\n      "version": "1.65.1"',
+            '"node_modules/playwright": {\n      "version": "1.65.2"',
             '"node_modules/playwright": {\n      "version": "1.62.0"',
             "package-lock.json",
         ),
         (
             "docker-compose.yml",
-            "image: dlightrag-agent-browser:1.65.1",
+            "image: dlightrag-agent-browser:1.65.2",
             "image: dlightrag-agent-browser:1.62.0",
             "Compose pool image",
         ),
     ],
 )
 def test_a_playwright_version_that_disagrees_anywhere_fails_the_release_check(
+    repository: Path, name: str, old: str, new: str, complaint: str
+) -> None:
+    _edit(repository, name, old, new)
+
+    with pytest.raises(ValueError, match=complaint):
+        verify_repository(repository)
+
+
+def test_the_repository_as_committed_holds_one_opensandbox_release(repository: Path) -> None:
+    verify_repository(repository)
+
+
+@pytest.mark.parametrize(
+    ("name", "old", "new", "complaint"),
+    [
+        ("pyproject.toml", '"opensandbox==1.3.0"', '"opensandbox==1.3.1"', "uv.lock resolves"),
+        ("pyproject.toml", '"opensandbox==1.3.0"', '"opensandbox>=1.3.0"', "exactly once"),
+        (
+            "docker-compose.yml",
+            "image: opensandbox/server:release-1.3.0",
+            "image: opensandbox/server:release-1.2.0",
+            "service image",
+        ),
+        (
+            "docker-compose.yml",
+            'execd_image = "opensandbox/execd:release-1.3.0"',
+            'execd_image = "opensandbox/execd:release-1.2.0"',
+            "execd image",
+        ),
+        (
+            "docker-compose.yml",
+            'image = "opensandbox/egress:release-1.3.0"',
+            'image = "opensandbox/egress:latest"',
+            "egress image",
+        ),
+    ],
+)
+def test_an_opensandbox_release_that_disagrees_anywhere_fails_the_release_check(
     repository: Path, name: str, old: str, new: str, complaint: str
 ) -> None:
     _edit(repository, name, old, new)

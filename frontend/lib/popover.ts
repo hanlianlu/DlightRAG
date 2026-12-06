@@ -1,7 +1,7 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 
 import type {ReactiveController, ReactiveControllerHost} from 'lit';
-import {isImeKey} from '../design-system/index.ts';
+import {Dismissal, holdsFocus} from '../design-system/index.ts';
 
 interface TriggerPopoverOptions {
     /** The control the reader opened it with; closing by Escape or a choice gives focus back here. */
@@ -15,24 +15,23 @@ interface TriggerPopoverOptions {
 }
 
 /**
- * The state and dismissal of a popover its host opens from one trigger: it closes on a click
- * outside the host and on Escape, unless a modal dialog holds the page, when the host stops
- * showing the surface it belongs to, and when the host leaves the document. The host draws it
- * from `open`.
+ * The state of a popover its host opens from one trigger: it closes by the design system's one dismissal
+ * contract (`Dismissal`: a click outside the host, focus leaving it, Escape, taken before the dialog it may
+ * stand in), when the host stops showing the surface it belongs to, and when the host leaves the document.
+ * The host draws it from `open`. `dl-picker` closes by the same contract.
  *
- * Both listeners exist only while it is open. The outside click is armed on the next tick so the
- * click that opened it does not close it again.
+ * The listeners exist only while it is open.
  */
 export class TriggerPopover implements ReactiveController {
     #open = false;
     readonly #host: ReactiveControllerHost & HTMLElement;
     readonly #options: TriggerPopoverOptions;
-    #listening = false;
-    #arming: ReturnType<typeof setTimeout> | undefined;
+    readonly #dismissal: Dismissal;
 
     constructor(host: ReactiveControllerHost & HTMLElement, options: TriggerPopoverOptions) {
         this.#host = host;
         this.#options = options;
+        this.#dismissal = new Dismissal({root: () => host, dismiss: (restoreFocus) => { this.close(restoreFocus); }});
         host.addController(this);
     }
 
@@ -56,8 +55,7 @@ export class TriggerPopover implements ReactiveController {
     close(restoreFocus = false): void {
         this.#open = false;
         this.#host.requestUpdate();
-        const active = document.activeElement;
-        if (restoreFocus && (active === document.body || this.#host.contains(active))) {
+        if (restoreFocus && holdsFocus(this.#host)) {
             void this.#host.updateComplete.then(() => { this.#options.trigger()?.focus(); });
         }
     }
@@ -69,40 +67,12 @@ export class TriggerPopover implements ReactiveController {
     }
 
     hostUpdated(): void {
-        if (this.#open) this.#listen();
-        else this.#stop();
+        if (this.#open) this.#dismissal.arm();
+        else this.#dismissal.disarm();
     }
 
     hostDisconnected(): void {
         if (this.#open) this.close();
-        this.#stop();
+        this.#dismissal.disarm();
     }
-
-    #listen(): void {
-        if (this.#listening) return;
-        this.#listening = true;
-        document.addEventListener('keydown', this.#escape, true);
-        this.#arming = setTimeout(() => { document.addEventListener('click', this.#outside); }, 0);
-    }
-
-    #stop(): void {
-        if (!this.#listening) return;
-        this.#listening = false;
-        clearTimeout(this.#arming);
-        document.removeEventListener('click', this.#outside);
-        document.removeEventListener('keydown', this.#escape, true);
-    }
-
-    readonly #outside = (event: MouseEvent): void => {
-        if (event.target instanceof Node && !this.#host.contains(event.target)) this.close();
-    };
-
-    readonly #escape = (event: KeyboardEvent): void => {
-        // This listener sees the key before the popover's own fields do, so an Escape that cancels a
-        // composition in one of them is let through to it, not taken as the popover's dismissal.
-        if (event.key !== 'Escape' || isImeKey(event) || !this.#open || document.querySelector('dialog[open]')) return;
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        this.close(true);
-    };
 }

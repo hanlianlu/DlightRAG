@@ -28,7 +28,7 @@ export function evidenceFold(
     label: title,
     wordless: true,
     as: 'div',
-    body: html`<ul class=${styles.mono} tabindex="0" aria-label=${title}>
+    body: html`<ul class=${styles.mono} role="list" tabindex="0" aria-label=${title}>
       ${handles.map((handle) => {
         const reference = /^\[([^\]]+)\]/.exec(handle)?.[1];
         return reference !== undefined && known.has(reference)

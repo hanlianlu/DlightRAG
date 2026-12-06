@@ -6,7 +6,7 @@ import socket
 import httpx
 import pytest
 
-from dlightrag.engine.answer.links.cards import collect_link_cards
+from dlightrag.application.answer.links.cards import collect_link_cards
 from dlightrag.engine.public_http import fetch_public_http, fetch_public_http_prefix
 from tests.support.public_http import serve_public_http
 

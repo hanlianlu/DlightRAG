@@ -18,36 +18,33 @@ questionary/rich are imported lazily inside the interactive functions.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
+import fnmatch
 import json
 import os
 import platform
-import posixpath
+import re
+import secrets
 import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = REPO_ROOT / "config.yaml"
 ENV_PATH = REPO_ROOT / ".env"
 ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
-MODEL_CATALOG_PATH = REPO_ROOT / "src" / "dlightrag" / "engine" / "ai" / "model_catalog.json"
 MINERU_ENV_PATH = REPO_ROOT / ".env.mineru"
 MINERU_ENV_EXAMPLE_PATH = REPO_ROOT / "packages" / "mineru" / ".env.example"
 API_READY_URL = "http://localhost:8100/ready"
 WEB_URL = "http://localhost:8100/web/"
+HEALTH_URL = "http://localhost:8100/health"
 
-# Mirror of the shipped AnswerConfig attachment/image defaults, used only to
-# display sensible values when a hand-edited config.yaml omits an Answer block.
-DEFAULT_MAX_ATTACHMENTS = 6
-DEFAULT_MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
-DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES = 128 * 1024 * 1024
-DEFAULT_MAX_ANSWER_IMAGES = 12
 
 DOCLING_EXTERNAL_CHOICE = "Docling external endpoint"
 DOCLING_MPS_DEVICE_CHOICE = "Apple Silicon MPS (granite_docling)"
@@ -55,26 +52,31 @@ DOCLING_SERVICE_DEFAULT_DEVICE_CHOICE = "CUDA, XPU, or CPU (service default)"
 
 
 # ---------------------------------------------------------------------------
-# Provider registry and role resolvers
+# Provider registry
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class ProviderSpec:
-    """Maps a novice-friendly provider name to DlightRAG config."""
+    """Maps a novice-friendly provider name to a Model Connection and a provider of DlightRAG."""
 
     provider: str  # DlightRAG provider enum value
-    base_url: str | None  # canonical default; None => native (no base_url)
+    base_url: str | None  # the Connection's endpoint; None => the provider's own default
     requires_url: bool = False  # user MUST supply (Azure / Other, tenant-specific)
     requires_key: bool = True
     default_model: str = ""  # "" => no safe default; the user must name the model
-    gui_binding: str | None = None
-    gui_host: str | None = None
+    # DeepSeek rejects the json_schema response_format type, so a role on it says json_object.
+    structured_output: str | None = None
 
 
 # LLM roles: openai-compatible => provider "openai" + base_url; else native.
 # Azure and "Other" get no default model: the name is the caller's own deployment.
 PROVIDERS_LLM: dict[str, ProviderSpec] = {
-    "OpenAI": ProviderSpec("openai", "https://api.openai.com/v1", default_model="gpt-6.2-sol"),
-    "DeepSeek": ProviderSpec("openai", "https://api.deepseek.com", default_model="deepseek-flash"),
+    "OpenAI": ProviderSpec("openai", None, default_model="gpt-6.2-sol"),
+    "DeepSeek": ProviderSpec(
+        "openai",
+        "https://api.deepseek.com",
+        default_model="deepseek-flash",
+        structured_output="json_object",
+    ),
     "OpenRouter": ProviderSpec(
         "openai", "https://openrouter.ai/api/v1", default_model="google/gemini-4-hydrogen"
     ),
@@ -88,65 +90,21 @@ PROVIDERS_LLM: dict[str, ProviderSpec] = {
 
 # Embedding providers. Defaults are the current first-class model for each
 # wire protocol; Jina v4 remains intentional because v5 does not expose the
-# native single-vector text+image fusion DlightRAG's canonical chunk needs.
+# native single-vector text+image fusion DlightRAG's canonical chunk needs. A vendor with a
+# host of its own has no base_url here: that is the Connection's default endpoint, which the same
+# vendor's LLM or reranker shares, so one account is one Connection.
 PROVIDERS_EMBED: dict[str, ProviderSpec] = {
-    "Voyage": ProviderSpec(
-        "voyage",
-        "https://api.voyageai.com/v1",
-        default_model="voyage-multimodal-3.5",
-        gui_binding="voyageai",
-        gui_host="https://api.voyageai.com/v1",
-    ),
-    "OpenAI": ProviderSpec(
-        "openai",
-        "https://api.openai.com/v1",
-        default_model="text-embedding-3-large",
-        gui_binding="openai",
-        gui_host="https://api.openai.com/v1",
-    ),
-    "Gemini": ProviderSpec(
-        "gemini",
-        "https://generativelanguage.googleapis.com/v1beta",
-        default_model="gemini-embedding-2",
-        gui_binding="gemini",
-        gui_host="DEFAULT_GEMINI_ENDPOINT",
-    ),
-    "Jina": ProviderSpec(
-        "jina",
-        "https://api.jina.ai/v1",
-        default_model="jina-embeddings-v4",
-        gui_binding="jina",
-        gui_host="https://api.jina.ai/v1",
-    ),
-    "Cohere": ProviderSpec(
-        "cohere",
-        "https://api.cohere.com",
-        default_model="embed-v4.0",
-        gui_binding="openai",
-        gui_host="https://api.cohere.ai/compatibility/v1",
-    ),
-    "Azure OpenAI": ProviderSpec(
-        "openai",
-        None,
-        requires_url=True,
-        gui_binding="openai",
-        gui_host="https://api.openai.com/v1",
-    ),
+    "Voyage": ProviderSpec("voyage", None, default_model="voyage-multimodal-3.5"),
+    "OpenAI": ProviderSpec("openai", None, default_model="text-embedding-3-large"),
+    "Gemini": ProviderSpec("gemini", None, default_model="gemini-embedding-2"),
+    "Jina": ProviderSpec("jina", None, default_model="jina-embeddings-v4"),
+    "Cohere": ProviderSpec("cohere", None, default_model="embed-v4.0"),
+    "Azure OpenAI": ProviderSpec("openai", None, requires_url=True),
     "Azure Cohere": ProviderSpec(
-        "azure_cohere",
-        None,
-        requires_url=True,
-        default_model="Cohere-embed-v4",
-        gui_binding="openai",
-        gui_host="https://api.openai.com/v1",
+        "azure_cohere", None, requires_url=True, default_model="Cohere-embed-v4"
     ),
     "Other (OpenAI-compatible)": ProviderSpec(
-        "openai_compatible",
-        None,
-        requires_url=True,
-        requires_key=False,
-        gui_binding="openai",
-        gui_host="https://api.openai.com/v1",
+        "openai_compatible", None, requires_url=True, requires_key=False
     ),
 }
 
@@ -161,104 +119,93 @@ EMBED_DIMS: dict[str, int] = {
     "Cohere-embed-v4": 1536,
 }
 
-# Rerank menu label -> (strategy, needs its own API key, default model).
-RERANK_CHOICES: dict[str, tuple[str, bool, str]] = {
-    "Reuse my LLM": ("chat_llm_reranker", False, ""),
-    "Voyage": ("voyage_reranker", True, "rerank-3-lite"),
-    "Jina": ("jina_reranker", True, ""),
-    "Cohere": ("cohere_reranker", True, ""),
-    "Azure Cohere": ("azure_cohere", True, ""),
+# Rerank menu label -> (strategy, default model). "Reuse my LLM" scores with the default chat model.
+RERANK_CHOICES: dict[str, tuple[str, str]] = {
+    "Reuse my LLM": ("chat_llm_reranker", ""),
+    "Voyage": ("voyage_reranker", "rerank-3-lite"),
+    "Jina": ("jina_reranker", ""),
+    "Cohere": ("cohere_reranker", ""),
+    "Azure Cohere": ("azure_cohere", ""),
 }
 
-DEEPSEEK_API_HOST = "api.deepseek.com"
+DEEPSEEK_URL = "https://api.deepseek.com"
 
-LLM_ROLE_ENV_KEYS: dict[str, str] = {
-    "extract": "DLIGHTRAG_MODELS__CHAT__ROLES__EXTRACT__API_KEY",
-    "keyword": "DLIGHTRAG_MODELS__CHAT__ROLES__KEYWORD__API_KEY",
-    "query": "DLIGHTRAG_MODELS__CHAT__ROLES__QUERY__API_KEY",
-    "vlm": "DLIGHTRAG_MODELS__CHAT__ROLES__VLM__API_KEY",
-}
+# A Model Connection holds at least one key; an endpoint that needs none is given this one.
+KEYLESS_KEY = "not-needed"
 
-
-def _model_block(spec: ProviderSpec, model: str, base_url: str | None) -> dict:
-    block: dict = {"provider": spec.provider, "model": model}
-    resolved = base_url or spec.base_url
-    if resolved is not None:
-        block["base_url"] = resolved
-    return block
+# The first-start seed (ADR 0127, Decision 9): the document `dlightrag-models apply` reads, with
+# the keys inline. The wizard writes it into the application's working directory, which in the
+# bundled stack is the Compose volume mounted here; a writer that starts with no Model Bindings
+# applies it and deletes it.
+SEED_FILE = "model-seed.yaml"
+KEYRING_FILE = "connection-keyring.json"
+SEED_CONTAINER_PATH = f"/app/dlightrag_storage/{SEED_FILE}"
+COMPOSE_PATH = REPO_ROOT / "docker-compose.yml"
+BROWSER_ENDPOINTS_ENV = "DLIGHTRAG_ANSWER__AGENT__BROWSER__ENDPOINTS"
 
 
-def resolve_llm_choice(provider_name: str, *, model: str, base_url: str | None) -> tuple[dict, str]:
-    spec = PROVIDERS_LLM[provider_name]
-    return _model_block(spec, model, base_url), "DLIGHTRAG_MODELS__CHAT__DEFAULT__API_KEY"
+class SeedDraft:
+    """The wizard's model answers, as the seed's Connections, Model Bindings and keys.
 
+    One account at one endpoint is one Connection however many roles use it: the same key for the
+    four DeepSeek roles, or for Voyage's embedding and reranker, is entered per role and written
+    once.
+    """
 
-def _normalized_endpoint(value: str | None) -> str | None:
-    if not value:
-        return None
-    try:
-        parsed = urlsplit(value)
-        scheme = parsed.scheme.lower()
-        hostname = (parsed.hostname or "").rstrip(".").lower()
-        if scheme not in {"http", "https"} or not hostname:
-            return None
-        port = parsed.port
-    except ValueError:
-        return None
-    if port == {"http": 80, "https": 443}[scheme]:
-        port = None
-    authority = f"[{hostname}]" if ":" in hostname else hostname
-    if port is not None:
-        authority = f"{authority}:{port}"
-    path = posixpath.normpath(parsed.path or "/")
-    if not path.startswith("/"):
-        path = f"/{path}"
-    return urlunsplit((scheme, authority, path, "", ""))
+    def __init__(self) -> None:
+        self.bindings: dict = {}
+        #: What the MinerU title-aided heading detection calls (the default LLM), or None.
+        self.title_aided: dict | None = None
+        self._connections: list[dict] = []
+        self._secrets: dict[str, list[str]] = {}
+        self._identities: dict[tuple[str, str | None, tuple[str, ...]], str] = {}
 
+    def connection(self, label: str, base_url: str | None, keys: Sequence[str]) -> str:
+        """The name of the Connection for this account at this endpoint, made if it is new."""
+        keys = tuple(keys) or (KEYLESS_KEY,)
+        identity = (label, base_url, keys)
+        if identity not in self._identities:
+            names = {entry["name"] for entry in self._connections}
+            name, number = label, 2
+            while name in names:
+                name, number = f"{label} {number}", number + 1
+            self._connections.append({"name": name, **({"base_url": base_url} if base_url else {})})
+            self._secrets[name] = list(keys)
+            self._identities[identity] = name
+        return self._identities[identity]
 
-def _model_catalog() -> dict:
-    return json.loads(MODEL_CATALOG_PATH.read_text(encoding="utf-8"))
+    @property
+    def endpoints(self) -> list[str]:
+        """The endpoint of every Connection that has one."""
+        return [entry["base_url"] for entry in self._connections if "base_url" in entry]
 
+    def keys_of(self, label: str) -> tuple[str, ...] | None:
+        """The keys of the first Connection made for this label, or None."""
+        return next((keys for (made, _, keys) in self._identities if made == label), None)
 
-def catalog_model_profile(block: dict) -> dict | None:
-    """Return shared catalog facts for one exact model endpoint."""
-    identity = (
-        str(block.get("provider") or ""),
-        str(block.get("model") or ""),
-        _normalized_endpoint(block.get("base_url")),
-    )
-    for item in _model_catalog().get("models", []):
-        candidate = (
-            str(item.get("provider") or ""),
-            str(item.get("model") or ""),
-            _normalized_endpoint(item.get("base_url")),
-        )
-        if candidate == identity:
-            return dict(item["profile"])
-    return None
+    def chat(
+        self, label: str, spec: ProviderSpec, model: str, base_url: str | None, key: str | None
+    ) -> dict:
+        """One complete chat assignment. Sampling is never written: a provider's default applies,
+        and some model APIs refuse a temperature."""
+        block = {
+            "connection": self.connection(label, base_url or spec.base_url, [key] if key else []),
+            "provider": spec.provider,
+            "model": model,
+        }
+        if spec.structured_output is not None:
+            block["structured_output"] = spec.structured_output
+        return block
 
-
-def resolve_embedding_choice(
-    provider_name: str, *, model: str, base_url: str | None
-) -> tuple[dict, str]:
-    spec = PROVIDERS_EMBED[provider_name]
-    block = _model_block(spec, model, base_url)
-    block["dim"] = EMBED_DIMS.get(model, 0)  # 0 => caller must prompt
-    return block, "DLIGHTRAG_MODELS__EMBEDDING__API_KEY"
-
-
-def resolve_rerank_choice(
-    choice: str,
-    *,
-    base_url: str | None = None,
-) -> tuple[dict, str | None]:
-    strategy, needs_key, model = RERANK_CHOICES[choice]
-    block: dict = {"strategy": strategy}
-    if model:
-        block["model"] = model
-    if base_url:
-        block["base_url"] = base_url
-    return block, ("DLIGHTRAG_MODELS__RERANK__API_KEY" if needs_key else None)
+    def document(self, *, browser: bool) -> dict:
+        """The seed. With an Agent Browser the Extract chain ends in it: nothing appends it."""
+        web = self.bindings.get("web", {"search": [], "extract": []})
+        extract = [*web["extract"], *([{"adapter": "browser"}] if browser else [])]
+        return {
+            "connections": self._connections,
+            "bindings": {**self.bindings, "web": {"search": web["search"], "extract": extract}},
+            "secrets": self._secrets,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -286,66 +233,25 @@ def _load_yaml12(yaml, path: Path):
     return data
 
 
-def _apply_model_block(node, block: dict) -> None:
-    """Replace one model block without retaining provider-specific settings."""
-    node.clear()
-    node.update(block)
-
-
-def _configured_embedding_dim(path: Path, env_path: Path) -> int | None:
-    if not path.exists():
-        return None
-    try:
-        return int(_load_effective_config(path, env_path).models.embedding.dim)
-    except OSError, TypeError, ValueError:
-        yaml = _yaml()
-        data = _load_yaml12(yaml, path) or {}
-        value = ((data.get("models") or {}).get("embedding") or {}).get("dim")
-        return int(value) if value is not None else 1024
-
-
 def write_config_yaml(
     path: Path,
     *,
-    llm_default: dict | None = None,
-    llm_roles: dict[str, dict] | None = None,
-    embedding: dict | None = None,
-    rerank: dict | None = None,
     parser_kind: str | None = None,
     mineru_api_mode: str | None = None,
     docling_endpoint: str | None = None,
     docling_code_formula_preset: str | None = None,
-    web_sources: dict | None = None,
+    endpoint_policy: dict | None = None,
 ) -> None:
     yaml = _yaml()
     data = _load_yaml12(yaml, path)
     answer = data.setdefault("answer", {})
     agent = answer.setdefault("agent", {})
-    agent.setdefault("execution_environment", "trust")
+    agent.setdefault("execution_environment", "sandbox")
     agent.setdefault("workspace_root", None)
-    if web_sources is not None:
-        node = answer.setdefault("web_sources", {})
-        node.clear()
-        node.update(web_sources)
-    models = data.setdefault("models", {})
-    chat = models.setdefault("chat", {})
-    if llm_default is not None:
-        _apply_model_block(chat.setdefault("default", {}), llm_default)
-    if llm_roles is not None:
-        if not llm_roles:
-            chat.pop("roles", None)
-        else:
-            roles = chat.setdefault("roles", {})
-            roles.clear()
-            for role, block in llm_roles.items():
-                roles.setdefault(role, {})
-                _apply_model_block(roles[role], block)
-    if embedding is not None:
-        _apply_model_block(models.setdefault("embedding", {}), embedding)
-    if rerank is not None:
-        rerank_node = models.setdefault("rerank", {})
-        rerank_node.clear()
-        rerank_node.update(rerank)
+    if endpoint_policy is not None:
+        policy = data.setdefault("models", {}).setdefault("endpoint_policy", {})
+        policy.clear()
+        policy.update(endpoint_policy)
     if parser_kind is not None:
         if parser_kind not in {"mineru", "docling"}:
             raise ValueError(f"Unsupported parser kind: {parser_kind}")
@@ -744,7 +650,7 @@ def _ask_required(ask: Callable[[], str]) -> str:
             return value
 
 
-def _ask_web_keys(prompter: Prompter, label: str) -> str:
+def _ask_web_keys(prompter: Prompter, label: str) -> list[str]:
     """One provider's interchangeable keys as a comma-separated run; at least one is required.
 
     The pool is what the provider rotates over; the ordered chain falls through to the next
@@ -754,9 +660,31 @@ def _ask_web_keys(prompter: Prompter, label: str) -> str:
         raw = prompter.password(
             f"{label} API keys, comma-separated (required) · {label} API 密钥（逗号分隔，必填）"
         )
-        keys = [key.strip() for key in raw.replace("\n", ",").split(",") if key.strip()]
+        keys = list(dict.fromkeys(key.strip() for key in raw.replace("\n", ",").split(",")))
+        keys = [key for key in keys if key]
         if keys:
-            return ",".join(keys)
+            return keys
+
+
+_THIS_MACHINE = frozenset({"localhost", "127.0.0.1", "::1"})
+CONTAINER_HOST = "host.docker.internal"
+
+
+def _localize_endpoint(prompter: Prompter, url: str) -> str:
+    """The service runs in a container, where ``localhost`` is the container itself: offer the name
+    that reaches this machine from it."""
+    parts = urlsplit(url)
+    if parts.hostname not in _THIS_MACHINE:
+        return url
+    port = f":{parts.port}" if parts.port else ""
+    rewritten = parts._replace(netloc=f"{CONTAINER_HOST}{port}").geturl()
+    if prompter.confirm(
+        f"{url} is this machine, which the service cannot reach as localhost from its container. "
+        f"Use {rewritten} instead? · 服务在容器内，localhost 指向容器自身，改用 {CONTAINER_HOST}？",
+        default=True,
+    ):
+        return rewritten
+    return url
 
 
 def _ask_model(
@@ -773,6 +701,8 @@ def _ask_model(
         )
     else:
         base_url = prompter.text(f"{role_label} base URL", default=spec.base_url or "")
+    if base_url:
+        base_url = _localize_endpoint(prompter, base_url)
     if spec.requires_key:
         key = _ask_required(lambda: prompter.password(f"{role_label} API key (required)"))
     else:
@@ -780,10 +710,9 @@ def _ask_model(
     return name, model, (base_url or None), key
 
 
-def run_models_step(prompter: Prompter, *, require_confirm: bool = False) -> dict | None:
-    env_values: dict[str, str] = {}
-    remove_env_keys: list[str] = []
-
+def run_models_step(prompter: Prompter) -> SeedDraft:
+    """Ask for the models and draft the seed. Nothing is written: the seed is staged once every
+    step has answered (see ``stage_seed``)."""
     from rich.console import Console
 
     console = Console()
@@ -791,170 +720,69 @@ def run_models_step(prompter: Prompter, *, require_confirm: bool = False) -> dic
         "[dim]Provider = API protocol (openai / anthropic / gemini). Pick your vendor below — "
         "DeepSeek, OpenRouter, Azure, etc. map to the OpenAI-compatible protocol automatically.[/dim]"
     )
-    console.print(
-        "[dim]Minimum replaces old role-specific LLMs. Custom replaces old roles with "
-        "extract/keyword choices.[/dim]"
-    )
+    console.print(SEED_NOTE)
 
     mode = prompter.select(MODEL_MODE_PROMPT, MODEL_MODE_CHOICES)
+    draft = SeedDraft()
 
     name, model, base_url, key = _ask_model(prompter, PROVIDERS_LLM, "LLM")
-    llm_block, llm_env = resolve_llm_choice(name, model=model, base_url=base_url)
-    if key is None:
-        llm_block["api_key"] = None
-        remove_env_keys.append(llm_env)
-    else:
-        env_values[llm_env] = key
-
-    llm_roles: dict[str, dict] = {}
+    default = draft.chat(name, PROVIDERS_LLM[name], model, base_url, key)
+    roles: dict[str, dict | str] = {role: "inherit" for role in ROLES}
     if mode == MODEL_MODE_CUSTOM:
         for role in ("extract", "keyword"):
             rn, rm, rurl, rk = _ask_model(prompter, PROVIDERS_LLM, f"{role} LLM")
-            block, _ = resolve_llm_choice(rn, model=rm, base_url=rurl)
-            if rk is None:
-                block["api_key"] = None
-                remove_env_keys.append(LLM_ROLE_ENV_KEYS[role])
-            else:
-                env_values[LLM_ROLE_ENV_KEYS[role]] = rk
-            llm_roles[role] = block
+            roles[role] = draft.chat(rn, PROVIDERS_LLM[rn], rm, rurl, rk)
+    draft.title_aided = {
+        "api_key": key,
+        "base_url": base_url or PROVIDERS_LLM[name].base_url,
+        "model": model,
+    }
 
     console.print(EMBEDDING_MODALITY_NOTE)
     ename, emodel, ebase, ekey = _ask_model(prompter, PROVIDERS_EMBED, "Embedding")
-    embed_block, embed_env = resolve_embedding_choice(ename, model=emodel, base_url=ebase)
-    if embed_block["dim"] == 0:
-        embed_block["dim"] = int(prompter.text("Embedding dimension (dim)", default="1024"))
-    if ekey is None:
-        embed_block["api_key"] = None
-        remove_env_keys.append(embed_env)
-    else:
-        env_values[embed_env] = ekey
-    embed_spec = PROVIDERS_EMBED[ename]
-    if embed_spec.gui_binding is None or embed_spec.gui_host is None:
-        raise ValueError(f"{ename} is missing LightRAG GUI embedding metadata")
-    env_values.update(
-        {
-            "LIGHTRAG_GUI_EMBEDDING_BINDING": embed_spec.gui_binding,
-            "LIGHTRAG_GUI_EMBEDDING_HOST": embed_block.get("base_url") or embed_spec.gui_host,
-            "LIGHTRAG_GUI_EMBEDDING_MODEL": embed_block["model"],
-            "LIGHTRAG_GUI_EMBEDDING_DIM": str(embed_block["dim"]),
-        }
-    )
+    dim = EMBED_DIMS.get(emodel) or int(prompter.text("Embedding dimension (dim)", default="1024"))
+    espec = PROVIDERS_EMBED[ename]
+    embedding = {
+        "connection": draft.connection(ename, ebase or espec.base_url, [ekey] if ekey else []),
+        "provider": espec.provider,
+        "model": emodel,
+        "dim": dim,
+    }
 
-    rerank_choice = "Reuse my LLM"
+    rerank: dict = {"enabled": True, "strategy": "chat_llm_reranker", "scorer": "inherit"}
     if mode == MODEL_MODE_CUSTOM:
-        rerank_choice = prompter.select("Reranker", list(RERANK_CHOICES))
-    rerank_base_url = None
-    if rerank_choice == "Azure Cohere":
-        rerank_base_url = _ask_required(lambda: prompter.text("Azure Cohere endpoint (required)"))
-    rerank_block, rerank_env = resolve_rerank_choice(
-        rerank_choice,
-        base_url=rerank_base_url,
-    )
-    if rerank_env is not None:
-        env_values[rerank_env] = _ask_required(
-            lambda: prompter.password("Reranker API key (required)")
-        )
+        choice = prompter.select("Reranker", list(RERANK_CHOICES))
+        strategy, default_model = RERANK_CHOICES[choice]
+        if strategy != "chat_llm_reranker":
+            endpoint = None
+            if choice == "Azure Cohere":
+                endpoint = _ask_required(lambda: prompter.text("Azure Cohere endpoint (required)"))
+            rerank_model = _ask_required(
+                lambda: prompter.text("Reranker model name (required)", default=default_model)
+            )
+            rerank_key = _ask_required(lambda: prompter.password("Reranker API key (required)"))
+            rerank = {
+                "enabled": True,
+                "strategy": strategy,
+                "connection": draft.connection(choice, endpoint, [rerank_key]),
+                "model": rerank_model,
+            }
 
-    previous_embedding_dim = _configured_embedding_dim(CONFIG_PATH, ENV_PATH)
-    embedding_dim_changed = previous_embedding_dim not in (None, embed_block["dim"])
-    if embedding_dim_changed and not prompter.confirm(
-        EMBEDDING_DIM_RESET_CONFIRM,
-        default=False,
-    ):
-        return None
-
-    # Confirm AFTER collecting answers, right before overwriting existing settings.
-    if require_confirm and not prompter.confirm(MODELS_OVERWRITE_CONFIRM, default=False):
-        return None
-
-    # Back up config and any pre-existing .env only now — right before writing —
-    # so aborted or declined runs never leave a stray .bak behind.
-    config_backup = backup_file(CONFIG_PATH)
-    env_existed = ENV_PATH.exists()
-    env_backup = backup_file(ENV_PATH) if env_existed else None
-    if not env_existed and ENV_EXAMPLE_PATH.exists():
-        ENV_PATH.write_bytes(ENV_EXAMPLE_PATH.read_bytes())
-
-    write_config_yaml(
-        CONFIG_PATH,
-        llm_default=llm_block,
-        llm_roles=llm_roles,
-        embedding=embed_block,
-        rerank=rerank_block,
-    )
-    selected_role_keys = {
-        LLM_ROLE_ENV_KEYS[role] for role in llm_roles if LLM_ROLE_ENV_KEYS[role] in env_values
+    draft.bindings = {
+        "chat": {"default": default, "roles": roles},
+        "embedding": embedding,
+        "rerank": rerank,
+        "web": {"search": [], "extract": []},
     }
-    stale_role_keys = tuple(
-        key for key in LLM_ROLE_ENV_KEYS.values() if key not in selected_role_keys
-    )
-    remove_env_keys.extend(stale_role_keys)
-    if rerank_env is None:
-        remove_env_keys.append("DLIGHTRAG_MODELS__RERANK__API_KEY")
-    upsert_env(ENV_PATH, env_values, remove_keys=tuple(dict.fromkeys(remove_env_keys)))
-    return {
-        "llm": {"api_key": key, "base_url": llm_block.get("base_url"), "model": model},
-        "config_backup": config_backup,
-        "env_backup": env_backup,
-        "env_existed": env_existed,
-        "embedding_dim_changed": embedding_dim_changed,
-    }
+    return draft
 
 
-def _dotenv_value(path: Path, key: str) -> str | None:
-    if not path.exists():
-        return None
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        if raw.lstrip().startswith("#") or "=" not in raw:
-            continue
-        candidate, value = raw.split("=", 1)
-        if candidate.strip() == key:
-            return value
-    return None
-
-
-def _deepseek_model_key() -> str | None:
-    """The key of a chat model that runs on DeepSeek's own endpoint, when ``.env`` holds one.
-
-    A role whose key is blank falls back to the default model, so only a model with a key of its
-    own counts. The lookup is a convenience: a config it cannot read only means asking for a key.
-    """
-    try:
-        data = _load_yaml12(_yaml(), CONFIG_PATH) if CONFIG_PATH.exists() else None
-    except Exception:
-        return None
-    chat = ((data or {}).get("models") or {}).get("chat") or {}
-    blocks = {"DLIGHTRAG_MODELS__CHAT__DEFAULT__API_KEY": chat.get("default")}
-    for role, block in (chat.get("roles") or {}).items():
-        if role in LLM_ROLE_ENV_KEYS:
-            blocks[LLM_ROLE_ENV_KEYS[role]] = block
-    for env_key, block in blocks.items():
-        base_url = block.get("base_url") if isinstance(block, Mapping) else None
-        try:
-            host = urlsplit(base_url).hostname if isinstance(base_url, str) else None
-        except ValueError:
-            continue
-        value = (_dotenv_value(ENV_PATH, env_key) or "").strip().strip("\"'").strip()
-        if host == DEEPSEEK_API_HOST and value:
-            return value
-    return None
-
-
-def run_web_research_step(
-    prompter: Prompter,
-    *,
-    optional: bool,
-    require_confirm: bool = False,
-) -> bool:
-    """Configure first-class REST Web providers without remote key verification."""
+def run_web_research_step(prompter: Prompter, draft: SeedDraft, *, optional: bool) -> bool:
+    """Add the Web Search and Extract chains to the draft. A provider's keys are checked by the
+    live check the seed passes when the service starts, not here."""
     choices = ([WEB_SKIP] if optional else []) + [WEB_EXA, WEB_TAVILY, WEB_BOTH, WEB_DISABLE]
     choice = prompter.select("Web research provider · 网络研究服务", choices)
     if choice == WEB_SKIP:
-        return False
-    if require_confirm and not prompter.confirm(
-        "Overwrite Web research settings and keys? · 覆盖网络研究设置与密钥？",
-        default=False,
-    ):
         return False
 
     providers: list[str]
@@ -988,7 +816,6 @@ def run_web_research_step(
                 WEB_TAVILY.lower() if extract_first == WEB_EXA else WEB_EXA.lower(),
             ]
 
-    deepseek_env = "DLIGHTRAG_ANSWER__WEB_SOURCES__DEEPSEEK__API_KEYS"
     if choice != WEB_DISABLE and prompter.confirm(
         "Add DeepSeek as the last Web search/extract fallback? · "
         "加入 DeepSeek 作为网络搜索/提取的最后一层？",
@@ -998,47 +825,237 @@ def run_web_research_step(
         search_order.append("deepseek")
         extract_order.append("deepseek")
 
-    env_values: dict[str, str] = {}
-    exa_env = "DLIGHTRAG_ANSWER__WEB_SOURCES__EXA__API_KEYS"
-    tavily_env = "DLIGHTRAG_ANSWER__WEB_SOURCES__TAVILY__API_KEYS"
-    web_env = {"exa": exa_env, "tavily": tavily_env, "deepseek": deepseek_env}
-    remove = [*web_env.values()]
+    accounts: dict[str, str] = {}
     for provider in ("exa", "tavily"):
         if provider in providers:
-            env_values[web_env[provider]] = _ask_web_keys(prompter, provider.capitalize())
+            accounts[provider] = draft.connection(
+                provider.capitalize(), None, _ask_web_keys(prompter, provider.capitalize())
+            )
     if "deepseek" in providers:
-        model_key = _deepseek_model_key()
-        if model_key is not None and prompter.confirm(
+        model_keys = draft.keys_of("DeepSeek")
+        if model_keys is not None and prompter.confirm(
             "Reuse the DeepSeek model key? · 复用模型的 DeepSeek key？", default=True
         ):
-            env_values[deepseek_env] = model_key
+            keys = list(model_keys)
         else:
-            env_values[deepseek_env] = _ask_web_keys(prompter, "DeepSeek")
-    env_existed = ENV_PATH.exists()
-    config_existed = CONFIG_PATH.exists()
-    env_backup = backup_file(ENV_PATH) if env_existed else None
-    config_backup = backup_file(CONFIG_PATH) if config_existed else None
-    try:
-        if not ENV_PATH.exists() and ENV_EXAMPLE_PATH.exists():
-            ENV_PATH.write_bytes(ENV_EXAMPLE_PATH.read_bytes())
-        upsert_env(
-            ENV_PATH,
-            env_values,
-            remove_keys=tuple(key for key in remove if key not in env_values),
-        )
-        write_config_yaml(
-            CONFIG_PATH,
-            web_sources={
-                "search_providers": search_order,
-                "extract_providers": extract_order,
-            },
-        )
-        validate_config()
-    except BaseException:
-        _restore_file(ENV_PATH, env_existed, env_backup)
-        _restore_file(CONFIG_PATH, config_existed, config_backup)
-        raise
+            keys = _ask_web_keys(prompter, "DeepSeek")
+        accounts["deepseek"] = draft.connection("DeepSeek", DEEPSEEK_URL, keys)
+
+    def chain(order: list[str]) -> list[dict]:
+        return [{"adapter": name, "connection": accounts[name]} for name in order]
+
+    draft.bindings["web"] = {"search": chain(search_order), "extract": chain(extract_order)}
     return True
+
+
+def _dotenv_value(path: Path, key: str) -> str | None:
+    if not path.exists():
+        return None
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if raw.lstrip().startswith("#") or "=" not in raw:
+            continue
+        candidate, value = raw.split("=", 1)
+        if candidate.strip() == key:
+            return value
+    return None
+
+
+def _compose_browser_endpoints() -> bool:
+    """Whether the Compose file binds a non-empty Agent Browser pool in the application's environment."""
+    if not COMPOSE_PATH.exists():
+        return False
+    for line in COMPOSE_PATH.read_text(encoding="utf-8").splitlines():
+        name, _, value = line.strip().partition(":")
+        if name == BROWSER_ENDPOINTS_ENV:
+            return value.strip().strip("\"'").strip() not in ("", "[]")
+    return False
+
+
+def agent_browser_enabled() -> bool:
+    """Whether the deployment has an Agent Browser, which an Extract chain may then end in: the
+    bundled Compose stack binds its pool in the application's environment, and a hand-built
+    deployment names its endpoints in config.yaml or .env."""
+    with contextlib.suppress(Exception):  # an unreadable config only means the Compose file decides
+        if _load_effective_config(CONFIG_PATH, ENV_PATH).answer.agent.browser.enabled:
+            return True
+    return _compose_browser_endpoints()
+
+
+def _effective_endpoint_policy():
+    """The deployment's ``models.endpoint_policy`` as config.yaml and .env state it."""
+    from dlightrag.engine.endpoint_policy import EndpointPolicy
+
+    try:
+        return _load_effective_config(CONFIG_PATH, ENV_PATH).models.endpoint_policy
+    except Exception:  # noqa: BLE001 - an unreadable config is judged by the default policy
+        return EndpointPolicy()
+
+
+def required_endpoint_policy(urls: Sequence[str], current):
+    """The smallest widening of ``current`` that admits every URL, as the keys to write under
+    ``models.endpoint_policy``, or None where it already does: ``require_https: false`` only for an
+    http URL, and the host name of a host the policy refuses as private (the policy matches a host
+    name, not ``host:port``)."""
+    from dlightrag.engine.endpoint_policy import EndpointPolicy
+
+    def admitted(url: str, allow: list[str], https: bool) -> bool:
+        host = urlsplit(url).hostname or ""
+        try:
+            EndpointPolicy(allow_private_hosts=tuple(allow), require_https=https).admit(url)
+        except ValueError:
+            return False
+        # The container's name for this machine passes the text check, and the service resolves it
+        # to a private address before it sends a key.
+        return host != CONTAINER_HOST or any(fnmatch.fnmatchcase(host, p.lower()) for p in allow)
+
+    allow, https = list(current.allow_private_hosts), current.require_https
+    widened = False
+    for url in urls:
+        if admitted(url, allow, https):
+            continue
+        widened = True
+        parts = urlsplit(url)
+        if parts.scheme == "http":
+            https = False
+        if not admitted(url, allow, https):
+            allow.append(parts.hostname or "")
+    if not widened:
+        return None
+    keys: dict = {"allow_private_hosts": allow}
+    if not https:
+        keys["require_https"] = False
+    return keys
+
+
+def ensure_endpoint_policy(console, prompter: Prompter, draft: SeedDraft) -> None:
+    """Where a Connection's endpoint is http or on a private network, the deployment refuses it
+    unless ``models.endpoint_policy`` allows it: say so, and write exactly what the URLs need."""
+    needed = required_endpoint_policy(draft.endpoints, _effective_endpoint_policy())
+    if needed is None:
+        return
+    console.print(ENDPOINT_POLICY_NOTE.format(needed=json.dumps(needed)))
+    if prompter.confirm("Write this to config.yaml? · 写入 config.yaml？", default=True):
+        write_config_yaml(CONFIG_PATH, endpoint_policy=needed)
+
+
+def validate_seed(document: dict) -> None:
+    """Judge the seed as the service will before it is staged (its schema, its keys, and the
+    bindings against the engine's own validators); the live check waits for the first start.
+    The error names where and never a key."""
+    from dlightrag.application.errors import ApplicationError
+    from dlightrag.application.model_connections.apply import check_document
+    from dlightrag.application.model_connections.document import (
+        SeedDocument,
+        parse_document,
+        parse_secrets,
+    )
+
+    try:
+        seed = parse_document(SeedDocument, document, what="seed")
+        parse_secrets(seed.secrets)
+    except ApplicationError as exc:
+        raise ValueError(str(exc)) from None
+    if problems := check_document(seed):
+        raise ValueError("; ".join(f"{item.where}: {item.reason}" for item in problems))
+    policy = _effective_endpoint_policy()
+    for connection in seed.connections:
+        if connection.base_url is None:
+            continue
+        try:
+            policy.admit(connection.base_url)
+        except ValueError:
+            raise ValueError(
+                f"Connection {connection.name!r}: its endpoint is refused by models.endpoint_policy "
+                "(http, or a private host, needs it to say so)"
+            ) from None
+
+
+def _stage_runner(command: list[str], text: str) -> None:
+    subprocess.run(command, cwd=REPO_ROOT, input=text, text=True, check=True)  # noqa: S603 - fixed argv
+
+
+def stage_seed(draft: SeedDraft, *, runner=_stage_runner) -> None:
+    """Write the seed, owner-only, into the application's working directory (the Compose volume).
+
+    The seed holds keys, so it travels on standard input and never in an argument, is created with
+    mode 0600 by the user the service runs as, and is read once: the first writer that starts with
+    no Model Bindings applies it and deletes it; where Model Bindings already exist it is deleted
+    unread (the database is the configuration from then on).
+    """
+    document = draft.document(browser=agent_browser_enabled())
+    validate_seed(document)
+    _prepare_compose()
+    runner(
+        [
+            *docker_compose_run(),
+            "-c",
+            f"umask 077 && cat > {SEED_CONTAINER_PATH}.tmp && mv {SEED_CONTAINER_PATH}.tmp {SEED_CONTAINER_PATH}",
+        ],
+        # JSON is YAML 1.2, which the seed loader reads, and needs no quoting of a key.
+        json.dumps(document, indent=2) + "\n",
+    )
+
+
+def docker_compose_run(entrypoint: str = "sh") -> list[str]:
+    """``docker compose run`` of the application image with ``entrypoint``, no dependency started."""
+    return [
+        "docker",
+        "compose",
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "--entrypoint",
+        entrypoint,
+        "dlightrag-api",
+    ]
+
+
+APP_IMAGE = "dlightrag:local"
+
+
+def _capture_runner(command: list[str]) -> str:
+    return subprocess.run(  # noqa: S603 - fixed argv
+        command, cwd=REPO_ROOT, capture_output=True, text=True, check=True
+    ).stdout
+
+
+def models_status(*, runner=_capture_runner) -> dict | None:
+    """Where the deployment's models are, read by the application image without a key: the
+    ``dlightrag-models status`` answer (``state`` is ``head`` once the database has Model
+    Bindings, ``seed`` while only a first-start seed waits, ``none`` before either), or None where
+    it cannot be asked. No image yet is no stack, so nothing is built to ask."""
+    try:
+        runner(["docker", "image", "inspect", APP_IMAGE])
+    except Exception:  # noqa: BLE001 - the image is not built: the stack was never started here
+        return {"state": "none"}
+    try:
+        _prepare_compose()
+        output = runner([*docker_compose_run("dlightrag-models"), "status"])
+        return json.loads(next(line for line in reversed(output.splitlines()) if "{" in line))
+    except Exception:  # noqa: BLE001 - docker or the database is down: say nothing is known
+        return None
+
+
+def is_configured(status: dict | None, env_path: Path | None = None) -> bool:
+    """Whether models are already set: published in the database, or waiting as a seed. Where the
+    stack cannot be asked (it is down), the sandbox key setup writes just before it first launches
+    the stack says that setup has been through."""
+    if status is not None and status["state"] in ("head", "seed"):
+        return True
+    if status is not None and status["state"] == "none":
+        return False
+    value = _dotenv_value(env_path or ENV_PATH, SANDBOX_API_KEY_ENV)
+    return bool(value and value.strip().strip("\"'"))
+
+
+def describe_models(status: dict) -> str:
+    """The roles of a status, one line each and no key, for the settings summary."""
+    roles = status.get("roles") or {}
+    source = {"head": "database", "seed": "pending seed", "none": "not set"}.get(
+        status["state"], "unknown: the database does not answer"
+    )
+    return "\n".join([source, *(f"{role}: {value}" for role, value in roles.items())])
 
 
 class SetupCancelled(Exception):
@@ -1057,18 +1074,38 @@ HOME_CHOICES = [MENU_SHOW, MENU_START, MENU_CHANGE, MENU_RESET]
 HOME_PROMPT = "DlightRAG is already set up — what next? · DlightRAG 已配置，接下来做什么？"
 
 # "Change settings" sub-menu (section-level, per the design).
-SEC_MODELS = "Models & API keys · 模型与密钥"
+SEC_MODELS = "Models, API keys & Web research · 模型、密钥与网络研究"
 SEC_PARSER = "Document parser · 文档解析器"
-SEC_WEB = "Web research · 网络研究"
-SEC_ALL = "Everything · 全部"
 SEC_BACK = "← Back · 返回"
-CHANGE_CHOICES = [SEC_MODELS, SEC_PARSER, SEC_WEB, SEC_ALL, SEC_BACK]
+CHANGE_CHOICES = [
+    SEC_MODELS,
+    SEC_PARSER,
+    SEC_BACK,
+]
 CHANGE_PROMPT = "What do you want to change? · 你想修改什么？"
 
 MODEL_MODE_MINIMUM = "Minimum · one LLM + one embedding"
 MODEL_MODE_CUSTOM = "Custom · separate extraction/keyword models"
 MODEL_MODE_CHOICES = [MODEL_MODE_MINIMUM, MODEL_MODE_CUSTOM]
 MODEL_MODE_PROMPT = "Model setup mode · 模型配置模式"
+ROLES = ("extract", "keyword", "query", "vlm")
+
+# What the answers become, and where they go on from there.
+SEED_NOTE = (
+    "[dim]These answers are written as the first-start seed: the service applies them once, when "
+    "it starts with no models published, then deletes the file. After that, models, keys and Web "
+    "research are changed in Settings → Models or with `dlightrag-models apply`, not here.[/dim]"
+)
+SEED_STAGED = (
+    "Model seed written (owner-only) to the service's working directory; it is applied, and "
+    "deleted, when the service starts. · 模型种子已写入服务工作目录，服务启动时应用并删除"
+)
+MODELS_ELSEWHERE = (
+    "Models, API keys and Web research are kept in the database once the service has started: "
+    "change them in Settings → Models, or apply a document with `dlightrag-models apply` "
+    "(docs/operations.md, Model Configuration). · "
+    "模型、密钥与网络研究已存入数据库：请在“设置 → 模型”修改"
+)
 
 # Shown before the embedding provider list: the choice silently decides whether
 # fused visual retrieval is available at all.
@@ -1079,10 +1116,6 @@ EMBEDDING_MODALITY_NOTE = (
     "retrieved through its VLM description alone.[/dim]"
 )
 
-MODELS_OVERWRITE_CONFIRM = (
-    "Overwrite your current model settings and API keys with these answers? · "
-    "用这些答案覆盖当前的模型设置与密钥？"
-)
 WEB_SKIP = "Skip Web research · 暂不配置"
 WEB_EXA = "Exa"
 WEB_TAVILY = "Tavily"
@@ -1095,16 +1128,33 @@ WEB_INDEPENDENT = "Choose Search and Extract order independently"
 PARSER_OVERWRITE_CONFIRM = (
     "Overwrite your current document-parser settings? · 覆盖当前的文档解析器设置？"
 )
-EMBEDDING_DIM_RESET_CONFIRM = (
-    "The embedding dimension changed. Apply it and permanently reset all Corpus data? · "
-    "嵌入维度已变化。应用并永久清空所有语料数据？"
-)
 RESET_WIPE_CONFIRM = (
-    "Delete ALL documents you've already added (vectors, graph)? This cannot be undone. · "
-    "删除所有已导入的文档（向量、图谱）？此操作不可恢复"
+    "Delete ALL documents you've already added (vectors, graph, files)? The key ring (connection-keyring.json) and a model seed that waits are kept. This cannot be undone. · "
+    "删除所有已导入的文档（向量、图谱、文件）？密钥环与待应用的模型种子会保留。此操作不可恢复"
 )
 START_OVER_APPLY_CONFIRM = (
-    "Replace model and document-parsing settings from scratch? · 从头替换模型与文档解析设置？"
+    "Re-enter settings, and optionally erase ingested data? Models are asked only while the "
+    "service has none published. · 重新输入设置，并可清除已导入数据？仅在服务尚无模型时才询问模型"
+)
+MODELS_KEPT_NOTE = (
+    "The database already has models (or cannot be reached to say), so they are not asked "
+    "again here: change them in Settings → Models. · 数据库已有模型（或无法查询），此处不再询问"
+)
+ENDPOINT_POLICY_NOTE = (
+    "An endpoint you gave is http or on this machine or a private network, which the "
+    "deployment refuses unless models.endpoint_policy allows it. Needed: {needed} · "
+    "你给的端点是 http 或内网地址，需要 models.endpoint_policy 允许"
+)
+# What a newcomer may set next, each where it is documented.
+OPTIONAL_FEATURES = (
+    "Optional next steps · 可选的后续设置:\n"
+    "  • Access before you expose it beyond localhost: docs/security.md#authentication-modes, "
+    "docs/configuration.md#access-and-interfaces\n"
+    "  • Agent mailbox (S3): docs/operations.md#agent-mailbox\n"
+    "  • Observability (OTLP): docs/configuration.md#observability, "
+    "docs/operations.md#local-clickstack-observability\n"
+    "  • Blob and AWS sources: docs/configuration.md#remote-sources\n"
+    "  • The global skills directory: docs/configuration.md#research-agent"
 )
 
 
@@ -1177,53 +1227,9 @@ def wait_for_readiness(
 # ---------------------------------------------------------------------------
 # Re-run menu: view / change / start over (shown only when already configured)
 # ---------------------------------------------------------------------------
-def is_configured(
-    env_path: Path | None = None,
-    *,
-    config_path: Path | None = None,
-) -> bool:
-    """Return whether one valid config has explicit keyed or keyless model auth."""
-    try:
-        config = _load_effective_config(config_path or CONFIG_PATH, env_path or ENV_PATH)
-    except Exception:
-        return False
-    default_ready = config.models.chat.default.has_explicit_auth
-    embedding = config.models.embedding
-    embedding_ready = "api_key" in embedding.model_fields_set and (
-        embedding.api_key is None or bool(embedding.api_key.strip())
-    )
-    return default_ready and embedding_ready
-
-
-def _capacity_summary(block: dict) -> dict:
-    profile = catalog_model_profile(block)
-    if profile is not None:
-        return {"source": "catalog", **profile}
-    return {
-        "source": "fallback",
-        "context_window_tokens": 1_048_576,
-        "max_input_tokens": None,
-        "max_output_tokens": 262_144,
-    }
-
-
-def _public_model_block(settings) -> dict:
-    return {
-        "provider": settings.provider,
-        "model": settings.model,
-        "base_url": settings.base_url,
-    }
-
-
-def read_config_summary(config_path: Path, env_path: Path) -> dict:
+def read_config_summary(config_path: Path, env_path: Path, models: dict | None = None) -> dict:
     """Build a display-ready, secret-free summary from effective canonical settings."""
     config = _load_effective_config(config_path, env_path)
-    default_settings = config.models.chat.default
-    role_settings = dict(config.models.chat.overrides)
-    default = _public_model_block(default_settings)
-    roles = {role: _public_model_block(settings) for role, settings in role_settings.items()}
-    embedding = config.models.embedding
-    rerank = config.models.rerank
     answer = config.answer.generation
     sidecars = config.corpus.sidecars
     if sidecars.active_parser == "mineru":
@@ -1237,24 +1243,6 @@ def read_config_summary(config_path: Path, env_path: Path) -> dict:
             "detail": sidecars.docling.endpoint if sidecars.docling is not None else "?",
         }
     return {
-        "llm_default": default,
-        "llm_roles": roles,
-        "model_capacities": {
-            "default": _capacity_summary(default),
-            **{role: _capacity_summary(block) for role, block in roles.items()},
-        },
-        "embedding": {
-            "provider": embedding.provider,
-            "model": embedding.model,
-            "dim": embedding.dim,
-            "base_url": embedding.base_url,
-        },
-        "rerank": {
-            "strategy": rerank.strategy,
-            "enabled": rerank.enabled,
-            "model": rerank.model,
-            "base_url": rerank.base_url,
-        },
         "answer": {
             "max_attachments": answer.max_attachments,
             "max_attachment_bytes": answer.max_attachment_bytes,
@@ -1262,20 +1250,8 @@ def read_config_summary(config_path: Path, env_path: Path) -> dict:
             "max_images": answer.max_images,
         },
         "parser": parser,
-        "web_research": {
-            "direct_url_read": True,
-            "search": list(config.answer.web_sources.search_order()),
-            "extract": list(config.answer.web_sources.extract_order()),
-        },
         "workspace": config.deployment.workspace,
-        "keys_set": {
-            "LLM": bool(default_settings.api_key),
-            "Embedding": bool(embedding.api_key),
-            "Rerank": bool(rerank.api_key),
-            "Exa": bool(config.answer.web_sources.exa.api_keys),
-            "Tavily": bool(config.answer.web_sources.tavily.api_keys),
-            "DeepSeek": bool(config.answer.web_sources.deepseek.api_keys),
-        },
+        "models": models,
     }
 
 
@@ -1283,36 +1259,13 @@ def render_summary(console, summary: dict) -> None:
     from rich.table import Table
 
     table = Table(title="Current settings · 当前配置", show_header=False)
-    default = summary["llm_default"]
-    table.add_row("LLM", f"{default['provider']} · {default['model']}")
-    if default.get("base_url"):
-        table.add_row("", f"[dim]{default['base_url']}[/dim]")
-    table.add_row("  capacity", _capacity_label(summary["model_capacities"]["default"]))
-    for role, block in summary["llm_roles"].items():
-        table.add_row(f"  • {role}", f"{block['provider']} · {block['model']}")
-        if block.get("base_url"):
-            table.add_row("", f"[dim]{block['base_url']}[/dim]")
-        table.add_row("    capacity", _capacity_label(summary["model_capacities"][role]))
-    embedding = summary["embedding"]
+    models = summary["models"]
     table.add_row(
-        "Embedding", f"{embedding['provider']} · {embedding['model']} (dim {embedding['dim']})"
+        "Models",
+        describe_models(models) if models else "unknown: the stack cannot be asked · 无法查询",
     )
-    if embedding.get("base_url"):
-        table.add_row("", f"[dim]{embedding['base_url']}[/dim]")
-    rerank = summary["rerank"]
-    rerank_model = f" · {rerank['model']}" if rerank.get("model") else ""
-    rerank_state = "on" if rerank["enabled"] else "off"
-    table.add_row("Rerank", f"{rerank['strategy']}{rerank_model} ({rerank_state})")
-    if rerank.get("base_url"):
-        table.add_row("", f"[dim]{rerank['base_url']}[/dim]")
     parser = summary["parser"]
     table.add_row("Parser", f"{parser['name']} · {parser['detail']}")
-    web = summary["web_research"]
-    table.add_row(
-        "Web research",
-        f"Direct URL read: available · Search: {', '.join(web['search']) or 'off'} · "
-        f"Extract: {', '.join(web['extract']) or 'off'}",
-    )
     answer = summary["answer"]
     per_mib = answer["max_attachment_bytes"] // (1024 * 1024)
     total_mib = answer["max_total_attachment_bytes"] // (1024 * 1024)
@@ -1320,27 +1273,9 @@ def render_summary(console, summary: dict) -> None:
         "Answer attachments",
         f"{answer['max_attachments']} max · ≤ {per_mib} MiB each · ≤ {total_mib} MiB total",
     )
-    table.add_row(
-        "Answer images",
-        f"{answer['max_images']} max",
-    )
+    table.add_row("Answer images", f"{answer['max_images']} max")
     table.add_row("Workspace", summary["workspace"])
-    table.add_row(
-        "API keys",
-        "   ".join(
-            f"{name}: {'set ✓' if ok else 'missing ✗'}" for name, ok in summary["keys_set"].items()
-        ),
-    )
     console.print(table)
-
-
-def _capacity_label(capacity: dict) -> str:
-    context = f"C {int(capacity['context_window_tokens']):,}"
-    max_input = capacity.get("max_input_tokens")
-    max_output = capacity.get("max_output_tokens")
-    input_label = f"I {int(max_input):,}" if max_input is not None else "I = C"
-    output_label = f"O {int(max_output):,}" if max_output is not None else "O omitted"
-    return f"{capacity['source']} · {context} · {input_label} · {output_label}"
 
 
 def _prepare_compose_bind_sources(
@@ -1367,16 +1302,108 @@ def _prepare_compose_bind_sources(
     return path.absolute()
 
 
-def _bring_up_stack(console, *, profile: str | None = None) -> int:
+SANDBOX_API_KEY_ENV = "DLIGHTRAG_ANSWER__AGENT__SANDBOX__API_KEY"
+
+
+def ensure_sandbox_api_key(env_path: Path | None = None) -> bool:
+    """Write a random sandbox service API key into .env unless one is set; True when written.
+
+    Compose refuses to start the sandbox service without it. An existing value is never replaced,
+    and the key is never printed.
+    """
+    env_path = ENV_PATH if env_path is None else env_path
+    current = _dotenv_value(env_path, SANDBOX_API_KEY_ENV)
+    if current is not None and current.strip().strip("\"'"):
+        return False
+    upsert_env(env_path, {SANDBOX_API_KEY_ENV: secrets.token_hex(32)})
+    return True
+
+
+POSTGRES_PASSWORD_ENV = "DLIGHTRAG_STORAGE__POSTGRES__PASSWORD"  # noqa: S105 - a variable name
+LEGACY_POSTGRES_PASSWORD = "dlightrag"  # noqa: S105 - the old documented default
+PG_DATA_VOLUME = "postgres_data"
+
+
+def compose_project_name(
+    env_path: Path | None = None, environment: Mapping[str, str] | None = None
+) -> str:
+    """The Compose project the stack runs under: ``COMPOSE_PROJECT_NAME``, else the checkout's folder."""
+    environment = os.environ if environment is None else environment
+    named = environment.get("COMPOSE_PROJECT_NAME") or _dotenv_value(
+        ENV_PATH if env_path is None else env_path, "COMPOSE_PROJECT_NAME"
+    )
+    return re.sub(r"[^a-z0-9_-]", "", (named or REPO_ROOT.name).strip().strip("\"'").lower())
+
+
+def _volume_exists(name: str) -> bool:
+    result = subprocess.run(  # noqa: S603 - fixed argv
+        ["docker", "volume", "inspect", name],  # noqa: S607 - docker on PATH
+        capture_output=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def ensure_postgres_password(
+    env_path: Path | None = None, *, volume_exists: Callable[[str], bool] = _volume_exists
+) -> str | None:
+    """Compose refuses to start without ``DLIGHTRAG_STORAGE__POSTGRES__PASSWORD``. Where it is
+    unset, a database volume that exists was initialised with the old default, which is written
+    back (and returned as a note to say); a fresh checkout gets a random password. A value that is
+    set is never replaced, and no password is ever printed."""
+    env_path = ENV_PATH if env_path is None else env_path
+    current = _dotenv_value(env_path, POSTGRES_PASSWORD_ENV)
+    if current is not None and current.strip().strip("\"'"):
+        return None
+    if volume_exists(f"{compose_project_name(env_path)}_{PG_DATA_VOLUME}"):
+        upsert_env(env_path, {POSTGRES_PASSWORD_ENV: LEGACY_POSTGRES_PASSWORD})
+        return (
+            "The existing database keeps the password it was created with: .env now says "
+            f"{POSTGRES_PASSWORD_ENV}={LEGACY_POSTGRES_PASSWORD}. Change it in the database "
+            "first, then here. · 已有数据库沿用原密码，写入 .env"
+        )
+    upsert_env(env_path, {POSTGRES_PASSWORD_ENV: secrets.token_hex(32)})
+    return None
+
+
+def _prepare_compose(
+    *, say: Callable[[str], None] = print, volume_exists: Callable[[str], bool] = _volume_exists
+) -> None:
+    """Everything ``docker compose`` refuses to run without, before any invocation of it: .env from
+    its template, the sandbox service's key, the PostgreSQL password, and the bind sources a missing
+    host path would fail on. Idempotent; a value that is set is never replaced."""
+    _ensure_env_file()
+    ensure_sandbox_api_key()
+    if note := ensure_postgres_password(volume_exists=volume_exists):
+        say(note)
+    _prepare_compose_bind_sources()
+
+
+def docker_recreate_writers_command(*, profile: str | None = None) -> list[str]:
+    """Recreate the services that apply a first-start seed when they start: a re-staged seed is read
+    only by a writer that starts, and ``up -d`` leaves a running one alone."""
+    command = ["docker", "compose"]
+    if profile is not None:
+        command.extend(["--profile", profile])
+    return [*command, "up", "-d", "--force-recreate", *WRITER_SERVICES]
+
+
+WRITER_SERVICES = ("dlightrag-api", "dlightrag-mcp")
+
+
+def _bring_up_stack(console, *, profile: str | None = None, recreate_writers: bool = False) -> int:
     console.print("Starting DlightRAG + PostgreSQL… · 正在启动…")
     try:
-        _prepare_compose_bind_sources()
+        _prepare_compose(say=console.print)
+        if recreate_writers:
+            _default_runner(docker_recreate_writers_command(profile=profile))
         _default_runner(docker_up_command(profile=profile))
     except Exception as exc:
         console.print(f"[red]docker compose up failed:[/red] {exc}")
         return 1
     if wait_for_readiness(API_READY_URL):
         console.print(f"[green]Ready![/green] Open [link={WEB_URL}]{WEB_URL}[/link] · 已就绪")
+        _report_models(console)
     else:
         console.print(
             f"[yellow]Not ready yet — check `docker compose ps`, then open[/yellow] {WEB_URL}"
@@ -1384,31 +1411,79 @@ def _bring_up_stack(console, *, profile: str | None = None) -> int:
     return 0
 
 
-def _restore_model_changes(result: dict) -> None:
-    backup = result.get("config_backup")
-    if backup is not None:
-        CONFIG_PATH.write_bytes(backup.read_bytes())
-    env_backup = result.get("env_backup")
-    if env_backup is not None:
-        ENV_PATH.write_bytes(env_backup.read_bytes())
-    elif result.get("env_existed") is False:
-        ENV_PATH.unlink(missing_ok=True)
+def read_health_models(url: str = HEALTH_URL) -> dict | None:
+    """The ``models`` object of ``/health`` (open to anyone who reaches the port), or None."""
+    import urllib.error
+    import urllib.request
 
-
-def _apply_and_validate(console, result: dict) -> bool:
-    """Validate model settings and enforce the required reset after dimension changes."""
     try:
-        validate_config()
-    except Exception as exc:
-        _restore_model_changes(result)
-        console.print(f"[red]Config invalid; restored backup:[/red] {exc}")
+        with urllib.request.urlopen(url, timeout=5) as response:  # noqa: S310 - the local /health
+            body = response.read()
+    except urllib.error.HTTPError as exc:
+        body = exc.read()
+    except Exception:  # noqa: BLE001 - nothing answers: nothing is reported
+        return None
+    try:
+        models = json.loads(body).get("models")
+    except ValueError, AttributeError:
+        return None
+    return models if isinstance(models, dict) else None
+
+
+_MODEL_STATE_NOTES = {
+    "unconfigured": "No models are set yet: open Settings → Models. · 尚未设置模型",
+    "unreadable": (
+        "The published models are in a form this release cannot read: publish them again in "
+        "Settings → Models. · 已发布的模型当前版本无法读取，请重新发布"
+    ),
+    "sealed_unreadable": (
+        "The models are set, but the key ring cannot open a Connection's keys: restore the ring "
+        "(docs/operations.md, Backup) or enter the keys again in Settings → Models. · 密钥环无法打开密钥"
+    ),
+    "embedding_mismatch": (
+        "The models are set, but the embedding cannot serve an existing workspace: rebuild its "
+        "vectors (docs/operations.md, Offline Vector Storage Rebuild). · 嵌入模型与已有数据不一致"
+    ),
+}
+
+
+def _report_models(console, *, health=read_health_models) -> None:
+    """Say how the models stand from ``/health``, which the service itself answers: whether the seed
+    was applied, or what it failed at. The reason is in the writer's log, never in the report."""
+    found = health()
+    if found is None:
+        return
+    state = found.get("state")
+    if state == "ready":
+        console.print(f"[green]Models are set[/green] ({found.get('revision')}). · 模型已就绪")
+    elif state == "seed_failed":
+        where = ", ".join(
+            f"{item.get('where')} ({item.get('step')})" for item in found.get("failures") or ()
+        )
+        console.print(
+            f"[yellow]The model seed was not applied:[/yellow] it stays in place because it failed "
+            f"at {where}. Why is in `docker compose logs dlightrag-api`; see {HEALTH_URL} and "
+            "Settings → Models, or re-enter it with 'Start over'. · 种子未应用，见日志、/health 与设置"
+        )
+    elif note := _MODEL_STATE_NOTES.get(str(state)):
+        console.print(f"[yellow]{note}[/yellow]")
+
+
+def _ensure_env_file() -> None:
+    """Compose reads .env, so one exists from the template before the stack or the seed does."""
+    if not ENV_PATH.exists() and ENV_EXAMPLE_PATH.exists():
+        ENV_PATH.write_bytes(ENV_EXAMPLE_PATH.read_bytes())
+
+
+def _stage_or_say(console, prompter: Prompter, draft: SeedDraft) -> bool:
+    """Allow the endpoints the answers need, stage the seed and make the writers read it."""
+    try:
+        ensure_endpoint_policy(console, prompter, draft)
+        stage_seed(draft)
+    except Exception as exc:  # noqa: BLE001 - say what failed, never what the seed holds
+        console.print(f"[red]Could not write the model seed:[/red] {type(exc).__name__}: {exc}")
         return False
-    if result.get("embedding_dim_changed"):
-        if not _wipe_data(console):
-            _restore_model_changes(result)
-            console.print("[red]Corpus reset failed; restored model settings.[/red]")
-            return False
-        result["data_wiped"] = True
+    console.print(SEED_STAGED)
     return True
 
 
@@ -1417,35 +1492,69 @@ def run_first_time_setup(
     prompter: Prompter,
     info: PlatformInfo,
     *,
-    require_confirm: bool = False,
     launch: bool = True,
-    outcome: dict | None = None,
+    models: bool = True,
 ) -> int | None:
-    result = run_models_step(prompter, require_confirm=require_confirm)
-    if result is None:
-        console.print("No changes made. · 未做任何更改")
-        return None
-    if not _apply_and_validate(console, result):
-        return 1
-    if outcome is not None:
-        outcome["data_wiped"] = bool(result.get("data_wiped"))
+    """Everything a newcomer must set. ``models`` is False where the database has models already,
+    so a seed would only be deleted."""
+    draft = run_models_step(prompter) if models else None
+    _ensure_env_file()
     parser_mode = run_parser_step(
         prompter,
         info,
         has_gpu=has_nvidia_gpu(),
-        llm_title_aided=result["llm"],
-        require_confirm=require_confirm,
+        llm_title_aided=draft.title_aided if draft else None,
     )
-    run_web_research_step(
-        prompter,
-        optional=True,
-        require_confirm=require_confirm,
+    if draft is not None:
+        run_web_research_step(prompter, draft, optional=True)
+    if draft is not None and not _stage_or_say(console, prompter, draft):
+        return 1
+    if not launch:
+        return 0
+    rc = _bring_up_stack(
+        console,
+        profile="docling" if parser_mode == "docling" else None,
+        recreate_writers=draft is not None,
     )
+    console.print(OPTIONAL_FEATURES)
+    return rc
+
+
+def models_command_hint() -> str:
+    """The exact command that changes published models: a document mounted into the container, and
+    its keys on standard input from a file only you can read (docs/operations.md)."""
     return (
-        _bring_up_stack(console, profile="docling" if parser_mode == "docling" else None)
-        if launch
-        else 0
+        'docker compose run --rm -T -v "$PWD/models.yaml:/tmp/models.yaml:ro" dlightrag-api '
+        "dlightrag-models apply /tmp/models.yaml < keys.json"
     )
+
+
+def run_change_models(console, prompter: Prompter, *, status: dict | None) -> bool:
+    """Models and Web research are one seed. Where the database has Model Bindings a seed would be
+    ignored and deleted, so this writes none and says where they change; before that it asks again
+    and writes the seed again."""
+    if status is None or status["state"] == "unknown":
+        console.print(
+            "Cannot reach the database to see whether models are published; start the stack "
+            "('Start DlightRAG') and try again, or change them in Settings → Models. · "
+            "无法查询模型状态，请先启动"
+        )
+        return False
+    if status["state"] == "head":
+        console.print(f"{MODELS_ELSEWHERE}\n{models_command_hint()}")
+        return False
+    draft = run_models_step(prompter)
+    run_web_research_step(prompter, draft, optional=True)
+    if not _stage_or_say(console, prompter, draft):
+        return False
+    try:
+        _default_runner(docker_recreate_writers_command())
+    except Exception as exc:  # noqa: BLE001 - the seed is staged; say how to apply it by hand
+        console.print(
+            f"[yellow]The seed is written, but the services could not be restarted ({exc}); run "
+            "`docker compose up -d --force-recreate dlightrag-api dlightrag-mcp`.[/yellow]"
+        )
+    return True
 
 
 def run_change_settings(console, prompter: Prompter, info: PlatformInfo) -> None:
@@ -1453,32 +1562,10 @@ def run_change_settings(console, prompter: Prompter, info: PlatformInfo) -> None
     if section == SEC_BACK:
         return
     changed = False
-    result = None
-    if section in (SEC_MODELS, SEC_ALL):
-        result = run_models_step(prompter, require_confirm=True)
-        if result is None:
-            console.print("No changes made. · 未做任何更改")
-            return
-        if not _apply_and_validate(console, result):
-            return
+    if section == SEC_MODELS:
+        changed = run_change_models(console, prompter, status=models_status())
+    elif run_parser_step(prompter, info, has_gpu=has_nvidia_gpu(), require_confirm=True):
         changed = True
-    if section in (SEC_PARSER, SEC_ALL):
-        if run_parser_step(
-            prompter,
-            info,
-            has_gpu=has_nvidia_gpu(),
-            llm_title_aided=result["llm"] if result else None,
-            require_confirm=True,
-        ):
-            changed = True
-    if section in (SEC_WEB, SEC_ALL):
-        if run_web_research_step(prompter, optional=False, require_confirm=True):
-            try:
-                validate_config()
-            except Exception as exc:
-                console.print(f"[red]Web research config is invalid:[/red] {exc}")
-                return
-            changed = True
     if changed:
         console.print(
             "[green]Saved.[/green] Pick 'Start DlightRAG' to (re)launch. · 已保存，选择“启动”重新运行"
@@ -1487,24 +1574,19 @@ def run_change_settings(console, prompter: Prompter, info: PlatformInfo) -> None
         console.print("No changes made. · 未做任何更改")
 
 
+# Everything in the working directory but the key ring, which opens every sealed key and password,
+# and a seed that waits, which holds the answers just given.
+WIPE_COMMAND = (
+    f"find /app/dlightrag_storage -mindepth 1 ! -name {KEYRING_FILE} ! -name {SEED_FILE} -delete"
+)
+
+
 def _wipe_data(console, *, runner=_default_runner) -> bool:
     console.print("Erasing ingested data… · 正在清除已导入数据…")
     try:
+        _prepare_compose(say=console.print)
         runner(["uv", "run", "scripts/reset_workspace.py", "--all", "-y"])
-        runner(
-            [
-                "docker",
-                "compose",
-                "run",
-                "--rm",
-                "--no-deps",
-                "--entrypoint",
-                "sh",
-                "dlightrag-api",
-                "-c",
-                "find /app/dlightrag_storage -mindepth 1 -delete",
-            ]
-        )
+        runner([*docker_compose_run(), "-c", WIPE_COMMAND])
     except Exception as exc:
         console.print(
             f"[yellow]Couldn't erase data automatically ({exc}); "
@@ -1522,21 +1604,18 @@ def run_start_over(console, prompter: Prompter, info: PlatformInfo) -> int | Non
     if not prompter.confirm(START_OVER_APPLY_CONFIRM, default=False):
         console.print("No changes made. · 未做任何更改")
         return None
-    outcome: dict = {}
-    rc = run_first_time_setup(
-        console,
-        prompter,
-        info,
-        require_confirm=False,
-        launch=False,
-        outcome=outcome,
-    )
-    if rc != 0:  # None (declined the overwrite) or 1 (invalid config)
-        return rc
-    # Confirm the optional wipe unless an embedding-dimension change already required it.
-    if not outcome.get("data_wiped") and prompter.confirm(RESET_WIPE_CONFIRM, default=False):
+    status = models_status()
+    models = status is not None and status["state"] in ("seed", "none")
+    if not models:
+        console.print(MODELS_KEPT_NOTE)
+    # The erase comes first: the key ring and a staged seed survive it, and a seed staged below is
+    # not in its way.
+    if prompter.confirm(RESET_WIPE_CONFIRM, default=False):
         _wipe_data(console)
-    return _bring_up_stack(console)
+    rc = run_first_time_setup(console, prompter, info, launch=False, models=models)
+    if rc != 0:
+        return rc
+    return _bring_up_stack(console, recreate_writers=models)
 
 
 def run_home(console, prompter: Prompter, info: PlatformInfo) -> int:
@@ -1551,7 +1630,36 @@ def run_home(console, prompter: Prompter, info: PlatformInfo) -> int:
         elif choice == MENU_CHANGE:
             run_change_settings(console, prompter, info)
         elif choice == MENU_SHOW:
-            render_summary(console, read_config_summary(CONFIG_PATH, ENV_PATH))
+            try:
+                summary = read_config_summary(CONFIG_PATH, ENV_PATH, models_status())
+            except ValueError as exc:
+                console.print(f"[red]The configuration does not load:[/red] {exc}")
+                continue
+            render_summary(console, summary)
+
+
+def retired_settings(env_path: Path | None = None, config_path: Path | None = None) -> list[str]:
+    """The settings ADR 0127 retired that .env or config.yaml still carries, by name."""
+    from dlightrag.application.config.sections import retired_variable_names
+
+    env_path = ENV_PATH if env_path is None else env_path
+    config_path = CONFIG_PATH if config_path is None else config_path
+    found: list[str] = []
+    if env_path.exists():
+        names = [
+            line.split("=", 1)[0].strip()
+            for line in env_path.read_text(encoding="utf-8").splitlines()
+            if "=" in line and not line.lstrip().startswith("#")
+        ]
+        found += retired_variable_names(names)
+    if config_path.exists():
+        data = _load_yaml12(_yaml(), config_path) or {}
+        models, answer = data.get("models") or {}, data.get("answer") or {}
+        found += [
+            f"models.{key}" for key in ("chat", "embedding", "rerank", "catalogue") if key in models
+        ]
+        found += ["answer.web_sources"] if "web_sources" in answer else []
+    return found
 
 
 def main(prompter: Prompter | None = None) -> int:
@@ -1572,10 +1680,18 @@ def main(prompter: Prompter | None = None) -> int:
     if failed:
         return 1
 
+    if retired := retired_settings():
+        console.print(
+            f"[red]This configuration still sets {', '.join(retired)}.[/red] Model and Web search "
+            "keys and roles live in the database now: move them with one `dlightrag-models apply` "
+            "document (docs/operations.md, Moving To Model Connections), then remove these. · "
+            "模型与网络搜索的密钥和角色已迁入数据库，请先迁移再删除这些设置"
+        )
+        return 1
     prompter = prompter or _questionary_prompter()
     info = detect_platform()
     try:
-        if is_configured():
+        if is_configured(models_status()):
             return run_home(console, prompter, info)
         rc = run_first_time_setup(console, prompter, info)
         return 0 if rc is None else rc

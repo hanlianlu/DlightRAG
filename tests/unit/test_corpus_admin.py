@@ -46,7 +46,7 @@ def _settings(
     return CorpusAdminSettings(
         default_workspace_id=default_workspace_id,
         default_display_name="Default",
-        default_embedding_model="embedding-model",
+        default_embedding_model=lambda: "embedding-model",
         read_only=read_only,
     )
 

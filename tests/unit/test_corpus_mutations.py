@@ -26,6 +26,12 @@ from dlightrag.application.corpus_admin.mutations import (
 )
 from dlightrag.application.corpus_admin.service import IngestSpec
 from dlightrag.application.errors import ApplicationUnavailableError
+from dlightrag.engine.ai.bindings import (
+    ConnectionRevokedError,
+    ModelCredentialsUnreadableError,
+    NoModelConfiguredError,
+    current_pin,
+)
 from dlightrag.engine.dependencies import (
     MAX_DEPENDENCY_DEFERRALS,
     DependencyRetriesExhausted,
@@ -44,7 +50,10 @@ from dlightrag.engine.runtime.records import (
 from dlightrag.engine.runtime.records import (
     IdempotencyKeyConflict as RuntimeIdempotencyKeyConflict,
 )
+from tests.support.model_connections import StaticBindings, StaticBindingsSource, static_source
+from tests.support.workspace_leases import leasing
 
+_DEFAULT_BINDINGS = static_source()
 _RUN_ID = "0199a0a0-0000-7000-8000-000000000001"
 _TRACK_ID = f"dlightrag-corpus-{_RUN_ID}"
 _LIMITS = UploadLimits(file_bytes=10, request_bytes=15, request_files=3)
@@ -115,7 +124,11 @@ async def test_reset_exposes_supersession_as_a_typed_run_envelope_field(
 
 
 def _accepting_service(
-    tmp_path: Path, store: AsyncMock, *, workspace_exists: Any = _registered
+    tmp_path: Path,
+    store: AsyncMock,
+    *,
+    workspace_exists: Any = _registered,
+    bindings: Any = _DEFAULT_BINDINGS,
 ) -> CorpusMutationService:
     @asynccontextmanager
     async def admission():
@@ -128,7 +141,84 @@ def _accepting_service(
         coordinator=cast(Any, coordinator),
         upload_limits=_LIMITS,
         workspace_exists=workspace_exists,
+        bindings=bindings,
     )
+
+
+async def test_every_corpus_write_pins_the_model_bindings_revision_the_head_holds_at_the_door(
+    tmp_path: Path,
+) -> None:
+    store = AsyncMock()
+    store.accept_run.side_effect = RuntimeError("captured envelope")
+    source = StaticBindingsSource(StaticBindings(revision="sha256:one"))
+    service = _accepting_service(tmp_path, store, bindings=source)
+    writes = _every_kind(service)
+    pinned: list[object] = []
+
+    for revision in ("sha256:one", "sha256:two"):
+        source.publish(StaticBindings(revision=revision))
+        for write in writes:
+            with pytest.raises(RuntimeError, match="captured envelope"):
+                await write()
+            payload = store.accept_run.await_args.kwargs["envelope"].payload
+            validate_corpus_mutation_prepared_input(payload)
+            pinned.append(payload["model_bindings_revision"])
+
+    # What the door read is written, by every kind, each time.
+    assert pinned == ["sha256:one"] * len(writes) + ["sha256:two"] * len(writes)
+
+
+def _every_kind(service: CorpusMutationService) -> tuple[Any, ...]:
+    return (
+        lambda: service.create_reset(workspace="default", submitted_by="operator"),
+        lambda: service.create_workspace_delete(workspace="research", submitted_by="operator"),
+        lambda: service.create_retry(
+            workspace="default", submitted_by="operator", selector="all_retryable"
+        ),
+        lambda: service.create_delete(
+            workspace="default", submitted_by="operator", document_ids=["doc-1"]
+        ),
+        lambda: service.create_ingest(
+            workspace="default",
+            spec=IngestSpec(source_type="url", urls=["https://example.com/a.pdf"]),
+            submitted_by="operator",
+        ),
+        lambda: service.create_ingest(
+            workspace="default",
+            spec=IngestSpec(source_type="url", urls=["https://example.com/a.pdf"], replace=True),
+            submitted_by="operator",
+        ),
+    )
+
+
+@pytest.mark.parametrize("composed", [True, False], ids=["head-unconfigured", "no-registry"])
+async def test_without_a_readable_head_only_the_kinds_that_call_no_model_are_accepted(
+    tmp_path: Path, composed: bool
+) -> None:
+    """Ingest, replace, retry and delete call a model and are refused with the one message; reset
+    and delete_workspace call none, carry no pin, and so does the owner-data erase command, which
+    composes no registry at all."""
+    store = AsyncMock()
+    store.accept_run.side_effect = RuntimeError("captured envelope")
+    service = _accepting_service(
+        tmp_path, store, bindings=StaticBindingsSource() if composed else None
+    )
+    refused: list[Exception] = []
+    accepted: list[dict[str, Any]] = []
+
+    for write in _every_kind(service):
+        try:
+            await write()
+        except NoModelConfiguredError as exc:
+            assert "an administrator sets one in Settings" in str(exc)
+            refused.append(exc)
+        except RuntimeError:
+            accepted.append(store.accept_run.await_args.kwargs["envelope"].payload)
+
+    assert [payload["action"] for payload in accepted] == ["reset", "delete_workspace"]
+    assert all(payload["model_bindings_revision"] is None for payload in accepted)
+    assert len(refused) == 4
+    assert store.accept_run.await_count == 2
 
 
 async def test_workspace_delete_may_supersede_the_waiting_mutation(tmp_path: Path) -> None:
@@ -280,6 +370,43 @@ async def test_a_local_ingest_whose_key_cannot_be_replayed_removes_its_stage(
         )
 
     assert list((tmp_path / "corpus" / "default" / ".runs").iterdir()) == []
+    store.accept_run.assert_not_awaited()
+
+
+async def test_a_keyed_retry_of_a_staged_upload_replays_where_no_model_is_configured(
+    tmp_path: Path,
+) -> None:
+    """The door asks for a model only to pin a new Run: what a key already accepted is answered
+    from what was accepted, and the retry's own stage is removed."""
+    store = AsyncMock()
+    service = _accepting_service(tmp_path, store, bindings=StaticBindingsSource())
+    staged = await service.stage_uploads(
+        workspace="default", run_id=_RUN_ID, uploads=[("a.txt", _Reader(b"hello"))]
+    )
+    accepted_before = SimpleNamespace(replayed=True, run=SimpleNamespace(run_id="an-earlier-run"))
+    service.replay = AsyncMock(return_value=accepted_before)  # type: ignore[method-assign]
+
+    receipt = await service.create_staged_ingest(
+        workspace="default",
+        run_id=_RUN_ID,
+        staged=staged[0],
+        submitted_by="operator",
+        idempotency_key="key",
+    )
+
+    assert receipt is accepted_before
+    store.accept_run.assert_not_awaited()
+    assert not [path for path in (tmp_path / "corpus").rglob("*") if path.is_file()]
+    # A key nothing was accepted under is a new Run, which needs a model to pin.
+    service.replay = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    with pytest.raises(NoModelConfiguredError):
+        await service.create_staged_ingest(
+            workspace="default",
+            run_id=_RUN_ID,
+            staged=staged[0],
+            submitted_by="operator",
+            idempotency_key="another-key",
+        )
     store.accept_run.assert_not_awaited()
 
 
@@ -635,6 +762,20 @@ def test_prepared_input_validator_accepts_exact_retry_selector() -> None:
     assert workspace == "default"
 
 
+def test_the_model_bindings_pin_is_optional_in_a_prepared_input_and_a_name_when_present() -> None:
+    base = {"action": "delete_workspace", "workspace": "research", "track_id": _TRACK_ID}
+
+    # A Run accepted before the pin existed has none, and a deployment with no head pins none.
+    for pin in ({}, {"model_bindings_revision": None}, {"model_bindings_revision": "sha256:ab"}):
+        assert validate_corpus_mutation_prepared_input({**base, **pin}) == (
+            "delete_workspace",
+            "research",
+        )
+    for invalid in (7, "", ["sha256:ab"]):
+        with pytest.raises(ValueError, match="model_bindings_revision"):
+            validate_corpus_mutation_prepared_input({**base, "model_bindings_revision": invalid})
+
+
 def test_prepared_input_validator_accepts_workspace_delete() -> None:
     action, workspace = validate_corpus_mutation_prepared_input(
         {"action": "delete_workspace", "workspace": "research", "track_id": _TRACK_ID}
@@ -781,10 +922,13 @@ def _executor(
     corpus_root: Path = _NO_CORPUS,
     workspace_exists: Any = _registered,
     health: _Health | None = None,
+    bindings: Any = None,
 ):
-    pool = SimpleNamespace(
-        acquire=AsyncMock(side_effect=acquire_error, return_value=runtime),
-        evict=AsyncMock(),
+    pool = leasing(
+        SimpleNamespace(
+            acquire=AsyncMock(side_effect=acquire_error, return_value=runtime),
+            evict=AsyncMock(),
+        )
     )
     store = store or SimpleNamespace(record_corpus_window=AsyncMock(return_value=True))
     executor = CorpusMutationExecutor(
@@ -793,6 +937,7 @@ def _executor(
         store=cast(Any, store),
         corpus_root=corpus_root,
         workspace_exists=workspace_exists,
+        bindings=bindings or static_source(),
         now=now,
         **(
             {
@@ -1311,6 +1456,255 @@ async def test_a_parser_outage_defers_an_ingest_and_reports_the_parser(tmp_path:
     assert health.degraded == ["parser"]
     # The Run reads its stage again when it resumes.
     assert (stage / "sources" / "0" / "report.pdf").read_bytes() == b"pdf"
+
+
+def _pins_seen(runtime: SimpleNamespace) -> dict[str, str | None]:
+    """The pin each Workspace operation was awaited under, as it ran."""
+    seen: dict[str, str | None] = {}
+    for name in ("aingest", "adelete_files", "aretry_failed_docs", "areset"):
+        mock = getattr(runtime, name)
+
+        async def record(
+            *_args: Any, _name: str = name, _answer: Any = mock.return_value, **_: Any
+        ):
+            seen[_name] = current_pin()
+            return _answer
+
+        mock.side_effect = record
+    return seen
+
+
+def _two_revisions() -> StaticBindingsSource:
+    """A head that is not the revision a Run was accepted with."""
+    source = StaticBindingsSource()
+    source.publish(StaticBindings(revision="sha256:accepted"))
+    source.publish(StaticBindings(revision="sha256:head"))
+    return source
+
+
+_MODEL_ACTIONS = [
+    (
+        "ingest",
+        "aingest",
+        {"source": {"source_type": "s3", "bucket": "documents", "replace": False}},
+    ),
+    ("delete", "adelete_files", {"file_paths": [], "filenames": [], "document_ids": ["doc-1"]}),
+    ("retry", "aretry_failed_docs", {"document_ids": ["doc-1"], "selector": None}),
+]
+
+
+@pytest.mark.parametrize(("action", "operation", "fields"), _MODEL_ACTIONS)
+async def test_a_drain_runs_on_the_revision_its_run_was_accepted_with(
+    action: str, operation: str, fields: dict[str, Any]
+) -> None:
+    """The task that starts the drain pins its own Run's revision, not the head a publication
+    has since moved: every document that drain extracts is on it."""
+    runtime = _runtime()
+    seen = _pins_seen(runtime)
+    executor, _pool, _store = _executor(runtime, bindings=_two_revisions())
+    payload = _payload(action, **fields, **({"staged_sources": []} if action == "ingest" else {}))
+
+    outcome = await executor.execute(
+        cast(Any, _Session({**payload, "model_bindings_revision": "sha256:accepted"}))
+    )
+
+    assert isinstance(outcome, Succeeded)
+    assert seen[operation] == "sha256:accepted"
+    assert current_pin() is None
+
+
+async def test_a_run_accepted_before_the_pin_existed_drains_on_the_head() -> None:
+    runtime = _runtime()
+    seen = _pins_seen(runtime)
+    executor, _pool, _store = _executor(runtime, bindings=_two_revisions())
+    payload = _payload("retry", document_ids=["doc-1"], selector=None)
+
+    outcome = await executor.execute(cast(Any, _Session(payload)))
+
+    assert isinstance(outcome, Succeeded)
+    assert seen["aretry_failed_docs"] == "sha256:head"
+
+
+@pytest.mark.parametrize("action", ["reset", "delete_workspace"])
+async def test_an_action_that_calls_no_model_needs_no_pin_and_no_head(action: str) -> None:
+    runtime = _runtime()
+    seen = _pins_seen(runtime)
+    executor, _pool, _store = _executor(
+        runtime,
+        bindings=StaticBindingsSource(),
+        store=SimpleNamespace(list_runs=AsyncMock(return_value=[])),
+    )
+    payload = _payload(
+        action, **({} if action == "delete_workspace" else {"supersedes_run_id": None})
+    )
+
+    outcome = await executor.execute(cast(Any, _Session(payload)))
+
+    assert isinstance(outcome, Succeeded)
+    assert seen == {"areset": None}
+
+
+@pytest.mark.parametrize(("action", "operation", "fields"), _MODEL_ACTIONS)
+async def test_a_drain_with_no_model_configured_waits_for_one_instead_of_failing_documents(
+    action: str, operation: str, fields: dict[str, Any]
+) -> None:
+    runtime = _runtime()
+    health = _Health()
+    executor, _pool, _store = _executor(runtime, bindings=StaticBindingsSource(), health=health)
+    payload = _payload(action, **fields, **({"staged_sources": []} if action == "ingest" else {}))
+
+    outcome = await executor.execute(cast(Any, _Session(payload)))
+
+    assert isinstance(outcome, Deferred)
+    assert health.degraded == ["providers"]
+    getattr(runtime, operation).assert_not_awaited()
+
+
+def _unusable(**failures: Exception) -> StaticBindingsSource:
+    """A head whose extraction chat (``chat``) or embedding (``embedding``) cannot be used."""
+    head = StaticBindings(revision="sha256:head")
+    if "chat" in failures:
+        head.fail_with, head.fail_roles = failures["chat"], frozenset({"extract"})
+    if "embedding" in failures:
+        head.fail_embedding = failures["embedding"]
+    return StaticBindingsSource(head)
+
+
+@pytest.mark.parametrize("unusable", ["chat", "embedding"])
+@pytest.mark.parametrize(("action", "operation", "fields"), _MODEL_ACTIONS)
+async def test_a_revoked_connection_ends_a_model_calling_run_before_its_drain(
+    action: str, operation: str, fields: dict[str, Any], unusable: str
+) -> None:
+    """LightRAG turns a refusal inside the drain into a failed document, so the Run is refused
+    up front, as the failure it is, instead of failing every document one by one."""
+    runtime = _runtime()
+    bindings = _unusable(**{unusable: ConnectionRevokedError("revoked")})
+    executor, _pool, _store = _executor(runtime, bindings=bindings)
+    payload = _payload(action, **fields, **({"staged_sources": []} if action == "ingest" else {}))
+
+    outcome = await executor.execute(cast(Any, _Session(payload)))
+
+    assert isinstance(outcome, Failed)
+    assert outcome.error_kind == "model_connection_revoked"
+    getattr(runtime, operation).assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("action", "operation", "fields"),
+    [
+        *_MODEL_ACTIONS[1:],
+        (
+            "replace",
+            "aingest",
+            {"source": {"source_type": "s3", "bucket": "documents", "replace": True}},
+        ),
+    ],
+)
+async def test_a_destructive_run_that_met_a_revoked_connection_after_its_handoff_waits_for_repair(
+    action: str, operation: str, fields: dict[str, Any]
+) -> None:
+    """What an earlier attempt began upstream is not for a new Run to guess at: failing the Run
+    would lose the state a repair needs, so it waits, as one that met an outage does."""
+    runtime = _runtime()
+    executor, _pool, _store = _executor(
+        runtime, bindings=_unusable(chat=ConnectionRevokedError("revoked"))
+    )
+    payload = _payload(action, **fields, **({"staged_sources": []} if action == "replace" else {}))
+
+    outcome = await executor.execute(cast(Any, _Session(payload, handoff_started=True)))
+
+    assert isinstance(outcome, WaitingForRepair)
+    assert outcome.checkpoint["repair_reason"]
+    getattr(runtime, operation).assert_not_awaited()
+
+
+async def test_an_ingest_that_handed_off_still_fails_on_a_revoked_connection() -> None:
+    """Nothing it began is undone by running it again, so it needs no repair."""
+    runtime = _runtime()
+    executor, _pool, _store = _executor(
+        runtime, bindings=_unusable(embedding=ConnectionRevokedError("revoked"))
+    )
+    payload = _payload(
+        "ingest",
+        source={"source_type": "s3", "bucket": "documents", "replace": False},
+        staged_sources=[],
+    )
+
+    outcome = await executor.execute(cast(Any, _Session(payload, handoff_started=True)))
+
+    assert isinstance(outcome, Failed)
+    assert outcome.error_kind == "model_connection_revoked"
+
+
+async def test_a_settled_operation_records_its_outcome_whatever_became_of_its_models() -> None:
+    runtime = _runtime()
+    executor, _pool, _store = _executor(
+        runtime, bindings=_unusable(chat=ConnectionRevokedError("revoked"))
+    )
+    session = _Session(
+        _payload("delete", file_paths=[], filenames=[], document_ids=["doc-1"]),
+        handoff_started=True,
+        checkpoint={
+            "operation_settled": True,
+            "document_outcomes": [{"identifier": "doc-1", "status": "deleted"}],
+        },
+    )
+
+    assert isinstance(await executor.execute(cast(Any, session)), Succeeded)
+
+
+async def test_keys_the_ring_cannot_open_defer_a_model_calling_run() -> None:
+    runtime = _runtime()
+    health = _Health()
+    unreadable = ModelCredentialsUnreadableError("providers", "the ring cannot open the keys")
+    executor, _pool, _store = _executor(
+        runtime, bindings=_unusable(embedding=unreadable), health=health
+    )
+    payload = _payload("retry", document_ids=["doc-1"], selector=None)
+
+    outcome = await executor.execute(cast(Any, _Session(payload)))
+
+    assert isinstance(outcome, Deferred)
+    assert health.degraded == ["providers"]
+    runtime.aretry_failed_docs.assert_not_awaited()
+
+
+async def test_a_registry_that_cannot_read_its_database_defers_as_corpus_storage() -> None:
+    """The revision is read from PostgreSQL, so that outage is the database's, not a provider's."""
+
+    class Unreachable(StaticBindingsSource):
+        async def at(self, revision: str) -> StaticBindings:
+            raise ConnectionError("database down")
+
+    runtime = _runtime()
+    health = _Health()
+    executor, _pool, _store = _executor(runtime, bindings=Unreachable(), health=health)
+    payload = _payload("retry", document_ids=["doc-1"], selector=None)
+
+    outcome = await executor.execute(
+        cast(Any, _Session({**payload, "model_bindings_revision": "sha256:any"}))
+    )
+
+    assert isinstance(outcome, Deferred)
+    assert health.degraded == ["corpus_storage"]
+
+
+@pytest.mark.parametrize("action", ["reset", "delete_workspace"])
+async def test_a_workspace_is_reset_or_deleted_while_its_models_are_revoked(action: str) -> None:
+    """Neither calls a model, so a revoked Connection is no reason to refuse them."""
+    runtime = _runtime()
+    executor, _pool, _store = _executor(
+        runtime,
+        bindings=_unusable(
+            chat=ConnectionRevokedError("revoked"), embedding=ConnectionRevokedError("revoked")
+        ),
+        store=SimpleNamespace(list_runs=AsyncMock(return_value=[])),
+    )
+    payload = _payload(
+        action, **({} if action == "delete_workspace" else {"supersedes_run_id": None})
+    )
+
+    assert isinstance(await executor.execute(cast(Any, _Session(payload))), Succeeded)
 
 
 _BOTH_DOCUMENTS_READY = {
@@ -1833,6 +2227,7 @@ async def test_an_oversized_corpus_request_is_the_callers_to_fix(
         coordinator=cast(Any, SimpleNamespace(is_started=True)),
         upload_limits=_LIMITS,
         workspace_exists=_registered,
+        bindings=_DEFAULT_BINDINGS,
     )
 
     with pytest.raises(CorpusMutationInputError, match="prepared_input_too_large"):

@@ -46,10 +46,11 @@ from dlightrag.adapters.http.browser.deps import (
     get_web_conversation_service,
 )
 from dlightrag.adapters.http.browser.run_resources import image_rewrites
+from dlightrag.agent_modules.goals.goal import GoalError
 from dlightrag.application.access.control import AccessAction
 from dlightrag.application.access.principal import UserContext, owner_id_from_user
-from dlightrag.application.answer.provenance import ArtifactAttestation, run_attestation
 from dlightrag.application.corpus_admin.service import workspace_ids_for_names
+from dlightrag.application.provenance import ArtifactAttestation, run_attestation
 from dlightrag.application.web_conversations.models import (
     CONVERSATION_HISTORY_PAGE_DEFAULT_LIMIT,
     CONVERSATION_HISTORY_PAGE_MAX_LIMIT,
@@ -65,7 +66,6 @@ from dlightrag.application.web_conversations.models import (
     QueuedMessage as ApplicationQueuedMessage,
 )
 from dlightrag.application.web_conversations.service import WebConversationService
-from dlightrag.engine.answer.goal import GoalError
 
 router = APIRouter()
 

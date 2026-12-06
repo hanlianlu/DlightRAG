@@ -10,23 +10,20 @@ from typing import Any, cast
 
 import pytest
 
-from dlightrag.application.answer.goal_rounds import (
+from dlightrag.agent_modules.goals.goal import Goal, GoalPhase
+from dlightrag.agent_modules.goals.goal_service import (
+    MODEL_OUTPUT_LIMIT_REASON,
+    ROUND_LIMIT_REASON,
+    GoalService,
+)
+from dlightrag.application.answer.continuation.goal_rounds import (
     GoalRoundDriver,
     GoalRoundReservation,
     goal_round_prompt,
 )
-from dlightrag.application.answer_runs.service import (
-    ActiveRunLimitError,
-    AnswerRequest,
-    AnswerService,
-)
+from dlightrag.application.answer.service.contracts import ActiveRunLimitError, AnswerRequest
+from dlightrag.application.answer.service.runs import AnswerRuns
 from dlightrag.application.runs import RunService
-from dlightrag.engine.answer.goal import Goal, GoalPhase
-from dlightrag.engine.answer.goal_service import (
-    MODEL_OUTPUT_LIMIT_REASON,
-    ROUND_LIMIT_REASON,
-    AnswerGoalService,
-)
 from dlightrag.engine.runtime.coordinator import SettledRun
 from dlightrag.engine.runtime.records import SessionWorkBusyError
 from tests.support.goals import FakeGoalStore
@@ -136,21 +133,21 @@ def _settled(status: str = "succeeded", *, stop_reason: str | None = None) -> Se
 
 def _driver(
     *,
-    goal_service: AnswerGoalService,
+    goal_service: GoalService,
     answers: FakeAnswers,
     runs: FakeRuns,
     round_turns: Any | None = None,
 ) -> GoalRoundDriver:
     return GoalRoundDriver(
         goals=goal_service,
-        answers=cast(AnswerService, answers),
+        answers=cast(AnswerRuns, answers),
         runs=cast(RunService, runs),
         round_turns=round_turns,
     )
 
 
 async def _goal(
-    service: AnswerGoalService,
+    service: GoalService,
     *,
     max_rounds: int = 4,
     objective: str = "finish the model",
@@ -165,7 +162,7 @@ async def _goal(
     )
 
 
-async def _admitted(service: AnswerGoalService, goal: Goal) -> Goal:
+async def _admitted(service: GoalService, goal: Goal) -> Goal:
     started, _ = await service.admit_round(
         owner_id=_OWNER,
         session_id=_SESSION,
@@ -290,7 +287,7 @@ def _runs(view: Any | None = None, *, listed: tuple[Any, ...] = ()) -> FakeRuns:
 @pytest.mark.asyncio
 async def test_a_successful_run_starts_one_round_with_the_record_it_can_correct() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     answers = FakeAnswers()
     driver = _driver(
@@ -319,7 +316,7 @@ async def test_a_successful_run_starts_one_round_with_the_record_it_can_correct(
 @pytest.mark.asyncio
 async def test_a_failed_goal_round_blocks_the_goal_instead_of_retrying() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     answers = FakeAnswers()
     driver = _driver(
@@ -341,7 +338,7 @@ async def test_a_failed_goal_round_blocks_the_goal_instead_of_retrying() -> None
 @pytest.mark.asyncio
 async def test_a_human_runs_failure_does_not_change_the_goal() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
 
     await _driver(goal_service=goals, answers=FakeAnswers(), runs=_runs()).settle(
@@ -354,7 +351,7 @@ async def test_a_human_runs_failure_does_not_change_the_goal() -> None:
 @pytest.mark.asyncio
 async def test_a_cancelled_goal_round_pauses_the_goal() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     answers = FakeAnswers()
     driver = _driver(
@@ -372,7 +369,7 @@ async def test_a_cancelled_goal_round_pauses_the_goal() -> None:
 @pytest.mark.asyncio
 async def test_a_cancelled_queued_goal_round_pauses_the_goal() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     view = _view(continuation_kind="goal_round", goal_id=goal.id)
 
@@ -384,7 +381,7 @@ async def test_a_cancelled_queued_goal_round_pauses_the_goal() -> None:
 @pytest.mark.asyncio
 async def test_a_cancelled_human_run_does_not_pause_the_goal() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     view = _view()
 
@@ -399,7 +396,7 @@ async def test_a_round_that_ended_on_the_model_token_limit_blocks_the_goal(
     stop_reason: str,
 ) -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     answers = FakeAnswers()
     driver = _driver(
@@ -420,7 +417,7 @@ async def test_a_round_that_ended_on_the_model_token_limit_blocks_the_goal(
 async def test_a_paused_goal_settles_its_round_without_starting_another() -> None:
     """An already-paused goal whose round settles starts no next round."""
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     started = await _admitted(goals, goal)
     paused = await goals.update(
@@ -449,7 +446,7 @@ async def test_a_paused_goal_settles_its_round_without_starting_another() -> Non
 @pytest.mark.asyncio
 async def test_a_succeeded_goal_round_starts_the_next_round() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     started = await _admitted(goals, goal)
     answers = FakeAnswers()
@@ -472,7 +469,7 @@ async def test_a_succeeded_goal_round_starts_the_next_round() -> None:
 @pytest.mark.asyncio
 async def test_a_paused_goal_does_not_continue_after_a_succeeded_run() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     await goals.update(
         owner_id=_OWNER,
@@ -492,7 +489,7 @@ async def test_a_paused_goal_does_not_continue_after_a_succeeded_run() -> None:
 @pytest.mark.asyncio
 async def test_an_exhausted_cap_ends_blocked_not_silently() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals, max_rounds=1)
     await _admitted(goals, goal)
     answers = FakeAnswers()
@@ -509,7 +506,7 @@ async def test_an_exhausted_cap_ends_blocked_not_silently() -> None:
 @pytest.mark.asyncio
 async def test_a_human_run_already_in_flight_wins_at_the_front_door() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     answers = FakeAnswers(raises=SessionWorkBusyError("run-human"))
     human = _view(terminal=False)
@@ -526,7 +523,7 @@ async def test_a_human_run_already_in_flight_wins_at_the_front_door() -> None:
 @pytest.mark.asyncio
 async def test_precedence_is_decided_by_the_front_door_not_by_a_run_scan() -> None:
     """The driver no longer scans recent Runs: the Session work head is the one authority."""
-    goals = AnswerGoalService(store=FakeGoalStore())
+    goals = GoalService(store=FakeGoalStore())
     await _goal(goals)
     runs = _runs()
     driver = _driver(goal_service=goals, answers=FakeAnswers(), runs=runs)
@@ -539,7 +536,7 @@ async def test_precedence_is_decided_by_the_front_door_not_by_a_run_scan() -> No
 @pytest.mark.asyncio
 async def test_a_transient_refusal_gives_the_round_back() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     answers = FakeAnswers(raises=ActiveRunLimitError(1))
     driver = _driver(goal_service=goals, answers=answers, runs=_runs())
@@ -554,7 +551,7 @@ async def test_a_transient_refusal_gives_the_round_back() -> None:
 @pytest.mark.asyncio
 async def test_a_refused_round_creation_gives_the_round_back_and_keeps_the_goal() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     answers = FakeAnswers(raises=RuntimeError("the queue is down"))
     driver = _driver(goal_service=goals, answers=answers, runs=_runs())
@@ -568,7 +565,7 @@ async def test_a_refused_round_creation_gives_the_round_back_and_keeps_the_goal(
 
 @pytest.mark.asyncio
 async def test_a_web_conversation_holds_the_round_as_its_next_turn() -> None:
-    goals = AnswerGoalService(store=FakeGoalStore())
+    goals = GoalService(store=FakeGoalStore())
     await _goal(goals)
     answers = FakeAnswers()
     turns = FakeTurns()
@@ -580,7 +577,7 @@ async def test_a_web_conversation_holds_the_round_as_its_next_turn() -> None:
 
     driver = GoalRoundDriver(
         goals=goals,
-        answers=cast(AnswerService, answers),
+        answers=cast(AnswerRuns, answers),
         runs=cast(RunService, _runs()),
         round_turns=turns,
     )
@@ -597,12 +594,12 @@ async def test_a_web_conversation_holds_the_round_as_its_next_turn() -> None:
 @pytest.mark.asyncio
 async def test_an_undelivered_continuation_is_not_admitted_again() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     turns = FakeTurns(pending=True)
     driver = GoalRoundDriver(
         goals=goals,
-        answers=cast(AnswerService, FakeAnswers()),
+        answers=cast(AnswerRuns, FakeAnswers()),
         runs=cast(RunService, _runs()),
         round_turns=turns,
     )
@@ -616,13 +613,13 @@ async def test_an_undelivered_continuation_is_not_admitted_again() -> None:
 
 @pytest.mark.asyncio
 async def test_a_run_without_a_conversation_falls_back_to_plain_acceptance() -> None:
-    goals = AnswerGoalService(store=FakeGoalStore())
+    goals = GoalService(store=FakeGoalStore())
     await _goal(goals)
     answers = FakeAnswers()
     turns = FakeTurns(accepts=False)
     driver = GoalRoundDriver(
         goals=goals,
-        answers=cast(AnswerService, answers),
+        answers=cast(AnswerRuns, answers),
         runs=cast(RunService, _runs()),
         round_turns=turns,
     )
@@ -640,10 +637,10 @@ async def test_a_run_without_a_conversation_falls_back_to_plain_acceptance() -> 
 async def test_a_restart_continues_an_active_goal_from_its_last_run() -> None:
     """The durable row is the recovery record: a new process takes up the work, not a human."""
     store = FakeGoalStore()
-    creation = AnswerGoalService(store=store)
+    creation = GoalService(store=store)
     goal = await _goal(creation)
     store.parent_runs[(_OWNER, _SESSION)] = _RUN
-    restarted = AnswerGoalService(store=store)
+    restarted = GoalService(store=store)
     answers = FakeAnswers()
     driver = _driver(goal_service=restarted, answers=answers, runs=_runs(_view(terminal=True)))
 
@@ -658,10 +655,10 @@ async def test_a_restart_continues_an_active_goal_from_its_last_run() -> None:
 @pytest.mark.asyncio
 async def test_a_restart_delivers_a_pending_continuation_instead_of_admitting_one() -> None:
     store = FakeGoalStore()
-    creation = AnswerGoalService(store=store)
+    creation = GoalService(store=store)
     await _goal(creation)
     store.parent_runs[(_OWNER, _SESSION)] = _RUN
-    restarted = AnswerGoalService(store=store)
+    restarted = GoalService(store=store)
     turns = FakeTurns(pending=True)
     delivered: list[tuple[str, str]] = []
 
@@ -671,7 +668,7 @@ async def test_a_restart_delivers_a_pending_continuation_instead_of_admitting_on
 
     driver = GoalRoundDriver(
         goals=restarted,
-        answers=cast(AnswerService, FakeAnswers()),
+        answers=cast(AnswerRuns, FakeAnswers()),
         runs=cast(RunService, _runs(_view(terminal=True))),
         round_turns=turns,
     )
@@ -689,10 +686,10 @@ async def test_a_restart_delivers_a_pending_continuation_instead_of_admitting_on
 async def test_a_restart_leaves_a_session_with_a_running_run_to_its_settlement() -> None:
     """A Run is already advancing the Session: the settlement is the trigger, not a scan."""
     store = FakeGoalStore()
-    creation = AnswerGoalService(store=store)
+    creation = GoalService(store=store)
     await _goal(creation)
     store.parent_runs[(_OWNER, _SESSION)] = _RUN
-    restarted = AnswerGoalService(store=store)
+    restarted = GoalService(store=store)
     answers = FakeAnswers()
     driver = _driver(goal_service=restarted, answers=answers, runs=_runs(_view(terminal=False)))
 
@@ -706,11 +703,11 @@ async def test_a_restart_leaves_a_session_with_a_running_run_to_its_settlement()
 @pytest.mark.asyncio
 async def test_a_restart_ends_a_capped_goal_the_way_settlement_would() -> None:
     store = FakeGoalStore()
-    creation = AnswerGoalService(store=store)
+    creation = GoalService(store=store)
     goal = await _goal(creation, max_rounds=1)
     await _admitted(creation, goal)
     store.parent_runs[(_OWNER, _SESSION)] = _RUN
-    restarted = AnswerGoalService(store=store)
+    restarted = GoalService(store=store)
     answers = FakeAnswers()
     driver = _driver(goal_service=restarted, answers=answers, runs=_runs(_view(terminal=True)))
 
@@ -726,9 +723,9 @@ async def test_a_restart_ends_a_capped_goal_the_way_settlement_would() -> None:
 async def test_a_restart_asks_the_conversation_to_start_a_goal_that_has_no_run() -> None:
     """A `/goal` crash window: the goal is durable and active but no Run exists to settle."""
     store = FakeGoalStore()
-    creation = AnswerGoalService(store=store)
+    creation = GoalService(store=store)
     await _goal(creation)
-    restarted = AnswerGoalService(store=store)
+    restarted = GoalService(store=store)
     answers = FakeAnswers()
     turns = FakeTurns(resumes_session=True)
 
@@ -746,9 +743,9 @@ async def test_a_restart_asks_the_conversation_to_start_a_goal_that_has_no_run()
 async def test_a_restart_skips_a_no_run_goal_with_no_web_conversation() -> None:
     """A non-Web Session has no conversation that could start the round, so recovery leaves it."""
     store = FakeGoalStore()
-    creation = AnswerGoalService(store=store)
+    creation = GoalService(store=store)
     await _goal(creation)
-    restarted = AnswerGoalService(store=store)
+    restarted = GoalService(store=store)
     answers = FakeAnswers()
 
     await _driver(goal_service=restarted, answers=answers, runs=FakeRuns()).resume_after_restart()
@@ -762,10 +759,10 @@ async def test_a_restart_skips_a_no_run_goal_with_no_web_conversation() -> None:
 async def test_a_restart_replays_a_lost_failed_settlement_as_blocked() -> None:
     """The observer's task was lost; recovery records the failure instead of retrying the goal."""
     store = FakeGoalStore()
-    creation = AnswerGoalService(store=store)
+    creation = GoalService(store=store)
     goal = await _goal(creation)
     store.parent_runs[(_OWNER, _SESSION)] = _RUN
-    restarted = AnswerGoalService(store=store)
+    restarted = GoalService(store=store)
     answers = FakeAnswers()
     view = _view(
         continuation_kind="goal_round",
@@ -788,10 +785,10 @@ async def test_a_restart_replays_a_lost_failed_settlement_as_blocked() -> None:
 @pytest.mark.asyncio
 async def test_a_restart_replays_a_lost_cancelled_settlement_as_paused() -> None:
     store = FakeGoalStore()
-    creation = AnswerGoalService(store=store)
+    creation = GoalService(store=store)
     goal = await _goal(creation)
     store.parent_runs[(_OWNER, _SESSION)] = _RUN
-    restarted = AnswerGoalService(store=store)
+    restarted = GoalService(store=store)
     answers = FakeAnswers()
     view = _view(
         continuation_kind="goal_round",
@@ -809,10 +806,10 @@ async def test_a_restart_replays_a_lost_cancelled_settlement_as_paused() -> None
 @pytest.mark.asyncio
 async def test_a_restart_replays_a_lost_token_limit_settlement_as_blocked() -> None:
     store = FakeGoalStore()
-    creation = AnswerGoalService(store=store)
+    creation = GoalService(store=store)
     goal = await _goal(creation)
     store.parent_runs[(_OWNER, _SESSION)] = _RUN
-    restarted = AnswerGoalService(store=store)
+    restarted = GoalService(store=store)
     answers = FakeAnswers()
     view = _view(
         continuation_kind="goal_round",
@@ -833,10 +830,10 @@ async def test_a_restart_replays_a_lost_token_limit_settlement_as_blocked() -> N
 async def test_a_restart_continues_a_goal_after_a_failed_human_turn() -> None:
     """A human turn's failure does not stop the goal; the idle Session is continued."""
     store = FakeGoalStore()
-    creation = AnswerGoalService(store=store)
+    creation = GoalService(store=store)
     goal = await _goal(creation)
     store.parent_runs[(_OWNER, _SESSION)] = _RUN
-    restarted = AnswerGoalService(store=store)
+    restarted = GoalService(store=store)
     answers = FakeAnswers()
     view = _view(
         continuation_kind="follow_up",
@@ -857,11 +854,11 @@ async def test_a_restart_continues_a_goal_after_a_failed_human_turn() -> None:
 async def test_a_restart_continues_after_a_successful_goal_round() -> None:
     """A normally succeeded goal round is not an abnormal stop: recovery starts the next round."""
     store = FakeGoalStore()
-    creation = AnswerGoalService(store=store)
+    creation = GoalService(store=store)
     goal = await _goal(creation)
     started = await _admitted(creation, goal)
     store.parent_runs[(_OWNER, _SESSION)] = _RUN
-    restarted = AnswerGoalService(store=store)
+    restarted = GoalService(store=store)
     answers = FakeAnswers()
     view = _view(
         continuation_kind="goal_round",
@@ -880,7 +877,7 @@ async def test_a_restart_continues_after_a_successful_goal_round() -> None:
 async def test_a_restart_after_a_resume_starts_a_round_instead_of_replaying_a_stale_stop() -> None:
     """The round predates the resume, so its cancellation is stale; recovery continues the goal."""
     store = FakeGoalStore()
-    creation = AnswerGoalService(store=store)
+    creation = GoalService(store=store)
     goal = await _goal(creation)
     started = await _admitted(creation, goal)
     paused = await creation.update(
@@ -901,7 +898,7 @@ async def test_a_restart_after_a_resume_starts_a_round_instead_of_replaying_a_st
         human_control=True,
     )
     store.parent_runs[(_OWNER, _SESSION)] = _RUN
-    restarted = AnswerGoalService(store=store)
+    restarted = GoalService(store=store)
     answers = FakeAnswers()
     view = _view(
         continuation_kind="goal_round",
@@ -926,7 +923,7 @@ async def test_a_restart_after_a_resume_starts_a_round_instead_of_replaying_a_st
 async def test_goal_create_starts_the_first_round_immediately_in_a_fresh_conversation() -> None:
     """The human asked for work now: no parent Run exists to settle and start it later."""
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     answers = FakeAnswers()
     turns = FakeTurns()
@@ -958,7 +955,7 @@ async def test_goal_create_starts_the_first_round_immediately_in_a_fresh_convers
 @pytest.mark.asyncio
 async def test_goal_create_acceptance_refusal_gives_the_round_back() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     turns = FakeTurns(accepts_now=False)
     driver = _driver(goal_service=goals, answers=FakeAnswers(), runs=FakeRuns(), round_turns=turns)
@@ -976,7 +973,7 @@ async def test_goal_create_acceptance_refusal_gives_the_round_back() -> None:
 @pytest.mark.asyncio
 async def test_goal_create_does_not_start_a_round_for_a_paused_goal() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     await goals.update(
         owner_id=_OWNER,
@@ -999,7 +996,7 @@ async def test_goal_create_does_not_start_a_round_for_a_paused_goal() -> None:
 
 @pytest.mark.asyncio
 async def test_goal_create_without_a_web_conversation_starts_nothing() -> None:
-    goals = AnswerGoalService(store=FakeGoalStore())
+    goals = GoalService(store=FakeGoalStore())
     await _goal(goals)
     driver = _driver(goal_service=goals, answers=FakeAnswers(), runs=FakeRuns())
 
@@ -1014,7 +1011,7 @@ async def test_goal_create_without_a_web_conversation_starts_nothing() -> None:
 @pytest.mark.asyncio
 async def test_a_human_resume_starts_the_next_round_of_an_idle_goal() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     answers = FakeAnswers()
     driver = _driver(goal_service=goals, answers=answers, runs=_runs(listed=(_view(),)))
@@ -1038,7 +1035,7 @@ async def test_a_human_resume_starts_the_next_round_of_an_idle_goal() -> None:
 
 @pytest.mark.asyncio
 async def test_a_resume_does_not_continue_while_a_run_is_in_flight() -> None:
-    goals = AnswerGoalService(store=FakeGoalStore())
+    goals = GoalService(store=FakeGoalStore())
     await _goal(goals)
     answers = FakeAnswers()
     driver = _driver(goal_service=goals, answers=answers, runs=_runs(_view(terminal=False)))
@@ -1054,7 +1051,7 @@ async def test_a_resume_does_not_continue_while_a_run_is_in_flight() -> None:
 @pytest.mark.asyncio
 async def test_a_resumed_round_loses_to_a_run_the_front_door_already_admitted() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     answers = FakeAnswers(raises=SessionWorkBusyError("run-live"))
     driver = _driver(
@@ -1078,7 +1075,7 @@ async def test_a_resumed_round_loses_to_a_run_the_front_door_already_admitted() 
 async def test_a_cancelled_round_from_before_a_resume_does_not_pause_the_resumed_goal() -> None:
     """A human resume between admission and settlement wins; the stale cancellation is ignored."""
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     started = await _admitted(goals, goal)
     paused = await goals.update(
@@ -1121,7 +1118,7 @@ async def test_a_cancelled_round_from_before_a_resume_does_not_pause_the_resumed
 async def test_a_goal_round_request_carries_the_goal_identity() -> None:
     """The fallback Run names the goal and admitted round it serves, for its own settlement."""
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     answers = FakeAnswers()
 
@@ -1137,13 +1134,13 @@ async def test_a_goal_round_request_carries_the_goal_identity() -> None:
 
 @pytest.mark.asyncio
 async def test_the_web_continuation_request_carries_the_goal_identity() -> None:
-    goals = AnswerGoalService(store=FakeGoalStore())
+    goals = GoalService(store=FakeGoalStore())
     goal = await _goal(goals)
     turns = FakeTurns()
 
     driver = GoalRoundDriver(
         goals=goals,
-        answers=cast(AnswerService, FakeAnswers()),
+        answers=cast(AnswerRuns, FakeAnswers()),
         runs=cast(RunService, _runs()),
         round_turns=turns,
     )
@@ -1165,7 +1162,7 @@ async def test_the_reservation_is_written_before_the_round_is_admitted() -> None
     """A settlement/sweep interleaving between the two must see the row and stay out."""
 
     order: list[str] = []
-    goals = AnswerGoalService(store=FakeGoalStore())
+    goals = GoalService(store=FakeGoalStore())
     await _goal(goals)
     turns = FakeTurns()
     reserve = turns.request_goal_round
@@ -1190,7 +1187,7 @@ async def test_the_reservation_is_written_before_the_round_is_admitted() -> None
 
     driver = GoalRoundDriver(
         goals=goals,
-        answers=cast(AnswerService, FakeAnswers()),
+        answers=cast(AnswerRuns, FakeAnswers()),
         runs=cast(RunService, _runs()),
         round_turns=turns,
     )
@@ -1206,7 +1203,7 @@ async def test_the_reservation_is_written_before_the_round_is_admitted() -> None
 async def test_a_second_settlement_does_not_admit_beside_a_waiting_reservation() -> None:
     """Sweep-vs-settlement: once a reservation exists, no second admission is taken."""
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     await _goal(goals)
     turns = FakeTurns()
     delivered: list[str] = []
@@ -1218,7 +1215,7 @@ async def test_a_second_settlement_does_not_admit_beside_a_waiting_reservation()
 
     driver = GoalRoundDriver(
         goals=goals,
-        answers=cast(AnswerService, FakeAnswers()),
+        answers=cast(AnswerRuns, FakeAnswers()),
         runs=cast(RunService, _runs()),
         round_turns=turns,
     )
@@ -1238,19 +1235,19 @@ async def test_a_second_settlement_does_not_admit_beside_a_waiting_reservation()
 
 @pytest.mark.asyncio
 async def test_a_lost_admission_withdraws_the_reservation() -> None:
-    goals = AnswerGoalService(store=FakeGoalStore())
+    goals = GoalService(store=FakeGoalStore())
     await _goal(goals)
     turns = FakeTurns()
 
     async def losing_admit(**kwargs: Any) -> Any:
-        from dlightrag.engine.answer.goal import GOAL_STALE_REVISION, GoalError
+        from dlightrag.agent_modules.goals.goal import GOAL_STALE_REVISION, GoalError
 
         raise GoalError(GOAL_STALE_REVISION, "the goal changed")
 
     goals.admit_round = losing_admit  # pyright: ignore[reportAttributeAccessIssue]
     driver = GoalRoundDriver(
         goals=goals,
-        answers=cast(AnswerService, FakeAnswers()),
+        answers=cast(AnswerRuns, FakeAnswers()),
         runs=cast(RunService, _runs()),
         round_turns=turns,
     )
@@ -1273,13 +1270,13 @@ async def test_a_lost_admission_withdraws_the_reservation() -> None:
 @pytest.mark.asyncio
 async def test_a_lost_admission_leaves_a_round_a_delivery_already_started() -> None:
     """The delivery consumed the reservation and admitted the round: this call must not refund."""
-    goals = AnswerGoalService(store=FakeGoalStore())
+    goals = GoalService(store=FakeGoalStore())
     await _goal(goals)
     turns = FakeTurns()
     turns.withdraws = False  # the row was already consumed by the delivery
 
     async def losing_admit(**kwargs: Any) -> Any:
-        from dlightrag.engine.answer.goal import GOAL_STALE_REVISION, GoalError
+        from dlightrag.agent_modules.goals.goal import GOAL_STALE_REVISION, GoalError
 
         raise GoalError(GOAL_STALE_REVISION, "the goal changed")
 
@@ -1294,7 +1291,7 @@ async def test_a_lost_admission_leaves_a_round_a_delivery_already_started() -> N
     goals.release_round = recording_release  # pyright: ignore[reportAttributeAccessIssue]
     driver = GoalRoundDriver(
         goals=goals,
-        answers=cast(AnswerService, FakeAnswers()),
+        answers=cast(AnswerRuns, FakeAnswers()),
         runs=cast(RunService, _runs()),
         round_turns=turns,
     )
@@ -1319,7 +1316,7 @@ async def test_a_stop_from_another_goal_does_not_change_the_current_goal(
 ) -> None:
     """A round admitted for a cleared/replaced goal must not pause or block its replacement."""
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     driver = _driver(
         goal_service=goals,
@@ -1337,7 +1334,7 @@ async def test_a_stop_from_another_goal_does_not_change_the_current_goal(
 async def test_a_stop_without_round_identity_does_not_change_the_current_goal() -> None:
     """A round admitted before identity was recorded is no authority over the current goal."""
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     driver = _driver(
         goal_service=goals,
@@ -1353,7 +1350,7 @@ async def test_a_stop_without_round_identity_does_not_change_the_current_goal() 
 @pytest.mark.asyncio
 async def test_a_cancelled_queued_round_from_another_goal_does_not_pause_the_current_goal() -> None:
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     view = _view(continuation_kind="goal_round", goal_id="goal-replaced")
 
@@ -1366,7 +1363,7 @@ async def test_a_cancelled_queued_round_from_another_goal_does_not_pause_the_cur
 async def test_a_successful_stale_round_continues_the_current_active_goal() -> None:
     """Success carries no durable stop: the current active goal continues regardless of identity."""
     store = FakeGoalStore()
-    goals = AnswerGoalService(store=store)
+    goals = GoalService(store=store)
     goal = await _goal(goals)
     answers = FakeAnswers()
     driver = _driver(

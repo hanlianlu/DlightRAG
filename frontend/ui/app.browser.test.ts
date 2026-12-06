@@ -130,7 +130,7 @@ it('renders the application shell from the typed bootstrap before resolving read
   const loaded = await app.ready;
 
   expect(loaded).to.deep.equal({
-    contractVersion: 6,
+    contractVersion: 7,
     workspaces: [{workspace: 'default', displayName: 'Default', embeddingModel: 'embed-test', changes: DEFAULT_CHANGES}],
     workspacesNextCursor: null,
     primaryWorkspace: 'default',
@@ -149,6 +149,9 @@ it('renders the application shell from the typed bootstrap before resolving read
     activeHtmlPreviewEnabled: true,
     agentEffort: {levels: ['low', 'high', 'max'], default: 'high'},
     answerFeedbackEnabled: true,
+    canManageModels: true,
+    pushEnabled: false,
+    pushVapidPublicKey: null,
     // This deployment offers no browser channel, so the page starts no SDK.
     observability: null,
   });
@@ -164,6 +167,8 @@ it('renders the application shell from the typed bootstrap before resolving read
   // Whether the reader is offered the thumbs reaches the chat and the Inspector, which hands it to the dock.
   expect(chat?.answerFeedbackEnabled).to.equal(true);
   expect(app.querySelector('dl-inspector')?.answerFeedbackEnabled).to.equal(true);
+  // Whether the reader holds models.manage reaches Settings, which offers the Models page by it.
+  expect(app.querySelector('dl-settings-dialog')?.canManageModels).to.equal(true);
   // The offer reaches the composer, which is what draws the effort picker.
   expect(chat?.agentEffortOffer).to.deep.equal({levels: ['low', 'high', 'max'], default: 'high'});
   const composer = app.querySelector('dl-chat-composer');
@@ -1075,8 +1080,9 @@ it('fails closed and resolves the same ready promise after an explicit retry', a
     if (url === '/web/api/conversations') {
       return response({items: [], next_cursor: null});
     }
-    // The shell also reads the reader's Run activity once it is ready; that read is not a bootstrap.
+    // The shell also reads the reader's Run activity and Notices summary once it is ready; neither is a bootstrap.
     if (url.startsWith('/web/api/run-activity')) return response({items: []});
+    if (url.startsWith('/web/api/notices/summary')) return response({unread: {action: 0, alert: 0, info: 0}});
     attempts += 1;
     return attempts === 1 ? response({detail: 'down'}, 503) : response(bootstrap);
   };

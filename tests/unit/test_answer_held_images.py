@@ -17,8 +17,8 @@ from typing import Any
 import pytest
 
 from dlightrag.adapters.http.browser.presentation import build_answer_presentation
-from dlightrag.engine.answer.media import held_evidence_images
-from dlightrag.engine.answer.results import project_answer_result, store_answer_result
+from dlightrag.application.answer.results import project_answer_result, store_answer_result
+from dlightrag.engine.evidence.citations.media import held_evidence_images
 
 _RUN_ID = "0199a0a0-0000-7000-8000-0000000000aa"
 #: The id a `view` call advertises: the resource whose bytes a reader's request is answered from --
@@ -175,7 +175,7 @@ def test_the_tool_advertises_exactly_the_syntax_the_answer_accepts() -> None:
     reader gets a literal ``![...](...)`` in the Answer. That failure is silent, which is why the
     seam is asserted rather than assumed.
     """
-    from dlightrag.engine.answer.tools.resources import _placement
+    from dlightrag.agent_modules.resources.tools import _placement
 
     advertised = _placement(_VIEWED, "Rotation Station")
 
@@ -215,7 +215,7 @@ def test_an_id_the_run_holds_no_image_for_is_dropped_and_logged(
     invented = "res-view-00000000000000000000000000000000"
     answer = f"![Real](evidence:{_VIEWED})\n\n![Invented](evidence:{invented})"
 
-    with caplog.at_level(logging.WARNING, logger="dlightrag.engine.answer.media"):
+    with caplog.at_level(logging.WARNING, logger="dlightrag.engine.evidence.citations.media"):
         images = _held(answer, _VIEWED)
 
     assert [image["id"] for image in images] == [_VIEWED]
@@ -232,7 +232,7 @@ def test_an_id_retrieval_claimed_is_not_logged_as_one_the_run_lacks(
     answer = "![Page 3](evidence:chunk-9)"
     cited = [{"id": "chunk-9", "chunk_id": "chunk-9", "workspace": "default"}]
 
-    with caplog.at_level(logging.WARNING, logger="dlightrag.engine.answer.media"):
+    with caplog.at_level(logging.WARNING, logger="dlightrag.engine.evidence.citations.media"):
         assert _held(answer, cited=cited) == []
 
     assert caplog.records == []

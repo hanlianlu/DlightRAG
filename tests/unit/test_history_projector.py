@@ -5,13 +5,13 @@ from typing import Any
 
 import pytest
 
-from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
-from dlightrag.engine.answer.history import (
+from dlightrag.engine.agent.run.history import (
     HistoryProjectionOverflowError,
     HistoryProjectionTarget,
     IncrementalHistoryProjector,
     project_history,
 )
+from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
 
 
 def _measure(fixed: int, *, pinned_summary: str = ""):

@@ -40,12 +40,12 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from opentelemetry import trace
-from opentelemetry._logs import SeverityNumber
 from opentelemetry.context import get_current
-from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-from opentelemetry.sdk._logs import LoggerProvider, LogRecordProcessor, ReadableLogRecord
-from opentelemetry.sdk._logs.export import (
+from opentelemetry.logs import SeverityNumber
+from opentelemetry.sdk.logs import LoggerProvider, LogRecordProcessor, ReadableLogRecord
+from opentelemetry.sdk.logs.export import (
     BatchLogRecordProcessor,
     LogRecordExporter,
     LogRecordExportResult,
@@ -554,8 +554,10 @@ class _GuardedLogExporter(LogRecordExporter):
         self._outage.record(succeeded=result is not LogRecordExportResult.FAILURE)
         return result
 
-    def shutdown(self) -> None:
-        self._exporter.shutdown()
+    def shutdown(self, timeout_millis: float = 30_000) -> None:
+        # The processors hand the remaining deadline down: the simple one always, the
+        # batch one when the exporter's signature names it.
+        self._exporter.shutdown(timeout_millis=timeout_millis)
 
     def force_flush(self, timeout_millis: int = 30_000) -> bool:
         return self._exporter.force_flush(timeout_millis)
@@ -590,10 +592,10 @@ def _log_attributes(record: logging.LogRecord) -> dict[str, Any]:
 
     The classifier reads the field's own name, so a caller that logs
     ``extra={"api_key": ...}`` has it replaced here rather than in the collector,
-    and a caller that logs a home directory under a path-shaped name — the search
-    toolchain reports where its binaries live — has the path masked for the same
-    reason and by the same rule. The application's ``request_id`` record factory
-    becomes an attribute without the exporter knowing it exists. An exception's
+    and a caller that logs a home directory under a path-shaped name (``cwd``) has
+    the path masked for the same reason and by the same rule. The application's
+    ``request_id`` record factory becomes an attribute without the exporter knowing
+    it exists. An exception's
     type, message, and stack trace ride along the same way, as text the classifier
     bounds.
     """

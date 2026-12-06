@@ -481,6 +481,7 @@ class CompletionModel:
                         model_kwargs=model_kwargs,
                         queued_seconds=queued,
                         duration_seconds=took,
+                        connection_id=self.settings.connection_id,
                     )
                 observation.update(
                     output=output,

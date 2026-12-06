@@ -3,7 +3,7 @@
 
 from typing import Any, cast
 
-from dlightrag.engine.answer.results import Reference
+from dlightrag.application.answer.results import Reference
 
 # ---------------------------------------------------------------------------
 # Reference

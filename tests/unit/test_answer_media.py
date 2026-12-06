@@ -3,7 +3,22 @@
 
 from typing import Any
 
-from dlightrag.engine.answer.media import evidence_images_from_sources
+from dlightrag.engine.evidence.citations.media import evidence_images_from_sources
+from dlightrag.engine.evidence.model import CORPUS, PassageItem, Provenance, SourceRef, VisualRef
+
+
+def _passage(
+    chunk_id: str, *, workspace: str | None = None, sent: bool | None = None
+) -> PassageItem:
+    """What the Run holds of a chunk: whether the answer model was sent its picture."""
+    return PassageItem(
+        chunk_id,
+        "1",
+        "",
+        SourceRef(CORPUS, ""),
+        visual=None if sent is None else VisualRef(sent=sent),
+        provenance=Provenance(workspace),
+    )
 
 
 def _source(chunk_attrs: dict[str, Any]) -> Any:
@@ -26,9 +41,7 @@ def test_cited_chunk_renders_even_when_raw_image_not_sent() -> None:
             }
         )
     ]
-    contexts: Any = {"chunks": [{"chunk_id": "c1", "_answer_image_sent": False}]}
-
-    images = evidence_images_from_sources(sources, contexts=contexts)
+    images = evidence_images_from_sources(sources, evidence=[_passage("c1", sent=False)])
 
     assert [i["chunk_id"] for i in images] == ["c1"]
     assert images[0]["answer_image_sent"] is False
@@ -45,9 +58,7 @@ def test_sent_chunk_is_annotated_true() -> None:
             }
         )
     ]
-    contexts: Any = {"chunks": [{"chunk_id": "c1", "_answer_image_sent": True}]}
-
-    images = evidence_images_from_sources(sources, contexts=contexts)
+    images = evidence_images_from_sources(sources, evidence=[_passage("c1", sent=True)])
 
     assert images[0]["answer_image_sent"] is True
 
@@ -65,7 +76,7 @@ def test_gallery_label_includes_cited_page() -> None:
         )
     ]
 
-    images = evidence_images_from_sources(sources, contexts={"chunks": []})
+    images = evidence_images_from_sources(sources, evidence=())
 
     assert images[0]["label"] == "Doc · Page 7"
 
@@ -82,7 +93,7 @@ def test_gallery_label_falls_back_to_title_without_page() -> None:
         )
     ]
 
-    images = evidence_images_from_sources(sources, contexts={"chunks": []})
+    images = evidence_images_from_sources(sources, evidence=())
 
     assert images[0]["label"] == "Doc"
 
@@ -125,18 +136,13 @@ def test_same_chunk_id_in_two_workspaces_keeps_both_images() -> None:
             },
         )(),
     ]
-    contexts: Any = {
-        "chunks": [
-            {"chunk_id": "shared-hash", "_workspace": "legal", "_answer_image_sent": True},
-            {
-                "chunk_id": "shared-hash",
-                "_workspace": "finance",
-                "_answer_image_sent": False,
-            },
-        ]
-    }
-
-    images = evidence_images_from_sources(sources, contexts=contexts)
+    images = evidence_images_from_sources(
+        sources,
+        evidence=[
+            _passage("shared-hash", workspace="legal", sent=True),
+            _passage("shared-hash", workspace="finance", sent=False),
+        ],
+    )
 
     assert [image["id"] for image in images] == [
         "legal:shared-hash",
@@ -158,6 +164,6 @@ def test_cited_chunk_without_any_url_is_excluded() -> None:
         )
     ]
 
-    images = evidence_images_from_sources(sources, contexts={"chunks": []})
+    images = evidence_images_from_sources(sources, evidence=())
 
     assert images == []

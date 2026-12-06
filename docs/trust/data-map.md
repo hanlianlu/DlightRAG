@@ -16,7 +16,7 @@ the data decides which law applies, and no data moves between them.
 
 | Plane | Store | What it holds |
 |---|---|---|
-| Operational state | PostgreSQL (`dlightrag-postgres:pg18`) | Runs, conversations, agent transcripts, memory, connections, corpus metadata |
+| Operational state | PostgreSQL (`dlightrag-postgres:pg19`) | Runs, conversations, agent transcripts, memory, connections, corpus metadata |
 | Products | PostgreSQL blobs (`dlightrag_blobs`, `dlightrag_blob_chunks`) | Content-addressed Artifact and attachment bytes, released when the last reference goes (ADR 0010) |
 | Corpus and knowledge base | PostgreSQL + pgvector (`lightrag_*`, `dlightrag_doc_metadata`) | Uploaded documents, chunks, vectors, graph, document status |
 | Agentspace trees | `answer.agent.workspace_root` volume | One directory per Run: the model-visible Agentspace, its `notes/`, `artifacts/`, `tmp/` |
@@ -30,7 +30,7 @@ The tables below are the public schema of one deployment.
 
 | Class | Tables | Notes |
 |---|---|---|
-| Conversation and Run content | `dlightrag_runs`, `dlightrag_run_events`, `dlightrag_answer_run_stages`, `dlightrag_answer_run_routing`, `dlightrag_answer_child_sessions`, `dlightrag_answer_child_operations`, `dlightrag_answer_child_guidance`, `web_conversations`, `web_conversation_turns`, `web_conversation_commands`, `dlightrag_answer_feedback` | The question, the answer, per-step events, child-agent lineage, the reader's feedback, and server-owned command events |
+| Conversation and Run content | `dlightrag_runs`, `dlightrag_run_events`, `dlightrag_answer_run_routing`, `dlightrag_answer_child_sessions`, `dlightrag_answer_child_operations`, `dlightrag_answer_child_guidance`, `web_conversations`, `web_conversation_turns`, `web_conversation_commands`, `dlightrag_answer_feedback` | The question, the answer, per-step events, child-agent lineage, the reader's feedback, and server-owned command events |
 | Agent transcript | `dlightrag_agent_sessions`, `dlightrag_agent_session_entries`, `dlightrag_agent_session_registers`, `dlightrag_answer_session_notes`, `dlightrag_agent_controls` | Every model message, tool call and tool result the Run's agent saw — including Skill documents it loaded, and the Session's own notes |
 | Agentspace accounting | `dlightrag_answer_workspace_inventory`, `dlightrag_answer_committed_spills`, `dlightrag_answer_resources`, `dlightrag_answer_evidence` | What the Agentspace held, spilled tool output a `read` resolves, admitted resources, and evidence |
 | Products | `dlightrag_answer_run_artifacts`, `dlightrag_answer_artifact_attachments`, `dlightrag_blobs`, `dlightrag_blob_chunks` | Published Artifacts and the bytes behind them |
@@ -40,6 +40,7 @@ The tables below are the public schema of one deployment.
 | Agent accounts and browser | `dlightrag_agent_accounts`, `dlightrag_agent_account_settings`, `dlightrag_agent_browser_leases` | Accounts the Agent registered on the owner's behalf, their sealed credentials, and browser lease rows |
 | Schedules | `dlightrag_schedules`, `dlightrag_schedule_fires`, `dlightrag_owner_principals` | What an owner asked to run on the clock: the prompt, the cadence, whether the owner or the Agent last wrote it, and the identity (user id, auth mode and token claims) the Schedule acts as, plus what each slot did. `dlightrag_owner_principals` is one row per owner holding the identity of the owner's latest human turn, which the Agent's Schedules act under; each such turn replaces it, it is read only while under a day old, and every write deletes the other owners' records older than a day, so it holds the day's latest turns and no more |
 | Privacy and policy state | `dlightrag_privacy_settings`, `dlightrag_runtime_policies`, `dlightrag_model_catalogue` | The contribution switch (ADR 0041), deployment policy, the model catalogue |
+| Model Connections | `dlightrag_model_connections`, `dlightrag_model_config_audit` | Where models are called and the keys that call them, sealed under the deployment key ring, and who changed them (ADR 0127) |
 | Operational | `dlightrag_schema_migrations` | Migration bookkeeping; no personal data |
 | Requests | `dlightrag_owner_data_requests` | The ledger of exports and erasures: requester, line, region, per-class counts, what stayed in place, outcome and the promise deadline. It names the owner and is the one table an erase does not delete — it is the evidence that the request was served, and it holds no content |
 
@@ -51,7 +52,7 @@ The tables below are the public schema of one deployment.
   whole mutable world; its `notes/` carries the Session's memory across Runs.
 - **Working directory** (`deployment.working_dir`): corpus source files, operator
   inputs, and the key ring `personal-mcp-connections.md` describes. Reading it
-  is refused to Agent processes by the confinement policy (ADR 0024).
+  is not mounted into an Agent's sandbox (ADR 0024, ADR 0122).
 - **Skills**: the packaged built-ins inside the image, the operator's global root,
   and each owner's own shard. A Skill document reaches a Run only through
   `load_skill`, and a protected one is masked on the surfaces a user reads.

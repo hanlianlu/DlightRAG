@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from typing import Any
 
-from openai import APIStatusError, AsyncOpenAI
+from openai import APIStatusError, AsyncOpenAI, DefaultAsyncHttpxClient
 
 from dlightrag.engine.ai.messages import (
     AssistantTurn,
@@ -210,6 +210,8 @@ class OpenAICompatibleProvider(CompletionProvider):
                 base_url=self._base_url,
                 timeout=self._timeout,
                 max_retries=self._max_retries,
+                default_headers=self._request_headers or None,
+                http_client=DefaultAsyncHttpxClient(follow_redirects=False),
             )
         return self._client
 

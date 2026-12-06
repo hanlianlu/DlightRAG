@@ -11,8 +11,12 @@ refusing a kit it cannot honour, path confinement, and a packaged Skill's own ki
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+from collections.abc import Mapping
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -20,7 +24,7 @@ from pydantic import ValidationError
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
+from dlightrag.engine.agent.skill_subject import SubjectDeclaration, SubjectPreparation
 from dlightrag.engine.agent.skills import (
     MaterializeSkillInput,
     PublishSkillInput,
@@ -29,6 +33,7 @@ from dlightrag.engine.agent.skills import (
     materialize_skill_tool,
     publish_skill_tool,
 )
+from tests.support.host_sandbox import HostEnvironment
 from tests.support.skills import SEALED_SKILL, sealed_skills_root
 from tests.support.tool_helpers import tool_runtime
 
@@ -66,7 +71,7 @@ def _kit_skill(root: Path, *, name: str = "kit-skill") -> Path:
 def _materialize_tool(catalog: SkillCatalog, workspace: Path):
     return materialize_skill_tool(
         lambda: catalog,
-        environment=LocalExecutionEnvironment(workspace),
+        environment=HostEnvironment(workspace),
         scheduler=AccessScheduler(),
     )
 
@@ -161,7 +166,7 @@ async def test_a_kit_whose_sibling_cannot_be_read_is_refused_whole(
 async def test_a_write_failure_rolls_the_kit_back_and_names_the_entry(tmp_path: Path) -> None:
     """Complete kit or nothing: a write that fails after its siblings leaves none of them."""
 
-    class FailingSecondWrite(LocalExecutionEnvironment):
+    class FailingSecondWrite(HostEnvironment):
         def write_bytes(self, path: Path, data: bytes) -> None:
             if path.name == "two.py":
                 raise OSError("no space left on device")
@@ -229,8 +234,8 @@ async def test_a_skill_that_declares_no_kit_says_so(tmp_path: Path) -> None:
 
 
 def test_a_kit_cannot_be_told_where_to_write() -> None:
-    """The only argument is the Skill name: the declaration fixes the destination."""
-    assert set(MaterializeSkillInput.model_json_schema()["properties"]) == {"name"}
+    """The arguments are the Skill name and its subject: the declaration fixes every destination."""
+    assert set(MaterializeSkillInput.model_json_schema()["properties"]) == {"name", "subject"}
     with pytest.raises(ValidationError):
         MaterializeSkillInput(name="kit-skill", path="tmp/elsewhere")  # type: ignore[call-arg]
 
@@ -248,26 +253,9 @@ def test_a_kit_path_that_escapes_the_skill_is_not_served(tmp_path: Path) -> None
     assert [skill.name for skill in catalog.metadata] == []
 
 
-def test_a_kit_entry_that_is_not_a_plain_file_is_not_served(tmp_path: Path) -> None:
-    """A nested directory or a symlink is not a sibling script, so the Skill is refused."""
-    global_root = tmp_path / "global"
-    skill = _kit_skill(global_root)
-    (skill / "scripts" / "nested").mkdir()
-    catalog = SkillCatalog.discover(global_root=global_root)
-    assert [entry.name for entry in catalog.metadata] == []
-
-
-def test_a_symlinked_kit_entry_is_not_served(tmp_path: Path) -> None:
-    global_root = tmp_path / "global"
-    skill = _kit_skill(global_root)
-    os.symlink(skill / "scripts" / "one.py", skill / "scripts" / "link.py")
-    catalog = SkillCatalog.discover(global_root=global_root)
-    assert [entry.name for entry in catalog.metadata] == []
-
-
 @pytest.mark.asyncio
 async def test_a_published_skill_kit_is_validated_with_its_payload(tmp_path: Path) -> None:
-    """Publishing checks the kit it declares: sibling files only, and a valid one is served."""
+    """Publishing checks the kit it declares by the rule discovery applies, and a valid one is served."""
     owner_root = tmp_path / "owners"
 
     def hub(kit: str) -> str:
@@ -280,26 +268,34 @@ async def test_a_published_skill_kit_is_validated_with_its_payload(tmp_path: Pat
             files={
                 "SKILL.md": hub("kit: scripts\n"),
                 "scripts/one.py": "print('one')\n",
+                "scripts/engine/__init__.py": "",
+                "scripts/engine/rules/limits.py": "LIMIT = 7\n",
             },
         ),
         tool_runtime(tool_name="publish_skill"),
     )
     assert not published.is_error, published.text_content
+    served = SkillCatalog.discover(owner_root=owner_root)
+    assert [file.name for file in served.read_kit("review").files] == [
+        "engine/__init__.py",
+        "engine/rules/limits.py",
+        "one.py",
+    ]
 
-    nested = publish_skill_tool(tmp_path / "nested-owners")
-    refused_nested = await nested.execute(
+    deep = publish_skill_tool(tmp_path / "deep-owners")
+    refused_deep = await deep.execute(
         PublishSkillInput(
             name="review",
             files={
                 "SKILL.md": hub("kit: scripts\n"),
                 "scripts/one.py": "print('one')\n",
-                "scripts/deep/two.py": "print('two')\n",
+                "scripts/a/b/c/two.py": "print('two')\n",
             },
         ),
         tool_runtime(tool_name="publish_skill"),
     )
-    assert refused_nested.is_error
-    assert "nested" in refused_nested.text_content
+    assert refused_deep.is_error
+    assert "'scripts/a/b/c/two.py' is 4 levels below the kit directory" in refused_deep.text_content
 
     empty = publish_skill_tool(tmp_path / "empty-owners")
     refused_empty = await empty.execute(
@@ -310,7 +306,9 @@ async def test_a_published_skill_kit_is_validated_with_its_payload(tmp_path: Pat
         tool_runtime(tool_name="publish_skill"),
     )
     assert refused_empty.is_error
-    assert "no published sibling file" in refused_empty.text_content
+    assert "kit_unavailable: the declared kit 'scripts' carries no files" in (
+        refused_empty.text_content
+    )
 
 
 @pytest.mark.asyncio
@@ -350,3 +348,186 @@ def test_a_child_gets_the_skill_read_but_not_the_kit_write(tmp_path: Path) -> No
     child = {tool.name for tool in bundle.tools(child=True)}
     assert "materialize_skill" in parent
     assert "materialize_skill" not in child
+
+
+# ---- a Skill about one subject (ADR 0107) -----------------------------------------------------------
+
+_SUBJECT = "kit: scripts\nsubject:\n  kind: widget\n  prepare: get_ready\n  record: artifacts/widget.json\n"
+
+
+def _subject_skill(root: Path) -> Path:
+    return _write_skill(
+        root, "widget-skill", frontmatter=_SUBJECT, files={"scripts/one.py": "print('one')\n"}
+    )
+
+
+class _Preparer:
+    """A preparation that records what it was asked and whether the kit was already in the workspace."""
+
+    def __init__(self, workspace: Path, *, error: Exception | None = None) -> None:
+        self.workspace = workspace
+        self.error = error
+        self.asked: list[dict[str, str]] = []
+        self.kit_present: list[bool] = []
+
+    async def __call__(self, subject: Mapping[str, str]) -> SubjectPreparation:
+        self.asked.append(dict(subject))
+        self.kit_present.append((self.workspace / "scripts" / "one.py").exists())
+        if self.error is not None:
+            raise self.error
+        return SubjectPreparation(status="ready", text="the widget is ready", detail={"seen": 3})
+
+
+def _subject_tool(tmp_path: Path, preparers: Mapping[str, Any]):
+    global_root = tmp_path / "global"
+    if not global_root.exists():
+        _subject_skill(global_root)
+        _kit_skill(global_root)
+    catalog = SkillCatalog.discover(global_root=global_root)
+    return materialize_skill_tool(
+        lambda: catalog,
+        environment=HostEnvironment(tmp_path / "workspace"),
+        scheduler=AccessScheduler(),
+        preparers=preparers,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_declared_subject_is_prepared_once_before_the_kit_and_recorded(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    prepare = _Preparer(workspace)
+    tool = _subject_tool(tmp_path, {"get_ready": prepare})
+
+    result = await tool.execute(
+        MaterializeSkillInput(name="widget-skill", subject={"id": "W-1"}),
+        tool_runtime(tool_name="materialize_skill"),
+    )
+
+    assert not result.is_error, result.text_content
+    assert prepare.asked == [{"id": "W-1"}] and prepare.kit_present == [False]
+    first, second, third = result.text_content.splitlines()[:3]
+    assert first == (
+        "prepared the widget for Agent Skill 'widget-skill' (get_ready: ready); the outcome is in "
+        "artifacts/widget.json:"
+    )
+    assert second == "the widget is ready" and third.startswith("materialized Agent Skill")
+    record = json.loads((workspace / "artifacts" / "widget.json").read_text(encoding="utf-8"))
+    assert datetime.fromisoformat(record.pop("at")).tzinfo is not None
+    assert record == {
+        "kind": "widget",
+        "subject": {"id": "W-1"},
+        "prepare": "get_ready",
+        "status": "ready",
+        "detail": {"seen": 3},
+    }
+    inventory = result.effects.workspace_inventory
+    assert inventory is not None
+    assert [item.relative_path for item in inventory.upserts] == [
+        "scripts/one.py",
+        "artifacts/widget.json",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_subject_is_asked_for_when_declared_and_refused_when_not_and_nothing_is_written(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    prepare = _Preparer(workspace)
+    unusable = _Preparer(workspace, error=ValueError("id: it names no widget"))
+    runtime = tool_runtime(tool_name="materialize_skill")
+
+    missing = await _subject_tool(tmp_path, {"get_ready": prepare}).execute(
+        MaterializeSkillInput(name="widget-skill"), runtime
+    )
+    extra = await _subject_tool(tmp_path, {"get_ready": prepare}).execute(
+        MaterializeSkillInput(name="kit-skill", subject={"id": "W-1"}), runtime
+    )
+    refused = await _subject_tool(tmp_path, {"get_ready": unusable}).execute(
+        MaterializeSkillInput(name="widget-skill", subject={"id": "?"}), runtime
+    )
+
+    assert missing.is_error and "subject_required" in missing.text_content
+    assert "the Skill's own text spells them" in missing.text_content
+    assert extra.is_error and "subject_unexpected" in extra.text_content
+    assert refused.is_error and "subject_invalid: id: it names no widget" in refused.text_content
+    assert prepare.asked == [] and unusable.asked == [{"id": "?"}]
+    assert not (workspace / "scripts").exists() and not (workspace / "artifacts").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", ["none", "broken"])
+async def test_a_run_without_the_preparation_or_with_a_broken_one_still_gets_its_kit(
+    tmp_path: Path, held: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    preparers = (
+        {} if held == "none" else {"get_ready": _Preparer(workspace, error=RuntimeError("x"))}
+    )
+    tool = _subject_tool(tmp_path, preparers)
+
+    result = await tool.execute(
+        MaterializeSkillInput(name="widget-skill", subject={"id": "W-1"}),
+        tool_runtime(tool_name="materialize_skill"),
+    )
+
+    status = "not_offered" if held == "none" else "failed"
+    assert not result.is_error and f"(get_ready: {status})" in result.text_content
+    assert "state in the answer how old it is" in result.text_content
+    assert (workspace / "scripts" / "one.py").is_file()
+    record = json.loads((workspace / "artifacts" / "widget.json").read_text(encoding="utf-8"))
+    assert record["status"] == status
+
+
+@pytest.mark.asyncio
+async def test_only_the_parents_kit_tool_is_bound_to_the_preparations(tmp_path: Path) -> None:
+    global_root = tmp_path / "global"
+    _subject_skill(global_root)
+    workspace = tmp_path / "workspace"
+    prepare = _Preparer(workspace)
+    bundle = SkillsBundle(global_root=global_root)
+    held: dict[str, Any] = {
+        "environment": HostEnvironment(workspace),
+        "scheduler": AccessScheduler(),
+        "subject_preparers": {"get_ready": prepare},
+    }
+
+    parent = {tool.name: tool for tool in bundle.tools(child=False, **held)}
+    child = {tool.name for tool in bundle.tools(child=True, **held)}
+    await parent["materialize_skill"].execute(
+        MaterializeSkillInput(name="widget-skill", subject={"id": "W-1"}),
+        tool_runtime(tool_name="materialize_skill"),
+    )
+
+    assert "materialize_skill" not in child
+    assert prepare.asked == [{"id": "W-1"}]
+
+
+@pytest.mark.parametrize(
+    "frontmatter",
+    [
+        _SUBJECT.replace("kind: widget", "kind: Widget"),
+        _SUBJECT.replace("prepare: get_ready", "prepare: get-ready"),
+        _SUBJECT.replace("artifacts/widget.json", "../widget.json"),
+        _SUBJECT + "  extra: x\n",
+        _SUBJECT.replace("  record: artifacts/widget.json\n", ""),
+        _SUBJECT.replace("kit: scripts\n", ""),
+    ],
+)
+def test_a_subject_declaration_is_served_only_when_it_is_well_formed(
+    tmp_path: Path, frontmatter: str
+) -> None:
+    root = tmp_path / "global"
+    _subject_skill(root)
+    _write_skill(
+        root, "odd-skill", frontmatter=frontmatter, files={"scripts/one.py": "print('one')\n"}
+    )
+
+    served = {skill.name: skill for skill in SkillCatalog.discover(global_root=root).metadata}
+
+    assert served["widget-skill"].subject == SubjectDeclaration(
+        kind="widget", prepare="get_ready", record="artifacts/widget.json"
+    )
+    assert "odd-skill" not in served

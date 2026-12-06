@@ -13,7 +13,7 @@
 services:
   postgres:
     restart: unless-stopped
-    image: dlightrag-postgres:pg18
+    image: dlightrag-postgres:pg19
     build:
       context: ../../postgres
     shm_size: 1gb

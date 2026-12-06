@@ -1,6 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Map root Pydantic configuration into provider-neutral AI settings."""
 
+from collections.abc import Callable
 from pathlib import Path
 
 from dlightrag.application.access.authentication import (
@@ -10,33 +11,24 @@ from dlightrag.application.access.control import (
     AccessRule,
     AccessSettings,
 )
-from dlightrag.application.config.sections import DlightragConfig
-from dlightrag.application.corpus_admin.service import CorpusAdminSettings
-from dlightrag.application.retrieval.service import RetrievalSettings
-from dlightrag.engine.ai.capacity import ModelProfile
-from dlightrag.engine.ai.catalog import resolve_model_profile
-from dlightrag.engine.ai.fingerprints import model_endpoint_fingerprint
-from dlightrag.engine.ai.reasoning import resolve_reasoning
-from dlightrag.engine.ai.settings import ChatModelSelector, ModelSettings
-from dlightrag.engine.answer.agent_browser.contracts import (
-    AgentBrowserSettings,
-)
-from dlightrag.engine.answer.agent_browser.live import (
-    LivePreviewBudget,
-    LivePreviewSettings,
-)
-from dlightrag.engine.answer.capabilities import (
+from dlightrag.application.answer.capabilities import (
     AnswerCapabilitySettings,
     AnswerImagePolicySettings,
 )
-from dlightrag.engine.answer.execution.executor import AnswerExecutorSettings
-from dlightrag.engine.answer.execution.resources import AnswerResourceSettings
-from dlightrag.engine.answer.highlights import SemanticHighlightSettings
-from dlightrag.engine.answer.model_runtime import (
-    AnswerModelRuntimeSettings,
-    WebSourceRuntimeSettings,
+from dlightrag.application.answer.execution.contracts import AnswerExecutorSettings
+from dlightrag.application.answer.highlights import SemanticHighlightSettings
+from dlightrag.application.answer.resources.images import MAX_QUERY_IMAGES
+from dlightrag.application.answer.resources.resolver import AnswerResourceSettings
+from dlightrag.application.config.sections import DlightragConfig
+from dlightrag.application.corpus_admin.service import CorpusAdminSettings
+from dlightrag.application.retrieval.service import RetrievalSettings
+from dlightrag.engine.agent.run.agent_browser.contracts import (
+    AgentBrowserSettings,
 )
-from dlightrag.engine.answer.resources.images import MAX_QUERY_IMAGES
+from dlightrag.engine.agent.run.agent_browser.live import (
+    LivePreviewBudget,
+    LivePreviewSettings,
+)
 from dlightrag.engine.rag.workspace.settings import RagSettings
 from dlightrag.engine.rag.workspace.workspaces import normalize_workspace
 
@@ -112,9 +104,6 @@ def answer_capability_settings(config: DlightragConfig) -> AnswerCapabilitySetti
             quality=answer.image_quality,
             min_quality=answer.image_min_quality,
         ),
-        web_search_enabled=bool(config.answer.web_sources.search_order()),
-        rerank_enabled=config.models.rerank.enabled,
-        rerank_strategy=config.models.rerank.strategy,
     )
 
 
@@ -128,22 +117,6 @@ def semantic_highlight_settings(config: DlightragConfig) -> SemanticHighlightSet
         batch_size=highlights.batch_size,
         max_input_chars=highlights.max_input_chars,
         cache_size=highlights.cache_size,
-    )
-
-
-def answer_model_runtime_settings(config: DlightragConfig) -> AnswerModelRuntimeSettings:
-    """Snapshot Answer model roles and Web-search configuration."""
-    web = config.answer.web_sources
-    return AnswerModelRuntimeSettings(
-        model_roles=config.models.chat,
-        web_sources=WebSourceRuntimeSettings(
-            exa_api_keys=web.exa.api_keys,
-            tavily_api_keys=web.tavily.api_keys,
-            deepseek_api_keys=web.deepseek.api_keys,
-            search_providers=web.search_order(),
-            extract_providers=config.answer.extract_chain(),
-        ),
-        query_image_limit=MAX_QUERY_IMAGES,
     )
 
 
@@ -222,7 +195,7 @@ def disabled_builtin_skills(config: DlightragConfig) -> frozenset[str]:
 
 def answer_executor_settings(config: DlightragConfig) -> AnswerExecutorSettings:
     """Snapshot durable Answer execution and Artifact publication policy."""
-    from dlightrag.engine.answer.publication import PublicationLimits
+    from dlightrag.engine.agent.run.published_artifacts import PublicationLimits
 
     publication = config.answer.agent.publication
     return AnswerExecutorSettings(
@@ -249,35 +222,16 @@ def retrieval_settings(config: DlightragConfig) -> RetrievalSettings:
     )
 
 
-def corpus_admin_settings(config: DlightragConfig) -> CorpusAdminSettings:
+def corpus_admin_settings(
+    config: DlightragConfig, *, default_embedding_model: Callable[[], str]
+) -> CorpusAdminSettings:
     """Snapshot root corpus administration policy into immutable settings."""
     return CorpusAdminSettings(
         default_workspace_id=config.deployment.workspace_id,
         default_display_name=config.deployment.workspace,
-        default_embedding_model=config.models.embedding.model,
+        default_embedding_model=default_embedding_model,
         read_only=config.is_reader,
     )
-
-
-def model_settings_for_role(config: DlightragConfig, role: ChatModelSelector) -> ModelSettings:
-    """Resolve one complete role override, otherwise snapshot the default model."""
-    return config.models.chat.resolve(role)
-
-
-def model_profile_for_role(config: DlightragConfig, role: ChatModelSelector) -> ModelProfile:
-    """Resolve one role's capacity profile and validate its configured reasoning."""
-    settings = model_settings_for_role(config, role)
-    profile = resolve_model_profile(
-        model_endpoint_fingerprint(settings.provider, settings.model, settings.base_url)
-    )
-    resolve_reasoning(profile.reasoning, settings.reasoning)
-    resolve_reasoning(profile.reasoning, settings.effective_agentic_reasoning)
-    return profile
-
-
-def rerank_scoring_model_settings(config: DlightragConfig) -> ModelSettings:
-    """Resolve the independent chat reranker or default chat model."""
-    return config.models.rerank.scoring_model(config.models.chat.default)
 
 
 def rag_settings(config: DlightragConfig) -> RagSettings:
@@ -290,9 +244,4 @@ def rag_settings(config: DlightragConfig) -> RagSettings:
     )
 
 
-__all__ = [
-    "model_profile_for_role",
-    "model_settings_for_role",
-    "rag_settings",
-    "rerank_scoring_model_settings",
-]
+__all__ = ["rag_settings"]

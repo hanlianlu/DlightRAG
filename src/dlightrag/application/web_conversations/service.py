@@ -12,16 +12,27 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from dlightrag.agent_modules.goals.goal import (
+    DEFAULT_MAX_ROUNDS,
+    GOAL_NOT_FOUND,
+    Goal,
+    GoalAction,
+    GoalError,
+    GoalPhase,
+)
+from dlightrag.agent_modules.goals.goal_service import GoalService
 from dlightrag.application.access.principal import (
     UserContext,
     owner_id_from_user,
 )
-from dlightrag.application.answer.goal_rounds import GoalRoundReservation
-from dlightrag.application.answer_runs.service import (
+from dlightrag.application.answer.client_contracts import AnswerEffort
+from dlightrag.application.answer.continuation.goal_rounds import GoalRoundReservation
+from dlightrag.application.answer.records.routing import RoutingAcceptance
+from dlightrag.application.answer.service import Answers
+from dlightrag.application.answer.service.contracts import (
     AnswerHistoryResource,
     AnswerRequest,
     AnswerRunAcceptor,
-    AnswerService,
     RunResourceDescriptor,
 )
 from dlightrag.application.errors import ApplicationInputError, ApplicationNotFoundError
@@ -31,20 +42,9 @@ from dlightrag.application.schedules.model import (
     ScheduledGoalRound,
     ScheduledTurn,
 )
+from dlightrag.engine.agent.run.bindings import RunConnectionBinding
+from dlightrag.engine.agent.run.resources.models import ResourceInput
 from dlightrag.engine.ai.media import thumbnail_bytes
-from dlightrag.engine.answer.client_contracts import AnswerEffort
-from dlightrag.engine.answer.execution.connection_binding import RunConnectionBinding
-from dlightrag.engine.answer.goal import (
-    DEFAULT_MAX_ROUNDS,
-    GOAL_NOT_FOUND,
-    Goal,
-    GoalAction,
-    GoalError,
-    GoalPhase,
-)
-from dlightrag.engine.answer.goal_service import AnswerGoalService
-from dlightrag.engine.answer.resources.models import ResourceInput
-from dlightrag.engine.answer.runs.routing import RoutingAcceptance
 from dlightrag.engine.runtime.contracts import RunKind
 from dlightrag.engine.runtime.records import (
     PendingArtifact,
@@ -237,7 +237,7 @@ class _ParsedGoalCommand:
 
 @dataclass(frozen=True, slots=True)
 class _WebAnswerAcceptor(AnswerRunAcceptor[WebAnswerSubmission]):
-    """Atomically link AnswerService acceptance to one browser conversation."""
+    """Atomically link Answer acceptance to one browser conversation."""
 
     store: WebConversationStore
     conversation_id: str
@@ -301,10 +301,10 @@ class WebConversationService:
         self,
         *,
         store: WebConversationStore,
-        answers: AnswerService,
+        answers: Answers,
         max_attachments: int,
         cursor_secret: bytes,
-        goals: AnswerGoalService | None = None,
+        goals: GoalService | None = None,
         goal_rounds: GoalRoundContinuation | None = None,
         goal_round_canceller: GoalRoundCanceller | None = None,
         workspace_heads: SessionHeadReclaimer | None = None,
@@ -585,7 +585,7 @@ class WebConversationService:
         principal_id = owner_id_from_user(user)
         if await self.turn_for_run(user, run_id) is None:
             return None
-        return await self._answers.read_run_resource(
+        return await self._answers.artifacts.read_resource(
             owner_id=principal_id,
             run_id=run_id,
             resource_id=resource_id,
@@ -595,7 +595,7 @@ class WebConversationService:
         self, user: UserContext | None, run_id: str
     ) -> Mapping[str, str]:
         """Return each external URL this owned run holds stored bytes for."""
-        return await self._answers.run_external_source_map(
+        return await self._answers.artifacts.external_source_map(
             owner_id=owner_id_from_user(user),
             run_id=run_id,
         )
@@ -704,7 +704,7 @@ class WebConversationService:
         )
 
         try:
-            return await self._answers.accept(
+            return await self._answers.runs.accept(
                 request=prepared.request,
                 owner_id=principal_id,
                 caller=user,
@@ -1193,7 +1193,7 @@ class WebConversationService:
                 "attachments cannot be delivered to a Run that is already live"
             )
         if delivery == "steer":
-            receipt = await self._answers.steer(
+            receipt = await self._answers.control.steer(
                 owner_id=principal_id,
                 run_id=live.run_id,
                 instruction=query,
@@ -1262,7 +1262,7 @@ class WebConversationService:
             goal_revision=pending.goal_revision,
             goal_round=pending.goal_round,
         )
-        accepted = await self._answers.accept(
+        accepted = await self._answers.runs.accept(
             request=prepared.request,
             owner_id=owner_id,
             caller=None,
@@ -1348,7 +1348,7 @@ class WebConversationService:
             workspaces=workspaces,
             attachments=(),
         )
-        accepted = await self._answers.accept(
+        accepted = await self._answers.runs.accept(
             request=prepared.request,
             owner_id=owner_id,
             caller=None,
@@ -1533,7 +1533,7 @@ class WebConversationService:
         )
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
         try:
-            accepted = await self._answers.accept(
+            accepted = await self._answers.runs.accept(
                 request=prepared.request,
                 owner_id=owner_id,
                 caller=None,
@@ -1649,7 +1649,7 @@ class WebConversationService:
             goal_revision=None if goal is None else goal.goal_revision,
             goal_round=None if goal is None else goal.goal_round,
         )
-        submission = await self._answers.accept(
+        submission = await self._answers.runs.accept(
             request=prepared.request,
             owner_id=owner_id,
             caller=caller,
@@ -1709,7 +1709,7 @@ class WebConversationService:
         parent = await self.turn_for_run(user, parent_run_id)
         if parent is None or not parent.conversation_id:
             return None
-        request = await self._answers.continuation_request(
+        request = await self._answers.runs.continuation_request(
             owner_id=principal_id,
             run_id=parent_run_id,
             query=query,
@@ -1727,7 +1727,7 @@ class WebConversationService:
                 "query": query.strip(),
             }
         )
-        return await self._answers.accept(
+        return await self._answers.runs.accept(
             request=request,
             owner_id=principal_id,
             caller=user,

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from dlightrag.engine.ai.settings import EmbeddingSettings
 from dlightrag.engine.rag.workspace.pool import WorkspacePool, WorkspaceUnavailableError
 from dlightrag.engine.rag.workspace.ports import CorpusSchemaError
 from dlightrag.engine.rag.workspace.workspace_rag import WorkspaceRag
@@ -239,6 +240,19 @@ async def test_evict_closes_before_recreating_runtime() -> None:
 
     cast(AsyncMock, first.aclose).assert_awaited_once()
     assert second is not first
+
+
+async def test_evict_tells_who_watches_the_workspace() -> None:
+    evicted: list[str] = []
+
+    async def build(*_args: Any) -> WorkspaceRag:
+        return cast(WorkspaceRag, AsyncMock())
+
+    pool = WorkspacePool(build=build, on_workspace_evicted=evicted.append)
+    await pool.acquire("research")
+    await pool.evict("research")
+
+    assert evicted == ["research"]
 
 
 async def test_close_is_idempotent_and_rejects_future_acquire() -> None:
@@ -630,3 +644,169 @@ async def test_warm_waits_for_eviction_and_replaces_the_closing_runtime() -> Non
     await eviction
     await warmup
     assert await pool.acquire("research") is second
+
+
+async def test_a_workspace_built_for_another_embedding_is_built_again_for_the_new_head() -> None:
+    """The guard lets a workspace with no vectors yet change its embedding model; the one built
+    before keeps refusing every call until it is closed, and the next acquire builds it again."""
+    from tests.support.model_connections import StaticBindings, StaticBindingsSource, until
+
+    source = StaticBindingsSource(StaticBindings(revision="sha256:a"))
+    built: list[tuple[str, int]] = []
+
+    async def build(workspace: str) -> WorkspaceRag:
+        head = source.head()
+        assert head is not None
+        options = head.embedding_options()
+        runtime = AsyncMock()
+        runtime.embedding_space = (options.model, options.dim)
+        built.append(runtime.embedding_space)
+        return cast(WorkspaceRag, runtime)
+
+    pool = WorkspacePool(build=build, bindings=source)
+    first = await pool.acquire("first")
+    second = await pool.acquire("second")
+
+    # The head names the space both were built for: nothing is closed.
+    await pool.head_changed()
+    await until(lambda: pool._stale_sweep is None)
+    assert await pool.acquire("first") is first
+
+    # The next head embeds in another dimension: every workspace built for the old one is closed.
+    changed = StaticBindings(revision="sha256:b").with_uses(
+        embedding=EmbeddingSettings(model="voyage-multimodal-3.5", dim=512)
+    )
+    source.publish(changed)
+    await pool.head_changed()
+    await until(lambda: pool._stale_sweep is None)
+
+    cast(AsyncMock, first.aclose).assert_awaited_once()
+    cast(AsyncMock, second.aclose).assert_awaited_once()
+    rebuilt = await pool.acquire("first")
+    assert rebuilt is not first
+    assert built[-1] == ("voyage-multimodal-3.5", 512)
+    await pool.aclose()
+
+
+async def test_closing_the_pool_stops_the_sweep_for_stale_workspaces() -> None:
+    from tests.support.model_connections import StaticBindings, StaticBindingsSource
+
+    source = StaticBindingsSource(StaticBindings(revision="sha256:a"))
+    release = asyncio.Event()
+    runtime = AsyncMock()
+    runtime.embedding_space = ("another", 1)
+    runtime.aclose.side_effect = release.wait
+
+    async def build(_workspace: str) -> WorkspaceRag:
+        return cast(WorkspaceRag, runtime)
+
+    pool = WorkspacePool(build=build, bindings=source)
+    await pool.acquire("research")
+    await pool.head_changed()
+    await asyncio.sleep(0)
+    assert pool._stale_sweep is not None and not pool._stale_sweep.done()
+
+    release.set()
+    await pool.aclose()
+
+    assert pool._stale_sweep is None
+
+
+async def test_a_runtime_retired_while_held_is_closed_by_the_last_holder_and_never_under_one() -> (
+    None
+):
+    built: list[Any] = []
+
+    async def build(_workspace: str) -> WorkspaceRag:
+        built.append(AsyncMock())
+        return cast(WorkspaceRag, built[-1])
+
+    pool = _pool(build)
+    held, release = [asyncio.Event(), asyncio.Event()], asyncio.Event()
+
+    async def hold(index: int) -> WorkspaceRag:
+        async with pool.lease("research") as runtime:
+            held[index].set()
+            await release.wait()
+            return runtime
+
+    first, second = asyncio.create_task(hold(0)), asyncio.create_task(hold(1))
+    await asyncio.gather(*(event.wait() for event in held))
+
+    await pool.retire("research")
+    old = built[0]
+    replacement = await pool.acquire("research")
+
+    old.aclose.assert_not_awaited()
+    assert replacement is built[1] and replacement is not old
+    release.set()
+    # Both holders finish on the runtime they were given, and the second to let go closes it.
+    assert await asyncio.gather(first, second) == [old, old]
+    old.aclose.assert_awaited_once()
+    built[1].aclose.assert_not_awaited()
+    await pool.aclose()
+
+
+async def test_a_head_that_moves_while_a_run_holds_the_workspace_leaves_that_run_its_runtime() -> (
+    None
+):
+    from tests.support.model_connections import StaticBindings, StaticBindingsSource, until
+
+    source = StaticBindingsSource(StaticBindings(revision="sha256:a"))
+    built: list[Any] = []
+
+    async def build(_workspace: str) -> WorkspaceRag:
+        runtime = AsyncMock()
+        runtime.embedding_space = ("voyage-multimodal-3.5", 1024)
+        built.append(runtime)
+        return cast(WorkspaceRag, runtime)
+
+    pool = WorkspacePool(build=build, bindings=source)
+    holding, release = asyncio.Event(), asyncio.Event()
+
+    async def run() -> None:
+        async with pool.lease("research"):
+            holding.set()
+            await release.wait()
+
+    holder = asyncio.create_task(run())
+    await holding.wait()
+    source.publish(
+        StaticBindings(revision="sha256:b").with_uses(
+            embedding=EmbeddingSettings(model="voyage-multimodal-3.5", dim=512)
+        )
+    )
+    await pool.head_changed()
+    await until(lambda: pool._stale_sweep is None)
+
+    built[0].aclose.assert_not_awaited()
+    assert await pool.acquire("research") is built[1]
+    release.set()
+    await holder
+    built[0].aclose.assert_awaited_once()
+    await pool.aclose()
+
+
+async def test_closing_the_pool_closes_a_retired_runtime_that_is_still_held() -> None:
+    runtime = AsyncMock()
+
+    async def build(_workspace: str) -> WorkspaceRag:
+        return cast(WorkspaceRag, runtime)
+
+    pool = _pool(build)
+    holding = asyncio.Event()
+
+    async def run() -> None:
+        async with pool.lease("research"):
+            holding.set()
+            await asyncio.Event().wait()
+
+    holder = asyncio.create_task(run())
+    await holding.wait()
+    await pool.retire("research")
+    await pool.aclose()
+
+    runtime.aclose.assert_awaited_once()
+    holder.cancel()
+    await asyncio.gather(holder, return_exceptions=True)
+    runtime.aclose.assert_awaited_once()

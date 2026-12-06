@@ -24,14 +24,14 @@ from playwright.async_api import Browser, Playwright, async_playwright
 from dlightrag.adapters.agent_browser.driver import connection_closed
 from dlightrag.adapters.agent_browser.leased_browser import PlaywrightLeasedBrowser
 from dlightrag.adapters.agent_browser.live import PlaywrightLivePage
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     BrowserHolder,
     BrowserLeases,
     LeasedBrowser,
     browser_failure,
 )
-from dlightrag.engine.answer.agent_browser.live import (
+from dlightrag.engine.agent.run.agent_browser.live import (
     LiveControl,
 )
 

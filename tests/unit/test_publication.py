@@ -19,18 +19,17 @@ import pypdfium2 as pdfium
 import pytest
 from PIL import Image
 
-from dlightrag.engine.agent.tools.contracts import DeclaredSource
-from dlightrag.engine.answer.publication import (
+from dlightrag.agent_modules.artifacts.publication import (
     ArtifactAttachment,
     ArtifactValidationError,
-    PublicationLimits,
     artifact_link,
-    artifact_resource_id,
     is_empty_answer,
     prepare_artifact_attachment,
     validate_publication,
 )
-from dlightrag.engine.answer.results import answer_parts_from_markdown
+from dlightrag.application.answer.results import answer_parts_from_markdown
+from dlightrag.engine.agent.run.published_artifacts import PublicationLimits, artifact_resource_id
+from dlightrag.engine.sources import DeclaredSource
 from tests.support.office import minimal_docx
 
 
@@ -268,7 +267,7 @@ def test_malformed_text_artifact_is_rejected_as_media_mismatch(
 def test_pdf_validation_holds_the_process_pdfium_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from dlightrag.engine.answer.resources import visual
+    from dlightrag.engine.agent.run.resources import visual
 
     class RecordingLock:
         def __init__(self) -> None:
@@ -299,7 +298,7 @@ def test_pdf_validation_holds_the_process_pdfium_lock(
 
 
 async def test_artifact_checks_queue_on_their_own_bounded_pool() -> None:
-    from dlightrag.engine.answer import publication
+    from dlightrag.agent_modules.artifacts import publication
 
     guard = threading.Lock()
     release = threading.Event()

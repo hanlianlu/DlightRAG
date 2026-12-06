@@ -110,14 +110,14 @@ test('each solid thumb is its outline plus a hole, and the four stay distinct', 
     const [outlinePath] = paths(ICON_REGISTRY[outline]);
     const [filledPath] = paths(filled);
     // The solid is one shape, so the hole is the hole of that `d` rather than a second path drawn behind
-    // it. It keeps the outline exactly and closes one subpath more, which is the cuff as a hole a reader
-    // sees at the 16 CSS pixels the answer row uses, not a divider stroked over the body just filled.
+    // it. It keeps the outline exactly and closes two subpaths: the outer silhouette (lucide 1.88+ omits
+    // the trailing Z on the stroked outline) and the cuff as a hole a reader sees at 16 CSS pixels.
     assert.equal(paths(filled).length, 1, `${filledName} must be drawn by one path`);
     assert.ok(filledPath.startsWith(outlinePath), `${filledName} must keep the ${outline} shape`);
     assert.equal(
       closedSubpaths(filledPath),
-      closedSubpaths(outlinePath) + 1,
-      `${filledName} must close exactly one more subpath than ${outline}`,
+      2,
+      `${filledName} must close its outer silhouette and one cuff hole`,
     );
     assert.equal(
       filled.nodes[0][1]['fill-rule'],

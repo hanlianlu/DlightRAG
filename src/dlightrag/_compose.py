@@ -4,13 +4,18 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+
+from lightrag.exceptions import VectorSpaceMismatchError
 
 from dlightrag.application.application import Application, _ApplicationComponents
 from dlightrag.application.config.loading import get_config
 from dlightrag.application.config.sections import DlightragConfig
+from dlightrag.application.errors import CorpusEmbeddingMismatchError
+from dlightrag.application.health import ApplicationHealth
 from dlightrag.application.opaque_cursor import CursorSecretBox
 from dlightrag.application.skills import (
     SkillProtection,
@@ -18,12 +23,9 @@ from dlightrag.application.skills import (
     skill_roots,
     skills_bundle_factory,
 )
-from dlightrag.engine.agent.environment.confinement import ConfinementPolicy
-from dlightrag.engine.agent.environment.execution import (
-    confinement_state,
-)
-from dlightrag.engine.agent.environment.toolchain import SearchToolchain
-from dlightrag.engine.ai.embedding import MultimodalEmbedder
+from dlightrag.engine.agent.environment.execution import execution_offered
+from dlightrag.engine.agent.environment.layers import DeclaredLayer, DeclaredLayers
+from dlightrag.engine.ai.bindings import BindingsSource, ConnectionRevokedError
 from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.telemetry import SPAN_TYPES, Telemetry
 from dlightrag.engine.runtime.agentspace import SessionNotesLimits
@@ -31,13 +33,16 @@ from dlightrag.engine.runtime.agentspace import SessionNotesLimits
 if TYPE_CHECKING:
     from dlightrag_memory.postgres import PostgresMemoryStore
 
+    from dlightrag.adapters.opensandbox import OpenSandboxProvider, OpenSandboxSettings
     from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
     from dlightrag.application.memory.service import MemoryService
     from dlightrag.application.memory.session_pass import SessionMemoryPassRunner
+    from dlightrag.application.process_parts import ProcessPart
     from dlightrag.application.runs import RunService
-    from dlightrag.engine.answer.agent_browser.mailbox import (
+    from dlightrag.engine.agent.run.agent_browser.mailbox import (
         AgentMailbox,
     )
+    from dlightrag.engine.rag.workspace.workspace_rag import WorkspaceRag
 
 logger = logging.getLogger(__name__)
 
@@ -47,15 +52,6 @@ def _operational_pool_factory() -> Any:
     from dlightrag.adapters.postgres.core._pool import pg_pool
 
     return pg_pool.get
-
-
-def _memory_embedder(
-    config: DlightragConfig, *, scheduler: ModelScheduler, telemetry: Telemetry
-) -> MultimodalEmbedder:
-    """Build the Memory dense leg from DlightRAG's embedding endpoint."""
-    from dlightrag.engine.ai.embedding import create_embedding_model
-
-    return create_embedding_model(config.models.embedding, scheduler=scheduler, telemetry=telemetry)
 
 
 class _GoalRoundCanceller:
@@ -74,12 +70,45 @@ class _GoalRoundCanceller:
 
 def _actionable_error(exc: Exception) -> str:
     """Return fixed operator guidance without reflecting endpoints or secrets."""
+    if isinstance(exc, VectorSpaceMismatchError):
+        return (
+            "The embedding differs from what this corpus holds; "
+            "rebuild it with dlightrag-rebuild-vdb."
+        )
     text = str(exc).lower()
     if "authentication" in text or "password" in text or "denied" in text:
         return "Dependency authentication failed; check deployment credentials."
     if "connection" in text or "timeout" in text or "timed out" in text:
         return "A configured dependency is unreachable; check deployment endpoints."
     return f"Dependency initialization failed ({type(exc).__name__})."
+
+
+def _workspace_build_failure(
+    exc: Exception, *, workspace_id: str, health: ApplicationHealth
+) -> RuntimeError:
+    """The error a failed workspace build raises. Where LightRAG refused the workspace because the
+    embedding is not the one its vectors were made with, health names that state too: the
+    publication's embedding guard is the front door, and this is the backstop behind it."""
+    if isinstance(exc, VectorSpaceMismatchError):
+        health.mark_embedding_mismatch(workspace_id)
+        return CorpusEmbeddingMismatchError(_actionable_error(exc))
+    return RuntimeError(_actionable_error(exc))
+
+
+async def _built_workspace(
+    build: Awaitable[WorkspaceRag], *, workspace_id: str, health: ApplicationHealth
+) -> WorkspaceRag:
+    """Await a workspace build, and name its failure for the operator. What a caller maps to an
+    outcome of its own passes as it is: a schema error, and a revoked Connection, which a Run
+    that needs the workspace ends as ``model_connection_revoked``."""
+    from dlightrag.engine.rag.workspace.ports import CorpusSchemaError
+
+    try:
+        return await build
+    except CorpusSchemaError, ConnectionRevokedError:
+        raise
+    except Exception as exc:
+        raise _workspace_build_failure(exc, workspace_id=workspace_id, health=health) from exc
 
 
 def _package_release() -> str:
@@ -146,21 +175,99 @@ async def _close_process() -> None:
         shutdown_telemetry()
 
 
-def agent_confinement_policy(config: DlightragConfig) -> ConfinementPolicy:
+def agent_layers(
+    config: DlightragConfig, process_layers: Sequence[DeclaredLayer]
+) -> DeclaredLayers:
     """Return what an Agent's processes may see beyond their own workspace.
 
     The corpus working directory and the project tree are the two trees an Agent may
     never see (ADR 0024), refused here rather than configured so a deployment cannot
     trade the property away. Declared layers belong to the capabilities that need
-    them and arrive as those capabilities land.
+    them: a process part declares its own, each becoming a read-only mount of the Run's
+    sandbox (ADR 0122). One outside the forbidden trees is mounted, one inside them
+    fails here at startup (ADR 0090).
     """
-    policy = ConfinementPolicy(
+    layers = DeclaredLayers(
         forbidden=(config.working_dir_path, Path.cwd()),
+        declared=tuple(process_layers),
         per_owner=lambda owner_id: skill_read_layers(config, owner_id=owner_id),
     )
     for path, capability in skill_roots(config):
-        policy.refuse(path, capability)
-    return policy
+        layers.refuse(path, capability)
+    return layers
+
+
+def sandbox_settings(config: DlightragConfig, layers: DeclaredLayers) -> OpenSandboxSettings:
+    """Project the sandbox configuration, and check every tree a sandbox mounts has a source.
+
+    Each layer is mounted at the path the application sees, from the volume (or the host
+    directory) that provides it, so a layer no source covers fails the process here rather than the
+    first Run that spawns a process.
+    """
+    from dlightrag.adapters.opensandbox import (
+        HostSource,
+        OpenSandboxSettings,
+        VolumeSource,
+        require_mountable,
+    )
+    from dlightrag.application.settings.projections import agent_skills_root, owner_skills_root
+    from dlightrag.engine.agent.run.agentspace import resolve_agentspace_root
+
+    agent = config.answer.agent
+    sandbox, storage = agent.sandbox, agent.sandbox.storage
+    workspaces = resolve_agentspace_root(
+        execution_environment=agent.execution_environment, workspace_root=agent.workspace_root
+    )
+    if workspaces is None:
+        raise ValueError("a sandbox needs an Agent Workspace root")
+    volumes = [
+        VolumeSource(storage.agentspaces_volume, workspaces),
+        VolumeSource(storage.owner_skills_volume, owner_skills_root(config)),
+        *(VolumeSource(layer.volume, layer.path) for layer in layers.declared if layer.volume),
+    ]
+    global_skills = agent_skills_root(config)
+    hosts: list[HostSource] = []
+    unmounted: set[Path] = set()
+    if storage.backend == "volume":
+        if storage.global_skills_host_path is not None:
+            hosts.append(HostSource(global_skills, Path(storage.global_skills_host_path)))
+        else:
+            unmounted.add(global_skills.resolve())
+            logger.warning(
+                "answer.agent.sandbox.storage.global_skills_host_path is unset: the operator-global "
+                "Skills are not mounted into a sandbox"
+            )
+    settings = OpenSandboxSettings(
+        url=sandbox.url,
+        api_key=sandbox.api_key,
+        image=sandbox.image,
+        runtime=sandbox.runtime,
+        secure_runtime=sandbox.secure_runtime,
+        backend=storage.backend,
+        volumes=tuple(volumes),
+        hosts=tuple(hosts),
+        egress_allow=sandbox.egress_allow,
+        unmounted=frozenset(unmounted),
+        cpu=sandbox.cpu,
+        memory=sandbox.memory,
+        ttl_seconds=sandbox.ttl_seconds,
+    )
+    for tree in (
+        workspaces,
+        owner_skills_root(config),
+        *(layer.resolved() for layer in layers.declared),
+    ):
+        require_mountable(tree, settings)
+    return settings
+
+
+def _agent_sandbox(config: DlightragConfig, layers: DeclaredLayers) -> OpenSandboxProvider | None:
+    """The deployment's sandbox service client, or none where execution is disabled."""
+    if config.answer.agent.execution_environment == "disabled":
+        return None
+    from dlightrag.adapters.opensandbox import OpenSandboxProvider
+
+    return OpenSandboxProvider(sandbox_settings(config, layers))
 
 
 def _agent_mailbox(config: DlightragConfig) -> AgentMailbox | None:
@@ -188,12 +295,14 @@ def _session_memory_passes(
     run_store: PGRunStore,
     memory_store: PostgresMemoryStore,
     memory: MemoryService,
+    bindings: BindingsSource,
     scheduler: ModelScheduler,
     telemetry: Telemetry,
 ) -> SessionMemoryPassRunner | None:
     """The Session Memory Pass runner (ADR 0045), or None when the deployment turns it off.
 
-    The pass calls the `query` role's model at `memory_consolidation.reasoning`.
+    The pass calls the `query` role's model at `memory_consolidation.reasoning`, as the Model
+    Bindings head has it when each call is made (ADR 0127).
     """
     settings = config.answer.agent.memory_consolidation
     if not settings.enabled:
@@ -207,8 +316,7 @@ def _session_memory_passes(
         SessionMemoryPassRunner,
         SessionPassSettings,
     )
-    from dlightrag.application.settings.projections import model_settings_for_role
-    from dlightrag.engine.ai.completion import CompletionModel
+    from dlightrag.engine.ai.head_model import HeadCompletion
 
     session_pass = SessionMemoryPass(
         memory=Memory(memory_store),
@@ -216,12 +324,12 @@ def _session_memory_passes(
         gate=memory,
         # The pass sets its own reasoning level, not the query role's, which serve other work;
         # the model profile still clamps a level it does not support at call time.
-        model=CompletionModel(
-            model_settings_for_role(config, "query").model_copy(
-                update={"reasoning": settings.reasoning}
-            ),
+        model=HeadCompletion(
+            bindings,
+            "query",
             scheduler=scheduler,
             telemetry=telemetry,
+            reasoning=settings.reasoning,
         ),
         settings=SessionPassSettings(
             max_batch_tokens=settings.max_batch_tokens,
@@ -240,6 +348,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
 
     from dlightrag.adapters.mcp.oauth import PersonalOAuthClient
     from dlightrag.adapters.mcp.personal_http import PersonalMcpClient
+    from dlightrag.adapters.opensandbox import SandboxSweeper, run_holds_sandbox
     from dlightrag.adapters.postgres.answer.agent_accounts import (
         PGAgentAccountSettingsStore,
         PGAgentAccountStore,
@@ -252,22 +361,58 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         build_pg_corpus_backend,
     )
     from dlightrag.adapters.postgres.corpus.file_panel import PGFilePanelStore
+    from dlightrag.adapters.postgres.corpus.lightrag_environment import lightrag_backend_env
     from dlightrag.adapters.postgres.corpus.pg_metadata_index import PGMetadataIndex
     from dlightrag.adapters.postgres.corpus.pg_metadata_search import PGMetadataSearchStore
     from dlightrag.adapters.postgres.corpus.workspaces import PGWorkspaceRegistry
     from dlightrag.adapters.postgres.corpus_mutations import build_corpus_mutations
+    from dlightrag.adapters.postgres.held_embeddings import PGHeldEmbeddings
+    from dlightrag.adapters.postgres.model_bindings import PGModelBindingsStore
     from dlightrag.adapters.postgres.model_catalogue import PGModelCatalogueStore
+    from dlightrag.adapters.postgres.model_connections import PGModelConnectionsStore
+    from dlightrag.adapters.postgres.notices import PGNoticeStore
+    from dlightrag.adapters.postgres.notices_push import (
+        PGPushKeyStore,
+        PGPushSubscriptionStore,
+    )
     from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore
     from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
     from dlightrag.adapters.postgres.runtime.schedules import PGScheduleStore
+    from dlightrag.adapters.postgres.vector_rebuild_lock import WriterLock, lock_connection
     from dlightrag.adapters.postgres.web.web_conversations import PGWebConversationStore
+    from dlightrag.adapters.web_push import PyWebPushKeyGenerator, PyWebPushTransport
+    from dlightrag.agent_modules.agent_browser.module import BrowserModule
+    from dlightrag.agent_modules.artifacts.module import ArtifactsModule
+    from dlightrag.agent_modules.child_sessions.module import ChildSessionsModule
+    from dlightrag.agent_modules.connections.module import ConnectionsModule
+    from dlightrag.agent_modules.corpus.module import CorpusModule
+    from dlightrag.agent_modules.environment.module import EnvironmentModule
+    from dlightrag.agent_modules.goals.goal_service import GoalService
+    from dlightrag.agent_modules.goals.module import GoalsModule
+    from dlightrag.agent_modules.profile_memory.module import ProfileMemoryModule
+    from dlightrag.agent_modules.resources.module import ResourcesModule
+    from dlightrag.agent_modules.schedules.module import SchedulesModule
+    from dlightrag.agent_modules.skills.module import SkillsModule
+    from dlightrag.agent_modules.web_search.module import WebSearchModule
     from dlightrag.application.access.control import (
         access_control_from_settings,
     )
-    from dlightrag.application.agent_accounts import AgentAccountMaintenance, AgentAccounts
-    from dlightrag.application.answer.goal_rounds import GoalRoundDriver
-    from dlightrag.application.answer.queued_turns import QueuedTurnDriver
-    from dlightrag.application.answer_runs.service import AnswerService
+    from dlightrag.application.agent_accounts import AgentAccounts
+    from dlightrag.application.answer.capabilities import (
+        AnswerCapabilityCoordinator,
+        AnswerCapabilityView,
+    )
+    from dlightrag.application.answer.continuation.goal_notices import NoticingGoalStore
+    from dlightrag.application.answer.continuation.goal_rounds import GoalRoundDriver
+    from dlightrag.application.answer.continuation.queued_turns import QueuedTurnDriver
+    from dlightrag.application.answer.execution.executor import AnswerExecutor
+    from dlightrag.application.answer.model_runtime import (
+        AnswerModelRuntime,
+        AnswerModelRuntimeSettings,
+    )
+    from dlightrag.application.answer.resources.images import MAX_QUERY_IMAGES
+    from dlightrag.application.answer.resources.resolver import AnswerResourceResolver
+    from dlightrag.application.answer.service import build_answers
     from dlightrag.application.connections.service import Connections
     from dlightrag.application.corpus_admin.mutations import (
         CorpusMutationExecutor,
@@ -275,10 +420,24 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         validate_corpus_mutation_prepared_input,
     )
     from dlightrag.application.corpus_admin.service import CorpusAdmin
-    from dlightrag.application.health import ApplicationHealth
+    from dlightrag.application.key_ring_maintenance import KeyRingMaintenance
     from dlightrag.application.live_browser.service import LiveBrowserService
+    from dlightrag.application.memory.embedder import HeadMemoryEmbedder
     from dlightrag.application.memory.service import MemoryService
     from dlightrag.application.model_catalogue.service import ModelCatalogueAdmin
+    from dlightrag.application.model_connections.apply import ModelsApplier
+    from dlightrag.application.model_connections.checks import ConnectionChecker
+    from dlightrag.application.model_connections.embedding import EmbeddingGuard
+    from dlightrag.application.model_connections.notices import ModelsNotices
+    from dlightrag.application.model_connections.publication import ModelBindingsAdmin
+    from dlightrag.application.model_connections.registry import ModelBindingsRegistry
+    from dlightrag.application.model_connections.seed import SEED_FILE, ModelSeed
+    from dlightrag.application.model_connections.service import ModelConnections
+    from dlightrag.application.notices.core_types import CORE_TYPES
+    from dlightrag.application.notices.push import PushService
+    from dlightrag.application.notices.registry import NoticeRegistry
+    from dlightrag.application.notices.service import Notices
+    from dlightrag.application.notices.upkeep import NoticeUpkeep
     from dlightrag.application.policies.service import (
         RuntimePolicies,
     )
@@ -298,62 +457,39 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         agent_browser_settings,
         answer_capability_settings,
         answer_executor_settings,
-        answer_model_runtime_settings,
         answer_resource_settings,
         corpus_admin_settings,
         live_preview_settings,
-        model_profile_for_role,
-        model_settings_for_role,
         rag_settings,
-        rerank_scoring_model_settings,
         retrieval_settings,
     )
     from dlightrag.application.web_conversations.service import WebConversationService
-    from dlightrag.engine.ai.catalog import (
-        MODEL_CATALOGUE,
-        catalogue_overlay_revision,
-        parse_catalogue_overlay,
-    )
-    from dlightrag.engine.ai.fingerprints import (
-        ModelInvocationFingerprint,
-        model_invocation_fingerprint,
-    )
-    from dlightrag.engine.ai.media import MAX_DECODE_IMAGE_PIXELS
-    from dlightrag.engine.ai.providers.base import provider_usage_buckets
-    from dlightrag.engine.ai.scheduler import ModelScheduler
-    from dlightrag.engine.ai.settings import (
-        CHAT_MODEL_SELECTORS,
-        MODEL_ROLE_NAMES,
-        ChatModelSelector,
-    )
-    from dlightrag.engine.ai.telemetry import safe_log_text
-    from dlightrag.engine.ai.vision import ModelImageCapabilities
-    from dlightrag.engine.answer.agent_browser.accounts import (
+    from dlightrag.engine.agent.run.agent_browser.accounts import (
         AgentAccountsBinding,
         has_mailbox,
     )
-    from dlightrag.engine.answer.agent_browser.contracts import (
+    from dlightrag.engine.agent.run.agent_browser.contracts import (
         AgentBrowserBinding,
     )
-    from dlightrag.engine.answer.agentspace import agentspace_reclaimer
-    from dlightrag.engine.answer.capabilities import (
-        AnswerCapabilityCoordinator,
-        AnswerCapabilityView,
-    )
-    from dlightrag.engine.answer.execution.executor import AnswerExecutor
-    from dlightrag.engine.answer.execution.resources import AnswerResourceResolver
-    from dlightrag.engine.answer.goal_service import AnswerGoalService
-    from dlightrag.engine.answer.model_runtime import AnswerModelRuntime
+    from dlightrag.engine.agent.run.agentspace import agentspace_reclaimer
+    from dlightrag.engine.agent.run.composer import check_child_sentence
+    from dlightrag.engine.ai.catalog import MODEL_CATALOGUE, catalogue_overlay_revision
+    from dlightrag.engine.ai.embedding import create_embedding_model
+    from dlightrag.engine.ai.embedding_clients import EmbeddingClients
+    from dlightrag.engine.ai.media import MAX_DECODE_IMAGE_PIXELS
+    from dlightrag.engine.ai.providers.base import provider_usage_buckets
+    from dlightrag.engine.ai.scheduler import ModelScheduler
+    from dlightrag.engine.ai.settings import MODEL_ROLE_NAMES
+    from dlightrag.engine.ai.telemetry import safe_log_text
+    from dlightrag.engine.ai.vision import ModelImageCapabilities
     from dlightrag.engine.credential_cipher import KEYRING_FILE, deployment_cipher
     from dlightrag.engine.dependencies import DependencyComponent
     from dlightrag.engine.rag.corpus.downloads import SourceDownloadService
-    from dlightrag.engine.rag.retrieval.federation import FederatedReranker
+    from dlightrag.engine.rag.lightrag.models import LightRagModels
     from dlightrag.engine.rag.retrieval.language import ProfileBM25Languages
-    from dlightrag.engine.rag.retrieval.rerank import build_rerank_func
-    from dlightrag.engine.rag.retrieval.rerank_breaker import RerankBreaker
+    from dlightrag.engine.rag.retrieval.rerank import Rerankers
     from dlightrag.engine.rag.retrieval.runtime import RetrievalPlannerRuntime
     from dlightrag.engine.rag.workspace.pool import WorkspacePool
-    from dlightrag.engine.rag.workspace.ports import CorpusSchemaError
     from dlightrag.engine.rag.workspace.workspace_rag import WorkspaceRag
     from dlightrag.engine.runtime.contracts import RunKind
     from dlightrag.engine.runtime.coordinator import (
@@ -365,32 +501,73 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
 
     # Large document scans are DlightRAG product policy, not an AI package import side effect.
     Image.MAX_IMAGE_PIXELS = MAX_DECODE_IMAGE_PIXELS
-    startup_catalogue = parse_catalogue_overlay(
-        config.models.catalogue_data(),
-        source="startup model catalogue",
-        path="models.catalogue",
-    )
     health = ApplicationHealth(readiness_probe=PGReadinessProbe())
-    health.set_agent_shell_confinement(confinement_state(config.answer.agent.execution_environment))
+    run_blob_store = PGRunBlobStore()
+    run_store = PGRunStore(
+        query_max_nonterminal_runs=config.runtime.query.max_nonterminal_runs,
+        corpus_mutation_max_nonterminal_runs=(config.runtime.corpus_mutation.max_nonterminal_runs),
+        promotion_doc_threshold=config.corpus.promotion.doc_threshold,
+        promotion_chunk_threshold=config.corpus.promotion.chunk_threshold,
+    )
+    # An administrator's settings are kept in the Run store's schema, which every process shares,
+    # and each request reads them afresh.
+    policies = RuntimePolicies(store=run_store)
+    # One key ring seals Connection credentials, Agent Account passwords and Model Connection
+    # keys alike, and one writer's upkeep re-seals them all after a rotation.
+    cipher = deployment_cipher(config.working_dir_path / KEYRING_FILE, create=not config.is_reader)
+    # What the process parts of capabilities that left the shared files do with the process.
+    process_parts: list[ProcessPart] = []
+    layers = agent_layers(config, [layer for part in process_parts for layer in part.layers])
+    sandbox = _agent_sandbox(config, layers)
+    health.set_agent_shell_confinement("disabled" if sandbox is None else sandbox.state)
     scheduler = ModelScheduler(max_concurrency=config.models.max_concurrency)
     # One process-wide handle: startup installs the provider it resolves, so the
     # components built here and the exporter that starts later are the same seam.
     telemetry = OtlpTelemetry(span_types=SPAN_TYPES, usage_buckets=provider_usage_buckets)
-    # Every workspace and the federation pass rerank through one configured endpoint, so
-    # they share one breaker: a down reranker is noticed once, not once per workspace.
-    rerank_breaker = RerankBreaker()
     corpus_backend = build_pg_corpus_backend(config)
+    model_connection_store = PGModelConnectionsStore()
+    model_bindings_store = PGModelBindingsStore()
+    # The Model Bindings registry is composed before anything that calls a model, as startup starts
+    # it before any of them (ADR 0127).
+    model_bindings_registry = ModelBindingsRegistry(
+        bindings=model_bindings_store, connections=model_connection_store, cipher=cipher
+    )
 
-    # Image capability is role-specific but cached per resolved model config,
-    # so roles that share one model share one probe.
+    async def track_model_bindings_head() -> None:
+        health.set_model_bindings_head(
+            model_bindings_registry.head_state, model_bindings_registry.head_revision
+        )
+
+    model_bindings_registry.on_head_change(track_model_bindings_head)
+
+    # Image capability is per Model Bindings revision and role, and cached per resolved model
+    # config, so roles that share one model share one probe.
     capabilities = AnswerCapabilityCoordinator(
         settings=answer_capability_settings(config),
-        profile_for_role=lambda role: model_profile_for_role(config, role),
-        model_settings_for_role=lambda role: model_settings_for_role(config, role),
-        rerank_model_settings=lambda: rerank_scoring_model_settings(config),
         image_capabilities=ModelImageCapabilities(scheduler=scheduler),
         on_answer_capability=health.set_answer_image_capability,
     )
+
+    async def track_capabilities_head() -> None:
+        capabilities.follow_head(model_bindings_registry.head())
+
+    model_bindings_registry.on_head_change(track_capabilities_head)
+
+    # The one way an embedding client is built, and the clients it leases: LightRAG's workspaces
+    # embed on the revision a Run is pinned to, and Memory on the head's.
+    embedding_clients = EmbeddingClients(
+        build=partial(create_embedding_model, scheduler=scheduler, telemetry=telemetry)
+    )
+    # Every workspace's LightRAG calls models through these dispatchers, which resolve the revision
+    # a call is pinned to; when the head moves, the workspaces built so far follow its cache
+    # identity.
+    lightrag_models = LightRagModels(
+        bindings=model_bindings_registry,
+        scheduler=scheduler,
+        telemetry=telemetry,
+        embeddings=embedding_clients,
+    )
+    model_bindings_registry.on_head_change(lightrag_models.head_changed)
 
     def workspace_config(workspace_id: str) -> DlightragConfig:
         deployment = config.deployment.model_copy(update={"workspace": workspace_id})
@@ -401,19 +578,22 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         settings = rag_settings(resolved)
         backend = build_pg_corpus_backend(resolved)
         try:
-            runtime = await WorkspaceRag.acreate(
+            runtime = await _built_workspace(
+                WorkspaceRag.acreate(
+                    workspace_id=workspace_id,
+                    settings=settings,
+                    backend=backend,
+                    models=lightrag_models,
+                    telemetry=telemetry,
+                ),
                 workspace_id=workspace_id,
-                settings=settings,
-                backend=backend,
-                scheduler=scheduler,
-                telemetry=telemetry,
-                rerank_supports_vision=capabilities.rerank_supports_vision,
-                rerank_breaker=rerank_breaker,
+                health=health,
             )
-        except CorpusSchemaError:
+        except CorpusEmbeddingMismatchError:
+            await models_notices.embedding_mismatch(workspace_id)
             raise
-        except Exception as exc:
-            raise RuntimeError(_actionable_error(exc)) from exc
+        health.clear_embedding_mismatch(workspace_id)
+        await models_notices.embedding_cleared(workspace_id)
         logger.info("Created WorkspaceRag for workspace '%s'", safe_log_text(workspace_id))
         return runtime
 
@@ -434,7 +614,10 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         build=build_workspace,
         on_workspace_unavailable=workspace_unavailable,
         on_workspace_available=workspace_available,
+        on_workspace_evicted=health.clear_embedding_mismatch,
+        bindings=model_bindings_registry,
     )
+    model_bindings_registry.on_head_change(pool.head_changed)
     cursor_secrets = CursorSecretBox(
         (
             f"{config.storage.postgres.host}\0"
@@ -445,7 +628,14 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
 
     source_download_settings = rag_settings(config)
     corpora = CorpusAdmin(
-        settings=corpus_admin_settings(config),
+        settings=corpus_admin_settings(
+            config,
+            default_embedding_model=lambda: (
+                head.embedding_options().model
+                if (head := model_bindings_registry.head()) is not None
+                else ""
+            ),
+        ),
         pool=pool,
         maintenance=corpus_backend.maintenance,
         file_panel=PGFilePanelStore(),
@@ -465,23 +655,52 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     access_control = access_control_from_settings(
         access_settings(config), creators=PGWorkspaceRegistry()
     )
+    # What needs a person (ADR 0131). A reader is corpus-read-only, not process-read-only: it runs
+    # Answers, Schedules and Connections and writes their state, so its producers raise too. The
+    # head of the Model Bindings moves in every process and a writer tells of it; the upkeep that
+    # reconciles and sweeps is a writer's alone.
+    notice_registry = NoticeRegistry((*CORE_TYPES,))
+    notices = Notices(
+        store=PGNoticeStore(),
+        registry=notice_registry,
+        access=access_control,
+        settings=policies.notices,
+    )
+    push_key_store = PGPushKeyStore()
+    push_subscription_store = PGPushSubscriptionStore()
+    push = PushService(
+        keys=push_key_store,
+        subscriptions=push_subscription_store,
+        registry=notice_registry,
+        access=access_control,
+        settings=policies.notices,
+        cipher=cipher,
+        transport=PyWebPushTransport(allowed_hosts=config.notices.push.endpoint_hosts),
+        key_generator=PyWebPushKeyGenerator(),
+        allowed_hosts=config.notices.push.endpoint_hosts,
+    )
+    models_notices = ModelsNotices(health=health, notices=notices)
+    if not config.is_reader:
+        model_bindings_registry.on_head_change(models_notices.head_changed)
 
     model_catalogue = ModelCatalogueAdmin(
         store=PGModelCatalogueStore(initial_revision=catalogue_overlay_revision(())),
-        configured_models=lambda: tuple(
-            config.models.chat.resolve(role) for role in MODEL_ROLE_NAMES
+        configured_models=lambda: (
+            tuple(head.options(role) for role in MODEL_ROLE_NAMES)
+            if (head := model_bindings_registry.head()) is not None
+            else ()
         ),
         on_publish=lambda _snapshot: capabilities.invalidate_model_catalogue(),
         read_only=config.is_reader,
     )
 
     models = AnswerModelRuntime(
-        settings=answer_model_runtime_settings(config),
+        settings=AnswerModelRuntimeSettings(query_image_limit=MAX_QUERY_IMAGES),
         scheduler=scheduler,
         telemetry=telemetry,
         answer_image_policy=capabilities.answer_image_policy,
         vlm_image_policy=capabilities.vlm_image_policy,
-        vlm_profile=lambda: capabilities.model_profile("vlm"),
+        vlm_profile=lambda bindings: capabilities.model_profile(bindings, "vlm"),
     )
     resources = AnswerResourceResolver(
         settings=answer_resource_settings(config),
@@ -493,38 +712,19 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     async def schema_lookup(workspaces: Sequence[str]) -> dict[str, Any]:
         return await schema_index.get_field_schema(workspaces=tuple(workspaces))
 
-    def federated_reranker_factory() -> FederatedReranker | None:
-        """Build the shared federation reranker lazily, on first flagged request.
-
-        Deferred past startup so the capabilities vision probe has settled;
-        built from the same product reranker settings the workspaces use.
-        """
-        resolved_rerank = rag_settings(config).rerank
-        return build_rerank_func(
-            resolved_rerank,
-            scoring_settings=rerank_scoring_model_settings(config),
-            scheduler=scheduler,
-            supports_vision=capabilities.rerank_supports_vision,
-            telemetry=telemetry,
-            breaker=rerank_breaker,
-        )
-
-    model_selectors: dict[str, ChatModelSelector] = {name: name for name in CHAT_MODEL_SELECTORS}
-
-    def fingerprint_for_role(role: str) -> ModelInvocationFingerprint:
-        """The invocation fingerprint a pinned role resolves to; unknown roles refuse."""
-        selector = model_selectors.get(role)
-        if selector is None:
-            raise ValueError(f"unknown pinned model role: {role}")
-        return model_invocation_fingerprint(model_settings_for_role(config, selector))
+    # Every Retrieval, in a workspace or across several, reranks through the reranker of the
+    # revision it runs on, and the callers of one endpoint share its breaker: a down reranker is
+    # noticed once, not once per workspace.
+    rerankers = Rerankers(
+        scheduler=scheduler, telemetry=telemetry, supports_vision=capabilities.rerank_vision
+    )
 
     run_retention_seconds = config.runtime.run_retention_days * 24 * 3600
 
     retrieval = RetrievalService(
         pool=pool,
         planners=RetrievalPlannerRuntime(
-            model_settings=model_settings_for_role(config, "extract"),
-            default_profile=lambda: capabilities.model_profile("extract"),
+            default_profile=lambda bindings: capabilities.model_profile(bindings, "extract"),
             scheduler=scheduler,
             telemetry=telemetry,
         ),
@@ -533,31 +733,39 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         projector=project_answer_retrieval,
         settings=retrieval_settings(config),
         telemetry=telemetry,
-        model_profile_for_role=lambda role: capabilities.model_profile(role),
-        model_invocation_fingerprint_for_role=fingerprint_for_role,
-        federated_reranker_factory=federated_reranker_factory,
+        bindings=model_bindings_registry,
+        model_profile_for_role=capabilities.model_profile,
+        rerankers=rerankers,
     )
 
-    run_blob_store = PGRunBlobStore()
-    run_store = PGRunStore(
-        query_max_nonterminal_runs=config.runtime.query.max_nonterminal_runs,
-        corpus_mutation_max_nonterminal_runs=(config.runtime.corpus_mutation.max_nonterminal_runs),
-        promotion_doc_threshold=config.corpus.promotion.doc_threshold,
-        promotion_chunk_threshold=config.corpus.promotion.chunk_threshold,
+    # A sandbox whose Run no longer holds a live lease at its epoch is killed here, whichever
+    # process opened it; a reader process only serves, so a writer does the sweeping.
+    sandbox_sweeper = (
+        None
+        if sandbox is None or config.is_reader
+        else SandboxSweeper(sandbox, run_holds_sandbox(run_store))
     )
-    # An administrator's settings are kept in the Run store's schema, which every process shares,
-    # and each request reads them afresh.
-    policies = RuntimePolicies(store=run_store)
     # An owner's Conversation Contribution lives in the same schema, one row per owner who chose.
     privacy = Privacy(store=run_store)
-    memory_embedder = _memory_embedder(config, scheduler=scheduler, telemetry=telemetry)
+    # Memory's dense leg is whatever embedding the Model Bindings head names, read at each call.
     memory_store = PostgresMemoryStore(
         pool_factory=_operational_pool_factory(),
-        embedder=memory_embedder,
+        embedder=HeadMemoryEmbedder(model_bindings_registry, clients=embedding_clients),
         languages=ProfileBM25Languages(config.corpus.retrieval.bm25_profiles),
     )
     memory_settings = PGMemorySettingsStore()
-    goal_service = AnswerGoalService(store=PGAnswerGoalStore())
+    # A goal's write tells its owner when it leaves the goal blocked, so the one store every
+    # writer of goals goes through is the one that observes them.
+    web_store = PGWebConversationStore(run_store=run_store)
+
+    goal_store = PGAnswerGoalStore()
+    noticing_goal_store = NoticingGoalStore(
+        goal_store,
+        blocked=goal_store,
+        notices=notices,
+        conversation_of=web_store.conversation_for_session,
+    )
+    goal_service = GoalService(store=noticing_goal_store)
     # Every process holds the Agent's way to the owner's Schedules, because any process may claim a
     # Run that was accepted with its tools; ``deployment.schedules`` only says which look for due ones.
     # The Agent acts as the caller of the owner's latest human turn, which acceptance keeps; the
@@ -575,22 +783,45 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         # carry no authorization state and expire on credential rotation.
         memory_list_cursor_secret=cursor_secrets.derive("dlightrag-memory-list-cursor"),
     )
-    agent_config = config.answer.agent
-    search_toolchain = SearchToolchain(
-        fd=agent_config.fd_path,
-        ripgrep=agent_config.ripgrep_path,
-        cache_root=(
-            Path(agent_config.search_tool_cache_root)
-            if agent_config.search_tool_cache_root is not None
-            else None
-        ),
-        auto_install=agent_config.search_tool_auto_install,
+    connection_checker = ConnectionChecker(scheduler=scheduler)
+    model_connections = ModelConnections(
+        store=model_connection_store,
+        cipher=cipher,
+        endpoint_policy=config.models.endpoint_policy,
+        checker=connection_checker,
+        head_uses=model_bindings_registry.uses_of,
+        read_only=config.is_reader,
     )
-    # One key ring seals Connection credentials and Agent Account passwords alike.
-    cipher = deployment_cipher(config.working_dir_path / KEYRING_FILE, create=not config.is_reader)
+    model_bindings = ModelBindingsAdmin(
+        store=model_bindings_store,
+        registry=model_bindings_registry,
+        connections=model_connections,
+        checker=connection_checker,
+        catalogue=MODEL_CATALOGUE,
+        embedding_guard=EmbeddingGuard(
+            PGHeldEmbeddings(
+                lightrag_environment=lightrag_backend_env(config),
+                kv_storage=config.storage.lightrag.kv_storage,
+                vector_storage=config.storage.lightrag.vector_storage,
+            )
+        ),
+        browser_enabled=lambda: config.answer.agent.browser.enabled,
+        read_only=config.is_reader,
+    )
+    model_applier = ModelsApplier(
+        connections=model_connections, registry=model_bindings_registry, bindings=model_bindings
+    )
+    model_seed = ModelSeed(
+        path=config.working_dir_path / SEED_FILE,
+        store=model_bindings_store,
+        registry=model_bindings_registry,
+        applier=model_applier,
+        read_only=config.is_reader,
+    )
     personal_mcp = PersonalMcpClient()
+    connections_store = PGConnectionsStore()
     connections = Connections(
-        store=PGConnectionsStore(),
+        store=connections_store,
         mcp=personal_mcp,
         # The same bounded transport serves on-demand resource reads; it is a separate
         # port so a deployment without it advertises no resource tools.
@@ -598,6 +829,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         oauth=PersonalOAuthClient(),
         policy=config.answer.agent.connections,
         cipher=cipher,
+        notices=notices,
     )
 
     agent_account_store = PGAgentAccountStore()
@@ -669,10 +901,43 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     # whether a passage is a protected Skill document's own text (ADR 0061).
     skill_protection = SkillProtection(skills_factory)
 
+    # The capabilities a Run may hold, in the order of the tools they give it. Each says at the
+    # door whether the Run holds it, and what to pin of it.
+    agent_environment = execution_offered(config.answer.agent.execution_environment)
+    modules = (
+        CorpusModule(),
+        WebSearchModule(),
+        ResourcesModule(),
+        BrowserModule(
+            available=agent_browser is not None,
+            mailbox=has_mailbox(accounts),
+            may_register=agent_accounts.may_register,
+        ),
+        ConnectionsModule(
+            connections.bind_research,
+            restore_tools=connections.restore_research,
+            resources=connections,
+        ),
+        EnvironmentModule(available=agent_environment, egress=policies.sandbox_egress),
+        ArtifactsModule(available=agent_environment),
+        ChildSessionsModule(),
+        ProfileMemoryModule(
+            memory_store,
+            capability_current=memory.capability_current,
+            capability=memory.execution_capability,
+        ),
+        GoalsModule(goal_service),
+        SchedulesModule(agent_schedules, keep_caller=owner_callers.remember),
+        SkillsModule(skills_factory),
+    )
+
+    # The Child sentence is worded by the registry's order: a Module placed where it cannot parse
+    # stops the process here, not at the first Run that spawns a Child.
+    check_child_sentence(modules)
+
     answer_executor = AnswerExecutor(
         store=run_store,
         blob_store=run_blob_store,
-        pool=pool,
         warm=retrieval.warm,
         retrieve=retrieval.retrieve_result,
         planning=retrieval,
@@ -681,23 +946,19 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         resources=resources,
         settings=answer_executor_settings(config),
         telemetry=telemetry,
-        model_invocation_fingerprint_for_role=fingerprint_for_role,
+        bindings=model_bindings_registry,
         execution_environment=config.answer.agent.execution_environment,
-        shell_confinement=agent_confinement_policy(config),
+        agent_layers=layers,
+        sandbox=sandbox,
         workspace_root=config.answer.agent.workspace_root,
         session_notes_limits=SessionNotesLimits(
             max_count=config.answer.agent.session_notes.max_count,
             max_bytes=config.answer.agent.session_notes.max_bytes,
         ),
-        search_toolchain=search_toolchain,
         working_dir=config.deployment.working_dir,
         memory_store=memory_store,
         goal_service=goal_service,
-        schedule_service=agent_schedules,
-        memory_recall_enabled=memory.recall_enabled,
-        memory_capability_current=memory.capability_current,
-        connection_tool_resolver=connections.restore_research,
-        connection_resource_operations=connections,
+        modules=modules,
         skills_bundle_factory=skills_factory,
         # Lazy, so the index is built by the first reader projection (a conversation page, an
         # answer stream or a publication) rather than on every process start; the value
@@ -714,7 +975,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         operation=retrieval,
         telemetry=telemetry,
         timeout_seconds=config.corpus.retrieval.timeout,
-        model_invocation_fingerprint_for_role=fingerprint_for_role,
+        bindings=model_bindings_registry,
         on_dependency_unavailable=health.mark_component_degraded,
         on_dependency_recovered=health.mark_component_healthy,
     )
@@ -736,6 +997,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
             store=run_store,
             corpus_root=config.corpus_dir_path,
             workspace_exists=corpora.workspace_exists,
+            bindings=model_bindings_registry,
             on_dependency_unavailable=health.mark_component_degraded,
             on_dependency_recovered=health.mark_component_healthy,
         )
@@ -774,6 +1036,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         run_store=run_store,
         memory_store=memory_store,
         memory=memory,
+        bindings=model_bindings_registry,
         scheduler=scheduler,
         telemetry=telemetry,
     )
@@ -793,6 +1056,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         store=run_store,
         workspace_exists=corpora.workspace_exists,
         coordinator=coordinator,
+        bindings=model_bindings_registry,
     )
     cancelled_observers: list[Any] = [corpus_mutations.discard_cancelled_run]
 
@@ -814,7 +1078,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         on_cancel=_cancel_local,
     )
 
-    answers = AnswerService(
+    answers = build_answers(
         store=run_store,
         blob_store=run_blob_store,
         coordinator=coordinator,
@@ -823,13 +1087,9 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         capability_view=AnswerCapabilityView(capabilities),
         models=models,
         resources=resources,
-        model_invocation_fingerprint_for_role=fingerprint_for_role,
-        research_tool_declarations=answer_executor.research_tool_declarations,
-        memory_capability=memory.execution_capability,
-        record_caller=owner_callers.remember,
-        agent_may_register=agent_accounts.may_register,
+        bindings=model_bindings_registry,
         policies=policies,
-        bind_research=connections.bind_research,
+        modules=modules,
         # Stable across workers sharing the operational database. Cursors
         # carry no authorization state and expire on credential rotation.
         child_roster_cursor_secret=cursor_secrets.derive("dlightrag-child-roster-cursor"),
@@ -839,14 +1099,13 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     )
     # The live preview exists wherever the Web surface does; without an Agent Browser it
     # answers `not_configured` and still serves the screenshots a Run stored earlier.
-    live_browser = LiveBrowserService(sessions=live_sessions, runs=answers)
-    web_store = PGWebConversationStore(run_store=run_store)
+    live_browser = LiveBrowserService(sessions=live_sessions, runs=answers.artifacts)
     # The driver and the Web conversations need each other: a round becomes a conversation
     # turn, and a human resume asks the driver to start its round. The driver is created first
     # and receives the conversations through its binding, so neither constructor closes a cycle.
     goal_rounds = GoalRoundDriver(
         goals=goal_service,
-        answers=answers,
+        answers=answers.runs,
         runs=runs,
     )
     web_conversations = WebConversationService(
@@ -885,27 +1144,60 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         goals=goal_service,
         access=access_control,
         settings=config.schedules,
+        notices=notices,
     )
     coordinator.observe_settled(schedule_firer.run_settled)
     schedules = ScheduleService(
-        store=schedule_store, firer=schedule_firer, settings=config.schedules
+        store=schedule_store,
+        firer=schedule_firer,
+        settings=config.schedules,
+        notices=notices,
     )
     agent_schedules.bind(schedules)
-    MODEL_CATALOGUE.replace_startup(startup_catalogue)
-
+    notice_upkeep = NoticeUpkeep(
+        notices=notices,
+        producers={
+            "Schedule": schedules.reconcile_notices,
+            "goal": noticing_goal_store.reconcile_notices,
+            "Connection": connections.reconcile_notices,
+            "Model Bindings": models_notices.reconcile,
+        },
+        push=push,
+    )
     return _ApplicationComponents(
         connections=connections,
         agent_accounts=agent_accounts,
-        # A writer re-seals Agent Account envelopes whatever its browser configuration, since
-        # envelopes sealed earlier must still follow a rotation; a reader writes nothing.
-        agent_account_maintenance=None
+        # A writer re-seals every sealed envelope, Agent Accounts' whatever its browser
+        # configuration, since envelopes sealed earlier must still follow a rotation; a reader
+        # writes nothing.
+        key_ring_maintenance=None
         if config.is_reader
-        else AgentAccountMaintenance(store=agent_account_store, cipher=cipher),
+        else KeyRingMaintenance(
+            stores=(
+                connections_store,
+                agent_account_store,
+                model_connection_store,
+                push_key_store,
+                push_subscription_store,
+            ),
+            cipher=cipher,
+        ),
+        sandbox_sweeper=sandbox_sweeper,
+        # A writer holds the lock `dlightrag-rebuild-vdb` needs exclusively; a reader writes no
+        # vectors, so a rebuild does not wait for it.
+        writer_lock=None if config.is_reader else WriterLock(lock_connection(config)),
         health=health,
         capabilities=capabilities,
         model_catalogue=model_catalogue,
+        model_connections=model_connections,
+        model_bindings=model_bindings,
+        model_bindings_registry=model_bindings_registry,
+        model_applier=model_applier,
+        model_seed=model_seed,
         pool=pool,
         models=models,
+        lightrag_models=lightrag_models,
+        embedding_clients=embedding_clients,
         run_store=run_store,
         web_store=web_store,
         coordinator=coordinator,
@@ -924,14 +1216,16 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         live_browser=live_browser,
         memory=memory,
         memory_store=memory_store,
-        memory_embedder=memory_embedder,
         web_conversations=web_conversations,
-        search_toolchain=search_toolchain,
         # Active goals are taken up automatically at startup; ``deployment.goal_recovery`` decides
         # whether this process is the one that scans (the MCP service sets it false).
         recover_goal_rounds=goal_rounds.resume_after_restart,
         schedules=schedules,
+        notices=notices,
+        push=push,
+        notice_upkeep=None if config.is_reader else notice_upkeep,
         look_schedules=schedule_firer.look,
+        process_parts=tuple(process_parts),
         initialize_process=_initialize_process,
         close_agent_execution=answer_executor.aclose,
         close_process=_close_process,

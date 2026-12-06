@@ -213,7 +213,7 @@ export class DlFailedFileRecovery extends LightElement {
             </span>
           </summary>
           <div class=${recoveryStyles['failed-file-recovery-body']}>
-            <ul class=${recoveryStyles['failed-file-list']}
+            <ul class=${recoveryStyles['failed-file-list']} role="list"
                 aria-label=${msg('Documents needing attention', {
                   id: 'inspectorFiles.recovery.listAria',
                 })}>

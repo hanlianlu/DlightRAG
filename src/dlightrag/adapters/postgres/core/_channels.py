@@ -15,6 +15,10 @@ CONNECTIONS_CHANGED_CHANNEL = "dlightrag_connections_changed"
 CONNECTION_OAUTH_CHANNEL = "dlightrag_connection_oauth"
 # The published revision; wakes every process's model catalogue reload.
 MODEL_CATALOGUE_CHANNEL = "dlightrag_model_catalogue_changed"
+# The published bindings revision; wakes every process's reading of the Model Bindings head.
+MODEL_BINDINGS_CHANNEL = "dlightrag_model_bindings_changed"
+# The Model Connection's id; wakes every process's reading of that Connection's secret.
+MODEL_CONNECTIONS_CHANNEL = "dlightrag_model_connections_changed"
 
 CHANNELS = (
     RUN_ACTIVITY_CHANNEL,
@@ -22,13 +26,17 @@ CHANNELS = (
     CONNECTIONS_CHANGED_CHANNEL,
     CONNECTION_OAUTH_CHANNEL,
     MODEL_CATALOGUE_CHANNEL,
+    MODEL_BINDINGS_CHANNEL,
+    MODEL_CONNECTIONS_CHANNEL,
 )
 
 __all__ = [
     "CHANNELS",
     "CONNECTIONS_CHANGED_CHANNEL",
     "CONNECTION_OAUTH_CHANNEL",
+    "MODEL_BINDINGS_CHANNEL",
     "MODEL_CATALOGUE_CHANNEL",
+    "MODEL_CONNECTIONS_CHANNEL",
     "RUN_ACTIVITY_CHANNEL",
     "RUN_CANCEL_CHANNEL",
 ]

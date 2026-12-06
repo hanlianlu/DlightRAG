@@ -68,6 +68,13 @@ class CredentialPool:
     def __len__(self) -> int:
         return len(self._credentials)
 
+    def available_at(self) -> float:
+        """When a call finds a credential that is not cooling: a time that has passed where one
+        is ready now, else when the first cooldown ends. The whole pool is out until then."""
+        return min(
+            (self._cooling_until.get(item.index, 0.0) for item in self._credentials), default=0.0
+        )
+
     def attempts(self) -> Iterator[Credential]:
         """Yield the credentials this call should try, in order, and nothing when empty.
 

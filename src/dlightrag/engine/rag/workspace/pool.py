@@ -5,14 +5,17 @@ import asyncio
 import logging
 import time
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 
+from dlightrag.engine.ai.bindings import BindingsSource
 from dlightrag.engine.dependencies import (
     DependencyComponent,
     TransientDependencyError,
     classify_transient_dependency,
+    defer_cancellation,
 )
-from dlightrag.engine.rag.workspace.lifecycle import await_shared_cleanup, defer_cancellation
+from dlightrag.engine.rag.workspace.lifecycle import await_shared_cleanup
 from dlightrag.engine.rag.workspace.ports import CorpusSchemaError
 from dlightrag.engine.rag.workspace.workspace_rag import WorkspaceRag
 from dlightrag.engine.rag.workspace.workspaces import require_canonical_workspace_id
@@ -24,6 +27,9 @@ type WorkspaceBuilder = Callable[[str], Awaitable[WorkspaceRag]]
 type WorkspaceUnavailableCallback = Callable[[str, DependencyComponent], None]
 #: Told a workspace was built, and which dependency's outage it recovered from, if any.
 type WorkspaceAvailableCallback = Callable[[str, DependencyComponent | None], None]
+#: Told a workspace's runtime was evicted, as a reset or a delete does: its corpus is no longer
+#: the one it was built over.
+type WorkspaceEvictedCallback = Callable[[str], None]
 
 
 class WorkspaceUnavailableError(TransientDependencyError):
@@ -54,14 +60,24 @@ class WorkspacePool:
         warm_concurrency: int = 8,
         on_workspace_unavailable: WorkspaceUnavailableCallback | None = None,
         on_workspace_available: WorkspaceAvailableCallback | None = None,
+        on_workspace_evicted: WorkspaceEvictedCallback | None = None,
+        bindings: BindingsSource | None = None,
     ) -> None:
         self._build = build
+        self._bindings = bindings
+        self._stale_sweep: asyncio.Task[None] | None = None
+        self._sweep_again = False
+        # The operations that hold each runtime (see :meth:`lease`), and the runtimes retired
+        # while held, which the last holder closes.
+        self._leases: dict[WorkspaceRag, int] = {}
+        self._retiring: set[WorkspaceRag] = set()
         self._clock = clock
         self._initial_backoff = initial_backoff_seconds
         self._max_backoff = max_backoff_seconds
         self._warm_semaphore = asyncio.Semaphore(warm_concurrency)
         self._on_workspace_unavailable = on_workspace_unavailable
         self._on_workspace_available = on_workspace_available
+        self._on_workspace_evicted = on_workspace_evicted
         self._runtimes: dict[str, WorkspaceRag] = {}
         self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # When the last build failed, the backoff it opened, and the dependency that failed it.
@@ -79,6 +95,28 @@ class WorkspacePool:
         if flight is None:
             raise WorkspaceUnavailableError("Workspace runtime could not be initialized")
         return await self._await_workspace_flight(flight)
+
+    @asynccontextmanager
+    async def lease(self, workspace_id: str) -> AsyncIterator[WorkspaceRag]:
+        """One runtime, held for the length of the operation that uses it. A runtime the pool
+        retires meanwhile is closed when the last holder lets go, and never under it."""
+        workspace = require_canonical_workspace_id(workspace_id)
+        while True:
+            runtime = await self.acquire(workspace)
+            # Retired while this task waited to resume: the one built since is the pool's.
+            if self._runtimes.get(workspace) is runtime:
+                break
+        self._leases[runtime] = self._leases.get(runtime, 0) + 1
+        try:
+            yield runtime
+        finally:
+            if (held := self._leases[runtime] - 1) > 0:
+                self._leases[runtime] = held
+            else:
+                del self._leases[runtime]
+                if runtime in self._retiring:
+                    self._retiring.discard(runtime)
+                    await self._close_unpublished_runtime(workspace, runtime)
 
     async def warm(self, workspace_ids: Sequence[str]) -> None:
         """Warm each distinct canonical workspace through its pool-owned flight."""
@@ -99,6 +137,63 @@ class WorkspacePool:
     async def evict(self, workspace_id: str) -> None:
         """Close and remove one runtime, waiting for overlapping construction."""
         workspace = require_canonical_workspace_id(workspace_id)
+        await self._evict(workspace)
+        if self._on_workspace_evicted is not None:
+            self._on_workspace_evicted(workspace)
+
+    async def head_changed(self) -> None:
+        """Subscribed to the registry. A workspace embeds in the space it was built for, and a head
+        may name another (the publication guard allows it while no baseline holds vectors of the
+        old one), which the workspace would refuse on every call until a restart: so the ones in
+        another space are closed, and the next acquire builds them for the head, where LightRAG's
+        own baseline check decides. Only the sweep is scheduled here, since a subscriber is quick."""
+        self._sweep_again = True
+        if self._stale_sweep is None and not self._closed:
+            self._stale_sweep = asyncio.create_task(
+                self._evict_stale(), name="workspace-evict-stale"
+            )
+
+    async def _evict_stale(self) -> None:
+        try:
+            while self._sweep_again and self._bindings is not None:
+                self._sweep_again = False
+                head = self._bindings.head()
+                if head is None:
+                    continue
+                options = head.embedding_options()
+                space = (options.model, options.dim)
+                for workspace, runtime in tuple(self._runtimes.items()):
+                    if runtime.embedding_space == space:
+                        continue
+                    try:
+                        await self.retire(workspace)
+                    except Exception:
+                        logger.warning(
+                            "Failed to close workspace '%s' for the new embedding",
+                            workspace,
+                            exc_info=True,
+                        )
+        finally:
+            self._stale_sweep = None
+
+    async def retire(self, workspace_id: str) -> None:
+        """Take one runtime out of the pool for good: nothing acquires it from now on (the next
+        acquire builds another), and it is closed now, or by the last operation holding it."""
+        workspace = require_canonical_workspace_id(workspace_id)
+        async with self._locks[workspace]:
+            runtime = self._runtimes.pop(workspace, None)
+            self._backoff.pop(workspace, None)
+            held = runtime in self._leases
+            if runtime is not None and held:
+                self._retiring.add(runtime)
+        if runtime is None:
+            return
+        if self._on_workspace_evicted is not None:
+            self._on_workspace_evicted(workspace)
+        if not held:
+            await self._close_unpublished_runtime(workspace, runtime)
+
+    async def _evict(self, workspace: str) -> None:
         lock = self._locks[workspace]
         while True:
             async with lock:
@@ -258,6 +353,9 @@ class WorkspacePool:
 
     async def _close_resources(self) -> asyncio.CancelledError | None:
         cancellation: asyncio.CancelledError | None = None
+        if self._stale_sweep is not None:
+            self._stale_sweep.cancel()
+            await asyncio.gather(self._stale_sweep, return_exceptions=True)
         flights = list(self._workspace_flights.values())
         for flight in flights:
             flight.cancel()
@@ -283,6 +381,14 @@ class WorkspacePool:
                 finally:
                     if self._runtimes.get(workspace) is runtime:
                         self._runtimes.pop(workspace, None)
+        for runtime in tuple(self._retiring):
+            try:
+                await runtime.aclose()
+            except asyncio.CancelledError as exc:
+                cancellation = defer_cancellation(cancellation, exc)
+            except Exception:
+                logger.warning("Failed to close a retired workspace runtime", exc_info=True)
+        self._retiring.clear()
         self._backoff.clear()
         self._locks.clear()
         return cancellation

@@ -111,7 +111,7 @@ html[data-color-mode='light'] .theme-icon-moon {
 
 #theme-trigger:focus-visible,
 #theme-menu [role='menuitemradio']:focus-visible {
-    outline: 2px solid var(--color-control-ring);
+    outline: 2px solid var(--focus-ring-color);
     outline-offset: 2px;
 }
 
@@ -382,6 +382,9 @@ body.files-panel-open #files-btn {
     line-height: var(--line-height-control);
     padding: 0;
     min-height: calc(var(--composer-text-size) * var(--line-height-control));
+
+    /* The composer shows focus on the form's border and halo (ui/geometry.browser.test.ts), not on the field. */
+    /* stylelint-disable-next-line declaration-property-value-allowed-list */
     outline: none;
     resize: none;
     max-height: 160px;
@@ -430,7 +433,7 @@ body.files-panel-open #files-btn {
 
 .composer-mode-trigger:focus-visible,
 .composer-effort-trigger:focus-visible {
-    outline: 2px solid var(--color-control-ring);
+    outline: 2px solid var(--focus-ring-color);
     outline-offset: 2px;
 }
 
@@ -576,7 +579,7 @@ body.files-panel-open #files-btn {
 
 .command-menu-name {
     color: var(--color-accent-text);
-    font-family: monospace;
+    font-family: var(--font-mono);
     font-size: var(--font-size-detail);
     font-weight: 600;
 }
@@ -594,7 +597,7 @@ body.files-panel-open #files-btn {
     max-width: 22ch;
     overflow: hidden;
     color: var(--color-text-subtle);
-    font-family: monospace;
+    font-family: var(--font-mono);
     font-size: var(--font-size-caption);
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -609,7 +612,7 @@ body.files-panel-open #files-btn {
 .command-hint {
     padding: 0.4rem var(--space-inline) 0;
     color: var(--color-text-muted);
-    font-family: monospace;
+    font-family: var(--font-mono);
     font-size: var(--font-size-caption);
     line-height: var(--line-height-control);
 }
@@ -632,7 +635,7 @@ body.files-panel-open #files-btn {
 
 .command-node-line {
     flex: 0 0 auto;
-    font-family: monospace;
+    font-family: var(--font-mono);
     font-size: var(--font-size-caption);
     line-height: var(--line-height-control);
 }
@@ -684,7 +687,7 @@ body.files-panel-open #files-btn {
 
 .composer-mode-menu button:focus-visible,
 .composer-effort-menu button:focus-visible {
-    outline: 2px solid var(--color-control-ring);
+    outline: 2px solid var(--focus-ring-color);
     outline-offset: 2px;
 }
 
@@ -754,7 +757,7 @@ body.files-panel-open #files-btn {
 }
 
 .composer-delivery:focus-visible {
-    outline: 2px solid var(--color-control-ring);
+    outline: 2px solid var(--focus-ring-color);
     outline-offset: 2px;
 }
 
@@ -874,10 +877,6 @@ dl-chat-composer {
 }
 
 
-
-.login-panel #token {
-    border-radius: var(--radius-control);
-}
 
 @media (width < 1200px) {
     :root {

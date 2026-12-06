@@ -12,6 +12,7 @@ from dlightrag.application.connections.models import (
     McpDiscovery,
 )
 from dlightrag.application.connections.service import Connections
+from dlightrag.application.key_ring_maintenance import KeyRingMaintenance
 from dlightrag.engine.credential_cipher import CredentialCipher
 from tests.integration.run_runtime_pg_harness import drop_owned_database, isolated_run_runtime
 from tests.support.pg import PG_CONN_KWARGS, drop_scratch_database, notification_hub
@@ -365,53 +366,141 @@ async def test_bad_catalogue_preserves_entire_last_good_generation(bad):
         assert await stored_catalogue(store) == ready_catalogue
 
 
+_FRESH_RING = {
+    "active": "fresh",
+    "keys": {"fresh": "YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI="},
+}
+
+
+async def _connection_whose_key_was_lost(pool, *, notices=None):
+    """An enabled Connection of owner ``a`` that a bearer signed in, then the ring is lost: the
+    next writer starts with a fresh key of its own and its probe finds the Connection needing
+    authorization. Returns the store, that writer, the Connection's id, and the views before and
+    after the probe."""
+    import json
+
+    from pydantic import SecretStr
+
+    from dlightrag.application.notices.sink import NO_NOTICES
+    from tests.unit.test_connections_config import KEYRING
+
+    store = PGConnectionsStore(pool=pool)
+    await store.initialize(validate_only=False)
+    service = Connections(store=store, mcp=FakeMcp(), cipher=CredentialCipher(SecretStr(KEYRING)))
+    view = await service.change(
+        owner_id="a",
+        expected_revision="0",
+        command=ConnectionCommand(
+            kind="create", label="Fixture", endpoint="https://example.com/mcp"
+        ),
+    )
+    identity = view.connections[0].connection_id
+    view = await service.replace_bearer(
+        owner_id="a", connection_id=identity, bearer=SecretStr("fixture")
+    )
+    view = await service.change(
+        owner_id="a",
+        expected_revision=view.revision,
+        command=ConnectionCommand(kind="enable", connection_id=identity, consent_version=1),
+    )
+    restarted = Connections(
+        store=store,
+        mcp=FakeMcp(),
+        cipher=CredentialCipher(SecretStr(json.dumps(_FRESH_RING))),
+        notices=notices or NO_NOTICES,
+    )
+    probed = await restarted.change(
+        owner_id="a",
+        expected_revision=view.revision,
+        command=ConnectionCommand(kind="probe", connection_id=identity),
+    )
+    return store, restarted, identity, view, probed
+
+
 @pytest.mark.asyncio
 async def test_a_grant_whose_key_is_lost_needs_authorization_and_a_new_bearer_restores_it():
     import json
 
     from pydantic import SecretStr
 
-    from tests.unit.test_connections_config import KEYRING
-
     async with isolated_run_runtime("connection_rotation") as (_, pool):
-        store = PGConnectionsStore(pool=pool)
-        await store.initialize(validate_only=False)
-        service = Connections(
-            store=store, mcp=FakeMcp(), cipher=CredentialCipher(SecretStr(KEYRING))
-        )
-        view = await service.change(
-            owner_id="a",
-            expected_revision="0",
-            command=ConnectionCommand(
-                kind="create", label="Fixture", endpoint="https://example.com/mcp"
-            ),
-        )
-        identity = view.connections[0].connection_id
-        view = await service.replace_bearer(
-            owner_id="a", connection_id=identity, bearer=SecretStr("fixture")
-        )
-        # The ring was lost: the next writer starts with a fresh key of its own.
-        fresh_ring = {
-            "active": "fresh",
-            "keys": {"fresh": "YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI="},
-        }
-        restarted = Connections(
-            store=store, mcp=FakeMcp(), cipher=CredentialCipher(SecretStr(json.dumps(fresh_ring)))
-        )
-
-        probed = await restarted.change(
-            owner_id="a",
-            expected_revision=view.revision,
-            command=ConnectionCommand(kind="probe", connection_id=identity),
-        )
+        store, restarted, identity, view, probed = await _connection_whose_key_was_lost(pool)
+        assert [
+            (item.owner_id, item.connection_id, item.label)
+            for item in await store.needs_authorization()
+        ] == [("a", identity, "Fixture")]
         restored = await restarted.replace_bearer(
             owner_id="a", connection_id=identity, bearer=SecretStr("replacement")
         )
 
         assert probed.connections[0].status == "needs-auth"
         assert restored.connections[0].status == view.connections[0].status
+        assert await store.needs_authorization() == ()
         # Maintenance passes over the grant no key opens instead of failing on it.
-        assert (await restarted.maintain())["reencrypted"] == 0
+        upkeep = KeyRingMaintenance(
+            stores=(store,), cipher=CredentialCipher(SecretStr(json.dumps(_FRESH_RING)))
+        )
+        assert await upkeep.maintain() == 0
+
+
+@pytest.mark.asyncio
+async def test_a_disabled_connection_is_not_waited_on_and_its_notice_stays_resolved():
+    """Disabling is the owner's choice (ADR 0131): a Connection that needs authorization but is
+    disabled raises no Notice, however many times the Notices are reconciled."""
+    from dlightrag.adapters.postgres.notices import PGNoticeStore
+    from dlightrag.application.access.control import AllowAllAccessControl
+    from dlightrag.application.notices.core_types import (
+        CONNECTION_NEEDS_AUTHORIZATION,
+        core_registry,
+    )
+    from dlightrag.application.notices.model import Audience
+    from dlightrag.application.notices.service import Notices
+    from dlightrag.application.notices.settings import NoticesSettings
+
+    async def settings() -> NoticesSettings:
+        return NoticesSettings()
+
+    async with isolated_run_runtime("connection_disabled") as (_, pool):
+        notice_store = PGNoticeStore(pool=pool)
+        await notice_store.initialize(validate_only=False)
+        notices = Notices(
+            store=notice_store,
+            registry=core_registry(),
+            access=AllowAllAccessControl(),
+            settings=settings,
+        )
+        store, restarted, identity, _, probed = await _connection_whose_key_was_lost(
+            pool, notices=notices
+        )
+        owner = Audience.owned_by("a")
+        key = CONNECTION_NEEDS_AUTHORIZATION.key(identity)
+
+        async def open_notices() -> list[str]:
+            async with pool.acquire() as conn:
+                return [
+                    row["key"]
+                    for row in await conn.fetch(
+                        "SELECT key FROM dlightrag_notices"
+                        " WHERE owner_id = $1 AND resolved_at IS NULL",
+                        owner.owner_id,
+                    )
+                ]
+
+        await restarted.reconcile_notices()
+        assert await open_notices() == [key], "enabled, it is waited on"
+
+        disabled = await restarted.change(
+            owner_id="a",
+            expected_revision=probed.revision,
+            command=ConnectionCommand(kind="disable", connection_id=identity),
+        )
+        assert not disabled.connections[0].enabled
+        assert await store.needs_authorization() == ()
+        assert await open_notices() == []
+
+        await restarted.reconcile_notices()
+        await restarted.reconcile_notices()
+        assert await open_notices() == [], "and a reconciliation does not open it again"
 
 
 @pytest.mark.asyncio

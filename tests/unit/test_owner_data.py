@@ -534,8 +534,8 @@ async def test_erase_tolerates_a_foreign_key_and_finishes(tmp_path: Path) -> Non
 
 
 async def test_erase_removes_the_workspace_trees_and_the_owner_skills(tmp_path: Path) -> None:
+    from dlightrag.engine.agent.run.agentspace import run_root
     from dlightrag.engine.agent.skills import owner_skill_root
-    from dlightrag.engine.answer.agentspace import run_root
 
     root = tmp_path / "workspaces"
     tree = run_root(root, _OWNER, "run-1")

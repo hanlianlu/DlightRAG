@@ -23,7 +23,9 @@ from dlightrag.adapters.http.browser.run_resources import (
     RUN_RESOURCE_URL_BASE,
     run_resource_url,
 )
-from dlightrag.application.answer.provenance import (
+from dlightrag.application.answer.execution.input import AnswerRunRequest, AttachmentReference
+from dlightrag.application.answer.results import project_answer_result
+from dlightrag.application.provenance import (
     ArtifactAttestation,
     stamp_when_publishing,
 )
@@ -48,9 +50,7 @@ from dlightrag.application.web_conversations.models import (
 from dlightrag.application.web_conversations.service import (
     WebAnswerDelivery as ApplicationAnswerDelivery,
 )
-from dlightrag.engine.answer.citations.sources import SourceDownloadLinkBuilder
-from dlightrag.engine.answer.execution.input import AnswerRunRequest, AttachmentReference
-from dlightrag.engine.answer.results import project_answer_result
+from dlightrag.engine.evidence.citations.sources import SourceDownloadLinkBuilder
 
 WEB_SOURCE_DOWNLOAD_BASE = "/web/api/files/raw"
 WEB_IMAGE_URL_BASE = "/web/api/images"

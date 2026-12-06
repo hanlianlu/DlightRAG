@@ -63,6 +63,39 @@ def _verify_playwright_pins(root: Path, dependencies: list[str]) -> None:
         raise ValueError(f"the Compose pool image is not tagged {version}")
 
 
+#: The OpenSandbox images one release publishes, as docker-compose.yml names them: the server (a
+#: service image) and the two the server starts beside a sandbox (its server configuration).
+_OPENSANDBOX_IMAGES = (
+    (r"^\s*image: opensandbox/server:(\S+)$", "the opensandbox service image"),
+    (r'^\s*execd_image = "opensandbox/execd:([^"]+)"$', "the server's execd image"),
+    (r'^\s*image = "opensandbox/egress:([^"]+)"$', "the server's egress image"),
+)
+
+
+def _verify_opensandbox_pins(root: Path, dependencies: list[str]) -> None:
+    """The Agent's sandbox client, its server and the images the server starts run one release (ADR 0122).
+
+    The SDK's minor releases have carried breaking changes, and its server, ``execd`` and egress
+    images are versioned with it, so the client's pin fixes the version and every image of the
+    release is tagged ``release-<version>``.
+    """
+    pinned = [dependency for dependency in dependencies if dependency.startswith("opensandbox==")]
+    if len(pinned) != 1:
+        raise ValueError("root distribution must pin opensandbox== exactly once")
+    version = pinned[0].removeprefix("opensandbox==")
+
+    lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
+    locked = {package["name"]: package["version"] for package in lock["package"]}.get("opensandbox")
+    if locked != version:
+        raise ValueError(f"uv.lock resolves opensandbox {locked}, not {version}")
+
+    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    for pattern, what in _OPENSANDBOX_IMAGES:
+        tag = re.search(pattern, compose, re.M)
+        if tag is None or tag.group(1) != f"release-{version}":
+            raise ValueError(f"{what} is not tagged release-{version}")
+
+
 def verify_versions(root: Path = ROOT) -> None:
     """The product version in the four places that name it.
 
@@ -190,13 +223,14 @@ def verify_platform(root: Path = ROOT) -> None:
     """What holds on every push, whatever the product version is."""
     dependencies = _project(root / "pyproject.toml").get("dependencies", [])
     _verify_playwright_pins(root, dependencies)
+    _verify_opensandbox_pins(root, dependencies)
     _verify_documented_parser_defaults(root)
 
     config_text = (root / "config.yaml").read_text(encoding="utf-8")
     header = f"# DlightRAG {CONFIG_BASELINE} canonical configuration"
     if not re.search(rf"^{re.escape(header)}$", config_text, re.MULTILINE):
         raise ValueError(f"config.yaml does not name the {CONFIG_BASELINE} baseline")
-    if "execution_environment: trust" not in config_text or "connections:" not in config_text:
+    if "execution_environment: sandbox" not in config_text or "connections:" not in config_text:
         raise ValueError("config.yaml does not expose the canonical Agent defaults")
 
 

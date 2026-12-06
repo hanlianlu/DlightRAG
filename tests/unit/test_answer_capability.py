@@ -12,21 +12,27 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from PIL import Image
 
+from dlightrag.application.answer.capabilities import (
+    AnswerCapabilities,
+    AnswerCapabilityCoordinator,
+    AnswerCapabilityView,
+)
+from dlightrag.application.answer.image_capability import (
+    AnswerImageCapability,
+    derive_effective_max_images,
+)
+from dlightrag.application.answer.resources.resolver import AnswerResourceResolver
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.settings.projections import (
     answer_capability_settings,
     answer_resource_settings,
-    model_profile_for_role,
-    model_settings_for_role,
-    rerank_scoring_model_settings,
 )
 from dlightrag.engine.ai import vision
 from dlightrag.engine.ai.capacity import ModelProfile
+from dlightrag.engine.ai.catalog import model_profile_for
 from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.settings import (
-    EmbeddingSettings,
-    ModelRoleOverrides,
-    ModelRoleSettings,
+    CHAT_MODEL_SELECTORS,
     ModelSettings,
 )
 from dlightrag.engine.ai.vision import (
@@ -34,17 +40,9 @@ from dlightrag.engine.ai.vision import (
     ImageProbeOutcome,
     ModelImageCapabilities,
 )
-from dlightrag.engine.answer.capabilities import (
-    AnswerCapabilities,
-    AnswerCapabilityCoordinator,
-    AnswerCapabilityView,
-)
-from dlightrag.engine.answer.execution.resources import AnswerResourceResolver
-from dlightrag.engine.answer.image_capability import (
-    AnswerImageCapability,
-    derive_effective_max_images,
-)
-from tests.support.config_helpers import mutate_config, replace_config
+from tests.support.config_helpers import mutate_config
+from tests.support.evidence import admission
+from tests.support.model_connections import StaticBindings
 
 
 @pytest.mark.parametrize(
@@ -69,7 +67,7 @@ def test_capability_snapshot_is_frozen() -> None:
         effective_max_images=6,
         provider="openai",
         base_url=None,
-        model="gpt-4o",
+        model="gpt-5.4",
         failure_kind=None,
     )
     assert cap.effective_max_images == 6
@@ -81,20 +79,20 @@ def test_capability_snapshot_is_frozen() -> None:
 def _coordinator(
     config: DlightragConfig,
     *,
+    bindings: StaticBindings | None = None,
     image_capabilities: ModelImageCapabilities | None = None,
-    profile_for_role: Any | None = None,
-) -> tuple[AnswerCapabilityCoordinator, list[dict[str, object]]]:
+    profile_for: Any | None = None,
+) -> tuple[AnswerCapabilityCoordinator, list[dict[str, object]], StaticBindings]:
+    """The coordinator, what it told health, and the one revision these tests ask about."""
     health_updates: list[dict[str, object]] = []
     coordinator = AnswerCapabilityCoordinator(
         settings=answer_capability_settings(config),
-        profile_for_role=profile_for_role or (lambda role: model_profile_for_role(config, role)),
-        model_settings_for_role=lambda role: model_settings_for_role(config, role),
-        rerank_model_settings=lambda: rerank_scoring_model_settings(config),
         image_capabilities=image_capabilities
         or ModelImageCapabilities(scheduler=ModelScheduler(max_concurrency=1)),
         on_answer_capability=health_updates.append,
+        **({"profile_for": profile_for} if profile_for is not None else {}),
     )
-    return coordinator, health_updates
+    return coordinator, health_updates, bindings or StaticBindings()
 
 
 def _stub_capabilities(
@@ -108,8 +106,8 @@ def _stub_capabilities(
 
 
 def test_public_capability_snapshot_is_frozen() -> None:
-    coordinator, _health_updates = _coordinator(_reprobe_config())
-    snapshot = coordinator.snapshot
+    coordinator, _health_updates, bindings = _coordinator(_config())
+    snapshot = coordinator.snapshot(bindings)
 
     assert isinstance(snapshot, AnswerCapabilities)
     with pytest.raises(dataclasses.FrozenInstanceError):
@@ -132,49 +130,41 @@ async def test_catalogue_invalidation_during_answer_probe_cannot_recache_old_pro
 
     resolve_mock = AsyncMock(side_effect=resolve)
     monkeypatch.setattr(image_capabilities, "resolve", resolve_mock)
-    coordinator, _updates = _coordinator(
-        _reprobe_config(),
+    coordinator, _updates, bindings = _coordinator(
+        _config(),
         image_capabilities=image_capabilities,
-        profile_for_role=lambda role: profiles[role],
+        profile_for=lambda _settings: profiles["query"],
     )
 
-    pending = asyncio.create_task(coordinator.probe_answer())
+    pending = asyncio.create_task(coordinator.probe_answer(bindings))
     await started.wait()
     profiles["query"] = dataclasses.replace(profile, supports_images=False)
     coordinator.invalidate_model_catalogue()
     release.set()
     await pending
 
-    assert coordinator.answer_image_capability is not None
-    assert coordinator.answer_image_capability.status == "unsupported"
-    assert coordinator.answer_image_capability.failure_kind == "profile_declared_unsupported"
+    answer = coordinator.snapshot(bindings).answer
+    assert answer is not None
+    assert answer.status == "unsupported"
+    assert answer.failure_kind == "profile_declared_unsupported"
     resolve_mock.assert_awaited_once()
 
 
 async def test_capability_probe_targets_resolved_query_role_without_borrowing_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
-        models={
-            "chat": ModelRoleSettings(
-                default=ModelSettings(model="default-model", api_key="default-key"),
-                roles=ModelRoleOverrides(
-                    query=ModelSettings(
-                        model="local-query",
-                        api_key=None,
-                        base_url="http://host.docker.internal:8888/v1",
-                    )
-                ),
+    config = _config()
+    coordinator, health_updates, bindings = _coordinator(
+        config,
+        bindings=StaticBindings(
+            ModelSettings(model="default-model", api_key="default-key"),
+            query=ModelSettings(
+                model="local-query",
+                api_key=None,
+                base_url="http://host.docker.internal:8888/v1",
             ),
-            "embedding": EmbeddingSettings(
-                provider="voyage",
-                model="voyage-multimodal-3.5",
-                api_key="sk-test",
-                startup_probe=False,
-            ),
-        },
+        ),
     )
-    coordinator, health_updates = _coordinator(config)
     probed: dict[str, object] = {}
 
     async def fake_probe(provider, *, model, model_kwargs=None):
@@ -188,11 +178,12 @@ async def test_capability_probe_targets_resolved_query_role_without_borrowing_ke
     monkeypatch.setattr("dlightrag.engine.ai.providers.get_provider", fake_get_provider)
     monkeypatch.setattr("dlightrag.engine.ai.vision.probe_image_capability", fake_probe)
 
-    await coordinator.probe_answer()
+    coordinator.follow_head(bindings)
+    await coordinator.probe_answer(bindings)
 
-    cap = coordinator.answer_image_capability
+    cap = coordinator.snapshot(bindings).answer
     ceiling = int(config.answer.generation.max_images)
-    query_cfg = model_settings_for_role(config, "query")
+    query_cfg = bindings.chat("query")
     assert isinstance(cap, AnswerImageCapability)
     assert cap.status == "supported"
     assert cap.effective_max_images == ceiling
@@ -226,17 +217,8 @@ async def test_image_probe_runs_on_the_configured_wire_and_keys_its_cache_on_it(
     assert families == ["response", "chat_completion"]
 
 
-def _reprobe_config() -> DlightragConfig:
-    return DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
-        models={
-            "embedding": EmbeddingSettings(
-                provider="voyage",
-                model="voyage-multimodal-3.5",
-                api_key="sk-test",
-                startup_probe=False,
-            ),
-        },
-    )
+def _config() -> DlightragConfig:
+    return DlightragConfig()  # pyright: ignore[reportCallIssue, reportArgumentType]
 
 
 async def test_unknown_capability_lazily_reprobes_to_supported(
@@ -247,18 +229,18 @@ async def test_unknown_capability_lazily_reprobes_to_supported(
         "unknown",
         "supported",
     )
-    coordinator, _health_updates = _coordinator(
-        _reprobe_config(), image_capabilities=image_capabilities
+    coordinator, _health_updates, bindings = _coordinator(
+        _config(), image_capabilities=image_capabilities
     )
     view = AnswerCapabilityView(coordinator)
 
-    await coordinator.probe_answer()
-    snapshot = await view.read()
+    await coordinator.probe_answer(bindings)
+    snapshot = await view.read(bindings)
 
     cap = snapshot.answer
     assert resolve.await_count == 2
     assert cap is not None and cap.status == "supported"
-    assert cap.effective_max_images == _reprobe_config().answer.generation.max_images
+    assert cap.effective_max_images == _config().answer.generation.max_images
 
 
 async def test_confirmed_image_context_refreshes_the_query_profile_after_reprobe(
@@ -269,23 +251,23 @@ async def test_confirmed_image_context_refreshes_the_query_profile_after_reprobe
         "unknown",
         "supported",
     )
-    coordinator, _health_updates = _coordinator(
-        _reprobe_config(), image_capabilities=image_capabilities
+    coordinator, _health_updates, bindings = _coordinator(
+        _config(), image_capabilities=image_capabilities
     )
-    await coordinator.probe_answer()
-    before = coordinator.request_model_context(None)
+    await coordinator.probe_answer(bindings)
+    before = coordinator.request_model_context(bindings, None)
 
-    after, capability = await coordinator.confirmed_live_answer_context(before)
+    after, capability = await coordinator.confirmed_live_answer_context(bindings, before)
 
     assert before.query.supports_images is False
     assert after.query.supports_images is True
     assert capability is not None and capability.status == "supported"
 
 
-async def test_reprobe_updates_synthesizer_image_budget(
+async def test_reprobe_updates_the_composers_image_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from dlightrag.engine.answer.synthesizer import AnswerSynthesizer
+    from dlightrag.application.answer.fast.composer import FastComposer
 
     buffer = io.BytesIO()
     Image.new("RGB", (2, 2), "white").save(buffer, format="PNG")
@@ -306,30 +288,30 @@ async def test_reprobe_updates_synthesizer_image_budget(
         "unknown",
         "supported",
     )
-    coordinator, _health_updates = _coordinator(
-        _reprobe_config(), image_capabilities=image_capabilities
+    coordinator, _health_updates, bindings = _coordinator(
+        _config(), image_capabilities=image_capabilities
     )
-    await coordinator.probe_answer()
-    old_profile = coordinator.model_profile("query")
-    synthesizer = AnswerSynthesizer(
+    await coordinator.probe_answer(bindings)
+    old_profile = coordinator.model_profile(bindings, "query")
+    composer = FastComposer(
         image_policy=coordinator.answer_image_policy(old_profile),
         model_profile=old_profile,
     )
 
-    before = synthesizer._prepare_model_call("question", contexts)
-    await coordinator.refresh_answer()
-    refreshed_profile = coordinator.model_profile("query")
-    refreshed = AnswerSynthesizer(
+    before = composer.compose("question", admission(**contexts))
+    await coordinator.refresh_answer(bindings)
+    refreshed_profile = coordinator.model_profile(bindings, "query")
+    refreshed = FastComposer(
         image_policy=coordinator.answer_image_policy(refreshed_profile),
         model_profile=refreshed_profile,
     )
-    after = refreshed._prepare_model_call("question", contexts)
+    after = refreshed.compose("question", admission(**contexts))
 
     def images_sent(prepared: Any) -> int:
         return sum(block["type"] == "image_url" for block in prepared.messages[-1]["content"])
 
     assert images_sent(before) == 0
-    assert refreshed is not synthesizer
+    assert refreshed is not composer
     assert images_sent(after) == 1
 
 
@@ -349,13 +331,13 @@ async def test_terminal_status_is_terminal_no_reprobe(
         status,
         "unknown" if status == "supported" else "supported",
     )
-    coordinator, _health_updates = _coordinator(
-        _reprobe_config(), image_capabilities=image_capabilities
+    coordinator, _health_updates, bindings = _coordinator(
+        _config(), image_capabilities=image_capabilities
     )
-    await coordinator.probe_answer()
-    await coordinator.refresh_answer()
+    await coordinator.probe_answer(bindings)
+    await coordinator.refresh_answer(bindings)
 
-    cap = coordinator.answer_image_capability
+    cap = coordinator.snapshot(bindings).answer
     assert resolve.await_count == 1
     assert cap is not None and cap.status == status
 
@@ -366,10 +348,10 @@ async def test_reprobe_respects_cooldown_when_still_unknown(
     # The cooldown lives in the shared probe cache, so a capability re-probe only
     # reaches a model call when that model's own cooldown has elapsed.
     probed = _probed_models(monkeypatch, "unknown")
-    coordinator, _health_updates = _coordinator(_reprobe_config())
+    coordinator, _health_updates, bindings = _coordinator(_config())
 
-    await coordinator.probe_answer()
-    await coordinator.refresh_answer()
+    await coordinator.probe_answer(bindings)
+    await coordinator.refresh_answer(bindings)
 
     assert len(probed) == 1
 
@@ -609,28 +591,9 @@ async def test_cancelled_probe_finishes_provider_close(
         await task
 
 
-def _role_config(**roles: ModelSettings) -> DlightragConfig:
-    default = ModelSettings(model="default-model", api_key="default-key")
-    return DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
-        models={
-            "chat": ModelRoleSettings(
-                default=default,
-                roles=ModelRoleOverrides(**roles),
-            ),
-            "embedding": EmbeddingSettings(
-                provider="voyage",
-                model="voyage-multimodal-3.5",
-                api_key="sk-test",
-                startup_probe=False,
-            ),
-        },
-    )
-
-
 async def test_resource_composition_never_constructs_a_visual_model() -> None:
-    config = _role_config()
-    capabilities, _ = _coordinator(config)
-    capabilities.resolve_profiles()
+    config = _config()
+    capabilities, _, bindings = _coordinator(config)
     models = MagicMock()
     resolver = AnswerResourceResolver(
         settings=answer_resource_settings(config), models=models, capabilities=capabilities
@@ -645,12 +608,12 @@ async def test_zero_configured_ceiling_disables_answer_images_without_a_model_ca
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     probed = _probed_models(monkeypatch, "supported")
-    config = _role_config()
+    config = _config()
     mutate_config(config, "answer.generation.max_images", 0)
-    coordinator, _health_updates = _coordinator(config)
+    coordinator, _health_updates, bindings = _coordinator(config)
 
-    await coordinator.probe_answer()
-    capability = coordinator.answer_image_capability
+    await coordinator.probe_answer(bindings)
+    capability = coordinator.snapshot(bindings).answer
 
     assert probed == []
     assert capability is not None
@@ -662,48 +625,36 @@ async def test_zero_configured_ceiling_disables_answer_images_without_a_model_ca
 async def test_live_probe_cannot_widen_profile_declared_image_support(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
-        models={
-            "chat": ModelRoleSettings(
-                roles=ModelRoleOverrides(
-                    query=ModelSettings(
-                        provider="openai",
-                        model="declared-text-only",
-                        base_url="https://example.invalid/v1",
-                        api_key=None,
-                    )
-                )
-            ),
-            "embedding": EmbeddingSettings(
-                provider="voyage",
-                model="voyage-multimodal-3.5",
-                api_key="sk-test",
-                startup_probe=False,
-            ),
-        },
-    )
     image_capabilities, resolve = _stub_capabilities(monkeypatch, "supported")
-    coordinator, _health_updates = _coordinator(
-        config,
+    coordinator, _health_updates, bindings = _coordinator(
+        _config(),
+        bindings=StaticBindings(
+            query=ModelSettings(
+                provider="openai",
+                model="declared-text-only",
+                base_url="https://example.invalid/v1",
+                api_key=None,
+            )
+        ),
         image_capabilities=image_capabilities,
-        profile_for_role=lambda role: (
+        profile_for=lambda settings: (
             ModelProfile(
                 context_window_tokens=1_048_576,
                 max_output_tokens=262_144,
                 supports_images=False,
             )
-            if role == "query"
-            else model_profile_for_role(config, role)
+            if settings.model == "declared-text-only"
+            else model_profile_for(settings)
         ),
     )
 
-    await coordinator.probe_answer()
+    await coordinator.probe_answer(bindings)
 
-    capability = coordinator.answer_image_capability
+    capability = coordinator.snapshot(bindings).answer
     assert capability is not None
     assert capability.status == "unsupported"
     assert capability.failure_kind == "profile_declared_unsupported"
-    assert coordinator.model_profile("query").supports_images is False
+    assert coordinator.model_profile(bindings, "query").supports_images is False
     resolve.assert_not_awaited()
 
 
@@ -712,50 +663,124 @@ async def test_zero_configured_ceiling_settles_the_vlm_role_without_a_model_call
 ) -> None:
     """No role has an image slot under a zero ceiling, so the probe buys nothing."""
     probed = _probed_models(monkeypatch, "supported")
-    config = _role_config()
+    config = _config()
     mutate_config(config, "answer.generation.max_images", 0)
-    coordinator, _health_updates = _coordinator(config)
+    coordinator, _health_updates, bindings = _coordinator(config)
 
-    await coordinator.probe_vlm()
+    await coordinator.probe_vlm(bindings)
 
     assert probed == []
-    assert coordinator.snapshot.vlm_status == "unsupported"
+    assert coordinator.snapshot(bindings).vlm_status == "unsupported"
 
 
-async def test_rerank_capability_is_probed_from_the_rerank_scoring_model(
+async def test_rerank_capability_is_probed_once_per_revision_from_its_scoring_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from dlightrag.engine.ai.settings import RerankSettings
 
-    config = _role_config()
-    config = replace_config(
-        config,
-        "models.rerank",
-        RerankSettings(
-            enabled=True,
-            strategy="chat_llm_reranker",
-            provider="openai",
-            model="rerank-scorer",
-            api_key=None,
-            base_url="http://host.docker.internal:9999/v1",
-        ),
+    image_capabilities, resolve = _stub_capabilities(monkeypatch, "unsupported", "supported")
+    coordinator, _health_updates, _roles = _coordinator(
+        _config(), image_capabilities=image_capabilities
     )
-    provider = type("Provider", (), {"aclose": AsyncMock()})()
-    provider_factory = MagicMock(return_value=provider)
-    probe = AsyncMock(return_value=ImageProbeOutcome(status="unsupported"))
-    monkeypatch.setattr("dlightrag.engine.ai.providers.get_provider", provider_factory)
-    monkeypatch.setattr("dlightrag.engine.ai.vision.probe_image_capability", probe)
-    coordinator, _health_updates = _coordinator(config)
+    chat = RerankSettings(enabled=True, strategy="chat_llm_reranker")
 
-    await coordinator.probe_rerank()
+    def scoring(revision: str, model: str) -> StaticBindings:
+        return StaticBindings(revision=revision).with_uses(
+            rerank=chat, scorer=ModelSettings(model=model, api_key="key")
+        )
 
-    provider_factory.assert_called_once_with(
-        "openai",
-        api_key=None,
-        base_url="http://host.docker.internal:9999/v1",
-        api_family="chat_completion",
-        timeout=240.0,
-        max_retries=3,
+    first, second = scoring("sha256:one", "scorer-one"), scoring("sha256:two", "scorer-two")
+    hosted = StaticBindings(revision="sha256:three").with_uses(
+        rerank=RerankSettings(strategy="voyage_reranker", model="rerank-3")
     )
-    probe.assert_awaited_once_with(provider, model="rerank-scorer", model_kwargs=None)
-    assert coordinator.rerank_supports_vision is False
+
+    assert await coordinator.rerank_vision(first) is False
+    assert await coordinator.rerank_vision(second) is True
+    # Each revision keeps its own verdict, and a verdict is not asked for twice.
+    assert await coordinator.rerank_vision(first) is False
+    # A hosted wire has no scoring model to ask, and nothing is asked on its behalf.
+    assert await coordinator.rerank_vision(hosted) is None
+    assert [call.args[0].model for call in resolve.await_args_list] == ["scorer-one", "scorer-two"]
+
+
+async def test_a_rerank_verdict_that_cannot_be_told_is_remembered_until_the_catalogue_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dlightrag.engine.ai.settings import RerankSettings
+
+    image_capabilities, resolve = _stub_capabilities(monkeypatch, "unknown", "unknown", "unknown")
+    coordinator, _health_updates, _roles = _coordinator(
+        _config(), image_capabilities=image_capabilities
+    )
+    bindings = StaticBindings(revision="sha256:one").with_uses(
+        rerank=RerankSettings(enabled=True, strategy="chat_llm_reranker"),
+        scorer=ModelSettings(model="flaky", api_key="key"),
+    )
+
+    verdicts = [await coordinator.rerank_vision(bindings) for _ in range(3)]
+
+    assert verdicts == [None, None, None]
+    assert resolve.await_count == 1, "an unknown verdict is not asked for again by every retrieval"
+    # What it was derived from changed: ask again, once.
+    coordinator.invalidate_model_catalogue()
+    assert await coordinator.rerank_vision(bindings) is None
+    assert await coordinator.rerank_vision(bindings) is None
+    assert resolve.await_count == 2
+
+
+async def test_what_is_known_of_a_revision_is_kept_when_the_head_moves_and_health_follows_the_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image_capabilities, resolve = _stub_capabilities(monkeypatch, "supported", "unsupported")
+    coordinator, health_updates, first = _coordinator(
+        _config(), image_capabilities=image_capabilities
+    )
+    second = StaticBindings(ModelSettings(model="second-query"), revision="sha256:second")
+
+    coordinator.follow_head(first)
+    await coordinator.probe_answer(first)
+    assert health_updates[-1]["status"] == "supported"
+
+    # The head moves: the new head's answer model has not been asked, and a probe of the revision
+    # that is no longer the head does not speak for health.
+    coordinator.follow_head(second)
+    assert health_updates[-1]["status"] == "unknown"
+    await coordinator.probe_answer(second)
+    assert health_updates[-1]["status"] == "unsupported"
+    await coordinator.refresh_answer(first)
+    coordinator.follow_head(None)
+    assert health_updates[-1]["status"] == "unknown"
+
+    # Nothing was cleared by the move: the first revision still has its verdict, unasked.
+    kept = coordinator.snapshot(first).answer
+    assert kept is not None and kept.status == "supported"
+    assert resolve.await_count == 2
+
+
+@pytest.mark.parametrize("keyless_role", ["vlm", "query"])
+async def test_a_role_whose_connection_holds_no_keys_leaves_the_bootstrap_working(
+    monkeypatch: pytest.MonkeyPatch, keyless_role: str
+) -> None:
+    """Profiles come from a model's options, and only a probe, which is a call, needs its keys:
+    a Connection that is revoked or cannot be opened leaves that capability unknown, and neither
+    refuses the bootstrap nor the other role's probe."""
+    from dlightrag.application.model_connections.registry import ModelConnectionRevoked
+
+    image_capabilities, resolve = _stub_capabilities(monkeypatch, "supported")
+    coordinator, _updates, bindings = _coordinator(_config(), image_capabilities=image_capabilities)
+    bindings.fail_with, bindings.fail_roles = (
+        ModelConnectionRevoked("c1"),
+        frozenset({keyless_role}),
+    )
+
+    assert set(coordinator.current_profiles(bindings)) == set(CHAT_MODEL_SELECTORS)
+    snapshot = await AnswerCapabilityView(coordinator).read(bindings)
+    await coordinator.probe_vlm(bindings)
+
+    assert resolve.await_count == 1  # the other role's probe was asked, and this one's was not
+    assert (snapshot.answer.status if snapshot.answer else None) == (
+        "unknown" if keyless_role == "query" else "supported"
+    )
+    assert coordinator.snapshot(bindings).vlm_status == (
+        "unknown" if keyless_role == "vlm" else "supported"
+    )

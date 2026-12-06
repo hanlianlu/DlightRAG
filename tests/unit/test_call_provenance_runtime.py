@@ -10,14 +10,16 @@ committed them.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from types import SimpleNamespace
-from typing import Any, cast
+from pathlib import Path
+from typing import Any
 
 import pytest
 
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
-)
+from dlightrag.agent_modules.profile_memory.module import MemoryAccess, ProfileMemoryModule
+from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.engine.agent.run.contract import RunFacts
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, ResearchRuntimeEffects
+from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
 from dlightrag.engine.agent.session.entries import AssistantMessageEntry, CompactionEntry
 from dlightrag.engine.agent.session.ids import LaneId, SessionId
 from dlightrag.engine.agent.session.operation import OperationCompleted
@@ -29,9 +31,6 @@ from dlightrag.engine.ai.reasoning import ReasoningLevels, ReasoningProfile
 from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.ai.tool_model import ToolModel
-from dlightrag.engine.answer.orchestration.orchestrator import AnswerOrchestrator
-from dlightrag.engine.answer.research.runtime import FetchedResourceBuffer, ResearchRuntimeEffects
-from dlightrag.engine.answer.tools.memory import MemoryHost
 from dlightrag.engine.dependencies import ProviderUnavailableError
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
 from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
@@ -43,6 +42,8 @@ from tests.support.model_provider import (
     tool_model_over,
     untimed,
 )
+from tests.support.modules import RESEARCH_ACCEPTED, corpus_hosts, registry_of
+from tests.support.tool_shapes import ToolShape
 from tests.unit.test_research_runtime_migration import _one_fact, _Session
 
 #: A verified reasoning profile: `high` is the strongest level it offers, and `off` is one it has.
@@ -114,17 +115,17 @@ class Driven:
 
 def _research(
     model: ToolModel, *, memory: bool = False, question: str = _QUESTION
-) -> tuple[AnswerOrchestrator, Any, AgentRunPlan]:
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(Any, SimpleNamespace()),
-        retrieve_knowledge_base=_one_fact,
+) -> tuple[RunOrchestrator, Any, AgentRunPlan]:
+    orchestrator = RunOrchestrator(
+        modules=registry_of(ToolShape(memory=memory), Path()),
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(_one_fact),
+        context_factory=ContextAssembler,
         model_func=model,
         stream_model_func=model.stream_text,
         model_profile=_PROFILE,
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="research",
-        search_toolchain=SearchToolchain(),
-        memory_host=MemoryHost() if memory else None,
+        facts=RunFacts(resolved={ProfileMemoryModule.key: MemoryAccess(memory)}),
     )
     prepared = orchestrator.prepare_run(question)
     plan = AgentRunPlan.from_tools(
@@ -135,7 +136,7 @@ def _research(
 
 def _runtime(
     repository: MemoryAgentSessionRepository[EffectHostUpdate],
-    orchestrator: AnswerOrchestrator,
+    orchestrator: RunOrchestrator,
     prepared: Any,
     plan: AgentRunPlan,
     session_id: SessionId,

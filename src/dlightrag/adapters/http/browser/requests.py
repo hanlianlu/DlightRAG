@@ -4,8 +4,8 @@
 from typing import Literal
 from uuid import UUID
 
-from dlightrag.engine.answer.client_contracts import AnswerEffort, ClientContractModel
-from dlightrag.engine.answer.mode import AnswerMode
+from dlightrag.application.answer.client_contracts import AnswerEffort, ClientContractModel
+from dlightrag.application.answer.mode import AnswerMode
 
 
 class WebAnswerRequest(ClientContractModel):

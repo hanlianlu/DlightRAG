@@ -406,7 +406,7 @@
 
   .artifactFile {
     color: var(--color-text-muted);
-    font-family: SFMono-Regular, Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: var(--font-size-caption);
     line-height: var(--line-height-control);
     min-inline-size: 0;

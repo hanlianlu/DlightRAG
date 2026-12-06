@@ -200,28 +200,12 @@
     color: var(--color-danger);
   }
 
-  /* Editing takes the card's body and gives the words the room the controls had. The field keeps
-     the composer's border and focus ring so it reads as the same kind of surface. */
+  /* Editing takes the card's body and gives the words the room the controls had. The field is a `.dl-input`, so
+     its border and focus ring are the composers' and every other field's; it fills the card at the body size. */
   .edit {
-    background: var(--color-bg-base);
-    border: 1px solid var(--color-border-subtle);
-    border-radius: var(--radius-control);
-    color: var(--color-text-primary);
-    font: inherit;
-    font-family: inherit;
     font-size: var(--font-size-body);
-    line-height: var(--line-height-control);
     margin: 0;
-    min-height: calc(var(--size-button) + var(--space-2xs));
-    padding: var(--space-2xs) var(--space-tight);
-    resize: vertical;
     width: 100%;
-  }
-
-  .edit:focus {
-    border-color: var(--color-control-ring);
-    box-shadow: 0 0 0 2px var(--color-accent-ghost);
-    outline: none;
   }
 
   .editActions {
@@ -229,11 +213,6 @@
     display: flex;
     gap: var(--space-2xs);
     justify-content: flex-end;
-  }
-
-  .editActions .dl-btn {
-    min-height: var(--size-button);
-    padding-inline: var(--space-component);
   }
 
   .editActions .save {
@@ -289,21 +268,7 @@
   }
 
   .capPromptInput {
-    background: var(--color-bg-base);
-    border: 1px solid var(--color-border-subtle);
-    border-radius: var(--radius-control);
-    color: var(--color-text-primary);
-    font: inherit;
-    font-size: var(--font-size-detail);
-    height: var(--size-button);
-    padding: 0 var(--space-2xs);
     width: 5.5rem;
-  }
-
-  .capPromptInput:focus {
-    border-color: var(--color-control-ring);
-    box-shadow: 0 0 0 2px var(--color-accent-ghost);
-    outline: none;
   }
 
   .capPromptError {
@@ -316,11 +281,6 @@
     display: flex;
     gap: var(--space-2xs);
     justify-content: flex-end;
-  }
-
-  .capPromptActions .dl-btn {
-    min-height: var(--size-button);
-    padding-inline: var(--space-component);
   }
 
   .capSave {

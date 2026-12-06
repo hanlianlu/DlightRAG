@@ -10,7 +10,7 @@ terminating the TLS a ``CONNECT`` tunnel opens. A Chromium the test launched its
 trusts any certificate, drives those pages through ``LaunchedProvider``. ``LaunchRecorder`` is a
 pool member that refuses every connection and keeps what each one asked to launch, and
 ``RecordingRenderer`` is the Agent Browser as a Run's Resource Registry sees it.
-``inert_browser_host`` is the browser tool's host for a test that needs the tool composed and
+``inert_browsing`` is the browsing session of a test that needs the browser tool composed and
 not driven.
 """
 
@@ -32,19 +32,15 @@ from typing import Any, Literal, Protocol
 from playwright.async_api import Browser, async_playwright
 
 from dlightrag.adapters.agent_browser.leased_browser import PlaywrightLeasedBrowser
+from dlightrag.agent_modules.agent_browser.tools import BrowserToolHost
 from dlightrag.application.agent_accounts import AgentAccountDirectory, AgentAccountSummary
-from dlightrag.engine.agent.tools.contracts import (
-    ToolResult,
-    ToolRuntime,
-)
-from dlightrag.engine.agent.tools.files import ResourceReadRequest
-from dlightrag.engine.answer.agent_browser.accounts import (
+from dlightrag.engine.agent.run.agent_browser.accounts import (
     AgentAccountsBinding,
     AgentAccountStore,
     RunAgentAccounts,
     StoredAgentAccount,
 )
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     AgentBrowserSettings,
     BrowserHolder,
@@ -57,22 +53,27 @@ from dlightrag.engine.answer.agent_browser.contracts import (
     SessionState,
     browser_failure,
 )
-from dlightrag.engine.answer.agent_browser.live import (
+from dlightrag.engine.agent.run.agent_browser.live import (
     LiveControl,
     LiveControlState,
 )
-from dlightrag.engine.answer.agent_browser.mailbox import (
+from dlightrag.engine.agent.run.agent_browser.mailbox import (
     AgentMailbox,
     MailListing,
 )
-from dlightrag.engine.answer.agent_browser.passwords import (
+from dlightrag.engine.agent.run.agent_browser.passwords import (
     FilledPasswords,
 )
-from dlightrag.engine.answer.agent_browser.run import (
+from dlightrag.engine.agent.run.agent_browser.run import (
     RunAgentBrowser,
+    RunBrowsing,
 )
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.tools.browser import BrowserToolHost
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
+from dlightrag.engine.agent.tools.contracts import (
+    ToolResult,
+    ToolRuntime,
+)
+from dlightrag.engine.agent.tools.files import ResourceReadRequest
 from dlightrag.engine.credential_cipher import CredentialCipher
 from tests.support.loopback import LoopbackCertificate
 
@@ -712,14 +713,14 @@ class MemoryAccountStore:
             self.last_used[key] = datetime.now(UTC)
 
     async def sealed_under(
-        self, *, key_ids: Sequence[str], after: tuple[str, str] = ("", ""), limit: int
+        self, *, key_ids: Sequence[str], after: tuple[str, ...] | None, limit: int
     ) -> tuple[StoredAgentAccount, ...]:
         sealed = [
             row
             for row in self.rows.values()
-            if row.key_id in key_ids and (row.owner_id, row.site) > after
+            if row.key_id in key_ids and (after is None or row.position > after)
         ]
-        return tuple(sorted(sealed, key=lambda row: (row.owner_id, row.site))[:limit])
+        return tuple(sorted(sealed, key=lambda row: row.position)[:limit])
 
     async def reseal(self, account: StoredAgentAccount, *, key_id: str, envelope: str) -> bool:
         row = self.rows.get((account.owner_id, account.site))
@@ -777,22 +778,40 @@ def idle_accounts(
     )
 
 
+def inert_browsing(
+    *, may_register: bool = True, mailbox: AgentMailbox | None = None
+) -> RunBrowsing:
+    """The browsing session of a test that needs the browser tool composed and offered, not driven.
+
+    Its browser leases nothing until a page is opened. Its Run has Agent Accounts, which nothing
+    registers or reads, delivered by ``mailbox`` when it has one, and which it may register unless
+    ``may_register`` is off.
+    """
+    holder = BrowserHolder("owner", "11111111-1111-1111-1111-111111111111", "worker", 1)
+    return RunBrowsing(
+        RunAgentBrowser(FakeProvider(), holder, browser_settings()),
+        idle_accounts(may_register=may_register, mailbox=mailbox),
+    )
+
+
 def inert_browser_host(
     *, may_register: bool = True, mailbox: AgentMailbox | None = None
 ) -> BrowserToolHost:
-    """The browser tool's host for a test that needs the tool composed and offered, not driven.
+    """The browser tool's host over ``inert_browsing``, for a test of the tool itself."""
+    browsing = inert_browsing(may_register=may_register, mailbox=mailbox)
+    return BrowserToolHost(browsing.browser, ResourceRegistry(), _reads_nothing, browsing.accounts)
 
-    Its browser leases nothing until a page is opened, and its reader is never called. Its Run
-    has Agent Accounts, which nothing registers or reads, delivered by ``mailbox`` when it has
-    one, and which it may register unless ``may_register`` is off.
-    """
-    holder = BrowserHolder("owner", "11111111-1111-1111-1111-111111111111", "worker", 1)
-    return BrowserToolHost(
-        RunAgentBrowser(FakeProvider(), holder, browser_settings()),
-        ResourceRegistry(),
-        _reads_nothing,
-        idle_accounts(may_register=may_register, mailbox=mailbox),
-    )
+
+def inert_browser_options(
+    *, may_register: bool = True, mailbox: AgentMailbox | None = None
+) -> dict[str, Any]:
+    """The orchestrator's arguments that give its Run a browser nothing drives: the browsing
+    session, a registry to admit pages to, and a reader that is never called."""
+    return {
+        "browsing": inert_browsing(may_register=may_register, mailbox=mailbox),
+        "registry": ResourceRegistry(),
+        "resource_reader": _reads_nothing,
+    }
 
 
 __all__ = [
@@ -814,6 +833,8 @@ __all__ = [
     "idle_accounts",
     "idle_accounts_binding",
     "inert_browser_host",
+    "inert_browser_options",
+    "inert_browsing",
     "launch_recorder",
     "launched_chromium",
     "never_registers",

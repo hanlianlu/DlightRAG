@@ -1,34 +1,60 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""DlightRAG offline vector storage rebuild command."""
+"""DlightRAG offline vector storage rebuild command.
+
+The embedding a rebuild embeds with is the Model Bindings head's, read through the registry the
+services use (ADR 0127), and a rebuild that finishes records it as each target's embedding
+baseline, which is what the publication check and LightRAG's start compare the corpus with.
+
+A rebuild holds the vector-rebuild lock exclusively while it runs, so it is refused while a
+writer (the API or MCP service) is up, and no writer starts beside it; a check takes nothing and
+only reports how many writer sessions hold the lock.
+"""
 
 import argparse
 import asyncio
 import logging
 import os
 import sys
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 from typing import Any, Literal
 
 from dlightrag_observability.otlp import OtlpTelemetry
 from lightrag.base import DocStatus
+from lightrag.config_store import resolve_configuration_storage
 from lightrag.constants import DEFAULT_COSINE_THRESHOLD
-from lightrag.kg import STORAGE_ENV_REQUIREMENTS
+from lightrag.kg.working_dir_lock import release_working_dir_lock
 from lightrag.namespace import NameSpace
 from lightrag.tools.rebuild_vdb import DEFAULT_BATCH_SIZE, RebuildTool
 from lightrag.utils import get_env_value
 
+from dlightrag.adapters.postgres.core._pool import pg_pool
 from dlightrag.adapters.postgres.corpus.corpus import (
     chunk_vector_store,
     verify_lightrag_storage_configuration,
 )
-from dlightrag.adapters.postgres.corpus.lightrag_environment import apply_lightrag_environment
+from dlightrag.adapters.postgres.corpus.lightrag_environment import (
+    apply_lightrag_environment,
+    lightrag_backend_env,
+)
+from dlightrag.adapters.postgres.held_embeddings import PGHeldEmbeddings
 from dlightrag.adapters.postgres.rebuild_bm25 import canonical_workspace_config, run_rebuild_bm25
+from dlightrag.adapters.postgres.standalone_registry import standalone_registry
+from dlightrag.adapters.postgres.vector_rebuild_lock import (
+    VectorRebuildLockHeldError,
+    exclusive_rebuild,
+    lock_connection,
+    writer_sessions,
+)
 from dlightrag.application.config.loading import get_config, load_config, set_config
 from dlightrag.application.config.sections import DlightragConfig
+from dlightrag.application.errors import ApplicationError
 from dlightrag.application.settings.projections import rag_settings
 from dlightrag.engine.ai.embedding import create_embedding_model
 from dlightrag.engine.ai.providers.base import provider_usage_buckets
 from dlightrag.engine.ai.scheduler import ModelScheduler
+from dlightrag.engine.ai.settings import EmbeddingSettings
 from dlightrag.engine.ai.telemetry import SPAN_TYPES, Telemetry
 from dlightrag.engine.dependencies import classify_transient_dependency
 from dlightrag.engine.rag.corpus.ingestion.document_embedding import (
@@ -49,6 +75,25 @@ _PROVIDER_UNAVAILABLE_EXIT = (
     "Nothing was rebuilt: the embedding provider failed transiently while confirming "
     "the image/fusion embedding that fused visual vectors need. Run the same command "
     "again once the provider is reachable."
+)
+_RESTORATION_FAILED = (
+    "The chunk vectors were rebuilt, but the fused visual vectors were not all restored, so "
+    "the chunks' baseline was not recorded and the corpus still refuses this embedding at its "
+    "start. Run the same command again."
+)
+_STOP_WRITERS = "docker compose stop dlightrag-api dlightrag-mcp"
+_WRITERS_RUNNING = (
+    "Nothing was rebuilt: the vector-rebuild lock is held, by a running service (the API and MCP "
+    "services hold it for as long as they run) or by another rebuild. Stop the writers "
+    f"({_STOP_WRITERS}), then run the same command again."
+)
+_NO_BINDINGS = (
+    "No Model Bindings are published, so there is no embedding to rebuild with; "
+    "publish them first (Settings, or dlightrag-models apply)."
+)
+_UNREADABLE_BINDINGS = (
+    "The published Model Bindings are in a form this release cannot read, so there is no "
+    "embedding to rebuild with; publish them again (Settings, or dlightrag-models apply)."
 )
 
 
@@ -86,6 +131,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip DlightRAG direct image-vector restoration after chunks rebuild.",
     )
     parser.set_defaults(restore_sidecar_alignment=True)
+    parser.add_argument(
+        "--embedding-model",
+        help=(
+            "Re-embed with this model instead of the Model Bindings head's, on the head's "
+            "Connection; publish bindings with it afterwards."
+        ),
+    )
+    parser.add_argument(
+        "--embedding-dim",
+        type=int,
+        help="The dimension of --embedding-model, where it differs from the head's.",
+    )
     return parser
 
 
@@ -95,36 +152,69 @@ def validate_args(args: argparse.Namespace) -> None:
         raise SystemExit("--batch-size must be >= 1")
     if args.target != "check" and not args.yes:
         raise SystemExit("--yes is required for rebuild targets; stop DlightRAG first")
+    if args.embedding_dim is not None and args.embedding_dim < 1:
+        raise SystemExit("--embedding-dim must be >= 1")
+    if args.embedding_model is not None and not args.embedding_model.strip():
+        raise SystemExit("--embedding-model must name a model")
+    if (args.embedding_model is not None or args.embedding_dim is not None) and (
+        args.target != "all"
+    ):
+        raise SystemExit(
+            "--embedding-model and --embedding-dim move the whole corpus to another embedding, "
+            "so they need --target all"
+        )
 
 
 class DlightRAGRebuildTool(RebuildTool):
-    """LightRAG rebuild tool configured from DlightRAG settings."""
+    """LightRAG's rebuild tool, configured from DlightRAG's settings and the bindings' embedding.
 
-    def __init__(self, config: DlightragConfig, *, embedding_func: Any) -> None:
-        super().__init__()
+    Setup is LightRAG's own, so the rebuild opens the configuration storage the corpus records
+    its baselines in, holds the working-directory and anchor locks the server's start takes, and
+    records the embedding as each target's baseline when that target's rebuild is durable. Only
+    what differs is stated here: where the names and the embedding come from, and the two
+    document stores a restoration of fused visual vectors reads.
+    """
+
+    def __init__(
+        self, config: DlightragConfig, *, embedding: EmbeddingSettings, embedding_func: Any
+    ) -> None:
+        super().__init__(workspace=config.deployment.workspace)
         self.config = config
+        self.embedding = embedding
         self.embedding_func = embedding_func
         self.full_docs = None
         self.doc_status = None
-        self.workspace = config.deployment.workspace
+        # Whether the chunks' baseline waits for the fused visual vectors to be restored.
+        self.hold_chunks_baseline = False
+        self._held_chunks: dict[str, Any] | None = None
 
     def resolve_storage_names(self) -> dict[str, str]:
+        lightrag = self.config.storage.lightrag
         return {
-            "graph": self.config.storage.lightrag.graph_storage,
-            "vector": self.config.storage.lightrag.vector_storage,
-            "kv": self.config.storage.lightrag.kv_storage,
-            "doc_status": self.config.storage.lightrag.doc_status_storage,
+            "graph": lightrag.graph_storage,
+            "vector": lightrag.vector_storage,
+            "kv": lightrag.kv_storage,
+            "doc_status": lightrag.doc_status_storage,
+            # Where the server records baselines: resolved as it resolves it, or a baseline is
+            # recorded where nothing reads it.
+            "config": resolve_configuration_storage(
+                os.environ.get("LIGHTRAG_CONFIG_STORAGE", ""), kv_storage=lightrag.kv_storage
+            ),
         }
+
+    def build_embedding_func(self) -> Any:
+        return self.embedding_func
 
     def build_global_config(self) -> dict[str, Any]:
         if not self.storage_names:
             self.storage_names = self.resolve_storage_names()
         global_config: dict[str, Any] = {
-            "working_dir": self.config.deployment.working_dir,
+            "working_dir": str(self.config.working_dir_path),
             "kv_storage": self.storage_names["kv"],
             "vector_storage": self.storage_names["vector"],
             "graph_storage": self.storage_names["graph"],
-            "embedding_batch_num": self.config.models.embedding.batch_size,
+            "workspace": self.workspace,
+            "embedding_batch_num": self.embedding.batch_size,
             "vector_db_storage_cls_kwargs": {
                 "cosine_better_than_threshold": get_env_value(
                     "COSINE_THRESHOLD",
@@ -152,100 +242,70 @@ class DlightRAGRebuildTool(RebuildTool):
         return global_config
 
     async def setup_storages(self) -> bool:
-        """Instantiate LightRAG storages plus full_docs/doc_status for DlightRAG restore."""
+        """LightRAG's storages, then the document stores a fused-vector restoration reads."""
         from lightrag.kg.factory import get_storage_class
 
-        self.storage_names = self.resolve_storage_names()
-        self.workspace = self.config.deployment.workspace
         apply_lightrag_environment(self.config)
         verify_lightrag_storage_configuration(self.config)
+        # The anchor and the directory lock are the server's own: the directory it runs on.
+        os.environ["WORKING_DIR"] = str(self.config.working_dir_path)
+        if not await super().setup_storages():
+            return False
 
-        print("\nChecking configuration...")
-        for storage_name in set(self.storage_names.values()):
-            required_vars = STORAGE_ENV_REQUIREMENTS.get(storage_name, [])
-            missing_vars = [var for var in required_vars if var not in os.environ]
-            if missing_vars:
-                print(f"Warning: {storage_name} normally requires: {', '.join(missing_vars)}")
-
-        self.global_config = self.build_global_config()
-        graph_cls = get_storage_class(self.storage_names["graph"])
-        vector_cls = get_storage_class(self.storage_names["vector"])
-        kv_cls = get_storage_class(self.storage_names["kv"])
-        doc_status_cls = get_storage_class(self.storage_names["doc_status"])
-
-        self.graph = graph_cls(
-            namespace=NameSpace.GRAPH_STORE_CHUNK_ENTITY_RELATION,
-            workspace=self.workspace,
-            global_config=self.global_config,
-            embedding_func=self.embedding_func,
-        )
-        self.entities_vdb = vector_cls(
-            namespace=NameSpace.VECTOR_STORE_ENTITIES,
-            workspace=self.workspace,
-            global_config=self.global_config,
-            embedding_func=self.embedding_func,
-            meta_fields={"entity_name", "source_id", "content", "file_path"},
-        )
-        self.relationships_vdb = vector_cls(
-            namespace=NameSpace.VECTOR_STORE_RELATIONSHIPS,
-            workspace=self.workspace,
-            global_config=self.global_config,
-            embedding_func=self.embedding_func,
-            meta_fields={"src_id", "tgt_id", "source_id", "content", "file_path"},
-        )
-        self.chunks_vdb = vector_cls(
-            namespace=NameSpace.VECTOR_STORE_CHUNKS,
-            workspace=self.workspace,
-            global_config=self.global_config,
-            embedding_func=self.embedding_func,
-            meta_fields={"full_doc_id", "content", "file_path"},
-        )
-        self.text_chunks = kv_cls(
-            namespace=NameSpace.KV_STORE_TEXT_CHUNKS,
-            workspace=self.workspace,
-            global_config=self.global_config,
-            embedding_func=self.embedding_func,
-        )
-        self.full_docs = kv_cls(
+        self.full_docs = get_storage_class(self.storage_names["kv"])(
             namespace=NameSpace.KV_STORE_FULL_DOCS,
             workspace=self.workspace,
             global_config=self.global_config,
             embedding_func=self.embedding_func,
         )
-        self.doc_status = doc_status_cls(
+        self.doc_status = get_storage_class(self.storage_names["doc_status"])(
             namespace=NameSpace.DOC_STATUS,
             workspace=self.workspace,
             global_config=self.global_config,
             embedding_func=None,
         )
-
-        print("\nInitializing storages...")
         try:
-            for storage in self.all_storages():
-                await storage.initialize()
+            await self.full_docs.initialize()
+            await self.doc_status.initialize()
         except Exception as exc:  # noqa: BLE001
             print(f"Storage initialization failed: {exc}")
             return False
-
-        print(f"- Graph Storage:  {self.storage_names['graph']}")
-        print(f"- Vector Storage: {self.storage_names['vector']}")
-        print(f"- KV Storage:     {self.storage_names['kv']}")
         print(f"- Doc Status:     {self.storage_names['doc_status']}")
-        print(f"- Workspace:      {self.workspace}")
-        print(f"- Working Dir:    {self.global_config['working_dir']}")
-        print("- Connection Status: Success")
         return True
 
     def all_storages(self) -> list[Any]:
         return [
-            self.graph,
-            self.entities_vdb,
-            self.relationships_vdb,
-            self.chunks_vdb,
-            self.text_chunks,
-            self.full_docs,
-            self.doc_status,
+            storage
+            for storage in (*super().all_storages(), self.full_docs, self.doc_status)
+            if storage is not None
         ]
+
+    async def finalize_storages(self) -> None:
+        for storage in self.all_storages():
+            try:
+                await storage.finalize()
+            except Exception:  # noqa: BLE001
+                logger.warning("Failed to finalize rebuild storage", exc_info=True)
+
+    def release_locks(self) -> None:
+        """Give back the locks setup took, as LightRAG's own run does, after the storages."""
+        if self._holds_working_dir:
+            self._holds_working_dir = False
+            release_working_dir_lock(self.config_dir)
+        self.release_anchor_lock()
+
+    async def commit_baseline(self, label: str, stats: dict[str, Any]) -> None:
+        """LightRAG's, except that the chunks' baseline waits where fused vectors are restored
+        after the rebuild: until then the drawings are not in the space it would record."""
+        if label == "chunks" and self.hold_chunks_baseline:
+            self._held_chunks = stats
+            return
+        await super().commit_baseline(label, stats)
+
+    async def commit_held_chunks_baseline(self) -> None:
+        held, self._held_chunks = self._held_chunks, None
+        if held is not None:
+            await super().commit_baseline("chunks", held)
 
 
 async def restore_sidecar_image_vectors(
@@ -305,34 +365,51 @@ async def restore_sidecar_image_vectors(
 
 async def run_rebuild(
     *,
+    embedding: EmbeddingSettings,
     config: DlightragConfig | None = None,
     target: RebuildTarget = "check",
     assume_yes: bool = False,
     batch_size: int = DEFAULT_BATCH_SIZE,
     restore_sidecar_alignment: bool = True,
 ) -> int:
-    """Run a non-interactive DlightRAG rebuild target."""
+    """Run a non-interactive DlightRAG rebuild target, embedding with ``embedding``."""
     if target != "check" and not assume_yes:
         raise SystemExit("--yes is required for rebuild targets; stop DlightRAG first")
 
     resolved_config = canonical_workspace_config(config or get_config())
-    resolved_embedding = resolved_config.models.embedding
-    model_scheduler = ModelScheduler(max_concurrency=resolved_config.models.max_concurrency)
-    multimodal_embedder = create_embedding_model(
-        resolved_embedding,
-        scheduler=model_scheduler,
-        telemetry=OtlpTelemetry(span_types=SPAN_TYPES, usage_buckets=provider_usage_buckets),
+    resolved_embedding = embedding
+    # A check embeds nothing: it needs the embedding's name and dimension, which is all a
+    # baseline compares, and so it opens no key and no connection to the provider.
+    multimodal_embedder = (
+        None
+        if target == "check"
+        else _open_embedder(
+            resolved_embedding,
+            scheduler=ModelScheduler(max_concurrency=resolved_config.models.max_concurrency),
+        )
     )
-    embedding_func = build_lightrag_embedding(resolved_embedding, multimodal_embedder)
-
-    tool = DlightRAGRebuildTool(resolved_config, embedding_func=embedding_func)
+    embedding_func = build_lightrag_embedding(
+        resolved_embedding,
+        _CheckOnlyEmbedder() if multimodal_embedder is None else multimodal_embedder,
+    )
+    tool = DlightRAGRebuildTool(
+        resolved_config, embedding=resolved_embedding, embedding_func=embedding_func
+    )
     tool.batch_size = batch_size
     exit_code = 0
 
     from lightrag.kg.shared_storage import finalize_share_data, initialize_share_data
 
-    initialize_share_data(workers=1)
-    try:
+    async with AsyncExitStack() as closing:
+        # LightRAG's own order, last in first out: the storages, then the shared data they
+        # lived in, then the locks, then the provider; each runs whatever an earlier one did.
+        if multimodal_embedder is not None:
+            closing.push_async_callback(multimodal_embedder.aclose)
+            await _probe_embedder(multimodal_embedder)
+        closing.callback(tool.release_locks)
+        initialize_share_data(workers=1)
+        closing.callback(_finalize_share_data, finalize_share_data)
+        closing.push_async_callback(tool.finalize_storages)
         if not await tool.setup_storages():
             return 1
         if target == "check":
@@ -344,7 +421,12 @@ async def run_rebuild(
         # completed restoration puts the fused visual vectors back.
         restore_fused_vectors = False
         chunk_vectors = None
-        if restore_sidecar_alignment and target in {"chunks", "all"}:
+        # (A check returned above, and is the one target with no provider client.)
+        if (
+            restore_sidecar_alignment
+            and multimodal_embedder is not None
+            and target in {"chunks", "all"}
+        ):
             try:
                 restore_fused_vectors = await resolve_direct_image_embedding_enabled(
                     multimodal_embedder,
@@ -365,6 +447,9 @@ async def run_rebuild(
                 if chunk_vectors is None:
                     print(f"Nothing was rebuilt: {UNFUSED_VECTOR_STORAGE}", file=sys.stderr)
                     return 1
+        # The chunks' baseline says their vectors are in the new space, drawings included, so
+        # it is recorded after the drawings' fused vectors are put back, not before.
+        tool.hold_chunks_baseline = restore_fused_vectors
 
         all_stats: list[dict[str, Any]] = []
         if target in {"graph", "all"}:
@@ -394,37 +479,75 @@ async def run_rebuild(
                 from dlightrag.adapters.postgres.corpus.corpus_chunks import PGCorpusChunkStore
 
                 lightrag_surface = _lightrag_surface(tool)
-                stats = await restore_sidecar_image_vectors(
-                    workspace_id=resolved_config.deployment.workspace,
-                    settings=rag_settings(resolved_config),
-                    lightrag=lightrag_surface,
-                    stores=LightRAGStores(
-                        lightrag_surface,
-                        chunk_store=PGCorpusChunkStore(lightrag_surface),
-                        chunk_vectors=chunk_vectors,
-                    ),
-                    multimodal_embedder=multimodal_embedder,
-                    telemetry=OtlpTelemetry(
-                        span_types=SPAN_TYPES, usage_buckets=provider_usage_buckets
-                    ),
-                )
+                try:
+                    stats = await restore_sidecar_image_vectors(
+                        workspace_id=resolved_config.deployment.workspace,
+                        settings=rag_settings(resolved_config),
+                        lightrag=lightrag_surface,
+                        stores=LightRAGStores(
+                            lightrag_surface,
+                            chunk_store=PGCorpusChunkStore(lightrag_surface),
+                            chunk_vectors=chunk_vectors,
+                        ),
+                        multimodal_embedder=multimodal_embedder,
+                        telemetry=OtlpTelemetry(
+                            span_types=SPAN_TYPES, usage_buckets=provider_usage_buckets
+                        ),
+                    )
+                except Exception:
+                    print(_RESTORATION_FAILED, file=sys.stderr)
+                    raise
                 print(
                     "Sidecar fused visual-vector alignment: "
                     f"{stats['processed_docs']} processed, {stats['skipped_docs']} skipped"
                 )
-    finally:
-        for storage in tool.all_storages():
-            if storage is not None:
-                try:
-                    await storage.finalize()
-                except Exception:  # noqa: BLE001
-                    logger.warning("Failed to finalize rebuild storage", exc_info=True)
-        try:
-            finalize_share_data()
-        except Exception:  # noqa: BLE001
-            logger.warning("Failed to finalize LightRAG shared storage", exc_info=True)
-        await multimodal_embedder.aclose()
+                await tool.commit_held_chunks_baseline()
+                if any(item["errors"] for item in all_stats):
+                    print(_RESTORATION_FAILED, file=sys.stderr)
+                    exit_code = 1
     return exit_code
+
+
+class _CheckOnlyEmbedder:
+    """What a check embeds with: nothing. Its function names the model and dimension, which is
+    what the baselines and the vector tables are found by."""
+
+    supports_asymmetric = False
+
+    async def embed_texts(self, texts: Sequence[str], *, context: str = "document") -> Any:
+        raise RuntimeError("A check embeds nothing")
+
+
+def _open_embedder(embedding: EmbeddingSettings, *, scheduler: ModelScheduler) -> Any:
+    """The provider client the rebuild embeds with; settings it cannot be built from (a dimension
+    the model does not have, no endpoint) end the command with what is wrong."""
+    try:
+        return create_embedding_model(
+            embedding,
+            scheduler=scheduler,
+            telemetry=OtlpTelemetry(span_types=SPAN_TYPES, usage_buckets=provider_usage_buckets),
+        )
+    except ValueError as exc:
+        raise SystemExit(f"Nothing was rebuilt: the embedding cannot be used: {exc}") from None
+
+
+async def _probe_embedder(embedder: Any) -> None:
+    """Embed one string before any storage is touched, so a key, an endpoint or a dimension that
+    does not work ends the command before a vector has been dropped."""
+    try:
+        await embedder.embed_texts(["probe"])
+    except Exception as exc:
+        raise SystemExit(
+            f"Nothing was rebuilt: the embedding did not answer a probe ({type(exc).__name__}); "
+            "check the Connection, the model and the dimension."
+        ) from None
+
+
+def _finalize_share_data(finalize: Callable[[], None]) -> None:
+    try:
+        finalize()
+    except Exception:  # noqa: BLE001
+        logger.warning("Failed to finalize LightRAG shared storage", exc_info=True)
 
 
 def main() -> None:
@@ -439,17 +562,148 @@ def main() -> None:
         level=getattr(logging, config.observability.log_level.upper(), logging.INFO)
     )
 
-    exit_code = asyncio.run(
-        run_rebuild(
-            config=config,
-            target=args.target,
-            assume_yes=args.yes,
-            batch_size=args.batch_size,
-            restore_sidecar_alignment=args.restore_sidecar_alignment,
-        )
-    )
+    exit_code = asyncio.run(_run(config, args))
     if exit_code:
         raise SystemExit(exit_code)
+
+
+async def _run(config: DlightragConfig, args: argparse.Namespace) -> int:
+    """The command: a check beside the writers, which it only reports, or a rebuild that holds
+    the vector-rebuild lock exclusively from before its first read to its last write."""
+    connect = lock_connection(config)
+    if args.target == "check":
+        print(_writers_note(await writer_sessions(connect)))
+        return await _rebuild(config, args)
+    try:
+        async with exclusive_rebuild(connect):
+            return await _rebuild(config, args)
+    except VectorRebuildLockHeldError:
+        raise SystemExit(_WRITERS_RUNNING) from None
+
+
+def _writers_note(sessions: int) -> str:
+    if not sessions:
+        return "No writer holds the vector-rebuild lock; a rebuild may run."
+    return (
+        f"Writer sessions holding the vector-rebuild lock: {sessions}. A rebuild is refused "
+        f"until they stop ({_STOP_WRITERS})."
+    )
+
+
+async def _rebuild(config: DlightragConfig, args: argparse.Namespace) -> int:
+    moved = args.embedding_model is not None or args.embedding_dim is not None
+    embedding = await bindings_embedding(
+        config,
+        model=args.embedding_model,
+        dim=args.embedding_dim,
+        open_key=args.target != "check",
+    )
+    async with _held_embeddings(config) as held:
+        column = await held.memory_dimension()
+    if column is not None and column != embedding.dim:
+        raise SystemExit(
+            f"Nothing was rebuilt: Memory's vector column holds {column} dimensions and the "
+            f"embedding has {embedding.dim}; the column is created once and cannot change."
+        )
+    exit_code = await run_rebuild(
+        config=config,
+        embedding=embedding,
+        target=args.target,
+        assume_yes=args.yes,
+        batch_size=args.batch_size,
+        restore_sidecar_alignment=args.restore_sidecar_alignment,
+    )
+    if exit_code == 0 and moved:
+        print(await _publish_note(config, embedding))
+    return exit_code
+
+
+async def _publish_note(config: DlightragConfig, embedding: EmbeddingSettings) -> str:
+    """What to do next: a publication is refused while any workspace is recorded under another
+    embedding, and this command rebuilds one workspace at a time."""
+    try:
+        async with _held_embeddings(config) as held:
+            recorded = await held.corpus()
+    except ApplicationError:
+        recorded = ()
+    pending = sorted(
+        {
+            item.workspace
+            for item in recorded
+            if item.model != embedding.model or (item.dim is not None and item.dim != embedding.dim)
+        }
+    )
+    where = f" Still recorded under another embedding: {', '.join(pending)}." if pending else ""
+    return (
+        f"Workspace {config.deployment.workspace!r} is now embedded with {embedding.model!r} at "
+        f"{embedding.dim} dimensions. Every workspace must be rebuilt with it before Model "
+        f"Bindings are published, because a publication is refused while any is recorded "
+        f"under another.{where} Then publish Model Bindings whose embedding is that (Settings, "
+        "or dlightrag-models apply) and start the services."
+    )
+
+
+@asynccontextmanager
+async def _held_embeddings(config: DlightragConfig) -> AsyncIterator[PGHeldEmbeddings]:
+    """What the stored vectors say they were made with, read as a publication reads it."""
+    pg_pool.bind(config)
+    try:
+        yield PGHeldEmbeddings(
+            lightrag_environment=lightrag_backend_env(config),
+            kv_storage=config.storage.lightrag.kv_storage,
+            vector_storage=config.storage.lightrag.vector_storage,
+        )
+    finally:
+        await pg_pool.close()
+
+
+async def bindings_embedding(
+    config: DlightragConfig,
+    *,
+    model: str | None = None,
+    dim: int | None = None,
+    open_key: bool = True,
+) -> EmbeddingSettings:
+    """The embedding to rebuild with: the Model Bindings head's, read as the services read it.
+
+    The head already is the embedding of a corpus that is rebuilt to repair it. A corpus that is
+    moved to another model cannot be rebuilt with the head, because the publication check refuses
+    a head whose embedding is not the one the corpus is recorded with (a rebuild is how that is
+    changed, not a publication). So ``model`` and ``dim`` replace the head's own: the Connection
+    and every other option stay, and the head is published with the new embedding once the
+    rebuild has recorded it. Without ``open_key`` the Connection is not opened: a check needs the
+    model and the dimension, and no key.
+    """
+    try:
+        async with standalone_registry(config) as registry:
+            head = registry.head()
+            if head is None:
+                raise SystemExit(
+                    _UNREADABLE_BINDINGS if registry.head_state == "unreadable" else _NO_BINDINGS
+                )
+            assignment = head.document.embedding
+            embedding = (
+                head.embedding()
+                if open_key
+                else EmbeddingSettings.model_validate(
+                    {
+                        **assignment.model_dump(exclude={"connection"}),
+                        "api_key": None,
+                        "base_url": None,
+                    }
+                )
+            )
+    except ApplicationError as exc:
+        raise SystemExit(f"The Model Bindings embedding cannot be read: {exc}") from None
+    if model is None and dim is None:
+        return embedding
+    return EmbeddingSettings.model_validate(
+        {
+            **embedding.model_dump(),
+            "model": embedding.model if model is None else model,
+            "dim": embedding.dim if dim is None else dim,
+        }
+    )
 
 
 def _lightrag_surface(tool: DlightRAGRebuildTool) -> Any:
@@ -505,6 +759,7 @@ def _status_chunks(status_info: Any) -> list[str]:
 
 __all__ = [
     "DlightRAGRebuildTool",
+    "bindings_embedding",
     "build_parser",
     "main",
     "restore_sidecar_image_vectors",

@@ -267,7 +267,8 @@ class TestWebEdgeMiddleware:
         client = TestClient(self._app(self._config(issuer)))
         # A pasted-token cookie must not satisfy the edge-configured surface.
         pasted = base64.urlsafe_b64encode(b"irrelevant").decode().rstrip("=")
-        response = client.get("/web/", cookies={"dlightrag_web_auth": pasted})
+        client.cookies.set("dlightrag_web_auth", pasted)
+        response = client.get("/web/")
         assert response.status_code == 401
 
     def test_paste_path_stays_when_no_edge_is_configured(self) -> None:

@@ -2,6 +2,7 @@
 """Provider registry with lazy SDK loading."""
 
 import importlib
+from collections.abc import Mapping
 from typing import Any, cast
 
 from dlightrag.engine.ai.contracts import ApiFamily
@@ -33,6 +34,7 @@ def get_provider(
     api_family: ApiFamily = "chat_completion",
     timeout: float = 120.0,
     max_retries: int = 3,
+    request_headers: Mapping[str, str] | None = None,
 ) -> CompletionProvider:
     """Lazy-load and instantiate a provider by string name."""
     if api_family == "response" and provider != "openai":
@@ -46,14 +48,16 @@ def get_provider(
         api_family=api_family,
         timeout=timeout,
         max_retries=max_retries,
+        request_headers=request_headers,
     )
 
 
 def provider_for(settings: ModelSettings) -> CompletionProvider:
     """Build the provider adapter one chat-model endpoint's settings select.
 
-    Every client option the settings carry (credential, base URL, API family,
-    timeout, and the SDK retry budget) is applied here and nowhere else.
+    Every client option the settings carry (credential, request headers, base URL, API
+    family, timeout, and the SDK retry budget) is applied here and nowhere else. No client
+    follows a redirect, so an endpoint cannot carry the credential headers to another host.
     """
     return get_provider(
         settings.provider,
@@ -62,6 +66,7 @@ def provider_for(settings: ModelSettings) -> CompletionProvider:
         api_family=settings.api_family,
         timeout=settings.timeout,
         max_retries=settings.max_retries,
+        request_headers=settings.request_headers,
     )
 
 

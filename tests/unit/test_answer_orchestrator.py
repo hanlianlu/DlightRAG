@@ -10,13 +10,24 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from dlightrag.agent_modules.artifacts.tools import AttachArtifactArgs, attach_artifact_tool
+from dlightrag.application.answer.research.context import ContextAssembler
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
+from dlightrag.engine.agent.run.agentspace import RunAgentspace
+from dlightrag.engine.agent.run.compaction import CompactionOutcome
+from dlightrag.engine.agent.run.composer import child_forbidden_tools
+from dlightrag.engine.agent.run.continuation_handles import MAX_SPILL_HANDLES
+from dlightrag.engine.agent.run.contract import EvidenceBacking
+from dlightrag.engine.agent.run.effects import _record_prompt_cache
+from dlightrag.engine.agent.run.execution.operations import usage_from_snapshot_entries
+from dlightrag.engine.agent.run.orchestrator import (
+    RunOrchestrator,
+    _last_provider_input_tokens,
 )
+from dlightrag.engine.agent.run.published_artifacts import PublicationLimits
+from dlightrag.engine.agent.run.wrappers import resource_evidence
 from dlightrag.engine.agent.sealed_artifact import SealedArtifact
 from dlightrag.engine.agent.session.entries import AssistantMessageEntry
 from dlightrag.engine.agent.session.ids import EntryId, ProjectionId, SessionId
@@ -28,47 +39,34 @@ from dlightrag.engine.agent.tools.contracts import ToolResult
 from dlightrag.engine.agent.tools.files import ResourceReadRequest
 from dlightrag.engine.ai.messages import AssistantTurn
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
-from dlightrag.engine.answer.agentspace import RunAgentspace
-from dlightrag.engine.answer.compaction import CompactionOutcome
-from dlightrag.engine.answer.continuation_handles import MAX_SPILL_HANDLES
-from dlightrag.engine.answer.evidence import EvidenceLedger
-from dlightrag.engine.answer.orchestration.orchestrator import (
-    AnswerOrchestrator,
-    _last_provider_input_tokens,
-)
-from dlightrag.engine.answer.publication import PublicationLimits
-from dlightrag.engine.answer.research.runtime import (
-    _record_prompt_cache,
-    _usage_from_snapshot_entries,
-)
-from dlightrag.engine.answer.synthesizer import AnswerSynthesizer
-from dlightrag.engine.answer.tools.artifacts import AttachArtifactArgs, attach_artifact_tool
-from dlightrag.engine.answer.tools.composition import _resource_rows
+from dlightrag.engine.evidence.ledger import EvidenceLedger
 from dlightrag.engine.runtime.agentspace import CommittedSpillRecord
 from dlightrag.engine.runtime.settlements import InventoryPathRecord
-from tests.support.agent_browser import inert_browser_host
+from tests.support.agent_browser import inert_browser_options
+from tests.support.evidence import add_rows
+from tests.support.host_sandbox import HostEnvironment
+from tests.support.modules import RESEARCH_ACCEPTED, corpus_hosts, registry_of
 from tests.support.tool_helpers import recording_tool_runtime, tool_runtime
+from tests.support.tool_shapes import ToolShape
 from tests.support.workspace_store import InMemoryWorkspaceStore
 from tests.unit.conftest import answer_image_policy, answer_model_profile
 
 
-def _orchestrator(*, mode: str, model=None, retrieve=None, synthesizer=None, **options):
+def _orchestrator(*, model=None, retrieve=None, **options):
 
     profile = answer_model_profile()
 
     async def default_retrieve(_query: str):
         return MagicMock(contexts={"chunks": [], "entities": [], "relationships": []}, trace={})
 
-    return AnswerOrchestrator(
-        synthesizer=synthesizer or MagicMock(spec=AnswerSynthesizer),
-        retrieve_knowledge_base=retrieve or default_retrieve,
+    return RunOrchestrator(
+        hosts=corpus_hosts(retrieve or default_retrieve),
+        context_factory=ContextAssembler,
         model_func=model,
         stream_model_func=None,
         model_profile=profile,
         telemetry=NOOP_TELEMETRY,
-        resolved_mode=mode,  # type: ignore[arg-type]
-        search_toolchain=SearchToolchain(),
-        **options,
+        **{"modules": registry_of(ToolShape(), Path()), "accepted": RESEARCH_ACCEPTED, **options},
     )
 
 
@@ -99,8 +97,6 @@ async def test_an_explicit_skill_request_goes_to_the_parent_and_not_to_its_child
 
 
 def test_skills_bundle_tool_membership_differs_between_parent_and_child(tmp_path: Path) -> None:
-    from dlightrag.engine.answer.tools.composition import CHILD_FORBIDDEN_TOOLS
-
     owner_root = tmp_path / "owner"
     bundle = SkillsBundle(owner_root=owner_root)
 
@@ -112,62 +108,14 @@ def test_skills_bundle_tool_membership_differs_between_parent_and_child(tmp_path
     assert child == {"load_skill"}
     # Both mechanisms of ADR 0025 withhold them: the bundle offers a Child only `load_skill`,
     # and the table keeps a `tools` list from naming them back.
-    assert owner_skill_authority <= CHILD_FORBIDDEN_TOOLS
-
-
-@pytest.mark.asyncio
-async def test_fast_path_retrieves_then_streams_one_synthesis() -> None:
-    retrieval = MagicMock(
-        contexts={"chunks": [{"content": "grounded"}], "entities": [], "relationships": []},
-        trace={"retrieval": True},
-    )
-
-    retrieve_calls = 0
-
-    async def retrieve(query: str):
-        nonlocal retrieve_calls
-        retrieve_calls += 1
-        assert query == "question"
-        return retrieval
-
-    class Stream:
-        def __aiter__(self):
-            async def chunks():
-                yield "answer"
-
-            return chunks()
-
-    synthesizer = MagicMock(spec=AnswerSynthesizer)
-    synthesizer.generate_stream = AsyncMock(return_value=(retrieval.contexts, Stream()))
-    orchestrator = _orchestrator(mode="fast", retrieve=retrieve, synthesizer=synthesizer)
-    query_images = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
-    contexts, stream = await orchestrator.answer_stream(
-        "question",
-        query_images=query_images,
-    )
-    assert contexts == retrieval.contexts
-    assert stream is not None
-    assert [chunk async for chunk in stream] == ["answer"]
-    assert retrieve_calls == 1
-    synthesizer.generate_stream.assert_awaited_once()
-    assert synthesizer.generate_stream.await_args.kwargs["current_images"] == query_images
-
-
-@pytest.mark.asyncio
-async def test_research_cannot_bypass_agent_session_runtime() -> None:
-    async def model(**_kwargs):
-        return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
-
-    orchestrator = _orchestrator(mode="research", model=model)
-    with pytest.raises(RuntimeError, match="AgentSessionRuntime"):
-        await orchestrator.answer_stream("question")
+    assert owner_skill_authority <= child_forbidden_tools(registry_of(ToolShape(), tmp_path))
 
 
 def test_research_preparation_composes_closed_host_tools() -> None:
     async def model(**_kwargs):
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    prepared = _orchestrator(mode="research", model=model).prepare_run("question")
+    prepared = _orchestrator(model=model).prepare_run("question")
     names = {tool.name for tool in prepared.tools}
     assert "search_knowledge_base" in names
     assert "subagent_status" not in names
@@ -180,17 +128,17 @@ async def test_parent_prompt_advertises_artifacts_only_with_workspace_tools(
     async def model(**_kwargs):
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    orchestrator = _orchestrator(mode="research", model=model)
+    orchestrator = _orchestrator(model=model)
     orchestrator.bind_agentspace(
         RunAgentspace(
             epoch=1,
             workspace=tmp_path,
             spill_dir=tmp_path / "spill",
-            environment=LocalExecutionEnvironment(tmp_path),
+            environment=HostEnvironment(tmp_path),
         )
     )
     with_workspace = orchestrator.prepare_run("question")
-    without_workspace = _orchestrator(mode="research", model=model).prepare_run("question")
+    without_workspace = _orchestrator(model=model).prepare_run("question")
 
     with_messages = await with_workspace.context.control_turn(
         evidence=with_workspace.evidence,
@@ -229,9 +177,9 @@ async def test_e2_a_continuation_carries_the_note_the_parent_compacted(
     from dlightrag.engine.agent.environment.access import (
         AccessScheduler,
     )
+    from dlightrag.engine.agent.run.session_notes import SessionNotesPlane
     from dlightrag.engine.agent.tools.files import WriteArgs, write_tool
-    from dlightrag.engine.answer.agentspace import bind_run_agentspace
-    from dlightrag.engine.answer.session_notes import SessionNotesPlane
+    from tests.support.host_sandbox import bind_run_agentspace
     from tests.support.workspace_store import InMemoryWorkspaceStore
 
     async def model(**_kwargs):
@@ -250,7 +198,7 @@ async def test_e2_a_continuation_carries_the_note_the_parent_compacted(
         recorded_epoch=None,
         store=store,
     )
-    parent_environment = LocalExecutionEnvironment(parent.workspace)
+    parent_environment = HostEnvironment(parent.workspace)
     write = write_tool(parent_environment, AccessScheduler())
     written = await write.execute(
         WriteArgs(path="notes/findings.md", content=content), tool_runtime(tool_name="write")
@@ -286,7 +234,7 @@ async def test_e2_a_continuation_carries_the_note_the_parent_compacted(
         store=child_store,
         notes=await child_store.load_session_notes(session_id=session_id),
     )
-    orchestrator = _orchestrator(mode="research", model=model)
+    orchestrator = _orchestrator(model=model)
     orchestrator.bind_agentspace(
         child,
         child_store,
@@ -322,17 +270,15 @@ async def test_e2_a_continuation_carries_the_note_the_parent_compacted(
 
 
 def test_a_child_can_read_rendered_exactly_when_its_run_has_a_browser() -> None:
-    from dlightrag.engine.answer.tools.subagents import ChildContextSnapshot, ChildRequest
+    from dlightrag.engine.agent.run.children.subagents import ChildContextSnapshot, ChildRequest
 
     async def model(**_kwargs):
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
     def read_properties(*, browser: bool) -> dict[str, Any]:
         orchestrator = _orchestrator(
-            mode="research",
             model=model,
-            resource_reader=AsyncMock(),
-            browser=inert_browser_host() if browser else None,
+            **(inert_browser_options() if browser else {"resource_reader": AsyncMock()}),
         )
         child = orchestrator.prepare_child_session(
             ChildRequest(objective="investigate"),
@@ -352,17 +298,17 @@ def test_a_child_can_read_rendered_exactly_when_its_run_has_a_browser() -> None:
 
 
 def test_child_preparation_excludes_every_parent_subagent_control() -> None:
-    from dlightrag.engine.agent.session.ids import EntryId, SessionId
-    from dlightrag.engine.answer.tools.subagents import (
+    from dlightrag.engine.agent.run.children.subagents import (
         ChildContextSnapshot,
         ChildRequest,
         SubagentHost,
     )
+    from dlightrag.engine.agent.session.ids import EntryId, SessionId
 
     async def model(**_kwargs):
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    orchestrator = _orchestrator(mode="research", model=model)
+    orchestrator = _orchestrator(model=model)
     orchestrator._subagent_host = SubagentHost()  # same Host composition owner
     child = orchestrator.prepare_child_session(
         ChildRequest(objective="investigate"),
@@ -399,17 +345,17 @@ async def test_a_child_states_its_objective_once_and_a_steer_keeps_the_last_word
     The objective is its own User Entry rather than part of those instructions: restating
     it after the transcript would land behind the parent's steer that redirected it.
     """
-    from dlightrag.engine.agent.session.fold import WorkingContextProjection
-    from dlightrag.engine.answer.tools.subagents import (
+    from dlightrag.engine.agent.run.children.subagents import (
         ChildContextSnapshot,
         ChildRequest,
         SubagentHost,
     )
+    from dlightrag.engine.agent.session.fold import WorkingContextProjection
 
     async def model(**_kwargs):
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    orchestrator = _orchestrator(mode="research", model=model)
+    orchestrator = _orchestrator(model=model)
     orchestrator._subagent_host = SubagentHost()  # same Host composition owner
     objective = "Find every 2023 revenue figure."
     child = orchestrator.prepare_child_session(
@@ -457,18 +403,18 @@ async def test_a_child_states_its_objective_once_and_a_steer_keeps_the_last_word
 
 def _research_owner_with_subagents(tmp_path: Path, **options):
     """A parent that can compose path tools, so capability and authority both exist."""
-    from dlightrag.engine.answer.tools.subagents import SubagentHost
+    from dlightrag.engine.agent.run.children.subagents import SubagentHost
 
     async def model(**_kwargs):
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    orchestrator = _orchestrator(mode="research", model=model, **options)
+    orchestrator = _orchestrator(model=model, **options)
     orchestrator.bind_agentspace(
         RunAgentspace(
             epoch=1,
             workspace=tmp_path,
             spill_dir=tmp_path / "spill",
-            environment=LocalExecutionEnvironment(tmp_path),
+            environment=HostEnvironment(tmp_path),
         )
     )
     orchestrator._subagent_host = SubagentHost()
@@ -476,8 +422,8 @@ def _research_owner_with_subagents(tmp_path: Path, **options):
 
 
 def _prepared_child(orchestrator, **request_kwargs):
+    from dlightrag.engine.agent.run.children.subagents import ChildContextSnapshot, ChildRequest
     from dlightrag.engine.agent.session.ids import EntryId, SessionId
-    from dlightrag.engine.answer.tools.subagents import ChildContextSnapshot, ChildRequest
 
     return orchestrator.prepare_child_session(
         ChildRequest(objective="investigate", **request_kwargs),
@@ -502,17 +448,16 @@ def test_a_childs_default_is_its_parents_capability_minus_authority(tmp_path: Pa
     it. Subtracting the authority groups instead means the two sets differ by exactly
     that table, which is what this pins (ADR 0025).
     """
-    from dlightrag.engine.answer.tools.composition import CHILD_FORBIDDEN_TOOLS
-
     orchestrator = _research_owner_with_subagents(tmp_path)
+    forbidden = child_forbidden_tools(orchestrator._modules)
     parent_names = {tool.name for tool in orchestrator.prepare_run("question").tools}
     child_names = _child_tools(orchestrator)
 
     assert {"bash", "write", "edit", "materialize"} <= child_names
-    assert child_names & CHILD_FORBIDDEN_TOOLS == set()
+    assert child_names & forbidden == set()
     # Everything the parent holds that a Child does not is in the table, and the
     # Child's own guidance channel is the one addition for being a Child.
-    assert parent_names - child_names <= CHILD_FORBIDDEN_TOOLS
+    assert parent_names - child_names <= forbidden
     assert child_names - parent_names == {"ask_parent"}
     for authority in (
         "memory_remember",
@@ -528,7 +473,7 @@ def test_every_child_of_a_run_with_an_agent_browser_holds_the_browser_tool_unles
     tmp_path: Path,
 ) -> None:
     """The browser is capability: the table withholds nothing of it, and `tools` only narrows."""
-    orchestrator = _research_owner_with_subagents(tmp_path, browser=inert_browser_host())
+    orchestrator = _research_owner_with_subagents(tmp_path, **inert_browser_options())
     parent = {tool.name for tool in orchestrator.prepare_run("question").tools}
     child = {tool.name for tool in _prepared_child(orchestrator).tools}
 
@@ -542,7 +487,7 @@ def test_a_child_may_register_exactly_where_its_run_may_and_always_logs_in(
 ) -> None:
     """A Child's browser is its Run's, so the switch the Run was accepted with reaches it."""
     orchestrator = _research_owner_with_subagents(
-        tmp_path, browser=inert_browser_host(may_register=registration)
+        tmp_path, **inert_browser_options(may_register=registration)
     )
 
     parent, child = (
@@ -561,8 +506,6 @@ def test_a_child_may_register_exactly_where_its_run_may_and_always_logs_in(
 
 def test_an_explicit_tool_list_narrows_a_child_and_restores_nothing(tmp_path: Path) -> None:
     """`tools` only narrows: a name the Run does not offer or a Child may never hold is left out."""
-    from dlightrag.engine.answer.tools.composition import CHILD_FORBIDDEN_TOOLS
-
     orchestrator = _research_owner_with_subagents(tmp_path)
 
     narrowed = _child_tools(orchestrator, tools=["bash", "search_knowledge_base"])
@@ -572,7 +515,7 @@ def test_an_explicit_tool_list_narrows_a_child_and_restores_nothing(tmp_path: Pa
         orchestrator, tools=["bash", "no_such_tool", "memory_remember", "spawn_agent"]
     )
     assert tolerant == {"bash", "ask_parent"}
-    assert tolerant & CHILD_FORBIDDEN_TOOLS == set()
+    assert tolerant & child_forbidden_tools(orchestrator._modules) == set()
 
 
 async def test_a_child_narrowed_away_from_load_skill_is_not_shown_the_catalog(
@@ -609,6 +552,7 @@ async def test_a_parent_context_child_inherits_only_what_the_parent_has_settled(
     from datetime import UTC, datetime
     from types import SimpleNamespace
 
+    from dlightrag.engine.agent.run.children.subagents import ChildRequest
     from dlightrag.engine.agent.session.effects import ToolResultEntry
     from dlightrag.engine.agent.session.entries import (
         AssistantMessageEntry,
@@ -624,8 +568,7 @@ async def test_a_parent_context_child_inherits_only_what_the_parent_has_settled(
     )
     from dlightrag.engine.ai.messages import ToolCall
     from dlightrag.engine.ai.providers.openai_response import response_input
-    from dlightrag.engine.answer.evidence import EvidenceLedger
-    from dlightrag.engine.answer.tools.subagents import ChildRequest
+    from dlightrag.engine.evidence.ledger import EvidenceLedger
     from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 
     store = MemoryAgentSessionRepository[None]()
@@ -713,14 +656,14 @@ async def test_a_parent_context_child_inherits_only_what_the_parent_has_settled(
 def test_child_admission_record_is_shared_and_idempotent_across_retry() -> None:
     import hashlib
 
+    from dlightrag.engine.agent.run.attachment_replay import AttachmentOccurrence
+    from dlightrag.engine.agent.run.children.subagents import ChildContextSnapshot, ChildRequest
     from dlightrag.engine.agent.session.ids import EntryId, SessionId
     from dlightrag.engine.agent.tool_content import (
         ToolResourceAttachmentPart,
         VisualSource,
         tool_content_message_fields,
     )
-    from dlightrag.engine.answer.attachment_replay import AttachmentOccurrence
-    from dlightrag.engine.answer.tools.subagents import ChildContextSnapshot, ChildRequest
     from tests.support.resources import png as png_bytes
 
     async def model(**_kwargs):
@@ -743,7 +686,7 @@ def test_child_admission_record_is_shared_and_idempotent_across_retry() -> None:
         "is_error": False,
         **tool_content_message_fields((part,)),
     }
-    orchestrator = _orchestrator(mode="research", model=model)
+    orchestrator = _orchestrator(model=model)
     orchestrator._image_budget = answer_image_policy(max_images=4).new_budget()
     orchestrator.restore_child_attachment_snapshots({"res-1": payload})
     context = ChildContextSnapshot.from_values(
@@ -787,7 +730,7 @@ async def test_compaction_handles_put_the_runs_spills_before_its_evidence(tmp_pa
     pins is the wiring: a Run that spilled a Tool output holds that handle even
     when the Evidence ledger is empty and the handle's own text is gone.
     """
-    orchestrator = _orchestrator(mode="research")
+    orchestrator = _orchestrator()
     store = _RecordingWorkspaceStore()
     store.spills = [_spill_record("spill_read_ab12")]
     orchestrator.bind_agentspace(
@@ -815,7 +758,7 @@ async def test_session_note_names_come_from_the_runs_working_copy(tmp_path: Path
     registry could disagree with the Inventory about what the Run holds. The
     `artifacts/` path proves the filter is a directory rule, not a file-pattern one.
     """
-    orchestrator = _orchestrator(mode="research")
+    orchestrator = _orchestrator()
     store = _RecordingWorkspaceStore()
     store.inventory = [
         _inventory_record("artifacts/report.md"),
@@ -857,7 +800,7 @@ async def test_compaction_carries_the_spill_handles_into_the_projection(tmp_path
     argument crosses and is covered by test_compaction.py, so it is recorded here
     rather than rebuilt for a snapshot shape this path does not own.
     """
-    orchestrator = _orchestrator(mode="research")
+    orchestrator = _orchestrator()
     store = _RecordingWorkspaceStore()
     store.spills = [_spill_record("spill_grep_7f21")]
     store.inventory = [_inventory_record("notes/plan.md", size_bytes=1_240)]
@@ -925,7 +868,7 @@ async def test_reading_a_spill_admits_no_evidence_and_mints_no_citation(tmp_path
     spill_dir = tmp_path / "spills"
     spill_dir.mkdir()
     (spill_dir / "spill_read_ab12.txt").write_text("line one\nline two\n", encoding="utf-8")
-    orchestrator = _orchestrator(mode="research")
+    orchestrator = _orchestrator()
     orchestrator.bind_agentspace(
         RunAgentspace(epoch=1, workspace=tmp_path, spill_dir=spill_dir, environment=MagicMock()),
         _RecordingWorkspaceStore(),
@@ -941,7 +884,7 @@ async def test_reading_a_spill_admits_no_evidence_and_mints_no_citation(tmp_path
     assert result.text_content == "line one\nline two\n"
     assert result.effects.evidence_sources == ()
     # Exactly the predicate the ledger-backed wrapper admits rows on.
-    assert _resource_rows("read", result) == []
+    assert resource_evidence(EvidenceBacking("read"), result).items == ()
 
 
 @pytest.mark.asyncio
@@ -949,7 +892,7 @@ async def test_a_spill_handle_is_not_a_web_resource_to_read_rendered(tmp_path: P
     spill_dir = tmp_path / "spills"
     spill_dir.mkdir()
     (spill_dir / "spill_read_ab12.txt").write_text("line one\n", encoding="utf-8")
-    orchestrator = _orchestrator(mode="research")
+    orchestrator = _orchestrator()
     orchestrator.bind_agentspace(
         RunAgentspace(epoch=1, workspace=tmp_path, spill_dir=spill_dir, environment=MagicMock()),
         _RecordingWorkspaceStore(),
@@ -1000,7 +943,7 @@ async def test_the_summary_names_the_products_the_run_attached(tmp_path: Path) -
     """
     from dlightrag.engine.runtime.agentspace import RunArtifactRecord
 
-    orchestrator = _orchestrator(mode="research")
+    orchestrator = _orchestrator()
     store = _RecordingWorkspaceStore()
     store.artifacts = [
         RunArtifactRecord(
@@ -1029,7 +972,8 @@ async def test_the_summary_names_the_products_the_run_attached(tmp_path: Path) -
 
 def _one_passage_ledger() -> EvidenceLedger:
     evidence = EvidenceLedger()
-    evidence.add_rows(
+    add_rows(
+        evidence,
         [
             {
                 "chunk_id": "c0",
@@ -1040,7 +984,7 @@ def _one_passage_ledger() -> EvidenceLedger:
                 "_workspace": "alpha",
                 "metadata": {"source_type": "file"},
             }
-        ]
+        ],
     )
     return evidence
 
@@ -1126,7 +1070,7 @@ def test_recorded_child_usage_is_summed_not_dropped() -> None:
     Summing integers out of the recorded usage silently skipped the nested counters, so
     a Run that followed a Fast turn under-reported what it spent.
     """
-    total = _usage_from_snapshot_entries(
+    total = usage_from_snapshot_entries(
         snapshot_entries=[_assistant_entry(_RECORDED_USAGE_RECORD)],
     )
 
@@ -1139,12 +1083,11 @@ def test_recorded_child_usage_is_summed_not_dropped() -> None:
 
 @pytest.mark.asyncio
 async def test_response_input_usage_stops_a_systematically_undercounted_request() -> None:
+    from dlightrag.engine.agent.run.orchestrator import PreparedRun
     from dlightrag.engine.agent.session.fold import PriorTurns, WorkingContextProjection
     from dlightrag.engine.agent.session.ids import OperationId
     from dlightrag.engine.agent.session.runtime import CompactionRequired
     from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
-    from dlightrag.engine.answer.orchestration.orchestrator import PreparedRun
-    from dlightrag.engine.answer.research.context import ContextAssembler
 
     profile = ModelProfile(context_window_tokens=100_000)
     context = ContextAssembler(
@@ -1169,7 +1112,6 @@ async def test_response_input_usage_stops_a_systematically_undercounted_request(
         tools=[],
         evidence=evidence,
         working=WorkingContextProjection(),
-        registry=None,
         trace={},
         model_func=MagicMock(),
         stream_model_func=None,
@@ -1185,7 +1127,7 @@ async def test_response_input_usage_stops_a_systematically_undercounted_request(
     runtime_context.state = MagicMock(turn_count=1)
     runtime_context.meta.plan_digest = "a" * 64
 
-    assembled = await _orchestrator(mode="research").assemble_runtime_request(
+    assembled = await _orchestrator().assemble_runtime_request(
         run,
         runtime_context,
     )
@@ -1205,12 +1147,12 @@ async def test_a_declined_compaction_still_assembles_the_request(tmp_path: Path)
     projection cannot advance reassembles, declines, and reassembles forever
     without ever calling the provider.
     """
+    from dlightrag.engine.agent.run.orchestrator import PreparedRun
     from dlightrag.engine.agent.session.registers import RequestSnapshot
     from dlightrag.engine.agent.session.runtime import CompactionRequired
     from dlightrag.engine.ai.capacity import ModelProfile
-    from dlightrag.engine.answer.orchestration.orchestrator import PreparedRun
 
-    orchestrator = _orchestrator(mode="research")
+    orchestrator = _orchestrator()
     context = MagicMock()
     context.observe_provider_input = MagicMock()
     context.accounted_input_tokens = MagicMock(return_value=200_000)
@@ -1224,7 +1166,6 @@ async def test_a_declined_compaction_still_assembles_the_request(tmp_path: Path)
         tools=[],
         evidence=MagicMock(),
         working=MagicMock(),
-        registry=None,
         trace={},
         model_func=MagicMock(),
         stream_model_func=None,
@@ -1280,7 +1221,7 @@ def test_restoring_a_terminal_snapshot_keeps_the_provider_stop_reason(
     async def model(**_kwargs: Any) -> AssistantTurn:
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    orchestrator = _orchestrator(mode="research", model=model)
+    orchestrator = _orchestrator(model=model)
     prepared = orchestrator.prepare_run("question")
 
     orchestrator.restore_runtime_snapshot(
@@ -1315,7 +1256,7 @@ def test_an_attempt_that_attached_nothing_warns_of_no_delivery_but_still_labels_
     None
 ):
     """The warning follows an attached Artifact, whatever Skill ran; the label follows the seal."""
-    orchestrator = _orchestrator(mode="research")
+    orchestrator = _orchestrator()
     ledger = _loaded_sealed_ledger()
     orchestrator._delivery_ledger = ledger
 
@@ -1334,7 +1275,7 @@ def test_an_attempt_that_attached_nothing_warns_of_no_delivery_but_still_labels_
 
 def test_a_sealed_skill_attested_in_this_run_does_not_need_reads_or_a_clean_verifier() -> None:
     """Attestation is the gate; a skipped read is evidence, not a completion refusal on its own."""
-    orchestrator = _orchestrator(mode="research")
+    orchestrator = _orchestrator()
     ledger = DeliveryLedger()
     ledger.record_load(
         skill="sealed-report",
@@ -1422,7 +1363,7 @@ def test_a_resumed_attempt_labels_the_answer_for_a_skill_an_earlier_attempt_load
     async def model(**_kwargs: Any) -> AssistantTurn:
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    orchestrator = _orchestrator(mode="research", model=model)
+    orchestrator = _orchestrator(model=model)
     orchestrator._skills = SkillsBundle(builtin_root=_case_skill_root(tmp_path))
     orchestrator.prepare_run("question")  # the resumed attempt: a new, empty ledger
     assert orchestrator.delivery_findings().unsealed_labels == ()
@@ -1443,7 +1384,7 @@ async def test_a_resumed_attempt_follows_the_gates_verdict_on_an_attached_sealed
     tmp_path: Path, sealed: bool, labels: tuple[str, ...]
 ) -> None:
     """Attach, defer, resume: an attested attach comes back from the Run's events; a refused one does not."""
-    orchestrator = _orchestrator(mode="research", model=AsyncMock())
+    orchestrator = _orchestrator(model=AsyncMock())
     orchestrator._skills = SkillsBundle(builtin_root=_case_skill_root(tmp_path))
     orchestrator.prepare_run("question")
     orchestrator.restore_delivery_record(_load_events("c1", "succeeded"))
@@ -1458,7 +1399,7 @@ def test_restoring_a_snapshot_without_an_assistant_turn_states_the_model_stopped
     async def model(**_kwargs: Any) -> AssistantTurn:
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    orchestrator = _orchestrator(mode="research", model=model)
+    orchestrator = _orchestrator(model=model)
     prepared = orchestrator.prepare_run("question")
 
     orchestrator.restore_runtime_snapshot(prepared, _terminal_snapshot(assistant_stop_reason=None))
@@ -1468,7 +1409,7 @@ def test_restoring_a_snapshot_without_an_assistant_turn_states_the_model_stopped
 
 def test_a_goal_cannot_complete_while_a_sealed_skill_delivery_is_unattested() -> None:
     """The goal tool's completion gate reuses the attempt's delivery evidence, not a second rule."""
-    orchestrator = _orchestrator(mode="research")
+    orchestrator = _orchestrator()
     assert orchestrator.goal_completion_refusal() is None
 
     ledger = DeliveryLedger()
@@ -1523,7 +1464,7 @@ def test_a_goal_cannot_complete_while_a_sealed_skill_delivery_is_unattested() ->
 
 def test_a_corrected_sealed_artifact_clears_the_earlier_refusal_and_can_complete() -> None:
     """One refused attempt must not poison complete after the same Skill's gate attests a retry."""
-    orchestrator = _orchestrator(mode="research")
+    orchestrator = _orchestrator()
     ledger = DeliveryLedger()
     ledger.record_load(
         skill="sealed-report",

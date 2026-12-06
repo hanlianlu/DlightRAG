@@ -16,9 +16,9 @@ from dlightrag.engine.public_http import (
     normalize_public_http_url_identity,
 )
 from dlightrag.engine.rag.corpus.sources.base import SourceDocument
-from dlightrag.engine.rag.corpus.sources.source_contract import safe_source_filename
 from dlightrag.engine.rag.corpus.sources.uri import parse_remote_uri
 from dlightrag.engine.rag.corpus.sources.url import URLDataSource
+from dlightrag.engine.sources import safe_source_filename
 from tests.support.public_http import serve_public_http
 
 

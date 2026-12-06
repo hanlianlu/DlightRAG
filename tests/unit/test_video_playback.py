@@ -29,8 +29,8 @@ def test_metadata_free_video_links_offer_playback_without_rewriting_the_answer()
 def test_published_citation_keeps_its_role_when_a_recommendation_shares_its_url(query):
     from markdown_it.common.normalize_url import normalizeLink
 
-    from dlightrag.engine.answer.citations.contracts import SourceReference
-    from dlightrag.engine.answer.citations.projection import link_public_citations
+    from dlightrag.engine.evidence.citations.contracts import SourceReference
+    from dlightrag.engine.evidence.citations.projection import link_public_citations
 
     url = "https://vimeo.com/123456" + query
     source = SourceReference(

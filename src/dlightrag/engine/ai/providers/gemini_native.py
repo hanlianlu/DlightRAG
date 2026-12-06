@@ -512,12 +512,14 @@ class GeminiProvider(CompletionProvider):
 
     def _get_client(self) -> Any:
         if self._client is None:
-            # google-genai's Interactions client reads HttpRetryOptions.attempts as its
-            # retry count (it documents attempts as including the first request), so this
-            # is max_retries itself. google-genai raises an attempts of 0 to 1 before that
-            # client reads it, so a Gemini request retries at least once.
+            # HttpRetryOptions.attempts counts the first request; google-genai's Interactions
+            # client retries attempts - 1 times, so max_retries retries are max_retries + 1 attempts.
+            # google-genai's httpx clients follow redirects unless told not to, and httpx
+            # forwards custom headers across a redirect, so the credential would follow.
             options: dict[str, Any] = {
-                "retry_options": genai.types.HttpRetryOptions(attempts=self._max_retries)
+                "retry_options": genai.types.HttpRetryOptions(attempts=self._max_retries + 1),
+                "client_args": {"follow_redirects": False},
+                "async_client_args": {"follow_redirects": False},
             }
             if self._base_url is not None:
                 options["base_url"] = self._base_url

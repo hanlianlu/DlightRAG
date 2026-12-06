@@ -12,34 +12,38 @@ import httpx
 import pytest
 from pydantic import Field, ValidationError
 
+from dlightrag.agent_modules.corpus.tools import (
+    SearchInput,
+    _searched_workspaces,
+    knowledge_base_search_declaration,
+    knowledge_base_search_tool,
+)
+from dlightrag.agent_modules.web_search.tools import (
+    WebSearchInput,
+    web_evidence,
+    web_search_declaration,
+    web_search_tool,
+)
 from dlightrag.engine.agent.tools.contracts import (
     ToolDeclaration,
     ToolResult,
 )
-from dlightrag.engine.answer.evidence import EvidenceLedger
-from dlightrag.engine.answer.tools.search import (
-    SearchInput,
-    WebSearchInput,
-    _searched_workspaces,
-    knowledge_base_search_declaration,
-    knowledge_base_search_tool,
-    web_search_declaration,
-    web_search_tool,
-)
-from dlightrag.engine.answer.tools.web_search import web_context_rows
-from dlightrag.engine.answer.web_sources.contracts import (
+from dlightrag.engine.evidence.ledger import EvidenceLedger
+from dlightrag.engine.evidence.model import PassageItem
+from dlightrag.engine.evidence.public import public_contexts
+from dlightrag.engine.rag.retrieval.results import RetrievalResult
+from dlightrag.engine.web_sources.contracts import (
     WebExtractResult,
     WebSearchHit,
     WebSearchRequest,
     WebSearchResult,
     WebSourceUnavailable,
 )
-from dlightrag.engine.answer.web_sources.deepseek import DeepSeekWebSource, _search_query
-from dlightrag.engine.answer.web_sources.exa import ExaWebSource
-from dlightrag.engine.answer.web_sources.rotation import RotatingWebSource
-from dlightrag.engine.answer.web_sources.service import WebSourceService
-from dlightrag.engine.answer.web_sources.tavily import TavilyWebSource
-from dlightrag.engine.rag.retrieval.results import RetrievalResult
+from dlightrag.engine.web_sources.deepseek import DeepSeekWebSource, _search_query
+from dlightrag.engine.web_sources.exa import ExaWebSource
+from dlightrag.engine.web_sources.service import WebSourceService
+from dlightrag.engine.web_sources.tavily import TavilyWebSource
+from tests.support.model_connections import StaticPosition
 from tests.support.tool_helpers import recording_tool_runtime, tool_runtime
 
 _PAGE = {
@@ -61,7 +65,7 @@ def serve(monkeypatch: pytest.MonkeyPatch):
 
     def install(provider: str, handler) -> None:
         monkeypatch.setattr(
-            f"dlightrag.engine.answer.web_sources.{provider}._default_client",
+            f"dlightrag.engine.web_sources.{provider}._default_client",
             lambda: _client(handler),
         )
 
@@ -309,7 +313,7 @@ async def test_searches_running_beside_each_other_admit_evidence_in_source_order
     first_may_return.set()
     await searches
 
-    assert [(row["content"], row["reference_id"]) for row in ledger.contexts["chunks"]] == [
+    assert [(row.text, row.reference_id) for row in ledger.passages] == [
         ("first passage", "1"),
         ("second passage", "2"),
     ]
@@ -505,7 +509,7 @@ async def test_tavily_extract_keeps_one_exact_representation(serve) -> None:
     assert result.dropped_results == 1
 
 
-_DEEPSEEK = "dlightrag.engine.answer.web_sources.deepseek"
+_DEEPSEEK = "dlightrag.engine.web_sources.deepseek"
 _DEEPSEEK_SEARCH = "https://api.deepseek.com/v1/tools/search"
 _DEEPSEEK_FETCH = "https://api.deepseek.com/v1/tools/fetch"
 _DEEPSEEK_HIT = {
@@ -1052,7 +1056,7 @@ async def test_deepseek_response_bytes_are_bounded(monkeypatch: pytest.MonkeyPat
 
 
 async def test_provider_response_bytes_are_bounded(monkeypatch: pytest.MonkeyPatch, serve) -> None:
-    monkeypatch.setattr("dlightrag.engine.answer.web_sources.exa._MAX_RESPONSE_BYTES", 8)
+    monkeypatch.setattr("dlightrag.engine.web_sources.exa._MAX_RESPONSE_BYTES", 8)
     serve("exa", _responds({"results": []}))
     provider = ExaWebSource("k")
 
@@ -1096,6 +1100,17 @@ class _StubProvider:
         return None
 
 
+def _service(*stubs: _StubProvider, clock=None) -> WebSourceService:
+    """A service whose every adapter is one of these stubs, whatever key it is built with."""
+    return WebSourceService(
+        build={stub.name: lambda _key, stub=stub: stub for stub in stubs}, clock=clock
+    )
+
+
+def _chain(*names: str) -> tuple[StaticPosition, ...]:
+    return tuple(StaticPosition(name) for name in names)
+
+
 async def test_search_and_extract_fail_over_in_independent_orders() -> None:
     exa = _StubProvider(
         "exa",
@@ -1112,13 +1127,10 @@ async def test_search_and_extract_fail_over_in_independent_orders() -> None:
         ),
         extract=WebSourceUnavailable("tavily", "extract", "timeout"),
     )
-    service = WebSourceService(
-        search_providers=(exa, tavily),
-        extract_providers=(tavily, exa),
-    )
+    service = _service(exa, tavily)
 
-    searched = await service.search(WebSearchRequest("q"))
-    extracted = await service.extract("https://a.example", providers=("exa", "tavily"))
+    searched = await service.search(_chain("exa", "tavily"), WebSearchRequest("q"))
+    extracted = await service.extract(_chain("tavily", "exa"), "https://a.example")
 
     assert searched.provider == "tavily"
     assert searched.degradation == "Provider fallback: exa (timeout); used tavily."
@@ -1144,21 +1156,18 @@ async def test_a_provider_that_says_it_is_out_is_left_alone_for_a_minute() -> No
         ),
         extract=WebExtractResult("https://a.example", "text", provider="tavily"),
     )
-    service = WebSourceService(
-        search_providers=(exa, tavily),
-        extract_providers=(exa, tavily),
-        clock=lambda: now[0],
-    )
+    service = _service(exa, tavily, clock=lambda: now[0])
+    chain = _chain("exa", "tavily")
 
-    first = await service.search(WebSearchRequest("q"))
-    second = await service.search(WebSearchRequest("q"))
+    first = await service.search(chain, WebSearchRequest("q"))
+    second = await service.search(chain, WebSearchRequest("q"))
 
     assert (first.provider, second.provider) == ("tavily", "tavily")
-    assert first.degradation == "Provider fallback: exa (payment_required); used tavily."
+    assert first.degradation == "Provider fallback: exa (exhausted); used tavily."
     assert second.degradation == "Provider fallback: exa (cooling); used tavily."
     assert exa.search_calls == 1, "the dead provider was asked once, not once per call"
     # Extraction is a different leg: Exa's search credit says nothing about its contents call.
-    await service.extract("https://a.example", providers=("exa", "tavily"))
+    await service.extract(chain, "https://a.example")
     assert exa.extract_calls == 1
 
 
@@ -1174,10 +1183,11 @@ async def test_a_cooling_provider_is_asked_again_once_the_window_passes(caplog) 
         search=WebSearchResult((), provider="tavily"),
         extract=WebExtractResult("https://a.example", "text", provider="tavily"),
     )
-    service = WebSourceService(search_providers=(exa, tavily), clock=lambda: now[0])
+    service = _service(exa, tavily, clock=lambda: now[0])
+    chain = _chain("exa", "tavily")
 
     with caplog.at_level("WARNING"):
-        await service.search(WebSearchRequest("q"))
+        await service.search(chain, WebSearchRequest("q"))
     now[0] += 61.0
     exa.answer_search(
         WebSearchResult(
@@ -1185,14 +1195,14 @@ async def test_a_cooling_provider_is_asked_again_once_the_window_passes(caplog) 
             provider="exa",
         )
     )
-    recovered = await service.search(WebSearchRequest("q"))
+    recovered = await service.search(chain, WebSearchRequest("q"))
 
     assert recovered.provider == "exa"
     assert recovered.degradation is None, "a recovered provider leaves no fallback behind"
     assert exa.search_calls == 2
     # The failed attempt is on the operator's log once, with what a dashboard groups by.
     record = next(
-        item for item in caplog.records if item.message == "Web search provider unavailable"
+        item for item in caplog.records if item.message == "Web search credential unavailable"
     )
     assert (record.provider, record.operation, record.reason, record.status) == (
         "exa",
@@ -1219,15 +1229,16 @@ async def test_when_every_provider_is_cooling_one_probe_goes_out() -> None:
         search=WebSourceUnavailable("tavily", "search", "rate_limited", status=429),
         extract=WebExtractResult("https://a.example", "text", provider="tavily"),
     )
-    service = WebSourceService(search_providers=(exa, tavily), clock=lambda: now[0])
+    service = _service(exa, tavily, clock=lambda: now[0])
+    chain = _chain("exa", "tavily")
 
     with pytest.raises(WebSourceUnavailable) as refused:
-        await service.search(WebSearchRequest("q"))
-    assert "all search unavailable: exa:payment_required,tavily:rate_limited" in str(refused.value)
+        await service.search(chain, WebSearchRequest("q"))
+    assert "all search unavailable: exa:exhausted,tavily:exhausted" in str(refused.value)
 
     now[0] += 5.0
     exa.answer_search(WebSearchResult((), provider="exa"))
-    probed = await service.search(WebSearchRequest("q"))
+    probed = await service.search(chain, WebSearchRequest("q"))
 
     assert probed.provider == "exa"
     assert (exa.search_calls, tavily.search_calls) == (2, 1), "one probe, not the chain again"
@@ -1246,10 +1257,10 @@ async def test_a_failure_about_this_call_does_not_cool_the_provider() -> None:
         search=WebSearchResult((), provider="tavily"),
         extract=WebExtractResult("https://a.example", "text", provider="tavily"),
     )
-    service = WebSourceService(search_providers=(exa, tavily), clock=lambda: now[0])
+    service = _service(exa, tavily, clock=lambda: now[0])
 
-    await service.search(WebSearchRequest("q"))
-    await service.search(WebSearchRequest("q"))
+    await service.search(_chain("exa", "tavily"), WebSearchRequest("q"))
+    await service.search(_chain("exa", "tavily"), WebSearchRequest("q"))
 
     assert exa.search_calls == 2
 
@@ -1300,9 +1311,9 @@ async def test_extract_asks_only_the_providers_it_is_given() -> None:
         )
 
     exa, tavily = provider("exa"), provider("tavily")
-    service = WebSourceService(extract_providers=(exa, tavily))
+    service = _service(exa, tavily)
 
-    extracted = await service.extract("https://a.example", providers=("tavily",))
+    extracted = await service.extract(_chain("tavily"), "https://a.example")
 
     assert extracted.provider == "tavily"
     assert (exa.extract_calls, tavily.extract_calls) == (0, 1)
@@ -1331,12 +1342,11 @@ async def test_the_chains_end_with_deepseek() -> None:
         provider("tavily", works=False),
         provider("deepseek", works=True),
     )
-    service = WebSourceService(
-        search_providers=(exa, tavily, deepseek), extract_providers=(exa, tavily, deepseek)
-    )
+    service = _service(exa, tavily, deepseek)
+    chain = _chain("exa", "tavily", "deepseek")
 
-    searched = await service.search(WebSearchRequest("q"))
-    extracted = await service.extract("https://a.example", providers=("exa", "tavily", "deepseek"))
+    searched = await service.search(chain, WebSearchRequest("q"))
+    extracted = await service.extract(chain, "https://a.example")
 
     expected = "Provider fallback: exa (timeout), tavily (timeout); used deepseek."
     assert (searched.provider, searched.degradation) == ("deepseek", expected)
@@ -1368,12 +1378,15 @@ async def test_deepseek_is_left_alone_for_credit_but_not_for_a_per_second_limit(
         search=WebSearchResult((), provider="exa"),
         extract=WebExtractResult("https://a.example", "text", provider="exa"),
     )
-    service = WebSourceService(search_providers=(DeepSeekWebSource("dk"), exa), clock=lambda: 100.0)
+    service = WebSourceService(
+        build={"deepseek": DeepSeekWebSource, "exa": lambda _key: exa}, clock=lambda: 100.0
+    )
+    chain = (StaticPosition("deepseek", ("dk",)), StaticPosition("exa"))
     per_attempt = 2 if status == 429 else 1  # a 429 is asked for once more before it is final
 
-    first = await service.search(WebSearchRequest("q"))
+    first = await service.search(chain, WebSearchRequest("q"))
     asked_by_first = asked
-    second = await service.search(WebSearchRequest("q"))
+    second = await service.search(chain, WebSearchRequest("q"))
 
     assert first.provider == second.provider == "exa"
     assert asked_by_first == per_attempt
@@ -1407,10 +1420,11 @@ async def test_a_provider_answers_with_its_second_key_without_the_chain_moving_o
         extract=WebExtractResult("https://a.example", "text", provider="tavily"),
     )
     keys = {"one": first, "two": second}
-    rotating = RotatingWebSource(name="exa", secrets=("one", "two"), build=lambda key: keys[key])
-    service = WebSourceService(search_providers=(rotating, tavily))
+    service = WebSourceService(build={"exa": lambda key: keys[key], "tavily": lambda _key: tavily})
 
-    result = await service.search(WebSearchRequest("q"))
+    result = await service.search(
+        (StaticPosition("exa", ("one", "two")), StaticPosition("tavily")), WebSearchRequest("q")
+    )
 
     assert (result.provider, result.degradation) == ("exa", None)
     assert (first.search_calls, second.search_calls, tavily.search_calls) == (1, 1, 0)
@@ -1438,16 +1452,14 @@ async def test_the_chain_falls_through_only_after_every_key_of_a_provider_is_out
         extract=WebExtractResult("https://a.example", "text", provider="tavily"),
     )
     keys = {"one": first, "two": second}
-    rotating = RotatingWebSource(
-        name="exa",
-        secrets=("one", "two"),
-        build=lambda key: keys[key],
+    service = WebSourceService(
+        build={"exa": lambda key: keys[key], "tavily": lambda _key: tavily},
         clock=lambda: now[0],
     )
-    service = WebSourceService(search_providers=(rotating, tavily), clock=lambda: now[0])
+    chain = (StaticPosition("exa", ("one", "two")), StaticPosition("tavily"))
 
-    first_answer = await service.search(WebSearchRequest("q"))
-    second_answer = await service.search(WebSearchRequest("q"))
+    first_answer = await service.search(chain, WebSearchRequest("q"))
+    second_answer = await service.search(chain, WebSearchRequest("q"))
 
     assert first_answer.provider == second_answer.provider == "tavily"
     assert first_answer.degradation == "Provider fallback: exa (exhausted); used tavily."
@@ -1504,7 +1516,7 @@ async def test_empty_search_is_success_not_quality_based_fallback() -> None:
         ),
         extract=WebSourceUnavailable("tavily", "extract", "unused"),
     )
-    result = await WebSourceService(search_providers=(first, second)).search(WebSearchRequest("q"))
+    result = await _service(first, second).search(_chain("exa", "tavily"), WebSearchRequest("q"))
 
     assert result.hits == ()
     assert second.search_calls == 0
@@ -1514,23 +1526,26 @@ def _hit(url: str, text: str, **kwargs) -> WebSearchHit:
     return WebSearchHit(url=url, title=kwargs.pop("title", "T"), text=text, **kwargs)
 
 
-def test_web_context_rows_use_final_url_and_web_resource_metadata() -> None:
-    rows = web_context_rows(
+def test_web_evidence_uses_final_url_and_web_resource_metadata() -> None:
+    items = web_evidence(
         [
             _hit("https://a/x#one", "one"),
             _hit("https://a/x#two", "two"),
             _hit("https://a/x", "one"),
         ]
-    )
+    ).items
 
-    assert len(rows) == 2
-    assert len({row["reference_id"] for row in rows}) == 1
-    metadata = rows[0]["metadata"]
-    assert metadata["source_uri"] == "https://a/x"
-    assert metadata["resource_kind"] == "web"
-    assert metadata["admission_origin"] == "search"
-    assert metadata["acquisition"] == "exa_search"
-    assert rows[0]["_workspace"] == "__web_search__"
+    assert len(items) == 2
+    assert all(isinstance(item, PassageItem) for item in items)
+    first = items[0]
+    assert isinstance(first, PassageItem)
+    assert len({item.reference_id for item in items if isinstance(item, PassageItem)}) == 1
+    assert first.source.kind == "web_search"
+    assert first.source.uri == "https://a/x"
+    assert first.source.origin == "search"
+    assert first.source.value("resource_kind") == "web"
+    assert first.source.value("acquisition") == "exa_search"
+    assert public_contexts(items)["chunks"][0]["_workspace"] == "__web_search__"
 
 
 async def test_search_tool_reports_partial_drop_and_provider_degradation() -> None:
@@ -1554,7 +1569,7 @@ async def test_search_tool_reports_partial_drop_and_provider_degradation() -> No
     assert "Provider fallback" in result.text_content
     # The page's handle is printed once, on its document heading, not listed here too.
     assert "res-1" not in result.text_content
-    assert evidence.contexts["chunks"][0]["metadata"]["resource_id"] == "res-1"
+    assert evidence.passages[0].source.resource_id == "res-1"
 
 
 async def test_a_web_search_states_each_source_page_once() -> None:

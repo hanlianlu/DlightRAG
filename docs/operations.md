@@ -12,16 +12,22 @@ Deployments follow the
 | I want to | Section |
 |---|---|
 | Erase and rebuild my development environment | [Full Development Reset](#full-development-reset) |
+| Back up the deployment, or move it to another machine | [Backup And Moving To Another Machine](#backup-and-moving-to-another-machine) |
 | Recover a PostgreSQL container that will not start | [PostgreSQL startup recovery](postgresql.md#startup-recovery) |
 | Diagnose or size Run workers and mutation lanes | [RunRuntime And Durable Query And Corpus Mutation Runs](#runruntime-and-durable-query-and-corpus-mutation-runs) |
 | Cut a release | [Release Distribution](#release-distribution) |
 | Update a dependency or a pinned image | [Updating Dependencies](#updating-dependencies) |
+| Move to a new PostgreSQL major | [Upgrading PostgreSQL](#upgrading-postgresql) |
 | Render a chart or an HTML report | [Agent Chart Rendering](#agent-chart-rendering) |
 | Install, run, or switch a parser | [Parser Services](#parser-services) |
+| Run the Agent's sandbox service, or move its volumes to their fixed names | [Agent Sandbox Service](#agent-sandbox-service) |
+| Deploy for many owners on Kubernetes with Kata | [SaaS Deployment](#saas-deployment) |
 | Run the Agent Browser pool | [Agent Browser Pool](#agent-browser-pool) |
 | Retry or clean up a failed ingestion | [Product Document Finalization And Failed Ingestion Cleanup](#product-document-finalization-and-failed-ingestion-cleanup) |
 | Rebuild BM25 | [Workspace BM25 Rebuild](#workspace-bm25-rebuild) |
 | Rebuild vectors offline | [Offline Vector Storage Rebuild](#offline-vector-storage-rebuild) |
+| Set a deployment's models from a file | [Model Configuration](#model-configuration) |
+| Move a deployment from model keys in `.env` to Model Connections | [Moving To Model Connections](#moving-to-model-connections) |
 | Rotate the key ring | [Key Ring Rotation](#key-ring-rotation) |
 | Debug the Agent Mailbox | [Agent Mailbox](#agent-mailbox) |
 | Bring up the ClickStack stack | [Local ClickStack Observability](#local-clickstack-observability) |
@@ -54,9 +60,10 @@ prompt, never target validation. Native mode refuses non-loopback hosts unless
 reset leaves API/MCP/readers/writers stopped; start one writer separately so it
 creates baseline schema.
 
-The Docker reset deletes three volumes by name (`pg18_data`, `dlightrag_data`,
-`dlightrag_agent_workspaces`) and keeps every other volume of the Compose project,
-`dlightrag_owner_skills` among them. It does not run `docker compose down -v`, which
+The Docker reset deletes three volumes by their Compose keys (`postgres_data`, `dlightrag_data`,
+`dlightrag_agent_workspaces`; the last is Docker's `<project>-agentspaces`) and keeps every other volume of the Compose project,
+`dlightrag_owner_skills` among them. It first force-removes the Run sandboxes (and their egress sidecars) that mount those volumes, which
+are not Compose containers and would keep Docker from removing them. It does not run `docker compose down -v`, which
 deletes every volume of the project, the kept ones included; do not run that yourself on
 a deployment whose volumes you want to keep.
 
@@ -71,13 +78,94 @@ This differs from `scripts/reset_workspace.py`, which resets authorized Corpus
 Workspaces through Reset Runs of an application it starts itself. Neither
 delegates to the other.
 
+## Backup And Moving To Another Machine
+
+Git carries the code, the documentation and `config.yaml`. Everything the Docker Compose
+deployment learns while it runs lives outside git, and `make backup` / `make restore` carry it:
+
+| What | Where it lives | In a backup |
+|---|---|---|
+| Code, docs, `config.yaml`, `docker-compose.yml` | git | no: clone the repository |
+| Secrets (`.env`) | the checkout, ignored by git | **no**: move it by hand |
+| Database: conversations, accounts, Runs, the corpus's graph, vectors and status | volume `postgres_data` (`dlightrag_postgres_data`) | `postgres_data.dump` (`pg_dump`, custom format) |
+| Working directory: corpus files, Web state, and the key ring `connection-keyring.json` | volume `dlightrag_data` | `dlightrag_data.tar.gz` |
+| Agent workspaces | volume `dlightrag_agent_workspaces` (`dlightrag-agentspaces`) | `dlightrag_agent_workspaces.tar.gz` |
+| Owner Skills | volume `dlightrag_owner_skills` (`dlightrag-owner-skills`) | `dlightrag_owner_skills.tar.gz` |
+| Global Skills | host directory `~/.dlightrag/skills` (`COMPOSE_GLOBAL_SKILLS_DIR`) | no: copy it by hand if you use it |
+| Images, the ClickStack telemetry stack | Docker | no: built again; telemetry starts empty |
+
+
+The key ring seals every Model Connection key, Personal Connection Grant and Agent Account password
+([Security](security.md#model-connections)), and it is kept out of the database so that the database's
+backups, which hold the sealed envelopes, hold nothing that opens them. `make backup` writes the
+ring (in the working-directory tarball) beside the database dump, so one backup folder opens both:
+keep it as secret as `.env`, and for a stronger split take `connection-keyring.json` out of the tarball
+into a password manager or an encrypted store of its own and do not keep it with the dump. A database
+restored **without** the ring keeps its Connections but cannot open them: every one reads
+`sealed_unreadable` (`/health` says `models: sealed_unreadable`), Runs that need a model defer, and
+an administrator enters the keys again in Settings, or with `dlightrag-models apply`. Restore the ring from
+the same backup as the database, or the same ring file on any machine that serves it.
+
+### Taking A Backup
+
+```bash
+make backup
+```
+
+It reads the running stack and never rebuilds, restarts or stops a container. It writes
+`~/dlightrag-backups/<UTC date and time>/` (for example `2026-11-28T0852Z`), readable only by
+you, with each file above and a `manifest.txt` of their SHA-256 sums and sizes. The folder appears
+only when every file is written. The database dump is one consistent snapshot. Each volume is read
+on its own, and a file a Run changes while tar reads it is reported. For a clean cut, take the
+backup while no Run is going.
+
+`BACKUP_ROOT` changes the parent folder. `BACKUP_KEEP=N` keeps the newest N backups and deletes
+older ones; by default every backup is kept. Nothing schedules a backup.
+
+### Moving To Another Machine
+
+1. On the old machine: `make backup`.
+2. Copy the backup folder to the new machine (an external disk, or `scp -r`). Move `.env` on its
+   own, through a secure channel such as a password manager or an encrypted transfer. The
+   manifest names it as missing on purpose.
+3. On the new machine: install Docker Desktop and clone the repository into a folder named
+   `DlightRAG`. Compose derives the project name, and with it the name of every volume that
+   has no fixed one, from the folder name. With another folder name, set
+   `COMPOSE_PROJECT_NAME=dlightrag` for `make restore` and for every `docker compose`
+   command, or the stack will look for other volumes. The volumes the Agent's sandboxes mount
+   (the Agentspaces, the owner Skills and a capability's shared data) have fixed names that no project
+   name changes ([Volume Names](#volume-names)).
+4. Put `.env` in the checkout's root, then build the images: `docker compose build`.
+5. Before the first `docker compose up`: `make restore BACKUP=/path/to/2026-11-28T0852Z`.
+6. `docker compose up -d`, and check the Web.
+7. Once the new machine works, stop the old one (`docker compose stop`). Two stacks running at
+   once would both fire the Schedules.
+
+`make restore` first checks every file against the manifest and stops at the first mismatch.
+It refuses a volume that a running container uses, and a volume that already holds data,
+unless `FORCE=1` is set, which empties that volume first. It names every refusal before
+changing anything. It creates the volumes with Compose's labels, so `docker compose up` adopts
+them. It restores the database through a temporary PostgreSQL container that initialises the
+volume with the user, password and database from `.env`, as the Compose service would.
+
+To test a backup, restore it under a throwaway project name, then remove those volumes by name.
+Every volume, the three a sandbox mounts included, is named from the project, so a throwaway
+project never reaches the live stack's volumes, on a machine that runs the stack or not. The name
+must have no underscore (`make restore` refuses one).
+
+```bash
+COMPOSE_PROJECT_NAME=dlightrag-restoretest make restore BACKUP=$HOME/dlightrag-backups/2026-11-28T0852Z
+docker volume ls -q | grep '^dlightrag-restoretest[_-]' | xargs docker volume rm
+```
+
 ## RunRuntime And Durable Query And Corpus Mutation Runs
 
 - Start a writer before readers: the writer creates the schema, and readers
   only validate it. Workers sharing a database must run the same model roles,
   Agent execution mode, Answer policy, `answer.agent.connections` policy, and
   `answer.agent.browser` endpoints (the pool's leases are shared); each owner
-  enables their own Connections.
+  enables their own Connections. They share one sandbox service
+  (`answer.agent.sandbox.url`) and mount the same volumes it mounts into sandboxes.
 - Shared mounts, worker capacity, and recovery after a crash or shutdown are in
   [Workers And Scaling](run-runtime.md#workers-and-scaling). Monitor
   `dlightrag_runs`, `dlightrag_run_events`, `dlightrag_blobs`, and
@@ -98,8 +186,8 @@ delegates to the other.
   restart. It never claims a Run before then.
 
 `make validate-runtime` runs the RunRuntime failure matrix (`runtime-faults`,
-which needs a reachable PostgreSQL), the PostgreSQL 18 convergence gate
-(`runtime-pg18`), and the [load campaign](run-runtime.md#load-evidence), all with
+which needs a reachable PostgreSQL), the PostgreSQL convergence gate
+(`runtime-pg`), and the [load campaign](run-runtime.md#load-evidence), all with
 fake models and no external parser.
 
 Retention needs no cron; what it removes and when is in
@@ -113,7 +201,7 @@ whose execution is `disabled` and which names no root has nothing to audit.
 
 ## Updating Dependencies
 
-Six planes carry versions, and only two are automated: Dependabot opens a weekly pull
+Seven planes carry versions, and only two are automated: Dependabot opens a weekly pull
 request for GitHub Actions and for the frontend's npm tree. Every other plane is a
 deliberate upgrade — change the source of truth, then run the gate that compares the
 copies.
@@ -124,7 +212,8 @@ copies.
 | Frontend npm | `frontend/package.json` and its lock | the Dependabot pull request, or `npm --prefix frontend update` | `make frontend-ci`, `make frontend-audit` |
 | Chart renderer npm | `chart-render/package.json` and its lock | the Dependabot pull request, or `npm --prefix chart-render install echarts@latest` | `make chart-render-test` |
 | Agent Browser | **one** Playwright version, in four literals a person edits: the client pin in `pyproject.toml`, `ARG PLAYWRIGHT_VERSION` in `agent-browser/browser/Dockerfile`, the server's `package.json`, and the `dlightrag-agent-browser:<version>` image tag in `docker-compose.yml`. `uv.lock` and `package-lock.json` are generated from those, the base image tag is interpolated from the ARG, and the Dockerfile asserts the installed npm copy against it | change the four together, then rebuild the pool image — the tag is what makes Compose build rather than reuse a stale 3.5 GB image | `make platform-check` refuses until they agree |
-| Base images and toolchains | `Dockerfile` (`python:`, `node:`, `rust:`, `UV_VERSION`, `RESVG_VERSION`), `postgres/Dockerfile`, the observability stack's image tags in `packages/observability/compose.yaml` | edit the tag or `ARG`, rebuild | `make ci-full` for PostgreSQL, `make hyperdx-up` for the stack |
+| Agent sandbox service | **one** OpenSandbox release, in four literals a person edits: the `opensandbox==` client pin in `pyproject.toml` and the `opensandbox/server`, `opensandbox/execd` and `opensandbox/egress` image tags (`release-<version>`) in `docker-compose.yml`; `uv.lock` is generated from the pin | change the four together, run `uv lock --upgrade-package opensandbox`, then recreate the service with `docker compose up -d opensandbox` | `make platform-check` refuses until they agree |
+| Base images and toolchains | `Dockerfile` (`python:`, `node:`, `rust:`, `UV_VERSION`, `RESVG_VERSION`, `RIPGREP_VERSION`, `FD_VERSION` with their SHA-256 digests), `postgres/Dockerfile` (the `postgres:` base tag and the three extension package `ARG`s; a new major is [a data migration](#upgrading-postgresql)), the observability stack's image tags in `packages/observability/compose.yaml` | edit the tag or `ARG`, rebuild | `make ci-full` for PostgreSQL, `make hyperdx-up` for the stack |
 | MinerU sidecar | the pinned LightRAG client decides the range; `.env.mineru` overrides either end | `make mineru-install`, then `make mineru-service-start` | `curl http://127.0.0.1:8210/health` |
 
 Two rules make this safe. **A version moves in one place, and a gate compares the
@@ -147,13 +236,9 @@ one is lower. Profile Memory's setup does the same in its own database. A databa
 at or above the server's release, without the extension, or on a version that is not a
 dotted number is left alone.
 
-Moving `pg_textsearch` from 1.4.0 to 1.5.1 needs nothing else. The update scripts only add
-functions and the `tsquery` operator to the BM25 operator family. The segment format is
-unchanged, and the index metapage moves from version 8 to 9 in place at the index's first
-write, so no `REINDEX` is required (one would only make the index keep documents whose
-tsvector is empty, which older indexes dropped). `dlightrag-rebuild-bm25` is not needed
-either. The update script refuses to run unless `pg_textsearch` is in
-`shared_preload_libraries`.
+The update script refuses to run unless `pg_textsearch` is in `shared_preload_libraries`.
+A release whose notes say the index format changed also needs `dlightrag-rebuild-bm25`
+([Workspace BM25 Rebuild](#workspace-bm25-rebuild)).
 
 A refused update (a managed role that does not own the extension) is logged once as
 `PostgreSQL extension pg_textsearch stays at X while the server carries Y` and startup goes
@@ -165,13 +250,84 @@ SELECT installed_version, default_version FROM pg_available_extensions WHERE nam
 ALTER EXTENSION pg_textsearch UPDATE;
 ```
 
+### Upgrading PostgreSQL
+
+A new PostgreSQL major is a data migration, not an image rebuild: the data directory is tied
+to the major that wrote it. The image keeps it at `/var/lib/postgresql/<major>/docker` in the
+`postgres_data` volume, so a new major's image starts an empty cluster in its own directory and
+leaves the old one untouched beside it. Move the data by dump and restore. `pg_upgrade` is not
+used: the official image carries only one major's binaries, and a restore rebuilds every index
+under the new server's extension libraries (BM25 and HNSW included) and under its glibc, whose
+collation may sort text differently from the old image's (PostgreSQL 19's image moved from
+Debian bookworm to trixie).
+
+1. Stop every client, after any long job in the API container has finished
+   (`docker top dlightrag-dlightrag-api-1 -eo pid,etime,args` lists them; never kill one):
+
+   ```bash
+   docker compose stop dlightrag-api dlightrag-mcp dlightrag-reader
+   ```
+
+2. Dump the whole cluster (every database, and every role with its password hash) from the old
+   server, which is still running, into a file only you can read:
+
+   ```bash
+   (umask 077 && mkdir -p ~/dlightrag-backups && docker compose exec -T postgres \
+     sh -c 'pg_dumpall -U "$POSTGRES_USER"' \
+     > ~/dlightrag-backups/postgres-dumpall-$(date -u +%Y%m%dT%H%M%SZ).sql)
+   ```
+
+3. Check out the change that moves `postgres/Dockerfile`, `REQUIRED_POSTGRES_MAJOR` and the
+   `dlightrag-postgres:pg<major>` tag, then start the new server. Its first start creates the
+   new major's empty cluster, with the `.env` user, password and database, and runs `init.sql`.
+   `.env` must still hold the password the old database used: the dump sets the role's old
+   password hash back, so a new one would stop matching.
+
+   ```bash
+   docker compose build postgres
+   docker compose up -d --no-deps postgres
+   ```
+
+4. Restore. The empty database `init.sql` made gives way to the dumped one; the only expected
+   error is that the bootstrap role already exists:
+
+   ```bash
+   docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d postgres -c "DROP DATABASE \"$POSTGRES_DB\" WITH (FORCE)"'
+   docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d postgres -q' < ~/dlightrag-backups/postgres-dumpall-<stamp>.sql
+   docker compose exec -T postgres sh -c 'vacuumdb -U "$POSTGRES_USER" --all --analyze-in-stages'
+   ```
+
+   The restore's `CREATE INDEX` statements build every BM25 index with the new `pg_textsearch`
+   and `pg_jieba`, and no table stores a `tsvector`, so `dlightrag-rebuild-bm25` is not needed.
+
+5. Check `SELECT version()`, the extension versions in `pg_extension`, and row counts of the
+   main tables against the old server, then start the stack (`docker compose up -d`) and take a
+   fresh `make backup`.
+
+6. Until the new server has proved itself, the old cluster stays where it was, and a rollback
+   is checking out the previous commit and running `docker compose up -d --build`. Then delete
+   it:
+
+   ```bash
+   docker compose exec postgres rm -rf /var/lib/postgresql/<old major>
+   ```
+
+Deployments from before PostgreSQL 19 kept the database in the volume `pg18_data`
+(`<project>_pg18_data`), not `postgres_data`. The steps are the same; step 3 creates the
+`postgres_data` volume, and step 6 is `docker volume rm <project>_pg18_data`. Their backups name
+the database dump `pg18_data.dump`: before `make restore`, rename the file to
+`postgres_data.dump` and the same name in its `manifest.txt` line (the digest is unchanged).
+
+The memory package's own stack (`packages/memory/compose.yaml`) moves the same way, with
+`-f packages/memory/compose.yaml` on every command and its `memory_pg_data` volume.
+
 ## Release Distribution
 
 DlightRAG ships as a repository, not as a package: a deployment clones this
 repository and runs Compose or a native process, or adds the clone as an
 editable path dependency. No workflow publishes DlightRAG to a package index,
 no workflow publishes an image either — Compose and CI build
-`dlightrag-postgres:pg18` from `postgres/`, so nothing depends on a registry,
+`dlightrag-postgres:pg19` from `postgres/`, so nothing depends on a registry,
 a credential or a pinned digest — and `v*` tags only mark releases on GitHub.
 
 A release is one command:
@@ -215,11 +371,9 @@ Skill has the Research agent write an Apache ECharts option and pipe it to
 image's `node` and rasterizes the SVG with `resvg` into a PNG; `--svg` adds a
 vector file and `--html` a self-contained interactive page. The house theme
 always applies, and Noto Sans SC is the only font `resvg` loads, so a font name
-an option writes still draws. A native process gets both commands from
-`make chart-render-link`, which installs ECharts and links them into the project
-environment; rasterizing is what the image's `resvg` and Noto Sans SC add, so
-without them `html-report` builds a report and `echarts-render` stops at the
-missing rasterizer.
+an option writes still draws. An Agent's processes run in a sandbox of the image, which
+carries both commands. Rasterizing is what the image's `resvg` and Noto Sans SC add, so without
+them `html-report` builds a report and `echarts-render` stops at the missing rasterizer.
 
 `html-report` is the interactive half. It turns an HTML fragment (prose,
 slicers, pages, and one JSON block per chart) into one self-contained report
@@ -325,7 +479,7 @@ draw PNGs skip, and under `CI` they fail, so a gate cannot silently not run.
 into `.chart-tools/fonts/dlightrag`, and prints the export line. That directory
 is also where an Agent embeds a PDF from: `fpdf2`'s built-in fonts are Latin-1 and
 it reads no environment of its own, so `office-documents` names both this variable
-and the image's path, and a native Run without either has nothing to embed.
+and the image's path, and a process outside the image without either has nothing to embed.
 
 ## Parser Services
 
@@ -395,6 +549,269 @@ and resumes its cohort the same way. The Run's ten dependency deferrals bound
 this, because a document that crashes or exhausts the parser service (an
 out-of-memory kill, for example) looks like an outage on every attempt: the
 eleventh fails the Run as `dependency_unavailable`.
+
+## Agent Sandbox Service
+
+The Agent's processes run in sandboxes that an OpenSandbox server creates, one per Run, from the
+application's own image ([ADR 0122](adr/0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)).
+The bundled Compose stack runs that server as the `opensandbox` service and binds its address into
+`dlightrag-api`, `dlightrag-mcp` and `dlightrag-reader`
+([fields](configuration.md#research-agent); what a sandbox sees and reaches is in
+[Security](security.md#answer-resources-and-execution)). The service is configured inline in
+`docker-compose.yml`, because the one host path it may bind, the operator-global Skills, must be the
+path the application is told.
+
+- **API key.** One variable in `.env`, `DLIGHTRAG_ANSWER__AGENT__SANDBOX__API_KEY`, is both
+  what the application calls the service with and what the service answers to. Generate it once
+  with `openssl rand -hex 32`. Compose refuses to start without it, so the service never runs open.
+  Keep it out of `config.yaml`.
+- **The Docker socket.** The service holds `/var/run/docker.sock`, which makes it root on the
+  host: the same authority a Compose user already gives Docker. Its port is published on
+  `127.0.0.1:8090` only, and each sandbox's `execd` is published on one host address and
+  answers only to a token of its own. That address is loopback, which is right on Docker Desktop.
+  On a Linux host set `OPENSANDBOX_PUBLISH_HOST` in `.env` to the docker0 gateway
+  (`docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}'`), because a port
+  bound to loopback is not reachable through `host-gateway`; the trade-off is in
+  [Security](security.md#answer-resources-and-execution).
+- **The image.** A sandbox is created from `dlightrag:local`, so `docker compose build` is the
+  only build step: the image carries `rg` and `fd` at the `Dockerfile`'s pins and the same
+  interpreter, packages and chart commands the application has, and a rebuilt image is what each
+  new Run's sandbox starts from. There is nothing separate to build or install for the search tools.
+- **Health.** `docker compose ps` shows the service healthy when it answers its own `/health`. The
+  application does not probe it: `GET /health` reports `agent_sandbox` degraded while a Run is
+  deferred on it and healthy again when a Run next gets a sandbox, and reports what the processes
+  run in as `agent_shell_confinement` (`opensandbox:docker`)
+  ([what it reports](interfaces.md#health-and-errors)). With the service down, a Run's first
+  process defers the Run with the usual backoff, and the eleventh outage fails it as
+  `dependency_unavailable`.
+- **Sandboxes.** `docker ps --filter label=opensandbox.io/id` lists them. A Run's executor kills its
+  sandbox when the Run settles, a sweep of the application kills those whose Run no longer holds a
+  live lease, and `answer.agent.sandbox.ttl_seconds` ends one nothing else did: one with no
+  process running and none called for that long.
+- **Resources.** Each sandbox is limited to `sandbox.cpu` and `sandbox.memory`, and to 4096
+  processes. On the Docker runtime the server sets no swap limit of its own, so Docker's default
+  lets a sandbox use as much swap again as its memory limit (on a host with no swap the memory
+  limit is the whole bound), and a disk quota is accepted and not enforced (overlay2 on ext4); the
+  Agentspace quota is the application's own check.
+
+### Volume Names
+
+A sandbox mounts subdirectories of the application's volumes, and the service accepts only volume
+names of lowercase letters, digits and hyphens, so the volumes it mounts are named
+`<project>-<suffix>` (the project is `COMPOSE_PROJECT_NAME`, or the checkout's directory name, `dlightrag` for the usual one), and a
+project name with an underscore or an uppercase letter is refused when the application starts.
+Compose passes each name to the application as
+`DLIGHTRAG_ANSWER__AGENT__SANDBOX__STORAGE__<NAME>_VOLUME`, the Agentspaces one as
+`…__AGENTSPACES_VOLUME` and the owner Skills one as `…__OWNER_SKILLS_VOLUME`. For the default project:
+
+| Compose key | Docker name |
+|---|---|
+| `dlightrag_agent_workspaces` | `dlightrag-agentspaces` |
+| `dlightrag_owner_skills` | `dlightrag-owner-skills` |
+
+A deployment that ran before the sandbox service holds its data in volumes of the earlier names,
+`<project>_<key>` (`dlightrag_dlightrag_agent_workspaces` for the default project). The data is
+copied once, after `make backup` and with the stack stopped (`docker compose stop`), from each
+earlier volume into the new one:
+
+```bash
+docker run --rm -v OLD_NAME:/from -v NEW_NAME:/to alpine cp -a /from/. /to/
+```
+
+Keep each earlier volume until the stack has run from the new one and its Agentspaces and Skills
+read correctly. Nothing removes them for you: the Docker reset names the volumes it removes by Compose key,
+so it follows the rename, and `make backup` and `make restore` resolve each volume's name through
+Compose.
+
+
+## SaaS Deployment
+
+The SaaS shape serves many owners from shared infrastructure: the application's processes, the
+sandbox service and every Run's sandbox run on Kubernetes, and each sandbox is a pod in a Kata VM
+with a kernel of its own
+([ADR 0122](adr/0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md),
+step 4). No code path differs from the single-operator stack; configuration does. The shape was
+verified in a nested VM on a Mac, not on production hardware
+([results](adr/0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md#saas-profile-results-step-4-2026-12-05)).
+
+| | Single operator (Compose) | SaaS (Kubernetes) |
+|---|---|---|
+| Access | `auth_mode: none`, ports on loopback | `auth_mode: jwt` ([Security](security.md#authentication-modes)) |
+| Workers | one process per role | as many replicas as load needs, sharing PostgreSQL |
+| Sandbox service | the `opensandbox` Compose service, Docker runtime | OpenSandbox's charts, Kubernetes runtime, `[secure_runtime]` Kata |
+| What holds a sandbox | a container on the host's kernel | a Kata VM per sandbox |
+| Agentspace storage | named volume, a `subPath` per Run epoch | `ReadWriteMany` PVC, a `subPath` per Run epoch |
+| Egress | `open` profile over the non-public floor | `allowlist` profile, the floor, and an operator overlay in the egress image |
+| `execd` access | a token the application makes for each sandbox | a token the server signs (`[execd] auth_signing_key_file`) |
+| `GET /health` `agent_shell_confinement` | `opensandbox:docker` | `opensandbox:kubernetes+kata` |
+
+The application's own settings for the SaaS shape are these
+([fields](configuration.md#research-agent)):
+
+```yaml
+access:
+  auth_mode: jwt                     # with the issuer's keys; Security has the fields
+answer:
+  agent:
+    execution_environment: sandbox
+    sandbox:
+      url: http://opensandbox-server.opensandbox-system.svc.cluster.local
+      image: registry.example.com/dlightrag:1.2.3   # the application's own image and tag
+      runtime: kubernetes
+      secure_runtime: kata
+      storage:
+        backend: volume
+        agentspaces_volume: agentspaces          # a PVC in the sandbox namespace
+        owner_skills_volume: owner-skills        # a PVC in the sandbox namespace
+        global_skills_host_path: /srv/dlightrag/skills   # optional; a path on every node
+      egress_allow: [pypi.org, files.pythonhosted.org]
+```
+
+The sandbox service's key is `DLIGHTRAG_ANSWER__AGENT__SANDBOX__API_KEY` from an orchestrator
+Secret, never the file, and the application's processes drop
+`DLIGHTRAG_ACCESS__ALLOW_INSECURE_NO_AUTH`.
+
+### Kata Nodes
+
+Kata needs nodes with hardware virtualization (`/dev/kvm`): bare metal, or instances that expose
+nested virtualization. Install it with the `kata-deploy` chart at a pinned version (4.4.0 was
+verified), enabling a shim the nodes' architecture supports (`qemu` on arm64 and amd64, `clh` on
+amd64 as well) and naming one of the enabled shims as the chart's default shim, without which the
+install job fails. The chart creates a RuntimeClass per shim, `kata-qemu` for `qemu`. Each sandbox
+is a VM, so a node holds fewer sandboxes than it would containers: size nodes for Kata's own
+overhead as well as `answer.agent.sandbox.cpu` and `memory`.
+
+### The Sandbox Service
+
+Install OpenSandbox from a checkout of its `release-1.3.0` tag, in the order its
+[Kubernetes guide](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.3.0/docs/deployment/index.md)
+gives: the `base`, `controller` and `server` charts. Upstream calls its `ingress-gateway` chart
+required on Kubernetes because sandbox pods have cluster addresses only; an application inside the
+cluster reaches each sandbox's `execd` at its pod address with `[ingress] mode = "direct"`, the
+server chart's default, so the gateway is for an application that runs outside the cluster. The server's configuration
+(the chart's `configToml`) differs from the Compose one in these tables:
+
+```toml
+[server]
+max_sandbox_timeout_seconds = 3600   # at least answer.agent.sandbox.ttl_seconds
+
+[runtime]
+type = "kubernetes"
+execd_image = "opensandbox/execd:release-1.3.0"
+
+[kubernetes]
+namespace = "opensandbox"            # where sandbox pods run; not the application's namespace
+
+[secure_runtime]
+type = "kata"
+k8s_runtime_class = "kata-qemu"
+
+[egress]
+image = "registry.example.com/dlightrag-egress:release-1.3.0"   # see Egress below
+mode = "dns+nft"
+
+[execd]
+auth_signing_key_file = "/var/run/secrets/opensandbox/execd-signing/keys.json"
+
+[storage]
+allowed_host_paths = ["/srv/dlightrag/skills"]   # only if the operator-global Skills are mounted
+```
+
+- **API key.** Give the server the same key as the application, as `OPENSANDBOX_SERVER_API_KEY`
+  from a Secret (`server.env` in the chart), rather than `api_key` in the TOML.
+- **Kata.** The server checks the RuntimeClass when it starts and refuses to start without it.
+  gVisor is not an option: the server refuses it together with a network policy, and every
+  sandbox has one.
+- **`execd` tokens.** Put a key ring, `{"active": "v1", "keys": {"v1": "<openssl rand -base64 32>"}}`,
+  in a Secret under the key `keys.json` and name it in `server.execdAuth.existingSecret`. The
+  server then signs each sandbox's `execd` token and hands the application the header with the
+  endpoint; the application sends no token of its own on Kubernetes, where the server refuses one.
+  To rotate, add a key, make it active, and keep the old one until every sandbox made under it has
+  ended (one TTL).
+- **One replica.** The server runs as one replica, and a Run that cannot reach it meanwhile defers.
+  A sandbox is a BatchSandbox object the controller keeps, not a process of the server; on Docker a
+  server restart was shown to leave running sandboxes running (step 0).
+- **The image.** A sandbox is the application's own image, so push it where the nodes pull from and
+  name the tag the application runs. Pre-pull it on every node (it is about 3 GB): the server
+  answers a create only once the pod runs, and the application waits 60 seconds for that answer. A
+  create that outlasts it defers that Run as an outage, and its pod lives until the next sweep or
+  its TTL. Measure create-to-first-command on the production nodes before go-live; in the nested
+  test VM a Kata cold start took longer than 60 seconds, which no production host was measured
+  against.
+
+### Storage
+
+Agentspaces need storage every worker and every sandbox mounts at once: a `ReadWriteMany` volume
+(NFS, CephFS, or a cloud file service). A PVC belongs to one namespace, so the sandbox namespace
+holds a claim named `answer.agent.sandbox.storage.agentspaces_volume` (`agentspaces` above), and
+the application's namespace a claim of its own on the same file system; with static provisioning
+that is two PersistentVolumes naming the same export. The application mounts its claim at
+`answer.agent.workspace_root` (`/home/app/.dlightrag/agent_workspaces` by default), and each
+sandbox gets its Run's epoch directory from the sandbox-side claim by `subPath`, at the same path.
+The owner Skills (`owner_skills_volume`, at `answer.agent.owner_skills_root`) are a second pair of
+claims in the same way.
+
+
+Claim names are lowercase letters, digits and hyphens, and a missing claim is a refusal, never an
+empty volume. The application creates every `subPath` directory itself, as uid 1000, before it
+creates the sandbox, so the file system must let uid 1000 create directories and the sandbox, which
+runs as the same uid, writes as the application does.
+
+The operator-global Skills have no volume option: on Kubernetes they are a host path. Put the same
+tree on every node at one path, set `storage.global_skills_host_path` to it and list it in the
+server's `[storage] allowed_host_paths`; sandboxes mount it read-only. Left unset, they are not
+mounted, and the application says so at startup.
+
+### Egress
+
+- **The Run profile.** Set the `sandbox_egress` [Runtime Policy](interfaces.md#runtime-policies) to
+  `allowlist`, and `answer.agent.sandbox.egress_allow` to the domains Skills need, apex and
+  subdomain names each listed (`pypi.org` and `files.pythonhosted.org` for package installs).
+  Every other name answers NXDOMAIN and every other address is dropped. The non-public floor is in
+  every policy either way.
+- **The operator overlay.** Build the egress image from `opensandbox/egress:release-1.3.0` with two
+  files in `/var/egress/rules/` and name it in `[egress] image`:
+  `deny.always`, the cluster's Pod, Service and node ranges plus the non-public floor, and
+  `reachable.ports.cap`, the TCP ports sandboxes may reach (`53`, `80`, `443`). The sidecar
+  evaluates them ahead of every Run policy, so no policy can reopen a denied range or port. A rule
+  change is a new image, and reaches new sandboxes only
+  ([upstream guide](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.3.0/docs/guides/network-security.md)).
+- **Ingress to sandboxes.** A NetworkPolicy in the sandbox namespace admits only the application's
+  namespace and the sandbox service's (which checks each sidecar while it starts a sandbox), so no
+  other pod reaches a sandbox's `execd` port, which also answers only to its signed token. A pod
+  that has just started may be refused for a few seconds while the network plugin learns its
+  address.
+
+### Workers
+
+Run as many replicas of each role as the load needs. They share PostgreSQL, the same
+configuration, the same sandbox service and the same RWX claims
+([RunRuntime](#runruntime-and-durable-query-and-corpus-mutation-runs)). A worker opens the
+sandboxes of the Runs it holds and kills each when its Run settles. Every worker's sweep lists
+sandboxes by the `agent-run` role and kills those whose Run no longer holds a live lease at the
+sandbox's epoch, so a worker that dies leaves sandboxes no longer than the next sweep, with the TTL
+behind it.
+
+### OpenSandbox 1.3.1
+
+The deployment runs 1.3.0; server, `execd` and egress images and the `opensandbox` SDK move
+together (`scripts/verify_release_contract.py`). 1.3.1-rc.1 (2026-12-04) publishes images only; its
+SDK ships with 1.3.1. What it changes for this shape:
+
+- invalid requests answer 400 `SANDBOX::INVALID_PARAMETER` instead of 422;
+- a failed Kubernetes sandbox carries the pod's own failure reason (`PodFailed`, `PodDisrupted`,
+  a kubelet reason) in `status.reason`, so failure is read from `status.state == "Failed"`; the
+  adapter reads only the state (anything but `Running` or `Pending` is gone);
+- a sandbox that cannot be scheduled for its platform answers 400 `POD_PLATFORM_UNSCHEDULABLE`
+  at once instead of a timeout, and a proxied request to an unreachable pod fails after 10 seconds
+  with 502;
+- the egress sidecar enforces default-deny when its policy file is empty or unreadable, and refuses
+  a policy body over 1 MiB with 400;
+- on Docker, the proxy and network-policy routes of a stopped or paused container answer 409
+  `DOCKER::SANDBOX_NOT_RUNNING` at once, which the adapter already reads as gone;
+- the controller and ingress images move to a Debian base (binaries, users and ports unchanged).
+
+Nothing in it changes Kata, PVC and `subPath` mounts, `publish_host`, or `execd` signing.
 
 ## Agent Browser Pool
 
@@ -654,8 +1071,11 @@ opens any storage for it.
 ## Offline Vector Storage Rebuild
 
 `dlightrag-rebuild-vdb` rebuilds LightRAG vectors from existing graph/chunk rows
-using the configured workspace, embedding model, BM25 labels, and visual
-alignment. It does not ingest/parse files or create document status.
+using the configured workspace, BM25 labels, and visual alignment, and the
+embedding of the published Model Bindings (the head), read as the services read
+it. It does not ingest/parse files or create document status. A rebuild that
+finishes records the embedding as each target's baseline, which is what a
+publication of Model Bindings and LightRAG's start compare the corpus with.
 
 Use it for missing or stale vector rows, a failed `check`, or an intentional
 embedding change whose vector schema already supports the dimension. Use
@@ -669,7 +1089,21 @@ failed-file retry—not this command—for ingestion failures.
 | `all` | yes | Run graph + chunks maintenance |
 
 `graph`, `chunks`, and `all` require `--yes`. Stop every writer to the same
-LightRAG storage before them.
+LightRAG storage before them: a PostgreSQL advisory lock enforces it.
+
+Every writer service (the API and the MCP service; a reader writes no vectors
+and holds nothing) holds the lock shared, on a connection of its own, for as
+long as it runs. `graph`, `chunks`, and `all` take it exclusively before they
+read or write anything and hold it until they finish; while any writer runs, or
+another rebuild, they print `Nothing was rebuilt: …` naming the services to stop
+and exit nonzero. A service that starts during a rebuild waits 30 seconds for it,
+logging that a vector rebuild holds the lock, then fails its start rather than
+write beside it: start it again once the rebuild is done. `check` takes no lock
+and runs beside the writers; it reports how many writer sessions hold it. A
+writer whose lock connection is lost (a database restart) logs an error and
+reconnects on its own, trying again with a delay that grows to 30 seconds, until
+it holds the lock again; if a rebuild started meanwhile it logs that at error
+level and keeps trying until the rebuild is done. It does not stop.
 
 ### Native
 
@@ -687,6 +1121,30 @@ uv run dlightrag-rebuild-vdb --env-file /absolute/path/to/.env --target all --ye
 | `--env-file PATH` | Load explicit environment file |
 | `--batch-size N` | Source rows per rebuild batch |
 | `--no-restore-sidecar-alignment` | Skip fused visual-vector restoration |
+| `--embedding-model NAME` | Re-embed with another model, over the head's Connection only |
+| `--embedding-dim N` | The dimension of that model, where it differs from the head's |
+
+The two flags need `--target all`. They swap the model and dimension over the
+head's Connection and every other option of its embedding; a model that another
+provider or Connection serves is not reached this way. Before it touches
+anything the command refuses a dimension that Memory's vector column does not
+have, embeds one probe string, and ends with a message if either fails.
+
+To change the embedding model, rebuild first and publish after: a publication
+whose embedding differs from the corpus's recorded one is refused, so the head
+cannot carry the new model before the rebuild has recorded it. Stop the
+writers and run `--target all --yes --embedding-model NAME` once for **each**
+workspace (the command rebuilds the workspace its configuration names, and its
+closing message lists those still recorded under another embedding); publish
+Model Bindings whose embedding is that model only when every workspace is done,
+then start the services. Where the fused visual vectors are restored, the
+chunks' baseline is recorded after the restoration, so a rebuild that stops
+before then is run again. Memory keeps its rows across a Connection change, and
+across a change of model at the same dimension they leave its dense leg until
+restated (exact and sparse recall still find them); a change of dimension needs
+Memory's column recreated and is refused.
+
+`--target check` reads the embedding's model and dimension and opens no key.
 
 ### Docker Compose
 
@@ -694,7 +1152,7 @@ uv run dlightrag-rebuild-vdb --env-file /absolute/path/to/.env --target all --ye
 # Check is read-only.
 docker compose run --rm dlightrag-api dlightrag-rebuild-vdb --target check
 
-# Stop writers, rebuild in the app image, restart.
+# Stop writers (the rebuild is refused while they run), rebuild in the app image, restart.
 docker compose stop dlightrag-api dlightrag-mcp
 docker compose run --rm dlightrag-api dlightrag-rebuild-vdb --target all --yes
 docker compose up -d dlightrag-api dlightrag-mcp
@@ -720,6 +1178,130 @@ Before destructive production rebuilds, back up PostgreSQL and use the service's
 own `.env`, `config.yaml`, workspace, and model. Inspect any nonzero exit before
 restart.
 
+## Model Configuration
+
+`dlightrag-models apply FILE` sets a deployment's Connections and Model Bindings from a
+[document](configuration.md#the-models-document), through the services Settings
+uses: validation, a real call for each new Connection and wire, and the audit (actor
+`cli:models-apply`). Connections are matched by name, created or given the keys that differ, and the
+bindings published over the head in force. Applying the same document and keys again changes nothing. It
+prints a line for each Connection and the bindings, and exits non-zero on a refusal
+(`refused at <step> (<where>): <reason>`); an inconsistent document changes nothing. Keys come from
+standard input only, from a file that only you can read, so that no key is typed into a shell's history or
+lands in a process list:
+
+```bash
+(umask 077 && touch keys.json)   # then write {"DeepSeek": "sk-...", "Voyage": "pa-..."} into it
+docker compose run --rm -T -v "$PWD/models.yaml:/tmp/models.yaml:ro" dlightrag-api \
+  dlightrag-models apply /tmp/models.yaml < keys.json
+rm keys.json
+```
+
+Everything the document, the keys and the deployment can refuse, a Connection's name and endpoint included,
+is judged before the first Connection is written. A write that still fails part-way (a database error)
+prints the Connections already written, which stay and which applying again finds by name.
+
+A publication that would change the embedding's model or dimension from what the data holds is refused,
+naming each workspace and vector target (the baseline LightRAG recorded) and Memory's vector column. That
+change is a rebuild ([Offline Vector Storage Rebuild](#offline-vector-storage-rebuild)). A workspace
+LightRAG still refuses to start for it shows as `models: embedding_mismatch`.
+
+`dlightrag-models status` says where the models are, on a writer or a reader. It prints one JSON object
+and exits 0; it never opens the key ring and never prints a key, and the keys of a waiting seed are
+neither read into its output nor printed. The setup wizard asks it to decide whether to write a seed:
+
+```bash
+docker compose run --rm --no-deps -T --entrypoint dlightrag-models dlightrag-api status
+```
+
+| Field | Meaning |
+|---|---|
+| `state` | `head`: the database has Model Bindings. `seed`: no head, and a first-start seed (`model-seed.yaml`) waits in the working directory. `none`: the database answers, with no head and no seed. `unknown`: the database does not answer and there is no seed, so a head may be there |
+| `revision` | The head's revision, or `null` |
+| `roles` | What each role calls, one line a role (`"default": "openai · model"`, `"embedding": "voyage · model (dim 1024)"`, `rerank` as its strategy or `off`, `web search` and `web extract` as their adapters or `off`): from the published document for `head`, from the seed for `seed`; `null` otherwise, and for a head this release cannot read |
+| `seed_pending` | Whether a seed waits in the working directory |
+
+`/health` reports `models`: `ready` (with the head's `revision`), `unconfigured` (apply a document, or
+place a seed and restart a writer), `unreadable` (a stored head this release cannot parse: publish a new
+one), `seed_failed` (`failures` say where and at which step, in fixed words; the writer's log says why),
+`embedding_mismatch` (cleared when the workspace builds, is reset or is deleted) or `sealed_unreadable` (a
+head this release reads, one of whose Connections the key ring cannot open, with its `revision`: restore
+the ring or enter the keys again, as under [Backup](#backup-and-moving-to-another-machine)). It changes
+neither `status` nor readiness. The administrators are also told as [Notices](domain-language.md#notices)
+(`models.unavailable`, while the head is `unconfigured`, `unreadable` or `sealed_unreadable`, whichever process
+reads it; `models.embedding_mismatch`, for a workspace refused for its embedding, which a build of that workspace
+in any process clears and an administrator may mark Done).
+
+## Moving To Model Connections
+
+From this release, no model endpoint, key or role is kept in `config.yaml` or `.env`: they are Model
+Connections and Model Bindings in PostgreSQL ([Configuration](configuration.md#model-connections-and-bindings)).
+A deployment that still sets the retired `config.yaml` blocks or any of the ten variables **fails at
+startup naming the variable**, so it moves before it upgrades. There is no importer of the old shape:
+you write the one document that states today's roles, and the keys beside it.
+
+1. **Copy what you have.** From `config.yaml`: `models.chat`, `models.embedding`, `models.rerank`,
+   `models.catalogue` and `answer.web_sources`. From `.env`: the seven `DLIGHTRAG_MODELS__…__API_KEY`
+   and the three `DLIGHTRAG_ANSWER__WEB_SOURCES__…__API_KEYS`.
+2. **Write the document** ([format](configuration.md#the-models-document)): a `connections` entry for
+   each *account at an endpoint*, and `bindings` that call it by name:
+
+   | Where it was | Where it goes |
+   |---|---|
+   | `models.chat.default` and its `…__DEFAULT__API_KEY` | A Connection named for the account (`base_url` as it was; the key in the keys file), and `bindings.chat.default`: `connection`, then `provider`, `api_family`, `model`, `temperature`, `reasoning`, `structured_output`, `model_kwargs` and the other fields as they were. A level the old settings read as a boolean is named: `reasoning: false` (or `agentic_reasoning: false`) is `off` |
+   | `models.chat.roles.<role>` and `…__ROLES__<ROLE>__API_KEY` | `bindings.chat.roles.<role>` the same way. A role whose key was blank or missing **ran on the whole default model**: write `inherit`. Roles that used one key share one Connection (the DeepSeek key written four times is one entry) |
+   | `models.chat.*.request_headers`, `model_kwargs.extra_headers` | The Connection's `headers` (names in the document, values in the keys file) |
+   | `api_key: null`, an endpoint that is genuinely unauthenticated (vLLM, say) | No equivalent: a Connection holds at least one key, so write a placeholder such as `not-needed` in the keys file for it |
+   | `models.embedding` and `…EMBEDDING__API_KEY` | `bindings.embedding`: `connection`, `provider`, `model`, `dim` and the other fields. Keep the **same model and `dim`**: the data holds vectors of them, and a publication that changes either is refused |
+   | `models.rerank` and `…RERANK__API_KEY` | `bindings.rerank`. A hosted `strategy` names the `connection` and `model`; `chat_llm_reranker` names its model in `scorer`: `inherit` where `provider` and `model` were unset, otherwise a chat assignment from the block's `provider`, `model`, `temperature`, `model_kwargs`. Its `input_modality`, `score_threshold`, `max_concurrency` and `batch_size` stay as they were |
+   | `answer.web_sources.<provider>.api_keys` and `…WEB_SOURCES__<PROVIDER>__API_KEYS` | A Connection for each provider (`exa`, `tavily`: `base_url` left out; `deepseek`: `https://api.deepseek.com`, the same Connection as the chat roles when the account is the same) holding every key of the pool, and a position in `bindings.web.search` and `bindings.web.extract` in the order that was `search_providers` and `extract_providers` (unset meant Exa, Tavily, DeepSeek, those with keys) |
+   | The Agent Browser, which the Extract chain used to end in by itself | `{adapter: browser}` at the end of `bindings.web.extract`, if the deployment has the browser and you want it |
+   | `models.catalogue[]` | Entries of the runtime catalogue overlay, published in Settings or through the catalogue API |
+   | `models.max_concurrency` | Stays in `config.yaml`, with `models.lightrag.*` and the new `models.endpoint_policy` |
+
+   Sampling parameters such as `temperature` are carried over only where you had set one; none is added.
+3. **Put the keys in a file only you can read**: `{"DeepSeek": "sk-…", "Voyage": "pa-…"}`, a name to a key,
+   a list of keys, or `{keys, headers}` ([Model Configuration](#model-configuration)).
+4. **Remove the old settings, upgrade, and apply.** Delete the five `config.yaml` blocks and the ten
+   variables, stop the services, start the new release, then run `dlightrag-models apply` as under
+   [Model Configuration](#model-configuration). The new release starts with no models published: `/health`
+   says `models: unconfigured` and a submission is refused with 503 until the document is applied. A Run
+   accepted before the upgrade has no Model Bindings pinned, so it resolves at the head once there is one
+   (a later release makes the pin required, once a release has drained these Runs). A second `apply` of the same
+   document changes nothing, so a failed first attempt is repaired by correcting the document and again
+   applying it.
+5. **Back up the key ring** ([Backup](#backup-and-moving-to-another-machine)): it is how the keys you just
+   entered are opened.
+
+Also at this upgrade:
+
+- `models.manage` replaces `model_catalogue.write`. An access rule that names the old Action fails at
+  startup.
+- The model catalogue is the built-in one and the runtime overlay: a `config` source and a restart-only
+  startup layer no longer exist.
+- Model clients follow no HTTP redirect and read no proxy from the environment (`HTTP_PROXY`, `ALL_PROXY`,
+  and the rest); a deployment that reaches a provider through a proxy puts that at the network, not in the
+  process.
+- The Memory package's `TextEmbedder` contract changed for a host that embeds it: `dim` is a read-only
+  property (`0` where there is no space to embed in), `embedding_fingerprint` is the space's
+  `vector_space` (model name and dimension, not the endpoint), and `embed_query` may raise
+  `EmbeddingUnavailableError`, on which recall serves without the dense leg. DlightRAG restates the
+  fingerprints its own earlier release wrote, once, when a writer starts.
+- The setup wizard no longer writes model or Web keys. It writes the first-start seed, and says so; to change
+  models later use Settings → Models or `dlightrag-models apply`.
+- Compose has no default for `DLIGHTRAG_STORAGE__POSTGRES__PASSWORD` any more, and `docker compose` refuses
+  to start without it (the bundled `postgres` service and the three application services read it). An
+  existing deployment **sets it in `.env` before upgrading**, to the password its database was initialised
+  with: `dlightrag` unless that was changed.
+
+**Rolling back.** A rollback to a release with the old configuration needs the old `config.yaml` blocks and
+variables back. Past slice 3a it needs the Corpus Mutation Runs drained first: an earlier release has a
+closed Corpus Mutation input schema that refuses the `model_bindings_revision` field the Runs accepted
+since then carry. Past slice 3b it needs the Retrieval Runs drained first: an earlier release requires the
+`model_catalog_revision` a Retrieval's input carried, which Runs accepted since then no longer write
+([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)).
+
+
 ## Key Ring Rotation
 
 The deployment key ring is `<deployment.working_dir>/connection-keyring.json`, which the
@@ -733,12 +1315,13 @@ Rotating it moves what each consumer sealed to the new key.
    ```
 
 2. Point `active` at the new ID and restart **all** workers, so none still
-   encrypts with the old key. Writer maintenance then re-encrypts live Grants
-   ([Operational lifecycle](personal-mcp-connections.md#operational-lifecycle)) and
-   re-seals Agent Account envelopes, in a loop of its own that passes at startup and
-   then once a minute, over every account still under an old key.
-3. Wait until the old key's Grant, OAuth inbox, and Agent Account counts reach
-   zero. Inbox flows expire within `oauth_timeout` (at most 600 seconds) and are then
+   encrypts with the old key. Writer maintenance then re-seals what the ring seals:
+   live Grants ([Operational lifecycle](personal-mcp-connections.md#operational-lifecycle)),
+   Agent Account envelopes and [Model Connection](security.md#model-connections) secrets,
+   in one loop that re-seals a page (at most 100) of each at startup and then once a
+   minute, until no envelope is left under an old key.
+3. Wait until the old key's Grant, OAuth inbox, Agent Account and Model Connection
+   counts reach zero. Inbox flows expire within `oauth_timeout` (at most 600 seconds) and are then
    collected. On the deployment database, count envelopes; never select or export them:
 
    ```sql
@@ -749,12 +1332,15 @@ Rotating it moves what each consumer sealed to the new key.
    CROSS JOIN LATERAL (VALUES (f.encrypted_result), (f.encrypted_credentials)) v(envelope)
    WHERE envelope IS NOT NULL GROUP BY 1;
    SELECT key_id, count(*) FROM dlightrag_agent_accounts GROUP BY key_id;
+   SELECT key_id, count(*) FROM dlightrag_model_connections
+   WHERE envelope IS NOT NULL GROUP BY key_id;
    ```
 
 4. Remove the old key from the ring. A Grant it still sealed would need
    authorization again, an Agent Account it still sealed is unusable until the
-   site's password reset replaces it, and backups stay readable to any retained copy
-   of it.
+   site's password reset replaces it, a Model Connection it still sealed is unusable
+   until an administrator rotates its keys in again, and backups stay readable to any
+   retained copy of it.
 
 ## Agent Mailbox
 
@@ -828,6 +1414,26 @@ product code, and another one could use SES receipt rules that write to S3.
   loopback S3 double, with no database, and `tests/integration/test_agent_accounts_pg.py`
   runs the account store, its re-sealing, and a later Run's login against PostgreSQL. Both
   need the browser installed as for the [pool's tests](#agent-browser-pool).
+
+## Telling The Administrators Something
+
+`dlightrag-notices post` raises one [Notice](domain-language.md#notices) for the deployment's
+administrators, so work that runs outside the product (a batch on the host, a backup, a local gate)
+tells them where they already look, without the product knowing about it:
+
+```bash
+docker compose exec dlightrag-api \
+  dlightrag-notices post "Backup finished with warnings" \
+  --body "2 of 14 volumes were skipped; see the host log." --severity action
+```
+
+The title is one line of at most 80 characters and the body at most 160, both the operator's own words;
+`--severity` is `info` (nothing is asked of them, the default), `action` (they should act) or `alert`
+(the product is broken). Each post is its own Notice, shown to every administrator until one marks it
+Done, and kept `retention_days` after that (the Runtime Policy `notices`). It runs on a writer and
+exits non-zero where it stored nothing: on a read-only replica, or when the administrators already
+hold 200 open Notices. Reading Notices on the Web is a later step of
+[ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md).
 
 ## Local ClickStack Observability
 

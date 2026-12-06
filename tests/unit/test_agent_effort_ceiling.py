@@ -10,10 +10,11 @@ from typing import Any, cast
 
 import pytest
 
+from dlightrag.engine.agent.run.children.subagents import ChildRequest
 from dlightrag.engine.agent.session.ids import SessionId
 from dlightrag.engine.ai.reasoning import ReasoningLevels, ReasoningProfile
-from dlightrag.engine.ai.settings import ModelRoleOverrides, ModelRoleSettings, ModelSettings
-from dlightrag.engine.answer.tools.subagents import ChildRequest
+from dlightrag.engine.ai.settings import ModelSettings
+from tests.support.model_connections import StaticBindings
 from tests.unit.test_child_model_roles import _prepared_executor
 from tests.unit.test_subagents import _context_snapshot
 
@@ -99,26 +100,26 @@ async def test_a_role_that_owns_its_reasoning_is_sent_its_own_fields_whatever_is
     monkeypatch,
 ):
     owns = {"chat_template_kwargs": {"enable_thinking": True}}
-    roles = ModelRoleSettings(
-        default=ModelSettings(model="general", api_key="fake"),
-        roles=ModelRoleOverrides(
-            query=ModelSettings(model="strongest", api_key="fake", agentic_model_kwargs=owns)
-        ),
+    bindings = StaticBindings(
+        ModelSettings(model="general", api_key="fake"),
+        query=ModelSettings(model="strongest", api_key="fake", agentic_model_kwargs=owns),
     )
 
-    sent = await _sent(monkeypatch, "root", roles=roles, agent_effort="max", effort_ceiling="low")
+    sent = await _sent(
+        monkeypatch, "root", bindings=bindings, agent_effort="max", effort_ceiling="low"
+    )
 
     assert sent == owns, "neither the choice nor the ceiling reaches a role that owns its reasoning"
 
 
 async def test_a_model_left_on_its_provider_default_is_held_to_the_ceiling(monkeypatch):
-    roles = ModelRoleSettings(
-        default=ModelSettings(model="general", api_key="fake"),
-        roles=ModelRoleOverrides(query=ModelSettings(model="strongest", api_key="fake")),
+    bindings = StaticBindings(
+        ModelSettings(model="general", api_key="fake"),
+        query=ModelSettings(model="strongest", api_key="fake"),
     )
 
-    unchanged = await _sent(monkeypatch, "root", roles=roles)
-    held = await _sent(monkeypatch, "root", roles=roles, effort_ceiling="low")
+    unchanged = await _sent(monkeypatch, "root", bindings=bindings)
+    held = await _sent(monkeypatch, "root", bindings=bindings, effort_ceiling="low")
 
     assert unchanged == {}, "no ceiling asks the provider for nothing it was not asked for before"
     assert held == _effort("low")

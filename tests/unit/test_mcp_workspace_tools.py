@@ -24,8 +24,8 @@ from dlightrag.application.access.scope import (
     RequestScope,
     request_scope_context,
 )
-from dlightrag.application.answer_runs.artifacts import published_artifact_descriptor
-from dlightrag.application.answer_runs.service import AgentEffortOffer
+from dlightrag.application.answer.service.contracts import AgentEffortOffer
+from dlightrag.application.answer.views.artifacts import published_artifact_descriptor
 from dlightrag.application.config.sections import (
     AccessControlConfig,
     AccessControlRuleConfig,
@@ -136,18 +136,18 @@ def mock_mcp_application(monkeypatch, test_config: DlightragConfig):
         return published_artifact_descriptor(record.result, resource_id)
 
     answers = application.answers
-    answers.create.return_value = SimpleNamespace(run=_run_record(), replayed=False)
-    answers.capabilities.return_value = answer_capabilities()
-    answers.agent_effort_offer.return_value = AgentEffortOffer(("low", "high", "max"), None)
-    answers.list_artifacts.return_value = ()
+    answers.runs.create.return_value = SimpleNamespace(run=_run_record(), replayed=False)
+    answers.runs.capabilities.return_value = answer_capabilities()
+    answers.runs.agent_effort_offer.return_value = AgentEffortOffer(("low", "high", "max"), None)
+    answers.artifacts.list.return_value = ()
     # The real publication rule over whatever run the test stores.
-    answers.published_artifact.side_effect = _published_artifact
-    answers.read_artifact.return_value = None
-    answers.steer.return_value = None
-    answers.continuation_workspaces.return_value = None
-    answers.follow_up.return_value = None
-    answers.fork.return_value = None
-    answers.transcript_tail.return_value = None
+    answers.artifacts.published.side_effect = _published_artifact
+    answers.artifacts.read.return_value = None
+    answers.control.steer.return_value = None
+    answers.runs.continuation_workspaces.return_value = None
+    answers.runs.follow_up.return_value = None
+    answers.runs.fork.return_value = None
+    answers.observation.transcript_tail.return_value = None
     monkeypatch.setattr(mcp_server, "_ensure_application", AsyncMock(return_value=application))
     monkeypatch.setattr(mcp_server, "create_application", AsyncMock(return_value=application))
     return application
@@ -222,6 +222,10 @@ def _stored_result() -> dict[str, Any]:
                     "reference_id": "1",
                     "file_path": "/private/report.pdf",
                     "content": "Evidence",
+                    # What a stored row holds is what ``public_contexts`` wrote: the picture's
+                    # URLs. Pixels are not stored; one that were would still not reach a reader.
+                    "image_url": "/images/default/c1?size=full",
+                    "thumbnail_url": "/images/default/c1?size=thumb",
                     "image_data": "base64-payload",
                     "_workspace": "default",
                 }
@@ -249,9 +253,9 @@ def _stored_result() -> dict[str, Any]:
 async def test_get_capabilities_reports_answer_image_capability(
     mock_mcp_application: Any,
 ) -> None:
-    from dlightrag.engine.answer.image_capability import AnswerImageCapability
+    from dlightrag.application.answer.image_capability import AnswerImageCapability
 
-    mock_mcp_application.answers.capabilities.return_value = answer_capabilities(
+    mock_mcp_application.answers.runs.capabilities.return_value = answer_capabilities(
         AnswerImageCapability(
             status="supported",
             configured_ceiling=8,
@@ -293,7 +297,7 @@ async def test_list_answer_artifacts_uses_canonical_semantic_descriptors(
     ]
     stored["artifact_outcome"] = {"status": "partial", "issues": []}
     mock_mcp_application.runs.get.return_value = _run_record(status="succeeded", result=stored)
-    mock_mcp_application.answers.read_artifact.return_value = b"report"
+    mock_mcp_application.answers.artifacts.read.return_value = b"report"
 
     async with Client(mcp_server.mcp_app) as client:
         result = await client.call_tool("list_answer_artifacts", {"run_id": _RUN_ID})
@@ -330,7 +334,7 @@ async def test_list_answer_artifacts_uses_canonical_semantic_descriptors(
         "next_offset": 6,
         "bytes": 6,
     }
-    mock_mcp_application.answers.read_artifact.assert_awaited_once_with(
+    mock_mcp_application.answers.artifacts.read.assert_awaited_once_with(
         owner_id=_EXPECTED_OWNER,
         run_id=_RUN_ID,
         resource_id=resource_id,
@@ -397,7 +401,7 @@ async def test_mcp_internal_errors_do_not_leak_details(mock_mcp_application: Any
 async def test_mcp_untyped_failures_stay_internal(
     mock_mcp_application: Any, failure: Exception
 ) -> None:
-    mock_mcp_application.answers.create.side_effect = failure
+    mock_mcp_application.answers.runs.create.side_effect = failure
 
     result = await mcp_server.mcp_app.call_tool("answer", {"query": "x"})
 
@@ -405,7 +409,7 @@ async def test_mcp_untyped_failures_stay_internal(
     assert result.is_error is True
     assert _tool_text(result) == "Error: internal tool failure"
     # The failure is the service's, not a call the real signature refused.
-    mock_mcp_application.answers.create.assert_awaited_once()
+    mock_mcp_application.answers.runs.create.assert_awaited_once()
 
 
 async def test_mcp_names_invalid_arguments_without_echoing_them(
@@ -430,9 +434,9 @@ async def test_mcp_names_invalid_arguments_without_echoing_them(
 
 
 async def test_mcp_steering_input_errors_are_refusals(mock_mcp_application: Any) -> None:
-    from dlightrag.application.answer_runs.service import AnswerRequestError
+    from dlightrag.application.answer.service.contracts import AnswerRequestError
 
-    mock_mcp_application.answers.steer.side_effect = AnswerRequestError(
+    mock_mcp_application.answers.control.steer.side_effect = AnswerRequestError(
         "steer instruction exceeds 20000 characters"
     )
 
@@ -508,7 +512,7 @@ async def test_mcp_surfaces_an_application_access_denial(mock_mcp_application: A
         AccessDeniedError,
     )
 
-    mock_mcp_application.answers.create.side_effect = AccessDeniedError(
+    mock_mcp_application.answers.runs.create.side_effect = AccessDeniedError(
         "Access denied for action=workspace.query workspace=finance"
     )
 
@@ -702,8 +706,8 @@ async def test_mcp_rejects_an_unsupported_effort_before_creating_a_run(
     assert result.is_error is True
     assert "Error:" in _tool_text(result)
     assert "effort" in _tool_text(result)
-    mock_mcp_application.answers.create.assert_not_awaited()
-    mock_mcp_application.answers.create.assert_not_awaited()
+    mock_mcp_application.answers.runs.create.assert_not_awaited()
+    mock_mcp_application.answers.runs.create.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -910,7 +914,7 @@ async def test_mcp_all_workspaces_rejects_empty_authorized_set(
         )
 
     assert "No workspaces" in _tool_text(result)
-    mock_mcp_application.answers.create.assert_not_awaited()
+    mock_mcp_application.answers.runs.create.assert_not_awaited()
 
 
 async def test_mcp_all_workspaces_is_relative_to_query_authorization(
@@ -1065,7 +1069,7 @@ async def test_mcp_read_answer_artifact_serves_only_published_artifacts(
 
     The Application reader refuses it (see test_answer_service); the tool maps that.
     """
-    mock_mcp_application.answers.read_artifact.return_value = None
+    mock_mcp_application.answers.artifacts.read.return_value = None
 
     result = await mcp_server.mcp_app.call_tool(
         "read_answer_artifact", {"run_id": _RUN_ID, "resource_id": "res-upload-0"}
@@ -1201,8 +1205,8 @@ async def test_mcp_answer_returns_a_descriptor_without_waiting(
     # The tool call never holds the run open, so no answer text is returned here.
     assert "answer" not in body
 
-    answer_request = mock_mcp_application.answers.create.await_args.kwargs["request"]
-    call_kwargs = mock_mcp_application.answers.create.await_args.kwargs
+    answer_request = mock_mcp_application.answers.runs.create.await_args.kwargs["request"]
+    call_kwargs = mock_mcp_application.answers.runs.create.await_args.kwargs
     assert answer_request.workspaces == ("default",)
     assert answer_request.retrieval.top_k == 8
     assert answer_request.retrieval.chunk_top_k == 12
@@ -1229,7 +1233,7 @@ async def test_mcp_answer_links_are_not_refused_by_the_type_their_address_names(
     # MCP carries links only. The upload rule never refuses a link: what it serves is
     # known only once it is fetched, and reading it follows Web acquisition.
     answer_store = _Store()
-    delegate(mock_mcp_application.answers, _service(store=answer_store), "create")
+    delegate(mock_mcp_application.answers.runs, _service(store=answer_store).runs, "create")
 
     result = await mcp_server.mcp_app.call_tool(
         "answer",
@@ -1250,9 +1254,9 @@ async def test_mcp_answer_links_are_not_refused_by_the_type_their_address_names(
 async def test_mcp_answer_reports_changed_connections(
     mock_mcp_application: Any,
 ) -> None:
-    from dlightrag.application.answer_runs.service import AnswerConnectionsChangedError
+    from dlightrag.application.answer.service.contracts import AnswerConnectionsChangedError
 
-    mock_mcp_application.answers.create.side_effect = AnswerConnectionsChangedError()
+    mock_mcp_application.answers.runs.create.side_effect = AnswerConnectionsChangedError()
 
     result = await mcp_server.mcp_app.call_tool("answer", {"query": "x"})
 
@@ -1266,7 +1270,7 @@ async def test_mcp_answer_reports_a_reused_key_with_different_input(
 ) -> None:
     from dlightrag.application.runs import IdempotencyKeyConflict
 
-    mock_mcp_application.answers.create.side_effect = IdempotencyKeyConflict()
+    mock_mcp_application.answers.runs.create.side_effect = IdempotencyKeyConflict()
 
     result = await mcp_server.mcp_app.call_tool(
         "answer", {"query": "x", "idempotency_key": "key-1"}
@@ -1282,7 +1286,7 @@ async def test_mcp_answer_projects_the_deployment_wide_admission_limit(
 ) -> None:
     from dlightrag.application.runs import RunAdmissionLimitExceededError
 
-    mock_mcp_application.answers.create.side_effect = RunAdmissionLimitExceededError()
+    mock_mcp_application.answers.runs.create.side_effect = RunAdmissionLimitExceededError()
 
     result = await mcp_server.mcp_app.call_tool("answer", {"query": "x"})
 
@@ -1294,10 +1298,10 @@ async def test_mcp_answer_projects_the_deployment_wide_admission_limit(
 async def test_mcp_answer_projects_the_callers_own_limit_under_its_kind(
     mock_mcp_application: Any,
 ) -> None:
-    from dlightrag.application.answer_runs.service import ActiveRunLimitError
-    from dlightrag.engine.answer.errors import ACTIVE_RUN_LIMIT_MESSAGE
+    from dlightrag.application.answer.errors import ACTIVE_RUN_LIMIT_MESSAGE
+    from dlightrag.application.answer.service.contracts import ActiveRunLimitError
 
-    mock_mcp_application.answers.create.side_effect = ActiveRunLimitError(2)
+    mock_mcp_application.answers.runs.create.side_effect = ActiveRunLimitError(2)
 
     result = await mcp_server.mcp_app.call_tool("answer", {"query": "x"})
 
@@ -1312,7 +1316,7 @@ async def test_mcp_acceptance_is_for_the_caller_the_request_scope_names(
     """The scope carries the verified claims a Runtime Policy names people by, so the answer, a
     follow-up and a fork each hand it to acceptance, and not only the owner it projects to."""
     scope = RequestScope(user_id="intern", auth_mode="jwt", claims={"email": "intern@example.com"})
-    mock_mcp_application.answers.continuation_workspaces.return_value = ("default",)
+    mock_mcp_application.answers.runs.continuation_workspaces.return_value = ("default",)
     mock_mcp_application.corpora.alist_workspace_records.return_value = [{"workspace": "default"}]
     arguments = {"run_id": _RUN_ID, "query": "and then?"}
 
@@ -1322,21 +1326,23 @@ async def test_mcp_acceptance_is_for_the_caller_the_request_scope_names(
         await mcp_server.mcp_app.call_tool("fork_answer_run", arguments)
 
     answers = mock_mcp_application.answers
-    assert answers.create.await_args.kwargs["caller"] == scope
-    assert answers.follow_up.await_args.kwargs["caller"] == scope
-    assert answers.fork.await_args.kwargs["caller"] == scope
+    assert answers.runs.create.await_args.kwargs["caller"] == scope
+    assert answers.runs.follow_up.await_args.kwargs["caller"] == scope
+    assert answers.runs.fork.await_args.kwargs["caller"] == scope
 
 
 async def test_mcp_capabilities_offer_the_efforts_of_the_caller_they_are_asked_by(
     mock_mcp_application: Any,
 ) -> None:
     scope = RequestScope(user_id="intern", auth_mode="jwt", claims={"email": "intern@example.com"})
-    mock_mcp_application.answers.agent_effort_offer.return_value = AgentEffortOffer(("low",), "low")
+    mock_mcp_application.answers.runs.agent_effort_offer.return_value = AgentEffortOffer(
+        ("low",), "low"
+    )
 
     with request_scope_context(scope):
         payload = _tool_json(await mcp_server.mcp_app.call_tool("get_capabilities", {}))
 
-    mock_mcp_application.answers.agent_effort_offer.assert_awaited_once_with(scope)
+    mock_mcp_application.answers.runs.agent_effort_offer.assert_awaited_once_with(scope)
     assert payload["answer_agent_effort_levels"] == ["low"]
 
 
@@ -1347,7 +1353,7 @@ async def test_mcp_capabilities_still_answer_while_the_effort_ceiling_cannot_be_
         PolicyUnreadableError,
     )
 
-    mock_mcp_application.answers.agent_effort_offer.side_effect = PolicyUnreadableError(
+    mock_mcp_application.answers.runs.agent_effort_offer.side_effect = PolicyUnreadableError(
         "The stored 'agent_effort_ceiling' runtime policy no longer fits its document (default)"
     )
 
@@ -1474,12 +1480,10 @@ async def test_mcp_cancel_reports_the_pending_request(mock_mcp_application: Any)
 async def test_mcp_answer_preserves_answer_input_error_kind(
     mock_mcp_application: Any,
 ) -> None:
-    from dlightrag.engine.answer.errors import (
-        ANSWER_INPUT_OVERFLOW,
-        AnswerInputOverflowError,
-    )
+    from dlightrag.application.answer.errors import ANSWER_INPUT_OVERFLOW
+    from dlightrag.engine.agent.run.errors import RunInputOverflowError
 
-    mock_mcp_application.answers.create.side_effect = AnswerInputOverflowError(
+    mock_mcp_application.answers.runs.create.side_effect = RunInputOverflowError(
         "The answer input is too large."
     )
 
@@ -1494,12 +1498,10 @@ async def test_mcp_answer_reports_tool_misconfiguration_as_a_server_failure(
     mock_mcp_application: Any,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from dlightrag.engine.answer.errors import (
-        INVALID_TOOL_CONFIGURATION,
-        InvalidToolConfigurationError,
-    )
+    from dlightrag.application.answer.errors import INVALID_TOOL_CONFIGURATION
+    from dlightrag.engine.agent.run.errors import InvalidToolConfigurationError
 
-    mock_mcp_application.answers.create.side_effect = InvalidToolConfigurationError(
+    mock_mcp_application.answers.runs.create.side_effect = InvalidToolConfigurationError(
         ("nonexistent_tool",)
     )
 
@@ -1534,7 +1536,7 @@ async def test_mcp_answer_rejects_local_and_base64_attachments(
 
     assert isinstance(result, CallToolResult)
     assert result.is_error is True
-    mock_mcp_application.answers.create.assert_not_awaited()
+    mock_mcp_application.answers.runs.create.assert_not_awaited()
 
 
 async def test_mcp_answer_enforces_link_count_limit(mock_mcp_application) -> None:
@@ -1550,7 +1552,7 @@ async def test_mcp_answer_enforces_link_count_limit(mock_mcp_application) -> Non
 
     assert isinstance(result, CallToolResult)
     assert result.is_error is True
-    mock_mcp_application.answers.create.assert_not_awaited()
+    mock_mcp_application.answers.runs.create.assert_not_awaited()
 
 
 async def test_mcp_answer_rejects_top_level_local_fields(mock_mcp_application) -> None:
@@ -1561,7 +1563,7 @@ async def test_mcp_answer_rejects_top_level_local_fields(mock_mcp_application) -
         )
         assert isinstance(result, CallToolResult)
         assert result.is_error is True
-    mock_mcp_application.answers.create.assert_not_awaited()
+    mock_mcp_application.answers.runs.create.assert_not_awaited()
 
 
 async def test_mcp_retry_files_accepts_an_exact_durable_cohort(mock_mcp_application) -> None:
@@ -1691,11 +1693,11 @@ async def test_retrieval_run_id_is_unknown_to_answer_only_mcp_tools(
         result={"answer": "fabricated"},
     )
     mock_mcp_application.runs.get.return_value = retrieval
-    mock_mcp_application.answers.list_artifacts.return_value = None
+    mock_mcp_application.answers.artifacts.list.return_value = None
 
     result = await mcp_server.mcp_app.call_tool(tool, arguments)
 
     assert isinstance(result, CallToolResult)
     assert result.is_error is True
     assert expected in _tool_text(result)
-    mock_mcp_application.answers.create.assert_not_awaited()
+    mock_mcp_application.answers.runs.create.assert_not_awaited()

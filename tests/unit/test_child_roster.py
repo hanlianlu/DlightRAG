@@ -7,7 +7,7 @@ from uuid import UUID
 
 import pytest
 
-from dlightrag.application.answer_runs.child_roster import (
+from dlightrag.application.answer.views.child_roster import (
     CHILD_ROSTER_PAGE_DEFAULT_LIMIT,
     CHILD_ROSTER_PAGE_MAX_LIMIT,
     ChildRosterCursor,

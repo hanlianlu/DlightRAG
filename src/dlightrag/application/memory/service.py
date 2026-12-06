@@ -14,7 +14,7 @@ from dlightrag_memory import (
 )
 from dlightrag_memory.store import default_purge_cutoff
 
-from dlightrag.engine.answer.memory import (
+from dlightrag.agent_modules.profile_memory.memory import (
     MEMORY_SUPERSEDE_RETENTION_DAYS,
     MemoryCapability,
 )
@@ -246,9 +246,6 @@ class MemoryService:
             owner_id=owner_id,
             guard=lambda settlement: self._guard_enabled(owner_id=owner_id, settlement=settlement),
         )
-
-    async def recall_enabled(self, *, owner_id: str) -> bool:
-        return (await self.capability(owner_id=owner_id)).enabled
 
     async def purge_expired(self) -> int:
         return await self._memory.purge_superseded(

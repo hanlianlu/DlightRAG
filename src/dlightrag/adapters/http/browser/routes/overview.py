@@ -24,8 +24,8 @@ from dlightrag.adapters.http.browser.deps import (
 from dlightrag.application.access.principal import (
     owner_id_from_user,
 )
-from dlightrag.application.answer_runs.overview import RunAgentRollup, RunFinding, RunTotals
-from dlightrag.application.answer_runs.service import AnswerService
+from dlightrag.application.answer.service import Answers
+from dlightrag.application.answer.views.overview import RunAgentRollup, RunFinding, RunTotals
 from dlightrag.application.web_conversations.service import WebConversationService
 
 router = APIRouter()
@@ -107,8 +107,8 @@ async def answer_run_overview(
     if await conversation_service.turn_for_run(user, run_id) is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
     application = get_application(request)
-    answers: AnswerService = application.answers
-    overview = await answers.run_overview(owner_id=owner_id_from_user(user), run_id=run_id)
+    answers: Answers = application.answers
+    overview = await answers.observation.overview(owner_id=owner_id_from_user(user), run_id=run_id)
     if overview is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
     headers = {**_OVERVIEW_CACHE, "ETag": _etag(overview.version)}

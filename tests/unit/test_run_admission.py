@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from dlightrag.application.answer_runs.service import AnswerRequestError
+from dlightrag.application.answer.service.contracts import AnswerRequestError
 from dlightrag.application.corpus_admin.errors import CorpusMutationInputError
 from dlightrag.application.corpus_admin.mutations import CorpusMutationService, UploadLimits
 from dlightrag.application.errors import ApplicationUnavailableError
@@ -36,7 +36,7 @@ from dlightrag.application.runs import (
     RunRuntimeUnavailableError,
 )
 from dlightrag.engine.ai.capacity import ModelProfile
-from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
+from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.telemetry import NoopTelemetry
 from dlightrag.engine.runtime.policy import (
     CORPUS_MUTATION_RUN_RETENTION_SECONDS,
@@ -57,6 +57,7 @@ from dlightrag.engine.runtime.records import (
 )
 from dlightrag.engine.runtime.records import RunCreation as RuntimeRunCreation
 from tests.support.callers import ANONYMOUS as _ANON
+from tests.support.model_connections import StaticRerankers, static_source
 from tests.unit.test_answer_service import _request as answer_request
 from tests.unit.test_answer_service import _service as answer_service
 
@@ -171,13 +172,14 @@ def _answer(store: _Store, scheduler: _Scheduler, _root: Path) -> Any:
 
 
 async def _submit_answer(service: Any, key: str | None) -> RunCreation:
-    return await service.create(
+    return await service.runs.create(
         request=answer_request(), owner_id=_OWNER, caller=_ANON, idempotency_key=key
     )
 
 
 def _retrieval(store: _Store, scheduler: _Scheduler, _root: Path) -> RetrievalService:
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=AsyncMock(),
         planners=Mock(),
         schema_lookup=AsyncMock(return_value={}),
@@ -190,13 +192,8 @@ def _retrieval(store: _Store, scheduler: _Scheduler, _root: Path) -> RetrievalSe
             query_image_limit=3,
         ),
         telemetry=NoopTelemetry(),
-        model_profile_for_role=lambda _role: ModelProfile(context_window_tokens=128_000),
-        model_invocation_fingerprint_for_role=lambda _role: ModelInvocationFingerprint(
-            provider="openai",
-            model="query-model",
-            endpoint_fingerprint=None,
-            api_family="chat_completion",
-        ),
+        bindings=static_source(ModelSettings(model="query-model")),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=128_000),
     )
     service.bind_runtime(store=cast(Any, store), coordinator=cast(Any, scheduler))
     return service
@@ -222,6 +219,7 @@ def _mutation(store: _Store, scheduler: _Scheduler, root: Path) -> CorpusMutatio
         coordinator=scheduler,
         upload_limits=UploadLimits(file_bytes=10, request_bytes=15),
         workspace_exists=_registered,
+        bindings=static_source(),
     )
 
 
@@ -496,7 +494,7 @@ async def test_a_linked_answer_acceptance_that_links_nothing_wakes_nothing(
 
     service = answer_service(store=store, coordinator=scheduler)
 
-    linked = await service.accept(
+    linked = await service.runs.accept(
         request=answer_request(),
         owner_id=_OWNER,
         idempotency_key="key-1",

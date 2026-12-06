@@ -22,6 +22,8 @@ function devWebPageFallback(): Plugin {
         if (pathname === '/static/app/__THEME_INIT__') {
           request.url = '/static/app/theme-init.ts';
         } else if (pathname === '/web' || pathname === '/web/'
+            || pathname === '/web/notices' || pathname === '/web/notices/'
+            || /^\/web\/notices\/[^/]+\/?$/.test(pathname)
             || /^\/web\/conversations\/[^/]+\/?$/.test(pathname)) {
           request.url = '/static/app/';
         } else if (pathname === '/web/design-system') {
@@ -100,9 +102,11 @@ export default defineConfig({
         login: resolve(__dirname, 'login.html'),
         'design-system': resolve(__dirname, 'design-system.html'),
         'theme-init': resolve(__dirname, 'theme-init.ts'),
+        sw: resolve(__dirname, 'sw.ts'),
       },
       output: {
-        entryFileNames: 'assets/[name]-[hash].js',
+        entryFileNames: (chunkInfo) =>
+          chunkInfo.name === 'sw' ? 'sw.js' : 'assets/[name]-[hash].js',
         chunkFileNames: 'assets/[name]-[hash].js',
         assetFileNames: 'assets/[name]-[hash][extname]',
       },

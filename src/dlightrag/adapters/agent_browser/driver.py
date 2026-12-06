@@ -8,7 +8,7 @@ import re
 from playwright.async_api import Browser, Page, Playwright, Response
 from playwright.async_api import Error as PlaywrightError
 
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     browser_failure,
 )
@@ -37,7 +37,7 @@ def connection_closed(side: Browser | Playwright) -> bool:
 
     Playwright offers no public query for this, and this is the one place the adapter reads
     its private state. The client closes a connection when the pipe at its far end ends, and
-    keeps the cause in ``_closed_error``. 1.65.1 is pinned (ADR 0032) and tests kill both a
+    keeps the cause in ``_closed_error``. 1.65.2 is pinned (ADR 0032) and tests kill both a
     pool container and the driver, so an upgrade that moves this fails there.
     """
     return side._impl_obj._connection._closed_error is not None

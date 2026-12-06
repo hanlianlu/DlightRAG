@@ -7,12 +7,20 @@ import asyncio
 import datetime
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
+from dlightrag.engine.ai.bindings import (
+    MODEL_CONNECTION_REVOKED,
+    Bindings,
+    BindingsSource,
+    ConnectionRevokedError,
+    ModelsChangedError,
+    pinned_bindings,
+)
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
-from dlightrag.engine.ai.catalog import current_model_catalog_revision
 from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
 from dlightrag.engine.ai.reasoning import REASONING_LEVELS, ReasoningLevels, ReasoningProfile
+from dlightrag.engine.ai.settings import ChatModelSelector
 from dlightrag.engine.ai.telemetry import Observation, Telemetry
 from dlightrag.engine.dependencies import (
     DependencyComponent,
@@ -43,9 +51,9 @@ _RETRIEVAL_TIMEOUT_KIND = "retrieval_timeout"
 _RETRIEVAL_TIMEOUT_MESSAGE = "Retrieval timed out before it completed."
 _RETRIEVAL_FAILURE_KIND = "retrieval_failed"
 _RETRIEVAL_FAILURE_MESSAGE = "Retrieval failed."
-_RETRIEVAL_MODEL_CHANGED_KIND = "retrieval_model_changed"
-_RETRIEVAL_MODEL_CHANGED_MESSAGE = (
-    "The model configuration needed by this accepted retrieval changed before execution."
+_CONNECTION_REVOKED_MESSAGE = (
+    "A Model Connection this Retrieval needs was revoked. An administrator enters its key again "
+    "in Settings; then ask again."
 )
 _DEFER_BASE_SECONDS = 5
 _DEFER_MAX_SECONDS = 60
@@ -116,8 +124,11 @@ class RetrievalRunInput:
     query_images: tuple[Mapping[str, Any], ...]
     pinned_models: tuple[PinnedRetrievalModel, ...]
     context_policy_revision: str
-    model_catalog_revision: str
     idempotency_fingerprint: str
+    #: The Model Bindings revision this Run was accepted with (ADR 0127), a name and never a key;
+    #: ``None`` where the deployment had published none, and in a Run accepted before the pin
+    #: existed.
+    model_bindings_revision: str | None = None
 
     def as_request(self) -> dict[str, Any]:
         return {
@@ -131,7 +142,7 @@ class RetrievalRunInput:
             "query_images": [dict(image) for image in self.query_images],
             "pinned_models": [model.as_json() for model in self.pinned_models],
             "context_policy_revision": self.context_policy_revision,
-            "model_catalog_revision": self.model_catalog_revision,
+            "model_bindings_revision": self.model_bindings_revision,
             "idempotency_fingerprint": self.idempotency_fingerprint,
         }
 
@@ -166,8 +177,7 @@ class RetrievalRunInput:
             pins = tuple(PinnedRetrievalModel.from_json(item) for item in raw_pins)
             fingerprint = str(prepared.get("idempotency_fingerprint") or "")
             revision = str(prepared.get("context_policy_revision") or "")
-            catalog_revision = str(prepared.get("model_catalog_revision") or "")
-            if not pins or not fingerprint or not revision or not catalog_revision:
+            if not pins or not fingerprint or not revision:
                 raise ValueError("required recovery facts are missing")
         except (KeyError, TypeError, ValueError) as exc:
             raise RunExecutionError(
@@ -189,20 +199,22 @@ class RetrievalRunInput:
             query_images=tuple(dict(image) for image in raw_images),
             pinned_models=pins,
             context_policy_revision=revision,
-            model_catalog_revision=catalog_revision,
             idempotency_fingerprint=fingerprint,
+            model_bindings_revision=(
+                str(prepared["model_bindings_revision"])
+                if prepared.get("model_bindings_revision")
+                else None
+            ),
         )
 
     def model_profile(self, role: str) -> ModelProfile | None:
         return next((model.profile for model in self.pinned_models if model.role == role), None)
 
 
-def validate_active_retrieval_input(
-    prepared: Mapping[str, Any],
-    *,
-    model_invocation_fingerprint_for_role: Callable[[str], ModelInvocationFingerprint],
-) -> None:
-    """Require one active Retrieval input to remain executable by this deployment."""
+def validate_active_retrieval_input(prepared: Mapping[str, Any]) -> None:
+    """Require one active Retrieval input to remain executable by this release: its shape, the
+    roles it pinned, and its context policy. The models it runs on are the Model Bindings revision
+    it pinned, so a change to the deployment's models does not touch it (ADR 0127)."""
     try:
         run_input = RetrievalRunInput.from_prepared_input(prepared)
     except (AttributeError, KeyError, TypeError, ValueError, RunExecutionError) as exc:
@@ -224,19 +236,6 @@ def validate_active_retrieval_input(
             "active retrieval runs use another context policy revision; "
             "drain or owner-cancel them before deployment"
         )
-    if run_input.model_catalog_revision != current_model_catalog_revision():
-        raise IncompatibleActiveRunError(
-            "active retrieval runs use another model catalog revision; "
-            "drain or owner-cancel them before deployment"
-        )
-    if any(
-        pinned[role].fingerprint != model_invocation_fingerprint_for_role(role)
-        for role in expected_roles
-    ):
-        raise IncompatibleActiveRunError(
-            "active retrieval runs target another model invocation configuration; "
-            "drain or owner-cancel them before deployment"
-        )
 
 
 class RetrievalOperation(Protocol):
@@ -244,12 +243,15 @@ class RetrievalOperation(Protocol):
 
     def warm(self, workspaces: Sequence[str]) -> None: ...
 
-    async def prepare_query_images(self, images: Sequence[Mapping[str, Any]]) -> list[str]: ...
+    async def prepare_query_images(
+        self, bindings: Bindings, images: Sequence[Mapping[str, Any]]
+    ) -> list[str]: ...
 
     async def retrieve_result(
         self,
         query: str,
         *,
+        bindings: Bindings,
         workspaces: Sequence[str],
         retrieval: RetrievalOptions,
         bm25_query: str | None = None,
@@ -269,7 +271,7 @@ class RetrievalExecutor:
         operation: RetrievalOperation,
         telemetry: Telemetry,
         timeout_seconds: float,
-        model_invocation_fingerprint_for_role: Callable[[str], ModelInvocationFingerprint],
+        bindings: BindingsSource,
         now: Callable[[], datetime.datetime] | None = None,
         on_dependency_unavailable: DependencyStateCallback | None = None,
         on_dependency_recovered: DependencyStateCallback | None = None,
@@ -277,17 +279,15 @@ class RetrievalExecutor:
         self._operation = operation
         self._telemetry = telemetry
         self._timeout_seconds = float(timeout_seconds)
-        self._model_invocation_fingerprint_for_role = model_invocation_fingerprint_for_role
+        #: Where a Run finds the Model Bindings revision it was accepted with (ADR 0127).
+        self._bindings = bindings
         self._now = now or (lambda: datetime.datetime.now(datetime.UTC))
         self._on_dependency_unavailable = on_dependency_unavailable
         self._on_dependency_recovered = on_dependency_recovered
 
     def validate_active_prepared_input(self, prepared: Mapping[str, Any]) -> None:
-        """Validate active durable Retrieval input using this executor's model bindings."""
-        validate_active_retrieval_input(
-            prepared,
-            model_invocation_fingerprint_for_role=self._model_invocation_fingerprint_for_role,
-        )
+        """Validate active durable Retrieval input: its shape, roles and context policy."""
+        validate_active_retrieval_input(prepared)
 
     async def execute(self, session: RunSession) -> Succeeded | Failed | Deferred:
         """Execute one claimed retrieval run; this is the trace that owns its work."""
@@ -319,28 +319,40 @@ class RetrievalExecutor:
         run_trace: Observation,
     ) -> Succeeded | Failed | Deferred:
         run_input = RetrievalRunInput.from_prepared_input(session.prepared_input)
-        self._require_compatible_models(run_input)
         if run_input.context_policy_revision != CONTEXT_POLICY_REVISION:
             raise RunExecutionError(
                 "retrieval_context_policy_changed",
                 "The context policy needed by this accepted retrieval changed before execution.",
             )
-        if run_input.model_catalog_revision != current_model_catalog_revision():
-            raise RunExecutionError(
-                "retrieval_model_catalog_changed",
-                "The model catalog needed by this accepted retrieval changed before execution.",
-            )
 
         self._operation.warm(run_input.workspaces)
         try:
             async with asyncio.timeout(self._timeout_seconds):
+                try:
+                    bindings = await pinned_bindings(
+                        self._bindings,
+                        run_input.model_bindings_revision,
+                        accepted_with=(
+                            (cast(ChatModelSelector, model.role), model.fingerprint)
+                            for model in run_input.pinned_models
+                        ),
+                    )
+                except ModelsChangedError as exc:
+                    raise RunExecutionError(
+                        "retrieval_input_incompatible",
+                        "The models this Retrieval was accepted with are not the ones configured "
+                        "now. Start a new Retrieval.",
+                    ) from exc
                 await session.enter_phase("planning")
                 images = tuple(dict(image) for image in run_input.query_images)
-                descriptions = await self._operation.prepare_query_images(images) if images else []
+                descriptions = (
+                    await self._operation.prepare_query_images(bindings, images) if images else []
+                )
                 await session.check_cancelled()
                 await session.enter_phase("searching")
                 result = await self._operation.retrieve_result(
                     run_input.query,
+                    bindings=bindings,
                     workspaces=run_input.workspaces,
                     retrieval=run_input.retrieval,
                     bm25_query=run_input.bm25_query,
@@ -360,6 +372,10 @@ class RetrievalExecutor:
             ) from exc
         except RunExecutionError, RunCancellationObserved, LeaseLostError:
             raise
+        except ConnectionRevokedError:
+            return Failed(
+                error_kind=MODEL_CONNECTION_REVOKED, error_message=_CONNECTION_REVOKED_MESSAGE
+            )
         except Exception as exc:
             component = classify_transient_dependency(exc, component_hint="providers")
             if component is not None:
@@ -394,21 +410,6 @@ class RetrievalExecutor:
     ) -> None:
         if callback is not None:
             callback(component)
-
-    def _require_compatible_models(self, run_input: RetrievalRunInput) -> None:
-        for model in run_input.pinned_models:
-            try:
-                current = self._model_invocation_fingerprint_for_role(model.role)
-            except Exception as exc:
-                raise RunExecutionError(
-                    _RETRIEVAL_MODEL_CHANGED_KIND,
-                    _RETRIEVAL_MODEL_CHANGED_MESSAGE,
-                ) from exc
-            if current != model.fingerprint:
-                raise RunExecutionError(
-                    _RETRIEVAL_MODEL_CHANGED_KIND,
-                    _RETRIEVAL_MODEL_CHANGED_MESSAGE,
-                )
 
 
 def canonical_retrieval_result(result: RetrievalResult) -> dict[str, Any]:

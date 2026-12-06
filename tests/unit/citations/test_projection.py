@@ -1,8 +1,8 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Tests for projecting public citations onto their URL."""
 
-from dlightrag.engine.answer.citations.contracts import SourceReference
-from dlightrag.engine.answer.citations.projection import (
+from dlightrag.engine.evidence.citations.contracts import SourceReference
+from dlightrag.engine.evidence.citations.projection import (
     link_public_citations,
     title_for,
 )

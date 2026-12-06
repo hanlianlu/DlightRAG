@@ -163,13 +163,15 @@ those two members are allowed, duplicate JSON keys are rejected, key IDs match
 `active` names a listed key. An invalid ring stops startup, and validation
 errors never echo a value. Only `CredentialCipher` reads the keys.
 
-The ring has two consumers. `CredentialCipher` lives in `dlightrag.engine.credential_cipher`,
-which Connections and [Agent Accounts](security.md#agent-accounts) both import, and each
-consumer seals under a label of its own, so an envelope of one never opens as the other's.
+The ring has three consumers. `CredentialCipher` lives in `dlightrag.engine.credential_cipher`,
+which Connections, [Agent Accounts](security.md#agent-accounts) and
+[Model Connections](security.md#model-connections) all import, and each
+consumer seals under a label of its own, so an envelope of one never opens as another's.
 Connections' label is `dlightrag-connection-v1`, bound to the owner, Connection, and Grant
 or OAuth flow, and Connections see the cipher through `GrantCipher`, which keeps their
 errors. Agent Accounts' label is `dlightrag-agent-account-v1`, bound to the owner, the site,
-and the account, so one owner's account never opens for another's.
+and the account, so one owner's account never opens for another's. Model Connections' label is
+`model-connection`, bound to the Connection and its `secret_version`.
 
 Encryption is AES-256-GCM from `cryptography`, with a fresh 12-byte nonce and
 associated data that binds the label and what the consumer binds the envelope to.
@@ -700,7 +702,9 @@ Connection `needs-auth`.
 - An endpoint is an absolute HTTP(S) URL with a host, and has no userinfo,
   fragment, control or whitespace characters, or credential-like query parameter
   (`token`, `key`, `secret`, `signature`, names ending in `_token` or `_secret`,
-  and similar). `require_https` rejects plain HTTP.
+  and similar), and a host that is a number shorthand (`2130706433`, `127.1`,
+  `0x7f000001`) unless an `allow_private_hosts` pattern names it. `require_https`
+  rejects plain HTTP.
 - Every request, including OAuth metadata, registration, and token requests and
   followed redirects, resolves its host within `connect_timeout`. It is rejected
   when the host is `localhost`, `*.localhost`, or `*.local`, or when any
@@ -949,16 +953,19 @@ because the head row stays until its pins are gone.
 
 - Readers and writers both run refresh loops and owner commands; only writers
   run maintenance, at startup and then at most 60 seconds apart
-  (`min(60, refresh_seconds)`). Each pass re-encrypts up to 100 live Grants
-  under a retired key the ring still holds, deletes up to 100 expired OAuth
-  flows, and collects up to 100 generations or deleted heads. A Grant no key
-  opens is skipped and never stops collection.
-- Re-encryption is a CAS on secret version and envelope that skips a Grant under
-  a live refresh lease, at selection and again at the CAS, so it never
-  overwrites a rotated refresh token, and a zero count during a lease does not
-  prove that no old-key ciphertext remains.
-  `Application.connections.maintain()` runs one pass on demand and returns only
-  the `reencrypted` and `collected` counts.
+  (`min(60, refresh_seconds)`). Each pass deletes up to 100 expired OAuth
+  flows and collects up to 100 generations or deleted heads.
+- Re-encryption is not this loop's: the writer's one key ring upkeep
+  (`KeyRingMaintenance`, once a minute) re-seals live Grants under a retired key
+  the ring still holds, with Agent Account and Model Connection envelopes: one page
+  of up to 100 records of each consumer a round, the next round continuing after
+  it, so a rotation drains over rounds and never sends one burst of writes and
+  wake-ups. A Grant no key opens is skipped and never stops it. The re-seal is a CAS on secret version and
+  envelope that skips a Grant under a live refresh lease, at selection and again at
+  the CAS, so it never overwrites a rotated refresh token, and a zero count during a
+  lease does not prove that no old-key ciphertext remains.
+  `Application.connections.maintain()` runs one collection pass on demand and returns
+  the count it collected.
 - Shutdown stops refresh, maintenance, notifications, and pending
   authorizations before the Run coordinator drains, then cancels outstanding MCP
   calls.

@@ -3,7 +3,7 @@
 
 from pydantic import SecretStr
 
-from dlightrag.engine.answer.agent_browser.passwords import (
+from dlightrag.engine.agent.run.agent_browser.passwords import (
     PASSWORD_MASK,
     FilledPasswords,
 )

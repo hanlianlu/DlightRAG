@@ -5,12 +5,15 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
 
 from dlightrag.engine.agent.session.effects import ReplayPolicy, canonical_json
 from dlightrag.engine.agent.tools.contracts import ToolDeclaration, declaration_tokens
 
-AGENT_RUN_PLAN_SCHEMA_VERSION = 2
+AGENT_RUN_PLAN_SCHEMA_VERSION = 3
+
+#: The shape of a Run: the agentic loop with tools, or one grounded generation with none.
+RunShape = Literal["research", "fast"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +97,7 @@ class AgentRunPlan:
     max_pending_steers: int = 16
     max_pending_follow_ups: int = 16
     host_contract_version: int = 1
+    answer_shape: RunShape = "research"
     schema_version: int = AGENT_RUN_PLAN_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -103,6 +107,8 @@ class AgentRunPlan:
             raise ValueError("Agent Run Plan context policy revision cannot be empty")
         if self.schema_version != AGENT_RUN_PLAN_SCHEMA_VERSION:
             raise ValueError("Agent Run Plan schema version is not current")
+        if self.answer_shape not in ("research", "fast"):
+            raise ValueError("Agent Run Plan answer shape is not one of research or fast")
         if not self.prompt_revision:
             raise ValueError("Agent Run Plan prompt revision cannot be empty")
         if (
@@ -133,6 +139,8 @@ class AgentRunPlan:
         model_identity: Mapping[str, Any] | None = None,
         model_profile: Mapping[str, Any] | None = None,
         prompt_revision: str = "answer-prompts-v1",
+        answer_shape: RunShape = "research",
+        provider_attempt_limit: int = 2,
     ) -> AgentRunPlan:
         return cls(
             model_role=model_role,
@@ -143,6 +151,8 @@ class AgentRunPlan:
             model_identity_json=canonical_json(dict(model_identity or {})),
             model_profile_json=canonical_json(dict(model_profile or {})),
             prompt_revision=prompt_revision,
+            answer_shape=answer_shape,
+            provider_attempt_limit=provider_attempt_limit,
         )
 
     @classmethod
@@ -164,6 +174,7 @@ class AgentRunPlan:
             max_pending_steers=int(payload["max_pending_steers"]),
             max_pending_follow_ups=int(payload["max_pending_follow_ups"]),
             host_contract_version=int(payload["host_contract_version"]),
+            answer_shape=payload["answer_shape"],
             schema_version=int(payload["schema_version"]),
         )
 
@@ -180,6 +191,7 @@ class AgentRunPlan:
             "max_pending_steers": self.max_pending_steers,
             "max_pending_follow_ups": self.max_pending_follow_ups,
             "host_contract_version": self.host_contract_version,
+            "answer_shape": self.answer_shape,
             "tools": [tool.canonical_payload() for tool in self.tools],
         }
 
@@ -199,4 +211,5 @@ __all__ = [
     "AGENT_RUN_PLAN_SCHEMA_VERSION",
     "AgentRunPlan",
     "AgentToolPlan",
+    "RunShape",
 ]

@@ -12,49 +12,58 @@ from typing import Any
 
 import pytest
 
-from dlightrag.engine.answer.agent_browser.accounts import (
+from dlightrag.agent_modules.agent_browser.module import BrowserModule
+from dlightrag.application.answer.execution.executor import AnswerExecutor
+from dlightrag.engine.agent.run.agent_browser.accounts import (
     MAY_REGISTER_PIN,
 )
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserBinding,
 )
-from dlightrag.engine.answer.execution.executor import AnswerExecutor
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from tests.support.agent_browser import FakeProvider, browser_settings, idle_accounts_binding
 from tests.support.callers import ANONYMOUS as _ANON
+from tests.support.model_connections import static_source
+from tests.support.modules import registry_of, replacing
 from tests.support.research_run import ResearchRig, research_rig
+from tests.support.tool_shapes import ToolShape
 from tests.unit.test_answer_executor import _executor
-from tests.unit.test_answer_service import _fingerprint, _request, _Retrieval, _service, _Store
+from tests.unit.test_answer_service import _request, _Retrieval, _service, _Store
 
 _OWNER = "owner-1"
 
 
-def _deployment(rig: ResearchRig, *, allowed: bool) -> AnswerExecutor:
+def _modules(root: Path, may_register: Any = None) -> Any:
+    """The Modules of a deployment with an Agent Browser, which read the owner's right at the door."""
+    return replacing(
+        registry_of(ToolShape(environment=True, browser="plain"), root),
+        BrowserModule(available=True, mailbox=False, may_register=may_register),
+    )
+
+
+def _deployment(rig: ResearchRig, root: Path, *, allowed: bool) -> AnswerExecutor:
     """The executor of a deployment with an Agent Browser that does or does not allow the Agent
     to register."""
     return _executor(
         **rig.collaborators,
-        model_invocation_fingerprint_for_role=_fingerprint,
+        bindings=static_source(),
         browser=AgentBrowserBinding(
             FakeProvider(), browser_settings(), idle_accounts_binding(registration_allowed=allowed)
         ),
+        modules=_modules(root),
     )
 
 
-async def _accepted(deployment: AnswerExecutor, *, registers: bool) -> dict[str, Any]:
-    """What is stored for a Research Run that ``deployment`` accepts for the owner, whose
+async def _accepted(root: Path, *, registers: bool) -> dict[str, Any]:
+    """What is stored for a Research Run that a deployment accepts for the owner, whose
     permission to register is ``registers``; another owner's is the opposite."""
 
     async def may_register(*, owner_id: str) -> bool:
         return registers if owner_id == _OWNER else not registers
 
     store = _Store()
-    service = _service(
-        store=store,
-        agent_may_register=may_register,
-        research_tool_declarations=deployment.research_tool_declarations,
-    )
-    await service.create(request=_request(mode="research"), owner_id=_OWNER, caller=_ANON)
+    service = _service(store=store, modules=_modules(root, may_register))
+    await service.runs.create(request=_request(mode="research"), owner_id=_OWNER, caller=_ANON)
     return store.created[0]["prepared_input"]
 
 
@@ -68,9 +77,9 @@ async def test_a_research_run_is_offered_register_exactly_as_it_was_accepted_abl
 ) -> None:
     async with ResourceRegistry() as registry:
         rig = research_rig(tmp_path=tmp_path, planning=_Retrieval(), registry=registry)
-        deployment = _deployment(rig, allowed=allowed)
+        deployment = _deployment(rig, tmp_path, allowed=allowed)
 
-        await rig.run(deployment, await _accepted(deployment, registers=registers))
+        await rig.run(deployment, await _accepted(tmp_path, registers=registers))
 
     assert len(rig.offered) == 1, "the Run never reached its model"
     browser = rig.offered[0]["browser"]
@@ -86,8 +95,8 @@ async def test_a_run_stored_with_no_pin_cannot_register_so_one_planned_to_is_ref
 ) -> None:
     async with ResourceRegistry() as registry:
         rig = research_rig(tmp_path=tmp_path, planning=_Retrieval(), registry=registry)
-        deployment = _deployment(rig, allowed=True)
-        accepted = await _accepted(deployment, registers=True)
+        deployment = _deployment(rig, tmp_path, allowed=True)
+        accepted = await _accepted(tmp_path, registers=True)
         del accepted[MAY_REGISTER_PIN]
 
         await rig.run(deployment, accepted)
@@ -101,9 +110,9 @@ async def test_a_run_accepted_to_register_is_refused_once_its_deployment_withdra
 ) -> None:
     async with ResourceRegistry() as registry:
         rig = research_rig(tmp_path=tmp_path, planning=_Retrieval(), registry=registry)
-        accepted = await _accepted(_deployment(rig, allowed=True), registers=True)
+        accepted = await _accepted(tmp_path, registers=True)
 
-        await rig.run(_deployment(rig, allowed=False), accepted)
+        await rig.run(_deployment(rig, tmp_path, allowed=False), accepted)
 
     # Refused as incompatible, as any Run whose tools changed since it was accepted, and never
     # offered the model.

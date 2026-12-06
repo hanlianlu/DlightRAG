@@ -269,7 +269,7 @@ export class DlSettingsSkills extends LightElement {
           <div class=${styles.text}>
             <span class=${styles.heading}>
               <span id=${nameId} class="${shared.rowLabel} ${styles.name} ${skill.enabled ? '' : shared.rowLabelMuted}">${skill.name}</span>
-              ${skill.enabled ? nothing : html`<span class=${styles.state}>${msg('Disabled', {id: 'settings.skills.disabled'})}</span>`}
+              ${skill.enabled ? nothing : html`<span class="dl-tag">${msg('Disabled', {id: 'settings.skills.disabled'})}</span>`}
             </span>
             <p class="${shared.rowCaption} ${styles.description} ${open ? styles.whole : ''}">${skill.description}</p>
           </div>
@@ -278,11 +278,11 @@ export class DlSettingsSkills extends LightElement {
             @click=${(event: Event) => { void this.#setEnabled(skill, event.currentTarget as HTMLElement); }}></button>
         </div>
         <div class=${styles.actions}>
-          <button type="button" class="dl-btn ${styles.view}" data-view=${skill.name} aria-expanded=${String(open)}
+          <button type="button" class="dl-btn" data-view=${skill.name} aria-expanded=${String(open)}
             aria-label=${msg(str`View ${skill.name}`, {id: 'settings.skills.viewLabel'})}
             @click=${() => { this.#toggleView(skill.name); }}>
             ${msg('View', {id: 'settings.skills.view'})}
-            <span class=${styles.chevron}>${icon('disclosure', {size: 'sm'})}</span>
+            ${icon('disclosure', {size: 'sm', className: styles.chevron})}
           </button>
           <button type="button" class="dl-btn dl-btn-danger-text" data-delete=${skill.name} ?disabled=${pending}
             aria-label=${msg(str`Delete ${skill.name}`, {id: 'settings.skills.deleteLabel'})}
@@ -312,7 +312,7 @@ export class DlSettingsSkills extends LightElement {
       <div class=${shared.stack}>
         <p class=${shared.hint}>${msg(str`${skills.length} of ${this.limit} skills`, {id: 'settings.skills.quota'})}</p>
         ${skills.length === 0 ? this.#empty() : html`
-          <ul class="${shared.card} ${shared.list} ${shared.divided}">
+          <ul class="dl-list-card" role="list">
             ${repeat(skills, (skill) => skill.name, (skill) => this.#row(skill))}
           </ul>`}
       </div>`;

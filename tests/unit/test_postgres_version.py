@@ -18,23 +18,23 @@ from dlightrag.adapters.postgres.core._version import (
 @pytest.mark.parametrize(
     ("server_version_num", "expected"),
     [
-        ("180004", 18),
-        ("180000", 18),
-        ("170010", 17),
-        (180004, 18),
+        ("190000", 19),
+        ("190002", 19),
+        ("180007", 18),
+        (190000, 19),
     ],
 )
 def test_parse_server_version_num(server_version_num, expected) -> None:
     assert parse_server_version_num(server_version_num) == expected
 
 
-def test_validate_postgres_major_accepts_pg18() -> None:
-    validate_postgres_major("180004", required_major=18)
+def test_validate_postgres_major_accepts_pg19() -> None:
+    validate_postgres_major("190000", required_major=19)
 
 
-def test_validate_postgres_major_rejects_pg17() -> None:
-    with pytest.raises(RuntimeError, match="PostgreSQL 18"):
-        validate_postgres_major("170010", required_major=18)
+def test_validate_postgres_major_rejects_pg18() -> None:
+    with pytest.raises(RuntimeError, match="PostgreSQL 19"):
+        validate_postgres_major("180007", required_major=19)
 
 
 def test_parse_pgvector_version() -> None:

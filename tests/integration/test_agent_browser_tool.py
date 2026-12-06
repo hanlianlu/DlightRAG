@@ -24,10 +24,23 @@ import pytest
 from dlightrag.adapters.agent_browser.pool import (
     PooledBrowserProvider,
 )
+from dlightrag.agent_modules.agent_browser.tools import BrowserToolHost, browser_tool
+from dlightrag.agent_modules.resources.tools import make_resource_reader
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
+from dlightrag.engine.agent.run.agent_browser.contracts import (
+    BrowserHolder,
+)
+from dlightrag.engine.agent.run.agent_browser.run import (
+    RunAgentBrowser,
+)
+from dlightrag.engine.agent.run.agentspace import spill_receipt, write_spill_file
+from dlightrag.engine.agent.run.resources.registry import (
+    FetchedResourceBytes,
+    ResourceEffectOwner,
+    ResourceRegistry,
+)
 from dlightrag.engine.agent.tool_content import tool_content_attachments
 from dlightrag.engine.agent.tools.contracts import (
     AgentTool,
@@ -40,20 +53,6 @@ from dlightrag.engine.agent.tools.files import (
     ResourceReader,
     ResourceReadRequest,
 )
-from dlightrag.engine.answer.agent_browser.contracts import (
-    BrowserHolder,
-)
-from dlightrag.engine.answer.agent_browser.run import (
-    RunAgentBrowser,
-)
-from dlightrag.engine.answer.agentspace import spill_receipt, write_spill_file
-from dlightrag.engine.answer.resources.registry import (
-    FetchedResourceBytes,
-    ResourceEffectOwner,
-    ResourceRegistry,
-)
-from dlightrag.engine.answer.tools.browser import BrowserToolHost, browser_tool
-from dlightrag.engine.answer.tools.resources import make_resource_reader
 from tests.support.agent_browser import (
     FakeLeases,
     RunServer,
@@ -65,6 +64,7 @@ from tests.support.agent_browser import (
     web_proxy,
 )
 from tests.support.dns import public_dns
+from tests.support.host_sandbox import HostEnvironment
 from tests.support.path_tools import path_tools
 from tests.support.resources import preparer
 from tests.support.tool_helpers import recording_tool_runtime
@@ -211,7 +211,7 @@ def ref_of(snapshot: str, text: str) -> str:
 async def browsing(
     pages: dict[str, Served] | None = None,
     *,
-    workspace: Path | LocalExecutionEnvironment | None = None,
+    workspace: Path | HostEnvironment | None = None,
     scheduler: AccessScheduler | None = None,
     spill: Path | None = None,
     images: int = 3,
@@ -251,9 +251,7 @@ async def browsing(
         host = BrowserToolHost(run, registry, make_resource_reader(registry, 4000), idle_accounts())
         tool = browser_tool(
             host,
-            environment=(
-                LocalExecutionEnvironment(workspace) if isinstance(workspace, Path) else workspace
-            ),
+            environment=(HostEnvironment(workspace) if isinstance(workspace, Path) else workspace),
             scheduler=scheduler or AccessScheduler(),
             spill=keep if spill is not None else None,
             image_preparer=prepare,
@@ -610,7 +608,7 @@ async def test_upload_puts_a_workspace_file_into_a_file_input(tmp_path: Path) ->
         assert missing.is_error and "nothing.txt" in missing.text_content
 
 
-class ReadRecorder(LocalExecutionEnvironment):
+class ReadRecorder(HostEnvironment):
     """A workspace that keeps the names of the files read from it."""
 
     def __init__(self, root: Path) -> None:
@@ -626,7 +624,7 @@ async def test_an_upload_that_waited_for_the_workspace_checks_it_again_when_it_g
     tmp_path: Path,
 ) -> None:
     (tmp_path / "report.txt").write_text("quarterly numbers", encoding="utf-8")
-    workspace, scheduler = LocalExecutionEnvironment(tmp_path), AccessScheduler()
+    workspace, scheduler = HostEnvironment(tmp_path), AccessScheduler()
     bash = {tool.name: tool for tool in path_tools(workspace, scheduler=scheduler)}["bash"]
     async with browsing(workspace=workspace, scheduler=scheduler) as web:
         opened = await web.call(action="navigate", url=f"{SHOP}/upload")

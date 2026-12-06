@@ -8,14 +8,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from dlightrag.engine.answer.research.runtime import _check_child_write
+from dlightrag.engine.agent.run.children.runner import check_child_write
 from dlightrag.engine.runtime.coordinator import LeaseLostError
 
 
 @pytest.mark.parametrize("result", [None, 0, 1, True, {"outcome": "accepted"}])
 async def test_child_write_preserves_non_rejection_outcomes(result: Any) -> None:
     method = AsyncMock(return_value=result)
-    write = _check_child_write(partial(method, worker_id="worker", fencing_epoch=3))
+    write = check_child_write(partial(method, worker_id="worker", fencing_epoch=3))
 
     assert await write(child_session_id="child") is result
     method.assert_awaited_once_with(child_session_id="child", worker_id="worker", fencing_epoch=3)
@@ -23,7 +23,7 @@ async def test_child_write_preserves_non_rejection_outcomes(result: Any) -> None
 
 @pytest.mark.parametrize("false_is_lease_loss", [True, False])
 async def test_false_retains_the_operations_lease_policy(false_is_lease_loss: bool) -> None:
-    write = _check_child_write(
+    write = check_child_write(
         partial(AsyncMock(return_value=False), worker_id="worker", fencing_epoch=3),
         false_is_lease_loss=false_is_lease_loss,
     )
@@ -38,7 +38,7 @@ async def test_false_retains_the_operations_lease_policy(false_is_lease_loss: bo
 @pytest.mark.parametrize("override", [{"worker_id": "other"}, {"fencing_epoch": 4}])
 async def test_unchecked_payload_cannot_replace_the_bound_parent_fence(override: dict) -> None:
     method = AsyncMock(return_value=True)
-    write = _check_child_write(partial(method, worker_id="worker", fencing_epoch=3))
+    write = check_child_write(partial(method, worker_id="worker", fencing_epoch=3))
 
     with pytest.raises(TypeError, match="parent Run fence"):
         await write(**override)
@@ -49,14 +49,14 @@ if TYPE_CHECKING:
     # These deliberate errors must keep failing Pyright. An unnecessary ignore
     # is itself an error, so restoring Any or **kwargs erasure breaks this gate.
     from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
-    from dlightrag.engine.answer.research.persistence import (
+    from dlightrag.engine.agent.run.children.persistence import (
         ClaimChild,
         RenewChild,
         ResearchRunStore,
     )
 
     store: ResearchRunStore = PGRunStore()
-    bound = _check_child_write(
+    bound = check_child_write(
         partial(store.heartbeat_child_session, worker_id="worker", fencing_epoch=1)
     )
     renew: RenewChild = bound

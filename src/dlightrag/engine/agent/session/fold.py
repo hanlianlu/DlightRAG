@@ -8,7 +8,7 @@ to the same bounded projection directly.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 from dlightrag.engine.agent.session.entries import (
@@ -94,34 +94,50 @@ def fold_tool_message(entry: ToolResultMessageEntry) -> dict[str, Any]:
     }
 
 
-def fold_entries(
-    entries: Sequence[SessionEntry],
-    *,
-    included_incomplete_host_user_entry_ids: Collection[EntryId] = (),
-) -> list[dict[str, Any]]:
+def superseded_questions(entries: Sequence[SessionEntry]) -> frozenset[EntryId]:
+    """The questions a fold leaves out because they were never answered and the user moved on.
+
+    A question is unanswered when no Assistant Entry follows it before the next question: its
+    turn failed, or was cancelled, before the model answered. The last question of the entries
+    is the one being answered, or the newest asked, and is never left out. The unanswered
+    question directly before it is the turn that one continues, so it stays; one that another
+    question came after is left out. Every fold of a Session's history applies this one rule.
+    """
+    last_question = next(
+        (entry for entry in reversed(entries) if isinstance(entry, UserMessageEntry)), None
+    )
+    superseded: set[EntryId] = set()
+    pending: UserMessageEntry | None = None
+    for entry in entries:
+        if entry is last_question:
+            break
+        if isinstance(entry, UserMessageEntry):
+            if pending is not None:
+                superseded.add(pending.entry_id)
+            pending = entry
+        elif isinstance(entry, AssistantMessageEntry):
+            pending = None
+    return frozenset(superseded)
+
+
+def without_open_question(entries: Sequence[SessionEntry]) -> Sequence[SessionEntry]:
+    """The entries without the question still being answered: a User Entry no Assistant followed."""
+    return entries[:-1] if entries and isinstance(entries[-1], UserMessageEntry) else entries
+
+
+def fold_entries(entries: Sequence[SessionEntry]) -> list[dict[str, Any]]:
     """Fold ordered non-projection entries into model-context messages.
 
     Compaction entries are audit facts, not chronological messages. The active
     projection is materialized once by ``project_session_messages`` before its
-    retained suffix. Fast Host user entries carry an ``acceptance_id``; only a
-    matching Assistant makes that turn model history. A Fast fold names the exact
-    unanswered turns it keeps anyway: a failed or cancelled turn it continues, and
-    the current reserved User Entry, which it removes again before serializing the
-    separately supplied query.
+    retained suffix. A question that was never answered and that a later question
+    followed is not history (see ``superseded_questions``) and is left out.
     """
-    completed_host_turns = {
-        entry.acceptance_id
-        for entry in entries
-        if isinstance(entry, AssistantMessageEntry) and entry.acceptance_id is not None
-    }
+    superseded = superseded_questions(entries)
     messages: list[dict[str, Any]] = []
     for entry in entries:
         if isinstance(entry, UserMessageEntry):
-            if (
-                entry.acceptance_id is not None
-                and entry.acceptance_id not in completed_host_turns
-                and entry.entry_id not in included_incomplete_host_user_entry_ids
-            ):
+            if entry.entry_id in superseded:
                 continue
             messages.append({"role": "user", "content": entry.content})
         elif isinstance(entry, AssistantMessageEntry):
@@ -143,7 +159,6 @@ def project_session_messages(
     entries: Sequence[SessionEntry],
     projection: object | None,
     *,
-    included_incomplete_host_user_entry_ids: Collection[EntryId] = (),
     re_readable_handles: bool = True,
 ) -> list[dict[str, Any]]:
     """Materialize one active summary before its retained non-compaction suffix."""
@@ -158,12 +173,7 @@ def project_session_messages(
                 ),
             }
         )
-    messages.extend(
-        fold_entries(
-            retained,
-            included_incomplete_host_user_entry_ids=included_incomplete_host_user_entry_ids,
-        )
-    )
+    messages.extend(fold_entries(retained))
     return messages
 
 
@@ -298,13 +308,16 @@ def select_compaction_boundary(
     *,
     retained_tail_tokens: int,
     starts: Sequence[int] | None = None,
+    count_open_question: bool = True,
 ) -> int:
     """Return the first retained entry index targeting the tail budget.
 
     Walks exchanges newest-first and keeps whole exchanges: an assistant's tool
     calls are never split from their results. When the budget cannot keep any
     complete exchange, only the single newest exchange is retained, and when the
-    tail already fits the budget the boundary is the first entry.
+    tail already fits the budget the boundary is the first entry. The question
+    still being answered is always retained; ``count_open_question`` says whether
+    it also spends the budget.
     """
     if retained_tail_tokens < 0:
         raise ValueError("retained_tail_tokens cannot be negative")
@@ -314,6 +327,8 @@ def select_compaction_boundary(
     boundaries = (*resolved_starts, len(entries))
     retained_start = resolved_starts[-1]
     newest = entries[resolved_starts[-1] :]
+    if not count_open_question:
+        newest = without_open_question(newest)
     remaining = retained_tail_tokens - estimate_messages_tokens(fold_entries(newest))
     if remaining < 0:
         return resolved_starts[-1]
@@ -406,4 +421,6 @@ __all__ = [
     "host_turn_starts",
     "project_session_messages",
     "select_compaction_boundary",
+    "superseded_questions",
+    "without_open_question",
 ]

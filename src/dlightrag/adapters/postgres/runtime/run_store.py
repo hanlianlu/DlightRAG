@@ -35,7 +35,6 @@ from dlightrag.adapters.postgres.answer.memory_settings import (
 )
 from dlightrag.adapters.postgres.answer.session_repository import (
     PGAgentSessionRepository,
-    PGProgressStore,
     write_fetched_resources,
 )
 from dlightrag.adapters.postgres.connections import PGConnectionPinWriter
@@ -95,20 +94,22 @@ from dlightrag.adapters.postgres.runtime.schedules import (
     SCHEDULES_DDL,
     SCHEDULES_SCHEMA_TABLES,
 )
-from dlightrag.application.answer_runs.child_roster import stamp
-from dlightrag.application.answer_runs.service import TranscriptScope
+from dlightrag.application.answer.records.routing import RoutingAcceptance, RoutingRecord
+from dlightrag.application.answer.service.contracts import TranscriptScope
+from dlightrag.application.answer.views.child_roster import stamp
 from dlightrag.application.runs import RunToolCall
+from dlightrag.engine.agent.run.attachment_replay import AttachmentReplaySelection
+from dlightrag.engine.agent.run.bindings import RunConnectionBinding
+from dlightrag.engine.agent.run.execution.lineage import ADOPTABLE_LINEAGE_KINDS
+from dlightrag.engine.agent.run.resources.lineage import declared_sources_capability
 from dlightrag.engine.agent.session.ids import SessionId
 from dlightrag.engine.agent.tool_content import decode_tool_content, tool_content_message_fields
-from dlightrag.engine.answer.attachment_replay import AttachmentReplaySelection
-from dlightrag.engine.answer.execution.connection_binding import RunConnectionBinding
-from dlightrag.engine.answer.execution.lineage import ADOPTABLE_LINEAGE_KINDS
-from dlightrag.engine.answer.resources.lineage import declared_sources_capability
-from dlightrag.engine.answer.runs.routing import RoutingAcceptance, RoutingRecord
+from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION
 from dlightrag.engine.runtime.agentspace import AgentspaceHeadCommit
 from dlightrag.engine.runtime.contracts import RunKind, RunLane, RunPhase
 from dlightrag.engine.runtime.errors import RunSchemaError
 from dlightrag.engine.runtime.policy import (
+    INCOMPATIBLE_ANSWER_RUN_ERROR_KIND,
     MAX_RECLAIMS_WITHOUT_PROGRESS,
     RUN_ABANDONED_ERROR_KIND,
     RUN_LEASE_SECONDS,
@@ -512,6 +513,100 @@ CREATE TRIGGER trg_dlightrag_run_events_enforce
     EXECUTE FUNCTION public.dlightrag_enforce_run_event_constraints();
 """
 
+# ADR 0124, step 3: a Fast turn no longer reserves its Lane in a register and no Run stages its
+# result, so what the previous version left behind is cleared when the store starts. A Run that has
+# ended can never release its reservation, and the question it left unanswered stays on the Lane.
+# A Run that is queued, or whose lease ran out, cannot continue on this version either (its Plan
+# predates the answer shape), so it ends as incompatible with its reservation. Only a Run whose
+# lease is live belongs to a process of the previous version that is still working, and this
+# version refuses to start until that one has finished. The old register kind leaves the schema
+# check and the stages table is dropped. This step goes in the next release, once no stored
+# Session can hold a reservation.
+_LIVE_FAST_TURN_HOLDERS = """
+SELECT run.run_id::text
+FROM dlightrag_agent_session_registers AS held
+JOIN dlightrag_runs AS run
+  ON run.owner_id = held.owner_id
+ AND run.run_id::text = held.payload_json->>'reservation_id'
+WHERE held.register_kind = 'host_turn_reservation'
+  AND run.status = 'running'
+  AND run.lease_expires_at > NOW()
+ORDER BY run.run_id
+"""
+
+_UNFINISHED_FAST_TURN_HOLDERS = """
+SELECT DISTINCT run.owner_id, run.run_id
+FROM dlightrag_agent_session_registers AS held
+JOIN dlightrag_runs AS run
+  ON run.owner_id = held.owner_id
+ AND run.run_id::text = held.payload_json->>'reservation_id'
+WHERE held.register_kind = 'host_turn_reservation'
+  AND run.status IN ('queued', 'running')
+"""
+
+_CLEAR_FAST_TURN_RESERVATIONS = """
+DELETE FROM dlightrag_agent_session_registers WHERE register_kind = 'host_turn_reservation'
+"""
+
+_REGISTER_KIND_CHECK = "dlightrag_agent_session_registers_kind_check"
+
+_INCOMPATIBLE_FAST_TURN_MESSAGE = (
+    "This Answer Run was accepted by an earlier release and cannot continue on this one. "
+    "Start a new Run."
+)
+
+_TIGHTEN_REGISTER_KIND_CHECK = f"""
+ALTER TABLE dlightrag_agent_session_registers
+    DROP CONSTRAINT IF EXISTS {_REGISTER_KIND_CHECK},
+    ADD CONSTRAINT {_REGISTER_KIND_CHECK} CHECK (register_kind IN (
+        'lane_head', 'lane_state', 'operation_meta', 'operation_state',
+        'request_snapshot', 'tool_arguments', 'pending_input', 'context_projection',
+        'session_fault'
+    ))
+"""  # noqa: S608 - interpolates only a trusted constant name
+
+
+async def _clear_fast_turn_reservations(conn: Any) -> None:
+    async with conn.transaction():
+        # No reservation is written while the others are read and deleted.
+        await conn.execute(
+            "LOCK TABLE dlightrag_agent_session_registers IN SHARE ROW EXCLUSIVE MODE"
+        )
+        live = [row[0] for row in await conn.fetch(_LIVE_FAST_TURN_HOLDERS)]
+        if live:
+            raise RunSchemaError(
+                "Fast turn reservations are held by Runs a process of the previous version is "
+                f"still working on ({', '.join(live)}). Let it finish them before this one starts."
+            )
+        unfinished = await conn.fetch(_UNFINISHED_FAST_TURN_HOLDERS)
+        if unfinished:
+            await conn.fetchval(
+                _FINALIZE_UNLEASED,
+                [row["owner_id"] for row in unfinished],
+                [row["run_id"] for row in unfinished],
+                "failed",
+                INCOMPATIBLE_ANSWER_RUN_ERROR_KIND,
+                _INCOMPATIBLE_FAST_TURN_MESSAGE,
+                "error",
+                json.dumps(
+                    {
+                        "kind": INCOMPATIBLE_ANSWER_RUN_ERROR_KIND,
+                        "message": _INCOMPATIBLE_FAST_TURN_MESSAGE,
+                    }
+                ),
+            )
+        await conn.execute(_CLEAR_FAST_TURN_RESERVATIONS)
+        admits_reservations = await conn.fetchval(
+            "SELECT pg_get_constraintdef(oid) LIKE '%host_turn_reservation%'"
+            " FROM pg_constraint"
+            " WHERE conrelid = 'dlightrag_agent_session_registers'::regclass AND conname = $1",
+            _REGISTER_KIND_CHECK,
+        )
+        if admits_reservations:
+            await conn.execute(_TIGHTEN_REGISTER_KIND_CHECK)
+        await conn.execute("DROP TABLE IF EXISTS dlightrag_answer_run_stages")
+
+
 _CREATE_SESSIONS = """
 CREATE TABLE IF NOT EXISTS dlightrag_agent_sessions (
     owner_id             TEXT        NOT NULL,
@@ -576,30 +671,10 @@ CREATE TABLE IF NOT EXISTS dlightrag_agent_session_registers (
     CONSTRAINT dlightrag_agent_session_registers_kind_check
         CHECK (register_kind IN (
             'lane_head', 'lane_state', 'operation_meta', 'operation_state',
-            'request_snapshot', 'tool_arguments', 'pending_input', 'host_turn_reservation',
-            'context_projection', 'session_fault'
+            'request_snapshot', 'tool_arguments', 'pending_input', 'context_projection',
+            'session_fault'
         )),
     CONSTRAINT dlightrag_agent_session_registers_sequence_check CHECK (sequence >= 1)
-)
-"""
-
-_CREATE_STAGES = """
-CREATE TABLE IF NOT EXISTS dlightrag_answer_run_stages (
-    owner_id          TEXT        NOT NULL,
-    run_id            UUID        NOT NULL,
-    stage_intent_id   UUID        NOT NULL,
-    stage_name        TEXT        NOT NULL,
-    progress_version  BIGINT      NOT NULL,
-    state             JSONB       NOT NULL,
-    state_digest      TEXT        NOT NULL,
-    settled_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY (owner_id, run_id, stage_intent_id),
-    FOREIGN KEY (owner_id, run_id)
-        REFERENCES dlightrag_runs (owner_id, run_id) ON DELETE CASCADE,
-    CONSTRAINT dlightrag_answer_run_stages_name_check
-        CHECK (stage_name IN ('planner', 'retrieval', 'final_generation')),
-    CONSTRAINT dlightrag_answer_run_stages_digest_check
-        CHECK (state_digest ~ '^[0-9a-f]{64}$')
 )
 """
 
@@ -1152,7 +1227,6 @@ RUN_MIGRATIONS = (
             _CREATE_SESSIONS,
             _CREATE_ENTRIES,
             _CREATE_SESSION_REGISTERS,
-            _CREATE_STAGES,
             _CREATE_EVIDENCE,
             _CREATE_ANSWER_FEEDBACK,
             _CREATE_RESOURCES,
@@ -1375,27 +1449,6 @@ _RUN_TABLES = (
         checks=(
             "dlightrag_agent_session_registers_kind_check",
             "dlightrag_agent_session_registers_sequence_check",
-        ),
-    ),
-    TableRequirement(
-        name="dlightrag_answer_run_stages",
-        columns=(
-            "owner_id",
-            "run_id",
-            "stage_intent_id",
-            "stage_name",
-            "progress_version",
-            "state",
-            "state_digest",
-            "settled_at",
-        ),
-        primary_key=("owner_id", "run_id", "stage_intent_id"),
-        foreign_keys=(
-            ForeignKeyRequirement(columns=("owner_id", "run_id"), references="dlightrag_runs"),
-        ),
-        checks=(
-            "dlightrag_answer_run_stages_name_check",
-            "dlightrag_answer_run_stages_digest_check",
         ),
     ),
     TableRequirement(
@@ -2608,7 +2661,18 @@ SET outcome_json = '{}'::jsonb
 WHERE owner_id = $1 AND run_id = $2 AND outcome_json <> '{}'::jsonb
 """
 
-_SELECT_COMPACTABLE_RUNS = """
+# A row the compaction can slim is one this code reads: Evidence of the current schema revision,
+# whose passages are a list. The candidate query and the rewrite share this one test, so a Run
+# whose rows are of another revision is never picked, not picked forever: it would be first in
+# line on every sweep and starve the Runs behind it. Its rows are deleted with it. The test
+# parses the row's whole document, so the candidate query asks it only of a row that is not the
+# newest of its session, the only kind a sweep could slim.
+_COMPACTABLE_EVIDENCE = """(
+    convert_from(evidence.content, 'UTF8')::jsonb ->> 'revision' = $3
+    AND jsonb_typeof(convert_from(evidence.content, 'UTF8')::jsonb -> 'passages') = 'array'
+)"""
+
+_SELECT_COMPACTABLE_RUNS = f"""
 SELECT owner_id, run_id
 FROM dlightrag_runs
 WHERE status IN ('succeeded', 'failed', 'cancelled')
@@ -2621,32 +2685,48 @@ WHERE status IN ('succeeded', 'failed', 'cancelled')
         AND evidence.run_id = dlightrag_runs.run_id
         AND NOT evidence.content_slimmed
         -- The newest row of a session is never slimmed, so it alone never keeps a Run in
-        -- the candidate set: every other unslimmed row is compacted in place.
-        AND evidence.created_at < (
-            SELECT max(newest.created_at)
-            FROM dlightrag_answer_evidence AS newest
-            WHERE newest.owner_id = evidence.owner_id
-              AND newest.run_id = evidence.run_id
-              AND newest.session_id = evidence.session_id
-        )
+        -- the candidate set: every other unslimmed row is compacted in place. The CASE keeps
+        -- the parse of a row's document behind that cheap test, which the planner is free to
+        -- reorder in a plain AND.
+        AND CASE
+            WHEN evidence.created_at < (
+                SELECT max(newest.created_at)
+                FROM dlightrag_answer_evidence AS newest
+                WHERE newest.owner_id = evidence.owner_id
+                  AND newest.run_id = evidence.run_id
+                  AND newest.session_id = evidence.session_id
+            ) THEN {_COMPACTABLE_EVIDENCE}
+            ELSE FALSE
+        END
   )
 ORDER BY finished_at
 LIMIT $2
 FOR UPDATE OF dlightrag_runs SKIP LOCKED
-"""
+"""  # noqa: S608 - joins only the constant _COMPACTABLE_EVIDENCE
 
 # One Run's evidence log, compacted in place: every row but the newest of its session
 # loses the passage text of chunks the answer did not cite, and keeps everything a
-# citation is made of. Occupied prefixes are left alone, because a row the database
-# cannot read as text is not a row it can rewrite.
-_COMPACT_RUN_EVIDENCE = """
+# citation is made of. What the answer cites is what its stored result records: the chunk ids in
+# `sources[].cited_chunk_ids`, and in the sources of each published Artifact. A chunk id is the
+# same under the producer's numbering, the ledger's and a Child Session's, which a source's `id`
+# (the ledger's number) and a document's reference id are not. Two workspaces that share a chunk
+# id keep both passages, which only ever keeps more. The text becomes the empty string rather than going missing, so a
+# slimmed row is still a document of its revision that the codec reads. A document with no
+# passages (a graph-only ledger) keeps its empty list: an aggregate over nothing is NULL, and
+# a NULL content would fail the whole sweep. Occupied prefixes are left alone, because a row
+# the database cannot read as text is not a row it can rewrite.
+_COMPACT_RUN_EVIDENCE = f"""
 WITH cited AS (
-    SELECT COALESCE(array_agg(DISTINCT source ->> 'id'), ARRAY[]::text[]) AS ids
+    SELECT COALESCE(array_agg(DISTINCT cited_chunk.id), ARRAY[]::text[]) AS ids
     FROM dlightrag_runs AS runs
-    CROSS JOIN LATERAL jsonb_array_elements(
-        COALESCE(runs.result_json -> 'sources', '[]'::jsonb)
-    ) AS source
-    WHERE runs.owner_id = $1 AND runs.run_id = $2
+    CROSS JOIN LATERAL (
+        SELECT jsonb_path_query(runs.result_json, '$.sources[*].cited_chunk_ids[*]') #>> '{{}}' AS id
+        UNION ALL
+        SELECT jsonb_path_query(
+                   runs.result_json, '$.artifact_sources.*[*].cited_chunk_ids[*]'
+               ) #>> '{{}}'
+    ) AS cited_chunk
+    WHERE runs.owner_id = $1 AND runs.run_id = $2 AND cited_chunk.id IS NOT NULL
 ),
 newest AS (
     SELECT DISTINCT ON (session_id) session_id, intent_id, result_ordinal
@@ -2661,9 +2741,7 @@ compactable AS (
     WHERE evidence.owner_id = $1
       AND evidence.run_id = $2
       AND NOT evidence.content_slimmed
-      AND jsonb_typeof(
-          convert_from(evidence.content, 'UTF8')::jsonb -> 'contexts' -> 'chunks'
-      ) = 'array'
+      AND {_COMPACTABLE_EVIDENCE}
       AND NOT EXISTS (
           SELECT 1
           FROM newest
@@ -2676,19 +2754,19 @@ UPDATE dlightrag_answer_evidence AS target
 SET content = convert_to(
         jsonb_set(
             compactable.document,
-            '{contexts,chunks}',
+            '{{passages}}',
             (
-                SELECT jsonb_agg(
-                           CASE
-                               WHEN chunk ? '_source_reference_id'
-                                   AND NOT (chunk ->> '_source_reference_id' = ANY (cited.ids))
-                               THEN chunk - 'content'
-                               ELSE chunk
-                           END
+                SELECT COALESCE(
+                           jsonb_agg(
+                               CASE
+                                   WHEN NOT (chunk ->> 'chunk_id' = ANY (cited.ids))
+                                   THEN jsonb_set(chunk, '{{text}}', '""')
+                                   ELSE chunk
+                               END
+                           ),
+                           '[]'::jsonb
                        )
-                FROM jsonb_array_elements(
-                    compactable.document -> 'contexts' -> 'chunks'
-                ) AS chunk
+                FROM jsonb_array_elements(compactable.document -> 'passages') AS chunk
             )
         )::text,
         'UTF8'
@@ -2700,7 +2778,7 @@ WHERE target.owner_id = $1
   AND target.session_id = compactable.session_id
   AND target.intent_id = compactable.intent_id
   AND target.result_ordinal = compactable.result_ordinal
-"""
+"""  # noqa: S608 - joins only the constant _COMPACTABLE_EVIDENCE
 
 _DELETE_EVENTS_FOR_RUNS = """
 DELETE FROM dlightrag_run_events
@@ -3124,6 +3202,7 @@ class PGRunStore(
             # rename leaves this body naming what is no longer there, and every run event write
             # fails at runtime. Each writer reconciles the body with this revision instead.
             await conn.execute(_ENFORCE_RUN_EVENT_CONSTRAINTS)
+            await _clear_fast_turn_reservations(conn)
 
         await self._run(_operation)
         self._initialized = True
@@ -4782,14 +4861,6 @@ class PGRunStore(
                 fencing_epoch=run.fencing_epoch,
                 primary_session_id=primary_session_id,
             ),
-            progress_store=PGProgressStore(
-                pool=self._operation_pool,
-                owner_id=owner,
-                run_id=run_uuid,
-                worker_id=worker,
-                lease_owner=worker,
-                fencing_epoch=run.fencing_epoch,
-            ),
             workspace_store=PGAgentspaceStore(
                 pool=self._operation_pool,
                 owner_id=owner,
@@ -5279,9 +5350,15 @@ class PGRunStore(
                     _SELECT_COMPACTABLE_RUNS,
                     FINISHED_RUN_GRACE_SECONDS,
                     _BATCH_LIMIT,
+                    EVIDENCE_SCHEMA_REVISION,
                 )
                 for run in runs:
-                    await conn.execute(_COMPACT_RUN_EVIDENCE, run["owner_id"], run["run_id"])
+                    await conn.execute(
+                        _COMPACT_RUN_EVIDENCE,
+                        run["owner_id"],
+                        run["run_id"],
+                        EVIDENCE_SCHEMA_REVISION,
+                    )
                 return len(runs)
 
         return await self._run_write(_operation)

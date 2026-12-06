@@ -12,23 +12,17 @@
     min-width: 0;
   }
 
+  /* A card does not clip: a list that opens from a control inside it (a picker) is not cut at its edge. A run of
+   * rows that tint edge to edge stands in a `.dl-list-card`, which owns the clip, or rounds its own row. */
   .card {
     border: 1px solid var(--color-border-subtle);
     border-radius: var(--radius-card);
     min-width: 0;
-    overflow: hidden;
   }
 
-  /* A card of rows puts a hairline between them. */
-  .divided > * + * {
-    border-block-start: 1px solid var(--color-border-subtle);
-  }
-
-  /* A list of rows inside a card: no bullets, no indent. */
+  /* A list of rows inside a card: no bullets (the reset owns the indent). */
   .list {
     list-style: none;
-    margin: 0;
-    padding: 0;
   }
 
   .row {
@@ -124,11 +118,6 @@
     font-weight: 600;
     line-height: var(--line-height-control);
     margin: 0;
-  }
-
-  /* A heading takes focus when the last row goes and nothing else can; it is no control. */
-  .emptyTitle:focus {
-    outline: none;
   }
 
   .emptyBody {

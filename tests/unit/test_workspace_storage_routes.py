@@ -12,7 +12,7 @@ from dlightrag.adapters.http.server import create_app
 from dlightrag.application.config.loading import set_config
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.errors import WorkspaceWriteFencedError
-from dlightrag.engine.ai.settings import EmbeddingSettings, ModelRoleSettings, ModelSettings
+from dlightrag.engine.ai.settings import EmbeddingSettings
 from tests.support.application_double import application_double
 
 
@@ -32,10 +32,6 @@ async def route_client(
     config = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
         # type: ignore[call-arg]
         deployment={"working_dir": str(tmp_path)},
-        models={
-            "chat": ModelRoleSettings(default=ModelSettings(model="gpt-5.4-mini", api_key="test")),
-            "embedding": _embedding_config(),
-        },
     )
     set_config(config)
     application = application_double(config)

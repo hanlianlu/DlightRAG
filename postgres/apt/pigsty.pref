@@ -1,0 +1,9 @@
+# Nothing from the Pigsty repository is installable except pg_jieba: Debian and PGDG stay the
+# source of every other package, including PostgreSQL itself and the other extensions.
+Package: *
+Pin: origin "repo.pigsty.io"
+Pin-Priority: -1
+
+Package: postgresql-*-pg-jieba
+Pin: origin "repo.pigsty.io"
+Pin-Priority: 500

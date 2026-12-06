@@ -7,12 +7,12 @@ import pytest
 from PIL import Image
 
 from dlightrag.adapters.http.browser.presentation import build_answer_presentation
-from dlightrag.engine.answer.publication import (
+from dlightrag.agent_modules.artifacts.publication import (
     PublicationPlan,
     prepare_artifact_attachment,
     validate_publication,
 )
-from dlightrag.engine.answer.results import project_answer_result
+from dlightrag.application.answer.results import project_answer_result
 
 
 def _present(plan: PublicationPlan):

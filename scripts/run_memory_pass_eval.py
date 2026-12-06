@@ -37,8 +37,10 @@ production text to start from.
 Results append to `results.jsonl` in the output directory and a rerun with the same directory skips
 every (config, label, case, rep) that already completed; a run that failed on transport is retried.
 Judgements go to `judgements.jsonl`, and `summary.md` / `summary.json` are rebuilt at the end.
-API keys come from the environment or the operator's `.env`; they are read, never printed, and never
-written to any output file.
+API keys are the deployment's Model Connections (ADR 0127): each candidate's key is the first key of
+the oldest active Connection at its endpoint, read from the database the operator's `.env` points at
+(`--env-file`) through the Model Bindings registry. They are read, never printed, and never written to
+any output file.
 
 Exit status is 0 when every run completed and every non-empty output was judged, 1 otherwise.
 """
@@ -51,7 +53,6 @@ import hashlib
 import json
 import logging
 import math
-import os
 import re
 import subprocess
 import sys
@@ -79,6 +80,11 @@ from dlightrag_memory.models import MemoryKind
 from dlightrag_memory.policy import MEMORY_FUSE_MAX_SOURCES, MEMORY_FUSE_MIN_SOURCES
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from dlightrag.adapters.postgres.model_connections import PGModelConnectionsStore
+from dlightrag.adapters.postgres.standalone_registry import standalone_registry
+from dlightrag.application.config.loading import load_config
+from dlightrag.application.config.sections import DlightragConfig
+from dlightrag.application.errors import ApplicationError
 from dlightrag.engine.ai.completion import CompletionModel
 from dlightrag.engine.ai.contracts import ApiFamily
 from dlightrag.engine.ai.reasoning import ReasoningLevel
@@ -86,6 +92,7 @@ from dlightrag.engine.ai.scheduler import ModelScheduler, model_call_scope
 from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.structured import StructuredOutput
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
+from dlightrag.engine.credential_cipher import KEYRING_FILE
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SYNTHETIC_CASES = REPO_ROOT / "scripts" / "memory_pass_eval" / "synthetic_cases.json"
@@ -105,9 +112,6 @@ VERDICT = StructuredOutput(name="session_memory_verdict", schema=ConsolidationVe
 
 DEEPSEEK_URL = "https://api.deepseek.com"
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
-DEEPSEEK_KEY_ENV = "DLIGHTRAG_MODELS__CHAT__ROLES__EXTRACT__API_KEY"
-DEEPSEEK_QUERY_KEY_ENV = "DLIGHTRAG_MODELS__CHAT__ROLES__QUERY__API_KEY"
-OPENROUTER_KEY_ENV = "DLIGHTRAG_MODELS__CHAT__DEFAULT__API_KEY"
 
 RESULTS_FILE = "results.jsonl"
 JUDGEMENTS_FILE = "judgements.jsonl"
@@ -346,11 +350,13 @@ class CandidateConfig:
 
     name: str
     model: str
+    #: The endpoint, which is also how the candidate finds its key: the Model Connection at it.
     base_url: str
-    key_env: str
     structured_output: Literal["auto", "json_schema", "json_object"]
     reasoning: ReasoningLevel | None = None
-    temperature: float = 0.0
+    #: Sampling is never defaulted: some model APIs refuse it, so a candidate states a temperature
+    #: only where the run needs one, and none is sent otherwise (the provider's default applies).
+    temperature: float | None = None
     api_family: ApiFamily = "chat_completion"
     note: str = ""
 
@@ -378,69 +384,64 @@ CONFIGS: dict[str, CandidateConfig] = {
             "ds-flash-off",
             "deepseek-flash",
             DEEPSEEK_URL,
-            DEEPSEEK_KEY_ENV,
             "json_object",
             reasoning="off",
-            note="the pass's former model: models.chat.roles.extract in config.yaml",
+            temperature=0.0,
+            note="the pass's former model: the extract role on DeepSeek, thinking off, temperature 0",
         ),
         CandidateConfig(
             "ds-flash-on",
             "deepseek-flash",
             DEEPSEEK_URL,
-            DEEPSEEK_KEY_ENV,
             "json_object",
             reasoning="high",
-            note="the former extract endpoint with thinking enabled (reasoning_effort high)",
+            temperature=0.0,
+            note="the former extract endpoint with thinking enabled (reasoning_effort high), temperature 0",
         ),
         CandidateConfig(
             "ds-pro",
             "deepseek-v4-pro",
             DEEPSEEK_URL,
-            DEEPSEEK_KEY_ENV,
             "json_object",
             reasoning="off",
-            note="DeepSeek direct, id from GET /models; not in the model catalogue",
+            temperature=0.0,
+            note="DeepSeek direct, id from GET /models; not in the model catalogue; temperature 0",
         ),
         CandidateConfig(
             "glm-flash",
             "z-ai/glm-5.3-flash",
             OPENROUTER_URL,
-            OPENROUTER_KEY_ENV,
             "auto",
-            note="reasoning cannot be disabled on OpenRouter for this model: provider default",
+            note="reasoning cannot be disabled on OpenRouter for this model: provider default; no temperature sent",
         ),
         CandidateConfig(
             "gemini-flash",
             "google/gemini-3.5-flash",
             OPENROUTER_URL,
-            OPENROUTER_KEY_ENV,
             "auto",
-            note="reasoning cannot be disabled on OpenRouter for this model: provider default",
+            note="reasoning cannot be disabled on OpenRouter for this model: provider default; no temperature sent",
         ),
         CandidateConfig(
             "sonnet",
             "anthropic/claude-sonnet-5.5",
             OPENROUTER_URL,
-            OPENROUTER_KEY_ENV,
             "auto",
-            note="quality ceiling reference; no reasoning parameter sent",
+            note="quality ceiling reference; no reasoning parameter and no temperature sent",
         ),
         CandidateConfig(
             "query-role",
             "deepseek-flash",
             DEEPSEEK_URL,
-            DEEPSEEK_QUERY_KEY_ENV,
             "json_object",
             reasoning="off",
             temperature=0.7,
             api_family="response",
-            note="models.chat.roles.query in config.yaml as configured: its ordinary reasoning, off",
+            note="the query role on DeepSeek as the product shipped it: its ordinary reasoning, off",
         ),
         CandidateConfig(
             "query-pass",
             "deepseek-flash",
             DEEPSEEK_URL,
-            DEEPSEEK_QUERY_KEY_ENV,
             "json_object",
             reasoning="low",
             temperature=0.7,
@@ -454,8 +455,8 @@ JUDGE_CONFIG = CandidateConfig(
     "judge",
     "anthropic/claude-opus-5.5",
     OPENROUTER_URL,
-    OPENROUTER_KEY_ENV,
     "auto",
+    temperature=0.0,
     note="separate from the candidates; temperature 0",
 )
 
@@ -471,28 +472,29 @@ def select_configs(spec: str | None) -> list[CandidateConfig]:
     return [CONFIGS[name] for name in dict.fromkeys(names)]
 
 
-def load_secrets(env_file: Path, names: Iterable[str]) -> dict[str, str]:
-    """The named secrets from the environment, else from `env_file`. Values are never printed."""
-    wanted = set(names)
-    found = {name: os.environ[name] for name in wanted if os.environ.get(name)}
-    if env_file.is_file():
-        for raw in env_file.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#"):
+async def connection_keys(config: DlightragConfig, endpoints: Iterable[str]) -> dict[str, str]:
+    """The first key of the oldest active Model Connection at each endpoint, from the database
+    ``config`` points at; an endpoint with no Connection that opens is not in the result. Without the
+    deployment's key ring no key opens, so that stops the run before the database is asked."""
+    ring = config.working_dir_path / KEYRING_FILE
+    if not ring.is_file():
+        raise RuntimeError(
+            f"no key ring at {ring}: the Connections' keys cannot be opened here; run this in the "
+            "application container (or point --env-file at a deployment whose working directory "
+            "holds the ring)"
+        )
+    wanted = {endpoint.rstrip("/") for endpoint in endpoints}
+    found: dict[str, str] = {}
+    async with standalone_registry(config) as registry:
+        for row in await PGModelConnectionsStore().connections():
+            endpoint = (row.base_url or "").rstrip("/")
+            if row.state != "active" or endpoint not in wanted or endpoint in found:
                 continue
-            if line.startswith("export "):
-                line = line[len("export ") :].lstrip()
-            name, separator, value = line.partition("=")
-            name = name.strip()
-            if not separator or name not in wanted or name in found:
+            try:
+                opened = await registry.open_connection(row.connection_id)
+            except ApplicationError:
                 continue
-            value = value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                value = value[1:-1]
-            else:
-                value = value.split(" #", 1)[0].strip()
-            if value:
-                found[name] = value
+            found[endpoint] = opened.secret.keys[0].get_secret_value()
     return found
 
 
@@ -590,14 +592,14 @@ class EvalModel:
 
 
 def default_model_factory(
-    secrets: Mapping[str, str], *, timeout: float, scheduler: ModelScheduler
+    keys: Mapping[str, str], *, timeout: float, scheduler: ModelScheduler
 ) -> ModelFactory:
-    """Build real `CompletionModel`s from the operator's keys."""
+    """Build real `CompletionModel`s from the keys of the deployment's Model Connections, by endpoint."""
 
     def build(config: CandidateConfig, structured: StructuredOutput) -> Verdicter:
-        key = secrets.get(config.key_env)
+        key = keys.get(config.base_url.rstrip("/"))
         if not key:
-            raise RuntimeError(f"{config.key_env} is not set (environment or .env)")
+            raise RuntimeError(f"no active Model Connection at {config.base_url} opens a key")
         model = CompletionModel(
             config.settings(key, timeout=timeout), scheduler=scheduler, telemetry=NOOP_TELEMETRY
         )
@@ -1785,7 +1787,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--out", type=Path, help="output directory (resumable)")
     parser.add_argument("--rescore", type=Path, metavar="DIR", help="rebuild DIR's summary")
-    parser.add_argument("--env-file", type=Path, help="dotenv holding the API keys")
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        help="the deployment's .env: the database whose Connections hold the keys",
+    )
     parser.add_argument(
         "--print-production-prompt",
         action="store_true",
@@ -1826,6 +1832,7 @@ async def amain(args: argparse.Namespace) -> int:
     logging.getLogger("dlightrag.engine.ai.catalog").setLevel(logging.ERROR)
     private = private_dir()
     env_file = args.env_file or main_checkout() / ".env"
+    config = load_config(env_file if env_file.is_file() else None)
     case_paths = args.cases or default_case_paths(private)
     cases = load_cases(case_paths)
     wanted_ids = [part.strip() for part in args.case_ids.split(",") if part.strip()]
@@ -1836,10 +1843,12 @@ async def amain(args: argparse.Namespace) -> int:
         cases = [case for case in cases if case.id in wanted_ids]
     by_id = {case.id: case for case in cases}
 
-    secrets = load_secrets(env_file, {DEEPSEEK_KEY_ENV, DEEPSEEK_QUERY_KEY_ENV, OPENROUTER_KEY_ENV})
-    secret_values = tuple(secrets.values())
+    keys = await connection_keys(
+        config, {candidate.base_url for candidate in (*CONFIGS.values(), JUDGE_CONFIG)}
+    )
+    secret_values = tuple(keys.values())
     scheduler = ModelScheduler(max_concurrency=max(1, args.concurrency))
-    factory = default_model_factory(secrets, timeout=args.timeout, scheduler=scheduler)
+    factory = default_model_factory(keys, timeout=args.timeout, scheduler=scheduler)
 
     def judge_factory() -> Verdicter:
         return factory(JUDGE_CONFIG, JUDGE_OUTPUT)  # raises when the OpenRouter key is absent
@@ -1855,9 +1864,12 @@ async def amain(args: argparse.Namespace) -> int:
         return _report(out_dir, evaluation, failures)
 
     configs = select_configs(args.configs)
-    missing = sorted({c.key_env for c in (*configs, JUDGE_CONFIG)} - set(secrets))
+    missing = sorted({c.base_url for c in (*configs, JUDGE_CONFIG)} - set(keys))
     if missing:
-        raise ValueError(f"missing API key(s) {missing}: set them in the environment or {env_file}")
+        raise ValueError(
+            f"no active Model Connection at {missing} opens a key: add one in Settings or with "
+            f"dlightrag-models apply (the database {env_file} points at)"
+        )
     system_prompt: str | None = None
     if args.system_prompt_file:
         system_prompt = args.system_prompt_file.read_text(encoding="utf-8")

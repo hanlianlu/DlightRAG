@@ -169,7 +169,7 @@ def test_reader_masks_script_prose_while_publication_text_excludes_the_declared_
 def test_artifact_text_gate_accepts_engine_case_text_but_reader_index_would_refuse(
     tmp_path: Path,
 ) -> None:
-    from dlightrag.engine.answer.publication import (
+    from dlightrag.agent_modules.artifacts.publication import (
         ArtifactValidationError,
         prepare_artifact_attachment,
     )

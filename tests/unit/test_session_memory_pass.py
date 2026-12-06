@@ -30,6 +30,13 @@ from dlightrag_memory.consolidation import (
     consolidation_request,
 )
 
+from dlightrag.agent_modules.profile_memory.memory import (
+    MemoryCapability,
+    PendingSession,
+    SessionMemoryPlan,
+    SessionMemoryProgress,
+    SessionTurn,
+)
 from dlightrag.application.memory import session_pass as module
 from dlightrag.application.memory.session_pass import (
     SESSION_BACKOFF_FIRST_SECONDS,
@@ -38,13 +45,6 @@ from dlightrag.application.memory.session_pass import (
     SessionMemoryPass,
     SessionMemoryPassRunner,
     SessionPassSettings,
-)
-from dlightrag.engine.answer.memory import (
-    MemoryCapability,
-    PendingSession,
-    SessionMemoryPlan,
-    SessionMemoryProgress,
-    SessionTurn,
 )
 from dlightrag.engine.runtime.contracts import RunKind
 from dlightrag.engine.runtime.coordinator import SettledRun

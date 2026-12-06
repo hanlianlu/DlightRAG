@@ -89,6 +89,13 @@ class FakeScheduleStore:
     async def list(self, owner_id: str) -> tuple[Schedule, ...]:
         return tuple(item for item in self.schedules.values() if item.owner_id == owner_id)
 
+    async def platform_paused(self) -> tuple[Schedule, ...]:
+        return tuple(
+            item
+            for item in self.schedules.values()
+            if item.state is ScheduleState.PAUSED and item.pause_reason is not None
+        )
+
     async def edit(self, schedule: Schedule, *, reschedule: bool) -> Schedule | None:
         current = await self.get(schedule.owner_id, schedule.schedule_id)
         if current is None or current.state is ScheduleState.COMPLETED:

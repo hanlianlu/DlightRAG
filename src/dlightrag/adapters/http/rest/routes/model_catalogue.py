@@ -35,7 +35,7 @@ async def upsert_model_catalogue_entry(
     if_match: str = Header(alias="If-Match"),
     user: UserContext = Depends(get_current_user),
 ) -> ModelCatalogueResponse:
-    await enforce_access(request, user, AccessAction.MODEL_CATALOGUE_WRITE)
+    await enforce_access(request, user, AccessAction.MODELS_MANAGE)
     return await mutate_catalogue(
         get_application(request).model_catalogue.upsert(
             payload.model_dump(),
@@ -56,7 +56,7 @@ async def remove_model_catalogue_entry(
     if_match: str = Header(alias="If-Match"),
     user: UserContext = Depends(get_current_user),
 ) -> ModelCatalogueResponse:
-    await enforce_access(request, user, AccessAction.MODEL_CATALOGUE_WRITE)
+    await enforce_access(request, user, AccessAction.MODELS_MANAGE)
     return await mutate_catalogue(
         get_application(request).model_catalogue.remove(
             provider=provider,

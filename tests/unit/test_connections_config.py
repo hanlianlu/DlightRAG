@@ -57,7 +57,6 @@ def test_a_grant_no_key_opens_needs_authorization() -> None:
         )
     )
 
-    assert rotated.retired_key_ids == ("test",)
     assert _open(rotated, envelope) == SecretStr("fixture-bearer")
     # Another owner's grant, or one whose key the ring lost, opens for nobody: authorize again.
     for cipher, owner_id in ((rotated, "b"), (lost, "a")):
@@ -74,7 +73,7 @@ def test_config_import_does_not_eagerly_load_answer_through_connection_policy():
         [
             sys.executable,
             "-c",
-            "import sys; from dlightrag.application.config.sections import DlightragConfig; assert not any(m.startswith('dlightrag.engine.answer') for m in sys.modules); from dlightrag.application.connections.service import Connections",
+            "import sys, importlib.util; from dlightrag.application.config.sections import DlightragConfig; assert importlib.util.find_spec('dlightrag.application.answer.model_runtime'); assert not any(m.startswith(('dlightrag.agent_modules', 'dlightrag.application.answer.', 'dlightrag.engine.agent.run')) for m in sys.modules); from dlightrag.application.connections.service import Connections",
         ],
         capture_output=True,
         text=True,

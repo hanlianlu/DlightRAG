@@ -17,7 +17,7 @@ from dlightrag.engine.ai.reasoning import (
     request_under_ceiling,
     resolve_reasoning,
 )
-from dlightrag.engine.ai.settings import ModelRoleSettings, ModelSettings
+from dlightrag.engine.ai.settings import ModelSettings
 
 
 def _profile(
@@ -345,26 +345,20 @@ def test_raw_reasoning_kwargs_remain_an_explicit_escape_hatch_without_typed_reas
     assert settings.agentic_model_kwargs_copy()["chat_template_kwargs"]["enable_thinking"] is True
 
 
-def test_partial_default_mapping_preserves_agentic_reasoning_inheritance() -> None:
-    roles = ModelRoleSettings.model_validate({"default": {"model": "m", "reasoning": "high"}})
+def test_unset_agentic_reasoning_inherits_the_reasoning_level() -> None:
+    settings = ModelSettings.model_validate({"model": "m", "reasoning": "high"})
 
-    assert roles.default.effective_agentic_reasoning == "high"
-    assert "agentic_reasoning" not in roles.default.model_fields_set
+    assert settings.effective_agentic_reasoning == "high"
+    assert "agentic_reasoning" not in settings.model_fields_set
 
 
-def test_partial_default_mapping_preserves_explicit_null_agentic_reasoning() -> None:
-    roles = ModelRoleSettings.model_validate(
-        {
-            "default": {
-                "model": "m",
-                "reasoning": "high",
-                "agentic_reasoning": None,
-            }
-        }
+def test_explicit_null_agentic_reasoning_does_not_inherit() -> None:
+    settings = ModelSettings.model_validate(
+        {"model": "m", "reasoning": "high", "agentic_reasoning": None}
     )
 
-    assert roles.default.effective_agentic_reasoning is None
-    assert "agentic_reasoning" in roles.default.model_fields_set
+    assert settings.effective_agentic_reasoning is None
+    assert "agentic_reasoning" in settings.model_fields_set
 
 
 def test_explicit_null_agentic_reasoning_can_use_raw_agentic_escape_hatch() -> None:

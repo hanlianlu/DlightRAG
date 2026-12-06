@@ -7,6 +7,7 @@
 import {expect} from '@esm-bundle/chai';
 import {emulateMedia, resetMouse, sendKeys, sendMouse} from '@web/test-runner-commands';
 import type {AnswerPresentation} from '../api/conversations.ts';
+import {defineDesignSystemElements} from '../design-system/index.ts';
 import {productionHandles} from '../stores/app-handles.ts';
 import activityStyles from '../styles/activity.module.css';
 import answerStyles from '../styles/answer-presentation.module.css';
@@ -19,6 +20,8 @@ import type {DlIngestTarget} from './ingest-target.ts';
 import './ingest-target.ts';
 import type {DlWorkspaceScope} from './workspace-scope.ts';
 import './workspace-scope.ts';
+
+defineDesignSystemElements();
 
 function element(className: string): HTMLElement {
   const node = document.createElement('div');
@@ -179,6 +182,102 @@ it('keeps the focus ring at 3:1 on every surface and row tint in both themes', (
   document.documentElement.dataset.colorMode = 'dark';
 });
 
+// The ring of a button stands outside it, on the surface the button sits on; a field's stands inside its own
+// box, over the field's fill, with the surface outside it. Each of the two is measured against what adjoins
+// it, on every surface, in both themes.
+it('draws the focus ring of a button and of a field at 3:1 against what adjoins it, in both themes', async () => {
+  const stage = element('');
+  stage.innerHTML = '<button class="dl-btn" type="button">Go</button><input class="dl-input" aria-label="Name">'
+    + '<textarea class="dl-dialog-input" aria-label="Notes"></textarea>';
+  const [button, input, textarea] = [...stage.children] as HTMLElement[];
+  (document.activeElement as HTMLElement | null)?.blur();
+  // A key press, so a script focus shows the ring a keyboard focus does, whatever pointer press came before.
+  await sendKeys({press: 'ArrowRight'});
+
+  try {
+    for (const colorMode of ['dark', 'light']) {
+      document.documentElement.dataset.colorMode = colorMode;
+      const fill = resolveToken('backgroundColor', '--color-bg-subtle');
+      const ring = resolveToken('color', '--focus-ring-color');
+      for (const surface of surfaces) {
+        const around = resolveToken('backgroundColor', surface);
+        stage.style.backgroundColor = `var(${surface})`;
+        for (const control of [button!, input!, textarea!]) {
+          control.focus();
+          const style = getComputedStyle(control);
+          const where = `${colorMode} ${surface} ${control.className}`;
+          expect(control.matches(':focus-visible'), where).to.equal(true);
+          expect(rgba(style.outlineColor), where).to.deep.equal(ring);
+          expect([style.outlineStyle, style.outlineWidth], where).to.deep.equal(['solid', '2px']);
+          // A button's ring is drawn over the surface around it. A field's is drawn over its own fill, and
+          // the surface is what lies outside that: both neighbours have to read it.
+          const under = control === button ? around : fill;
+          expect(contrastRatio(composite(ring, under), under), `${where} against what it is drawn on`).to.be.at.least(3);
+          expect(contrastRatio(composite(ring, under), around), `${where} against the surface`).to.be.at.least(3);
+        }
+      }
+    }
+  } finally {
+    document.documentElement.dataset.colorMode = 'dark';
+  }
+});
+
+// A refused field says so on its border, which is the state's indicator: 3:1 against the field it bounds and the
+// surface it stands on, on every surface, in both themes.
+it('draws a refused field\'s border at 3:1 against the field and the surface, in both themes', () => {
+  const stage = element('');
+  stage.innerHTML = '<input class="dl-input" aria-label="Endpoint" aria-invalid="true">';
+  const field = stage.firstElementChild!;
+  try {
+    for (const colorMode of ['dark', 'light']) {
+      document.documentElement.dataset.colorMode = colorMode;
+      const fill = resolveToken('backgroundColor', '--color-bg-subtle');
+      for (const surface of surfaces) {
+        stage.style.backgroundColor = `var(${surface})`;
+        const border = rgba(getComputedStyle(field).borderTopColor);
+        const around = resolveToken('backgroundColor', surface);
+        expect(border, `${colorMode}: the danger colour`).to.deep.equal(resolveToken('color', '--color-danger'));
+        expect(contrastRatio(border, fill), `${colorMode} ${surface} against the field`).to.be.at.least(3);
+        expect(contrastRatio(border, around), `${colorMode} ${surface} against the surface`).to.be.at.least(3);
+      }
+    }
+  } finally {
+    document.documentElement.dataset.colorMode = 'dark';
+  }
+});
+
+// The selected tab's tint is all but the hover tint on the dark page, so its second cue, the accent indicator
+// along its foot, is what says which tab is showing: it has to read against the tab it sits on and against the
+// surface under the bar, in both themes.
+it('draws the selected tab\'s indicator at 3:1 against its fill and the surface under the bar, in both themes', () => {
+  const bar = element('dl-tabs');
+  bar.setAttribute('role', 'tablist');
+  bar.innerHTML = '<button class="dl-tab" type="button" role="tab" aria-selected="false">One</button>'
+    + '<button class="dl-tab" type="button" role="tab" aria-selected="true">Two</button>';
+  const selected = bar.children[1]!;
+  try {
+    for (const colorMode of ['dark', 'light']) {
+      document.documentElement.dataset.colorMode = colorMode;
+      // The tint changes over a transition, and a read mid-way is a blend of the two modes.
+      for (const animation of selected.getAnimations()) animation.finish();
+      for (const surface of surfaces) {
+        const around = resolveToken('backgroundColor', surface);
+        document.body.style.backgroundColor = `var(${surface})`;
+        const style = getComputedStyle(selected);
+        const indicator = rgba(/rgba?\([^)]+\)/.exec(style.boxShadow)![0]);
+        const fill = composite(rgba(style.backgroundColor), around);
+        const where = `${colorMode} ${surface}`;
+        expect(style.boxShadow, where).to.contain('inset');
+        expect(contrastRatio(composite(indicator, fill), fill), `${where} against the tab`).to.be.at.least(3);
+        expect(contrastRatio(composite(indicator, fill), around), `${where} against the surface`).to.be.at.least(3);
+      }
+    }
+  } finally {
+    document.documentElement.dataset.colorMode = 'dark';
+    document.body.style.backgroundColor = '';
+  }
+});
+
 // Accent text is the gold for small text. It sits on a surface, or on the tint its row, pill,
 // chip, or link wears at rest or under the pointer. Gold-300, one step quieter in dark, read
 // 4.26:1 under a pill's hover tint.
@@ -223,7 +322,7 @@ it('rings a keyboard-focused popover row, keeps its radio legible, and keeps the
         return scope;
       },
       trigger: '#workspace-trigger', popover: '#workspace-popover',
-      rows: '[data-workspace-choice]', radio: '.dl-popover-radio',
+      rows: '[data-workspace-choice]', radio: '.dl-popover-radio', chosen: 'aria-pressed',
     },
     {
       mount: (): DlIngestTarget => {
@@ -233,7 +332,7 @@ it('rings a keyboard-focused popover row, keeps its radio legible, and keeps the
         return target;
       },
       trigger: '#ingest-target-trigger', popover: '#ingest-target-popover',
-      rows: '[data-ingest-workspace-choice]', radio: '.dl-popover-radio',
+      rows: '[data-ingest-workspace-choice]', radio: '.dl-popover-radio', chosen: 'aria-current',
     },
   ];
 
@@ -250,7 +349,8 @@ it('rings a keyboard-focused popover row, keeps its radio legible, and keeps the
 
     await sendKeys({press: 'ArrowDown'});
     const row = document.activeElement as HTMLElement;
-    expect(row.getAttribute('aria-pressed')).to.equal('false');
+    // The scope toggles, so its rows are pressed or not; the ingest picker's one choice is current, and the rest say nothing.
+    expect(row.getAttribute(picker.chosen) ?? 'false').to.equal('false');
     expect(row.matches(':focus-visible')).to.equal(true);
     for (const colorMode of ['dark', 'light']) {
       document.documentElement.dataset.colorMode = colorMode;
@@ -620,7 +720,7 @@ it('keeps every text-entry control at 16px or more under a touch pointer', () =>
     control('input', 'dl-input', 'search'),
     control('textarea', 'dl-dialog-input'),
     control('input', 'dl-dialog-input', 'text'),
-    control('input', 'dl-popover-input', 'text'),
+    control('input', 'dl-input dl-popover-input', 'text'),
     control('input', '', 'text'),
     control('input', '', 'url'),
     control('input', '', 'password'),

@@ -14,15 +14,18 @@ import anydoc
 import pytest
 from docx import Document
 
-from dlightrag.engine.answer.resources import converters
-from dlightrag.engine.answer.resources.converters import ConversionLimitError, convert_resource
-from dlightrag.engine.answer.resources.docx_assets import (
+from dlightrag.engine.agent.run.resources.models import (
+    ResourceConversionRefusedError,
+    ResourceInput,
+)
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
+from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
+from dlightrag.engine.documents import converters
+from dlightrag.engine.documents.converters import ConversionLimitError, convert_resource
+from dlightrag.engine.documents.docx_assets import (
     AssetBindingError,
     docx_asset_occurrences,
 )
-from dlightrag.engine.answer.resources.models import ResourceInput
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.resources.snapshots import ConversionSnapshot
 from tests.support.document_gold import _zip_replace, evaluate, generate
 
 
@@ -170,7 +173,9 @@ async def test_candidate_typed_terminals_never_fallback(fixtures, monkeypatch, e
                 assert "Known OCR pages: [2] of 3" in (result.note or "")
                 assert result.extraction_status == "known_incomplete"
         else:
-            with pytest.raises((ConversionLimitError, MemoryError, RuntimeError, ValueError)):
+            with pytest.raises(
+                (ResourceConversionRefusedError, MemoryError, RuntimeError, ValueError)
+            ):
                 await registry.read(resource, max_window_tokens=1000)
 
 
@@ -339,7 +344,7 @@ async def test_failed_fallback_metadata_is_adopted_once(fixtures, monkeypatch):
 
     def incumbent(*args):
         calls.append("incumbent")
-        raise converters.ResourceConversionError("also failed")
+        raise converters.DocumentConversionError("also failed")
 
     monkeypatch.setattr(anydoc, "to_markdown_bytes", candidate)
     monkeypatch.setattr(converters, "_convert_markitdown", incumbent)

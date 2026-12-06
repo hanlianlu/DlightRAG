@@ -19,13 +19,13 @@ from dlightrag.adapters.http.browser.attachment_models import (
 )
 from dlightrag.adapters.http.browser.requests import WebAnswerRequest
 from dlightrag.adapters.validation_errors import invalid_fields
-from dlightrag.engine.answer.client_contracts import AnswerEffort, normalize_answer_effort
-from dlightrag.engine.answer.errors import UnsupportedAnswerModeError
-from dlightrag.engine.answer.image_capability import (
+from dlightrag.application.answer.client_contracts import AnswerEffort, normalize_answer_effort
+from dlightrag.application.answer.errors import UnsupportedAnswerModeError
+from dlightrag.application.answer.image_capability import (
     AnswerImageCapability,
     check_answer_image_count,
 )
-from dlightrag.engine.answer.mode import AnswerMode, canonical_answer_mode
+from dlightrag.application.answer.mode import AnswerMode, canonical_answer_mode
 
 # Bound the multipart parse *before* buffering any bodies so a client cannot
 # push Starlette's default 1000 parts into memory/disk ahead of the attachment

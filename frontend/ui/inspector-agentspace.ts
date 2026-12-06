@@ -515,7 +515,7 @@ export class DlInspectorAgentspace extends LightElement {
                       <span class=${styles.runLabel}>${msg(str`Run ${runShort(version.runId)}`, {
                         id: 'inspectorAgentspace.run',
                       })}</span>
-                      <span class=${styles.badge} data-change=${version.change}>${
+                      <span class="dl-tag ${styles.badge}" data-change=${version.change}>${
                         this.#changeLabel(version.change)
                       }</span>
                       <span class=${styles.meta}>${formatFileSize(version.sizeBytes)}</span>

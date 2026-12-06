@@ -5,6 +5,16 @@ from datetime import UTC, datetime
 
 import pytest
 
+from dlightrag.engine.agent.run.compaction import (
+    _MAX_DURABLE_HANDLES,
+    CompactionCoordinator,
+    CompactionUnavailable,
+    parse_compaction_summary,
+)
+from dlightrag.engine.agent.run.continuation_handles import (
+    MAX_NAMED_SESSION_NOTES,
+    MAX_SPILL_HANDLES,
+)
 from dlightrag.engine.agent.session.effects import ToolResultEntry
 from dlightrag.engine.agent.session.entries import (
     AssistantMessageEntry,
@@ -31,18 +41,8 @@ from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.providers.openai_response import response_input
 from dlightrag.engine.ai.replay import bind_provider_replay, messages_for_model
-from dlightrag.engine.answer.compaction import (
-    _MAX_DURABLE_HANDLES,
-    CompactionCoordinator,
-    CompactionUnavailable,
-    parse_compaction_summary,
-)
-from dlightrag.engine.answer.continuation_handles import (
-    MAX_NAMED_SESSION_NOTES,
-    MAX_SPILL_HANDLES,
-)
-from dlightrag.engine.answer.fast.session_host import FastSessionHost
 from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
+from tests.support.session_turns import commit_turn
 
 
 def test_compaction_summary_parser_preserves_typed_sections() -> None:
@@ -216,36 +216,9 @@ async def test_compaction_removes_or_retains_whole_response_tool_exchanges() -> 
 async def test_coordinator_compacts_direct_fast_pairs_without_a_baseline_register() -> None:
     store = MemoryAgentSessionRepository[None]()
 
-    async def no_result() -> None:
-        return None
-
     session_id = SessionId.new()
-    host = FastSessionHost(
-        repository=store,
-        initial_snapshot=await store.load(session_id),
-        load_settled_result=no_result,
-        fencing_epoch=1,
-    )
-    await host.accept(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id="old",
-        idempotency_key="old-key",
-        content="old question " * 200,
-    )
-    await host.complete(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id="old",
-        content="old answer " * 200,
-    )
-    current = await host.accept(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id="current",
-        idempotency_key="current-key",
-        content="current question",
-    )
+    await commit_turn(store, session_id, "old question " * 200, "old answer " * 200)
+    current, _ = await commit_turn(store, session_id, "current question")
 
     async def stream_model(**_kwargs):
         yield "## Goal\nPreserve the old turn."
@@ -269,7 +242,7 @@ async def test_coordinator_compacts_direct_fast_pairs_without_a_baseline_registe
     )
 
     assert projection.covered_through_entry_id == snapshot.tree.ancestry()[1].entry_id
-    assert projection.first_retained_entry_id == current.user_entry_id
+    assert projection.first_retained_entry_id == current.entry_id
     assert outcome.covered_through_sequence == snapshot.tree.ancestry()[1].sequence
 
 
@@ -283,36 +256,9 @@ async def test_compaction_keeps_the_runs_source_handles_re_readable() -> None:
     """
     store = MemoryAgentSessionRepository[None]()
 
-    async def no_result() -> None:
-        return None
-
     session_id = SessionId.new()
-    host = FastSessionHost(
-        repository=store,
-        initial_snapshot=await store.load(session_id),
-        load_settled_result=no_result,
-        fencing_epoch=1,
-    )
-    await host.accept(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id="old",
-        idempotency_key="old-key",
-        content="old question " * 200,
-    )
-    await host.complete(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id="old",
-        content="old answer " * 200,
-    )
-    await host.accept(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id="current",
-        idempotency_key="current-key",
-        content="current question",
-    )
+    await commit_turn(store, session_id, "old question " * 200, "old answer " * 200)
+    await commit_turn(store, session_id, "current question")
 
     async def stream_model(**_kwargs):
         yield "## Goal\nPreserve the old turn."
@@ -364,36 +310,9 @@ async def test_the_summary_carries_the_bounded_deduplicated_run_notes() -> None:
     """
     store = MemoryAgentSessionRepository[None]()
 
-    async def no_result() -> None:
-        return None
-
     session_id = SessionId.new()
-    host = FastSessionHost(
-        repository=store,
-        initial_snapshot=await store.load(session_id),
-        load_settled_result=no_result,
-        fencing_epoch=1,
-    )
-    await host.accept(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id="old",
-        idempotency_key="old-key",
-        content="old question " * 200,
-    )
-    await host.complete(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id="old",
-        content="old answer " * 200,
-    )
-    await host.accept(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id="current",
-        idempotency_key="current-key",
-        content="current question",
-    )
+    await commit_turn(store, session_id, "old question " * 200, "old answer " * 200)
+    await commit_turn(store, session_id, "current question")
 
     async def stream_model(**_kwargs):
         yield "## Goal\nKeep working from the notes."
@@ -436,23 +355,8 @@ async def test_a_prefix_with_no_complete_exchange_is_unavailable_not_a_failure()
     """
     store = MemoryAgentSessionRepository[None]()
 
-    async def no_result() -> None:
-        return None
-
     session_id = SessionId.new()
-    host = FastSessionHost(
-        repository=store,
-        initial_snapshot=await store.load(session_id),
-        load_settled_result=no_result,
-        fencing_epoch=1,
-    )
-    await host.accept(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id="current",
-        idempotency_key="current-key",
-        content="current question",
-    )
+    await commit_turn(store, session_id, "current question")
     summarized = False
 
     async def stream_model(**_kwargs):

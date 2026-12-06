@@ -8,7 +8,7 @@ import asyncio
 import pytest
 from pydantic import SecretStr
 
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     AgentBrowserSettings,
     AgentPage,
@@ -17,7 +17,7 @@ from dlightrag.engine.answer.agent_browser.contracts import (
     browser_failure,
     page_failure,
 )
-from dlightrag.engine.answer.agent_browser.run import (
+from dlightrag.engine.agent.run.agent_browser.run import (
     RunAgentBrowser,
 )
 from tests.support.agent_browser import FakeLease, FakeProvider, browser_settings

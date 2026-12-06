@@ -249,7 +249,7 @@ export class DlGoalBar extends LightElement {
   #editingBody(): TemplateResult {
     return html`
       <textarea
-        class=${styles.edit}
+        class="dl-input ${styles.edit}"
         .value=${this.#draft}
         placeholder=${msg('Objective', {id: 'goalBar.objective'})}
         aria-label=${msg('Objective', {id: 'goalBar.objective'})}
@@ -292,7 +292,7 @@ export class DlGoalBar extends LightElement {
           </label>
           <input
             id="goal-cap-input"
-            class=${styles.capPromptInput}
+            class="dl-input ${styles.capPromptInput}"
             type="number"
             inputmode="numeric"
             min=${goal.roundsStarted + 1}

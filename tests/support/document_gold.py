@@ -36,7 +36,7 @@ def evaluate(gold: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
             "MalformedError",
             "MissingPartError",
             "FileConversionException",
-            "ResourceConversionError",
+            "DocumentConversionError",
         }
     elif expected == "ocr":
         passed = (

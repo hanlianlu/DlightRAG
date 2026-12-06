@@ -44,7 +44,7 @@
   }
 
   .summary:focus-visible {
-    outline: 2px solid var(--color-control-ring);
+    outline: 2px solid var(--focus-ring-color);
     outline-offset: -2px;
   }
 
@@ -96,20 +96,8 @@
   }
 
   .input {
-    background: var(--color-bg-surface);
-    border: 1px solid var(--color-border-subtle);
-    border-radius: var(--radius-control);
-    color: var(--color-text-primary);
     flex: 1;
-    font: inherit;
-    font-size: var(--font-size-caption);
     min-width: 0;
-    padding: 0 var(--space-2xs);
-  }
-
-  .input:focus-visible {
-    outline: 2px solid var(--color-control-ring);
-    outline-offset: -1px;
   }
 
   .danger {

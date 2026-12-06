@@ -9,17 +9,17 @@ from pydantic import Field, model_validator
 from dlightrag.application.access.workspaces import (
     validate_query_workspace_selection,
 )
-from dlightrag.application.answer.provenance import ArtifactAttestationResponse
-from dlightrag.application.corpus_admin.service import IngestSpec
-from dlightrag.application.runs import RunPhase, RunStatus
-from dlightrag.engine.answer.citations.contracts import SourceReferencePayload
-from dlightrag.engine.answer.client_contracts import (
+from dlightrag.application.answer.client_contracts import (
     MAX_HISTORY_CONTENT_CHARS,
     MAX_HISTORY_MESSAGES,
     AnswerRequestContract,
     ClientContractModel,
     RetrieveRequestContract,
 )
+from dlightrag.application.corpus_admin.service import IngestSpec
+from dlightrag.application.provenance import ArtifactAttestationResponse
+from dlightrag.application.runs import RunPhase, RunStatus
+from dlightrag.engine.evidence.citations.contracts import SourceReferencePayload
 
 # Maximum UTF-8 history payload plus query/workspace/JSON framing. Shared by the
 # REST multipart parser and its receive-layer body cap.

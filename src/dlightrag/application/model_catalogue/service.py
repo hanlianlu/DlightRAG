@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from dlightrag.application.errors import ApplicationInputError, ApplicationUnavailableError
+from dlightrag.application.model_connections.audit import CATALOGUE_SUBJECT, AuditEntry
 from dlightrag.engine.ai.catalog import (
     MODEL_CATALOGUE,
     CatalogueEntry,
@@ -16,12 +18,12 @@ from dlightrag.engine.ai.catalog import (
     ModelCatalogue,
     catalogue_overlay_data,
     catalogue_overlay_revision,
-    fallback_model_profile,
     parse_catalogue_entry,
     parse_catalogue_overlay,
+    reasoning_problem,
 )
 from dlightrag.engine.ai.fingerprints import model_endpoint_fingerprint
-from dlightrag.engine.ai.reasoning import ReasoningConfigurationError, resolve_reasoning
+from dlightrag.engine.ai.reasoning import ReasoningConfigurationError
 from dlightrag.engine.ai.settings import ModelSettings
 
 
@@ -76,8 +78,14 @@ class ModelCatalogueStore(Protocol):
         expected_revision: str,
         revision: str,
         overlay: object,
-        actor: str,
-    ) -> bool: ...
+        audit: AuditEntry,
+        check_bound_models: Callable[[Sequence[ModelSettings]], None],
+    ) -> bool:
+        """Publish ``overlay`` and its audit row in one transaction if the head is still at
+        ``expected_revision``; ``False`` when it is not. ``check_bound_models`` judges the chat
+        models the Model Bindings head states, as committed inside that transaction under the
+        lock a bindings publication also takes; what it raises stops the publication."""
+        ...
 
     async def start_listener(self, on_change: Callable[[], Awaitable[None]]) -> None: ...
 
@@ -114,12 +122,14 @@ class ModelCatalogueAdmin:
         catalogue: ModelCatalogue = MODEL_CATALOGUE,
         on_publish: Callable[[CatalogueSnapshot], None] | None = None,
         read_only: bool = False,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._store = store
         self._configured_models = configured_models
         self._catalogue = catalogue
         self._on_publish = on_publish
         self._read_only = read_only
+        self._clock = clock
         self._ready = False
         self._stored_overlay_revision: str | None = None
         self._lock: asyncio.Lock | None = None
@@ -212,22 +222,32 @@ class ModelCatalogueAdmin:
         if not actor.strip():
             raise ModelCatalogueValidationError("catalogue actor cannot be empty")
         candidate = self._catalogue.preview(overlay)
-        self._validate_configured_models(candidate)
+        self._validate_configured_models(candidate, self._configured_models())
         stored_revision = self._stored_overlay_revision
         if stored_revision is None:
             raise ModelCatalogueUnavailableError(
                 "runtime model catalogue has no synchronized overlay revision"
             )
         next_stored_revision = catalogue_overlay_revision(overlay)
+        audit = AuditEntry(
+            at=self._clock(),
+            actor=actor,
+            action="catalogue",
+            subject=CATALOGUE_SUBJECT,
+            from_revision=stored_revision,
+            to_revision=next_stored_revision,
+        )
         published = await self._store.publish(
             expected_revision=stored_revision,
             revision=next_stored_revision,
             overlay=catalogue_overlay_data(overlay),
-            actor=actor,
+            audit=audit,
+            check_bound_models=lambda bound: self._validate_configured_models(candidate, bound),
         )
         if not published:
             await self._reload(require_match=True)
             raise ModelCatalogueRevisionConflict(self._catalogue.revision)
+        audit.record()
         self._stored_overlay_revision = next_stored_revision
         snapshot = self._catalogue.replace_overlay(overlay)
         self._notify_publish(snapshot)
@@ -242,7 +262,7 @@ class ModelCatalogueAdmin:
         try:
             overlay = parse_catalogue_overlay(stored.overlay)
             candidate = self._catalogue.preview(overlay)
-            self._validate_configured_models(candidate)
+            self._validate_configured_models(candidate, self._configured_models())
         except (RuntimeError, ValueError, ReasoningConfigurationError) as exc:
             raise ModelCatalogueValidationError(str(exc)) from None
         overlay_revision = catalogue_overlay_revision(overlay)
@@ -257,24 +277,15 @@ class ModelCatalogueAdmin:
             snapshot = self._catalogue.replace_overlay(overlay)
             self._notify_publish(snapshot)
 
-    def _validate_configured_models(self, snapshot: CatalogueSnapshot) -> None:
-        for settings in self._configured_models():
-            fingerprint = model_endpoint_fingerprint(
-                settings.provider,
-                settings.model,
-                settings.base_url,
-            )
-            profile = snapshot.resolve(fingerprint) or fallback_model_profile(fingerprint)
-            try:
-                resolve_reasoning(profile.reasoning, settings.reasoning)
-                resolve_reasoning(
-                    profile.reasoning,
-                    settings.effective_agentic_reasoning,
-                )
-            except ReasoningConfigurationError as exc:
+    @staticmethod
+    def _validate_configured_models(
+        snapshot: CatalogueSnapshot, models: Iterable[ModelSettings]
+    ) -> None:
+        for settings in models:
+            if (problem := reasoning_problem(snapshot, settings)) is not None:
                 raise ModelCatalogueValidationError(
-                    f"catalogue would break configured model {settings.model!r}: {exc}"
-                ) from None
+                    f"catalogue would break configured model {settings.model!r}: {problem}"
+                )
 
     def _require_writable(self) -> None:
         if self._read_only:
@@ -296,7 +307,6 @@ class ModelCatalogueAdmin:
             self._on_publish(snapshot)
 
     def _view(self, snapshot: CatalogueSnapshot) -> ModelCatalogueView:
-        startup = snapshot.startup_fingerprints
         overlay = snapshot.overlay_fingerprints
         return ModelCatalogueView(
             revision=snapshot.revision,
@@ -306,13 +316,7 @@ class ModelCatalogueAdmin:
                     model=entry.model,
                     base_url=entry.base_url,
                     profile=entry.as_dict()["profile"],  # type: ignore[arg-type]
-                    source=(
-                        "overlay"
-                        if entry.fingerprint in overlay
-                        else "config"
-                        if entry.fingerprint in startup
-                        else "builtin"
-                    ),
+                    source="overlay" if entry.fingerprint in overlay else "builtin",
                 )
                 for entry in snapshot.entries
             ),

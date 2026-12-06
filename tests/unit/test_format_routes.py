@@ -8,11 +8,11 @@ import zipfile
 import anydoc
 import pytest
 
+from dlightrag.engine.agent.run.resources.models import ResourceInput
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
+from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
 from dlightrag.engine.agent.tool_content import tool_content_attachments
-from dlightrag.engine.answer.resources import converters
-from dlightrag.engine.answer.resources.models import ResourceInput
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.resources.snapshots import ConversionSnapshot
+from dlightrag.engine.documents import converters
 from tests.support.format_route_fixtures import (
     PDF_FACTS,
     XLSX_ANCHORS,

@@ -13,7 +13,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from dlightrag.adapters.http.server import create_app
-from dlightrag.application.answer_runs.overview import (
+from dlightrag.application.answer.views.overview import (
     RunAgentRollup,
     RunFinding,
     RunOverview,
@@ -134,7 +134,7 @@ def application(test_config: DlightragConfig) -> Any:
     """The strict Application double the Web answer routes reach."""
     created = application_double(test_config)
     created.web_conversations.turn_for_run.return_value = linked_turn(conversation_id="conv-1")
-    created.answers.run_overview.return_value = _overview()
+    created.answers.observation.overview.return_value = _overview()
     return created
 
 
@@ -159,7 +159,7 @@ async def test_overview_states_the_whole_run_in_one_payload(
         "child_usage_details": {"total_tokens": 9_000},
         "inclusive_usage_details": {"total_tokens": 24_000},
     }
-    application.answers.run_overview.return_value = _overview(
+    application.answers.observation.overview.return_value = _overview(
         totals=_totals(
             steps=300,
             kinds={
@@ -275,14 +275,14 @@ async def test_overview_states_the_whole_run_in_one_payload(
         "findings_total": 40,
         "usage": usage,
     }
-    read_call = application.answers.run_overview.await_args.kwargs
+    read_call = application.answers.observation.overview.await_args.kwargs
     assert read_call["run_id"] == RUN_ID
 
 
 async def test_overview_states_an_absent_usage_as_null(
     client: AsyncClient, application: Any
 ) -> None:
-    application.answers.run_overview.return_value = _overview(usage=None)
+    application.answers.observation.overview.return_value = _overview(usage=None)
 
     response = await client.get(f"/web/api/answer/{RUN_ID}/overview")
 
@@ -295,7 +295,7 @@ async def test_overview_keeps_capped_findings_beside_the_uncapped_totals(
     client: AsyncClient, application: Any
 ) -> None:
     """The response carries the read's whole-Run numbers; it never rebuilds them from the rows."""
-    application.answers.run_overview.return_value = _overview(
+    application.answers.observation.overview.return_value = _overview(
         totals=_totals(steps=300, decisions=12),
         agents=(_agent(steps=120),),
         findings=(_finding(),),
@@ -326,7 +326,7 @@ async def test_overview_answers_304_for_the_version_the_client_holds(
     assert cached.headers["cache-control"] == "private, no-cache"
 
     # A Run whose index moved is a different overview, so the held validator is not answered.
-    application.answers.run_overview.return_value = _overview(version="version-2")
+    application.answers.observation.overview.return_value = _overview(version="version-2")
     moved = await client.get(
         f"/web/api/answer/{RUN_ID}/overview",
         headers={"If-None-Match": first.headers["etag"]},
@@ -344,13 +344,13 @@ async def test_overview_unknown_run_is_404_before_any_read(
     response = await client.get(f"/web/api/answer/{RUN_ID}/overview")
 
     assert response.status_code == 404
-    application.answers.run_overview.assert_not_awaited()
+    application.answers.observation.overview.assert_not_awaited()
 
 
 async def test_overview_a_run_the_read_cannot_state_is_404(
     client: AsyncClient, application: Any
 ) -> None:
-    application.answers.run_overview.return_value = None
+    application.answers.observation.overview.return_value = None
 
     response = await client.get(f"/web/api/answer/{RUN_ID}/overview")
 

@@ -203,7 +203,7 @@ def test_answer_cli_renders_typed_evidence_images(
 
 @pytest.mark.parametrize("status", ["available", "unavailable"])
 def test_terminal_keeps_whole_source_and_lists_each_resource_once(status: str) -> None:
-    from dlightrag.engine.answer.results import project_answer_result
+    from dlightrag.application.answer.results import project_answer_result
 
     answer = "Before [Report](artifact:report.md) after [again](artifact:report.md)."
     projected = project_answer_result(

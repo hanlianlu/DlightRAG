@@ -26,7 +26,7 @@ higher-precedence source to mask a duplicate lower-precedence value. Nested
 environment variables follow the settings path with `__` separators:
 
 ```bash
-DLIGHTRAG_MODELS__EMBEDDING__API_KEY=...
+DLIGHTRAG_STORAGE__POSTGRES__PASSWORD=...
 DLIGHTRAG_STORAGE__POSTGRES__HOST=postgres
 ```
 
@@ -47,9 +47,10 @@ Use the first matching rule:
 
 | Concern | Canonical owner | Examples |
 |---|---|---|
-| Credentials | `.env` locally; an orchestrator Secret in production | provider API keys, PostgreSQL password, JWT verification key |
+| Credentials | `.env` locally; an orchestrator Secret in production | PostgreSQL password, JWT verification key, sandbox service key |
+| Model endpoints, keys and roles | PostgreSQL: Model Connections and Model Bindings | provider API keys, which model each role calls, Web search chains ([below](#model-connections-and-bindings)) |
 | Deployment access | `.env` beside the checked-in `config.yaml` | auth mode, issuer, audience, access rules |
-| Non-secret product behavior and integration choices | `config.yaml` | model selection, parser provider and endpoint, workspace identity, retrieval breadth, Answer policy, observability behavior |
+| Non-secret product behavior and integration choices | `config.yaml` | parser provider and endpoint, workspace identity, retrieval breadth, Answer policy, observability behavior |
 | Facts created by deployment topology | Compose or another deployment manifest | Service DNS, container listener/transport binding, volumes, probes, resource limits, PostgreSQL server tuning |
 | Stable low-level mechanics | Code defaults until measurement requires an explicit override | retry/backoff, cache bounds, parser polling, vector thresholds |
 
@@ -57,6 +58,13 @@ The checked-in `config.yaml` holds the development default
 `access.auth_mode: none`. A deployment that runs that file sets its own access in
 `.env` (see `.env.example`), so its issuer, audience, and people stay out of the
 repository; a deployment that mounts its own `config.yaml` may keep access there.
+
+The bundled Compose file has no default for `DLIGHTRAG_STORAGE__POSTGRES__PASSWORD`, as it has none for
+the sandbox service key: both belong in `.env`, and `docker compose` refuses to start until they are set.
+The bundled `postgres` service and the three application services read the same value. A deployment that
+already has a database volume sets it to the password the database was initialised with, `dlightrag`
+unless it was changed; the setup wizard writes a random one for a fresh checkout and `dlightrag` where
+the volume already exists.
 
 Environment overrides suit Secrets, deployment access, topology bindings, and
 short-lived operational exceptions. Do not copy ordinary model, retrieval, or
@@ -77,17 +85,38 @@ Leave these at code defaults unless measurement proves otherwise:
 - thumbnail, highlight-cache, and URL-signing internals
 
 A few settings are not configuration at all: an administrator changes them while the
-deployment runs, and they are kept in PostgreSQL, as the model catalogue's runtime overlay is.
+deployment runs, and they are kept in PostgreSQL, as Model Connections and Model Bindings and the
+model catalogue's runtime overlay are.
 Unlike the overlay, which each process caches and refreshes when it is told of a change, a policy
 is read afresh by every request that needs it. Whether a reader is offered answer feedback, how
 high an Answer's agents may reason, and how many Answers one owner may have in progress at once,
-and for which people each is set, are the three Runtime Policies there are. None has a
+and for which people each is set, are three of the Runtime Policies there are; the fourth,
+`notices`, is one plain document for the whole deployment and is told in the next paragraph. None has a
 `config.yaml` key or a `DLIGHTRAG_*` variable, so a change needs neither a restart nor a
 rebuild, and every API process sharing the database meets it on its next request
 ([Interfaces](interfaces.md#runtime-policies)). The limits that bound the machine, not a
 person, stay configuration: the lane admission limits, worker and model concurrency, and how many
 children one Run runs at once
 ([RunRuntime](run-runtime.md#admission-limits)).
+
+**The Notices' settings are a Runtime Policy too**
+([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)).
+The policy `notices` is one document for the whole deployment, with no rules that tell callers
+apart, and it is written by an administrator holding `runtime_policy.manage`. A code default
+stands where nobody has written it, and every field is read where it is used, so a change holds
+on the next look and a rejected document leaves the kept one in place:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `push` | `true` | Whether the page offers Web Push and the delivery look sends anything: the kill switch. Notices are kept and shown in the Web either way |
+| `push_coalesce_seconds` | `120` (0 to 3600) | How long `action` openings wait to go as one message |
+| `push_hourly_cap` | `6` (1 to 60) | Messages one device receives in an hour; what the cap holds goes as one summary when the hour turns |
+| `retention_days` | `90` (7 to 3650) | How long a resolved Notice is kept before the sweep deletes it |
+
+`config.yaml` adds `notices.push.endpoint_hosts` (a deployment security boundary, not a hot setting):
+by default `["fcm.googleapis.com", "updates.push.services.mozilla.com", "web.push.apple.com", "notify.windows.com"]`.
+A browser push subscription endpoint is accepted only on `https` default port whose host equals or is a
+subdomain of one of these; disallowed hosts are refused at registration and never contacted.
 
 ### Service URLs carry no credentials
 
@@ -97,9 +126,6 @@ every entry's `base_url` to any authenticated caller, and OAuth metadata
 carries the callback URL. Startup therefore refuses userinfo in every URL
 setting, with an error that names the field and never repeats the value:
 
-- `models.chat.default.base_url`, `models.chat.roles.*.base_url`,
-  `models.catalogue[].base_url`, `models.embedding.base_url`, and
-  `models.rerank.base_url`
 - `corpus.sidecars.mineru.official_endpoint`, `.local_endpoint`, and
   `corpus.sidecars.docling.endpoint`
 - `storage.lightrag.milvus_uri`
@@ -111,7 +137,7 @@ setting, with an error that names the field and never repeats the value:
 
 Put the credential in the service's own secret setting instead (`api_key`,
 `api_token`, `milvus_token`, and so on). A model catalogue entry published at
-runtime is refused the same way.
+runtime, and a Model Connection's `base_url`, is refused the same way.
 
 ## Container And Kubernetes Contract
 
@@ -136,6 +162,10 @@ access, and the minimal topology bindings each workload needs:
   sets its access instead and drops the waiver;
 - keep ports, Services, volumes, probes, resource requests/limits, and database
   server tuning entirely outside DlightRAG application configuration.
+
+A deployment for many owners runs the Agent's sandboxes on Kubernetes with Kata, its
+Agentspaces on a `ReadWriteMany` claim, default-deny egress, `auth_mode: jwt` and
+several worker replicas: [SaaS Deployment](operations.md#saas-deployment).
 
 ## Parser Sidecars
 
@@ -198,9 +228,8 @@ corpus:
 | `poll_interval_seconds` | `5` | Parser polling interval |
 | `max_polls` | `1440` | Two-hour default polling window |
 
-DlightRAG always requests PDF heading hierarchy, which docling-serve 1.30.0+
-(docling-jobkit 3.3.0+) honors; older services ignore it. The Docling service
-owns its OCR engine and languages. The optional Compose CPU profile uses
+DlightRAG always requests PDF heading hierarchy, which docling-serve honors. The
+Docling service owns its OCR engine and languages. The optional Compose CPU profile uses
 `http://docling:5001` with `code_formula_preset: null`.
 
 Both parser services need an HTTP keep-alive longer than the five-second poll
@@ -238,6 +267,135 @@ corpus:
 
 Extraction language does not configure OCR or translate existing graph data.
 
+## Model Connections And Bindings
+
+Which endpoint, key and model every use calls is kept in PostgreSQL, not in `config.yaml` or `.env`
+([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)):
+
+- A **Model Connection** is one account at one endpoint: a name, a `base_url` that never changes
+  (`null` is the SDK's own endpoint), one or more interchangeable keys, and any credential-bearing
+  request headers a gateway needs. Keys and headers are sealed under the deployment key ring
+  ([Security](security.md#model-connections)) and never returned.
+- **Model Bindings** are one typed document saying which Connection's model each use calls: the
+  default chat model and the `extract`, `keyword`, `query` and `vlm` roles (each a complete
+  assignment or `inherit`), the embedding, the reranker, and the Web Search and Extract chains. Every
+  publication is an immutable revision; a Run pins the revision it was accepted with and resolves its
+  models through it to the end, so a publication moves later Runs and none under way
+  ([Interfaces](interfaces.md#model-connections)).
+
+One account used by several roles is one Connection: the DeepSeek key of the four chat roles and of the
+`deepseek` Web adapter is entered once, and Voyage's embedding and reranker share one.
+
+```yaml
+chat:
+  default: {connection: OpenRouter, provider: openai, model: z-ai/glm-5.3-flash, reasoning: max}
+  roles:
+    extract: {connection: DeepSeek, provider: openai, model: deepseek-flash, reasoning: "off", structured_output: json_object}
+    keyword: inherit
+    query: inherit
+    vlm: inherit
+embedding: {connection: Voyage, provider: voyage, model: voyage-multimodal-3.5, dim: 1024}
+rerank: {enabled: true, strategy: voyage_reranker, connection: Voyage, model: rerank-3-lite}
+web:
+  search: [{adapter: exa, connection: Exa}, {adapter: deepseek, connection: DeepSeek}]
+  extract: [{adapter: exa, connection: Exa}, {adapter: browser}]
+```
+
+There is no default and no fallback: a role is a complete assignment or the word `inherit`, and a
+missing key is an error, never the default model. Sampling parameters such as `temperature` are sent only
+where an assignment sets one (some model APIs refuse the parameter); the setup wizard never writes one,
+so a provider's own default applies. A deployment with no published Model Bindings is unconfigured: its
+`/health` says `models: unconfigured`, and a submission is refused with 503 until an administrator sets them.
+
+**Ways to set them.** An administrator with `models.manage` edits them in Settings, in the Models page
+(under `auth_mode: none` or `simple`, the one operator). `dlightrag-models apply FILE`
+([Operations](operations.md#model-configuration)) applies a document headlessly, and the setup wizard
+writes a first-start seed. Every way goes through the same validation, a real call for each new
+Connection and wire, and the audit.
+
+**What stays in `config.yaml`.** Only what the process decides, under `models:`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `max_concurrency` | `16` | Process-wide model request capacity ([Concurrency](#concurrency-and-ingestion-limits)) |
+| `lightrag.llm_timeout` | `240` | Seconds a queued LightRAG model call may take; LightRAG gives up at twice this |
+| `lightrag.embedding_timeout` | `120` | The same for an embedding call |
+| `lightrag.embedding_concurrency` | `16` | Concurrent embedding calls per workspace runtime |
+| `lightrag.embedding_batch_size` | `64` | Texts per embedding call in a workspace runtime |
+| `endpoint_policy` | below | Which hosts an administrator may point a Connection at |
+
+LightRAG sizes these queues when a workspace is built, so they are the process's, whichever revision a
+call runs on. The setting that is the deployment's alone is which hosts are reachable. It has the shape
+Personal MCP Connections use (`answer.agent.connections.require_https` and `.allow_private_hosts`), so a
+single operator can allow `host.docker.internal` for a local server while a multi-tenant deployment
+refuses private hosts:
+
+```yaml
+models:
+  endpoint_policy:
+    require_https: true       # reject a plain HTTP endpoint; true
+    allow_private_hosts: []   # host patterns exempt from the private-address denial
+```
+
+A Connection's `base_url` is checked against it when the Connection is created and again before each
+check sends its key: the host is resolved, and one that leads to a private address (a `nip.io` name,
+`host.docker.internal`, a cloud metadata name), or is written as a number shorthand (`2130706433`,
+`127.1`, `0x7f000001`), is refused unless it is allow-listed. The `base_url` never carries credentials, in
+its authority, path or query ([above](#service-urls-carry-no-credentials)). No model client follows a
+redirect or reads a proxy from the environment, so a redirect cannot carry credential headers to another
+host; egress control beyond the policy is the deployment's network.
+The allow-list matches a host name, never a port. For a local or `http` endpoint the setup wizard names
+what the policy needs (`host.docker.internal` for `localhost`, since the service runs in a container, and
+`require_https: false` only for `http`) and offers to write exactly that.
+
+**Retired.** `models.chat`, `models.embedding`, `models.rerank`, `models.catalogue` and
+`answer.web_sources` are not settings, and neither are the ten variables that set their keys
+(`DLIGHTRAG_MODELS__{CHAT__DEFAULT, CHAT__ROLES__*, EMBEDDING, RERANK}__API_KEY` and
+`DLIGHTRAG_ANSWER__WEB_SOURCES__{EXA, TAVILY, DEEPSEEK}__API_KEYS`): a deployment that still sets
+one fails at startup, naming it. [Moving to Model Connections](operations.md#moving-to-model-connections)
+maps each to the document that replaces it.
+
+### The models document
+
+`dlightrag-models apply FILE` takes the Connections and the Bindings in one document, which calls a
+Connection by its `name`. The file never holds a key.
+
+```yaml
+connections:
+  - name: DeepSeek
+    base_url: https://api.deepseek.com   # left out: the SDK's own endpoint; it never changes
+    headers: [X-Gateway-Token]           # names only, for a gateway's credential headers
+  - name: Voyage
+bindings:
+  chat:
+    default: {connection: DeepSeek, provider: openai, model: deepseek-flash}
+    roles: {extract: inherit, keyword: inherit, query: inherit, vlm: inherit}
+  embedding: {connection: Voyage, provider: voyage, model: voyage-multimodal-3.5, dim: 1024}
+  rerank: {enabled: false}
+  web: {search: [], extract: []}
+```
+
+The keys are one JSON or YAML mapping of Connection name to a key, a list of keys, or `{keys, headers}`
+(the values of the header names the file lists), read from standard input.
+
+### The first-start seed
+
+No file is read on every boot, since one applied at each start would undo an administrator's change. One
+file is read once: the **seed**, the same document with the keys under `secrets:`, as `model-seed.yaml`
+in `deployment.working_dir`. The setup wizard writes it, owner-only (mode `0600`), into the application's
+working directory, which in the bundled stack is the Compose volume, by piping it through a one-off
+container; it never lands in an argument or in the repository. A writer that starts with no Model
+Bindings applies it as `dlightrag-models apply` would (actor `seed`) and deletes it once the publication
+commits, so the stack comes up configured. Where Model Bindings already exist it is deleted unread, with
+one warning, because the database is the configuration from then on. A seed that fails its check (a
+mistyped key) publishes nothing and stays for the operator to fix; `/health` reports `models: seed_failed`
+with where in the document and at which step (fixed words, at most ten), and why is in the writer's log,
+never a key. The keys are in plaintext on disk only between the wizard and the first successful start.
+Choosing "Start over" in the wizard wipes the data but keeps the key ring and a seed that is still
+waiting, and after staging a seed the wizard recreates the API and MCP services so a writer reads it.
+When a deployment has the Agent Browser, the wizard ends the Extract chain with `{adapter: browser}`: no
+chain gets one by itself.
+
 ## Embeddings
 
 One embedding space is shared by ingestion and every retrieval leg. Never mix
@@ -263,19 +421,23 @@ supported by their corresponding adapters.
 
 ### Fields
 
+These are the fields of the Bindings' `embedding` assignment. Its endpoint (a protocol root or an accepted
+complete endpoint, required for `openai_compatible` and `azure_cohere`) and keys are its Connection's.
+
 | Field | Default | Meaning |
 |---|---|---|
 | `provider` | `voyage` | Protocol adapter |
 | `model` | `voyage-multimodal-3.5` | Exact model or deployment identifier |
-| `api_key` | unset | Put secrets in `.env` |
-| `base_url` | provider default | Protocol root or accepted complete endpoint; required for `openai_compatible` and `azure_cohere` |
 | `dim` | `1024` | Vector/schema dimension; every response is validated |
 | `max_token_size` | `8192` | LightRAG's embedding token limit; a longer chunk is split before embedding |
 | `input_modality` | `auto` | `auto`, `text`, or `multimodal` |
 | `startup_probe` | `true` | Verify configured visual paths |
 | `timeout` | `120` | Request timeout in seconds |
-| `max_concurrency` | `16` | Concurrent embedding calls per workspace runtime |
-| `batch_size` | `64` | LightRAG embedding batch size |
+| `max_concurrency` | `16` | Not read by a workspace; its queue is `models.lightrag.embedding_concurrency` |
+| `batch_size` | `64` | Read by `dlightrag-rebuild-vdb`; a workspace's queue is `models.lightrag.embedding_batch_size` |
+
+The model and `dim` are the data's: Settings shows them locked once any workspace holds vectors, and a
+publication that changes either is refused ([Offline Vector Storage Rebuild](operations.md#offline-vector-storage-rebuild)).
 
 `auto` enables native fused document vectors and image-query retrieval for
 known multimodal models. `text` disables both image paths. `multimodal` requires
@@ -310,18 +472,11 @@ service stops resolving until it is back. `Retry-After` wins over exponential
 backoff with jitter.
 
 ```yaml
-models:
-  embedding:
-    provider: voyage
-    model: voyage-multimodal-3.5
-    base_url: https://api.voyageai.com/v1
-    dim: 1024
-    input_modality: auto
-    startup_probe: true
+embedding: {connection: Voyage, provider: voyage, model: voyage-multimodal-3.5, dim: 1024, input_modality: auto}
 ```
 
 For a host-side local endpoint used from Compose, replace `127.0.0.1` with
-`host.docker.internal`. See
+`host.docker.internal` (and allow it in `models.endpoint_policy`). See
 [Offline Vector Storage Rebuild](operations.md#offline-vector-storage-rebuild)
 before changing an existing workspace's vector space.
 
@@ -354,76 +509,49 @@ deployment can read its own hit ratio ([Observability](observability.md)).
 ### Role Configuration
 
 ```yaml
-models:
-  chat:
-    default:
-      provider: openai
-      model: openai/gpt-6.2-sol
-      base_url: https://openrouter.ai/api/v1
-    roles:
-      extract:
-        provider: openai
-        model: deepseek-flash
-        base_url: https://api.deepseek.com
+chat:
+  default: {connection: OpenRouter, provider: openai, model: openai/gpt-6.2-sol}
+  roles:
+    extract: {connection: DeepSeek, provider: openai, model: deepseek-flash}
+    keyword: inherit
 ```
 
-A role override is complete, not a partial merge. Missing or incomplete roles
-fall back to `models.chat.default` as a whole. The same fields apply to the
-default and each `extract`, `keyword`, `query`, or `vlm` override:
+A role is a complete assignment or `inherit`, which is the default assignment of the same revision, said
+out loud: a role with a key left out is an error, not the default model. The same fields apply to the
+default and to each `extract`, `keyword`, `query` or `vlm` assignment (the endpoint, keys and request
+headers are its Connection's; a gateway's credential headers are not options):
 
 | Field | Default | Meaning |
 |---|---|---|
-| `provider` | `openai` | `openai`, `anthropic`, or `gemini` protocol |
+| `connection` | required | The Model Connection called |
+| `provider` | required | `openai`, `anthropic`, or `gemini` protocol |
 | `model` | required | Exact model/deployment ID |
-| `api_key` | unset | Endpoint credential |
-| `base_url` | provider default | Optional API root |
 | `api_family` | `chat_completion`; `interactions` for `gemini` | `chat_completion` or `response`; `response` requires `provider: openai`, and a `gemini` model accepts only `interactions` |
 | `structured_output` | `auto` | `auto`, `json_schema`, or `json_object` |
-| `temperature` | unset | Nonnegative provider temperature; a `gemini` model refuses one |
+| `temperature` | unset | Nonnegative provider temperature, sent only when set; a `gemini` model refuses one |
 | `timeout` | `240` | Request timeout seconds |
-| `max_retries` | `3` | Provider SDK retries of a transient request failure; the retrieval planner adds none; Gemini's SDK retries at least once |
+| `max_retries` | `3` | Provider SDK retries of a transient request failure; the retrieval planner adds none |
 | `reasoning` | unset | Typed reasoning level |
 | `agentic_reasoning` | inherits `reasoning` | Research-specific level; explicit `null` disables |
-| `model_kwargs` | `{}` | Provider-specific ordinary options |
+| `model_kwargs` | `{}` | Provider-specific ordinary options; never a credential or a header container |
 | `agentic_model_kwargs` | `{}` | Shallow Research overlay |
-
-A `models.chat.default` that leaves fields out, as when only its API key comes
-from the environment, takes them from the code's default endpoint
-(`provider: openai`, `google/gemini-4-hydrogen` on OpenRouter,
-`temperature: 1.0`). When the default's `provider` is not `openai` it describes
-another endpoint, Anthropic's or Gemini's, and inherits none of that endpoint's
-`base_url`, `model`, or `temperature`.
 
 ### API Family
 
 For `openai` and `anthropic`, omitting `api_family` selects **`chat_completion`**;
-a `gemini` model's family is always `interactions` ([Gemini](#gemini)). The
-shipped `config.yaml` selects **`response`** for the default model and the Query
-role; Extract, Keyword, and VLM use Chat Completions, and reranking uses Voyage.
-Its endpoint and transport settings, other model options omitted:
+a `gemini` model's family is always `interactions` ([Gemini](#gemini)). Response is
+chosen per assignment, and its endpoint is called at its Connection's `base_url` plus `/responses`:
 
 ```yaml
-models:
-  chat:
-    default:
-      provider: openai
-      api_family: response
-      model: z-ai/glm-5.3-flash
-      base_url: https://openrouter.ai/api/v1
-    roles:
-      query:
-        provider: openai
-        api_family: response
-        model: deepseek-flash
-        base_url: https://api.deepseek.com
-        structured_output: json_object
+chat:
+  default: {connection: OpenRouter, provider: openai, api_family: response, model: z-ai/glm-5.3-flash}
+  roles:
+    query: {connection: DeepSeek, provider: openai, api_family: response, model: deepseek-flash, structured_output: json_object}
 ```
 
-Supply credentials through `DLIGHTRAG_MODELS__CHAT__DEFAULT__API_KEY` and
-`DLIGHTRAG_MODELS__CHAT__ROLES__QUERY__API_KEY`. The SDK appends `/responses` to
-`base_url`, so direct DeepSeek is called at `https://api.deepseek.com/responses`
-and OpenRouter at `https://openrouter.ai/api/v1/responses`; a custom compatible
-root works the same way. An unsupported capability fails explicitly rather than
+The SDK appends `/responses` to `base_url`, so direct DeepSeek is called at
+`https://api.deepseek.com/responses` and OpenRouter at `https://openrouter.ai/api/v1/responses`; a
+custom compatible root works the same way. An unsupported capability fails explicitly rather than
 dropping a Tool, an image, or a requested reasoning level, and typed `reasoning`
 owns the family-specific translation.
 
@@ -460,13 +588,9 @@ decision.
 Its API Family is always `interactions`, and no other value is accepted:
 
 ```yaml
-models:
-  chat:
-    roles:
-      query:
-        provider: gemini
-        model: gemini-4-hydrogen
-        reasoning: high
+chat:
+  roles:
+    query: {connection: Gemini, provider: gemini, model: gemini-4-hydrogen, reasoning: high}
 ```
 
 Every request carries the full local context with `store=false`, so the API
@@ -475,9 +599,8 @@ stores no interaction to resume or retrieve; DlightRAG never sends
 agent. As with Response, `store=false` is not Zero Data Retention.
 
 The Interactions API's `GenerationConfig` has no `temperature` or `top_p`, so a
-`temperature` on a Gemini model or a Gemini chat reranker fails configuration;
-a Gemini default does not inherit the code default's
-([Role Configuration](#role-configuration)).
+`temperature` on a Gemini model or a Gemini chat reranker fails validation, and
+when it is left unset none is sent.
 
 Typed `reasoning` maps through the catalogue's `gemini` format to
 `generation_config.thinking_level`, one of `minimal`, `low`, `medium`, or `high`
@@ -509,7 +632,7 @@ endpoint, so it also matches a model that writes that endpoint out
 `https://generativelanguage.googleapis.com`). Resolution order is:
 
 ```text
-PostgreSQL runtime overlay > models.catalogue > built-in catalogue > fallback
+PostgreSQL runtime overlay > built-in catalogue > fallback
 ```
 
 A profile defines context/input/output limits, image support, and optionally a
@@ -518,34 +641,26 @@ reasoning format with all seven typed levels: `off`, `minimal`, `low`, `medium`,
 clamp to the nearest supported level. Uncatalogued endpoints use best-effort
 protocol mapping and surface provider rejection.
 
+A runtime overlay entry is one complete profile, as `profile` below, published through Settings or
+the catalogue API ([Interfaces](interfaces.md#model-catalogue-and-profile-memory)):
+
 ```yaml
-models:
-  catalogue:
-    - provider: openai
-      model: vendor/new-model
-      base_url: https://api.vendor.example/v1
-      profile:
-        context_window_tokens: 262144
-        max_input_tokens: null
-        max_output_tokens: 32768
-        supports_images: true
-        reasoning:
-          format: openai
-          levels:
-            off: none
-            minimal: null
-            low: low
-            medium: medium
-            high: high
-            xhigh: null
-            max: null
-  chat:
-    default:
-      reasoning: max
+provider: openai
+model: vendor/new-model
+base_url: https://api.vendor.example/v1
+profile:
+  context_window_tokens: 262144
+  max_input_tokens: null
+  max_output_tokens: 32768
+  supports_images: true
+  reasoning:
+    format: openai
+    levels: {off: none, minimal: null, low: low, medium: medium, high: high, xhigh: null, max: null}
 ```
 
 Catalogue revisions are derived from canonical catalogue content and are never
-configured manually. Startup catalogue changes require restart. Runtime overlay
+configured manually; an overlay change reaches every process without a restart
+and fails no Run under way, since a Run pins its models' profiles when accepted. Overlay
 operations and revision rules are in
 [Interfaces](interfaces.md#model-catalogue-and-profile-memory).
 
@@ -581,14 +696,9 @@ JSON text `response_format`. Changing API Family does not inherit the other
 family's rejection verdict.
 
 ```yaml
-models:
-  chat:
-    roles:
-      extract:
-        provider: openai
-        model: deepseek-flash
-        base_url: https://api.deepseek.com
-        structured_output: json_object
+chat:
+  roles:
+    extract: {connection: DeepSeek, provider: openai, model: deepseek-flash, structured_output: json_object}
 ```
 
 ## Reranking
@@ -605,23 +715,27 @@ Accepted strategy literals are:
 | `cohere_reranker` | Cohere `/v2/rerank` | Text only |
 | `azure_cohere` | Azure Cohere rerank | Text only |
 
+The Bindings' `rerank` block names the strategy. A hosted strategy names the `connection` and `model`
+it calls; `chat_llm_reranker` names its model in `scorer`, a complete assignment or `inherit` (the
+default chat model of the same revision), and has no connection of its own. `scorer` takes the chat
+fields above; its sampling is its own assignment's alone, and nothing defaults it.
+
 | Field | Default | Meaning |
 |---|---|---|
 | `enabled` | `true` | Enable final fused-candidate reranking |
 | `strategy` | `chat_llm_reranker` | One literal above |
-| `provider` | unset | Independent chat-rerank provider |
-| `model`, `api_key`, `base_url` | unset | Rerank endpoint |
+| `connection`, `model` | required for a hosted strategy | The rerank endpoint's Connection and model |
+| `scorer` | required for `chat_llm_reranker` | Chat assignment or `inherit` |
 | `input_modality` | `auto` | `auto`, `text`, or `multimodal` |
 | `score_threshold` | unset | Hard nonnegative post-rerank cutoff |
 | `max_concurrency` | `8` | Concurrent `chat_llm_reranker` scoring requests |
 | `batch_size` | `8` | Candidates per `chat_llm_reranker` request |
-| `temperature` | unset | Chat reranker temperature |
-| `model_kwargs` | `{}` | Provider-specific options |
 
 An HTTP strategy sends one request per rerank, bounded only by
-`models.max_concurrency`. Each HTTP strategy validates its required `api_key`
-and/or `base_url`; invalid configuration fails startup rather than changing
-strategy. Text-only strategies reject explicit multimodal mode.
+`models.max_concurrency`. A strategy that cannot be called (a missing model, an
+endpoint it needs) is refused when the Bindings are published, and the live check
+scores two short documents; the published strategy never changes silently.
+Text-only strategies reject explicit multimodal mode.
 
 ## Remote Sources
 
@@ -667,7 +781,7 @@ bytes, and an explicitly supplied mirror `download_uri` has its own routing.
 
 ## PostgreSQL And Process Role
 
-DlightRAG requires PostgreSQL 18 for KV, graph, document status, BM25, metadata,
+DlightRAG requires PostgreSQL 19 for KV, graph, document status, BM25, metadata,
 and Operational State. LightRAG's storage names stay at these defaults:
 
 ```yaml
@@ -709,7 +823,7 @@ uses `MilvusVectorDBStorage`, not a separate storage class.
 DlightRAG's own chunk-vector operations exist for `PGVectorStorage` only, so on
 Milvus a metadata scope filters vector results after retrieval rather than
 inside the search, and a workspace whose embedding settles on fused visual
-vectors refuses to start (set `models.embedding.input_modality: text`). Readers
+vectors refuses to start (set the embedding's `input_modality: text`). Readers
 and workspace promotion require `PGVectorStorage`; LightRAG offers no
 non-mutating reader attach for an external vector adapter.
 
@@ -727,7 +841,7 @@ non-mutating reader attach for an external vector adapter.
 | `storage.postgres.host` | `localhost` | PostgreSQL host |
 | `storage.postgres.port` | `5432` | PostgreSQL port |
 | `storage.postgres.user` | `dlightrag` | Login role |
-| `storage.postgres.password` | `dlightrag` | Password; override in `.env` |
+| `storage.postgres.password` | `dlightrag` | Password; set it in `.env`. The bundled Compose file has no default ([ownership](#configuration-ownership)) |
 | `storage.postgres.database` | `dlightrag` | Database |
 | `storage.postgres.ssl_mode` | unset | `disable`, `allow`, `prefer`, `require`, `verify-ca`, or `verify-full` |
 | `ssl_cert`, `ssl_key`, `ssl_root_cert`, `ssl_crl` | unset | TLS file paths |
@@ -746,6 +860,10 @@ non-mutating reader attach for an external vector adapter.
 | Field | Default | Scope |
 |---|---|---|
 | `models.max_concurrency` | `16` | All provider requests in one process |
+| `models.lightrag.llm_timeout` | `240` | Seconds a queued LightRAG model call may take, for every role; LightRAG gives up on it at twice this. A Model Bindings revision's own `timeout` applies inside its client, not here |
+| `models.lightrag.embedding_timeout` | `120` | The same for a queued embedding call |
+| `models.lightrag.embedding_concurrency` | `16` | Embedding calls one workspace's LightRAG queue makes at once |
+| `models.lightrag.embedding_batch_size` | `64` | LightRAG's embedding batch size |
 | `corpus.ingestion.pipeline.max_concurrency` | `16` | LLM requests one workspace's LightRAG pipeline makes at once, per role |
 | `corpus.ingestion.chunk_token_size` | `2000` | LightRAG chunk size |
 | `corpus.ingestion.image_margin` | `0.03` | White margin per side, as a fraction of each dimension (at most `0.5`), composited around an image source's parser copy so a full-bleed image keeps page context; the document keeps the bytes it was given, and `0` disables it |
@@ -896,8 +1014,23 @@ file it wrote is always handed over with its record ([ADR 0058](adr/0058-a-skill
 ```yaml
 answer:
   agent:
-    execution_environment: trust   # disabled | trust
+    execution_environment: sandbox   # disabled | sandbox
     workspace_root: null           # absolute path; null → ~/.dlightrag/agent_workspaces
+    sandbox:                       # the sandbox service the Agent's processes run in
+      url: http://localhost:8090   # the OpenSandbox server; Compose binds http://opensandbox:8090
+      # api_key: set DLIGHTRAG_ANSWER__AGENT__SANDBOX__API_KEY in .env, never here
+      image: dlightrag:local     # the application's own image
+      runtime: docker              # docker | kubernetes; what /health reports, as the server is configured
+      secure_runtime: null         # kata | null; what /health reports, as the server is configured
+      storage:
+        backend: host              # volume (Compose, Kubernetes) | host (an application running natively)
+        agentspaces_volume: dlightrag-agentspaces        # volume backend: the volume or PVC mounted at workspace_root
+        owner_skills_volume: dlightrag-owner-skills      # volume backend: the volume or PVC mounted at owner_skills_root
+        global_skills_host_path: null  # volume backend: the Docker host's path of skills_root
+      egress_allow: []             # domains the allowlist egress profile reaches
+      cpu: "1"                     # one sandbox's CPU limit
+      memory: 2Gi                  # one sandbox's memory limit
+      ttl_seconds: 3600            # 60-86400; not above the server's max_sandbox_timeout_seconds
     child_guidance_timeout_seconds: 300  # default ask_parent expiry; 1–86400
     child_concurrency: 16          # Child Sessions one Run runs at once; at least 1
     session_notes:                 # durable Agent memory per Agent Session
@@ -911,10 +1044,6 @@ answer:
     skills_root: null              # absolute path; null → ~/.dlightrag/skills
     owner_skills_root: null        # absolute path; null → ~/.dlightrag/owner_skills
     disabled_builtin_skills: []    # packaged Skill names only
-    fd_path: fd                    # PATH name or absolute path; fd 10.5.0+
-    ripgrep_path: rg               # PATH name or absolute path; ripgrep 15.2.0+
-    search_tool_cache_root: null   # absolute path; null → ~/.dlightrag/tools
-    search_tool_auto_install: false  # fetch verified fd/ripgrep at runtime
     publication:
       max_artifacts: 20
       max_file_bytes: 31457280
@@ -961,13 +1090,53 @@ its backoff are fixed, not configuration
 does not fit is refused, never truncated or evicted
 ([Session Notes](retrieval-answer.md#session-notes)).
 
-`trust` runs rooted tools as the service user. On a Linux kernel with Landlock
-it confines every Agent process to its Agentspace; elsewhere processes run
-unconfined, which `GET /health` and the Run trace report. What the boundary
-admits is in [Security](security.md#answer-resources-and-execution). `disabled`
+`sandbox` runs every Agent process (`bash`, Skill scripts, the search tools'
+`rg` and `fd`) in a sandbox of the Run's own, created by an OpenSandbox server
+on the Run's first process and killed when the Run settles
+([ADR 0122](adr/0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)).
+File tools stay in the application, on the Agentspace the sandbox mounts. There is
+no mode that runs an Agent process beside the application: a configuration that
+names `trust` fails validation, and a Run that cannot reach the sandbox service
+defers as a dependency outage. `GET /health` and the Run trace report
+`opensandbox:docker` or `opensandbox:kubernetes`, with `+kata` when
+`secure_runtime` is set. What the boundary admits is in
+[Security](security.md#answer-resources-and-execution). `disabled`
 means no Agentspace root for any mode: no path tools, no artifacts, and no
 Session notes. Reclamation follows a configured root rather than the mode, so a
 deployment that turns execution off still deletes trees earlier Runs left.
+
+A sandbox is the application's own image (`sandbox.image`), so the interpreter,
+the packages the built-in Skills call and `rg`/`fd` are the application's: `grep` and
+`find` run the `rg` and `fd` the image's `PATH` finds, and the Dockerfile pins them
+(ripgrep 15.2.0 and fd 10.5.0 at least, checked when the image is built). There are no
+settings for their paths, versions or downloads.
+It mounts the Run's Agentspace read-write and each declared layer read-only (the
+operator-global Skills, the binding owner's Skill shard, and any shared data a
+capability declares), every one at the absolute path the application uses. `storage.backend:
+volume` takes each tree as a `subPath` of the named volume the application mounts
+there (on Kubernetes, of the `ReadWriteMany` claim of that name in the sandbox
+namespace); `host` binds the tree at its own path, which suits an application running
+natively on the Docker host, and needs the server's `[storage] allowed_host_paths`
+to allow it. The operator-global Skills are a host directory in Compose and on Kubernetes, so
+`global_skills_host_path` is the host's path of `skills_root` (on Kubernetes, the
+same path on every node); unset, they are not mounted. `api_key` is a secret and stays in `.env`; Compose reads the same
+variable for the service.
+
+
+Egress is the `sandbox_egress` [Runtime Policy](interfaces.md#runtime-policies), read
+when an Answer is accepted and pinned into its Run: `open` (the default) allows the
+public network, `allowlist` only the domains of `egress_allow`. Both always deny the
+non-public ranges (RFC 1918, link-local including the metadata address, loopback,
+CGNAT, documentation, multicast and IPv6 unique-local), which is a constant in the
+code and no setting. `cpu`, `memory` and `ttl_seconds` bound each sandbox; its TTL is
+renewed while a process runs or is called (every half TTL, so a command may outlast it) and
+is the backstop for a worker that dies, with a periodic sweep killing the sandboxes of Runs that
+no longer hold a live lease.
+
+The same fields serve both deployment shapes. The single-operator stack is the Compose file
+([Agent Sandbox Service](operations.md#agent-sandbox-service)); for many owners,
+`runtime: kubernetes`, `secure_runtime: kata`, a `ReadWriteMany` claim per volume and the
+`allowlist` profile are the [SaaS Deployment](operations.md#saas-deployment).
 
 An explicit Agentspace root must be absolute, must not overlap
 `deployment.working_dir`, and must be the same shared RWX path on every worker.
@@ -1229,49 +1398,39 @@ What `GET /health` says of it is in [Interfaces](interfaces.md#health-and-errors
 
 ## Public Web Sources
 
+Web Search and hosted Extract are the `web` block of the Model Bindings: two ordered chains of provider
+adapters, each position naming the Connection that holds its keys:
+
 ```yaml
-answer:
-  web_sources:
-    exa:
-      api_keys: []      # DLIGHTRAG_ANSWER__WEB_SOURCES__EXA__API_KEYS
-    tavily:
-      api_keys: []      # DLIGHTRAG_ANSWER__WEB_SOURCES__TAVILY__API_KEYS
-    deepseek:
-      api_keys: []      # DLIGHTRAG_ANSWER__WEB_SOURCES__DEEPSEEK__API_KEYS
-    search_providers: null
-    extract_providers: null
+web:
+  search:  [{adapter: exa, connection: Exa}, {adapter: tavily, connection: Tavily}, {adapter: deepseek, connection: DeepSeek}]
+  extract: [{adapter: exa, connection: Exa}, {adapter: browser}]
 ```
 
-Exa, Tavily and DeepSeek are optional provider adapters. A `null` provider order
-derives an Exa, then Tavily, then DeepSeek chain from configured keys; `[]` disables
-that operation. DeepSeek's key is the Web Search and Fetch key of its own platform,
-separate from the chat model's key even when the same account holds both.
-Set each list explicitly to give Search and Extract independent failover order.
-Every provider named in a list must have at least one key. The setup wizard can configure
-Exa, Tavily, both with one shared order, or independent Search/Extract orders, asks for
-each provider's keys as one comma-separated run, and then offers DeepSeek as the last
-fallback of both chains, offering to reuse the key of a chat model that runs on
+Exa, Tavily and DeepSeek are optional provider adapters, each at most once in a chain. An empty chain turns
+that operation off; Search and Extract have independent orders, so they fail over independently. A
+chain is walked in order and the first provider that answers supplies the whole result, so the fallback is
+availability and never a blend of two rankings. An adapter that calls a fixed host (Exa, Tavily,
+DeepSeek) needs a Connection whose `base_url` is `null` or that host. DeepSeek's key is the Web
+Search and Fetch key of its own platform; the same Connection serves the chat roles on `api.deepseek.com`
+when the account is the same. The setup wizard offers Exa, Tavily, both with one shared order or
+independent orders, asks for each provider's keys as one comma-separated run, and then offers DeepSeek
+as the last fallback of both chains, offering to reuse the key of a chat model that runs on
 `api.deepseek.com`.
-A chain is walked in order and the first provider that answers supplies the whole
-result, so the fallback is availability and never a blend of two rankings.
 
-A provider's `api_keys` is its interchangeable credentials, in rotation order. It is
-the only key setting; there is no single-key alias, so a deployment moves its one key into
-the list. The keys are secrets and stay in `.env`
-([ADR 0006](adr/0006-configuration-ownership-and-deployment-bindings.md)) as a
-comma-separated run — a blank entry is unset, duplicates collapse, and one key is a pool of
-one. The provider rotates over the pool on every call, asking the key leased longest ago
-first, so a second account multiplies a provider's quota and spreads a per-key rate limit
-instead of sitting idle. Search and Extract rotate independently, as their chains are
-independent. A key that answers `401`, `402`, or `429` is left alone for a minute, while a
-timeout, an unreachable host, or one malformed body is about the call and leaves the key
-eligible; when every key of an operation is cooling, one probe goes out to the key that
+A Connection's keys are its interchangeable credentials, in rotation order, so a second account
+multiplies a provider's quota and spreads a per-key rate limit instead of sitting idle. The provider
+rotates over the pool on every call, asking the key leased longest ago first. Search and Extract rotate
+independently, as their chains are independent. A key that answers `401`, `402`, or `429` is left alone
+for a minute, while a timeout, an unreachable host, or one malformed body is about the call and leaves
+the key eligible; when every key of an operation is cooling, one probe goes out to the key that
 recovers first. The ordered chain falls through to the next provider only once every key
 of this provider has refused: that is reported as `exhausted`, and the whole provider is
 then left alone for a minute. Every failed attempt is logged once with the provider,
 operation, reason, status, and the credential's position — `exa#2` — never its secret; a
 rotation that another key answers is transparent to the model, while a chain fallback
-still names the provider and its normalized reason.
+still names the provider and its normalized reason. Cooling is the process's, kept for the Connection
+and its keys, so a rotated or added key starts fresh.
 
 At the chain level a provider that is out of reach is reported as cooling, per operation,
 so Exa's search credit says nothing about its `contents` calls; when every provider of an
@@ -1280,14 +1439,17 @@ noticed without a restart. DeepSeek's `429` is a per-second limit, so its adapte
 second and asks once more; if that is also refused, the call fails as `throttled` and the
 chain moves on without cooling DeepSeek.
 
-`extract_providers` may also name `browser`, the [Agent Browser](#agent-browser),
-which holds no key. A configured Agent Browser always joins the automatic Extract
-chain after the hosted providers, whether the order is derived or explicit, unless
-the list names `browser` elsewhere, which only positions it (`[browser, exa]` renders
-before it asks Exa). The wizard's explicit lists therefore need no `browser` entry,
-and `[]` turns off the hosted providers while a configured browser still ends the
-chain. Naming `browser` while `answer.agent.browser` has no endpoints is a startup
-error, as naming a provider without its key is.
+A Run walks the chains of the revision it pinned, each position opened when the walk reaches it. A
+position whose Connection was revoked, or whose keys the key ring cannot open, is unavailable like a
+cooling one: the walk goes on, and the step's note says `exa (revoked)`.
+
+The Extract chain may also name `browser`, the [Agent Browser](#agent-browser), which holds no key. The
+browser is a position only where the chain names it: none is added for a configured browser, and
+naming it positions it (`[browser, exa]` renders before it asks Exa). Publishing a chain that names
+`browser` while `answer.agent.browser` has no endpoints is refused, and a pinned chain whose browser the
+deployment has since turned off finds that position unavailable (the step's note says
+`browser (unavailable)`) and goes on to the next. Fast has no browser by design and skips the position
+without a note.
 
 How Research uses the chains is in [Web Search](retrieval-answer.md#web-search):
 `search_web` takes result count, domains, date range, and

@@ -18,7 +18,7 @@ import pytest
 
 from dlightrag.adapters.http.browser import conversations as projection
 from dlightrag.adapters.http.browser.routes import conversations as route
-from dlightrag.application.answer.provenance import (
+from dlightrag.application.provenance import (
     ArtifactAttestation,
     MissingRead,
     stamp_when_publishing,

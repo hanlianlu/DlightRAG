@@ -137,6 +137,9 @@ class ModelCall:
     options_digest: str
     queued_ms: int
     duration_ms: int
+    #: The Model Connection the call went through, so usage and cost group by account. A name,
+    #: never a key or its tag; ``None`` for settings that came from no Connection.
+    connection_id: str | None = None
 
     @classmethod
     def of(
@@ -152,6 +155,7 @@ class ModelCall:
         model_kwargs: Mapping[str, Any],
         queued_seconds: float,
         duration_seconds: float,
+        connection_id: str | None,
     ) -> ModelCall:
         """State a call from what the wrapper sent: its settings, limits, merged options and
         the two intervals it timed, in seconds of the monotonic clock."""
@@ -167,12 +171,17 @@ class ModelCall:
             options_digest=options_digest(model_kwargs),
             queued_ms=_milliseconds(queued_seconds),
             duration_ms=_milliseconds(duration_seconds),
+            connection_id=connection_id,
         )
 
     def as_json(self) -> dict[str, Any]:
         """The model, parameters and timings as a step stores them."""
         return {
-            "model": {**self.fingerprint.as_json(), "served_model": self.served_model},
+            "model": {
+                **self.fingerprint.as_json(),
+                "served_model": self.served_model,
+                **({} if self.connection_id is None else {"connection_id": self.connection_id}),
+            },
             "params": {
                 "temperature": self.temperature,
                 "max_tokens": self.max_tokens,

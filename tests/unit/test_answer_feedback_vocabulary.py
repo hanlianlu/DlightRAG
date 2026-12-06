@@ -11,7 +11,7 @@ here instead of being trusted.
 import re
 from pathlib import Path
 
-from dlightrag.engine.answer.feedback import FEEDBACK_NOTE_LIMIT, FEEDBACK_REASONS
+from dlightrag.application.answer.feedback import FEEDBACK_NOTE_LIMIT, FEEDBACK_REASONS
 
 _FEEDBACK = Path(__file__).resolve().parents[2] / "frontend/api/feedback.ts"
 

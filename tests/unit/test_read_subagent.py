@@ -4,15 +4,15 @@
 from dataclasses import dataclass, field
 from typing import Any
 
-from dlightrag.engine.agent.session.ids import SessionId
-from dlightrag.engine.agent.tools.contracts import ToolResult
-from dlightrag.engine.answer.tools.subagents import (
+from dlightrag.engine.agent.run.children.subagents import (
     ChildOutcome,
     ChildStatus,
     ReadSubagentInput,
     SubagentHost,
-    subagent_tools,
 )
+from dlightrag.engine.agent.session.ids import SessionId
+from dlightrag.engine.agent.tools.contracts import ToolResult
+from tests.support.modules import subagent_tools_of
 from tests.support.tool_helpers import tool_runtime
 
 RUN = "run-1"
@@ -148,7 +148,7 @@ def _host(roster: _Roster) -> SubagentHost:
 
 
 async def _read(host: SubagentHost, child: str = "c1", **arguments: Any) -> ToolResult:
-    tool = next(tool for tool in subagent_tools(host=host) if tool.name == "read_subagent")
+    tool = next(tool for tool in subagent_tools_of(host) if tool.name == "read_subagent")
     return await tool.execute(
         ReadSubagentInput(child_session_id=child, **arguments),
         tool_runtime(tool_name="read_subagent"),

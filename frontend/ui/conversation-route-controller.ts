@@ -37,6 +37,8 @@ export interface ConversationRouteUi {
   conversationLeft(): void;
   /** Put the compact drawer away once the page has moved. */
   closeDrawer(): Promise<void>;
+  /** Open the Notices inbox dialog, optionally focused on a deep-linked Notice. */
+  openNotice?(noticeId: string | null): void;
 }
 
 interface ConversationRouteOptions {
@@ -212,6 +214,9 @@ export class ConversationRouteController implements ReactiveController {
 
     if (route.kind === 'conversation') {
       await conversations.open(route.conversationId);
+    } else if (route.kind === 'notice') {
+      conversations.openNew();
+      this.#options.ui.openNotice?.(route.noticeId);
     } else {
       conversations.openNew();
       if (route.kind === 'not-found') {

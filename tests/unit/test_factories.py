@@ -1,29 +1,20 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Tests for root settings mapping and AI model factories."""
+"""Tests for the AI model factories and the profile each endpoint resolves to."""
 
 import asyncio
-import operator
 from contextlib import asynccontextmanager, nullcontext
 from typing import Any
 
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from dlightrag.application.config.sections import DlightragConfig
-from dlightrag.application.settings.projections import (
-    model_profile_for_role,
-    model_settings_for_role,
-    rerank_scoring_model_settings,
-)
+from dlightrag.engine.ai.catalog import model_profile_for
 from dlightrag.engine.ai.completion import CompletionModel
 from dlightrag.engine.ai.providers.base import CompletionOutput
 from dlightrag.engine.ai.scheduler import ModelScheduler, model_call_scope
 from dlightrag.engine.ai.settings import (
     EmbeddingSettings,
-    ModelRoleOverrides,
-    ModelRoleSettings,
     ModelSettings,
-    RerankSettings,
 )
 from dlightrag.engine.ai.structured import StructuredOutput
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
@@ -63,72 +54,20 @@ def _capture_provider(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     return seen
 
 
-def _embedding_config() -> EmbeddingSettings:
-    return EmbeddingSettings(
-        provider="voyage",
-        model="voyage-multimodal-3.5",
-        api_key="sk-test",
-        startup_probe=False,
+def test_model_profiles_resolve_independently_per_endpoint() -> None:
+    default = ModelSettings(
+        model="google/gemini-4-hydrogen", base_url="https://openrouter.ai/api/v1"
     )
-
-
-def test_root_maps_explicit_keyless_role_to_immutable_ai_settings() -> None:
-    config = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
-        models={
-            "chat": ModelRoleSettings(
-                default=ModelSettings(model="default-model", api_key="default-key"),
-                roles=ModelRoleOverrides(
-                    query=ModelSettings(
-                        model="local-query",
-                        api_key=None,
-                        base_url="http://host.docker.internal:8888/v1",
-                        model_kwargs={"reasoning": {"enabled": False}},
-                    )
-                ),
-            ),
-            "embedding": _embedding_config(),
-        },
+    extract = ModelSettings(
+        model="deepseek-flash", base_url="https://api.deepseek.com", api_key=None
     )
+    query = ModelSettings(model="private-query", base_url="http://localhost:8888/v1", api_key=None)
 
-    settings = model_settings_for_role(config, "query")
-
-    assert settings.model == "local-query"
-    assert settings.api_key is None
-    assert settings.base_url == "http://host.docker.internal:8888/v1"
-    with pytest.raises(TypeError):
-        operator.setitem(settings.model_kwargs["reasoning"], "enabled", True)
-
-
-def test_root_resolves_model_profiles_independently_per_role() -> None:
-    config = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
-        models={
-            "chat": ModelRoleSettings(
-                default=ModelSettings(
-                    model="google/gemini-4-hydrogen",
-                    base_url="https://openrouter.ai/api/v1",
-                ),
-                roles=ModelRoleOverrides(
-                    extract=ModelSettings(
-                        model="deepseek-flash",
-                        base_url="https://api.deepseek.com",
-                        api_key=None,
-                    ),
-                    query=ModelSettings(
-                        model="private-query",
-                        base_url="http://localhost:8888/v1",
-                        api_key=None,
-                    ),
-                ),
-            ),
-            "embedding": _embedding_config(),
-        },
-    )
-
-    assert model_profile_for_role(config, "keyword").max_output_tokens == 943_718
-    assert model_profile_for_role(config, "extract").max_output_tokens == 384_000
-    query = model_profile_for_role(config, "query")
-    assert query.context_window_tokens == 1_048_576
-    assert query.max_input_tokens is None
+    assert model_profile_for(default).max_output_tokens == 943_718
+    assert model_profile_for(extract).max_output_tokens == 384_000
+    query_profile = model_profile_for(query)
+    assert query_profile.context_window_tokens == 1_048_576
+    assert query_profile.max_input_tokens is None
 
 
 def test_api_family_separates_invocations_but_not_catalogue_endpoints() -> None:
@@ -248,27 +187,17 @@ async def test_ai_completion_model_owns_provider_telemetry_and_lifecycle(monkeyp
     ]
 
 
-async def test_root_maps_embedding_settings_into_ai_factory() -> None:
+async def test_embedding_settings_build_the_voyage_model() -> None:
     from dlightrag.engine.ai import embedding
     from dlightrag.engine.ai.providers.embed_providers import VoyageEmbedProvider
 
-    config = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
-        models={
-            "embedding": EmbeddingSettings(
-                provider="voyage",
-                model="voyage-multimodal-3.5",
-                api_key="embed-key",
-                dim=1024,
-                input_modality="multimodal",
-            ).model_copy(
-                update={
-                    "timeout": 45,
-                }
-            ),
-        },
-    )
-
-    settings = config.models.embedding
+    settings = EmbeddingSettings(
+        provider="voyage",
+        model="voyage-multimodal-3.5",
+        api_key="embed-key",
+        dim=1024,
+        input_modality="multimodal",
+    ).model_copy(update={"timeout": 45})
     model = embedding.create_embedding_model(
         settings,
         scheduler=ModelScheduler(max_concurrency=1),
@@ -281,91 +210,6 @@ async def test_root_maps_embedding_settings_into_ai_factory() -> None:
     assert model.fingerprint.endpoint_fingerprint is not None
     assert model.dim == 1024
     await model.aclose()
-
-
-def test_root_maps_rerank_settings_to_immutable_ai_value() -> None:
-    config = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
-        models={
-            "rerank": RerankSettings(
-                strategy="voyage_reranker",
-                model="rerank-3-lite",
-                api_key="rerank-key",
-                input_modality="multimodal",
-                score_threshold=0.42,
-                max_concurrency=3,
-                batch_size=5,
-                model_kwargs={"truncation": {"enabled": False}},
-            ),
-            "embedding": _embedding_config(),
-        },
-    )
-
-    settings = config.models.rerank
-
-    assert settings.strategy == "voyage_reranker"
-    assert settings.score_threshold == 0.42
-    assert settings.max_concurrency == 3
-    assert settings.batch_size == 5
-    assert settings.model_kwargs == {"truncation": {"enabled": False}}
-
-
-def test_chat_rerank_scoring_settings_preserve_model_kwargs_and_temperature() -> None:
-    config = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
-        models={
-            "rerank": RerankSettings(
-                strategy="chat_llm_reranker",
-                provider="openai",
-                model="scoring-model",
-                api_key="key",
-                temperature=None,
-                model_kwargs={"reasoning": {"enabled": False}},
-            ),
-            "embedding": _embedding_config(),
-        },
-    )
-
-    scoring = rerank_scoring_model_settings(config)
-
-    assert scoring.model_kwargs == {"reasoning": {"enabled": False}}
-    assert scoring.temperature == 0.0
-
-
-def test_rerank_scoring_settings_ignore_unrelated_role_overrides() -> None:
-    config = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
-        models={
-            "chat": ModelRoleSettings(
-                default=ModelSettings(model="default-model", api_key="default-key"),
-                roles=ModelRoleOverrides(
-                    query=ModelSettings(model="query-model", api_key="query-key"),
-                    vlm=ModelSettings(model="vlm-model", api_key="vlm-key"),
-                ),
-            ),
-            "rerank": RerankSettings(strategy="chat_llm_reranker"),
-            "embedding": _embedding_config(),
-        },
-    )
-
-    assert rerank_scoring_model_settings(config).model == "default-model"
-
-
-@pytest.mark.parametrize("api_key", ["", "   "])
-def test_incomplete_independent_reranker_falls_back_to_default(api_key: str) -> None:
-    config = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
-        models={
-            "chat": ModelRoleSettings(
-                default=ModelSettings(model="default-model", api_key="default-key")
-            ),
-            "rerank": RerankSettings(
-                strategy="chat_llm_reranker",
-                provider="openai",
-                model="incomplete-reranker",
-                api_key=api_key,
-            ),
-            "embedding": _embedding_config(),
-        },
-    )
-
-    assert rerank_scoring_model_settings(config).model == "default-model"
 
 
 async def test_structured_output_uses_openai_json_schema(monkeypatch) -> None:
@@ -438,7 +282,7 @@ async def test_explicit_json_schema_overrides_custom_endpoint(monkeypatch) -> No
 
 @pytest.mark.parametrize(
     ("provider", "model_name"),
-    [("anthropic", "claude-sonnet-4"), ("gemini", "gemini-2.5-flash")],
+    [("anthropic", "claude-sonnet-5-5"), ("gemini", "gemini-4-hydrogen")],
 )
 async def test_native_provider_auto_uses_json_schema(
     monkeypatch,

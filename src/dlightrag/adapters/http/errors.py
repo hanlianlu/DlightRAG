@@ -11,6 +11,7 @@ request-shape error is the same 422 FastAPI's own validation answers.
 import logging
 import math
 from collections.abc import Mapping
+from dataclasses import asdict
 from typing import Any
 
 from dlightrag_memory.errors import MemoryWriteRejectedError
@@ -23,7 +24,7 @@ from starlette.exceptions import HTTPException
 from dlightrag.adapters.http.rest.models import ErrorDetail
 from dlightrag.adapters.validation_errors import describe_invalid_fields, invalid_fields
 from dlightrag.application.access.control import AccessDeniedError
-from dlightrag.application.answer_runs.service import ActiveRunLimitError
+from dlightrag.application.answer.service.contracts import ActiveRunLimitError
 from dlightrag.application.corpus_admin.errors import MetadataValidationError
 from dlightrag.application.errors import (
     ApplicationConflictError,
@@ -35,8 +36,16 @@ from dlightrag.application.errors import (
     WorkspaceWriteFencedError,
 )
 from dlightrag.application.model_catalogue.service import ModelCatalogueSchemaError
+from dlightrag.application.model_connections.bindings import ModelBindingsSchemaError
+from dlightrag.application.model_connections.models import ModelConnectionsSchemaError
+from dlightrag.application.model_connections.publication import (
+    ModelBindingsRejected,
+    ModelBindingsRevisionConflict,
+)
+from dlightrag.application.notices.errors import NoticesSchemaError
 from dlightrag.application.web_conversations.models import WebConversationSchemaError
-from dlightrag.engine.answer.errors import AnswerInputError, InvalidToolConfigurationError
+from dlightrag.engine.agent.run.errors import InvalidToolConfigurationError, RunInputError
+from dlightrag.engine.ai.bindings import NoModelConfiguredError
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +54,9 @@ _SCHEMA_ERRORS = (
     RunSchemaError,
     WebConversationSchemaError,
     ModelCatalogueSchemaError,
+    ModelConnectionsSchemaError,
+    ModelBindingsSchemaError,
+    NoticesSchemaError,
 )
 
 #: OpenAPI for every route's 422, registered once on the app: the envelope the
@@ -134,10 +146,11 @@ def install_error_handlers(app: FastAPI) -> None:
         """Name each invalid field and why; a submitted value is never echoed back."""
         return error_response(422, describe_invalid_fields(exc.errors()))
 
+    @app.exception_handler(NoModelConfiguredError)
     @app.exception_handler(ApplicationUnavailableError)
     async def unavailable(
         request: Request,
-        exc: ApplicationUnavailableError,
+        exc: ApplicationUnavailableError | NoModelConfiguredError,
     ) -> JSONResponse:
         # A translated outage keeps its cause's traceback; a plain refusal (a read-only
         # replica, the admission limit) is expected and needs only one line.
@@ -169,12 +182,32 @@ def install_error_handlers(app: FastAPI) -> None:
     ) -> JSONResponse:
         return error_response(409, str(exc))
 
+    @app.exception_handler(ModelBindingsRevisionConflict)
+    async def bindings_revision_conflict(
+        request: Request,  # noqa: ARG001
+        exc: ModelBindingsRevisionConflict,
+    ) -> JSONResponse:
+        """The head moved since the writer read it: a conflict a client tells from any other 409."""
+        return error_response(409, str(exc), error_kind=exc.error_kind)
+
     @app.exception_handler(ApplicationNotFoundError)
     async def not_found(
         request: Request,  # noqa: ARG001
         exc: ApplicationNotFoundError,
     ) -> JSONResponse:
         return error_response(404, str(exc))
+
+    @app.exception_handler(ModelBindingsRejected)
+    async def bindings_rejected(
+        request: Request,  # noqa: ARG001
+        exc: ModelBindingsRejected,
+    ) -> JSONResponse:
+        """A publication refused at one step: each place that failed is named beside the 422."""
+        body = ErrorDetail(detail=str(exc), error_type="validation").model_dump()
+        return JSONResponse(
+            status_code=422,
+            content={**body, "results": [asdict(item) for item in exc.items]},
+        )
 
     @app.exception_handler(ApplicationInputError)
     async def invalid_input(
@@ -200,10 +233,10 @@ def install_error_handlers(app: FastAPI) -> None:
         """An access-control denial; an OS permission failure stays an internal error."""
         return error_response(403, str(exc))
 
-    @app.exception_handler(AnswerInputError)
+    @app.exception_handler(RunInputError)
     async def answer_input(
         request: Request,  # noqa: ARG001
-        exc: AnswerInputError,
+        exc: RunInputError,
     ) -> JSONResponse:
         """Answer input rejection -> 422 with a stable error kind."""
         return error_response(422, str(exc), error_kind=exc.error_kind)

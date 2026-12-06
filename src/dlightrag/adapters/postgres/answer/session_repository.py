@@ -26,16 +26,15 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
-from dlightrag.adapters.postgres.core._errors import guard_payload
+from dlightrag.adapters.postgres.core._errors import guard_payload, is_transient_postgres_failure
 from dlightrag.adapters.postgres.core._operations import ConnectionPool
 from dlightrag.adapters.postgres.core._pool import pg_pool
-from dlightrag.adapters.postgres.runtime._lease import hold_run_lease, lock_leased_run
-from dlightrag.adapters.postgres.runtime._terminal import finish_fenced_run
+from dlightrag.adapters.postgres.runtime._lease import hold_run_lease
 from dlightrag.adapters.postgres.runtime.run_blob_store import (
     BlobSizeConflict,
     write_complete_blob,
 )
-from dlightrag.engine.agent.session.effects import JsonValue
+from dlightrag.engine.agent.run.resources.lineage import LineageAdoptionConflict
 from dlightrag.engine.agent.session.entries import (
     SessionEntry,
 )
@@ -44,7 +43,6 @@ from dlightrag.engine.agent.session.ids import (
     IntentId,
     LaneId,
     SessionId,
-    StageIntentId,
 )
 from dlightrag.engine.agent.session.registers import (
     DeleteRegister,
@@ -59,6 +57,7 @@ from dlightrag.engine.agent.session.registers import (
 from dlightrag.engine.agent.session.repository import (
     AgentSessionSnapshot,
 )
+from dlightrag.engine.agent.session.runtime import OperationEffectFailed
 from dlightrag.engine.agent.session.transactions import (
     RegisterConflict,
     SessionTransaction,
@@ -66,19 +65,8 @@ from dlightrag.engine.agent.session.transactions import (
     TransactionLeaseLost,
     TransactionOutcome,
 )
-from dlightrag.engine.answer.resources.lineage import LineageAdoptionConflict
+from dlightrag.engine.dependencies import TransientDependencyError
 from dlightrag.engine.runtime.coordinator import LeaseLostError
-from dlightrag.engine.runtime.progress import (
-    StageCommit,
-    StageCommitResult,
-    StageConflict,
-    StageEvidenceConflict,
-    StageLeaseLost,
-    StageProgressConflict,
-    StageRecord,
-    StageTerminalCommit,
-    StageTerminalCommitResult,
-)
 from dlightrag.engine.runtime.settlements import (
     EffectHostUpdate,
     FetchedResourceSettlementUpdate,
@@ -749,7 +737,35 @@ class PGAgentSessionRepository:
         fencing_epoch: int,
         transaction: SessionTransaction[EffectHostUpdate],
     ) -> TransactionOutcome:
-        """Apply one exact-register-CAS Session transaction."""
+        """Apply one exact-register-CAS Session transaction.
+
+        A failure of the connection or of the transaction's place beside another is the
+        database being briefly out, which the owning Run defers on; it is not the Session being
+        wrong, so it never reaches the Runtime as a fault. An identity conflict rolled the whole
+        transaction back, so it ends the Operation that wrote it and leaves the Session usable.
+        """
+        try:
+            return await self._transact(
+                session_id=session_id, fencing_epoch=fencing_epoch, transaction=transaction
+            )
+        except _EvidenceIdentityConflict as exc:
+            raise OperationEffectFailed(
+                "evidence_conflict", "An Evidence write conflicted with what the Session stores."
+            ) from exc
+        except Exception as exc:
+            if is_transient_postgres_failure(exc):
+                raise TransientDependencyError(
+                    "database", "The operational database is temporarily unavailable"
+                ) from exc
+            raise
+
+    async def _transact(
+        self,
+        *,
+        session_id: SessionId,
+        fencing_epoch: int,
+        transaction: SessionTransaction[EffectHostUpdate],
+    ) -> TransactionOutcome:
         if fencing_epoch != self._fencing_epoch:
             return TransactionLeaseLost()
         if self._child_session_id is not None and session_id != self._child_session_id:
@@ -1283,244 +1299,6 @@ class PGAgentSessionRepository:
             raise _EvidenceIdentityConflict()
 
 
-class PGProgressStore:
-    """One claim-bound RunProgressStore over PostgreSQL."""
-
-    def __init__(
-        self,
-        *,
-        pool: ConnectionPool | None,
-        owner_id: str,
-        run_id: Any,
-        worker_id: str,
-        lease_owner: str,
-        fencing_epoch: int,
-    ) -> None:
-        self._pool = pool
-        self._owner_id = owner_id
-        self._run_id = run_id
-        self._worker_id = worker_id
-        self._lease_owner = lease_owner
-        self._fencing_epoch = fencing_epoch
-
-    @asynccontextmanager
-    async def _connection(self) -> AsyncIterator[Any]:
-        pool = self._pool if self._pool is not None else await pg_pool.get()
-        async with pool.acquire() as conn:
-            yield conn
-
-    async def load_stage(self, stage_intent_id: StageIntentId) -> StageRecord | None:
-        async with self._connection() as conn:
-            row = await conn.fetchrow(
-                "SELECT stage_intent_id::text, stage_name, progress_version, state,"
-                " state_digest, settled_at::text"
-                " FROM dlightrag_answer_run_stages"
-                " WHERE owner_id = $1 AND run_id = $2 AND stage_intent_id = $3",
-                self._owner_id,
-                self._run_id,
-                _uuid(stage_intent_id.value),
-            )
-            if row is None:
-                return None
-            return StageRecord(
-                stage_intent_id=stage_intent_id,
-                stage_name=str(row["stage_name"]),
-                progress_version=int(row["progress_version"]),
-                state=_json_payload(row["state"]),
-                state_digest=str(row["state_digest"]),
-                evidence_count=0,
-                settled_at=row["settled_at"],
-            )
-
-    async def settle_terminal(
-        self,
-        *,
-        expected_progress_version: int,
-        stage_intent_id: StageIntentId,
-        state: JsonValue,
-        result: Mapping[str, Any],
-    ) -> StageTerminalCommitResult:
-        """Atomically settle the final Fast stage or an earlier cancellation."""
-        async with self._connection() as conn:
-            async with conn.transaction():
-                locked = await lock_leased_run(
-                    conn, self._owner_id, self._run_id, self._lease_owner, self._fencing_epoch
-                )
-                if locked is None:
-                    return StageLeaseLost()
-                progress = int(locked["durable_progress_version"])
-                if bool(locked["cancel_requested"]):
-                    terminal = await finish_fenced_run(
-                        conn,
-                        owner_id=self._owner_id,
-                        run_id=self._run_id,
-                        lease_owner=self._lease_owner,
-                        fencing_epoch=self._fencing_epoch,
-                        status="succeeded",
-                        stop_reason=None,
-                        result=result,
-                        error_kind=None,
-                        error_message=None,
-                        event_type="done",
-                        payload={"status": "succeeded", "result": result},
-                        withhold_on_cancel=True,
-                        cancel_requested=True,
-                    )
-                    if (
-                        not terminal.committed
-                        or terminal.status != "cancelled"
-                        or terminal.event_sequence is None
-                    ):
-                        return StageLeaseLost()
-                    return StageTerminalCommit(
-                        progress_version=progress,
-                        stage_intent_id=stage_intent_id,
-                        status="cancelled",
-                        terminal_event_sequence=terminal.event_sequence,
-                    )
-                if progress != expected_progress_version:
-                    return StageProgressConflict(
-                        expected_progress_version=expected_progress_version,
-                        current_progress_version=progress,
-                    )
-                existing = await conn.fetchrow(
-                    "SELECT state_digest FROM dlightrag_answer_run_stages"
-                    " WHERE owner_id = $1 AND run_id = $2 AND stage_intent_id = $3"
-                    " FOR UPDATE",
-                    self._owner_id,
-                    self._run_id,
-                    _uuid(stage_intent_id.value),
-                )
-                state_json = json.dumps(state, ensure_ascii=False, sort_keys=True)
-                state_digest = _sha256(state_json)
-                if existing is not None and existing["state_digest"] != state_digest:
-                    return StageConflict(stage_intent_id=stage_intent_id)
-                if existing is None:
-                    await guard_payload(
-                        conn.execute(
-                            "INSERT INTO dlightrag_answer_run_stages ("
-                            " owner_id, run_id, stage_intent_id, stage_name,"
-                            " progress_version, state, state_digest)"
-                            " VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)",
-                            self._owner_id,
-                            self._run_id,
-                            _uuid(stage_intent_id.value),
-                            "final_generation",
-                            expected_progress_version,
-                            state_json,
-                            state_digest,
-                        ),
-                        surface="Run stage",
-                    )
-                terminal = await finish_fenced_run(
-                    conn,
-                    owner_id=self._owner_id,
-                    run_id=self._run_id,
-                    lease_owner=self._lease_owner,
-                    fencing_epoch=self._fencing_epoch,
-                    status="succeeded",
-                    stop_reason=None,
-                    result=result,
-                    error_kind=None,
-                    error_message=None,
-                    event_type="done",
-                    payload={"status": "succeeded", "result": result},
-                    withhold_on_cancel=True,
-                    cancel_requested=False,
-                )
-                if (
-                    not terminal.committed
-                    or terminal.status != "succeeded"
-                    or terminal.event_sequence is None
-                ):
-                    return StageLeaseLost()
-                await conn.execute(
-                    "UPDATE dlightrag_runs SET"
-                    " durable_progress_version = durable_progress_version + 1"
-                    " WHERE owner_id = $1 AND run_id = $2",
-                    self._owner_id,
-                    self._run_id,
-                )
-                return StageTerminalCommit(
-                    progress_version=expected_progress_version + 1,
-                    stage_intent_id=stage_intent_id,
-                    status="succeeded",
-                    terminal_event_sequence=terminal.event_sequence,
-                )
-
-    async def settle_stage(
-        self,
-        *,
-        expected_progress_version: int,
-        stage_intent_id: StageIntentId,
-        stage_name: str,
-        state: JsonValue,
-        evidence: Sequence[Any],
-    ) -> StageCommitResult:
-        async with self._connection() as conn:
-            try:
-                async with conn.transaction():
-                    locked = await lock_leased_run(
-                        conn, self._owner_id, self._run_id, self._lease_owner, self._fencing_epoch
-                    )
-                    if locked is None:
-                        return StageLeaseLost()
-                    progress = int(locked["durable_progress_version"])
-                    if progress != expected_progress_version:
-                        return StageProgressConflict(
-                            expected_progress_version=expected_progress_version,
-                            current_progress_version=progress,
-                        )
-                    existing = await conn.fetchrow(
-                        "SELECT state_digest FROM dlightrag_answer_run_stages"
-                        " WHERE owner_id = $1 AND run_id = $2 AND stage_intent_id = $3"
-                        " FOR UPDATE",
-                        self._owner_id,
-                        self._run_id,
-                        _uuid(stage_intent_id.value),
-                    )
-                    state_json = json.dumps(state, ensure_ascii=False, sort_keys=True)
-                    state_digest = _sha256(state_json)
-                    if existing is not None:
-                        if existing["state_digest"] != state_digest:
-                            return StageConflict(stage_intent_id=stage_intent_id)
-                        return StageCommit(
-                            progress_version=expected_progress_version,
-                            stage_intent_id=stage_intent_id,
-                            evidence_count=0,
-                        )
-                    await _write_evidence_identities(
-                        conn,
-                        owner_id=self._owner_id,
-                        run_id=self._run_id,
-                        writes=evidence,
-                    )
-                    await guard_payload(
-                        conn.execute(
-                            "INSERT INTO dlightrag_answer_run_stages ("
-                            " owner_id, run_id, stage_intent_id, stage_name,"
-                            " progress_version, state, state_digest)"
-                            " VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)",
-                            self._owner_id,
-                            self._run_id,
-                            _uuid(stage_intent_id.value),
-                            stage_name,
-                            expected_progress_version,
-                            state_json,
-                            state_digest,
-                        ),
-                        surface="Run stage",
-                    )
-                    await conn.execute(_ADVANCE_PROGRESS, self._owner_id, self._run_id)
-                    return StageCommit(
-                        progress_version=expected_progress_version + 1,
-                        stage_intent_id=stage_intent_id,
-                        evidence_count=len(evidence),
-                    )
-            except _EvidenceIdentityConflict:
-                return StageEvidenceConflict()
-
-
 def _sha256(text: str) -> str:
     import hashlib
 
@@ -1654,5 +1432,4 @@ def _decode_entry(row: Any, *, session_id: SessionId) -> SessionEntry:
 
 __all__ = [
     "PGAgentSessionRepository",
-    "PGProgressStore",
 ]

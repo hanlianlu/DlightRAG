@@ -12,7 +12,6 @@ from pydantic import BaseModel, ValidationError
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
 from dlightrag.engine.agent.skill_delivery import DeliveryLedger
 from dlightrag.engine.agent.skill_reads import (
     SkillRead,
@@ -45,6 +44,7 @@ from dlightrag.engine.agent.skills import (
 from dlightrag.engine.agent.tools.contracts import ToolResult
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
 from dlightrag.engine.ai.tokens import estimate_tokens
+from tests.support.host_sandbox import HostEnvironment
 from tests.support.skills import SEALED_ENGINE, SEALED_SKILL, sealed_skills_root
 from tests.support.tool_helpers import recording_tool_runtime, tool_runtime
 
@@ -1323,7 +1323,7 @@ async def test_write_to_copies_the_packaged_engine_byte_for_byte_without_its_tex
     tool = load_skill_tool(
         lambda: catalog,
         model_profile=_WIDE_PROFILE,
-        environment=LocalExecutionEnvironment(tmp_path),
+        environment=HostEnvironment(tmp_path),
         scheduler=AccessScheduler(),
     )
 
@@ -1369,7 +1369,7 @@ async def test_write_to_refuses_a_path_that_leaves_the_workspace(
     tool = load_skill_tool(
         lambda: catalog,
         model_profile=_WIDE_PROFILE,
-        environment=LocalExecutionEnvironment(workspace),
+        environment=HostEnvironment(workspace),
         scheduler=AccessScheduler(),
     )
 
@@ -1397,7 +1397,7 @@ async def test_a_write_to_replays_to_the_same_bytes_and_the_same_receipt(tmp_pat
     tool = load_skill_tool(
         lambda: catalog,
         model_profile=_WIDE_PROFILE,
-        environment=LocalExecutionEnvironment(tmp_path),
+        environment=HostEnvironment(tmp_path),
         scheduler=AccessScheduler(),
     )
     arguments = LoadSkillInput(name=_ENGINE[0], path=_ENGINE[1], write_to="tmp/replayed.py")
@@ -1429,7 +1429,7 @@ async def test_write_to_with_an_offset_is_refused_rather_than_silently_ignored(
     tool = load_skill_tool(
         lambda: catalog,
         model_profile=_NARROW_PROFILE,
-        environment=LocalExecutionEnvironment(workspace),
+        environment=HostEnvironment(workspace),
         scheduler=AccessScheduler(),
     )
 
@@ -1616,7 +1616,7 @@ async def test_a_write_to_copy_records_the_path_alone(tmp_path: Path) -> None:
     tool = load_skill_tool(
         lambda: catalog,
         model_profile=_WIDE_PROFILE,
-        environment=LocalExecutionEnvironment(tmp_path / "workspace"),
+        environment=HostEnvironment(tmp_path / "workspace"),
         scheduler=AccessScheduler(),
     )
 
@@ -1634,7 +1634,7 @@ async def test_a_write_to_copy_records_the_path_alone(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_a_call_that_fails_records_no_fact(tmp_path: Path) -> None:
     catalog = _paged_catalog(tmp_path / "owner", "A short document.\n")
-    workspace = LocalExecutionEnvironment(tmp_path / "workspace")
+    workspace = HostEnvironment(tmp_path / "workspace")
     windowed = load_skill_tool(lambda: catalog, model_profile=_NARROW_PROFILE)
     copying = load_skill_tool(
         lambda: catalog,
@@ -1693,7 +1693,7 @@ async def test_the_wired_bundle_pages_a_long_document_for_a_parent_and_a_child(
     owner_root = tmp_path / "owner"
     document = _paged_catalog(owner_root, _long_body(lines=800)).read("paged")
     bundle = SkillsBundle(owner_root=owner_root)
-    environment = LocalExecutionEnvironment(tmp_path / "workspace")
+    environment = HostEnvironment(tmp_path / "workspace")
     ceiling = CONTEXT_POLICY.tool_result_ceiling(_NARROW_PROFILE)
 
     for child in (False, True):
@@ -1773,7 +1773,7 @@ async def test_a_write_to_receipt_carries_the_tiers_lead_line(tmp_path: Path) ->
     catalog = SkillCatalog.discover(builtin_root=builtin_root)
     tool = load_skill_tool(
         lambda: catalog,
-        environment=LocalExecutionEnvironment(tmp_path),
+        environment=HostEnvironment(tmp_path),
         scheduler=AccessScheduler(),
     )
 

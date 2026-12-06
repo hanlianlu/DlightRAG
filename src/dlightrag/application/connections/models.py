@@ -3,23 +3,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
+from dlightrag.engine.agent.run.bindings import (
+    ResearchToolClaim,
+    RunConnectionBinding,
+)
 from dlightrag.engine.agent.tools.contracts import (
     ToolDeclaration,
     ToolResult,
     ToolRuntime,
 )
-from dlightrag.engine.answer.execution.connection_binding import (
-    ResearchToolClaim,
-    RunConnectionBinding,
-)
+from dlightrag.engine.credential_reseal import SealedStore
 
 from .policy import Authentication, ConnectionPolicy, GrantKind, StatedHeaders
+
+#: A Grant's envelope is sealed under this label, so it never opens as an Agent Account.
+GRANT_LABEL = "dlightrag-connection-v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +244,15 @@ class StoredConnection:
     envelope: str | None = field(default=None, repr=False)
 
 
+@dataclass(frozen=True, slots=True)
+class NeedsAuthorization:
+    """One enabled Connection whose latest observation was that its sign-in no longer works."""
+
+    owner_id: str
+    connection_id: str
+    label: str
+
+
 @dataclass(frozen=True)
 class RefreshClaim:
     connection: StoredConnection
@@ -341,6 +354,20 @@ class StoredGrant:
     key_id: str
     envelope: str = field(repr=False)
 
+    @property
+    def label(self) -> str:
+        return GRANT_LABEL
+
+    @property
+    def binding(self) -> tuple[str, str, str]:
+        """What its envelope is sealed to: its owner, its Connection, and this Grant."""
+        return (self.owner_id, self.connection_id, self.grant_id)
+
+    @property
+    def position(self) -> tuple[str, str, str]:
+        """Grants are kept in the order of their owner, Connection and id."""
+        return self.binding
+
 
 @dataclass(frozen=True)
 class GrantRefreshClaim:
@@ -348,7 +375,7 @@ class GrantRefreshClaim:
     worker_id: str
 
 
-class ConnectionsStore(Protocol):
+class ConnectionsStore(SealedStore[StoredGrant], Protocol):
     async def claim_grant_refresh(
         self,
         *,
@@ -363,11 +390,11 @@ class ConnectionsStore(Protocol):
         self, *, claim: GrantRefreshClaim, key_id: str, envelope: str
     ) -> bool: ...
     async def release_grant_refresh(self, *, claim: GrantRefreshClaim) -> None: ...
-    async def rotation_candidates(
-        self, *, key_ids: Sequence[str], limit: int
-    ) -> tuple[StoredGrant, ...]: ...
-    async def reencrypt_grant(self, *, grant: StoredGrant, key_id: str, envelope: str) -> bool: ...
     async def collect_garbage(self, *, limit: int) -> int: ...
+    async def needs_authorization(self) -> tuple[NeedsAuthorization, ...]:
+        """Every owner's enabled Connections whose status is ``needs-auth``: disabling one is its
+        owner's choice, so a disabled one is not waited on."""
+        ...
 
     async def wait_oauth_callback(self, *, worker_id: str, timeout: float) -> None: ...
     async def create_oauth_flow(

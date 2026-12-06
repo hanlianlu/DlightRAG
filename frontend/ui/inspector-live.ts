@@ -839,7 +839,7 @@ export class DlInspectorLive extends LightElement {
           ${msg('While you hold control, the agent’s page actions are refused.', {id: 'inspectorLive.notice'})}
         </p>
         <form class=${liveStyles.navigate} @submit=${this.#navigate}>
-          <input class=${liveStyles.url} type="url" inputmode="url" .value=${this.url}
+          <input class="dl-input ${liveStyles.url}" type="url" inputmode="url" .value=${this.url}
                  aria-label=${msg('Go to a URL', {id: 'inspectorLive.goToAria'})}
                  placeholder=${msg('https://…', {id: 'inspectorLive.urlPlaceholder'})}
                  @input=${(event: Event) => { this.url = (event.target as HTMLInputElement).value; }}>

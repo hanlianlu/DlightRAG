@@ -52,7 +52,7 @@ const observabilityBootstrap = v.pipe(
 
 const webBootstrap = v.pipe(
   v.object({
-    contract_version: v.literal(6),
+    contract_version: v.literal(7),
     workspaces: v.array(workspacePageItem),
     workspaces_next_cursor: v.optional(v.nullable(v.string())),
     primary_workspace: v.string(),
@@ -63,6 +63,9 @@ const webBootstrap = v.pipe(
     active_html_preview_enabled: v.boolean(),
     agent_effort: agentEffortBootstrap,
     answer_feedback_enabled: v.boolean(),
+    can_manage_models: v.boolean(),
+    push_enabled: v.optional(v.boolean(), false),
+    push_vapid_public_key: v.optional(v.nullable(v.string()), null),
     observability: v.optional(v.nullable(observabilityBootstrap)),
   }),
   v.transform((w) => ({
@@ -79,6 +82,12 @@ const webBootstrap = v.pipe(
     /** Whether the reader is offered the thumbs under an answer: the `answer_feedback` Runtime Policy as it
      *  resolves for them. A rating the server then refuses (403) turns it off for the rest of the page. */
     answerFeedbackEnabled: w.answer_feedback_enabled,
+    /** Whether the reader holds `models.manage`, so Settings offers them the Models page. It only decides what the page
+     *  shows: every route of that page checks the action itself. */
+    canManageModels: w.can_manage_models,
+    /** Whether the deployment offers Web Push and the VAPID public key used to subscribe. */
+    pushEnabled: w.push_enabled,
+    pushVapidPublicKey: w.push_vapid_public_key ?? null,
     /** Where the page sends RUM and session replay, present only where the operator configured both
      *  halves of that channel. Its absence is the off state, and the page starts no SDK. */
     observability: w.observability ?? null,

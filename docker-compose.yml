@@ -4,6 +4,10 @@
 #
 # Optional parser profile (the default uses host-native MinerU):
 #   docker compose --profile docling up -d  # bundled CPU Docling alternative
+#
+# The Agent's processes run in sandboxes the opensandbox service creates from this application's own
+# image (ADR 0122). The API key is DLIGHTRAG_ANSWER__AGENT__SANDBOX__API_KEY in .env, which both
+# the service and the application read: generate one with `openssl rand -hex 32`.
 
 x-global-skills-mount: &global-skills-mount
   type: bind
@@ -44,7 +48,7 @@ x-agent-browser-bindings: &agent-browser-bindings
 
 x-agent-browser: &agent-browser
   restart: unless-stopped
-  image: dlightrag-agent-browser:1.65.1
+  image: dlightrag-agent-browser:1.65.2
   build:
     context: agent-browser/browser
   init: true
@@ -111,6 +115,9 @@ x-app: &app
     - "host.docker.internal:host-gateway"
   volumes:
     - dlightrag_data:/app/dlightrag_storage
+    # The three volumes below are named in the sandbox's configuration too: each Run's sandbox
+    # mounts a subPath of them at the path the application sees, so their Docker names are
+    # explicit and hyphenated (a volume name the sandbox service accepts has no underscore).
     - dlightrag_agent_workspaces:/home/app/.dlightrag/agent_workspaces
     # Operator-provisioned global Skills; read-only for every user's Agent.
     - *global-skills-mount
@@ -126,6 +133,16 @@ x-app: &app
 # What every one of the three reads from its environment. Each service names itself and adds its own.
 x-app-environment: &app-environment
   <<: *agent-browser-bindings
+  # The Agent's sandboxes: the service, and where each Run's sandbox finds the application's trees.
+  # The operator-global Skills are a host directory, so the sandbox binds the Docker host's own path
+  # (the opensandbox service's allowed_host_paths names the same one).
+  DLIGHTRAG_ANSWER__AGENT__SANDBOX__URL: http://opensandbox:8090
+  DLIGHTRAG_ANSWER__AGENT__SANDBOX__STORAGE__BACKEND: volume
+  # The names of the volumes below, which follow the Compose project so a throwaway project never
+  # reaches the live one's data (the application reads them to mount them into a sandbox).
+  DLIGHTRAG_ANSWER__AGENT__SANDBOX__STORAGE__AGENTSPACES_VOLUME: ${COMPOSE_PROJECT_NAME}-agentspaces
+  DLIGHTRAG_ANSWER__AGENT__SANDBOX__STORAGE__OWNER_SKILLS_VOLUME: ${COMPOSE_PROJECT_NAME}-owner-skills
+  DLIGHTRAG_ANSWER__AGENT__SANDBOX__STORAGE__GLOBAL_SKILLS_HOST_PATH: ${COMPOSE_GLOBAL_SKILLS_DIR:-${HOME}/.dlightrag/skills}
   # Compose Service DNS; the native application default remains localhost.
   DLIGHTRAG_STORAGE__POSTGRES__HOST: postgres
   # Every port below is published to 127.0.0.1 only, so no-auth is acceptable for local dev. Set the
@@ -211,7 +228,7 @@ services:
 
   postgres:
     restart: unless-stopped
-    image: dlightrag-postgres:pg18
+    image: dlightrag-postgres:pg19
     build:
       context: postgres
     shm_size: ${COMPOSE_POSTGRES_SHM_SIZE:-8gb}
@@ -220,9 +237,9 @@ services:
     environment:
       POSTGRES_DB: ${DLIGHTRAG_STORAGE__POSTGRES__DATABASE:-dlightrag}
       POSTGRES_USER: ${DLIGHTRAG_STORAGE__POSTGRES__USER:-dlightrag}
-      POSTGRES_PASSWORD: ${DLIGHTRAG_STORAGE__POSTGRES__PASSWORD:-dlightrag}
+      POSTGRES_PASSWORD: ${DLIGHTRAG_STORAGE__POSTGRES__PASSWORD:?set DLIGHTRAG_STORAGE__POSTGRES__PASSWORD in .env (openssl rand -hex 32); an existing deployment sets the password its database was initialised with, dlightrag unless changed}
     volumes:
-      - pg18_data:/var/lib/postgresql
+      - postgres_data:/var/lib/postgresql
     command:
       - "postgres"
       # pg_textsearch and pg_jieba require preloading
@@ -311,12 +328,42 @@ services:
       timeout: 5s
       retries: 6
 
+  # The Agent's sandbox service (ADR 0122). It holds the Docker socket, so it is root on this host,
+  # which is the trust a Compose user already gives Docker. It creates one sandbox container per Run
+  # from the application's own image, on the default bridge, each with an egress sidecar that denies
+  # the non-public ranges, and it publishes each sandbox's execd on one host address, loopback unless
+  # OPENSANDBOX_PUBLISH_HOST says otherwise. No service waits for it: a Run whose first process
+  # cannot reach it defers as a dependency outage.
+  opensandbox:
+    restart: unless-stopped
+    image: opensandbox/server:release-1.3.0
+    ports:
+      - "127.0.0.1:8090:8090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    configs:
+      - source: opensandbox_config
+        target: /etc/opensandbox/config.toml
+    environment:
+      SANDBOX_CONFIG_PATH: /etc/opensandbox/config.toml
+      OPENSANDBOX_SERVER_API_KEY: ${DLIGHTRAG_ANSWER__AGENT__SANDBOX__API_KEY:?set DLIGHTRAG_ANSWER__AGENT__SANDBOX__API_KEY in .env (openssl rand -hex 32)}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3).close()"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
   docling:
     profiles: [docling]
-    # Pinned to a release, so the parser does not change under a running deployment; DlightRAG needs
-    # docling-serve 1.30.0 or later (docs/configuration.md). Bump it from
+    # Pinned to a release, so the parser does not change under a running deployment. Bump it from
     # https://github.com/docling-project/docling-serve/releases (the quay.io tags carry the same names).
-    image: ${DOCLING_SERVE_IMAGE:-quay.io/docling-project/docling-serve-cpu:v1.38.2}
+    image: ${DOCLING_SERVE_IMAGE:-quay.io/docling-project/docling-serve-cpu:v1.41.0}
     restart: unless-stopped
     ports:
       - "127.0.0.1:5001:5001"
@@ -342,6 +389,53 @@ services:
 configs:
   dlightrag_config:
     file: ./config.yaml
+  # The sandbox service's configuration, inline so that the one host path it must allow, the
+  # operator-global Skills, is the one the application is told (Compose interpolates it here).
+  opensandbox_config:
+    content: |
+      [server]
+      host = "0.0.0.0"
+      port = 8090
+      # The most a sandbox's TTL may be; answer.agent.sandbox.ttl_seconds must not exceed it.
+      max_sandbox_timeout_seconds = 3600
+
+      [proxy]
+      # This service runs on the Compose network and the sandboxes on the default bridge.
+      resolve_internal = false
+
+      [log]
+      level = "INFO"
+
+      [runtime]
+      type = "docker"
+      execd_image = "opensandbox/execd:release-1.3.0"
+
+      [storage]
+      # Host paths a sandbox may bind: the operator-global Skills, read-only to every Agent.
+      allowed_host_paths = ["${COMPOSE_GLOBAL_SKILLS_DIR:-${HOME}/.dlightrag/skills}"]
+
+      [docker]
+      network_mode = "bridge"
+      host_ip = "host.docker.internal"
+      # Bind each sandbox's published execd to one host address; the default (all interfaces)
+      # would publish it to the LAN. Loopback is right on Docker Desktop and wrong on a Linux
+      # host, where this service reaches it through host-gateway, which loopback does not answer
+      # (OPENSANDBOX_PUBLISH_HOST, .env.example).
+      publish_host = "${OPENSANDBOX_PUBLISH_HOST:-127.0.0.1}"
+      port_range_min = 40000
+      port_range_max = 60000
+      drop_capabilities = ["AUDIT_WRITE", "MKNOD", "NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"]
+      no_new_privileges = true
+      pids_limit = 4096
+
+      [egress]
+      # dns+nft enforces IP and CIDR rules; the default dns mode enforces domains only.
+      image = "opensandbox/egress:release-1.3.0"
+      mode = "dns+nft"
+      readiness_timeout_seconds = 30.0
+
+      [ingress]
+      mode = "direct"
 
 networks:
   # >>> agent-browser-pool:networks
@@ -355,6 +449,13 @@ networks:
 
 volumes:
   dlightrag_data:
+  # The three volumes a sandbox mounts have explicit names, because the sandbox service accepts no
+  # underscore in a volume name: the project name and a hyphen, so a project name with an underscore
+  # fails the application's volume-name check at start. They follow the project, so a throwaway
+  # project (docs/operations.md, Backup) never reaches the live one's data. Their keys stay, so the
+  # reset and backup scripts that resolve a volume by key follow the rename.
   dlightrag_agent_workspaces:
+    name: ${COMPOSE_PROJECT_NAME}-agentspaces
   dlightrag_owner_skills:
-  pg18_data:
+    name: ${COMPOSE_PROJECT_NAME}-owner-skills
+  postgres_data:

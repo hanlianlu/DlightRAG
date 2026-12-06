@@ -6,8 +6,15 @@ import io
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, create_autospec
 
+import pytest
 from PIL import Image
 
+from dlightrag.engine.ai.bindings import (
+    ConnectionRevokedError,
+    EmbeddingSpaceChangedError,
+    ModelCredentialsUnreadableError,
+    UnpinnedModelCallError,
+)
 from dlightrag.engine.ai.embedding import MultimodalEmbedder
 from dlightrag.engine.ai.fingerprints import ModelEndpointFingerprint
 from dlightrag.engine.rag.retrieval.visual import (
@@ -102,6 +109,27 @@ async def test_visual_leg_degrades_to_empty_when_embedding_fails() -> None:
     retriever = DirectVisualRetriever(embedder=embedder, stores=stores, top_k=5)
 
     assert await retriever.search([_image_block()]) == []
+    stores.chunks_vdb.query.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        ConnectionRevokedError("revoked"),
+        EmbeddingSpaceChangedError("another space"),
+        ModelCredentialsUnreadableError("providers", "the ring cannot open the keys"),
+        UnpinnedModelCallError(),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+async def test_visual_leg_does_not_degrade_a_refused_model_call(refusal: Exception) -> None:
+    """Only a provider that is trouble leaves the leg empty; a refused call surfaces."""
+    stores = _stores([])
+    retriever = DirectVisualRetriever(embedder=_embedder(error=refusal), stores=stores, top_k=5)
+
+    with pytest.raises(type(refusal)):
+        await retriever.search([_image_block()])
+
     stores.chunks_vdb.query.assert_not_awaited()
 
 

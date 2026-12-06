@@ -56,7 +56,7 @@ async def test_a_run_is_pinned_to_the_ceiling_its_caller_has_and_keeps_what_they
     policies, _ = await _policies(**{AGENT_EFFORT_CEILING: _LOW_FOR_THE_INTERN})
     store = _Store()
 
-    await _service(store=store, policies=policies).create(
+    await _service(store=store, policies=policies).runs.create(
         request=_request(mode="research", effort="max"), owner_id=_OWNER, caller=caller
     )
 
@@ -71,11 +71,11 @@ async def test_the_ceiling_is_no_part_of_what_a_caller_asked() -> None:
     store = _Store()
     service = _service(store=store, policies=policies)
 
-    await service.create(
+    await service.runs.create(
         request=_request(effort="high"), owner_id=_OWNER, caller=_LEAD, idempotency_key="k"
     )
     await policies.write(AGENT_EFFORT_CEILING, {"default": "low"}, "admin")
-    await service.create(
+    await service.runs.create(
         request=_request(effort="high"), owner_id=_OWNER, caller=_LEAD, idempotency_key="k"
     )
 
@@ -96,7 +96,7 @@ async def test_the_active_run_limit_is_a_condition_of_the_acceptance_and_is_not_
     service = _service(store=store, policies=policies)
 
     for caller in (_INTERN, _LEAD):
-        await service.create(request=_request(), owner_id=_OWNER, caller=caller)
+        await service.runs.create(request=_request(), owner_id=_OWNER, caller=caller)
 
     limited, unlimited = store.created
     assert (limited["envelope"].active_run_limit, unlimited["envelope"].active_run_limit) == (
@@ -110,7 +110,7 @@ async def test_the_active_run_limit_is_a_condition_of_the_acceptance_and_is_not_
 async def test_an_unlimited_deployment_asks_the_store_for_no_limit() -> None:
     store = _Store()
 
-    await _service(store=store).create(request=_request(), owner_id=_OWNER, caller=ANONYMOUS)
+    await _service(store=store).runs.create(request=_request(), owner_id=_OWNER, caller=ANONYMOUS)
 
     assert store.created[0]["envelope"].active_run_limit is None
 
@@ -135,7 +135,7 @@ async def test_a_replay_is_answered_without_reading_a_policy() -> None:
     store = _Store(replay=accepted)
     service = _service(store=store, policies=RuntimePolicies(store=policy_store))
 
-    creation = await service.create(
+    creation = await service.runs.create(
         request=_request(), owner_id=_OWNER, caller=_INTERN, idempotency_key="k"
     )
 
@@ -156,7 +156,7 @@ async def test_a_submission_is_refused_while_a_policy_cannot_be_read(key: str) -
     service = _service(store=store, policies=RuntimePolicies(store=policy_store))
 
     with pytest.raises(PolicyUnreadableError) as refused:
-        await service.create(request=_request(), owner_id=_OWNER, caller=_LEAD)
+        await service.runs.create(request=_request(), owner_id=_OWNER, caller=_LEAD)
 
     assert key in str(refused.value)
     assert "everything" not in str(refused.value), "a document is named by where it is wrong only"
@@ -188,7 +188,7 @@ async def test_a_continuation_is_accepted_under_the_policies_of_whoever_continue
     service = _service(store=store, policies=policies)
 
     for caller in (_INTERN, _LEAD):
-        await getattr(service, continuation)(
+        await getattr(service.runs, continuation)(
             owner_id=_OWNER,
             caller=caller,
             run_id="run-1",

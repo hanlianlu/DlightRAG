@@ -15,15 +15,18 @@ from typing import Never, cast
 from dlightrag.engine.ai.capacity import ModelProfile
 from dlightrag.engine.ai.fingerprints import (
     ModelEndpointFingerprint,
+    model_endpoint_fingerprint,
     normalized_endpoint_fingerprint,
 )
 from dlightrag.engine.ai.reasoning import (
     REASONING_LEVELS,
+    ReasoningConfigurationError,
     ReasoningLevels,
     ReasoningProfile,
     best_effort_reasoning_profile,
+    resolve_reasoning,
 )
-from dlightrag.engine.ai.settings import reject_url_credentials
+from dlightrag.engine.ai.settings import ModelSettings, reject_url_credentials
 
 _logger = logging.getLogger(__name__)
 
@@ -84,7 +87,6 @@ class CatalogueSnapshot:
     revision: str
     entries: tuple[CatalogueEntry, ...]
     profiles: Mapping[ModelEndpointFingerprint, ModelProfile]
-    startup_fingerprints: frozenset[ModelEndpointFingerprint]
     overlay_fingerprints: frozenset[ModelEndpointFingerprint]
 
     def resolve(self, fingerprint: ModelEndpointFingerprint) -> ModelProfile | None:
@@ -121,7 +123,7 @@ def _unique_entries(
 
 
 class ModelCatalogue:
-    """Own the process's built-in, startup, and runtime catalogue snapshot."""
+    """Own the process's built-in and runtime catalogue snapshot."""
 
     def __init__(
         self,
@@ -131,7 +133,6 @@ class ModelCatalogue:
     ) -> None:
         self._builtin_revision = builtin_revision
         self._builtin_entries = tuple(builtin_entries)
-        self._startup: tuple[CatalogueEntry, ...] = ()
         self._overlay: tuple[CatalogueEntry, ...] = ()
         self._snapshot = self._merge(())
         if self._snapshot.revision != builtin_revision:
@@ -150,27 +151,11 @@ class ModelCatalogue:
         return self._snapshot
 
     @property
-    def startup(self) -> tuple[CatalogueEntry, ...]:
-        return self._startup
-
-    @property
     def overlay(self) -> tuple[CatalogueEntry, ...]:
         return self._overlay
 
     def preview(self, overlay: Sequence[CatalogueEntry]) -> CatalogueSnapshot:
         return self._merge(tuple(overlay))
-
-    def replace_startup(self, startup: Sequence[CatalogueEntry]) -> CatalogueSnapshot:
-        candidate = tuple(startup)
-        previous = self._startup
-        self._startup = candidate
-        try:
-            snapshot = self._merge(self._overlay)
-        except Exception:
-            self._startup = previous
-            raise
-        self._snapshot = snapshot
-        return snapshot
 
     def replace_overlay(self, overlay: Sequence[CatalogueEntry]) -> CatalogueSnapshot:
         candidate = tuple(overlay)
@@ -181,27 +166,13 @@ class ModelCatalogue:
         return snapshot
 
     def _merge(self, overlay: tuple[CatalogueEntry, ...]) -> CatalogueSnapshot:
-        startup = _unique_entries(self._startup, source="startup model catalogue")
         overrides = _unique_entries(overlay, source="runtime model catalogue overlay")
 
         effective: list[CatalogueEntry] = []
         baseline_fingerprints: set[ModelEndpointFingerprint] = set()
         for builtin in self._builtin_entries:
             baseline_fingerprints.add(builtin.fingerprint)
-            configured = startup.get(builtin.fingerprint, builtin)
-            effective.append(overrides.get(builtin.fingerprint, configured))
-
-        custom_startup = sorted(
-            (
-                entry
-                for fingerprint, entry in startup.items()
-                if fingerprint not in baseline_fingerprints
-            ),
-            key=_entry_order,
-        )
-        for entry in custom_startup:
-            baseline_fingerprints.add(entry.fingerprint)
-            effective.append(overrides.get(entry.fingerprint, entry))
+            effective.append(overrides.get(builtin.fingerprint, builtin))
 
         custom_overlay = sorted(
             (
@@ -217,13 +188,12 @@ class ModelCatalogue:
         effective_revision = _model_catalog_revision(cast(list[object], models))
         revision = (
             effective_revision
-            if not startup and not overlay
+            if not overlay
             else _model_catalog_revision(
                 cast(
                     list[object],
                     [
                         {"effective_revision": effective_revision},
-                        {"startup_revision": catalogue_overlay_revision(self._startup)},
                         {"overlay_revision": catalogue_overlay_revision(overlay)},
                     ],
                 )
@@ -233,7 +203,6 @@ class ModelCatalogue:
             revision=revision,
             entries=tuple(effective),
             profiles=profiles,
-            startup_fingerprints=frozenset(startup),
             overlay_fingerprints=frozenset(overrides),
         )
 
@@ -566,10 +535,6 @@ def fallback_model_profile(fingerprint: ModelEndpointFingerprint) -> ModelProfil
     )
 
 
-def current_model_catalog_revision() -> str:
-    return MODEL_CATALOGUE.revision
-
-
 def resolve_model_profile(fingerprint: ModelEndpointFingerprint) -> ModelProfile:
     """Resolve runtime overlay, built-in catalogue, then permissive fallback."""
     profile = MODEL_CATALOGUE.snapshot.resolve(fingerprint)
@@ -584,6 +549,33 @@ def resolve_model_profile(fingerprint: ModelEndpointFingerprint) -> ModelProfile
     return fallback_model_profile(fingerprint)
 
 
+def model_profile_for(settings: ModelSettings) -> ModelProfile:
+    """The capacity profile the catalogue holds for one chat use, with its configured reasoning
+    checked against it."""
+    profile = resolve_model_profile(
+        model_endpoint_fingerprint(settings.provider, settings.model, settings.base_url)
+    )
+    resolve_reasoning(profile.reasoning, settings.reasoning)
+    resolve_reasoning(profile.reasoning, settings.effective_agentic_reasoning)
+    return profile
+
+
+def reasoning_problem(snapshot: CatalogueSnapshot, settings: ModelSettings) -> str | None:
+    """Why this catalogue cannot serve the reasoning levels these settings ask for, if it cannot.
+
+    The one rule by which a catalogue and the models configured against it are held together,
+    whichever of them is being published.
+    """
+    fingerprint = model_endpoint_fingerprint(settings.provider, settings.model, settings.base_url)
+    profile = snapshot.resolve(fingerprint) or fallback_model_profile(fingerprint)
+    try:
+        resolve_reasoning(profile.reasoning, settings.reasoning)
+        resolve_reasoning(profile.reasoning, settings.effective_agentic_reasoning)
+    except ReasoningConfigurationError as exc:
+        return str(exc)
+    return None
+
+
 __all__ = [
     "CatalogueEntry",
     "CatalogueSnapshot",
@@ -593,10 +585,11 @@ __all__ = [
     "ModelCatalogue",
     "catalogue_overlay_data",
     "catalogue_overlay_revision",
-    "current_model_catalog_revision",
     "fallback_model_profile",
     "model_profile_data",
+    "model_profile_for",
     "parse_catalogue_entry",
+    "reasoning_problem",
     "parse_catalogue_overlay",
     "resolve_model_profile",
 ]

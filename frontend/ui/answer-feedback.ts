@@ -493,7 +493,7 @@ export class DlAnswerFeedback extends LightElement {
           `)}
         </div>
         <div class=${styles.noteField}>
-          <textarea class=${styles.note} rows="2" maxlength=${FEEDBACK_NOTE_LIMIT}
+          <textarea class="dl-input ${styles.note}" rows="2" maxlength=${FEEDBACK_NOTE_LIMIT}
                     aria-label=${label} placeholder=${label}
                     .value=${live(this.#note)} @input=${this.#typed}
                     @keydown=${this.#noteKeydown} @beforeinput=${this.#noteBeforeInput}

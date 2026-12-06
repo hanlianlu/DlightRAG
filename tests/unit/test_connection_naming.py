@@ -9,7 +9,7 @@ import pytest
 
 from dlightrag.application.connections.models import ConnectionsError, RemoteTool
 from dlightrag.application.connections.naming import MAX_TOOL_NAME, name_catalogue
-from dlightrag.engine.answer.execution.connection_binding import is_connection_tool
+from dlightrag.engine.agent.run.bindings import is_connection_tool
 
 #: Letters, digits, and `_`, starting with a letter, at most 64 characters: the subset the
 #: OpenAI-compatible, Response, Anthropic, and Gemini tool-name rules all accept.

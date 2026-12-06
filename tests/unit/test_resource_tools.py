@@ -8,10 +8,21 @@ from dataclasses import replace
 import pytest
 from pydantic import ValidationError
 
+from dlightrag.agent_modules.resources.tools import make_resource_reader, make_resource_viewer
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
+from dlightrag.engine.agent.run.agent_browser.contracts import (
+    browser_failure,
+)
+from dlightrag.engine.agent.run.resource_settlement import attached_resource_update
+from dlightrag.engine.agent.run.resources.models import (
+    ResourceConversionRefusedError,
+    ResourceInput,
+    ResourceRegistryError,
+)
+from dlightrag.engine.agent.run.resources.registry import HostedExtract, ResourceRegistry
+from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
 from dlightrag.engine.agent.tool_content import (
     decode_tool_content,
     encode_tool_content,
@@ -33,21 +44,14 @@ from dlightrag.engine.agent.tools.files import (
 )
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY
 from dlightrag.engine.ai.tokens import estimate_tokens
-from dlightrag.engine.answer.agent_browser.contracts import (
-    browser_failure,
-)
-from dlightrag.engine.answer.resource_settlement import attached_resource_update
-from dlightrag.engine.answer.resources.converters import ResourceConversionError
-from dlightrag.engine.answer.resources.models import ResourceInput, ResourceRegistryError
-from dlightrag.engine.answer.resources.registry import HostedExtract, ResourceRegistry
-from dlightrag.engine.answer.resources.snapshots import ConversionSnapshot
-from dlightrag.engine.answer.tools.resources import make_resource_reader, make_resource_viewer
-from dlightrag.engine.answer.web_sources.contracts import (
+from dlightrag.engine.documents.converters import DocumentConversionError
+from dlightrag.engine.public_http import PublicHttpFetch
+from dlightrag.engine.web_sources.contracts import (
     WebExtractResult,
 )
-from dlightrag.engine.public_http import PublicHttpFetch
 from tests.support.agent_browser import RecordingRenderer
 from tests.support.dns import public_dns
+from tests.support.host_sandbox import HostEnvironment
 from tests.support.resources import (
     call,
     docx_images,
@@ -143,7 +147,7 @@ async def test_workspace_read_image_is_text_and_view_rejects_escape_and_document
     (tmp_path / "a.png").write_bytes(png())
     (tmp_path / "doc.pdf").write_bytes(pdf_bytes())
     async with ResourceRegistry() as registry:
-        environment = LocalExecutionEnvironment(tmp_path)
+        environment = HostEnvironment(tmp_path)
         _, view = tools(registry, environment=environment)
         read = read_tool(environment, AccessScheduler())
         assert not tool_content_attachments((await call(read, path="a.png")).parts)
@@ -154,9 +158,9 @@ async def test_workspace_read_image_is_text_and_view_rejects_escape_and_document
 
 async def test_pdf_view_bypasses_failed_text_extraction(monkeypatch):
     async def fail(*args, **kwargs):
-        raise ResourceConversionError("ordinary parser failure")
+        raise DocumentConversionError("ordinary parser failure")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", fail)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", fail)
     async with ResourceRegistry() as registry:
         resource = registry.register(ResourceInput(filename="paper.pdf", content=pdf_bytes()))
         read, view = tools(registry)
@@ -225,7 +229,7 @@ async def test_duplicate_occurrences_membership_inventory_and_snapshot_reuse(mon
     async def forbidden(*args, **kwargs):
         raise AssertionError("adopted snapshots never reparse")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", forbidden)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
     async with ResourceRegistry(resource_secret=b"r", cursor_secret=b"c") as registry:
         assert registry.register(ResourceInput(filename="a.docx", content=data)) == resource
         registry.adopt_conversion_snapshot(snapshot)
@@ -248,7 +252,7 @@ async def test_extensionless_url_image_is_classified_after_acquisition_and_reuse
         calls.append(url)
         return SimpleNamespace(content=png(), media_type="image/png", final_url=url)
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", fetch)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.fetch_public_http", fetch)
     async with ResourceRegistry() as registry:
         read, view = tools(registry)
         result = await call(view, url="https://example.com/asset")
@@ -288,9 +292,7 @@ async def test_conversion_cancellation_does_not_overlap_native_work_or_cleanup(m
     second = asyncio.create_task(registry.read(resource, max_window_tokens=1000))
     await asyncio.sleep(0)
     release.set()
-    from dlightrag.engine.answer.resources.converters import ConversionLimitError
-
-    with pytest.raises(ConversionLimitError):
+    with pytest.raises(ResourceConversionRefusedError):
         await second
     assert len(calls) == 1
     await registry.aclose()
@@ -320,7 +322,9 @@ class _ScanRun:
             fetches.append(url)
             return PublicHttpFetch(content, url, "text/html", 200)
 
-        monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", fetch)
+        monkeypatch.setattr(
+            "dlightrag.engine.agent.run.resources.registry.fetch_public_http", fetch
+        )
         monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
 
     async def persist(self, fetched, _owner) -> None:
@@ -562,7 +566,7 @@ async def test_viewing_an_image_of_a_rendering_fetches_nothing(monkeypatch) -> N
         fetches.append(url)
         raise AssertionError("the image is in the rendering the Run holds")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", fetch)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.fetch_public_http", fetch)
     image = base64.b64encode(png()).decode()
     page = f"<html><body><p>Chart</p><img alt='chart' src='data:image/png;base64,{image}'></body></html>"
     async with ResourceRegistry(page_renderer=RecordingRenderer({_APP: page})) as registry:

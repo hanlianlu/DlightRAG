@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -21,35 +22,31 @@ from dlightrag.adapters.postgres.answer.agent_accounts import (
 )
 from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
+from dlightrag.agent_modules.agent_browser.module import BrowserModule
 from dlightrag.application.agent_accounts import AgentAccounts
-from dlightrag.application.answer_runs.service import AnswerRequest, AnswerService
+from dlightrag.application.answer.execution.input import AnswerRunInput
+from dlightrag.application.answer.service import Answers, build_answers
+from dlightrag.application.answer.service.contracts import AnswerRequest
 from dlightrag.application.policies.service import (
     RuntimePolicies,
 )
-from dlightrag.engine.agent.session.plan import AgentToolPlan
-from dlightrag.engine.ai.settings import ModelSettings
-from dlightrag.engine.answer.agent_browser.accounts import (
+from dlightrag.engine.agent.run.agent_browser.accounts import (
     MAY_REGISTER_PIN,
-    AgentAccountsBinding,
 )
-from dlightrag.engine.answer.agent_browser.contracts import (
-    AgentBrowserBinding,
-)
-from dlightrag.engine.answer.execution.input import AnswerRunInput
-from dlightrag.engine.credential_cipher import CredentialCipher
+from dlightrag.engine.agent.session.plan import AgentToolPlan
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime
 from tests.integration.test_answer_run_api_pg import (
     _Capabilities,
     _CapabilityView,
-    _fingerprint,
     _Resources,
     _Retrieval,
     _StoreScheduler,
 )
-from tests.support.agent_browser import FakeProvider, browser_settings
 from tests.support.callers import ANONYMOUS as _ANON
+from tests.support.model_connections import static_source
+from tests.support.modules import registry_of, replacing
 from tests.support.pg import skip_without_postgres
-from tests.unit.test_answer_executor import _executor
+from tests.support.tool_shapes import ToolShape
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -66,11 +63,11 @@ class Deployment:
 
     runs: PGRunStore
     accounts: AgentAccounts
-    service: AnswerService
+    service: Answers
 
     async def accept(self, owner: str) -> dict[str, Any]:
         """Accept a Research Run for ``owner`` and read back what was stored for it."""
-        created = await self.service.create(
+        created = await self.service.runs.create(
             request=AnswerRequest(query="Find it", workspaces=("default",), mode="research"),
             owner_id=owner,
             caller=_ANON,
@@ -93,38 +90,28 @@ def actions(plan: AgentToolPlan) -> set[str]:
 async def deployment(allowed: bool) -> AsyncIterator[Deployment]:
     async with isolated_run_runtime("registration_pin") as (runs, pool):
         accounts_store = PGAgentAccountStore(pool=pool)
-        binding = AgentAccountsBinding(
-            accounts_store, CredentialCipher(None), registration_allowed=allowed
-        )
         accounts = AgentAccounts(
             directory=accounts_store,
             settings_store=PGAgentAccountSettingsStore(pool=pool),
             available=True,
             registration_allowed=allowed,
         )
-        # Acceptance plans with what this deployment's executor composes, as production wires it.
-        executor = _executor(
-            execution_environment="disabled",
-            browser=AgentBrowserBinding(FakeProvider(), browser_settings(), binding),
+        # Acceptance plans with what this deployment holds Runs with, as production wires it.
+        modules = replacing(
+            registry_of(ToolShape(browser="plain"), Path()),
+            BrowserModule(available=True, mailbox=False, may_register=accounts.may_register),
         )
-        service = AnswerService(
+        service = build_answers(
             store=runs,
             blob_store=PGRunBlobStore(pool=pool),
             coordinator=cast(Any, _StoreScheduler(runs)),
             retrieval=cast(Any, _Retrieval()),
             capabilities=cast(Any, _Capabilities()),
             capability_view=cast(Any, _CapabilityView()),
-            models=cast(
-                Any,
-                SimpleNamespace(
-                    query_image_describer=lambda: None,
-                    model_settings=lambda role: ModelSettings(model="test"),
-                ),
-            ),
+            models=cast(Any, SimpleNamespace(query_image_describer=lambda _bindings: None)),
             resources=cast(Any, _Resources()),
-            model_invocation_fingerprint_for_role=_fingerprint,
-            research_tool_declarations=executor.research_tool_declarations,
-            agent_may_register=accounts.may_register,
+            bindings=static_source(),
+            modules=modules,
             policies=RuntimePolicies(store=runs),
             child_roster_cursor_secret=b"registration-pin-child-roster-test",
             protected_skill_documents=lambda: frozenset(),

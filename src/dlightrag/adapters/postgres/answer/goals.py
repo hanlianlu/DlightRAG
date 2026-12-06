@@ -16,8 +16,9 @@ from typing import Any
 
 from dlightrag.adapters.postgres.core._migrations import ForeignKeyRequirement, TableRequirement
 from dlightrag.adapters.postgres.core._operations import ConnectionPool, PostgresOperationRunner
-from dlightrag.engine.answer.goal import Goal, GoalPhase
-from dlightrag.engine.answer.goal_service import ActiveGoal
+from dlightrag.agent_modules.goals.goal import Goal, GoalPhase
+from dlightrag.agent_modules.goals.goal_service import ActiveGoal
+from dlightrag.application.answer.continuation.goal_notices import BlockedGoal
 
 ANSWER_GOALS_DDL = (
     """
@@ -125,6 +126,15 @@ WHERE goal.phase = 'active'
 ORDER BY goal.owner_id, goal.session_id
 """
 
+#: Every goal the database records as blocked, for the Notices a writer reconciles at its start.
+_LIST_BLOCKED_GOALS = """
+SELECT owner_id, session_id, goal_id, revision, objective, phase, max_rounds, rounds_started,
+       blocked_reason
+FROM dlightrag_answer_goals
+WHERE phase = 'blocked'
+ORDER BY owner_id, session_id
+"""
+
 _INSERT_GOAL = """
 INSERT INTO dlightrag_answer_goals (
     owner_id, session_id, goal_id, revision, objective, phase, max_rounds,
@@ -215,6 +225,21 @@ class PGAnswerGoalStore(PostgresOperationRunner):
                     ),
                 )
                 for row in rows
+            )
+
+        return await self._run(operation)
+
+    async def list_blocked(self) -> tuple[BlockedGoal, ...]:
+        """Every owner's blocked goals."""
+
+        async def operation(conn: Any) -> tuple[BlockedGoal, ...]:
+            return tuple(
+                BlockedGoal(
+                    owner_id=str(row["owner_id"]),
+                    session_id=str(row["session_id"]),
+                    goal=_goal_from_row(row),
+                )
+                for row in await conn.fetch(_LIST_BLOCKED_GOALS)
             )
 
         return await self._run(operation)

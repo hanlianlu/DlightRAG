@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Protocol, TypeVar
 
 from dlightrag.adapters.postgres.core._errors import guard_payload
-from dlightrag.adapters.postgres.core._notifications import PGNotificationHub
+from dlightrag.adapters.postgres.core._notifications import ChannelWatcher, PGNotificationHub
 from dlightrag.adapters.postgres.core._pool import pg_pool
 
 T = TypeVar("T")
@@ -28,6 +28,7 @@ class PostgresOperationRunner:
     ) -> None:
         self._operation_pool = pool
         self._notifications = notifications
+        self._listener: ChannelWatcher | None = None
 
     def _notification_hub(self) -> PGNotificationHub:
         """The hub this runner's subscribers listen through.
@@ -40,6 +41,21 @@ class PostgresOperationRunner:
         if self._operation_pool is not None:
             raise RuntimeError("an injected pool needs an injected notification hub")
         return pg_pool.notifications
+
+    async def _listen(
+        self, channel: str, on_wake: Callable[[], Awaitable[None]], *, name: str
+    ) -> None:
+        """Run ``on_wake`` after every wake on ``channel``, and whenever the hub resynchronizes."""
+        if self._listener is not None:
+            return
+        listener = ChannelWatcher(self._notification_hub, channel, on_wake, name=name)
+        await listener.start()
+        self._listener = listener
+
+    async def _stop_listening(self) -> None:
+        listener, self._listener = self._listener, None
+        if listener is not None:
+            await listener.aclose()
 
     async def _run(self, operation: Callable[[Any], Awaitable[T]]) -> T:
         if self._operation_pool is None:

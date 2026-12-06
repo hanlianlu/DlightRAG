@@ -16,7 +16,7 @@ from lightrag.constants import PARSED_DIR_NAME
 
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.settings.projections import rag_settings
-from dlightrag.engine.ai.scheduler import ModelScheduler
+from dlightrag.engine.ai.settings import EmbeddingSettings, ModelSettings
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY, NoopTelemetry, Telemetry
 from dlightrag.engine.rag.corpus.ingestion.document_embedding import (
     build_document_embedder,
@@ -31,11 +31,17 @@ from dlightrag.engine.rag.corpus.ingestion.paths import (
     retained_remote_source_path,
 )
 from dlightrag.engine.rag.corpus.sources.base import AsyncDataSource, SourceDocument
-from dlightrag.engine.rag.retrieval.rerank_breaker import RerankBreaker
+from dlightrag.engine.rag.retrieval.rerank import Reranker
 from dlightrag.engine.rag.workspace.pool import WorkspacePool, WorkspaceUnavailableError
 from dlightrag.engine.rag.workspace.workspace_rag import RemoteIngestWindowProgress, WorkspaceRag
 from dlightrag.engine.rag.workspace.workspaces import normalize_workspace
 from tests.support.config_helpers import mutate_config
+from tests.support.model_connections import (
+    StaticBindings,
+    StaticBindingsSource,
+    lightrag_models,
+    static_source,
+)
 from tests.unit.conftest import OtlpExport
 
 
@@ -53,10 +59,14 @@ def _service(
             Any,
             backend if backend is not None else _backend(workspace_id, read_only=config.is_reader),
         ),
-        scheduler=ModelScheduler(max_concurrency=1),
+        models=lightrag_models(),
         telemetry=telemetry or NoopTelemetry(),
-        rerank_breaker=RerankBreaker(),
     )
+
+
+def _reranker(func: Any, *, consumes_images: bool = True) -> Reranker:
+    """The reranker a retrieval call hands the workspace, as the Retrieval service resolves it."""
+    return Reranker(func=func, consumes_images=consumes_images, strategy="test", model="test")
 
 
 def _set_failed_docs(service: WorkspaceRag, docs: list[dict[str, Any]]) -> None:
@@ -584,14 +594,27 @@ class _CoordinationContext:
         return None
 
 
-class _FakeChatModels:
-    @classmethod
-    async def acreate(cls, *_args: object, **_kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(
-            default_func=object(),
-            role_configs=None,
-            aclose=AsyncMock(),
-        )
+class _Embedder:
+    """The embedder a workspace is built from, as the model provider answers for it."""
+
+    supports_images = False
+    model = "embed-model"
+    dim = 1024
+    input_modality = "text"
+    supports_asymmetric = False
+    fingerprint = SimpleNamespace(provider="voyage", model="embed-model", endpoint_fingerprint=None)
+
+    def __init__(self, events: list[str] | None = None) -> None:
+        self.events = events
+
+    async def aclose(self) -> None:
+        if self.events is not None:
+            self.events.append("embedder closed")
+
+
+def _build_with(service: WorkspaceRag, embedder: Any) -> None:
+    """Let ``service`` be built from ``embedder`` instead of a provider's."""
+    service._models.embeddings.new = lambda _settings: embedder  # type: ignore[method-assign]
 
 
 # ---------------------------------------------------------------------------
@@ -623,13 +646,14 @@ class TestWorkspaceRagAingest:
         backend.maintenance = maintenance
         service = _service(test_config, backend=backend)
         service._initialized = True
+        service._embedding_space = ("embed-model", 8)
 
         assert await service.aregister_workspace(created_by="owner-1") is True
 
         maintenance.create_workspace_record.assert_awaited_once_with(
             workspace="test_fallback_ws",
             display_name="test_fallback_ws",
-            embedding_model=test_config.models.embedding.model,
+            embedding_model="embed-model",
             created_by="owner-1",
         )
 
@@ -659,9 +683,8 @@ class TestWorkspaceRagAingest:
                         read_only=test_config.is_reader,
                     ),
                 ),
-                scheduler=ModelScheduler(max_concurrency=1),
+                models=lightrag_models(),
                 telemetry=NoopTelemetry(),
-                rerank_breaker=RerankBreaker(),
             )
 
         close.assert_awaited_once()
@@ -763,28 +786,38 @@ class TestWorkspaceRagClose:
     ) -> None:
         service = _service(test_config)
         service._initialized = True
-        service._rerank_func = AsyncMock()
-        multimodal_embedder = AsyncMock()
-        chat_models = AsyncMock()
-        service._multimodal_embedder = multimodal_embedder
-        service._chat_models = chat_models
         service._lightrag = MagicMock()
         service._lightrag.finalize_storages = AsyncMock()
 
-        async def cancel_current_task() -> None:
+        async def cancel_current_task(_lightrag: object) -> None:
             task = asyncio.current_task()
             assert task is not None
             task.cancel()
             await asyncio.sleep(0)
 
-        service._rerank_func.aclose.side_effect = cancel_current_task
-
-        with pytest.raises(asyncio.CancelledError):
+        with (
+            patch(
+                "dlightrag.engine.rag.workspace.workspace_rag.shutdown_lightrag_worker_pools",
+                side_effect=cancel_current_task,
+            ),
+            pytest.raises(asyncio.CancelledError),
+        ):
             await service.aclose()
 
-        multimodal_embedder.aclose.assert_awaited_once()
-        chat_models.aclose.assert_awaited_once()
         service._lightrag.finalize_storages.assert_awaited_once()
+
+    async def test_close_stops_following_the_head(self, test_config: DlightragConfig) -> None:
+        service = _service(test_config)
+        service._initialized = True
+        lightrag = MagicMock()
+        lightrag.finalize_storages = AsyncMock()
+        service._lightrag = lightrag
+        service._models.follow(lightrag)
+        assert service._models._following
+
+        await service.aclose()
+
+        assert not service._models._following
 
     async def test_close_handles_errors(self, test_config: DlightragConfig) -> None:
         service = _service(test_config)
@@ -839,6 +872,50 @@ class TestWorkspaceRagClose:
         await recovery
 
         service._lightrag.apipeline_process_enqueue_documents.assert_awaited_once_with()
+
+    async def test_startup_pipeline_recovery_drains_on_the_head_it_finds(
+        self, test_config: DlightragConfig
+    ) -> None:
+        """The sweep has no Run, so it is its own drain: it pins the head, and LightRAG's role
+        functions find that pin in the context the drain runs in."""
+        from dlightrag.engine.ai.bindings import current_pin
+
+        class FakeCoordination:
+            @asynccontextmanager
+            async def pipeline_recovery(self):
+                yield
+
+        backend = _backend(normalize_workspace(test_config.deployment.workspace), read_only=False)
+        backend.coordination = FakeCoordination()
+        service = _service(test_config, backend=backend)
+        pinned: list[str | None] = []
+
+        async def drain() -> None:
+            pinned.append(current_pin())
+
+        service._lightrag = MagicMock()
+        service._lightrag.apipeline_process_enqueue_documents = AsyncMock(side_effect=drain)
+
+        await service._resume_lightrag_pipeline()
+
+        assert pinned == ["sha256:test"]
+        assert current_pin() is None
+
+    async def test_startup_pipeline_recovery_with_no_head_drains_nothing(
+        self, test_config: DlightragConfig
+    ) -> None:
+        """Every document the sweep processed would fail for want of a model, so it leaves them
+        pending for the next sweep or a retry."""
+        from tests.support.model_connections import StaticBindingsSource
+
+        service = _service(test_config)
+        service._models = lightrag_models(StaticBindingsSource())
+        service._lightrag = MagicMock()
+        service._lightrag.apipeline_process_enqueue_documents = AsyncMock()
+
+        await service._resume_lightrag_pipeline()
+
+        service._lightrag.apipeline_process_enqueue_documents.assert_not_awaited()
 
     async def test_startup_pipeline_recovery_opens_no_trace_but_hides_no_model_work(
         self, test_config: DlightragConfig, otlp_export: OtlpExport
@@ -908,7 +985,7 @@ class TestWorkspaceRagRetrieve:
             test_config, metadata_index=_publishing_index(published=False)
         )
 
-        result = await service.aretrieve("test query")
+        result = await service.aretrieve("test query", rerank=None)
 
         orchestrator.aretrieve.assert_not_awaited()
         assert result.contexts == {"chunks": [], "entities": [], "relationships": []}
@@ -939,9 +1016,8 @@ class TestWorkspaceRagRetrieve:
                 workspace_id=workspace,
                 settings=rag_settings(test_config),
                 backend=cast(Any, _backend(workspace, read_only=False)),
-                scheduler=ModelScheduler(max_concurrency=1),
+                models=lightrag_models(),
                 telemetry=NoopTelemetry(),
-                rerank_breaker=RerankBreaker(),
             )
             service._initialized = True
             service._metadata_index = index
@@ -964,7 +1040,11 @@ class TestWorkspaceRagRetrieve:
             return services[workspace]
 
         result = await federated_retrieve(
-            "query", list(services), acquire, policy=FederationMergePolicy(chunk_top_k=5)
+            "query",
+            list(services),
+            acquire,
+            policy=FederationMergePolicy(chunk_top_k=5),
+            rerank=None,
         )
 
         assert [chunk["_workspace"] for chunk in result.contexts["chunks"]] == ["published"]
@@ -1011,7 +1091,7 @@ class TestWorkspaceRagRetrieve:
             }
         )
 
-        result = await service.aretrieve("test query")
+        result = await service.aretrieve("test query", rerank=None)
 
         assert {
             row["_workspace"]
@@ -1026,7 +1106,7 @@ class TestWorkspaceRagRetrieve:
         self, test_config, stated, forwarded
     ):
         service, orchestrator = self._make_retrieval_service(test_config)
-        await service.aretrieve("test query", **stated)
+        await service.aretrieve("test query", rerank=None, **stated)
         assert orchestrator.aretrieve.call_args.kwargs["bm25_query"] == forwarded
 
     async def test_aretrieve_reranks_after_hydrating_fused_chunks(
@@ -1058,13 +1138,12 @@ class TestWorkspaceRagRetrieve:
             assert chunks[1]["image_data"] == "hydrated-image"
             return [chunks[1], chunks[0]]
 
-        service._rerank_func = rerank_func
         monkeypatch.setattr(
             "dlightrag.engine.rag.retrieval.provenance.hydrate_lightrag_chunk_provenance",
             hydrate,
         )
 
-        result = await service.aretrieve("test query", chunk_top_k=3)
+        result = await service.aretrieve("test query", rerank=_reranker(rerank_func), chunk_top_k=3)
 
         assert [c["chunk_id"] for c in result.contexts["chunks"]] == ["bm25-visual", "semantic-a"]
         assert result.trace["reranked_chunk_count"] == 2
@@ -1108,13 +1187,12 @@ class TestWorkspaceRagRetrieve:
             assert top_k == 1
             return [chunks[1]]
 
-        service._rerank_func = rerank_func
         monkeypatch.setattr(
             "dlightrag.engine.rag.retrieval.provenance.hydrate_lightrag_chunk_provenance",
             hydrate,
         )
 
-        result = await service.aretrieve("test query", chunk_top_k=1)
+        result = await service.aretrieve("test query", rerank=_reranker(rerank_func), chunk_top_k=1)
 
         assert [chunk["chunk_id"] for chunk in result.contexts["chunks"]] == ["winner"]
         assert [entity["entity_name"] for entity in result.contexts["entities"]] == [
@@ -1148,13 +1226,12 @@ class TestWorkspaceRagRetrieve:
         async def hydrate(_stores, chunks, *, include_image_data=True, cache=None):
             return None
 
-        service._rerank_func = None  # reranker disabled
         monkeypatch.setattr(
             "dlightrag.engine.rag.retrieval.provenance.hydrate_lightrag_chunk_provenance",
             hydrate,
         )
 
-        result = await service.aretrieve("test query", chunk_top_k=3)
+        result = await service.aretrieve("test query", rerank=None, chunk_top_k=3)
 
         # Budget is honored even without a reranker: only the top-3 fused chunks
         # survive instead of leaking the full semantic∪BM25 union.
@@ -1194,13 +1271,12 @@ class TestWorkspaceRagRetrieve:
             )
             raise error from RuntimeError("provider unavailable")
 
-        service._rerank_func = fail_rerank
         monkeypatch.setattr(
             "dlightrag.engine.rag.retrieval.provenance.hydrate_lightrag_chunk_provenance",
             hydrate,
         )
 
-        result = await service.aretrieve("test query", chunk_top_k=3)
+        result = await service.aretrieve("test query", rerank=_reranker(fail_rerank), chunk_top_k=3)
 
         assert [chunk["chunk_id"] for chunk in result.contexts["chunks"]] == [
             "c0",
@@ -1220,7 +1296,6 @@ class TestWorkspaceRagRetrieve:
         )
 
         service, orchestrator = self._make_retrieval_service(test_config)
-        service._rerank_consumes_images = False  # text-only reranker
         orchestrator.aretrieve.return_value = RetrievalResult(
             contexts={
                 "chunks": [
@@ -1245,13 +1320,14 @@ class TestWorkspaceRagRetrieve:
             assert "image_data" not in chunks[0]
             return [c for c in chunks if c["chunk_id"] == "keep"]
 
-        service._rerank_func = rerank_func
         monkeypatch.setattr(
             "dlightrag.engine.rag.retrieval.provenance.hydrate_lightrag_chunk_provenance",
             hydrate,
         )
 
-        result = await service.aretrieve("test query", chunk_top_k=3)
+        result = await service.aretrieve(
+            "test query", rerank=_reranker(rerank_func, consumes_images=False), chunk_top_k=3
+        )
 
         # Pass 1 hydrates metadata only (no image bytes) for the union; pass 2
         # reads image bytes for the single surviving chunk.
@@ -1264,7 +1340,7 @@ class TestWorkspaceRagRetrieve:
     async def test_aretrieve_not_initialized_raises(self, test_config):
         service = _service(test_config)
         with pytest.raises(RuntimeError, match="not initialized"):
-            await service.aretrieve("query")
+            await service.aretrieve("query", rerank=None)
 
 
 # ---------------------------------------------------------------------------
@@ -1531,10 +1607,10 @@ class TestDirectImageEmbeddingCapability:
         self,
         test_config: DlightragConfig,
     ) -> None:
-        mutate_config(test_config, "models.embedding.dim", 7)
-        mutate_config(test_config, "models.embedding.max_concurrency", 5)
+        mutate_config(test_config, "models.lightrag.embedding_concurrency", 5)
         mutate_config(test_config, "corpus.sidecars.vlm.min_image_pixel", 80)
         embedder = MagicMock()
+        embedder.dim = 7
         expected = MagicMock()
 
         with patch(
@@ -1612,39 +1688,16 @@ class TestWorkspaceRagLightRAGMainPath:
         backend.coordination = FakeCoordination()
         backend.runtime = runtime
         service = _service(test_config, backend=backend)
+        _build_with(service, _Embedder())
 
-        monkeypatch.setattr(
-            "dlightrag.engine.rag.workspace.workspace_rag.LightRagChatModels",
-            _FakeChatModels,
-        )
-        monkeypatch.setattr(
-            "dlightrag.engine.rag.workspace.workspace_rag.build_rerank_func",
-            lambda *_a, **_k: None,
-        )
-        monkeypatch.setattr(
-            "dlightrag.engine.rag.workspace.workspace_rag.create_embedding_model",
-            lambda *_args, **_kwargs: object(),
-        )
-        monkeypatch.setattr(
-            "dlightrag.engine.rag.workspace.workspace_rag.build_lightrag_embedding",
-            lambda *_args: object(),
-        )
         monkeypatch.setattr(
             "dlightrag.engine.rag.workspace.workspace_rag.resolve_direct_image_embedding_enabled",
             AsyncMock(return_value=False),
         )
         monkeypatch.setattr(
-            "dlightrag.engine.rag.workspace.workspace_rag.build_document_embedder",
-            lambda *args, **kwargs: object(),
-        )
-        monkeypatch.setattr(
             WorkspaceRag, "_build_retrieval_backend", lambda self, *args, **kwargs: object()
         )
         with (
-            patch(
-                "dlightrag.engine.rag.workspace.workspace_rag.rerank_consumes_images",
-                return_value=False,
-            ),
             patch(
                 "dlightrag.engine.rag.retrieval.filtering.FilteredVectorStorage",
                 side_effect=lambda **kwargs: kwargs["original"],
@@ -1672,9 +1725,8 @@ class TestWorkspaceRagLightRAGMainPath:
     async def test_provider_requests_settle_before_the_initialization_lock_is_taken(
         self, test_config: DlightragConfig, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Other processes wait on the lock, so it covers storage and never a provider;
-        when initialization fails, every model resolution built is closed."""
-        mutate_config(test_config, "models.embedding.startup_probe", True)
+        """Other processes wait on the lock, so it covers storage and never a provider; the
+        embedder the probe used is closed whatever initialization does next."""
         events: list[str] = []
 
         class RecordingCoordination:
@@ -1686,26 +1738,12 @@ class TestWorkspaceRagLightRAGMainPath:
                 finally:
                     events.append("lock released")
 
-        class ChatModels:
-            default_func = object()
-            role_configs = None
-
-            @classmethod
-            async def acreate(cls, *_args: object, **_kwargs: object) -> ChatModels:
-                return cls()
-
-            async def aclose(self) -> None:
-                events.append("chat models closed")
-
-        class Embedder:
+        class Embedder(_Embedder):
             supports_images = True
 
             async def probe_image_embedding(self) -> None:
                 await asyncio.sleep(0)
                 events.append("embedding probed")
-
-            async def aclose(self) -> None:
-                events.append("embedder closed")
 
         def create(**_kwargs: object) -> SimpleNamespace:
             events.append("storages created")
@@ -1720,34 +1758,137 @@ class TestWorkspaceRagLightRAGMainPath:
         backend.coordination = RecordingCoordination()
         backend.runtime.create = create
         backend.runtime.attach = attach
-        module = "dlightrag.engine.rag.workspace.workspace_rag"
-        monkeypatch.setattr(f"{module}.LightRagChatModels", ChatModels)
-        monkeypatch.setattr(f"{module}.build_rerank_func", lambda *_a, **_k: None)
-        monkeypatch.setattr(f"{module}.create_embedding_model", lambda *_a, **_k: Embedder())
-        monkeypatch.setattr(f"{module}.build_lightrag_embedding", lambda *_args: object())
+        service = WorkspaceRag(
+            workspace_id=workspace_id,
+            settings=rag_settings(test_config),
+            backend=cast(Any, backend),
+            models=lightrag_models(),
+            telemetry=NoopTelemetry(),
+        )
+        _build_with(service, Embedder(events))
         monkeypatch.setattr("dlightrag.engine.rag.lightrag.patches.apply", lambda **_kwargs: None)
         monkeypatch.setattr(
             "lightrag.parser.routing.validate_parser_routing_config", lambda _rules: None
         )
 
         with pytest.raises(RuntimeError, match="stop after attach"):
-            await WorkspaceRag.acreate(
-                workspace_id=workspace_id,
-                settings=rag_settings(test_config),
-                backend=cast(Any, backend),
-                scheduler=ModelScheduler(max_concurrency=1),
-                telemetry=NoopTelemetry(),
-                rerank_breaker=RerankBreaker(),
-            )
+            await service.initialize()
 
-        assert events[:5] == [
+        assert events == [
             "embedding probed",
+            "embedder closed",
             "lock taken",
             "storages created",
             "storages attached",
             "lock released",
         ]
-        assert sorted(events[5:]) == ["chat models closed", "embedder closed"]
+
+    async def test_storages_are_attached_on_the_revision_the_runtime_was_built_from(
+        self, test_config: DlightragConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """LightRAG may embed while it attaches (a container that predates its embedding baseline
+        is probed), and that call has no Run to take a pin from."""
+        from dlightrag.engine.ai.bindings import current_pin
+
+        pins: list[str | None] = []
+
+        async def attach(_lightrag: object) -> None:
+            pins.append(current_pin())
+            raise RuntimeError("stop after attach")
+
+        workspace_id = normalize_workspace(test_config.deployment.workspace)
+        backend = _backend(workspace_id, read_only=False)
+        backend.runtime.attach = attach
+        service = _service(test_config, backend=backend)
+        _build_with(service, _Embedder())
+        monkeypatch.setattr("dlightrag.engine.rag.lightrag.patches.apply", lambda **_kwargs: None)
+        monkeypatch.setattr(
+            "lightrag.parser.routing.validate_parser_routing_config", lambda _rules: None
+        )
+
+        with pytest.raises(RuntimeError, match="stop after attach"):
+            await service.initialize()
+
+        assert pins == ["sha256:test"]
+        assert current_pin() is None
+
+    async def test_a_workspace_is_built_while_its_embedding_connection_is_revoked(
+        self, test_config: DlightragConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """What the vectors are made with is read without the key, so a workspace can be reset or
+        deleted whatever became of the Connection; the provider is not probed with a key that is
+        gone, and what it states of itself is trusted."""
+        from dlightrag.engine.ai.bindings import ConnectionRevokedError
+
+        built_with: list[str | None] = []
+
+        class Embedder(_Embedder):
+            supports_images = True
+
+            async def probe_image_embedding(self) -> None:
+                raise AssertionError("a revoked Connection's key must not be used")
+
+        def new_embedder(settings: Any) -> Embedder:
+            built_with.append(settings.api_key)
+            return Embedder()
+
+        head = StaticBindings(revision="sha256:revoked")
+        head.fail_embedding = ConnectionRevokedError("revoked")
+        service = _service(test_config)
+        service._models = lightrag_models(StaticBindingsSource(head))
+        service._models.embeddings.new = new_embedder  # type: ignore[method-assign]
+
+        resolved = await service._resolve_models()
+
+        assert built_with == [None]
+        assert resolved.embedding_space == ("voyage-multimodal-3.5", 1024)
+        assert service._direct_image_embedding_enabled is True
+
+    async def test_initialization_builds_nothing_without_a_head(
+        self, test_config: DlightragConfig
+    ) -> None:
+        """A workspace that needs an embedding waits as for any dependency outage."""
+        from dlightrag.engine.ai.bindings import NoModelConfiguredError
+        from tests.support.model_connections import StaticBindingsSource
+
+        service = _service(test_config)
+        service._models = lightrag_models(StaticBindingsSource())
+
+        with pytest.raises(NoModelConfiguredError):
+            await service.initialize()
+
+        service.backend.runtime.create.assert_not_called()  # type: ignore[attr-defined]
+
+    async def test_the_runtime_is_built_on_the_head_and_its_roles_carry_its_models(
+        self, test_config: DlightragConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every role is an explicit override, so each carries the head's model as its cache
+        identity; LightRAG is handed the dispatchers, which hold no model of their own."""
+        service = _service(test_config)
+        service._models = lightrag_models(
+            static_source(
+                ModelSettings(model="base"),
+                extract=ModelSettings(model="extractor", base_url="https://models.example/v1"),
+            )
+        )
+        _build_with(service, _Embedder())
+        monkeypatch.setattr(
+            "dlightrag.engine.rag.workspace.workspace_rag.resolve_direct_image_embedding_enabled",
+            AsyncMock(return_value=False),
+        )
+
+        resolved = await service._resolve_models()
+
+        assert resolved.revision == "sha256:test"
+        roles = resolved.runtime.role_llm_configs
+        assert sorted(roles) == ["extract", "keyword", "query", "vlm"]
+        assert roles["extract"].metadata == {
+            "binding": "openai",
+            "model": "extractor",
+            "host": "https://models.example/v1",
+        }
+        assert roles["keyword"].metadata["model"] == "base"
+        assert all(config.timeout is None for config in roles.values())
 
     @pytest.mark.parametrize("case", ["reader_attach_drift", "fused_vectors_without_a_store"])
     async def test_initialization_stops_on_storage_the_runtime_cannot_use(
@@ -1765,38 +1906,15 @@ class TestWorkspaceRagLightRAGMainPath:
             attach.return_value.chunk_vectors = None
             refusal = (ValueError, "holds no fused visual vectors")
 
-        monkeypatch.setattr(
-            "dlightrag.engine.rag.workspace.workspace_rag.LightRagChatModels",
-            _FakeChatModels,
-        )
-        monkeypatch.setattr(
-            "dlightrag.engine.rag.workspace.workspace_rag.build_rerank_func",
-            lambda *_a, **_k: None,
-        )
-        monkeypatch.setattr(
-            "dlightrag.engine.rag.workspace.workspace_rag.create_embedding_model",
-            lambda *_args, **_kwargs: object(),
-        )
-        monkeypatch.setattr(
-            "dlightrag.engine.rag.workspace.workspace_rag.build_lightrag_embedding",
-            lambda *_args: object(),
-        )
+        _build_with(service, _Embedder())
         monkeypatch.setattr(
             "dlightrag.engine.rag.workspace.workspace_rag.resolve_direct_image_embedding_enabled",
             AsyncMock(return_value=case == "fused_vectors_without_a_store"),
         )
         monkeypatch.setattr(
-            "dlightrag.engine.rag.workspace.workspace_rag.build_document_embedder",
-            lambda *args, **kwargs: object(),
-        )
-        monkeypatch.setattr(
             WorkspaceRag, "_build_retrieval_backend", lambda self, *args, **kwargs: object()
         )
         with (
-            patch(
-                "dlightrag.engine.rag.workspace.workspace_rag.rerank_consumes_images",
-                return_value=False,
-            ),
             patch("dlightrag.engine.rag.lightrag.stores.LightRAGStores", return_value=object()),
             patch(
                 "dlightrag.engine.rag.corpus.visual_assets.ThumbnailCache", return_value=object()
@@ -3355,7 +3473,7 @@ class TestWorkspaceRagLightRAGMainPath:
         lightrag.apipeline_process_enqueue_documents = AsyncMock()
         document_embedder = AsyncMock()
         document_embedder.image_enabled = False
-        document_embedder.dimension = test_config.models.embedding.dim
+        document_embedder.dimension = EmbeddingSettings().dim
 
         service._initialized = True
         service._lightrag = lightrag
@@ -3471,7 +3589,7 @@ class TestWorkspaceRagLightRAGMainPath:
         lightrag.apipeline_process_enqueue_documents = AsyncMock()
         document_embedder = AsyncMock()
         document_embedder.image_enabled = False
-        document_embedder.dimension = test_config.models.embedding.dim
+        document_embedder.dimension = EmbeddingSettings().dim
 
         service._initialized = True
         service._lightrag = lightrag
@@ -3851,7 +3969,7 @@ class TestWorkspaceRagLightRAGMainPath:
         service._metadata_index = metadata_index
         document_embedder = AsyncMock()
         document_embedder.image_enabled = False
-        document_embedder.dimension = test_config.models.embedding.dim
+        document_embedder.dimension = EmbeddingSettings().dim
         service._ingestion_engine = UnifiedIngestionEngine(
             lightrag=lightrag,
             stores=stores,

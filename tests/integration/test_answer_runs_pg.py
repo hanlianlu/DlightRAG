@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Integration tests for durable Answer run state on PostgreSQL 18.
+"""Integration tests for durable Answer run state on PostgreSQL.
 
 Exercises the real contract against a live database: the declared schema and its
 constraints, owner-scoped creation and idempotency, queued cancellation, slot-safe
@@ -42,9 +42,9 @@ from dlightrag.adapters.postgres.runtime.run_store import (
     RUN_SCHEMA_TABLES,
     PGRunStore,
 )
-from dlightrag.engine.agent.session.ids import SessionId, StageIntentId
-from dlightrag.engine.answer.research.runtime import _check_child_write
-from dlightrag.engine.answer.tools.subagents import SubagentHost, subagent_tools
+from dlightrag.engine.agent.run.children.runner import check_child_write
+from dlightrag.engine.agent.run.children.subagents import SubagentHost
+from dlightrag.engine.agent.session.ids import SessionId
 from dlightrag.engine.runtime.agentspace import (
     CommittedSpillRecord,
     HandoffCommit,
@@ -56,7 +56,6 @@ from dlightrag.engine.runtime.policy import (
     MAX_RECLAIMS_WITHOUT_PROGRESS,
     RUN_ABANDONED_ERROR_KIND,
 )
-from dlightrag.engine.runtime.progress import StageTerminalCommit
 from dlightrag.engine.runtime.records import (
     ActiveRunLimitExceededError,
     DeletedRun,
@@ -69,6 +68,7 @@ from dlightrag.engine.runtime.records import (
 )
 from dlightrag.engine.runtime.settlements import InventoryPathRecord
 from tests.conftest import FingerprintingRunStore
+from tests.support.modules import subagent_tools_of
 from tests.support.pg import (
     PG_CONN_KWARGS,
     catalog_table,
@@ -459,7 +459,6 @@ class TestSchema:
             "dlightrag_agent_sessions",
             "dlightrag_agent_session_entries",
             "dlightrag_agent_session_registers",
-            "dlightrag_answer_run_stages",
             "dlightrag_answer_goals",
             "dlightrag_answer_evidence",
             "dlightrag_answer_resources",
@@ -1045,69 +1044,6 @@ class TestCancellation:
         assert [(event.event_type, event.payload) for event in events] == [
             ("done", {"status": "cancelled"})
         ]
-
-    async def test_fast_terminal_yields_when_cancellation_commits_first(self, store, pool) -> None:
-        creation = await store.create_run(owner_id=_OWNER, request=_request())
-        claim = await _claimed(store)
-        stage_id = StageIntentId.deterministic(
-            run_id=creation.run.run_id,
-            name="fast:final_generation:2",
-        )
-
-        await store.request_cancellation(owner_id=_OWNER, run_id=creation.run.run_id)
-        outcome = await claim.execution.progress_store.settle_terminal(
-            expected_progress_version=0,
-            stage_intent_id=stage_id,
-            state={"result": {"answer": "withheld"}},
-            result={"answer": "withheld"},
-        )
-
-        assert isinstance(outcome, StageTerminalCommit)
-        assert outcome.status == "cancelled"
-        record = await store.get_run(owner_id=_OWNER, run_id=creation.run.run_id)
-        assert record is not None
-        assert record.status == "cancelled"
-        assert record.result is None
-        assert record.durable_progress_version == 0
-        events = await store.read_event_page(owner_id=_OWNER, run_id=creation.run.run_id)
-        assert len(events) == 1
-        assert events[0].event_type == "done"
-        assert events[0].payload == {"status": "cancelled"}
-
-    async def test_fast_terminal_can_win_when_it_holds_the_row_first(self, store, pool) -> None:
-        creation = await store.create_run(owner_id=_OWNER, request=_request())
-        claim = await _claimed(store)
-        stage_id = StageIntentId.deterministic(
-            run_id=creation.run.run_id,
-            name="fast:final_generation:2",
-        )
-
-        outcome = await claim.execution.progress_store.settle_terminal(
-            expected_progress_version=0,
-            stage_intent_id=stage_id,
-            state={"result": {"answer": "winner"}},
-            result={"answer": "winner"},
-        )
-        cancellation = await store.request_cancellation(
-            owner_id=_OWNER,
-            run_id=creation.run.run_id,
-        )
-
-        assert isinstance(outcome, StageTerminalCommit)
-        assert outcome.status == "succeeded"
-        assert cancellation.outcome == "already_terminal"
-        record = await store.get_run(owner_id=_OWNER, run_id=creation.run.run_id)
-        assert record is not None
-        assert record.status == "succeeded"
-        assert record.result == {"answer": "winner"}
-        assert record.durable_progress_version == 1
-        events = await store.read_event_page(owner_id=_OWNER, run_id=creation.run.run_id)
-        assert len(events) == 1
-        assert events[0].event_type == "done"
-        assert events[0].payload == {
-            "status": "succeeded",
-            "result": {"answer": "winner"},
-        }
 
 
 # ---------------------------------------------------------------------------
@@ -4324,14 +4260,14 @@ class TestAgentControlsAndChildren:
         )
         assert child_epoch == 1
 
-        from dlightrag.engine.agent.session.ids import OperationId, SessionId
-        from dlightrag.engine.answer.research.runtime import (
-            _check_child_write,
+        from dlightrag.engine.agent.run.children.runner import (
             _drive_child_with_lease_renewal,
+            check_child_write,
         )
+        from dlightrag.engine.agent.session.ids import OperationId, SessionId
 
         monkeypatch.setattr(
-            "dlightrag.engine.answer.research.runtime._CHILD_LEASE_HEARTBEAT_SECONDS", 0.01
+            "dlightrag.engine.agent.run.children.runner._CHILD_LEASE_HEARTBEAT_SECONDS", 0.01
         )
 
         async def slow_drive(**_kwargs: Any) -> str:
@@ -4340,7 +4276,7 @@ class TestAgentControlsAndChildren:
 
         # Exercise the actual runtime-to-adapter callback: a loose AsyncMock
         # would hide the missing parent owner/run arguments at this seam.
-        renewed = _check_child_write(
+        renewed = check_child_write(
             partial(
                 store.heartbeat_child_session,
                 worker_id=_WORKER,
@@ -4887,17 +4823,17 @@ async def test_owner_cancel_replays_original_operation_after_reauthorization_and
 ) -> None:
     from types import SimpleNamespace
 
-    from dlightrag.application.answer_runs.service import AnswerService
+    from dlightrag.application.answer.service.control import AnswerControl
 
     identity, fence = await _interactive_terminal_child(store)
     await store.continue_child_session(
         **identity, content="operation A", submission_key="operation-a"
     )
-    service: Any = object.__new__(AnswerService)
+    service: Any = object.__new__(AnswerControl)
     service._store = store
     service._coordinator = SimpleNamespace(wake=lambda: None)
     args = dict(**identity, action="cancel", idempotency_key="cancel-a")
-    first = await service.control_child(**args)
+    first = await service.child(**args)
     await _settle_interactive_child(store, identity, fence, "cancelled")
     denied = await store.continue_child_session(
         **identity,
@@ -4908,7 +4844,7 @@ async def test_owner_cancel_replays_original_operation_after_reauthorization_and
         **fence,
     )
     assert denied["outcome"] == "reauthorization_required"
-    continued = await service.control_child(
+    continued = await service.child(
         **identity,
         action="continue",
         content="operation B",
@@ -4916,14 +4852,14 @@ async def test_owner_cancel_replays_original_operation_after_reauthorization_and
         reauthorize_user_cancelled=True,
     )
     assert continued.outcome == "accepted"
-    replay = await service.control_child(**args)
+    replay = await service.child(**args)
     assert replay == first
     child = await store.load_child_session(**identity)
     assert child["cancel_requested_at"] is None
     assert child["operation_id"] == continued.operation_id
     assert child["cancellation_origin"] is None
     # Same submission cannot become a steer with different intent.
-    conflict = await service.control_child(
+    conflict = await service.child(
         **identity, action="steer", content="different", idempotency_key="cancel-a"
     )
     assert conflict.outcome == "idempotency_conflict"
@@ -4933,7 +4869,7 @@ async def test_owner_cancel_replays_original_operation_after_reauthorization_and
             owner_id=_OWNER, run_id=identity["run_id"], **fence, result={"answer": "done"}
         )
     ).committed
-    assert await service.control_child(**args) == first
+    assert await service.child(**args) == first
 
 
 @pytest.mark.parametrize("terminal_status", ["succeeded", "cancelled"])
@@ -4992,11 +4928,11 @@ class TestChildToolRefusals:
             list_children=store.list_child_sessions,
             load_guidance=store.load_child_guidance,
             list_guidance=store.list_pending_child_guidance,
-            steer_child=_check_child_write(partial(store.enqueue_child_control, **fence)),
-            continue_child=_check_child_write(partial(store.continue_child_session, **fence)),
-            reply_guidance=_check_child_write(partial(store.reply_child_guidance, **fence)),
+            steer_child=check_child_write(partial(store.enqueue_child_control, **fence)),
+            continue_child=check_child_write(partial(store.continue_child_session, **fence)),
+            reply_guidance=check_child_write(partial(store.reply_child_guidance, **fence)),
         )
-        return {tool.name: tool for tool in subagent_tools(host=host)}, parent_id
+        return {tool.name: tool for tool in subagent_tools_of(host)}, parent_id
 
     @pytest.mark.parametrize("tool", ["steer_subagent", "continue_subagent"])
     @pytest.mark.parametrize("unknown", [str(uuid.uuid7()), "not-a-uuid"])
@@ -5310,15 +5246,15 @@ async def test_a_fork_branches_its_lane_head_and_seeds_from_the_fork_point_snaps
     store: FingerprintingRunStore, pool: Any, tmp_path: Any
 ) -> None:
     from dlightrag.adapters.postgres.answer.agentspace import PGAgentspaceStore
-    from dlightrag.engine.answer.agentspace import (
+    from dlightrag.engine.agent.run.agentspace import (
         AgentspaceSeed,
-        bind_run_agentspace,
         head_run_agentspace,
         seed_epoch_from_head,
         session_heads_root,
         stage_session_head,
     )
     from dlightrag.engine.runtime.agentspace import AgentspaceHeadCommit
+    from tests.support.host_sandbox import bind_run_agentspace
 
     session_id = "00000000-0000-7000-8000-000000000001"
     root = tmp_path / "workspace"

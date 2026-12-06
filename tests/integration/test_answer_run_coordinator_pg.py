@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Integration tests for the durable Answer coordinator on PostgreSQL 18.
+"""Integration tests for the durable Answer coordinator on PostgreSQL.
 
 Exercises the coordinator against the real fenced repository: claim, durable
 Session progress, process restart from committed Session state, gap-free event
@@ -31,6 +31,25 @@ from dlightrag.adapters.postgres.answer.session_repository import PGAgentSession
 from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
 from dlightrag.adapters.postgres.web.web_conversations import PGWebConversationStore
+from dlightrag.agent_modules.artifacts.publication import ArtifactIssue, PublicationPlan
+from dlightrag.agent_modules.artifacts.tools import attach_artifact_tool
+from dlightrag.agent_modules.connections.module import ConnectionsModule, ConnectionsResolved
+from dlightrag.agent_modules.resources.tools import make_resource_reader
+from dlightrag.application.answer.execution import executor as answer_executor_module
+from dlightrag.application.answer.execution import finish as finish_module
+from dlightrag.application.answer.execution.assembly import OrchestratorRun
+from dlightrag.application.answer.execution.executor import AnswerExecutor
+from dlightrag.application.answer.execution.input import (
+    AnswerRunInput,
+    PinnedModelProfile,
+    model_reasoning_settings,
+    new_resource_identity,
+)
+from dlightrag.application.answer.fast.composer import FastComposer
+from dlightrag.application.answer.fast.effects import FastAnswer
+from dlightrag.application.answer.research import driver as research_driver_module
+from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.application.answer.resources.resolver import AnswerResourceResolver
 from dlightrag.application.application import Application
 from dlightrag.application.config.sections import (
     DlightragConfig,
@@ -42,18 +61,23 @@ from dlightrag.application.settings.projections import (
     answer_resource_settings,
 )
 from dlightrag.engine.agent.environment.access import AccessScheduler
-from dlightrag.engine.agent.environment.confinement import ConfinementPolicy
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
+from dlightrag.engine.agent.environment.layers import DeclaredLayers
+from dlightrag.engine.agent.run.agent_browser.contracts import (
+    AgentBrowserBinding,
+    BrowserHolder,
+    BrowserProvider,
 )
-from dlightrag.engine.agent.session.effects import canonical_json
+from dlightrag.engine.agent.run.children.subagents import SubagentHost
+from dlightrag.engine.agent.run.contract import RunFacts
+from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
+from dlightrag.engine.agent.run.published_artifacts import PublicationLimits
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.session.entries import ToolResultMessageEntry, UserMessageEntry
 from dlightrag.engine.agent.session.fold import PriorTurns
-from dlightrag.engine.agent.session.ids import EntryId, LaneId, SessionId, StageIntentId
+from dlightrag.engine.agent.session.ids import EntryId, LaneId, SessionId
 from dlightrag.engine.agent.session.operation import OperationCancelled
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.session.registers import (
-    HostTurnReservation,
     LaneHead,
     LaneState,
     OperationStateRegister,
@@ -70,34 +94,11 @@ from dlightrag.engine.agent.tools.contracts import (
 )
 from dlightrag.engine.agent.tools.files import ResourceReadRequest
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
-from dlightrag.engine.ai.catalog import current_model_catalog_revision
 from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
-from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS
+from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS, MODEL_ROLE_NAMES, ModelSettings
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
-from dlightrag.engine.answer.agent_browser.contracts import (
-    AgentBrowserBinding,
-    BrowserHolder,
-    BrowserProvider,
-)
-from dlightrag.engine.answer.citations.streaming import AnswerStream
-from dlightrag.engine.answer.execution import executor as answer_executor_module
-from dlightrag.engine.answer.execution.executor import AnswerExecutor, OrchestratorRun
-from dlightrag.engine.answer.execution.input import (
-    AnswerRunInput,
-    PinnedModelProfile,
-    model_reasoning_settings,
-    new_resource_identity,
-)
-from dlightrag.engine.answer.execution.resources import AnswerResourceResolver
-from dlightrag.engine.answer.fast.boundaries import FastRunBoundaries
-from dlightrag.engine.answer.orchestration.orchestrator import AnswerOrchestrator
-from dlightrag.engine.answer.publication import ArtifactIssue, PublicationLimits, PublicationPlan
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.synthesizer import AnswerSynthesizer
-from dlightrag.engine.answer.tools.artifacts import attach_artifact_tool
-from dlightrag.engine.answer.tools.resources import make_resource_reader
-from dlightrag.engine.answer.tools.subagents import SubagentHost
+from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION
 from dlightrag.engine.rag.retrieval.results import (
     RetrievalResult,
 )
@@ -116,15 +117,21 @@ from tests.support.agent_browser import (
     FakeProvider,
     browser_settings,
     idle_accounts_binding,
-    inert_browser_host,
+    inert_browsing,
 )
+from tests.support.answer_driver import answer_image_policy
+from tests.support.assembly import stand_in_for_assembly
 from tests.support.dns import public_dns
+from tests.support.host_sandbox import HostSandboxProvider
+from tests.support.model_connections import StaticBindings, static_source
+from tests.support.modules import PORTLESS_MODULES, RESEARCH_ACCEPTED, corpus_hosts
 from tests.support.pg import (
     PG_CONN_KWARGS,
     drop_database,
     notification_hub,
     skip_without_postgres,
 )
+from tests.support.plans import fast_run_plan
 
 pytestmark = [
     pytest.mark.integration,
@@ -145,7 +152,7 @@ _VISUAL_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake-corpus-visual").decode("a
 
 
 def _answer_run_input() -> AnswerRunInput:
-    config = DlightragConfig()
+    bindings = StaticBindings()
     return AnswerRunInput(
         query="why",
         workspaces=("default",),
@@ -156,16 +163,17 @@ def _answer_run_input() -> AnswerRunInput:
                     "openai", f"test-{role}-model", None, "chat_completion"
                 ),
                 profile=ModelProfile(context_window_tokens=1_000_000),
-                reasoning_settings=model_reasoning_settings(config.models.chat.resolve(role)),
+                reasoning_settings=model_reasoning_settings(bindings.options(role)),
             )
             for role in CHAT_MODEL_SELECTORS
         ),
         context_policy_revision=CONTEXT_POLICY_REVISION,
-        model_catalog_revision=current_model_catalog_revision(),
+        evidence_schema_revision=EVIDENCE_SCHEMA_REVISION,
         idempotency_fingerprint="public-request-hash",
         resource_identity=new_resource_identity(),
         agent_session_id="00000000-0000-7000-8000-000000000001",
         agent_lane_id="main",
+        fast_run_plan=fast_run_plan(),
     )
 
 
@@ -526,21 +534,21 @@ def _async_child_orchestrator(
     provider: Any,
     *,
     retrieve: Any = None,
-) -> AnswerOrchestrator:
+) -> RunOrchestrator:
     profile = ModelProfile(context_window_tokens=1_000_000)
-    return AnswerOrchestrator(
-        synthesizer=cast(AnswerSynthesizer, _CitingSynthesizer()),
-        retrieve_knowledge_base=retrieve or _retrieve_visual,
+    return RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(retrieve or _retrieve_visual),
+        context_factory=ContextAssembler,
         model_func=provider,
         model_profile=profile,
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="research",
         subagent_host=SubagentHost(),
-        search_toolchain=SearchToolchain(),
     )
 
 
-def _async_child_plan(orchestrator: AnswerOrchestrator) -> AgentRunPlan:
+def _async_child_plan(orchestrator: RunOrchestrator) -> AgentRunPlan:
     return AgentRunPlan.from_tools(
         orchestrator.prepare_run("why").tools,
         model_role="query",
@@ -986,10 +994,10 @@ async def test_accepted_run_executes_and_stores_a_projected_result_without_a_sub
     assert result is not None
     session_snapshot = await store.load_routing(owner_id=_OWNER, run_id=run_id)
     assert session_snapshot is not None
-    # One refresh establishes the Host-neutral boundary before routing; Fast
-    # acceptance and completion retain their existing refreshes, plus the one
-    # delta refresh that records the settled Fork Point from the Host's own view.
-    assert repository_calls == {"load": 1, "refresh": 4}
+    # One refresh establishes the Host-neutral boundary before routing, one more opens the
+    # runtime, and the shared kernel refreshes its view at each step of the turn it accepts and
+    # drives: the acceptance, the request, the model call and the answer.
+    assert repository_calls == {"load": 1, "refresh": 8}
     agent_snapshot = await store.claim_next(worker_id="unused")
     assert agent_snapshot is None
     session_id = SessionId(session_snapshot.agent_session_id)
@@ -1026,13 +1034,11 @@ async def test_accepted_run_executes_and_stores_a_projected_result_without_a_sub
     assert result["evidence_images"][0]["chunk_id"] == "c1"
     assert "answer_images" not in result
     assert result["trace"]["retrieval"] == "ok"
-    assert finish_success_calls == 0
+    assert finish_success_calls == 1
 
-    # Fast commits its own terminal row, so this is the run whose Fork Point has to
-    # be recorded *before* that commit: the exit hook runs too late to be allowed,
-    # and this column would stay NULL. The lane-head identity itself is pinned by
-    # the executor's own tests, which can read the session without perturbing the
-    # repository call counts this test asserts.
+    # The Fork Point is recorded before the Run's terminal row commits, which the exit hook is
+    # too late to do. The lane-head identity itself is pinned by the executor's own tests, which
+    # can read the session without perturbing the repository call counts this test asserts.
     routing = await store.load_routing(owner_id=_OWNER, run_id=run_id)
     assert routing is not None
     assert routing.fork_point_entry_id is not None
@@ -1042,7 +1048,7 @@ async def test_a_fork_from_an_earlier_turn_opens_at_that_runs_head_not_the_tip(
     store: FingerprintingRunStore,
 ) -> None:
     """Forking turn one after turn two must not inherit turn two's Lane head."""
-    histories: list[PriorTurns] = []
+    histories: list[list[dict[str, Any]]] = []
     application, coordinator = _answer_runtime(store, history_sink=histories)
     await coordinator.start()
     try:
@@ -1125,8 +1131,8 @@ async def test_a_fork_from_an_earlier_turn_opens_at_that_runs_head_not_the_tip(
 
     # The Lane structure is not the claim: the Fork's own first request must carry the
     # state it branched from, and none of the turn that came after it.
-    fork_history = str(histories[-1].messages)
-    assert "why" in fork_history
+    fork_history = str(histories[-1])
+    assert {"role": "user", "content": "why"} in histories[-1]
     assert "the drawing shows it" in fork_history
     assert "and then" not in fork_history
 
@@ -1198,88 +1204,47 @@ async def test_a_fork_naming_an_existing_lane_still_checks_its_parent(
     assert failed.error_kind == "fork_point_missing"
 
 
-async def test_fast_post_stage_cancellation_replays_without_generation_or_lane_interleaving(
+async def test_a_fast_run_lost_after_its_answer_committed_replays_it_without_asking_again(
     store: FingerprintingRunStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repository_calls = {"load": 0, "refresh": 0}
-    original_load = PGAgentSessionRepository.load
-    original_refresh = PGAgentSessionRepository.refresh
+    """A worker lost once the Session holds the answer settles the Run from what is stored.
 
-    async def counted_load(repository: Any, session_id: SessionId) -> Any:
-        repository_calls["load"] += 1
-        return await original_load(repository, session_id)
+    The retrieval and the model call are each made once: the replay reads the evidence the request
+    was committed with, finds the Operation completed, and publishes what the Session holds.
+    """
+    retrievals = 0
+    completions = 0
 
-    async def counted_refresh(
-        repository: Any,
-        session_id: SessionId,
-        *,
-        previous: Any,
-    ) -> Any:
-        repository_calls["refresh"] += 1
-        return await original_refresh(repository, session_id, previous=previous)
+    async def retrieve(query: str, _history: Any) -> RetrievalResult:
+        nonlocal retrievals
+        retrievals += 1
+        return await _retrieve_visual(query)
 
-    monkeypatch.setattr(PGAgentSessionRepository, "load", counted_load)
-    monkeypatch.setattr(PGAgentSessionRepository, "refresh", counted_refresh)
-    finish_success_calls = 0
-    finish_failure_calls = 0
-    original_finish_success = store.finish_success
-    original_finish_failure = store.finish_failure
+    async def complete(**_kwargs: Any) -> AsyncIterator[str]:
+        nonlocal completions
+        completions += 1
+        return _tokens("the drawing shows it [1]")
 
-    async def tracked_finish_success(**kwargs: Any) -> Any:
-        nonlocal finish_success_calls
-        finish_success_calls += 1
-        return await original_finish_success(**kwargs)
+    crashed = False
+    original_plan = finish_module.publication_plan
 
-    async def tracked_finish_failure(**kwargs: Any) -> Any:
-        nonlocal finish_failure_calls
-        finish_failure_calls += 1
-        return await original_finish_failure(**kwargs)
+    async def crash_once(*args: Any, **kwargs: Any) -> Any:
+        nonlocal crashed
+        if not crashed:
+            crashed = True
+            raise asyncio.CancelledError
+        return await original_plan(*args, **kwargs)
 
-    store.finish_success = tracked_finish_success  # type: ignore[method-assign]
-    store.finish_failure = tracked_finish_failure  # type: ignore[method-assign]
-
-    class CountingSynthesizer(_CitingSynthesizer):
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def generate_stream(self, *args: Any, **kwargs: Any) -> Any:
-            self.calls += 1
-            return await super().generate_stream(*args, **kwargs)
-
-    synthesizer = CountingSynthesizer()
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(AnswerSynthesizer, synthesizer),
-        retrieve_knowledge_base=_retrieve_visual,
-        model_profile=ModelProfile(context_window_tokens=1_000_000),
-        telemetry=NOOP_TELEMETRY,
-        resolved_mode="fast",
-        search_toolchain=SearchToolchain(),
+    monkeypatch.setattr(finish_module, "publication_plan", crash_once)
+    application, coordinator = _answer_runtime(
+        store, fast=_fast_answer(complete=complete, retrieve=retrieve)
     )
-    application, coordinator = _answer_runtime(store, orchestrator=orchestrator)
     creation = await store.create_run(
         owner_id=_OWNER,
         request=_answer_run_request(),
         idempotency_fingerprint=_REQUEST_FINGERPRINT,
     )
-    final_stage_id = StageIntentId.deterministic(
-        run_id=creation.run.run_id,
-        name="fast:final_generation:2",
-    )
-    original_observe = FastRunBoundaries._observe
-    crashed = False
-
-    async def cancel_at_stage_observation(
-        self: FastRunBoundaries,
-        committed: Any,
-    ) -> Any:
-        nonlocal crashed
-        if not crashed and getattr(committed, "stage_intent_id", None) == final_stage_id:
-            crashed = True
-            raise asyncio.CancelledError
-        return await original_observe(self, committed)
-
-    monkeypatch.setattr(FastRunBoundaries, "_observe", cancel_at_stage_observation)
     await coordinator.start()
     coordinator.wake()
     try:
@@ -1292,87 +1257,96 @@ async def test_fast_post_stage_cancellation_replays_without_generation_or_lane_i
     assert run is not None
     assert run.result is not None
     assert crashed is True
-    assert synthesizer.calls == 1
-    assert finish_success_calls == 0
-    assert finish_failure_calls == 0
+    assert (retrievals, completions) == (1, 1)
+    assert "the drawing shows it" in run.result["answer"]
     routing = await store.load_routing(owner_id=_OWNER, run_id=creation.run.run_id)
     assert routing is not None
-    # Cancellation reclaims this run for two execution attempts. Each attempt
-    # performs one bounded Host-neutral boundary refresh before routing.
-    assert repository_calls == {"load": 2, "refresh": 6}
-    reader = PGAgentSessionRepository(
-        pool=cast(Any, store)._operation_pool,
-        owner_id=_OWNER,
-        run_id=uuid.UUID(creation.run.run_id),
-        worker_id="reader",
-        lease_owner="reader",
-        fencing_epoch=1,
-    )
-    snapshot = await reader.load(SessionId(routing.agent_session_id))
+    snapshot = await _read_session(store, creation.run.run_id, routing.agent_session_id)
     ancestry = snapshot.tree.ancestry()
-    assert [entry.entry_type for entry in ancestry] == [
+    assert [entry.entry_type for entry in ancestry] == ["user_message", "assistant_message"]
+    assert ancestry[1].parent_entry_id == ancestry[0].entry_id
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        asyncpg.exceptions.SerializationError("could not serialize access"),
+        asyncpg.exceptions.DeadlockDetectedError("deadlock detected"),
+        ConnectionResetError("connection reset by peer"),
+    ],
+    ids=["serialization", "deadlock", "connection"],
+)
+async def test_one_failed_commit_defers_the_run_and_leaves_its_session_usable(
+    store: FingerprintingRunStore, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    """The database being briefly out is a deferral, not a Session that cannot be trusted.
+
+    The first request commit fails as the database says; the Run is deferred and, asking again,
+    answers from the same Session. Nothing was settled by the commit that failed, so the question
+    is asked of retrieval again and of the model once.
+    """
+    monkeypatch.setattr(answer_executor_module, "_DEPENDENCY_DEFER_BASE_SECONDS", 0)
+    monkeypatch.setattr(answer_executor_module, "_DEPENDENCY_DEFER_MAX_SECONDS", 0)
+    retrievals = completions = 0
+
+    async def retrieve(query: str, _history: Any) -> RetrievalResult:
+        nonlocal retrievals
+        retrievals += 1
+        return await _retrieve_visual(query)
+
+    async def complete(**_kwargs: Any) -> AsyncIterator[str]:
+        nonlocal completions
+        completions += 1
+        return _tokens("the drawing shows it [1]")
+
+    failed = False
+    original = PGAgentSessionRepository._write_host_update
+
+    async def fail_once(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise failure
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(PGAgentSessionRepository, "_write_host_update", fail_once)
+    application, coordinator = _answer_runtime(
+        store, fast=_fast_answer(complete=complete, retrieve=retrieve)
+    )
+    creation = await store.create_run(
+        owner_id=_OWNER,
+        request=_answer_run_request(),
+        idempotency_fingerprint=_REQUEST_FINGERPRINT,
+    )
+    await coordinator.start()
+    coordinator.wake()
+    try:
+        await _settle(_status_is(store, creation.run.run_id, "succeeded"))
+    finally:
+        await coordinator.aclose()
+        await application.aclose()
+
+    assert failed
+    assert (retrievals, completions) == (2, 1)
+    routing = await store.load_routing(owner_id=_OWNER, run_id=creation.run.run_id)
+    assert routing is not None
+    snapshot = await _read_session(store, creation.run.run_id, routing.agent_session_id)
+    assert [entry.entry_type for entry in snapshot.tree.ancestry()] == [
         "user_message",
         "assistant_message",
     ]
-    assert [getattr(entry, "acceptance_id", None) for entry in ancestry] == [
-        creation.run.run_id,
-        creation.run.run_id,
-    ]
-    assert ancestry[1].parent_entry_id == ancestry[0].entry_id
-    assert not any(isinstance(record.value, HostTurnReservation) for record in snapshot.registers)
-
-    async with cast(Any, store)._operation_pool.acquire() as conn:
-        state = await conn.fetchval(
-            "SELECT state FROM dlightrag_answer_run_stages"
-            " WHERE owner_id = $1 AND run_id = $2 AND stage_intent_id = $3",
-            _OWNER,
-            uuid.UUID(creation.run.run_id),
-            uuid.UUID(final_stage_id.value),
-        )
-    staged = json.loads(state) if isinstance(state, str) else state
-    assert staged["result"] == run.result
-    assert staged["result_digest"] == canonical_json(run.result)
-    assert finish_success_calls == 0
+    assert not any(record.ref.kind == "session_fault" for record in snapshot.registers)
 
 
-async def test_fast_failure_clears_reservation_and_keeps_unanswered_user(
+async def test_a_failed_fast_turn_keeps_its_question_and_leaves_the_session_usable(
     store: FingerprintingRunStore,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repository_calls = {"load": 0, "refresh": 0}
-    original_load = PGAgentSessionRepository.load
-    original_refresh = PGAgentSessionRepository.refresh
+    """A model that fails ends the Run, not the Session: the question stays, nothing is faulted."""
 
-    async def counted_load(repository: Any, session_id: SessionId) -> Any:
-        repository_calls["load"] += 1
-        return await original_load(repository, session_id)
+    async def complete(**_kwargs: Any) -> Any:
+        raise RuntimeError("generation failed")
 
-    async def counted_refresh(
-        repository: Any,
-        session_id: SessionId,
-        *,
-        previous: Any,
-    ) -> Any:
-        repository_calls["refresh"] += 1
-        return await original_refresh(repository, session_id, previous=previous)
-
-    monkeypatch.setattr(PGAgentSessionRepository, "load", counted_load)
-    monkeypatch.setattr(PGAgentSessionRepository, "refresh", counted_refresh)
-
-    class FailingSynthesizer:
-        async def generate_stream(self, *_args: Any, **_kwargs: Any) -> Any:
-            raise RuntimeError("generation failed")
-
-    profile = ModelProfile(context_window_tokens=1_000_000)
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(AnswerSynthesizer, FailingSynthesizer()),
-        retrieve_knowledge_base=_retrieve_visual,
-        model_profile=profile,
-        telemetry=NOOP_TELEMETRY,
-        resolved_mode="fast",
-        search_toolchain=SearchToolchain(),
-    )
-    application, coordinator = _answer_runtime(store, orchestrator=orchestrator)
+    application, coordinator = _answer_runtime(store, fast=_fast_answer(complete=complete))
     await coordinator.start()
     request = _answer_run_request()
     creation = await store.create_run(
@@ -1389,21 +1363,9 @@ async def test_fast_failure_clears_reservation_and_keeps_unanswered_user(
 
     routing = await store.load_routing(owner_id=_OWNER, run_id=creation.run.run_id)
     assert routing is not None
-    # The routing boundary adds one refresh before Fast acceptance/failure, and a
-    # failed Fast turn records its Fork Point through the Session read, because no
-    # settled view was driven on a path that produced none.
-    assert repository_calls == {"load": 2, "refresh": 3}
-    reader = PGAgentSessionRepository(
-        pool=cast(Any, store)._operation_pool,
-        owner_id=_OWNER,
-        run_id=uuid.UUID(creation.run.run_id),
-        worker_id="reader",
-        lease_owner="reader",
-        fencing_epoch=1,
-    )
-    snapshot = await reader.load(SessionId(routing.agent_session_id))
+    snapshot = await _read_session(store, creation.run.run_id, routing.agent_session_id)
     assert [entry.entry_type for entry in snapshot.tree.ancestry()] == ["user_message"]
-    assert not any(isinstance(record.value, HostTurnReservation) for record in snapshot.registers)
+    assert not any(record.ref.kind == "session_fault" for record in snapshot.registers)
 
 
 async def test_a_continuation_of_a_failed_fast_turn_still_sees_its_question(
@@ -1411,29 +1373,18 @@ async def test_a_continuation_of_a_failed_fast_turn_still_sees_its_question(
 ) -> None:
     """The turn being continued is the context, even when it never got an answer.
 
-    A failed Fast turn leaves its user entry unanswered, and `fold_entries` omits an
-    unanswered Host turn from model history — correctly, since it is not history. A
-    continuation then has neither that fold nor any injected history (a Session-backed
-    continuation injects none), so the question would vanish entirely.
+    A failed Fast turn leaves its user entry unanswered, and Fast leaves an unanswered question out
+    of the history once a later turn has come after it. A continuation is that later turn, so the
+    question it continues must still reach the model.
     """
-    histories: list[PriorTurns] = []
+    sent: list[list[dict[str, Any]]] = []
 
-    class FailingSynthesizer:
-        async def generate_stream(self, *_args: Any, **kwargs: Any) -> Any:
-            # What the answer model would have received, not a value prepared before it.
-            histories.append(kwargs["conversation_history"])
-            raise RuntimeError("generation failed")
+    async def complete(**kwargs: Any) -> Any:
+        # What the answer model would have received, not a value prepared before it.
+        sent.append(kwargs["messages"])
+        raise RuntimeError("generation failed")
 
-    profile = ModelProfile(context_window_tokens=1_000_000)
-    failing = AnswerOrchestrator(
-        synthesizer=cast(AnswerSynthesizer, FailingSynthesizer()),
-        retrieve_knowledge_base=_retrieve_visual,
-        model_profile=profile,
-        telemetry=NOOP_TELEMETRY,
-        resolved_mode="fast",
-        search_toolchain=SearchToolchain(),
-    )
-    application, coordinator = _answer_runtime(store, orchestrator=failing)
+    application, coordinator = _answer_runtime(store, fast=_fast_answer(complete=complete))
     await coordinator.start()
     try:
         request = _answer_run_request()
@@ -1466,8 +1417,8 @@ async def test_a_continuation_of_a_failed_fast_turn_still_sees_its_question(
         await coordinator.aclose()
         await application.aclose()
 
-    child_history = str(histories[-1].messages)
-    assert "why" in child_history
+    # The question the first turn never got an answer to is a user message of the second's history.
+    assert {"role": "user", "content": "why"} in sent[-1]
 
 
 async def test_async_children_run_while_parent_progresses_and_barrier_adopts_results(
@@ -1541,14 +1492,9 @@ async def test_async_children_run_while_parent_progresses_and_barrier_adopts_res
         "output_tokens": 2,
     }
     assert run.result["trace"]["usage"]["inclusive_usage_details"]["input_tokens"] >= 16
-    # The Run states what its Agent's processes could be confined to, so a deployment
-    # without a kernel seam is visible in the record it produced (ADR 0024).
-    confinement = run.result["trace"]["agent_shell_confinement"]
-    assert (
-        confinement == "disabled"
-        or confinement.startswith("landlock:abi")
-        or confinement == "unavailable"
-    )
+    # The Run states what its Agent's processes run in, in the record it produced (ADR 0122): this
+    # runtime composes none (`_answer_runtime` disables the execution environment), and says so.
+    assert run.result["trace"]["agent_shell_confinement"] == "disabled"
 
 
 class _SiblingFailSucceedProvider(_AsyncChildProvider):
@@ -2073,17 +2019,25 @@ async def test_workspace_link_correction_attaches_and_publishes_the_report(
         assert "attached report.html" in json.dumps(kwargs["messages"])
         return AssistantTurn(text=final_answer, tool_calls=(), stop_reason="stop")
 
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(AnswerSynthesizer, _CitingSynthesizer()),
-        retrieve_knowledge_base=_retrieve_visual,
+    orchestrator = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(_retrieve_visual),
+        context_factory=ContextAssembler,
         model_func=model,
         model_profile=ModelProfile(context_window_tokens=1_000_000),
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="research",
-        injected_tools=[
-            attach_artifact_tool(root, scheduler=AccessScheduler(), limits=PublicationLimits())
-        ],
-        search_toolchain=SearchToolchain(),
+        facts=RunFacts(
+            resolved={
+                ConnectionsModule.key: ConnectionsResolved(
+                    tools=(
+                        attach_artifact_tool(
+                            root, scheduler=AccessScheduler(), limits=PublicationLimits()
+                        ),
+                    )
+                )
+            }
+        ),
     )
     monkeypatch.setattr(orchestrator, "artifact_root", lambda: root)
     plan = AgentRunPlan.from_tools(
@@ -2182,17 +2136,25 @@ async def test_the_terminal_commit_stores_a_converted_products_view_from_the_run
             text="[Report](artifact:report.html)", tool_calls=(), stop_reason="stop"
         )
 
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(AnswerSynthesizer, _CitingSynthesizer()),
-        retrieve_knowledge_base=_retrieve_visual,
+    orchestrator = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(_retrieve_visual),
+        context_factory=ContextAssembler,
         model_func=model,
         model_profile=ModelProfile(context_window_tokens=1_000_000),
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="research",
-        injected_tools=[
-            attach_artifact_tool(root, scheduler=AccessScheduler(), limits=PublicationLimits())
-        ],
-        search_toolchain=SearchToolchain(),
+        facts=RunFacts(
+            resolved={
+                ConnectionsModule.key: ConnectionsResolved(
+                    tools=(
+                        attach_artifact_tool(
+                            root, scheduler=AccessScheduler(), limits=PublicationLimits()
+                        ),
+                    )
+                )
+            }
+        ),
     )
     monkeypatch.setattr(orchestrator, "artifact_root", lambda: root)
     plan = AgentRunPlan.from_tools(
@@ -2297,16 +2259,17 @@ async def test_a_research_run_leases_its_browser_on_first_need_and_returns_it_at
         # Run is claimed.
         return await make_resource_reader(registries[0], window_tokens)(request, runtime)
 
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(AnswerSynthesizer, _CitingSynthesizer()),
-        retrieve_knowledge_base=_retrieve_visual,
+    orchestrator = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(_retrieve_visual),
+        context_factory=ContextAssembler,
         model_func=model,
         model_profile=ModelProfile(context_window_tokens=1_000_000),
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="research",
         resource_reader=read,
-        browser=inert_browser_host(),
-        search_toolchain=SearchToolchain(),
+        browsing=inert_browsing(),
+        registry=ResourceRegistry(),
     )
     plan = AgentRunPlan.from_tools(
         orchestrator.prepare_run("Read the page").tools,
@@ -2442,14 +2405,14 @@ async def test_publication_correction_is_one_linked_agent_operation(
         return turns.pop(0)
 
     profile = ModelProfile(context_window_tokens=1_000_000)
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(AnswerSynthesizer, _CitingSynthesizer()),
-        retrieve_knowledge_base=_retrieve_visual,
+    orchestrator = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(_retrieve_visual),
+        context_factory=ContextAssembler,
         model_func=model,
         model_profile=profile,
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="research",
-        search_toolchain=SearchToolchain(),
     )
     probe = orchestrator.prepare_run("why")
     plan = AgentRunPlan.from_tools(
@@ -2465,13 +2428,13 @@ async def test_publication_correction_is_one_linked_agent_operation(
         answer: str,
         attachments: Any,
         limits: Any,
-        contexts: Any,
+        evidence: Any,
         protected_digests: Any = frozenset(),
         protected_index: Any = None,
         protected_text_exempt_names: Any = (),
     ) -> PublicationPlan:
         nonlocal publication_calls
-        del attachments, limits, contexts, protected_digests, protected_index
+        del attachments, limits, evidence, protected_digests, protected_index
         del protected_text_exempt_names
         publication_calls += 1
         if publication_calls == 1:
@@ -2495,7 +2458,7 @@ async def test_publication_correction_is_one_linked_agent_operation(
         )
 
     monkeypatch.setattr(
-        "dlightrag.engine.answer.execution.executor._publication_plan", publication_plan
+        "dlightrag.application.answer.execution.finish.publication_plan", publication_plan
     )
     control_polls = 0
     acknowledged_controls: set[int] = set()
@@ -2644,6 +2607,10 @@ async def test_publication_correction_is_one_linked_agent_operation(
     users = [entry for entry in snapshot.tree.ancestry() if isinstance(entry, UserMessageEntry)]
     assert users[-3].content == "queued follow-up"
     assert users[-2].content == "late steer becomes follow-up"
+    # A Fork continues after the corrected answer, not after the one that was refused.
+    corrected_head = snapshot.tree.lane(LaneId.main()).head_entry_id
+    assert corrected_head is not None
+    assert routing.fork_point_entry_id == corrected_head.value
 
 
 async def test_research_empty_canonical_uses_concurrently_advanced_refresh_for_restore(
@@ -2654,7 +2621,7 @@ async def test_research_empty_canonical_uses_concurrently_advanced_refresh_for_r
     original_refresh = PGAgentSessionRepository.refresh
     original_transact = PGAgentSessionRepository.transact
     original_decode = pg_session_repository._decode_entry
-    original_restore = answer_executor_module._restore_durable_evidence
+    original_restore = research_driver_module.restore_durable_evidence
     counters = {"load": 0, "refresh": 0, "decoded_rows": 0}
     injected = False
     restored: list[SessionId] = []
@@ -2726,7 +2693,7 @@ async def test_research_empty_canonical_uses_concurrently_advanced_refresh_for_r
     monkeypatch.setattr(PGAgentSessionRepository, "refresh", counted_refresh)
     monkeypatch.setattr(PGAgentSessionRepository, "transact", concurrent_transact)
     monkeypatch.setattr(pg_session_repository, "_decode_entry", counted_decode)
-    monkeypatch.setattr(answer_executor_module, "_restore_durable_evidence", tracked_restore)
+    monkeypatch.setattr(research_driver_module, "restore_durable_evidence", tracked_restore)
 
     async def model(**_kwargs: Any) -> AssistantTurn:
         return AssistantTurn(
@@ -2737,14 +2704,14 @@ async def test_research_empty_canonical_uses_concurrently_advanced_refresh_for_r
         )
 
     profile = ModelProfile(context_window_tokens=1_000_000)
-    orchestrator = AnswerOrchestrator(
-        synthesizer=cast(AnswerSynthesizer, _CitingSynthesizer()),
-        retrieve_knowledge_base=_retrieve_visual,
+    orchestrator = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(_retrieve_visual),
+        context_factory=ContextAssembler,
         model_func=model,
         model_profile=profile,
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="research",
-        search_toolchain=SearchToolchain(),
     )
     plan = AgentRunPlan.from_tools(
         orchestrator.prepare_run("why").tools,
@@ -2778,8 +2745,9 @@ async def test_research_empty_canonical_uses_concurrently_advanced_refresh_for_r
 def _answer_runtime(
     store: FingerprintingRunStore,
     *,
-    orchestrator: AnswerOrchestrator | None = None,
-    history_sink: list[PriorTurns] | None = None,
+    orchestrator: RunOrchestrator | None = None,
+    history_sink: list[list[dict[str, Any]]] | None = None,
+    fast: FastAnswer | None = None,
     registry: ResourceRegistry | Callable[[dict[str, Any]], ResourceRegistry] | None = None,
     lineage_adoption: bool = True,
     browser_provider: BrowserProvider | None = None,
@@ -2788,7 +2756,8 @@ def _answer_runtime(
     """Compose the final executor and coordinator over the throwaway database.
 
     A ``registry`` factory is given what the executor prepares the Run with, as the
-    resolver is, and ``prepared`` collects each such call.
+    resolver is, and ``prepared`` collects each such call. A Fast Run answers with ``fast``, or
+    with the cited answer, and ``history_sink`` collects the messages its model is sent.
     """
     config = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
         runtime=RuntimeConfig(
@@ -2804,19 +2773,20 @@ def _answer_runtime(
     )
     components = _compose(config)
     application = Application(config, components)
-    orchestrator = orchestrator or AnswerOrchestrator(
-        synthesizer=cast(AnswerSynthesizer, _CitingSynthesizer(history_sink)),
-        retrieve_knowledge_base=_retrieve_visual,
+    fast = fast or _fast_answer(sent=history_sink)
+    orchestrator = orchestrator or RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(_retrieve_visual),
+        context_factory=ContextAssembler,
         model_profile=ModelProfile(context_window_tokens=1_000_000),
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="fast",
-        search_toolchain=SearchToolchain(),
     )
 
     executor = AnswerExecutor(
+        modules=(),
         store=store,
         blob_store=PGRunBlobStore(),
-        pool=components.pool,
         warm=components.retrieval.warm,
         retrieve=components.retrieval.retrieve_result,
         planning=components.retrieval,
@@ -2829,12 +2799,15 @@ def _answer_runtime(
         ),
         settings=answer_executor_settings(config),
         telemetry=NOOP_TELEMETRY,
-        model_invocation_fingerprint_for_role=lambda role: ModelInvocationFingerprint(
-            "openai", f"test-{role}-model", None, "chat_completion"
+        # The models `_answer_run_input` pins: a Run accepted before the pin existed resolves at the
+        # head and runs only where the head's models are those.
+        bindings=static_source(
+            ModelSettings(model="test-default-model"),
+            **{role: ModelSettings(model=f"test-{role}-model") for role in MODEL_ROLE_NAMES},
         ),
         execution_environment=config.answer.agent.execution_environment,
-        shell_confinement=ConfinementPolicy(),
-        search_toolchain=SearchToolchain(),
+        agent_layers=DeclaredLayers(),
+        sandbox=HostSandboxProvider(),
         browser=(
             AgentBrowserBinding(
                 browser_provider, browser_settings(idle=30.0), idle_accounts_binding()
@@ -2849,17 +2822,18 @@ def _answer_runtime(
         if prepared is not None:
             prepared.append(kwargs)
         return OrchestratorRun(
-            orchestrator=orchestrator,
+            orchestrator=orchestrator if kwargs["accepted"].research else None,
+            image_budget=None,
             image_descriptions=[],
             query_images=None,
             history=projected,
-            fast_history_targets=(),
+            fast=fast,
             current_image_count=0,
             workspaces=["default"],
             registry=registry(kwargs) if callable(registry) else registry,
         )
 
-    executor.prepare_orchestrated_run = _prepare  # type: ignore[method-assign]
+    stand_in_for_assembly(executor, _prepare)
     coordinator = RunCoordinator(
         store=store,
         executors={"answer": executor},
@@ -2869,30 +2843,57 @@ def _answer_runtime(
     return application, coordinator
 
 
-class _CitingSynthesizer:
-    #: The history each answer received: what its model would see.
-    _history_sink: list[PriorTurns] | None = None
+def _tokens(text: str) -> AsyncIterator[str]:
+    async def stream() -> AsyncIterator[str]:
+        yield text
 
-    def __init__(self, history_sink: list[PriorTurns] | None = None) -> None:
-        self._history_sink = history_sink
+    return stream()
 
-    async def generate_stream(
-        self,
-        query: str,
-        contexts: Any,
-        conversation_history: PriorTurns | None = None,
-        memory_text: str = "",
-        current_images: list[dict[str, Any]] | None = None,
-        image_budget: Any = None,
-    ) -> tuple[Any, AsyncIterator[str]]:
-        del current_images, memory_text, image_budget
-        if self._history_sink is not None:
-            self._history_sink.append(conversation_history or PriorTurns())
 
-        async def _stream() -> AsyncIterator[str]:
-            yield "the drawing shows it [1]"
+def _fast_answer(
+    *,
+    sent: list[list[dict[str, Any]]] | None = None,
+    complete: Callable[..., Any] | None = None,
+    retrieve: Callable[[str, Any], Any] | None = None,
+) -> FastAnswer:
+    """What a Fast Run answers with: the visual passage retrieved, and an answer citing it.
 
-        return contexts, AnswerStream(_stream())
+    ``sent`` collects the messages each call to the model receives, which is the history it saw.
+    """
+    profile = ModelProfile(context_window_tokens=1_000_000)
+
+    async def cite(**kwargs: Any) -> AsyncIterator[str]:
+        if sent is not None:
+            sent.append(kwargs["messages"])
+        return _tokens("the drawing shows it [1]")
+
+    async def retrieve_visual(query: str, _history: Any) -> RetrievalResult:
+        return await _retrieve_visual(query)
+
+    return FastAnswer(
+        composer=FastComposer(
+            image_policy=answer_image_policy(max_images=4), model_profile=profile
+        ),
+        complete=complete or cite,
+        retrieve=retrieve or retrieve_visual,
+        targets=(),
+        model_profile=profile,
+        query_images=None,
+        image_budget=None,
+    )
+
+
+async def _read_session(store: FingerprintingRunStore, run_id: str, session_id: str) -> Any:
+    """The Session as it is stored, read the way the Run's own worker would."""
+    repository = PGAgentSessionRepository(
+        pool=cast(Any, store)._operation_pool,
+        owner_id=_OWNER,
+        run_id=uuid.UUID(run_id),
+        worker_id="reader",
+        lease_owner="reader",
+        fencing_epoch=1,
+    )
+    return await repository.load(SessionId(session_id))
 
 
 async def _retrieve_visual(query: str) -> RetrievalResult:

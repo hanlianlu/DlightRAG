@@ -24,6 +24,7 @@ from httpx import ASGITransport, AsyncClient, Response
 
 from dlightrag.adapters.http.server import create_app
 from dlightrag.adapters.postgres.answer.memory_settings import PGMemorySettingsStore
+from dlightrag.agent_modules.profile_memory.memory import MemoryCapability
 from dlightrag.application.access.principal import (
     DEPLOYMENT_OWNER_ID,
     owner_id_from_principal,
@@ -31,7 +32,6 @@ from dlightrag.application.access.principal import (
 from dlightrag.application.config.loading import set_config
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.memory.service import MemoryService
-from dlightrag.engine.answer.memory import MemoryCapability
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime
 from tests.integration.test_agent_accounts_web_pg import (
     CSRF_COOKIE,
@@ -95,14 +95,6 @@ class Deployment:
 async def deployed(mode: str) -> AsyncIterator[Deployment]:
     config = DlightragConfig(
         _env_file=None,
-        models={
-            "chat": {
-                "roles": {
-                    role: {"model": "fixture-model"}
-                    for role in ("extract", "query", "keyword", "vlm")
-                }
-            }
-        },
         access={
             "auth_mode": mode,
             "jwt_verification_key": JWT_KEY,

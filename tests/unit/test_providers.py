@@ -96,18 +96,31 @@ class TestProviderRegistry:
             api_family=cast(Any, api_family),
             timeout=12.5,
             max_retries=5,
+            request_headers={"X-Gateway-Key": "gateway-key"},
         )
         provider = provider_for(settings)
         with patch(f"dlightrag.engine.ai.providers.{sdk}") as client_class:
             cast(Any, provider)._get_client()
 
         assert cast(Any, provider)._api_family == api_family
+        http_client = client_class.call_args.kwargs["http_client"]
         client_class.assert_called_once_with(
             api_key="test-key",
             base_url="https://gateway.example/v1",
             timeout=12.5,
             max_retries=5,
+            default_headers={"X-Gateway-Key": "gateway-key"},
+            http_client=http_client,
         )
+        # A redirect never carries the Connection's credential headers to another host.
+        assert http_client.follow_redirects is False
+
+    def test_the_gemini_client_does_not_follow_a_redirect(self) -> None:
+        provider = get_provider("gemini", api_key="test-key", api_family="interactions")
+
+        client = cast(Any, provider)._get_client()
+
+        assert client._api_client._async_httpx_client.follow_redirects is False
 
     def test_nothing_but_provider_for_builds_a_provider_from_settings(self) -> None:
         package = Path(dlightrag.__file__).resolve().parent
@@ -157,7 +170,7 @@ class TestAnthropicProvider:
                     {"role": "system", "content": "You are helpful."},
                     {"role": "user", "content": "hi"},
                 ],
-                "claude-sonnet-4-20250514",
+                "claude-sonnet-5-5",
             )
             call_kwargs = MockSDK.return_value.messages.create.call_args[1]
             assert call_kwargs["system"] == [
@@ -198,7 +211,7 @@ class TestAnthropicProvider:
                     {"role": "assistant", "content": "looking"},
                     {"role": "user", "content": "two"},
                 ],
-                "claude-sonnet-4-20250514",
+                "claude-sonnet-5-5",
                 tools=[tool],
             )
 
@@ -226,7 +239,7 @@ class TestAnthropicProvider:
         with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as MockSDK:
             MockSDK.return_value.messages.create = AsyncMock(return_value=response)
             cast(Any, p)._client = None
-            await p.complete([{"role": "user", "content": "hi"}], "claude-sonnet-4-20250514")
+            await p.complete([{"role": "user", "content": "hi"}], "claude-sonnet-5-5")
 
         request = MockSDK.return_value.messages.create.call_args[1]
         assert "system" not in request
@@ -246,7 +259,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             result = await p.complete(
                 [{"role": "user", "content": "hi"}],
-                "claude-sonnet-4-20250514",
+                "claude-sonnet-5-5",
             )
 
         assert result == "partial"
@@ -283,7 +296,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             turn = await p.complete_tool_turn_streaming(
                 [{"role": "user", "content": "q"}],
-                "claude-sonnet-4-20250514",
+                "claude-sonnet-5-5",
                 tools=[],
                 emit_text=emit_text,
             )
@@ -299,7 +312,7 @@ class TestAnthropicProvider:
         with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as MockSDK:
             MockSDK.return_value.messages.create = AsyncMock(return_value=mock_response)
             cast(Any, p)._client = None
-            await p.complete([{"role": "user", "content": "hi"}], "claude-sonnet-4-20250514")
+            await p.complete([{"role": "user", "content": "hi"}], "claude-sonnet-5-5")
             call_kwargs = MockSDK.return_value.messages.create.call_args[1]
             assert call_kwargs["max_tokens"] == 8192
 
@@ -367,7 +380,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             turn = await p.complete_tool_turn(
                 messages,
-                "claude-sonnet-4-20250514",
+                "claude-sonnet-5-5",
                 tools=[tool],
                 tool_choice="required",
             )
@@ -495,7 +508,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             turn = await p.complete_tool_turn_streaming(
                 [{"role": "user", "content": "latest inflation"}],
-                "claude-sonnet-4-20250514",
+                "claude-sonnet-5-5",
                 tools=[],
                 emit_text=emit_text,
             )
@@ -521,7 +534,7 @@ class TestAnthropicProvider:
                 type="message_start",
                 message=SimpleNamespace(
                     usage=SimpleNamespace(input_tokens=5),
-                    model="claude-sonnet-4-20250514",
+                    model="claude-sonnet-5-5",
                 ),
             )
             yield SimpleNamespace(
@@ -570,7 +583,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             turn = await p.complete_tool_turn_streaming(
                 [{"role": "user", "content": "latest inflation"}],
-                "claude-sonnet-4-20250514",
+                "claude-sonnet-5-5",
                 tools=[],
                 emit_text=emit_text,
                 emit_reasoning=emit_reasoning,
@@ -591,7 +604,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             await p.complete(
                 [{"role": "user", "content": "hi"}],
-                "claude-sonnet-4-20250514",
+                "claude-sonnet-5-5",
                 model_kwargs={"thinking": {"type": "enabled", "budget_tokens": 1024}},
             )
             call_kwargs = MockSDK.return_value.messages.create.call_args[1]
@@ -606,7 +619,7 @@ class TestAnthropicProvider:
             with pytest.raises(ValueError, match="json_schema"):
                 await p.complete(
                     [{"role": "user", "content": "hi"}],
-                    "claude-sonnet-4-20250514",
+                    "claude-sonnet-5-5",
                     response_format={"type": "json_object"},
                 )
             MockSDK.return_value.messages.create.assert_not_called()
@@ -627,7 +640,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             await p.complete(
                 [{"role": "user", "content": "hi"}],
-                "claude-sonnet-4-20250514",
+                "claude-sonnet-5-5",
                 response_format={
                     "type": "json_schema",
                     "json_schema": {"name": "demo_plan", "schema": schema, "strict": True},
@@ -693,7 +706,7 @@ class TestAnthropicProvider:
                         ],
                     }
                 ],
-                "claude-sonnet-4-20250514",
+                "claude-sonnet-5-5",
             )
             call_kwargs = MockSDK.return_value.messages.create.call_args[1]
             assert call_kwargs["messages"][0]["content"][0] == {
@@ -720,7 +733,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             result = await p.complete(
                 [{"role": "user", "content": "hi"}],
-                "claude-sonnet-4-20250514",
+                "claude-sonnet-5-5",
                 model_kwargs={"thinking": {"type": "enabled", "budget_tokens": 1024}},
             )
         assert result == "answer"
@@ -755,7 +768,7 @@ class TestAnthropicProvider:
                 t
                 async for t in cast(Any, p).stream(
                     [{"role": "user", "content": "hi"}],
-                    "claude-sonnet-4-20250514",
+                    "claude-sonnet-5-5",
                     usage_holder=holder,
                 )
             ]
@@ -814,7 +827,7 @@ class TestAnthropicProvider:
                 token
                 async for token in p.stream_tool_text(
                     messages,
-                    "claude-sonnet-4-20250514",
+                    "claude-sonnet-5-5",
                 )
             ]
 
@@ -2358,11 +2371,11 @@ class TestReasoningControlRejection:
         assert provider_reasoning_rejection(self._Rejection(message, status)) is False
 
     def test_the_failure_detail_names_the_control_and_the_remedy(self) -> None:
-        from dlightrag.engine.answer.errors import (
+        from dlightrag.engine.agent.run.effects import provider_attempt_detail
+        from dlightrag.engine.agent.run.errors import (
             REASONING_CONTROL_REJECTED_MESSAGE,
             reasoning_control_rejection_message,
         )
-        from dlightrag.engine.answer.research.runtime import provider_attempt_detail
 
         rejection = self._Rejection(
             "400 Unsupported value: 'reasoning_effort' does not support 'max'"

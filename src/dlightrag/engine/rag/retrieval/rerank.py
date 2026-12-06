@@ -5,12 +5,19 @@ import asyncio
 import json
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import Any, Protocol
 
+from dlightrag.engine.ai.bindings import Bindings, ConnectionRevokedError
+from dlightrag.engine.ai.client_cache import ClientCache, Lease, credential_digest, keyed_digest
 from dlightrag.engine.ai.completion import CompletionModel
 from dlightrag.engine.ai.contracts import ResolvedInputModality
+from dlightrag.engine.ai.fingerprints import (
+    model_endpoint_fingerprint,
+    normalized_endpoint_fingerprint,
+)
 from dlightrag.engine.ai.media import MODEL_IMAGE_MAX_PIXELS, ImagePayloadBudget
 from dlightrag.engine.ai.providers.rerank_base import (
     PreparedDocument,
@@ -20,7 +27,7 @@ from dlightrag.engine.ai.rerank import RerankModel, create_rerank_model, rerank_
 from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.settings import ModelSettings, RerankSettings
 from dlightrag.engine.ai.telemetry import Telemetry, bounded_telemetry_text
-from dlightrag.engine.rag.retrieval.rerank_breaker import RerankBreaker
+from dlightrag.engine.rag.retrieval.rerank_breaker import RerankBreaker, RerankBreakers
 from dlightrag.engine.rag.retrieval.rerank_fallback import RerankBatchError
 from dlightrag.engine.rag.workspace.settings import RERANK_DEADLINE_SECONDS
 
@@ -297,7 +304,7 @@ async def _run_http_rerank(
     )
 
 
-class _RerankCallable:
+class RerankCallable:
     __slots__ = ("_breaker", "_closeable", "_fn", "_telemetry")
 
     def __init__(
@@ -372,13 +379,11 @@ def build_rerank_func(
     supports_vision: bool | None = None,
     telemetry: Telemetry,
     breaker: RerankBreaker,
-) -> Callable[..., Any] | None:
+) -> RerankCallable | None:
     """Build one closeable rerank orchestration from immutable settings.
 
-    Workspace runtimes and the federation pass share this one construction: only
-    the chat-listwise strategy reads ``scoring_settings``, and a disabled rerank
-    yields None without any model wiring. They all talk to one endpoint, so the
-    composition root passes them one ``breaker``; none builds its own.
+    Only the chat-listwise strategy reads ``scoring_settings``, and a disabled rerank yields None
+    without any model wiring. Callers of one endpoint share its ``breaker``; none builds its own.
     """
     if not settings.enabled:
         return None
@@ -405,7 +410,7 @@ def build_rerank_func(
             batch_size=settings.batch_size,
             multimodal=multimodal,
         )
-        return _RerankCallable(
+        return RerankCallable(
             fn,
             closeable=scoring_model,
             telemetry=telemetry,
@@ -440,7 +445,7 @@ def build_rerank_func(
         score_threshold=settings.score_threshold,
         budget_factory=budget_factory,
     )
-    return _RerankCallable(
+    return RerankCallable(
         fn,
         closeable=model,
         telemetry=telemetry,
@@ -448,8 +453,137 @@ def build_rerank_func(
     )
 
 
+def rerank_endpoint(settings: RerankSettings, scorer: ModelSettings | None) -> str:
+    """What names the endpoint a reranker calls, for its breaker: the model and the host, never
+    the key or a Connection, so every revision that calls the same endpoint shares one."""
+    if scorer is not None:
+        chat = model_endpoint_fingerprint(scorer.provider, scorer.model, scorer.base_url)
+        return f"chat:{chat.provider}:{chat.model}@{chat.endpoint_fingerprint}"
+    return (
+        f"{settings.strategy}:{settings.model}@{normalized_endpoint_fingerprint(settings.base_url)}"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Reranker:
+    """One revision's reranker, as a retrieval call uses it: what reranks, and what it needs the
+    candidates to carry."""
+
+    func: RerankCallable
+    consumes_images: bool
+    strategy: str
+    model: str | None
+
+    async def aclose(self) -> None:
+        await self.func.aclose()
+
+
+class RerankerSource(Protocol):
+    """Where a Retrieval finds the reranker of the revision it runs on."""
+
+    async def resolve(self, bindings: Bindings) -> Lease[Reranker] | None:
+        """The revision's reranker on loan, or ``None`` where it names none; released when the
+        Retrieval that holds it is done."""
+        ...
+
+    async def aclose(self) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class RerankerKey:
+    """One reranker: the revision it serves, the vision verdict it was built for, and a keyed
+    digest of the keys it holds. A reranker is one per revision, and its Connection can be read
+    only by opening it, so unlike a chat client it is not shared between revisions."""
+
+    revision: str
+    vision: str
+    credentials: str
+
+    @property
+    def use(self) -> tuple[str, str]:
+        """What a rotation replaces within: the revision's reranker for the same verdict."""
+        return (self.revision, self.vision)
+
+
+class Rerankers:
+    """The rerankers of the Model Bindings revisions the process resolves through (ADR 0127).
+
+    A call resolves the reranker of the revision it holds, so a Run keeps the reranker it was
+    accepted with whatever is published since. A reranker is built once per revision and credentials
+    and kept, so a rotation reaches the next call, and one that fails to build is not kept: the
+    next call builds it again. Every reranker of one endpoint shares its breaker.
+    """
+
+    def __init__(
+        self,
+        *,
+        scheduler: ModelScheduler,
+        telemetry: Telemetry,
+        supports_vision: Callable[[Bindings], Awaitable[bool | None]],
+        breakers: RerankBreakers | None = None,
+    ) -> None:
+        self._scheduler = scheduler
+        self._telemetry = telemetry
+        self._supports_vision = supports_vision
+        self._breakers = breakers or RerankBreakers()
+        self._rerankers: ClientCache[Reranker, RerankerKey] = ClientCache()
+
+    async def resolve(self, bindings: Bindings) -> Lease[Reranker] | None:
+        """The revision's reranker on loan, or ``None`` where it names none: a reranker the cache
+        retires meanwhile (a rotation, an eviction) is closed once the lease is released."""
+        try:
+            settings = bindings.rerank()
+            scorer = bindings.rerank_scorer() if settings.enabled else None
+        except ConnectionRevokedError:
+            # No call is coming that would replace what the revision holds, so its rerankers, and
+            # the keys in them, are let go with the Connection.
+            self._rerankers.retire(lambda key: key.revision == bindings.revision)
+            raise
+        if not settings.enabled:
+            return None
+        # Asked once per revision and kept by the capability coordinator; a verdict that changes
+        # builds the reranker again, because what it reads from the candidates depends on it.
+        vision = await self._supports_vision(bindings) if scorer is not None else None
+        key = RerankerKey(
+            bindings.revision,
+            str(vision),
+            keyed_digest(
+                [settings.api_key or "", credential_digest(scorer) if scorer is not None else ""]
+            ),
+        )
+        return self._rerankers.lease(key, lambda: self._build(settings, scorer, vision))
+
+    def _build(
+        self, settings: RerankSettings, scorer: ModelSettings | None, vision: bool | None
+    ) -> Reranker:
+        func = build_rerank_func(
+            settings,
+            scoring_settings=scorer,
+            scheduler=self._scheduler,
+            supports_vision=vision,
+            telemetry=self._telemetry,
+            breaker=self._breakers.for_endpoint(rerank_endpoint(settings, scorer)),
+        )
+        if func is None:  # pragma: no cover - only an enabled reranker is built
+            raise ValueError("a disabled reranker has nothing to build")
+        return Reranker(
+            func=func,
+            consumes_images=rerank_consumes_images(settings, supports_vision=vision),
+            strategy=settings.strategy,
+            model=scorer.model if scorer is not None else settings.model,
+        )
+
+    async def aclose(self) -> None:
+        await self._rerankers.aclose()
+
+
 __all__ = [
     "LISTWISE_RERANK_SYSTEM_PROMPT",
+    "RerankCallable",
+    "Reranker",
+    "RerankerSource",
+    "Rerankers",
     "build_rerank_func",
     "rerank_consumes_images",
+    "rerank_endpoint",
 ]

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dlightrag.engine.answer.resources.lexical import (
+from dlightrag.engine.agent.run.resources.lexical import (
     bm25_rank,
     mixed_script_terms,
 )

@@ -7,19 +7,9 @@ import logging
 from collections.abc import Awaitable, Mapping
 from typing import Any, cast
 
+from dlightrag.engine.dependencies import defer_cancellation
+
 logger = logging.getLogger(__name__)
-
-
-def defer_cancellation(
-    first: asyncio.CancelledError | None,
-    current: asyncio.CancelledError,
-) -> asyncio.CancelledError:
-    """Record cancellation while allowing the remaining cleanup to run."""
-    task = asyncio.current_task()
-    if task is not None:
-        while task.cancelling():
-            task.uncancel()
-    return first if first is not None else current
 
 
 async def await_shared_cleanup[T](task: asyncio.Task[T]) -> T:

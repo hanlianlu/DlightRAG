@@ -7,16 +7,8 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from dlightrag.engine.ai.scheduler import ModelScheduler
-from dlightrag.engine.ai.settings import (
-    EmbeddingSettings,
-    ModelRoleSettings,
-    ModelSettings,
-    ModelsSettings,
-    RerankSettings,
-)
+from dlightrag.engine.ai.settings import ModelsSettings
 from dlightrag.engine.ai.telemetry import NoopTelemetry
-from dlightrag.engine.rag.retrieval.rerank_breaker import RerankBreaker
 from dlightrag.engine.rag.workspace.ports import WorkspaceCorpusBackend
 from dlightrag.engine.rag.workspace.settings import (
     CorpusSettings,
@@ -25,6 +17,7 @@ from dlightrag.engine.rag.workspace.settings import (
     RagSettings,
 )
 from dlightrag.engine.rag.workspace.workspace_rag import WorkspaceRag
+from tests.support.model_connections import lightrag_models
 
 _FAKE_STORAGE_ATTRS = ("full_docs", "chunks_vdb", "doc_status")
 
@@ -41,20 +34,8 @@ class _FakeLightRAG:
 
 def _make_service(*, workspace: str = "test_ws") -> WorkspaceRag:
     """Create a WorkspaceRag through its final constructor."""
-    model = ModelSettings(provider="openai", model="gpt-5.4-mini", api_key="test")
     settings = RagSettings(
-        models=ModelsSettings(
-            chat=ModelRoleSettings(default=model),
-            embedding=EmbeddingSettings(
-                provider="openai_compatible",
-                model="text-embedding-3-small",
-                api_key="test",
-                startup_probe=False,
-                max_concurrency=2,
-                batch_size=2,
-            ),
-            rerank=RerankSettings(enabled=False),
-        ),
+        models=ModelsSettings(),
         corpus=CorpusSettings(
             ingestion=IngestionSettings(
                 pipeline=PipelineSettings(
@@ -85,9 +66,8 @@ def _make_service(*, workspace: str = "test_ws") -> WorkspaceRag:
         workspace_id=workspace,
         settings=settings,
         backend=backend,
-        scheduler=ModelScheduler(max_concurrency=1),
+        models=lightrag_models(),
         telemetry=NoopTelemetry(),
-        rerank_breaker=RerankBreaker(),
     )
     service._initialized = True
 

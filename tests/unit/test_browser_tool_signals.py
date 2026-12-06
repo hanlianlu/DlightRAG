@@ -12,7 +12,8 @@ from typing import Any
 
 import pytest
 
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.agent_modules.agent_browser.tools import DROVE, BrowserToolHost, browser_tool
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     BrowserHolder,
     DownloadRefusal,
     FoundElements,
@@ -20,11 +21,10 @@ from dlightrag.engine.answer.agent_browser.contracts import (
     PageState,
     SessionState,
 )
-from dlightrag.engine.answer.agent_browser.run import (
+from dlightrag.engine.agent.run.agent_browser.run import (
     RunAgentBrowser,
 )
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.tools.browser import DROVE, BrowserToolHost, browser_tool
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from tests.support.agent_browser import (
     FakeLease,
     FakeLivePage,

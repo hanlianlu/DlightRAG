@@ -12,25 +12,15 @@ from unittest.mock import AsyncMock
 import pytest
 from PIL import Image
 
+from dlightrag.agent_modules.resources.tools import (
+    make_admitted_bytes_reader,
+    make_resource_reader,
+    make_resource_viewer,
+)
+from dlightrag.application.answer.research.context import _resource_manifest_context
 from dlightrag.engine.agent.environment.access import AccessScheduler
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
-from dlightrag.engine.agent.session.ids import IntentId
-from dlightrag.engine.agent.tool_content import decode_tool_content, encode_tool_content
-from dlightrag.engine.agent.tools.contracts import (
-    DeclaredSource,
-    ResourceAttachmentBytes,
-    ToolResult,
-)
-from dlightrag.engine.agent.tools.files import (
-    PreparedImageAttachment,
-    materialize_tool,
-    read_resource_tool,
-    view_tool,
-)
-from dlightrag.engine.ai.media import decode_image_base64
-from dlightrag.engine.answer.research.context import _resource_manifest_context
-from dlightrag.engine.answer.resources.converters import ConvertedResource, ExtractedVisual
-from dlightrag.engine.answer.resources.lineage import (
+from dlightrag.engine.agent.run.execution.restore import restore_registry_fetches
+from dlightrag.engine.agent.run.resources.lineage import (
     ASSET_KIND,
     LINEAGE_ADOPTION_KIND,
     SNAPSHOT_KIND,
@@ -40,21 +30,29 @@ from dlightrag.engine.answer.resources.lineage import (
     declared_sources_attribute,
     declared_sources_capability,
 )
-from dlightrag.engine.answer.resources.models import (
+from dlightrag.engine.agent.run.resources.models import (
     ResourceAdmissionError,
     ResourceInput,
     ResourceManifestEntry,
     ResourceNotFoundError,
 )
-from dlightrag.engine.answer.resources.registry import ResourceEffectOwner, ResourceRegistry
-from dlightrag.engine.answer.resources.snapshots import ConversionSnapshot
-from dlightrag.engine.answer.tools.resources import (
-    make_admitted_bytes_reader,
-    make_resource_reader,
-    make_resource_viewer,
+from dlightrag.engine.agent.run.resources.registry import ResourceEffectOwner, ResourceRegistry
+from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
+from dlightrag.engine.agent.session.ids import IntentId
+from dlightrag.engine.agent.tool_content import decode_tool_content, encode_tool_content
+from dlightrag.engine.agent.tools.contracts import ResourceAttachmentBytes, ToolResult
+from dlightrag.engine.agent.tools.files import (
+    PreparedImageAttachment,
+    materialize_tool,
+    read_resource_tool,
+    view_tool,
 )
+from dlightrag.engine.ai.media import decode_image_base64
+from dlightrag.engine.documents.converters import ConvertedResource, ExtractedVisual
 from dlightrag.engine.runtime.coordinator import LeaseLostError
 from dlightrag.engine.runtime.records import RunFetchedResource
+from dlightrag.engine.sources import DeclaredSource
+from tests.support.host_sandbox import HostEnvironment
 from tests.support.resources import printed_handle
 from tests.support.tool_helpers import tool_runtime
 from tests.unit.conftest import answer_image_policy
@@ -138,7 +136,7 @@ def tools(registry, *, lineage):
 
 def materializing(registry, workspace, *, lineage):
     return materialize_tool(
-        LocalExecutionEnvironment(workspace),
+        HostEnvironment(workspace),
         AccessScheduler(),
         admitted_bytes_reader=make_admitted_bytes_reader(registry, lineage=lineage),
     )
@@ -193,7 +191,7 @@ async def test_read_adopts_an_earlier_handle_and_reuses_its_stored_text(monkeypa
     def forbidden(*_args, **_kwargs):
         raise AssertionError("adopted snapshots never re-run parser selection")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", forbidden)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
     lineage = Loader(adopted_document(with_snapshot=True))
     async with ResourceRegistry() as registry:
         read, _ = tools(registry, lineage=lineage)
@@ -378,7 +376,7 @@ async def test_reading_a_document_the_earlier_run_never_converted_refuses(monkey
     def forbidden(*_args, **_kwargs):
         raise AssertionError("adoption must not run parser selection")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", forbidden)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
     lineage = Loader(adopted_document(with_snapshot=False))
     async with ResourceRegistry() as registry:
         read, _ = tools(registry, lineage=lineage)
@@ -480,7 +478,7 @@ async def test_an_unusable_stored_snapshot_keeps_refusing_instead_of_repairing(
     def forbidden(*_args, **_kwargs):
         raise AssertionError("a broken snapshot must not trigger conversion")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", forbidden)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
     loaded = adopted_document(with_snapshot=True)
     lineage = Loader(replace(loaded, conversion_snapshot=broken(loaded)))
     async with ResourceRegistry() as registry:
@@ -533,7 +531,7 @@ async def test_bytes_this_run_can_convert_keep_this_runs_view(
             text="This Run's own extraction.", visuals=(), converter="own", converter_version="1"
         )
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", convert)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", convert)
     loaded = adopted_document(with_snapshot=True)
     async with ResourceRegistry() as registry:
         own = registry.register(
@@ -572,7 +570,7 @@ async def test_viewing_an_unconverted_adoption_never_opens_it_to_conversion(monk
     def forbidden(*_args, **_kwargs):
         raise AssertionError("an adopted document without a stored view is never converted")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", forbidden)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
     lineage = Loader(
         LineageResourceBytes(
             resource_id=EARLIER_HANDLE,
@@ -636,7 +634,7 @@ def forbid_conversion(monkeypatch) -> None:
     def forbidden(*_args, **_kwargs):
         raise AssertionError("an adopted document is never converted here")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", forbidden)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
 
 
 def durable_rows(
@@ -674,7 +672,7 @@ def durable_rows(
     return tuple(rows.values()), blobs
 
 
-def resuming_executor(rows: tuple[RunFetchedResource, ...], blobs: dict[str, bytes]):
+def resuming_ports(rows: tuple[RunFetchedResource, ...], blobs: dict[str, bytes]):
     from tests.unit.test_answer_executor import _executor
 
     executor = _executor()
@@ -685,7 +683,7 @@ def resuming_executor(rows: tuple[RunFetchedResource, ...], blobs: dict[str, byt
         yield blobs[digest]
 
     executor._blob_store.stream = stream
-    return executor
+    return executor._store, executor._blob_store
 
 
 async def resumed_from(
@@ -695,8 +693,8 @@ async def resumed_from(
     rows, blobs = durable_rows(*writes)
     resumed = ResourceRegistry(max_attachments=max_attachments)
     try:
-        await resuming_executor(rows, blobs)._restore_registry_fetches(
-            resumed, owner_id="owner", run_id="run"
+        await restore_registry_fetches(
+            *resuming_ports(rows, blobs), resumed, owner_id="owner", run_id="run"
         )
     except BaseException:
         await resumed.aclose()

@@ -36,6 +36,10 @@ CSRF_HEADER = "X-CSRF-Token"
 _PUBLIC_WEB_PATHS = {
     "/web/login",
     "/web/logout",
+    # Static PWA assets: the manifest is often fetched without credentials, and background
+    # service-worker update checks should see the static script rather than a login redirect.
+    "/web/sw.js",
+    "/web/manifest.webmanifest",
     # An authorization server fetches this one without a cookie. It is a static document that
     # reveals only what an authorization redirect already does; see client_metadata.py.
     "/web/oauth/connections/mcp/client-metadata",
@@ -336,6 +340,7 @@ class WebAuthMiddleware(BaseHTTPMiddleware):
                         "/web/api/agent-accounts",
                         "/web/api/memory",
                         "/web/api/privacy",
+                        "/web/api/push",
                     )
                 )
                 or path == "/web/api/video-playback"

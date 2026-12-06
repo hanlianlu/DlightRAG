@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import pytest
 
+from dlightrag.agent_modules.profile_memory.memory import MemoryCapability
 from dlightrag.application.memory.service import MemoryService
-from dlightrag.engine.answer.memory import MemoryCapability
 
 
 class _Settings:

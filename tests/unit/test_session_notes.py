@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from dlightrag.engine.answer.session_notes import (
+from dlightrag.engine.agent.run.session_notes import (
     SESSION_NOTES_PLANE_UNREADABLE,
     SESSION_NOTES_PROMOTION_REFUSED,
     SESSION_NOTES_WORKING_COPY_UNREADABLE,
@@ -402,7 +402,9 @@ def test_an_unreadable_working_copy_degrades(tmp_path: Path, monkeypatch) -> Non
     def exploding(path: Path, limits: object = None):
         raise OSError("working copy is gone")
 
-    monkeypatch.setattr("dlightrag.engine.answer.session_notes.read_working_copy_notes", exploding)
+    monkeypatch.setattr(
+        "dlightrag.engine.agent.run.session_notes.read_working_copy_notes", exploding
+    )
     store = InMemoryWorkspaceStore()
     plane = _plane_with(workspace, store)
 

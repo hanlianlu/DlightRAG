@@ -92,9 +92,11 @@ class MultimodalEmbedder:
         fingerprint: ModelEndpointFingerprint,
         scheduler: ModelScheduler,
         telemetry: Telemetry,
+        max_retries: int = _MAX_RETRIES,
     ) -> None:
         if dim < 1:
             raise ValueError("Embedding dimension must be positive")
+        self._max_retries = max_retries
         self.model = model
         self.provider = provider
         self.base_url = (base_url or provider.default_base_url).rstrip("/")
@@ -148,13 +150,6 @@ class MultimodalEmbedder:
     def relevance_floor(self) -> float | None:
         """Similarity at or above which a query and a remembered fact are related."""
         return self._capabilities.relevance_floor
-
-    @property
-    def embedding_fingerprint(self) -> str:
-        """Return the canonical embedding-space identity for storage ports."""
-        endpoint = self.fingerprint.endpoint_fingerprint
-        base = f"{self.fingerprint.provider}:{self.fingerprint.model}"
-        return f"{base}@{endpoint}" if endpoint else base
 
     def _fused_input(self, description: str, image: Image.Image) -> MultimodalEmbeddingInput:
         data_uri = bounded_embedding_image_data_uri(image)
@@ -368,7 +363,7 @@ class MultimodalEmbedder:
         )
 
     async def _post(self, payload: dict[str, Any]) -> tuple[Mapping[str, Any], int]:
-        for attempt in range(_MAX_RETRIES + 1):
+        for attempt in range(self._max_retries + 1):
             response: httpx.Response | None = None
             try:
                 response = await self._client.post(self.request_url, json=payload)
@@ -379,7 +374,7 @@ class MultimodalEmbedder:
                 return data, attempt
             except (httpx.TransportError, httpx.HTTPStatusError) as exc:
                 # The dependency classification that defers a Run decides retries too.
-                if attempt >= _MAX_RETRIES or not is_transient_request_failure(exc):
+                if attempt >= self._max_retries or not is_transient_request_failure(exc):
                     raise
             delay = _retry_delay(response, attempt=attempt)
             await asyncio.sleep(delay)
@@ -451,6 +446,7 @@ def create_embedding_model(
     *,
     scheduler: ModelScheduler,
     telemetry: Telemetry,
+    max_retries: int = _MAX_RETRIES,
 ) -> MultimodalEmbedder:
     """Build a closeable embedding model from immutable settings."""
     provider = get_embed_provider(settings.provider)
@@ -470,6 +466,7 @@ def create_embedding_model(
         ),
         scheduler=scheduler,
         telemetry=telemetry,
+        max_retries=max_retries,
     )
 
 

@@ -16,7 +16,8 @@ from httpx import ASGITransport, AsyncClient
 from dlightrag.adapters.http.server import create_app
 from dlightrag.application.access.control import AccessAction
 from dlightrag.application.access.workspaces import WorkspaceRecord
-from dlightrag.application.answer_runs.service import AgentEffortOffer
+from dlightrag.application.answer.feedback import AnswerFeedback
+from dlightrag.application.answer.service.contracts import AgentEffortOffer
 from dlightrag.application.config.sections import (
     AccessControlConfig,
     AccessControlRuleConfig,
@@ -32,7 +33,6 @@ from dlightrag.application.policies.service import (
     RuntimePolicies,
     StoredPolicy,
 )
-from dlightrag.engine.answer.feedback import AnswerFeedback
 from tests.support.application_double import application_double, delegate
 from tests.support.config_helpers import mutate_config
 from tests.support.policy_store import InMemoryPolicyStore
@@ -105,13 +105,13 @@ def application(test_config: DlightragConfig, store: InMemoryPolicyStore):
     )
     created = application_double(test_config, policies=RuntimePolicies(store=store))
     created.web_conversations.turn_for_run.return_value = linked_turn()
-    created.answers.record_feedback.return_value = AnswerFeedback(
+    created.answers.feedback.record.return_value = AnswerFeedback(
         agent="main", sequence=7, value="up", reasons=(), note=None, updated_at=NOW
     )
-    created.answers.answer_feedback.return_value = ()
+    created.answers.feedback.given.return_value = ()
     # What the bootstrap reads besides the policy: one workspace everyone from the team may query.
-    created.answers.capabilities.return_value = answer_capabilities()
-    created.answers.agent_effort_offer.return_value = AgentEffortOffer(("low", "high"), None)
+    created.answers.runs.capabilities.return_value = answer_capabilities()
+    created.answers.runs.agent_effort_offer.return_value = AgentEffortOffer(("low", "high"), None)
     workspace: WorkspaceRecord = {
         "workspace": "default",
         "display_name": "Default",
@@ -260,8 +260,8 @@ async def test_a_change_to_the_policy_holds_on_the_very_next_rating_request(
     )
     assert (await retract(_ALICE), await retract(_BOB)) == (204, 204)
     assert await rate(_BOB) == 200
-    assert application.answers.record_feedback.await_count == 3, "her rating was never attempted"
-    assert application.answers.retract_feedback.await_count == 2, "her judgement is taken back"
+    assert application.answers.feedback.record.await_count == 3, "her rating was never attempted"
+    assert application.answers.feedback.retract.await_count == 2, "her judgement is taken back"
 
     # The other way round: off for everyone but the people a rule turns it on for.
     assert (
@@ -286,7 +286,7 @@ async def test_a_reader_the_policy_turns_feedback_off_for_is_told_so_and_given_n
 
     assert alice.json() == {"run_id": RUN_ID, "enabled": False, "feedback": []}
     assert bob.json() == {"run_id": RUN_ID, "enabled": True, "feedback": []}
-    application.answers.answer_feedback.assert_awaited_once()
+    application.answers.feedback.given.assert_awaited_once()
 
 
 async def test_the_bootstrap_tells_each_reader_whether_the_policy_offers_them_feedback(
@@ -332,7 +332,7 @@ async def test_a_kept_policy_that_no_longer_validates_is_unavailable_until_an_ad
         assert "rules.0.then" in detail
         assert _ALICE not in detail
         assert "maybe" not in detail
-    application.answers.record_feedback.assert_not_awaited()
+    application.answers.feedback.record.assert_not_awaited()
 
     replaced = await _send(client, "PUT", _POLICY_URL, _ADMIN, json=_OFF_FOR_ALICE)
     rated_again = await _send(client, "PUT", _FEEDBACK_URL, _BOB, json=_JUDGEMENT)
@@ -347,8 +347,8 @@ async def test_the_bootstrap_offers_each_reader_the_efforts_the_ceiling_leaves_t
 
     # The real offer over the real policies, so what the page is told is what a Run is held to.
     delegate(
-        application.answers,
-        _service(policies=application.policies),
+        application.answers.runs,
+        _service(policies=application.policies).runs,
         "agent_effort_offer",
     )
     url = f"/web/api/runtime-policies/{AGENT_EFFORT_CEILING}"
@@ -379,8 +379,8 @@ async def test_the_bootstrap_still_loads_while_the_ceiling_cannot_be_read(
     from tests.unit.test_answer_service import _service
 
     delegate(
-        application.answers,
-        _service(policies=application.policies),
+        application.answers.runs,
+        _service(policies=application.policies).runs,
         "agent_effort_offer",
     )
     store.rows[AGENT_EFFORT_CEILING] = StoredPolicy({"default": "xhigh"}, NOW, _ADMIN)

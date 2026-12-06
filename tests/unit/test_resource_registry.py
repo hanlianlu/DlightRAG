@@ -11,22 +11,24 @@ from typing import Any
 
 import pytest
 
-from dlightrag.engine.agent.session.ids import IntentId
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     RenderedPage,
     browser_failure,
 )
-from dlightrag.engine.answer.resources.formatting import format_resource_read
-from dlightrag.engine.answer.resources.models import (
+from dlightrag.engine.agent.run.resources.formatting import format_resource_read
+from dlightrag.engine.agent.run.resources.models import (
     RenderedReadTargetError,
     ResourceAdmissionError,
+    ResourceConversionError,
+    ResourceConversionRefusedError,
     ResourceCursorError,
     ResourceDecodeError,
     ResourceInput,
     ResourceNotFoundError,
+    ResourceRegistryError,
 )
-from dlightrag.engine.answer.resources.registry import (
+from dlightrag.engine.agent.run.resources.registry import (
     AgentBrowserRender,
     BrowserResourceInput,
     HostedExtract,
@@ -36,21 +38,28 @@ from dlightrag.engine.answer.resources.registry import (
     browser_download_filename,
     browser_download_media_type,
 )
-from dlightrag.engine.answer.resources.registry import (
+from dlightrag.engine.agent.run.resources.registry import (
     ResourceRegistry as _ResourceRegistry,
 )
-from dlightrag.engine.answer.resources.snapshots import ConversionSnapshot
-from dlightrag.engine.answer.web_sources.contracts import (
-    WebExtractResult,
-    WebSourceUnavailable,
+from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
+from dlightrag.engine.agent.session.ids import IntentId
+from dlightrag.engine.documents.converters import (
+    ConversionLimitError,
+    DocumentConversionError,
+    UnsafeArchiveError,
 )
 from dlightrag.engine.public_http import (
     PublicHttpFetch,
     PublicHttpPolicyError,
     PublicHttpPresentation,
 )
+from dlightrag.engine.web_sources.contracts import (
+    WebExtractResult,
+    WebSourceUnavailable,
+)
 from tests.support.agent_browser import RecordingRenderer
 from tests.support.dns import public_dns
+from tests.support.evidence import passages
 
 
 class ResourceRegistry(_ResourceRegistry):
@@ -115,7 +124,9 @@ def serve(monkeypatch: pytest.MonkeyPatch) -> Callable[[Any], Any]:
     monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
 
     def install(fetch: Any) -> Any:
-        monkeypatch.setattr("dlightrag.engine.answer.resources.registry.fetch_public_http", fetch)
+        monkeypatch.setattr(
+            "dlightrag.engine.agent.run.resources.registry.fetch_public_http", fetch
+        )
         return fetch
 
     return install
@@ -312,7 +323,7 @@ async def test_read_uses_settled_bytes_without_live_dns_validation(
         raise AssertionError("settled bytes must not re-enter the network gate")
 
     monkeypatch.setattr(
-        "dlightrag.engine.answer.resources.registry.avalidate_public_http_url",
+        "dlightrag.engine.agent.run.resources.registry.avalidate_public_http_url",
         reject_validation,
     )
     registry = ResourceRegistry()
@@ -387,7 +398,7 @@ async def test_cursor_pages_do_not_rebuild_whole_resource_windows(
 ) -> None:
     import threading
 
-    from dlightrag.engine.answer.resources import registry as registry_module
+    from dlightrag.engine.agent.run.resources import registry as registry_module
 
     input_lengths: list[int] = []
     span_threads: list[int] = []
@@ -655,17 +666,18 @@ async def test_redirect_final_url_becomes_citable_identity_and_alias(serve) -> N
     assert recovered.evidence_source(requested_id)["source_uri"] == admitted[0].url
     assert recovered.register_agent_url("https://start.example/report") == final_id
     recovered.restore_discovered_resources(
-        {
-            "chunks": [
+        passages(
+            [
                 {
+                    "chunk_id": "c1",
                     "metadata": {
                         "admission_origin": "search",
                         "source_uri": "https://start.example/report",
                         "resource_id": requested_id,
-                    }
+                    },
                 }
             ]
-        }
+        )
     )
 
 
@@ -891,7 +903,7 @@ async def test_a_read_that_decodes_late_keeps_the_snapshot_another_read_admitted
     the shared Extract. Forgetting them late dropped the snapshot the Extract had
     admitted in their place, so neither read made it durable.
     """
-    from dlightrag.engine.answer.resources import registry as registry_module
+    from dlightrag.engine.agent.run.resources import registry as registry_module
 
     decode = registry_module.decode_text
     extracted = threading.Event()
@@ -1202,7 +1214,7 @@ async def test_text_decode_windowing_and_focus_ranking_run_off_the_event_loop(
 ) -> None:
     import threading
 
-    from dlightrag.engine.answer.resources import registry as registry_module
+    from dlightrag.engine.agent.run.resources import registry as registry_module
 
     loop_thread = threading.get_ident()
     worker_threads: list[int] = []
@@ -2050,3 +2062,44 @@ def test_a_download_is_typed_by_its_name_and_then_by_a_pdf_signature(
     name: str, content: bytes, media_type: str
 ) -> None:
     assert browser_download_media_type(name, content) == media_type
+
+
+@pytest.mark.parametrize(
+    ("raised", "surfaces_as"),
+    [
+        (DocumentConversionError("resource conversion failed"), ResourceConversionError),
+        (
+            DocumentConversionError("also failed", fallback_reason="anydoc:parse:MalformedError"),
+            ResourceConversionError,
+        ),
+        (
+            ConversionLimitError("conversion total budget exhausted", converter="firecrawl-anydoc"),
+            ResourceConversionRefusedError,
+        ),
+        (UnsafeArchiveError("OOXML archive has too many entries"), ResourceConversionRefusedError),
+    ],
+)
+async def test_a_conversion_error_reaches_a_registry_caller_as_the_registrys_with_its_message(
+    monkeypatch: pytest.MonkeyPatch,
+    raised: DocumentConversionError,
+    surfaces_as: type[ResourceConversionError],
+) -> None:
+    async def failing(*args: object, **kwargs: object) -> object:
+        raise raised
+
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", failing)
+    async with ResourceRegistry(resource_secret=b"s" * 32) as registry:
+        with pytest.raises(ResourceRegistryError) as caught:
+            await registry.conversion_view(
+                "res-a", b"a,b\n1,2\n", filename="a.csv", declared_mime="text/csv"
+            )
+
+    error = caught.value
+    assert type(error) is surfaces_as
+    assert str(error) == str(raised)
+    assert (error.converter, error.converter_version, error.fallback_reason) == (
+        raised.converter,
+        raised.converter_version,
+        raised.fallback_reason,
+    )
+    assert error.__cause__ is raised

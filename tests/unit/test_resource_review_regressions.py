@@ -8,10 +8,10 @@ import struct
 
 import pytest
 
-from dlightrag.engine.answer.research.context import _resource_manifest_context
-from dlightrag.engine.answer.resources.converters import conversion_format
-from dlightrag.engine.answer.resources.models import ResourceCursorError, ResourceManifestEntry
-from dlightrag.engine.answer.resources.registry import ResourceRegistry, _CursorState
+from dlightrag.application.answer.research.context import _resource_manifest_context
+from dlightrag.engine.agent.run.resources.models import ResourceCursorError, ResourceManifestEntry
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry, _CursorState
+from dlightrag.engine.documents.converters import conversion_format
 
 
 def test_shared_cursor_codec_preserves_distinct_wire_domains_and_payloads():
@@ -21,7 +21,7 @@ def test_shared_cursor_codec_preserves_distinct_wire_domains_and_payloads():
     assert registry._resolve_cursor(read, resource_id="source") == state
     payload = struct.pack(">BIIII", 1, 1000, 2, 300, 200)
     # Read payload version is independent of the visual cursor's four-byte index.
-    from dlightrag.engine.answer.resources.registry import _CURSOR_VERSION
+    from dlightrag.engine.agent.run.resources.registry import _CURSOR_VERSION
 
     payload = bytes([_CURSOR_VERSION]) + payload[1:]
     signature = hmac.new(b"generated-cursor-secret", b"source|" + payload, hashlib.sha256).digest()[

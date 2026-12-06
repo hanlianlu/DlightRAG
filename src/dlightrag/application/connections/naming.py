@@ -19,7 +19,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Iterable, Sequence
 
-from dlightrag.engine.answer.execution.connection_binding import CONNECTION_TOOL_PREFIX
+from dlightrag.engine.agent.run.bindings import CONNECTION_TOOL_PREFIX
 
 from .models import CatalogueTool, ConnectionsError, RemoteTool
 

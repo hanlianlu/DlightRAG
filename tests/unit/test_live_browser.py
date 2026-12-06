@@ -31,18 +31,18 @@ from dlightrag.adapters.agent_browser.live import (
 from dlightrag.adapters.agent_browser.live import (
     Frame as _Frame,
 )
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     BrowserHolder,
 )
-from dlightrag.engine.answer.agent_browser.live import (
+from dlightrag.engine.agent.run.agent_browser.live import (
     LiveControl,
     LiveControlState,
     LivePreviewBudget,
     LivePreviewSettings,
     LivePreviewStep,
 )
-from dlightrag.engine.answer.agent_browser.run import (
+from dlightrag.engine.agent.run.agent_browser.run import (
     RunAgentBrowser,
 )
 from tests.support.agent_browser import FakeLeases, FakeLivePage, FakeProvider, browser_settings

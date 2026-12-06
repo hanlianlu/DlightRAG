@@ -133,16 +133,6 @@ async def corpus(_fresh_test_database: None) -> AsyncIterator[None]:
                 "pool_max_size": 6,
             }
         },
-        models={
-            "chat": {
-                "default": {
-                    "provider": "openai",
-                    "model": "pw-fake-llm",
-                    "api_key": "pw-fake-key",
-                    "timeout": 30,
-                }
-            }
-        },
     )
     set_config(cfg)
     pg_pool.bind(cfg)

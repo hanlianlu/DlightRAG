@@ -13,10 +13,10 @@ from dlightrag.engine.public_http import (
 from dlightrag.engine.rag.corpus.sources.base import AsyncDataSource, SourceDocument
 from dlightrag.engine.rag.corpus.sources.source_contract import (
     implicit_https_download_uri,
-    safe_source_filename,
     validate_download_uri,
     validate_source_uri,
 )
+from dlightrag.engine.sources import safe_source_filename
 
 logger = logging.getLogger(__name__)
 

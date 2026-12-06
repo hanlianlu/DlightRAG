@@ -12,6 +12,11 @@ import os
 import shutil
 import stat
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import (
+    AbstractContextManager,
+    AsyncExitStack,
+    nullcontext,
+)
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -25,6 +30,14 @@ from dlightrag.application.runs import (
     RunCreation,
     RunReplayer,
     RunView,
+)
+from dlightrag.engine.ai.bindings import (
+    MODEL_CONNECTION_REVOKED,
+    BindingsSource,
+    ConnectionRevokedError,
+    NoModelConfiguredError,
+    pinned_bindings,
+    pinned_to,
 )
 from dlightrag.engine.dependencies import (
     DependencyComponent,
@@ -97,26 +110,37 @@ class _ActionSpec:
     # Enqueues LightRAG pipeline work under the Run's track id, so recovery first
     # reconciles what upstream already did.
     tracks_upstream: bool
+    # Calls a model (extraction, merge summaries, a delete's knowledge-graph rebuild), so it
+    # pins a Model Bindings revision and is refused where the deployment has none.
+    calls_model: bool
 
 
 # The one list of actions; validation, recovery, and projections derive from it.
 _ACTIONS: Mapping[CorpusMutationAction, _ActionSpec] = MappingProxyType(
     {
-        "ingest": _ActionSpec(frozenset({"source", "staged_sources"}), True, False, True),
-        "replace": _ActionSpec(frozenset({"source", "staged_sources"}), True, True, True),
+        "ingest": _ActionSpec(frozenset({"source", "staged_sources"}), True, False, True, True),
+        "replace": _ActionSpec(frozenset({"source", "staged_sources"}), True, True, True, True),
         "delete": _ActionSpec(
-            frozenset({"file_paths", "filenames", "document_ids"}), False, True, False
+            frozenset({"file_paths", "filenames", "document_ids"}), False, True, False, True
         ),
-        "retry": _ActionSpec(frozenset({"document_ids", "selector"}), False, True, True),
-        "reset": _ActionSpec(frozenset({"supersedes_run_id"}), False, True, False),
-        "delete_workspace": _ActionSpec(frozenset({"supersedes_run_id"}), False, True, False),
+        "retry": _ActionSpec(frozenset({"document_ids", "selector"}), False, True, True, True),
+        "reset": _ActionSpec(frozenset({"supersedes_run_id"}), False, True, False, False),
+        "delete_workspace": _ActionSpec(
+            frozenset({"supersedes_run_id"}), False, True, False, False
+        ),
     }
 )
 
+_CONNECTION_REVOKED_MESSAGE = (
+    "A Model Connection this corpus operation needs was revoked. An administrator enters its key "
+    "again in Settings; then submit it again."
+)
 _REPAIR_REASON = "The upstream corpus outcome is not safe to repeat automatically."
 _REPAIR_REMEDY = "Inspect the public LightRAG state, repair it, then resume this Run."
 logger = logging.getLogger(__name__)
 
+#: The prepared-input field that names the Model Bindings revision the Run was accepted with.
+MODEL_BINDINGS_REVISION = "model_bindings_revision"
 _MAX_RESULT_DOCUMENTS = 100
 #: The failures of a Run that reached its documents and saw some of them fail.
 _DOCUMENT_FAILURE_KINDS = frozenset(
@@ -189,6 +213,7 @@ class CorpusMutationService:
         workspace_exists: Callable[[str], Awaitable[bool]],
         writable: bool = True,
         default_workspace: str = "default",
+        bindings: BindingsSource | None = None,
     ) -> None:
         self._source_root = Path(source_root)
         self._corpus_root = Path(corpus_root)
@@ -205,6 +230,10 @@ class CorpusMutationService:
         self._upload_limits = upload_limits
         self._writable = writable
         self._default_workspace = require_canonical_workspace_id(default_workspace)
+        #: The head a model-calling action pins, read once at the door (ADR 0127). A process that
+        #: composes no registry (the owner-data erase command) has none, and can accept only the
+        #: actions that call no model.
+        self._bindings = bindings
 
     def _require_writable(self, request: str) -> None:
         """Refuse a corpus write before any of it happens, and say who can take it."""
@@ -574,6 +603,15 @@ class CorpusMutationService:
                 else "Workspace does not exist; create it first"
             )
 
+    def _pinned_revision(self, action: CorpusMutationAction) -> str | None:
+        """The Model Bindings revision this action is accepted with. One that calls a model is
+        refused where the head is unconfigured or unreadable; ``reset`` and ``delete_workspace``
+        call none, and are accepted either way."""
+        head = self._bindings.head() if self._bindings is not None else None
+        if head is None and _ACTIONS[action].calls_model:
+            raise NoModelConfiguredError
+        return head.revision if head is not None else None
+
     async def _accept(
         self,
         *,
@@ -584,6 +622,19 @@ class CorpusMutationService:
         normalized_request: Mapping[str, Any],
         payload: Mapping[str, Any],
     ) -> RunCreation:
+        try:
+            revision = self._pinned_revision(payload["action"])
+        except NoModelConfiguredError:
+            # The door asks for a model only to pin a new Run: a keyed retry of what a key
+            # already accepted is answered from that, with or without one.
+            replay = await self.replay(
+                submitted_by=submitted_by,
+                idempotency_key=idempotency_key,
+                normalized_request=normalized_request,
+            )
+            if replay is None:
+                raise
+            return replay
         creation = await self._admission.admit(
             self._store.accept_run,
             run_id=run_id,
@@ -591,7 +642,10 @@ class CorpusMutationService:
             access_scope=RunAccessScope(kind="workspace", scope_id=workspace),
             idempotency_key=idempotency_key,
             fingerprint=run_request_fingerprint(normalized_request),
-            payload=payload,
+            payload={
+                **payload,
+                MODEL_BINDINGS_REVISION: revision,
+            },
             accepted_input={
                 "action": str(payload["action"]),
                 "workspace": workspace,
@@ -819,12 +873,15 @@ class CorpusMutationExecutor(RunExecutor):
         store: CorpusMutationStore,
         corpus_root: Path,
         workspace_exists: Callable[[str], Awaitable[bool]],
+        bindings: BindingsSource,
         now: Callable[[], datetime.datetime] | None = None,
         on_dependency_unavailable: DependencyStateCallback | None = None,
         on_dependency_recovered: DependencyStateCallback | None = None,
     ) -> None:
         self._pool = pool
         self._maintenance = maintenance
+        #: Where a Run finds the Model Bindings revision it was accepted with (ADR 0127).
+        self._bindings = bindings
         self._store = store
         self._corpus_root = Path(corpus_root)
         self._workspace_exists = workspace_exists
@@ -868,6 +925,23 @@ class CorpusMutationExecutor(RunExecutor):
                 self._on_dependency_recovered(recovered)
         return outcome
 
+    async def _pin(
+        self, action: CorpusMutationAction, raw: Mapping[str, Any], checkpoint: Mapping[str, Any]
+    ) -> AbstractContextManager[None]:
+        """The pin this action's model calls run on: the revision it was accepted with, or the
+        head for a Run accepted before there was one. An action that calls no model needs none.
+
+        Its extraction model and its embedding must be usable before the drain starts: LightRAG
+        turns a refusal into a failed document, so a revoked Connection met inside it would show
+        as every document failing instead of as the Run's own failure. A Run whose operation
+        settled only records its outcome, and needs no model."""
+        if not _ACTIONS[action].calls_model or checkpoint.get("operation_settled") is True:
+            return nullcontext()
+        bindings = await pinned_bindings(self._bindings, raw.get(MODEL_BINDINGS_REVISION))
+        bindings.chat("extract")
+        bindings.embedding()
+        return pinned_to(bindings.revision)
+
     def _defer(
         self,
         checkpoint: Mapping[str, Any],
@@ -899,6 +973,26 @@ class CorpusMutationExecutor(RunExecutor):
             track_id=str(raw.get("track_id") or _track_id(session.run_id)),
         )
         try:
+            pin = await self._pin(action, raw, checkpoint)
+        except ConnectionRevokedError:
+            if session.handoff_started and _requires_repair_resume(action, checkpoint):
+                # What an earlier attempt began upstream is not for a new Run to guess at, so the
+                # Run waits for repair, as one that met an outage after its handoff does, rather
+                # than failing and losing the state a repair needs.
+                return WaitingForRepair(_repair_checkpoint(checkpoint, ()))
+            return Failed(MODEL_CONNECTION_REVOKED, _CONNECTION_REVOKED_MESSAGE)
+        except Exception as exc:
+            # Resolving the revision precedes every upstream effect, so a wait for the registry's
+            # database or for keys the ring cannot open is an outage like any other, whatever the
+            # action; a bare connection error is the database's.
+            component = classify_transient_dependency(exc, component_hint="corpus_storage")
+            if component is None:
+                raise
+            return self._defer(checkpoint, component)
+        # The workspace is held for the whole operation: a head that moves to another embedding
+        # retires its runtime, which is then closed once this Run lets go, not under it.
+        held = AsyncExitStack()
+        try:
             if action != "delete_workspace":
                 # Submission refuses an unlisted Workspace, but a Run accepted while
                 # its Workspace was being deleted is queued behind that delete: the
@@ -916,7 +1010,7 @@ class CorpusMutationExecutor(RunExecutor):
                         "The Workspace no longer exists.",
                         result=_result(action, (), checkpoint),
                     )
-            runtime = await self._pool.acquire(workspace)
+            runtime = await held.enter_async_context(self._pool.lease(workspace))
             if _ACTIONS[action].tracks_upstream:
                 await session.enter_phase("reconciling_upstream")
                 upstream = await runtime.lightrag.aget_docs_by_track_id(checkpoint["track_id"])
@@ -930,19 +1024,22 @@ class CorpusMutationExecutor(RunExecutor):
                 checkpoint["phase"] = "repair_attempt_started"
                 await session.checkpoint_state(checkpoint, phase="repair_attempt_started")
 
-            match action:
-                case "ingest" | "replace":
-                    return await self._ingest(session, runtime, raw, checkpoint)
-                case "delete":
-                    return await self._delete(session, runtime, raw, checkpoint)
-                case "retry":
-                    return await self._retry(session, runtime, raw, checkpoint)
-                case "delete_workspace":
-                    return await self._delete_workspace(session, runtime, raw, checkpoint)
-                case "reset":
-                    return await self._reset(session, runtime, raw, checkpoint)
-                case _:
-                    assert_never(action)
+            # The drain LightRAG runs for this operation is this task's, so what it extracts
+            # with is the revision pinned here, whoever else's documents it also processes.
+            with pin:
+                match action:
+                    case "ingest" | "replace":
+                        return await self._ingest(session, runtime, raw, checkpoint)
+                    case "delete":
+                        return await self._delete(session, runtime, raw, checkpoint)
+                    case "retry":
+                        return await self._retry(session, runtime, raw, checkpoint)
+                    case "delete_workspace":
+                        return await self._delete_workspace(session, runtime, raw, checkpoint)
+                    case "reset":
+                        return await self._reset(session, runtime, raw, checkpoint)
+                    case _:
+                        assert_never(action)
         except WorkspaceWriteFencedError, _TrackedPipelineNotSettled:
             # A write fence or an upstream pipeline still settling is a wait, not
             # an outage: it keeps the backoff but spends none of the Run's retries.
@@ -985,6 +1082,8 @@ class CorpusMutationExecutor(RunExecutor):
             if component is not None:
                 return self._defer(checkpoint, component)
             raise
+        finally:
+            await held.aclose()
 
     async def _ingest(
         self,
@@ -1661,7 +1760,12 @@ def validate_corpus_mutation_prepared_input(
         allowed_field_sets.add(expected_fields - {"supersedes_run_id"})
     if action_spec.source_based:
         allowed_field_sets.add(expected_fields | {"sources"})
-    if frozenset(raw) not in allowed_field_sets:
+    # The pin is no part of an action's shape, and the one field a Run accepted before it existed
+    # lacks (ADR 0127): a name, or ``None`` where the deployment had published none.
+    revision = raw.get(MODEL_BINDINGS_REVISION)
+    if revision is not None and (not isinstance(revision, str) or not revision):
+        raise ValueError("Corpus Mutation model_bindings_revision is invalid")
+    if frozenset(raw) - {MODEL_BINDINGS_REVISION} not in allowed_field_sets:
         raise ValueError("Corpus Mutation input fields do not match its action")
     if action_spec.source_based:
         source = raw.get("source")

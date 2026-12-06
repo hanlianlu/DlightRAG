@@ -49,7 +49,6 @@ from dlightrag.application.config.sections import (
     PostgresSettings,
     StorageSettings,
 )
-from dlightrag.engine.ai.settings import EmbeddingSettings, ModelsSettings
 from dlightrag.engine.rag.workspace.ports import CorpusSchemaError
 from tests.support.pg import PG_CONN_KWARGS, drop_database, skip_without_postgres
 
@@ -113,11 +112,6 @@ def _config(database: str, *, service_role: str) -> DlightragConfig:
                 user=_PG_CONN_KWARGS["user"],
                 password=_PG_CONN_KWARGS["password"],
                 database=database,
-            )
-        ),
-        models=ModelsSettings(
-            embedding=EmbeddingSettings(
-                provider="voyage", model="m", api_key="k", dim=8, startup_probe=False
             )
         ),
     )

@@ -6,12 +6,13 @@ import io
 import logging
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from PIL import Image
 
+from dlightrag.engine.ai.bindings import MODEL_CALL_REFUSALS
 from dlightrag.engine.ai.concurrency import bounded_map
-from dlightrag.engine.ai.embedding import MultimodalEmbedder
+from dlightrag.engine.ai.fingerprints import ModelEndpointFingerprint
 from dlightrag.engine.ai.media import (
     decode_image_base64,
     image_url_block,
@@ -56,6 +57,21 @@ class PreparedVisualQuery:
                 raise ValueError("Prepared visual query vectors must contain finite values")
 
 
+class VisualQueryEmbedder(Protocol):
+    """What the direct visual leg needs of the embedding model whose space it searches."""
+
+    @property
+    def fingerprint(self) -> ModelEndpointFingerprint: ...
+
+    @property
+    def dim(self) -> int: ...
+
+    @property
+    def input_modality(self) -> str: ...
+
+    async def embed_query_images(self, images: list[Image.Image]) -> list[list[float]]: ...
+
+
 class DirectVisualRetriever:
     """Rank chunks by raw query-image similarity beside semantic and BM25 legs.
 
@@ -64,7 +80,7 @@ class DirectVisualRetriever:
     provider, decode, or store failure still degrades to an empty ranking.
     """
 
-    def __init__(self, *, embedder: MultimodalEmbedder, stores: Any, top_k: int) -> None:
+    def __init__(self, *, embedder: VisualQueryEmbedder, stores: Any, top_k: int) -> None:
         self._embedder = embedder
         self._stores = stores
         self._top_k = max(0, int(top_k))
@@ -88,6 +104,8 @@ class DirectVisualRetriever:
         try:
             raw_vectors = await self._embedder.embed_query_images(images)
             vectors = _immutable_vectors(raw_vectors, expected=len(images), domain=domain)
+        except MODEL_CALL_REFUSALS:
+            raise
         except Exception:
             logger.warning("Direct visual query embedding failed", exc_info=True)
             return None
@@ -115,6 +133,8 @@ class DirectVisualRetriever:
                     )
                     or []
                 )
+            except MODEL_CALL_REFUSALS:
+                raise
             except Exception:
                 logger.warning("Direct visual vector search failed", exc_info=True)
                 return []
@@ -127,6 +147,8 @@ class DirectVisualRetriever:
         )
         merged: dict[str, ContextRow] = {}
         for raw_chunks in results:
+            if isinstance(raw_chunks, MODEL_CALL_REFUSALS):
+                raise raw_chunks
             if isinstance(raw_chunks, Exception):
                 continue
             for chunk in raw_chunks:
@@ -164,7 +186,7 @@ class DirectVisualRetriever:
         return await self.search_prepared(prepared) if prepared is not None else []
 
 
-def _embedding_domain(embedder: MultimodalEmbedder) -> VisualEmbeddingDomain:
+def _embedding_domain(embedder: VisualQueryEmbedder) -> VisualEmbeddingDomain:
     """Read the vector space's identity from the embedder that defines it."""
     fingerprint = embedder.fingerprint
     return VisualEmbeddingDomain(
@@ -216,4 +238,9 @@ def _extract_images(blocks: list[dict[str, Any]] | None) -> list[Image.Image]:
     return images
 
 
-__all__ = ["DirectVisualRetriever", "PreparedVisualQuery", "VisualEmbeddingDomain"]
+__all__ = [
+    "DirectVisualRetriever",
+    "PreparedVisualQuery",
+    "VisualEmbeddingDomain",
+    "VisualQueryEmbedder",
+]

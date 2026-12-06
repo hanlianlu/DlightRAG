@@ -528,7 +528,7 @@ export class DlActivity extends LightElement {
       })}
       ${steps.length === 0 && this.brief.trim() === ''
         ? html`<p class="dl-note ${sessionStyles.quiet}">${msg('No activity yet.', {id: 'activity.none'})}</p>`
-        : html`<ol class=${styles.steps}>
+        : html`<ol class=${styles.steps} role="list">
             ${repeat(steps, (step) => step.key, (step) => this.#step(step, toolSequences))}
           </ol>`}
     `;

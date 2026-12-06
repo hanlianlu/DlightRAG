@@ -1,29 +1,29 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Execution modes and the trusted adapter boundary.
+"""Execution modes and the adapter that binds one Run's Agentspace to its sandbox.
 
-A Run's Agent either has an environment or it does not. The kernel defines the seam
-and ships the local adapter, which confines every Agent process to its Agent
-Workspace under the deployment's policy; isolation stronger than the host kernel is
-the environment the application is deployed in, not a mode (ADR 0024).
+A Run's Agent either has an environment or it does not. The kernel defines the seam and ships
+one adapter: files are the Agentspace's own, and the Run's processes run in a sandbox built from
+the declared layers (ADR 0122). There is no unconfined host path: a deployment that cannot
+reach its sandbox service defers the Run rather than running its processes beside the application.
 """
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal, Protocol
-from weakref import WeakSet
 
-from dlightrag.engine.agent.environment.confinement import ConfinementPolicy
-from dlightrag.engine.agent.environment.local import (
+from dlightrag.engine.agent.environment.agentspace import AgentspaceEnvironment, DirectoryEntry
+from dlightrag.engine.agent.environment.layers import DeclaredLayers
+from dlightrag.engine.agent.environment.sandbox import (
     CompletedProcess,
-    DirectoryEntry,
-    LocalExecutionEnvironment,
     ProcessOutputSink,
+    SandboxBinding,
+    SandboxProvider,
+    SandboxSpec,
 )
 
-type ExecutionMode = Literal["disabled", "trust"]
+type ExecutionMode = Literal["disabled", "sandbox"]
 
 
 class ExecutionEnvironment(Protocol):
@@ -62,71 +62,83 @@ class ExecutionEnvironment(Protocol):
         on_output: ProcessOutputSink | None = None,
     ) -> CompletedProcess: ...
 
+    async def aclose(self) -> None:
+        """Release the Run's processes: kill its sandbox, if any. The Run settles after this."""
+        ...
+
 
 class ExecutionEnvironmentAdapter(Protocol):
     """Trusted host seam that binds one already-admitted workspace."""
 
-    def create(self, workspace: Path, *, owner_id: str | None = None) -> ExecutionEnvironment: ...
+    @property
+    def state(self) -> str:
+        """What confines the Agent's processes, as `/health` and a Run's trace report it."""
+        ...
+
+    def create(self, workspace: Path, binding: SandboxBinding) -> ExecutionEnvironment: ...
 
     async def aclose(self) -> None: ...
 
 
-class TrustExecutionAdapter:
-    """Bind DlightRAG's rooted host environment under a confinement policy.
+class SandboxExecutionAdapter:
+    """Bind a Run's Agentspace to a sandbox of the deployment's sandbox service.
 
-    The policy is required: it is what makes ``trust`` mean the deployment is
-    trusted rather than the Agent being unconfined (ADR 0024). Tests that exercise
-    the environment's own mechanics build a ``LocalExecutionEnvironment`` directly.
+    The layers are what the sandbox mounts beside the Agentspace, and the service is the only
+    thing that starts a process: this adapter never spawns one itself.
     """
 
-    def __init__(self, confinement: ConfinementPolicy) -> None:
-        self._confinement = confinement
-        self._environments: WeakSet[LocalExecutionEnvironment] = WeakSet()
+    def __init__(self, layers: DeclaredLayers, provider: SandboxProvider) -> None:
+        self._layers = layers
+        self._provider = provider
         self._closed = False
 
-    def create(self, workspace: Path, *, owner_id: str | None = None) -> LocalExecutionEnvironment:
+    @property
+    def state(self) -> str:
+        return self._provider.state
+
+    def create(self, workspace: Path, binding: SandboxBinding) -> AgentspaceEnvironment:
         if self._closed:
             raise RuntimeError("execution adapter is closed")
-        environment = LocalExecutionEnvironment(
-            workspace,
-            confinement=self._confinement.for_agentspace(workspace, owner_id=owner_id),
+        root = workspace.expanduser().resolve()
+        layers = self._layers.for_owner(binding.owner_id)
+        sandbox = self._provider.open(SandboxSpec(binding=binding, workspace=root, layers=layers))
+        return AgentspaceEnvironment(
+            root,
+            sandbox=sandbox,
+            layer_environment=dict(pair for layer in layers for pair in layer.environment),
         )
-        self._environments.add(environment)
-        return environment
 
     async def aclose(self) -> None:
+        """Stop binding Runs and kill every sandbox the provider still holds."""
         self._closed = True
-        await asyncio.gather(*(environment.aclose() for environment in tuple(self._environments)))
+        await self._provider.aclose()
 
 
-def confinement_state(mode: ExecutionMode) -> str:
-    """Return what this deployment can enforce, as `/health` and a Run report it.
-
-    ``disabled`` is a fact about the deployment rather than about the host, so it is
-    answered here; every other answer is the host's, which is what keeps an
-    unconfined host visible instead of implied (ADR 0024).
-    """
-    if mode == "disabled":
-        return "disabled"
-    return ConfinementPolicy().state()
+def execution_offered(mode: ExecutionMode) -> bool:
+    """Whether an Agent has an environment in this mode: the one rule the door that decides what
+    a Run holds and the executor that resolves its adapter both ask."""
+    return mode != "disabled"
 
 
 def resolve_execution_adapter(
     mode: ExecutionMode,
     *,
-    confinement: ConfinementPolicy,
+    layers: DeclaredLayers,
+    provider: SandboxProvider | None,
 ) -> ExecutionEnvironmentAdapter | None:
     """Resolve one mode: an Agent either has an environment or it does not."""
-    if mode == "disabled":
+    if not execution_offered(mode):
         return None
-    return TrustExecutionAdapter(confinement)
+    if provider is None:
+        raise ValueError("the sandbox execution environment needs a sandbox provider")
+    return SandboxExecutionAdapter(layers, provider)
 
 
 __all__ = [
     "ExecutionEnvironment",
     "ExecutionEnvironmentAdapter",
     "ExecutionMode",
-    "TrustExecutionAdapter",
-    "confinement_state",
+    "SandboxExecutionAdapter",
+    "execution_offered",
     "resolve_execution_adapter",
 ]

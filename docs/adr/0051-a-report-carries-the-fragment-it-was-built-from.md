@@ -18,7 +18,7 @@ A Resource — an upload, a fetched page, a **published Artifact** — is digest
 adoptable by a later Run of the same Session, and it is immutable, because its identity *is* its
 bytes ([ADR 0013](0013-lineage-adoption-of-earlier-run-resources.md), [ADR 0023](0023-a-published-product-is-a-resource.md)).
 The Agent Workspace is mutable and is not carried: a Run's tree is never read by the next one, and
-the Session's `notes/` is the one exception ([composition.py](../../src/dlightrag/engine/answer/tools/composition.py)).
+the Session's `notes/` is the one exception ([module.py](../../src/dlightrag/agent_modules/environment/module.py)).
 
 For a deliverable whose bytes *are* the product — a workbook, a Word file, a PNG — that is a
 complete loop: `materialize` the published version, edit the copy, publish again. A generated

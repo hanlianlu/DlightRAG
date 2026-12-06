@@ -8,9 +8,7 @@ from pydantic import Field, model_validator
 from dlightrag.application.access.workspaces import (
     validate_query_workspace_selection,
 )
-from dlightrag.application.corpus_admin.file_panel import FILE_PANEL_PAGE_DEFAULT_LIMIT
-from dlightrag.application.corpus_admin.service import IngestSpec
-from dlightrag.engine.answer.client_contracts import (
+from dlightrag.application.answer.client_contracts import (
     MAX_QUERY_IMAGES,
     AnswerAttachmentLink,
     AnswerRequestContract,
@@ -19,6 +17,8 @@ from dlightrag.engine.answer.client_contracts import (
     QueryImage,
     RetrieveRequestContract,
 )
+from dlightrag.application.corpus_admin.file_panel import FILE_PANEL_PAGE_DEFAULT_LIMIT
+from dlightrag.application.corpus_admin.service import IngestSpec
 
 
 class MCPInput(ClientContractModel):

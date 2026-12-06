@@ -68,7 +68,7 @@ class DlWorkspaceCreate extends LightElement {
 
   protected override render(): TemplateResult {
     return html`
-      <input class="dl-popover-input" type="text"
+      <input class="dl-input dl-popover-input" type="text"
              placeholder=${msg('New workspace...', {id: 'workspaceCreate.placeholder'})}
              aria-label=${msg('New workspace name', {id: 'workspaceCreate.nameAria'})} ?disabled=${this.pending}
              @click=${(event: Event) => { event.stopPropagation(); }}

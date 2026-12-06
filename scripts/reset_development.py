@@ -65,7 +65,14 @@ _DEFAULT_PG = {
 _REQUIRED_EXTENSIONS = ("vector", "pg_textsearch", "pg_jieba", "pg_trgm")
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
 _SYSTEM_SCHEMAS = ("pg_catalog", "information_schema", "pg_toast")
-_COMPOSE_VOLUMES = ("pg18_data", "dlightrag_data", "dlightrag_agent_workspaces")
+# What marks a Run's sandbox container, and its egress sidecar: the sandbox service turns the
+# metadata the application sets (OpenSandboxSettings.role, `agent-run` unless a test says otherwise) into container labels, and
+# labels each sidecar with the sandbox's id. Sandboxes are not Compose containers, so `down` leaves
+# them, and one that mounts a volume keeps it from being removed.
+_SANDBOX_LABEL = "dlightrag=agent-run"
+_SANDBOX_ID_LABEL = "opensandbox.io/id"
+_EGRESS_SIDECAR_LABEL = "opensandbox.io/egress-sidecar-for"
+_COMPOSE_VOLUMES = ("postgres_data", "dlightrag_data", "dlightrag_agent_workspaces")
 # The volumes the reset keeps, each with the reason. `compose down -v` deletes every volume Compose
 # labelled, kept ones included, so the reset runs `down` and deletes _COMPOSE_VOLUMES by name.
 _KEPT_COMPOSE_VOLUMES: dict[str, str] = {}
@@ -171,7 +178,7 @@ def _workspace_root(
     execution = env.get("DLIGHTRAG_ANSWER__AGENT__EXECUTION_ENVIRONMENT") or agent.get(
         "execution_environment"
     )
-    if str(execution or "disabled").strip() != "trust":
+    if str(execution or "disabled").strip() != "sandbox":
         return None
     configured = env.get("DLIGHTRAG_ANSWER__AGENT__WORKSPACE_ROOT") or agent.get("workspace_root")
     if configured is None or str(configured).strip() in {"", "null", "None", "~"}:
@@ -389,6 +396,48 @@ def _resolved_volume_names(project: str) -> tuple[list[str], dict[str, str]] | s
     return deleted, kept
 
 
+def _remove_sandboxes_mounting(names: list[str], report: ResetReport) -> bool:
+    """Force-remove the Run sandboxes that mount one of these volumes, and their egress sidecars."""
+    sandbox_ids: dict[str, str] = {}  # container id -> sandbox id
+    for name in names:
+        listed = _docker(
+            "ps",
+            "-a",
+            "--filter",
+            f"label={_SANDBOX_LABEL}",
+            "--filter",
+            f"volume={name}",
+            "--format",
+            f'{{{{.ID}}}} {{{{.Label "{_SANDBOX_ID_LABEL}"}}}}',
+        )
+        if listed.returncode != 0:
+            report.fail(
+                "compose-down",
+                f"docker ps for sandboxes mounting {name} failed: "
+                f"{listed.stderr.strip() or listed.stdout.strip()}",
+            )
+            return False
+        for line in listed.stdout.splitlines():
+            container, _, sandbox = line.partition(" ")
+            if container:
+                sandbox_ids[container] = sandbox.strip()
+    containers = list(sandbox_ids)
+    for sandbox in {sandbox for sandbox in sandbox_ids.values() if sandbox}:
+        sidecars = _docker("ps", "-aq", "--filter", f"label={_EGRESS_SIDECAR_LABEL}={sandbox}")
+        containers.extend(sidecars.stdout.split())
+    if containers:
+        removed = _docker("rm", "-f", *containers)
+        if removed.returncode != 0:
+            report.fail(
+                "compose-down",
+                "docker rm -f of the sandboxes failed: "
+                f"{removed.stderr.strip() or removed.stdout.strip()}",
+            )
+            return False
+        report.record("sandboxes", f"removed {len(containers)} sandbox container(s)")
+    return True
+
+
 def _remove_leftover_volumes(names: list[str], report: ResetReport) -> bool:
     """Remove the named volumes that `down -v` skipped (no Compose labels) and still exist."""
     for name in names:
@@ -432,6 +481,9 @@ def run_docker_reset(
             "compose-down",
             f"docker compose down failed: {down.stderr.strip() or down.stdout.strip()}",
         )
+        return
+    # A sandbox that mounts a volume keeps Docker from removing it.
+    if not _remove_sandboxes_mounting(names, report):
         return
     # Each volume goes by name, whether or not Compose labelled it.
     if not _remove_leftover_volumes(names, report):

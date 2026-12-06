@@ -10,16 +10,15 @@ from pydantic import ValidationError
 
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.settings.projections import answer_executor_settings
-from dlightrag.engine.agent.session.ids import SessionId
-from dlightrag.engine.answer.tools.subagents import (
+from dlightrag.engine.agent.run.children.subagents import (
     MAX_CHILDREN_PER_SPAWN,
     ChildContextSnapshot,
     ChildOutcome,
     ChildRequest,
     SpawnAgentInput,
-    subagent_declarations,
-    subagent_tools,
 )
+from dlightrag.engine.agent.session.ids import SessionId
+from tests.support.modules import subagent_declarations_of, subagent_tools_of
 from tests.support.tool_helpers import tool_runtime
 from tests.unit.test_child_model_roles import _prepared_executor
 from tests.unit.test_subagents import _context_snapshot
@@ -30,7 +29,7 @@ def _children(count: int) -> list[dict[str, str]]:
 
 
 def test_a_spawn_call_admits_sixteen_children_and_refuses_a_seventeenth() -> None:
-    declared = subagent_declarations()[0].definition.parameters
+    declared = subagent_declarations_of()[0].definition.parameters
     assert declared["properties"]["children"]["maxItems"] == MAX_CHILDREN_PER_SPAWN == 16
 
     admitted = SpawnAgentInput.model_validate({"children": _children(16)})
@@ -88,7 +87,7 @@ async def test_child_concurrency_limits_how_many_children_run_at_once(
         host.run_child = run_child
         host.context_snapshot = _context_snapshot(parent_id)
 
-        spawned = await subagent_tools(host=host)[0].execute(
+        spawned = await subagent_tools_of(host)[0].execute(
             SpawnAgentInput.model_validate({"children": _children(MAX_CHILDREN_PER_SPAWN)}),
             tool_runtime(call_id="spawn", tool_name="spawn_agent"),
         )

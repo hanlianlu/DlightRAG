@@ -28,7 +28,7 @@ from opentelemetry.trace import StatusCode
 
 from dlightrag.engine.ai.contracts import ChatProvider
 from dlightrag.engine.ai.providers.base import provider_usage_buckets, usage_to_dict
-from dlightrag.engine.ai.settings import EmbeddingSettings
+from dlightrag.engine.ai.settings import EmbeddingProvider
 from dlightrag.engine.ai.telemetry import SPAN_TYPES
 from tests.unit.conftest import OtlpExport
 
@@ -236,7 +236,7 @@ _UNNAMED_BY_REGISTRY = frozenset({"jina", "openai_compatible", "voyage"})
 def _app_provider_literals() -> frozenset[str]:
     """Every provider literal the app's own enums can produce."""
     chat = get_args(ChatProvider.__value__)
-    embedding = get_args(EmbeddingSettings.model_fields["provider"].annotation)
+    embedding = get_args(EmbeddingProvider.__value__)
     return frozenset(str(value) for value in (*chat, *embedding))
 
 
@@ -248,7 +248,7 @@ def test_every_provider_the_app_can_produce_is_rendered_for_the_registry() -> No
     off-enum value until the rendering table translates it, which is what happened
     before this table existed. Totality is checked against the app's enums rather
     than against the table: a provider added to `ChatProvider` or
-    `EmbeddingSettings.provider` fails here until someone decides its rendering.
+    `EmbeddingProvider` fails here until someone decides its rendering.
     """
     from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 

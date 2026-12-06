@@ -4,12 +4,20 @@ from typing import Any
 
 import pytest
 
-from dlightrag.engine.answer.citations.contracts import SourceReference
-from dlightrag.engine.answer.citations.source_builder import (
-    SourceBuildInvariantError,
-    build_sources,
-    build_sources_from_chunks,
-)
+from dlightrag.engine.evidence.citations import source_builder
+from dlightrag.engine.evidence.citations.contracts import SourceReference
+from dlightrag.engine.evidence.citations.source_builder import SourceBuildInvariantError
+from tests.support.evidence import passages
+
+
+def build_sources(contexts: dict[str, Any]) -> list[SourceReference]:
+    return source_builder.build_sources(passages(contexts.get("chunks", [])))
+
+
+def build_sources_from_chunks(
+    chunks: list[dict[str, Any]], **options: Any
+) -> list[SourceReference]:
+    return source_builder.build_sources(passages(chunks), **options)
 
 
 def _chunk(

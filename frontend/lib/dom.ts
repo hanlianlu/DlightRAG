@@ -86,3 +86,9 @@ export function wrapTabFocus(focusable: readonly HTMLElement[], event: KeyboardE
     }
     return false;
 }
+
+/** What the text-entry control an event came from holds: the words the reader typed or changed. */
+export function typedValue(event: Event): string {
+  const field = event.currentTarget;
+  return field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement ? field.value : '';
+}

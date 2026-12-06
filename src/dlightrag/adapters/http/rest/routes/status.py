@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from dlightrag.adapters.http.application import get_application
 from dlightrag.application.config.sections import ServiceRole
-from dlightrag.application.health import ApplicationHealth
+from dlightrag.application.health import ApplicationHealth, ModelsState
 
 router = APIRouter()
 
@@ -43,17 +43,12 @@ class AnswerImageCapabilityResponse(_StatusModel):
     model: str | None = None
 
 
-class SearchToolProvenanceResponse(_StatusModel):
-    path: str
-    version: str
-    sha256: str
-
-
-#: The closed shape an operator reads: no Agent environment, none enforceable here, or
-#: the Landlock ABI this kernel offers. Produced by `confinement_state`, validated here
-#: so the wire contract cannot drift into free text.
+#: The closed shape an operator reads: no Agent environment, or the sandbox runtime the Agent's
+#: processes run in, with the secure runtime when one is configured. Produced by the sandbox
+#: provider, validated here so the wire contract cannot drift into free text.
 type AgentShellConfinementState = Annotated[
-    str, StringConstraints(pattern=r"^(disabled|unavailable|landlock:abi[0-9]+)$")
+    str,
+    StringConstraints(pattern=r"^(disabled|opensandbox:(docker|kubernetes)(\+kata)?)$"),
 ]
 
 
@@ -74,19 +69,43 @@ class AgentBrowserHealthResponse(_StatusModel):
     mailbox: bool
 
 
+#: Words from a closed set, never free text: ``/health`` is open to anyone who can reach the port,
+#: and a seed's reasons can name workspaces and Connections. They go to the log.
+type FixedCode = Annotated[str, StringConstraints(pattern=r"^[a-z_]{1,32}$")]
+
+
+class SeedFailureResponse(_StatusModel):
+    """Where the first-start seed was not applied: a section of its document, and the step."""
+
+    where: FixedCode
+    step: FixedCode
+
+
+class ModelsHealthResponse(_StatusModel):
+    """Whether the Model Bindings can serve: the head's ``revision`` when ready, the ``failures``
+    (at most ten of ``failure_count``) of a first-start seed that was not applied, or what to do
+    about a corpus the embedding cannot serve."""
+
+    state: ModelsState
+    revision: str | None = None
+    detail: str | None = None
+    failures: list[SeedFailureResponse] | None = Field(default=None, max_length=10)
+    failure_count: int | None = Field(default=None, ge=0)
+
+
 class HealthResponse(_StatusModel):
     status: Literal["healthy", "degraded"]
     rag_initialized: bool
     service_role: ServiceRole
     agent_shell_confinement: AgentShellConfinementState
     agent_browser: AgentBrowserHealthResponse
+    models: ModelsHealthResponse
     crafted_by: str
     maintained_by: str
     storage: HealthStorageResponse
     components: dict[str, HealthComponentResponse]
     warnings: list[str] | None = None
     answer_image_capability: AnswerImageCapabilityResponse | None = None
-    search_toolchain: dict[str, SearchToolProvenanceResponse] | None = None
 
 
 class ReadinessResponse(_StatusModel):
@@ -121,6 +140,7 @@ async def health(request: Request) -> dict[str, object]:
         "service_role": config.deployment.service_role,
         "agent_shell_confinement": application_health.agent_shell_confinement,
         "agent_browser": application_health.agent_browser,
+        "models": application_health.models,
         "crafted_by": "hllyu",
         "maintained_by": "HanlianLyu",
         "storage": {
@@ -131,7 +151,6 @@ async def health(request: Request) -> dict[str, object]:
         },
         "components": application_health.components,
         "answer_image_capability": application_health.answer_image_capability,
-        "search_toolchain": application_health.search_toolchain or None,
     }
     if warnings:
         status["warnings"] = warnings

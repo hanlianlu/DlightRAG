@@ -6,9 +6,11 @@ import '../design-system/index.css';
 import '../styles/design-system.css';
 import {
   defineDesignSystemElements,
+  type DlPicker,
   icon,
   ICON_REGISTRY,
   type IconName,
+  rovingFocusKeydown,
 } from '../design-system/index.ts';
 
 defineDesignSystemElements();
@@ -27,6 +29,109 @@ const TOKEN_NAMES = [
   'radius-dialog',
   'duration-control',
 ] as const;
+
+const PICKER_CHOICES = [
+  {value: 'a', name: 'Alpha'},
+  {value: 'b', name: 'Beta'},
+  {value: 'c', name: 'Gamma'},
+] as const;
+
+/** The anchored single-choice picker: its owner draws the trigger and the choices from primitives, and the
+ *  element owns the open state, the roving focus, the dismissal and the pressed state. */
+function pickerSpecimen() {
+  return html`
+    <dl-picker data-ds-picker value="b">
+      <button class="dl-btn" type="button" data-picker-trigger>
+        <span data-picker-label>Beta</span>${icon('chevron-down', {size: 'xs'})}
+      </button>
+      <div class="dl-popover ds-picker-panel dl-anchored" data-picker-panel role="dialog" aria-label="Picker specimen">
+        ${PICKER_CHOICES.map(({value, name}) => html`
+          <button class="dl-popover-item" type="button" value=${value}>
+            <span class="dl-popover-radio" aria-hidden="true"></span><span>${name}</span>
+          </button>`)}
+      </div>
+    </dl-picker>`;
+}
+
+/** A picker at the foot of a box that scrolls: it opens upward where the box has no room below it, and its panel
+ *  is bounded to the room it has. */
+function pickerBoundedSpecimen() {
+  return html`<div class="ds-picker-bound" data-ds-picker-bound>${pickerSpecimen()}</div>`;
+}
+
+/** The status pill (neutral and semantic tones) and unread dot, in a line of words. */
+function tagSpecimen() {
+  return html`
+    <p class="dl-note">
+      Tag:
+      <span class="dl-tag">credential</span>
+      <span class="dl-tag">Disabled</span>
+      <span class="dl-tag" data-tone="active">Active</span>
+      <span class="dl-tag" data-tone="action">Action needed</span>
+      <span class="dl-tag" data-tone="alert">Alert</span>
+    </p>
+    <p class="dl-note">
+      Unread dot:
+      <span class="dl-unread-dot" aria-hidden="true"></span> Action
+      <span class="dl-unread-dot" data-tone="alert" aria-hidden="true"></span> Alert
+    </p>`;
+}
+
+/** The field primitive: a labelled field, one whose content is refused (its border and its error line), one
+ *  that cannot be edited, and a fieldset whose legend is the label. `id` keeps two specimens' ids apart. */
+function fieldSpecimens(id: string) {
+  return html`
+    <div class="ds-fields">
+      <label class="dl-field">
+        <span class="dl-field-label">Label</span>
+        <input class="dl-input" type="text" value="Lark Docs">
+      </label>
+      <label class="dl-field">
+        <span class="dl-field-label">Endpoint</span>
+        <input class="dl-input" type="url" value="not a url" aria-describedby="ds-field-error-${id}" aria-invalid="true">
+        <p class="dl-field-error" id="ds-field-error-${id}">That is not an address the Agent can reach.</p>
+      </label>
+      <label class="dl-field">
+        <span class="dl-field-label">Region</span>
+        <input class="dl-input" type="text" value="eu-west" disabled>
+      </label>
+      <fieldset class="dl-field">
+        <legend class="dl-field-label">Fieldset legend</legend>
+        <div class="dl-chips">
+          <label class="dl-chip"><input type="radio" name="ds-field-radio-${id}" checked>One</label>
+          <label class="dl-chip"><input type="radio" name="ds-field-radio-${id}">Two</label>
+        </div>
+      </fieldset>
+      <div class="ds-field-row" data-ds-field-row>
+        <label class="dl-field">
+          <span class="dl-field-label">Short</span>
+          <input class="dl-input" type="text" value="Beside a taller field">
+        </label>
+        <fieldset class="dl-field">
+          <legend class="dl-field-label">Taller neighbour</legend>
+          <div class="dl-chips">
+            ${['One', 'Two', 'Three', 'Four'].map((name) => html`<label class="dl-chip"><input type="radio" name="ds-field-tall-${id}">${name}</label>`)}
+          </div>
+        </fieldset>
+      </div>
+    </div>`;
+}
+
+/** A tablist with its panel, and one with a disabled tab. The first follows the contract the README documents
+ *  (wired below). */
+function tabsSpecimen(id: string) {
+  return html`
+    <div class="dl-tabs" role="tablist" aria-label="Tabs specimen" data-ds-tabs>
+      ${['Connections', 'Roles', 'History'].map((name, index) => html`
+        <button class="dl-tab" type="button" role="tab" id="ds-tab-${id}-${index}" aria-selected=${String(index === 0)}
+                aria-controls="ds-tab-panel-${id}" tabindex=${index === 0 ? '0' : '-1'}>${name}</button>`)}
+    </div>
+    <div class="dl-tabs" role="tablist" aria-label="Disabled tab specimen">
+      <button class="dl-tab" type="button" role="tab" aria-selected="true" tabindex="0">Shown</button>
+      <button class="dl-tab" type="button" role="tab" aria-selected="false" tabindex="-1" disabled>Off</button>
+    </div>
+    <p class="dl-note" id="ds-tab-panel-${id}" role="tabpanel" aria-labelledby="ds-tab-${id}-0">Connections is showing.</p>`;
+}
 
 /** Where a glyph comes from: its source, and the shape it was derived from where this product drew it, so
  *  the catalog never shows an authored solid as if the source shipped it. */
@@ -88,6 +193,9 @@ if (host) {
           <div class="ds-stage">
             <button class="dl-btn" type="button">Standard</button>
             <button class="dl-btn dl-btn-danger-text" type="button">Destructive</button>
+            <button class="dl-btn dl-btn-primary" type="button">Primary</button>
+            <button class="dl-btn dl-btn-primary" type="button" disabled>Primary disabled</button>
+            <button class="dl-btn" type="button">${icon('add', {size: 'xs'})}With an icon</button>
             <label class="dl-dialog-checkbox"><input type="checkbox" checked> Checkbox</label>
             <label class="dl-dialog-checkbox"><input type="radio" checked> Radio</label>
             <button class="dl-switch" type="button" role="switch" aria-checked="false"
@@ -100,6 +208,12 @@ if (host) {
             <input class="dl-input" type="search" placeholder="Search specimen">
             <p class="dl-note">One quiet line that says what is happening.</p>
             <p class="dl-note">Marked: <mark class="dl-mark">found words</mark></p>
+            <p class="dl-note">Monospace: <code>search_documents</code>, <kbd>Esc</kbd>, <samp>exit 0</samp></p>
+            ${tagSpecimen()}
+            ${fieldSpecimens('narrow')}
+            ${tabsSpecimen('narrow')}
+            ${pickerSpecimen()}
+            ${pickerBoundedSpecimen()}
             <button class="dl-text-action" type="button">2 reads skipped</button>
             <nav class="ds-nav" aria-label="Navigation item specimen">
               <p class="dl-nav-group-label">Group label</p>
@@ -112,6 +226,16 @@ if (host) {
                 <span class="dl-nav-item-icon">${icon('agent-accounts', {size: 'sm'})}</span>
                 <span class="dl-nav-item-text"><span class="dl-nav-item-label">Idle</span></span>
                 <span class="dl-nav-item-status">3</span>
+              </button>
+              <button class="dl-nav-item" type="button" aria-label="Notices, 3 waiting">
+                <span class="dl-nav-item-icon">${icon('bell', {size: 'sm'})}</span>
+                <span class="dl-nav-item-text"><span class="dl-nav-item-label">Notices</span></span>
+                <span class="dl-nav-item-status dl-nav-item-status--count" aria-hidden="true">3</span>
+              </button>
+              <button class="dl-nav-item" type="button" aria-label="Alerts, 2 waiting">
+                <span class="dl-nav-item-icon">${icon('bell', {size: 'sm'})}</span>
+                <span class="dl-nav-item-text"><span class="dl-nav-item-label">Alerts</span></span>
+                <span class="dl-nav-item-status dl-nav-item-status--count" data-tone="alert" aria-hidden="true">2</span>
               </button>
               <button class="dl-nav-item" type="button" disabled>
                 <span class="dl-nav-item-icon">${icon('connections', {size: 'sm'})}</span>
@@ -172,6 +296,10 @@ if (host) {
               <label class="dl-chip"><input type="radio" name="ds-chip">Monthly</label>
               <label class="dl-chip"><input type="radio" name="ds-chip" disabled>Custom</label>
             </div>
+            <div class="dl-chips" role="radiogroup" aria-label="Short chip specimen">
+              <label class="dl-chip"><input type="radio" name="ds-chip-short">Off</label>
+              <label class="dl-chip"><input type="radio" name="ds-chip-short" checked>On</label>
+            </div>
             <div class="dl-chips" role="group" aria-label="Chip checkbox specimen">
               <label class="dl-chip"><input type="checkbox" checked>Mon</label>
               <label class="dl-chip"><input type="checkbox">Tue</label>
@@ -192,12 +320,16 @@ if (host) {
             <button class="dl-text-action dl-text-action--disclosure" type="button" aria-expanded="false">
               3 reads skipped ${icon('chevron-down', {size: 'xs'})}
             </button>
+            ${tagSpecimen()}
+            ${fieldSpecimens('wide')}
+            ${tabsSpecimen('wide')}
+            ${pickerSpecimen()}
           </div>
           <div class="ds-stage">
             <div class="dl-dialog-actions" role="group" aria-label="Dialog actions specimen">
               <button type="button">Close</button>
-              <button class="dl-dialog-primary" type="button">New schedule</button>
-              <button class="dl-dialog-primary" type="button" disabled>Disabled</button>
+              <button class="dl-btn dl-btn-primary" type="button">New schedule</button>
+              <button class="dl-btn dl-btn-primary" type="button" disabled>Disabled</button>
             </div>
           </div>
         </section>
@@ -249,6 +381,34 @@ document.querySelectorAll<HTMLButtonElement>('[data-color-mode]').forEach((butto
     const mode = button.dataset.colorMode ?? 'dark';
     document.documentElement.setAttribute('data-color-mode', mode);
     document.documentElement.style.colorScheme = mode;
+  });
+});
+// Each tab specimen follows the contract it documents: roving tabindex, arrows and Home/End through
+// rovingFocusKeydown, and selection on focus (the panes cost nothing to show).
+document.querySelectorAll<HTMLElement>('[data-ds-tabs]').forEach((list) => {
+  const tabs = [...list.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+  const panel = document.getElementById(tabs[0]?.getAttribute('aria-controls') ?? '');
+  const select = (tab: HTMLButtonElement): void => {
+    for (const each of tabs) {
+      each.setAttribute('aria-selected', String(each === tab));
+      each.tabIndex = each === tab ? 0 : -1;
+    }
+    panel?.setAttribute('aria-labelledby', tab.id);
+    if (panel) panel.textContent = `${tab.textContent ?? ''} is showing.`;
+  };
+  for (const tab of tabs) {
+    tab.addEventListener('click', () => { select(tab); });
+    tab.addEventListener('keydown', (event) => {
+      if (rovingFocusKeydown(event, tabs, {orientation: 'horizontal'})) select(document.activeElement as HTMLButtonElement);
+    });
+  }
+});
+// A picker says what was chosen; its owner decides what that does. Here, the trigger shows it.
+document.querySelectorAll<DlPicker>('dl-picker[data-ds-picker]').forEach((picker) => {
+  picker.addEventListener('dl-picker-change', (event) => {
+    const label = picker.querySelector('[data-picker-label]');
+    const name = picker.querySelector(`.dl-popover-item[value="${event.detail.value}"]`)?.textContent?.trim();
+    if (label && name) label.textContent = name;
   });
 });
 document.getElementById('ds-dialog-open')?.addEventListener('click', () => {

@@ -14,6 +14,7 @@ import {ConversationStore} from './conversation-store.ts';
 import {IngestStore} from './ingest-store.ts';
 import {KeptJudgements} from './kept-judgements.ts';
 import {MemoryNotices} from './memory-notices.ts';
+import {NoticeStore} from './notice-store.ts';
 import {RunActivityStore} from './run-activity-store.ts';
 import {ScheduleStore} from './schedule-store.ts';
 import {WorkspaceStore} from './workspace-store.ts';
@@ -37,6 +38,8 @@ export interface AppHandles {
   readonly runActivity: RunActivityStore;
   /** The reader's Schedules, which the sidebar's Scheduled row and the dialogs it opens share. */
   readonly schedules: ScheduleStore;
+  /** The reader's Notices inbox, unread summary, and freshness polling. */
+  readonly notices: NoticeStore;
   /** Forget what the signed-in reader sent, rated, and read, as signing out must: whoever is shown this
    *  page next is shown none of it. Their unsent message is the composer's own to forget. */
   reset(): void;
@@ -64,6 +67,9 @@ export function createAppHandles(): AppHandles {
   const schedules = new ScheduleStore();
   // The Agent can make a Schedule in a turn: the list is read again when a Run settles.
   schedules.followRuns(runActivity);
+  const notices = new NoticeStore();
+  // Most Notices follow a Run settling: refresh the unread summary when one settles.
+  notices.followRuns(runActivity);
   return {
     conversations: new ConversationStore(),
     workspaces,
@@ -76,6 +82,7 @@ export function createAppHandles(): AppHandles {
     memoryNotices,
     runActivity,
     schedules,
+    notices,
     reset: () => {
       submissions.dispose();
       judgements.forget();
@@ -83,6 +90,7 @@ export function createAppHandles(): AppHandles {
       memoryNotices.forget();
       runActivity.forget();
       schedules.forget();
+      notices.forget();
     },
   };
 }

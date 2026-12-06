@@ -6,7 +6,7 @@ import io
 import pytest
 from PIL import Image
 
-from dlightrag.engine.answer.resources.visual import (
+from dlightrag.engine.agent.run.resources.visual import (
     ResourceViewError,
     pdf_page_count,
     render_pdf_page,

@@ -1,0 +1,28 @@
+# The in-sandbox privilege floor, and the Landlock confinement that is ready and off, read by
+# `execd` in every sandbox created from this image (EXECD_ISOLATION_CONFIG in the Dockerfile;
+# ADR 0122, docs/security.md).
+#
+# With the floor on, a process the Agent starts has no_new_privs and a seccomp deny-list.
+# Landlock would add a filesystem allow-list, and every path listed below must exist in the image,
+# or `execd` reports it `degraded` and confines less than this says. It is off because the 1.3.0
+# launcher writes its own diagnostics to the stderr of every command (paths it skips, `/etc` files
+# Docker bind-mounts), which the Agent would read in every tool result, and because the paths are
+# the Compose deployment's own: a natively running application mounts its trees elsewhere
+# (adapters/opensandbox/mounts.py). Turn it on when the launcher is quiet and the paths follow the
+# mounts.
+
+[hardening]
+enabled = true
+
+[landlock]
+enabled = false
+# The Run's Agentspace is mounted below the first, read-write; /dev/shm is POSIX shared memory,
+# which multiprocessing's locks and queues need.
+extra_writable = ["/home/app/.dlightrag/agent_workspaces", "/dev/shm"]
+# The image's interpreter and packages (the venv is first on PATH), and the layers a Run's
+# capabilities declare, mounted read-only.
+extra_readable = [
+    "/app/.venv",
+    "/home/app/.dlightrag/skills",
+    "/home/app/.dlightrag/owner_skills",
+]

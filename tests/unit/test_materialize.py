@@ -9,11 +9,18 @@ from typing import Any
 import httpx
 import pytest
 
-from dlightrag.engine.agent.environment import local
+from dlightrag.agent_modules.resources.tools import make_admitted_bytes_reader
+from dlightrag.engine.agent.environment import agentspace as local
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
+from dlightrag.engine.agent.run.resources.models import ResourceInput
+from dlightrag.engine.agent.run.resources.registry import (
+    BrowserResourceInput,
+    FetchedResourceBytes,
+    ResourceEffectOwner,
+    ResourceRegistry,
+)
 from dlightrag.engine.agent.session.ids import IntentId
 from dlightrag.engine.agent.tools.contracts import (
     AgentspaceInventoryFacts,
@@ -24,16 +31,9 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolRuntime,
 )
 from dlightrag.engine.agent.tools.files import materialize_tool
-from dlightrag.engine.answer.resources.models import ResourceInput
-from dlightrag.engine.answer.resources.registry import (
-    BrowserResourceInput,
-    FetchedResourceBytes,
-    ResourceEffectOwner,
-    ResourceRegistry,
-)
-from dlightrag.engine.answer.tools.resources import make_admitted_bytes_reader
 from tests.support.agent_browser import RecordingRenderer
 from tests.support.dns import public_dns
+from tests.support.host_sandbox import HostEnvironment
 from tests.support.public_http import serve_public_http
 from tests.support.resources import call, tools
 from tests.support.tool_helpers import recording_tool_runtime
@@ -114,14 +114,14 @@ class Run:
         return "res-restored"
 
 
-def workspace(tmp_path: Path) -> LocalExecutionEnvironment:
+def workspace(tmp_path: Path) -> HostEnvironment:
     """A workspace whose destination already holds a file, which a copy replaces."""
     (tmp_path / "tmp").mkdir()
     (tmp_path / DESTINATION).write_bytes(b"old")
-    return LocalExecutionEnvironment(tmp_path)
+    return HostEnvironment(tmp_path)
 
 
-def copying(env: LocalExecutionEnvironment, registry: ResourceRegistry) -> AgentTool:
+def copying(env: HostEnvironment, registry: ResourceRegistry) -> AgentTool:
     return materialize_tool(
         env, AccessScheduler(), admitted_bytes_reader=make_admitted_bytes_reader(registry)
     )
@@ -301,7 +301,7 @@ async def test_a_refused_copy_writes_nothing_and_loads_only_what_it_must(
     loads: int,
 ) -> None:
     prepare(tmp_path, monkeypatch)
-    env = LocalExecutionEnvironment(tmp_path)
+    env = HostEnvironment(tmp_path)
     before = entries(tmp_path)
     async with Run(**limits) as run:
         resource_id = await run.upload()

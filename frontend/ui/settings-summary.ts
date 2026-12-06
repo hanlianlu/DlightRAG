@@ -16,7 +16,9 @@ export type SettingsSection =
   | 'skills'
   | 'conversations'
   | 'privacy'
-  | 'language';
+  | 'language'
+  | 'notifications'
+  | 'models';
 
 export type SettingsSummary =
   | {section: 'connections'; enabled: number; total: number}
@@ -27,7 +29,11 @@ export type SettingsSummary =
   | {section: 'conversations'; count: number}
   /** Reported once the owner's setting has been read, so an unread switch is never shown as off. */
   | {section: 'privacy'; contribute: boolean}
-  | {section: 'language'; preference: LanguagePreference};
+  | {section: 'language'; preference: LanguagePreference}
+  /** Whether Web Push is offered here and whether this device holds a subscription. */
+  | {section: 'notifications'; pushOffered: boolean; pushSubscribed: boolean}
+  /** `connections` counts the active ones, and `configured` is whether anything has been published. */
+  | {section: 'models'; connections: number; configured: boolean};
 
 /** Tell the dialog what this page's navigation row should say now. */
 export function reportSettingsSummary(host: HTMLElement, summary: SettingsSummary): void {

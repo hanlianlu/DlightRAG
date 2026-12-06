@@ -6,7 +6,7 @@ import logging
 from fastapi import APIRouter, status
 from pydantic import Field
 
-from dlightrag.engine.answer.client_contracts import ClientContractModel
+from dlightrag.application.answer.client_contracts import ClientContractModel
 
 logger = logging.getLogger(__name__)
 router = APIRouter()

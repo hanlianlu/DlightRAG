@@ -2,7 +2,7 @@
 
 /** Localized projection of answer error kinds, stored on Runs or named by rejections.
 
- * The server taxonomy lives in `src/dlightrag/engine/answer/errors.py`.
+ * The server taxonomy lives in `src/dlightrag/application/answer/errors.py`.
  * Kinds whose public message is static map to catalog copy whose English
  * source is the server message without its bracketed marker; kinds with
  * dynamic payloads (filenames, limits, mode names) keep the server message so

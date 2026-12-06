@@ -11,6 +11,12 @@ const originalSetTimeout = window.setTimeout;
 const originalClearTimeout = window.clearTimeout;
 
 /** A successful probe publishes a working observation; a mock that never says so lies. */
+/** The credential kinds a card shows as chosen, by their words. */
+function chosenCredentialTypes(root: ParentNode): string[] {
+  return [...root.querySelectorAll<HTMLInputElement>('input[data-credential-type]:checked')]
+    .map((input) => input.closest('label')!.textContent!.trim());
+}
+
 function probeReplies(connections: () => Record<string, unknown>[], recorded?: Wire[]): typeof window.fetch {
   let probed = false;
   return async (url, init) => {
@@ -188,8 +194,7 @@ it('fills the form from a preset and opens the new Connection on the tab its tie
   await waitFor(() => Boolean(feature.querySelector('[data-card="new"]')));
   // The card opens on the tab the preset implies, so the owner does not have to guess.
   const card = feature.querySelector('[data-card="new"]')!.closest('article')!;
-  const selected = [...card.querySelectorAll<HTMLButtonElement>('button[aria-pressed="true"]')];
-  expect(selected.map((button) => button.textContent)).to.deep.equal(['OAuth']);
+  expect(chosenCredentialTypes(card)).to.deep.equal(['OAuth']);
 });
 
 it('lets the switch own discovery, and asks the owner once before the first enable', async () => {
@@ -392,8 +397,7 @@ it('shows a Connection whose authorization is in flight as the OAuth one it is',
   expect(feature.textContent).to.contain('Authorization pending.');
   expect(buttonNamed(feature, 'Authorize with OAuth')).not.to.equal(null);
   expect(feature.textContent).not.to.contain('No credential');
-  const selected = [...feature.querySelectorAll<HTMLButtonElement>('button[aria-pressed="true"]')];
-  expect(selected.map((button) => button.textContent)).to.deep.equal(['OAuth']);
+  expect(chosenCredentialTypes(feature)).to.deep.equal(['OAuth']);
 });
 
 it('says a refused authorization on the row, with the light that belongs to a fault', async () => {
@@ -632,7 +636,7 @@ it('fills the header a Feishu preset needs and opens the Header tab on the new C
   const added = feature.querySelectorAll<HTMLInputElement>('[data-header-name="new"]');
   added[1]!.value = 'X-Api-Version';
   added[1]!.dispatchEvent(new Event('input', {bubbles: true}));
-  feature.querySelector<HTMLButtonElement>('button.primary-btn')!.click();
+  feature.querySelector<HTMLButtonElement>('button.dl-btn-primary')!.click();
   await waitFor(() => commands.length === 1);
   expect(commands[0]!.body.endpoint_headers).to.deep.equal([
     ['X-Lark-MCP-Allowed-Tools', 'create-doc,fetch-doc'], ['X-Api-Version', ''],
@@ -642,8 +646,7 @@ it('fills the header a Feishu preset needs and opens the Header tab on the new C
   // its own, named, with no prefix.
   await waitFor(() => Boolean(feature.querySelector('[data-card="new"]')));
   const card = feature.querySelector('[data-card="new"]')!.closest('article')!;
-  const selected = [...card.querySelectorAll<HTMLButtonElement>('button[aria-pressed="true"]')];
-  expect(selected.map((button) => button.textContent)).to.deep.equal(['Static token']);
+  expect(chosenCredentialTypes(card)).to.deep.equal(['Static token']);
   expect(card.querySelector<HTMLInputElement>('[data-transport="custom"]')!.checked).to.equal(true);
   expect(card.querySelector<HTMLInputElement>('[data-credential-header="new"]')!.value)
     .to.equal('X-Lark-MCP-TAT');

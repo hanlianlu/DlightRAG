@@ -4,13 +4,13 @@ import logging
 
 import pytest
 
-from dlightrag.engine.answer.citations.contracts import ChunkSnippet, SourceReference
-from dlightrag.engine.answer.citations.highlight import (
+from dlightrag.application.answer.highlight_extraction import (
     HighlightExtractor,
     HighlightPhrases,
     extract_all_citing_sentences,
     extract_highlights_for_sources,
 )
+from dlightrag.engine.evidence.citations.contracts import ChunkSnippet, SourceReference
 
 
 def _report_source(chunks: list[ChunkSnippet]) -> SourceReference:
@@ -106,8 +106,10 @@ class TestHighlightExtractor:
     @pytest.mark.asyncio
     async def test_doc_level_citation_triggers_highlights(self, mock_llm):
         """Doc-level [n] citations should trigger highlights for all chunks of that source."""
-        from dlightrag.engine.answer.citations.contracts import ChunkSnippet
-        from dlightrag.engine.answer.citations.highlight import extract_highlights_for_sources
+        from dlightrag.application.answer.highlight_extraction import (
+            extract_highlights_for_sources,
+        )
+        from dlightrag.engine.evidence.citations.contracts import ChunkSnippet
 
         sources = [
             _report_source(
@@ -133,8 +135,10 @@ class TestHighlightExtractor:
         mock_llm,
         caplog: pytest.LogCaptureFixture,
     ):
-        from dlightrag.engine.answer.citations.contracts import ChunkSnippet
-        from dlightrag.engine.answer.citations.highlight import extract_highlights_for_sources
+        from dlightrag.application.answer.highlight_extraction import (
+            extract_highlights_for_sources,
+        )
+        from dlightrag.engine.evidence.citations.contracts import ChunkSnippet
 
         sources = [
             _report_source(
@@ -149,7 +153,9 @@ class TestHighlightExtractor:
         ]
         answer_text = "The market growth was impressive [1]."
 
-        with caplog.at_level(logging.INFO, logger="dlightrag.engine.answer.citations.highlight"):
+        with caplog.at_level(
+            logging.INFO, logger="dlightrag.application.answer.highlight_extraction"
+        ):
             await extract_highlights_for_sources(sources, answer_text, mock_llm)
 
         assert "[Highlight] complete:" in caplog.text

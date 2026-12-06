@@ -68,7 +68,7 @@ class TestFixedRuntimeBounds:
         assert RUN_LEASE_SECONDS == 300
 
     def test_accepted_input_envelope_keeps_continuation_context_not_model_facts(self) -> None:
-        from dlightrag.engine.answer.runs.envelope import accepted_input_envelope
+        from dlightrag.application.answer.records.envelope import accepted_input_envelope
 
         envelope = accepted_input_envelope(
             {
@@ -105,7 +105,7 @@ class TestFixedRuntimeBounds:
 
     def test_accepted_input_envelope_writes_continuation_kind_without_a_parent_run(self) -> None:
         """A `/goal`-created round has no parent Run and still says what it continues."""
-        from dlightrag.engine.answer.runs.envelope import accepted_input_envelope
+        from dlightrag.application.answer.records.envelope import accepted_input_envelope
 
         envelope = accepted_input_envelope(
             {
@@ -125,7 +125,7 @@ class TestFixedRuntimeBounds:
         assert "parent_run_id" not in envelope
 
     def test_accepted_input_envelope_omits_absent_continuation_identity(self) -> None:
-        from dlightrag.engine.answer.runs.envelope import accepted_input_envelope
+        from dlightrag.application.answer.records.envelope import accepted_input_envelope
 
         envelope = accepted_input_envelope({"query": "why", "continuation_kind": ""})
 

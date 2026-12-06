@@ -5,10 +5,37 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Literal
 
 type ReadinessProbe = Callable[[], Awaitable[str | None]]
+#: How far a process's Model Bindings head goes. ``unreadable``: a head is published, and this
+#: release cannot read it (an option a later release removed, say); publishing a new one recovers.
+#: ``sealed_unreadable``: the head reads, and the key ring cannot open the keys of a Connection it
+#: names; restoring the ring, or entering the keys again, recovers.
+type HeadState = Literal["unconfigured", "ready", "unreadable", "sealed_unreadable"]
+#: Whether the deployment's Model Bindings can serve: the head's state, or what keeps it from it.
+#: ``seed_failed`` is an unconfigured deployment whose first-start seed did not pass its check, and
+#: ``embedding_mismatch`` a corpus the configured embedding cannot serve.
+type ModelsState = Literal[
+    "ready", "unconfigured", "unreadable", "sealed_unreadable", "seed_failed", "embedding_mismatch"
+]
+_EMBEDDING_MISMATCH = (
+    "The embedding differs from what a corpus holds; rebuild it with dlightrag-rebuild-vdb"
+)
+_SEED_FAILURES_SHOWN = 10
+
+
+@dataclass(frozen=True, slots=True)
+class SeedFailure:
+    """One place the first-start seed was not applied, in the fixed words ``/health`` may say:
+    the section of the document and the step that refused. Why is for the log: /health is open."""
+
+    where: str
+    step: str
+
+
 type HealthComponentName = Literal[
     "process",
     "operational_state",
@@ -18,6 +45,8 @@ type HealthComponentName = Literal[
     "parser",
     "providers",
     "agent_workspace",
+    "agent_sandbox",
+    "database",
 ]
 type HealthComponentStatus = Literal["healthy", "degraded", "starting", "unknown", "stopped"]
 
@@ -30,6 +59,8 @@ _COMPONENT_ORDER: tuple[HealthComponentName, ...] = (
     "parser",
     "providers",
     "agent_workspace",
+    "agent_sandbox",
+    "database",
 )
 _COMPONENT_DETAILS: dict[HealthComponentName, str] = {
     "process": "Process is stopping",
@@ -40,6 +71,8 @@ _COMPONENT_DETAILS: dict[HealthComponentName, str] = {
     "parser": "Document parser unavailable",
     "providers": "Model providers unavailable",
     "agent_workspace": "Agent Workspace unavailable",
+    "agent_sandbox": "Agent sandbox service unavailable",
+    "database": "Operational database unavailable",
 }
 
 
@@ -101,6 +134,8 @@ class ApplicationHealth:
             "parser": "unknown",
             "providers": "unknown",
             "agent_workspace": "unknown",
+            "agent_sandbox": "unknown",
+            "database": "unknown",
         }
         self._answer_image_capability: dict[str, object] = {
             "status": "unknown",
@@ -108,12 +143,10 @@ class ApplicationHealth:
             "configured_ceiling": 0,
             "model": None,
         }
-        self._search_toolchain: dict[str, dict[str, str]] = {}
-        #: What an Agent's processes can be confined to on this host: `disabled` when
-        #: the deployment runs no Agent environment, otherwise the host's own answer
-        #: (`unavailable`, or the Landlock ABI it offers). Composition declares it, and
-        #: a Run records the same value, so an unconfined host is stated rather than
-        #: inferred (ADR 0024).
+        #: What an Agent's processes run in: `disabled` when the deployment runs no Agent
+        #: environment, otherwise the sandbox runtime (`opensandbox:docker`, or
+        #: `opensandbox:kubernetes`, with `+kata` when a secure runtime is configured).
+        #: Composition declares it, and a Run records the same value (ADR 0122).
         self._agent_shell_confinement: str = "disabled"
         #: How many Agent Browser endpoints the deployment configures, whether it asks for
         #: Chromium's own sandbox, whether Agent Accounts and an Agent Mailbox are composed, and
@@ -124,6 +157,9 @@ class ApplicationHealth:
         self._agent_accounts = False
         self._agent_registration_allowed = False
         self._agent_mailbox = False
+        self._model_bindings_head: tuple[HeadState, str | None] = ("unconfigured", None)
+        self._model_seed_failures: tuple[SeedFailure, ...] = ()
+        self._embedding_mismatches: set[str] = set()
 
     @property
     def is_ready(self) -> bool:
@@ -167,10 +203,6 @@ class ApplicationHealth:
         return dict(self._answer_image_capability)
 
     @property
-    def search_toolchain(self) -> Mapping[str, Mapping[str, str]]:
-        return {name: dict(provenance) for name, provenance in self._search_toolchain.items()}
-
-    @property
     def agent_shell_confinement(self) -> str:
         return self._agent_shell_confinement
 
@@ -204,6 +236,62 @@ class ApplicationHealth:
         self._agent_accounts = accounts
         self._agent_registration_allowed = registration_allowed
         self._agent_mailbox = mailbox
+
+    @property
+    def models_head_state(self) -> HeadState:
+        """How far the Model Bindings head goes, as the process's registry holds it: what the
+        database says and every process follows, and so the one reading of the models that two
+        processes share. ``models_state`` adds what only this process sees."""
+        state, _ = self._model_bindings_head
+        return state
+
+    @property
+    def models_state(self) -> ModelsState:
+        """Whether the Model Bindings can serve: the head's state, or what keeps it from it.
+
+        The head says how far the deployment is configured, and the more basic state is the one
+        reported: a corpus the embedding cannot serve shows once there is a head to serve it from.
+        """
+        state = self.models_head_state
+        if state == "unconfigured" and self._model_seed_failures:
+            return "seed_failed"
+        if state == "ready" and self._embedding_mismatches:
+            return "embedding_mismatch"
+        return state
+
+    @property
+    def models(self) -> Mapping[str, object]:
+        """Whether the Model Bindings can serve, with what an administrator does about it; no I/O."""
+        state = self.models_state
+        if state == "seed_failed":
+            shown = self._model_seed_failures[:_SEED_FAILURES_SHOWN]
+            return {
+                "state": state,
+                "failures": [{"where": item.where, "step": item.step} for item in shown],
+                "failure_count": len(self._model_seed_failures),
+            }
+        if state == "embedding_mismatch":
+            return {"state": state, "detail": _EMBEDDING_MISMATCH}
+        _, revision = self._model_bindings_head
+        return {
+            "state": state,
+            **({"revision": revision} if state in ("ready", "sealed_unreadable") else {}),
+        }
+
+    def set_model_bindings_head(self, state: HeadState, revision: str | None) -> None:
+        """The head's state and revision as the process's registry holds them, set each time it
+        moves."""
+        self._model_bindings_head = (state, revision)
+
+    def set_model_seed_failures(self, failures: Sequence[SeedFailure]) -> None:
+        """What kept the first-start seed from being applied; none once it was."""
+        self._model_seed_failures = tuple(failures)
+
+    def mark_embedding_mismatch(self, workspace: str) -> None:
+        self._embedding_mismatches.add(workspace)
+
+    def clear_embedding_mismatch(self, workspace: str) -> None:
+        self._embedding_mismatches.discard(workspace)
 
     def mark_component_degraded(self, component: HealthComponentName) -> None:
         if self._closed or component == "process":
@@ -242,17 +330,6 @@ class ApplicationHealth:
     def set_answer_image_capability(self, summary: Mapping[str, object]) -> None:
         self._answer_image_capability = dict(summary)
 
-    def set_search_toolchain(self, summary: Mapping[str, Mapping[str, str]]) -> None:
-        self._search_toolchain = {
-            name: {
-                key: value
-                for key, value in provenance.items()
-                if key in {"path", "version", "sha256"}
-            }
-            for name, provenance in summary.items()
-            if name in {"fd", "rg"}
-        }
-
     async def readiness_detail(self) -> str | None:
         if not self._ready or self._closed:
             self._readiness.invalidate()
@@ -266,5 +343,8 @@ __all__ = [
     "ApplicationHealth",
     "HealthComponentName",
     "HealthComponentStatus",
+    "HeadState",
+    "ModelsState",
     "ReadinessProbe",
+    "SeedFailure",
 ]

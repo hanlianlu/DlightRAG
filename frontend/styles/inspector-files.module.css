@@ -201,7 +201,7 @@
 
 .upload-zone:has(.upload-zone-file-action:focus-visible) {
     border-color: var(--color-upload-focus);
-    outline: 2px solid var(--color-control-ring-soft);
+    outline: 2px solid var(--focus-ring-color);
     outline-offset: 2px;
 }
 

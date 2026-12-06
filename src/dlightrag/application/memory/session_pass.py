@@ -46,10 +46,7 @@ from dlightrag_memory.consolidation import (
     planned_operation,
 )
 
-from dlightrag.engine.ai.scheduler import model_call_scope
-from dlightrag.engine.ai.structured import StructuredOutput
-from dlightrag.engine.ai.tokens import estimate_tokens
-from dlightrag.engine.answer.memory import (
+from dlightrag.agent_modules.profile_memory.memory import (
     MEMORY_INACTIVE,
     MemoryCapability,
     PendingSession,
@@ -57,7 +54,10 @@ from dlightrag.engine.answer.memory import (
     SessionMemoryProgress,
     SessionTurn,
 )
-from dlightrag.engine.answer.runs.routing import RoutingRecord
+from dlightrag.application.answer.records.routing import RoutingRecord
+from dlightrag.engine.ai.scheduler import model_call_scope
+from dlightrag.engine.ai.structured import StructuredOutput
+from dlightrag.engine.ai.tokens import estimate_tokens
 from dlightrag.engine.runtime.coordinator import SettledRun
 
 logger = logging.getLogger(__name__)

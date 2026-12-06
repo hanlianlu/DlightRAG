@@ -119,7 +119,6 @@ const browserProducts = (process.env.WTR_BROWSERS ?? 'chromium')
   .filter(Boolean);
 
 export default {
-  port: 7357,
   // Every browser test runs in exactly one group: here, unless the product-styles group names it.
   files: [
     '**/*.browser.test.ts',

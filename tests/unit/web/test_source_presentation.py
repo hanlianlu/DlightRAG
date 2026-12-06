@@ -5,7 +5,7 @@ import pytest
 
 from dlightrag.adapters.http.browser.presentation import build_answer_presentation
 from dlightrag.adapters.http.browser.safe_html import sanitize_html_fragment
-from dlightrag.engine.answer.citations.contracts import SourceReferencePayload
+from dlightrag.engine.evidence.citations.contracts import SourceReferencePayload
 
 
 def _presentation_source(*, source_uri: str, download_url: str | None = None):

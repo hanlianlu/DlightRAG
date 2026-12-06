@@ -1,69 +1,226 @@
 /* Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0 */
 
-/* The Schedule dialogs: the list the sidebar's Scheduled row opens, the detail one of its rows opens into, and
- * the form that makes or edits one. All wear the confirm dialog's face (surface, border, scrim, title) at a
- * wider measure, and split into a title, a body that scrolls, and a footer that stays, so a long list, a long
- * history or a tall form never takes the buttons away. The fields are the primitives' own (`.dl-input`,
- * `.dl-dialog-input`), all at the one control height. */
+/* Inside the Scheduled dialog (the box itself is settings.css): a master list column on the left with a pinned
+ * footer action and a detail/form pane beside it, and on a phone a two-level flow (list, then pane with Back).
+ * Docked surfaces sit on hairlines and cast no shadow, because the dialog is the one overlapping surface; a
+ * notice is a toast and floats over it like one. */
 
 @layer features {
-  .dialog {
-    max-height: min(46rem, calc(100dvh - 2 * var(--space-layout)));
-    max-width: none;
-    overflow: hidden;
-    padding: 0;
-    width: min(35rem, calc(100vw - 2 * var(--space-component)));
-  }
-
-  .dialog[open] {
-    display: flex;
-    flex-direction: column;
-  }
-
   .frame {
+    --schedules-list-width: 18rem;
+
+    display: grid;
+    grid-template-columns: var(--schedules-list-width) minmax(0, 1fr);
+
+    /* The one row is the dialog's height, never its content's: long lists, details, and forms scroll in their panes. */
+    grid-template-rows: minmax(0, 1fr);
+    height: 100%;
+    position: relative;
+  }
+
+  /* ── Close ── */
+
+  /* One Close for both levels, pinned to the corner of the frame so scrolling never takes it. */
+  .close {
+    inset-block-start: var(--space-component);
+    inset-inline-end: var(--space-component);
+    position: absolute;
+    z-index: 1;
+  }
+
+  /* ── Left list column ── */
+
+  .listCol {
+    border-inline-end: 1px solid var(--color-border-subtle);
+    box-sizing: border-box;
     display: flex;
-    flex: 1;
     flex-direction: column;
     min-height: 0;
+    min-width: 0;
   }
 
-  .title {
+  .listHeader {
+    align-items: center;
+    display: flex;
+    flex: none;
+    padding: var(--space-related) var(--space-component) var(--space-tight);
+  }
+
+  .listTitle {
+    color: var(--color-text-primary);
+    font-size: var(--font-size-subhead);
+    font-weight: 600;
+    line-height: var(--line-height-control);
     margin: 0;
-    overflow-wrap: anywhere;
-    padding: var(--space-section) var(--space-section) var(--space-tight);
+    padding-inline: var(--space-tight);
   }
 
-  .body {
+  .listBody {
     align-content: start;
     display: grid;
-    flex: 1;
+    flex: 1 1 0;
     gap: var(--space-related);
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: var(--space-tight) var(--space-section);
+    padding: var(--space-inline) var(--space-component) var(--space-component);
+    scrollbar-width: thin;
   }
 
-  .actions {
-    margin: 0;
-    padding: var(--space-component) var(--space-section) var(--space-section);
+  .listFooter {
+    border-block-start: 1px solid var(--color-border-subtle);
+    display: flex;
+    flex: none;
+    padding: var(--space-component);
   }
 
-  /* ── Fields ── */
+  .newButton {
+    justify-content: center;
+    width: 100%;
+  }
 
-  .field {
+  .stateBadge {
+    flex: none;
+  }
+
+  /* On desktop, selecting a row updates the right pane inline; the disclosure chevron shows only on a phone. */
+  .rowDisclosure {
+    display: none;
+  }
+
+  /* ── Right pane ── */
+
+  .pane {
     display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    min-height: 0;
+    min-width: 0;
+    position: relative;
+  }
+
+  /* The title row clears the Close button, which sits over the pane's corner. */
+  .paneHeader {
+    align-items: center;
+    display: flex;
+    gap: var(--space-inline);
+    padding: var(--space-section) var(--space-section) var(--space-tight);
+    padding-inline-end: calc(var(--control-hit-target) + 2 * var(--space-component));
+  }
+
+  .back {
+    display: none;
+  }
+
+  .paneTitleGroup {
+    align-items: center;
+    display: flex;
+    flex: 1;
     gap: var(--space-tight);
     min-width: 0;
   }
 
-  /* A field's name is quiet: the control and what is in it carry the form. */
-  .caption {
+  .paneTitle {
+    color: var(--color-text-primary);
+    font-size: var(--font-size-subhead);
+    font-weight: 600;
+    line-height: var(--line-height-control);
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .paneBody {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: var(--space-inline) var(--space-section) var(--space-layout);
+    position: relative;
+    scrollbar-width: thin;
+  }
+
+  /* Form mode fills the pane so its fields scroll while its footer actions stay pinned. */
+  .paneFill {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding: 0;
+  }
+
+  .paneFormHost {
+    display: flex;
+    flex: 1 1 0;
+    flex-direction: column;
+    min-block-size: 0;
+    min-width: 0;
+  }
+
+  .form {
+    display: flex;
+    flex: 1 1 0;
+    flex-direction: column;
+    min-block-size: 0;
+    min-width: 0;
+  }
+
+  .formBody {
+    align-content: start;
+    display: grid;
+    flex: 1 1 0;
+    gap: var(--space-related);
+    min-block-size: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: var(--space-inline) var(--space-section) var(--space-component);
+    scrollbar-width: thin;
+  }
+
+  .formActions {
+    border-block-start: 1px solid var(--color-border-subtle);
+    flex: none;
+    margin: 0;
+    padding: var(--space-component) var(--space-section);
+  }
+
+  /* ── Empty / Placeholder pane ── */
+
+  .emptyPane {
+    align-content: center;
+    display: grid;
+    gap: var(--space-inline);
+    min-height: 100%;
+    padding: var(--space-layout) var(--space-section);
+    place-items: center;
+    text-align: center;
+  }
+
+  .emptyIcon {
+    align-items: center;
+    background: var(--color-bg-hover);
+    border-radius: var(--radius-circle);
     color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    font-weight: 500;
+    display: flex;
+    height: 2.25rem;
+    justify-content: center;
+    margin-block-end: var(--space-inline);
+    width: 2.25rem;
+  }
+
+  .emptyTitle {
+    color: var(--color-text-primary);
+    font-size: var(--font-size-detail);
+    font-weight: 600;
+    line-height: var(--line-height-control);
     margin: 0;
   }
+
+  .emptyBody {
+    color: var(--color-text-muted);
+    font-size: var(--font-size-caption);
+    line-height: var(--line-height-control);
+    margin: 0;
+    max-width: 24rem;
+  }
+
+  /* ── Fields ── */
 
   .wide,
   .number,
@@ -91,19 +248,18 @@
     margin: 0;
   }
 
-  /* The picker marks are the browser's own drawing, not the design system's: a time is typed, and
-   * pressing a date opens its calendar. */
+  /* Keep the browser's native calendar/clock picker indicator accessible so readers can both type and pick. */
   .time::-webkit-calendar-picker-indicator,
   .date::-webkit-calendar-picker-indicator {
-    display: none;
+    cursor: pointer;
   }
 
   .time {
-    width: 8rem;
+    width: 9rem;
   }
 
   .date {
-    width: 10.5rem;
+    width: 11.5rem;
   }
 
   .prompt {
@@ -112,22 +268,16 @@
   }
 
   .mono {
-    font-family: SFMono-Regular, Consolas, monospace;
+    font-family: var(--font-mono);
   }
 
   /* ── When ── */
 
-  .when {
-    border: 0;
+  /* The frequency chips and, under Weekly, the weekday chips are two choices, not one wrapped run of chips, so
+   * each row is parted from the next by a gap of its own. */
+  .chipRows {
     display: grid;
     gap: var(--space-tight);
-    margin: 0;
-    min-inline-size: 0;
-    padding: 0;
-  }
-
-  .when > legend {
-    padding: 0;
   }
 
   /* The controls a frequency needs share one line, and one height: they wrap together on a narrow one. */
@@ -183,15 +333,6 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .group {
-    border: 0;
-    display: grid;
-    gap: var(--space-inline);
-    margin: 0;
-    min-inline-size: 0;
-    padding: 0;
-  }
-
   /* A choice sits in the form's own rhythm: the primitive's face without its block margins. Its inline
    * margins stay, since they are what puts the box on the fields' edge while its hover tint reaches past. */
   .choice {
@@ -199,13 +340,14 @@
     margin-block: 0;
   }
 
-  .problem {
-    color: var(--color-danger);
-    font-size: var(--font-size-detail);
-    margin: 0;
-  }
-
   /* ── Detail ── */
+
+  .detail {
+    align-content: start;
+    display: grid;
+    gap: var(--space-related);
+    min-width: 0;
+  }
 
   .lead {
     display: grid;
@@ -311,13 +453,75 @@
     justify-self: start;
   }
 
+  /* ── Phone: full screen, a list level, then a pane level with Back ── */
+
   @media (width <= 720px), (height <= 480px) {
-    .dialog {
-      max-height: calc(100dvh - 2 * var(--space-component));
+    .frame {
+      grid-template-columns: minmax(0, 1fr);
     }
 
-    .title {
-      padding-block-start: var(--space-component);
+    /* Both levels start with a 3.5rem header row; the one Close sits in it. */
+    .close {
+      inset-block-start: calc((3.5rem - var(--control-hit-target)) / 2);
+      inset-inline-end: var(--space-tight);
+    }
+
+    .listCol {
+      border-inline-end: 0;
+    }
+
+    .listHeader {
+      border-block-end: 1px solid var(--color-border-subtle);
+      box-sizing: border-box;
+      min-height: 3.5rem;
+      padding: var(--space-inline) var(--space-component);
+      padding-inline-end: calc(var(--control-hit-target) + var(--space-component));
+    }
+
+    .listTitle {
+      padding-inline: var(--space-inline);
+    }
+
+    .listBody {
+      padding: var(--space-component);
+    }
+
+    .rowDisclosure {
+      display: flex;
+    }
+
+    .paneHeader {
+      border-block-end: 1px solid var(--color-border-subtle);
+      box-sizing: border-box;
+      min-height: 3.5rem;
+      padding: var(--space-inline) var(--space-tight);
+      padding-inline-end: calc(var(--control-hit-target) + var(--space-component));
+    }
+
+    .back {
+      color: var(--color-text-secondary);
+      display: inline-flex;
+    }
+
+    .paneBody {
+      padding: var(--space-related) var(--space-related) var(--space-layout);
+    }
+
+    .paneFill {
+      padding: 0;
+    }
+
+    .formBody {
+      padding: var(--space-related);
+    }
+
+    .formActions {
+      padding: var(--space-component) var(--space-related);
+    }
+
+    .frame[data-level='list'] .pane,
+    .frame[data-level='pane'] .listCol {
+      display: none;
     }
 
     .pair {

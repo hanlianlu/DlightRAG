@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from dlightrag.adapters.postgres.core._channels import MODEL_CATALOGUE_CHANNEL
@@ -14,12 +14,19 @@ from dlightrag.adapters.postgres.core._migrations import (
     apply_migrations,
     verify_migrations,
 )
-from dlightrag.adapters.postgres.core._notifications import ChannelWatcher, PGNotificationHub
+from dlightrag.adapters.postgres.core._notifications import PGNotificationHub
 from dlightrag.adapters.postgres.core._operations import ConnectionPool, PostgresOperationRunner
+from dlightrag.adapters.postgres.model_configuration import (
+    committed_bound_models,
+    record_audit,
+)
+from dlightrag.adapters.postgres.revisioned_head import RevisionedHeadStore
 from dlightrag.application.model_catalogue.service import (
     ModelCatalogueSchemaError,
     StoredModelCatalogue,
 )
+from dlightrag.application.model_connections.audit import AuditEntry
+from dlightrag.engine.ai.settings import ModelSettings
 
 MODEL_CATALOGUE_MIGRATION_SCOPE = "model_catalogue"
 
@@ -66,29 +73,6 @@ MODEL_CATALOGUE_SCHEMA_TABLES = (
     ),
 )
 
-_INSERT_INITIAL = """
-INSERT INTO dlightrag_model_catalogue (
-    singleton, revision, overlay, updated_by)
-VALUES (TRUE, $1, $2::jsonb, 'system:bootstrap')
-ON CONFLICT (singleton) DO NOTHING
-"""
-
-_LOAD = """
-SELECT revision, overlay::text AS overlay
-FROM dlightrag_model_catalogue
-WHERE singleton = TRUE
-"""
-
-_PUBLISH = """
-UPDATE dlightrag_model_catalogue
-SET revision = $2,
-    overlay = $3::jsonb,
-    updated_at = NOW(),
-    updated_by = $4
-WHERE singleton = TRUE AND revision = $1
-RETURNING revision
-"""
-
 
 class PGModelCatalogueStore(PostgresOperationRunner):
     """Persist one active overlay and wake every process after publication."""
@@ -102,51 +86,44 @@ class PGModelCatalogueStore(PostgresOperationRunner):
     ) -> None:
         super().__init__(pool=pool, notifications=notifications)
         self._initial_revision = initial_revision
-        self._listener: ChannelWatcher | None = None
+        self._head = RevisionedHeadStore(
+            table="dlightrag_model_catalogue",
+            payload_column="overlay",
+            channel=MODEL_CATALOGUE_CHANNEL,
+            listener_name="Model catalogue reload",
+            pool=pool,
+            notifications=notifications,
+        )
 
     async def initialize(self, *, validate_only: bool) -> None:
-        async def operation(conn: Any) -> None:
-            if validate_only:
-                await verify_migrations(
-                    conn,
-                    scope=MODEL_CATALOGUE_MIGRATION_SCOPE,
-                    migrations=MODEL_CATALOGUE_MIGRATIONS,
-                    tables=MODEL_CATALOGUE_SCHEMA_TABLES,
-                    schema_error=ModelCatalogueSchemaError,
-                )
-            else:
-                await apply_migrations(
-                    conn,
-                    scope=MODEL_CATALOGUE_MIGRATION_SCOPE,
-                    migrations=MODEL_CATALOGUE_MIGRATIONS,
-                    tables=MODEL_CATALOGUE_SCHEMA_TABLES,
-                    schema_error=ModelCatalogueSchemaError,
-                )
-                await conn.execute(_INSERT_INITIAL, self._initial_revision, "[]")
-            if await conn.fetchrow(_LOAD) is None:
-                raise ModelCatalogueSchemaError(
-                    "runtime model catalogue row is missing; initialize it on a writer"
-                )
-
-        await self._run(operation)
-
-    async def load(self) -> StoredModelCatalogue:
-        async def operation(conn: Any) -> StoredModelCatalogue:
-            row = await conn.fetchrow(_LOAD)
-            if row is None:
-                raise ModelCatalogueSchemaError("runtime model catalogue row is missing")
-            try:
-                overlay = json.loads(str(row["overlay"]))
-            except json.JSONDecodeError as exc:
-                raise ModelCatalogueSchemaError(
-                    "runtime model catalogue overlay is not valid JSON"
-                ) from exc
-            return StoredModelCatalogue(
-                revision=str(row["revision"]),
-                overlay=overlay,
+        async def migrate(conn: Any) -> None:
+            await (verify_migrations if validate_only else apply_migrations)(
+                conn,
+                scope=MODEL_CATALOGUE_MIGRATION_SCOPE,
+                migrations=MODEL_CATALOGUE_MIGRATIONS,
+                tables=MODEL_CATALOGUE_SCHEMA_TABLES,
+                schema_error=ModelCatalogueSchemaError,
             )
 
-        return await self._run(operation)
+        await self._run(migrate)
+        if not validate_only:
+            await self._head.seed(revision=self._initial_revision, payload_json="[]")
+        if await self._head.load() is None:
+            raise ModelCatalogueSchemaError(
+                "runtime model catalogue row is missing; initialize it on a writer"
+            )
+
+    async def load(self) -> StoredModelCatalogue:
+        head = await self._head.load()
+        if head is None:
+            raise ModelCatalogueSchemaError("runtime model catalogue row is missing")
+        try:
+            overlay = json.loads(str(head.payload_json))
+        except json.JSONDecodeError as exc:
+            raise ModelCatalogueSchemaError(
+                "runtime model catalogue overlay is not valid JSON"
+            ) from exc
+        return StoredModelCatalogue(revision=head.revision, overlay=overlay)
 
     async def publish(
         self,
@@ -154,7 +131,8 @@ class PGModelCatalogueStore(PostgresOperationRunner):
         expected_revision: str,
         revision: str,
         overlay: object,
-        actor: str,
+        audit: AuditEntry,
+        check_bound_models: Callable[[Sequence[ModelSettings]], None],
     ) -> bool:
         encoded = json.dumps(
             overlay,
@@ -164,39 +142,24 @@ class PGModelCatalogueStore(PostgresOperationRunner):
             allow_nan=False,
         )
 
-        async def operation(conn: Any) -> bool:
-            async with conn.transaction():
-                row = await conn.fetchrow(
-                    _PUBLISH,
-                    expected_revision,
-                    revision,
-                    encoded,
-                    actor,
-                )
-                if row is None:
-                    return False
-                await conn.execute("SELECT pg_notify($1, $2)", MODEL_CATALOGUE_CHANNEL, revision)
-                return True
+        async def in_transaction(conn: Any) -> None:
+            check_bound_models(await committed_bound_models(conn))
+            await record_audit(conn, audit)
 
-        return await self._run_once(operation)
+        return await self._head.publish(
+            expected_revision=expected_revision,
+            revision=revision,
+            actor=audit.actor,
+            payload_json=encoded,
+            in_transaction=in_transaction,
+        )
 
     async def start_listener(self, on_change: Callable[[], Awaitable[None]]) -> None:
         """Reload after every publication, and whenever the hub resynchronizes."""
-        if self._listener is not None:
-            return
-        listener = ChannelWatcher(
-            self._notification_hub,
-            MODEL_CATALOGUE_CHANNEL,
-            on_change,
-            name="Model catalogue reload",
-        )
-        await listener.start()
-        self._listener = listener
+        await self._head.start_listener(on_change)
 
     async def aclose(self) -> None:
-        listener, self._listener = self._listener, None
-        if listener is not None:
-            await listener.aclose()
+        await self._head.aclose()
 
 
 __all__ = [

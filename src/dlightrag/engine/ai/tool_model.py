@@ -167,6 +167,7 @@ class ToolModel:
                         model_kwargs=model_kwargs,
                         queued_seconds=queued,
                         duration_seconds=took,
+                        connection_id=self.settings.connection_id,
                     ),
                 )
             except asyncio.CancelledError:
@@ -302,6 +303,7 @@ class ToolModel:
                                 model_kwargs=attempt_kwargs,
                                 queued_seconds=queued,
                                 duration_seconds=took,
+                                connection_id=self.settings.connection_id,
                             )
                         return
                     if attempts == 1 and len(attempt_options) > 1:

@@ -36,15 +36,15 @@ from dlightrag.adapters.http.streaming.token_masking import (
     STREAM_HOLD_VISIBLE_CHARS,
     TokenFrameMasker,
 )
-from dlightrag.application.answer.provenance import (
+from dlightrag.application.answer.results import project_answer_result
+from dlightrag.application.provenance import (
     TOOL_EVENT_TYPES,
     ArtifactAttestation,
     stamp_when_publishing,
 )
 from dlightrag.application.runs import RunEvent
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex, mask_reader_strings
-from dlightrag.engine.answer.citations.sources import SourceDownloadLinkBuilder
-from dlightrag.engine.answer.results import project_answer_result
+from dlightrag.engine.evidence.citations.sources import SourceDownloadLinkBuilder
 
 #: Resolves the Artifact attestation one finished Run's Artifacts carry, exactly the value
 #: ``run_attestation`` returns. Async because deriving it replays that Run's durable records, and

@@ -10,6 +10,9 @@ from fastapi.testclient import TestClient
 from dlightrag.adapters.http.browser.auth import WEB_CSRF_COOKIE, WebAuthMiddleware
 from dlightrag.application.config.sections import DlightragConfig
 
+# HS256 wants a key of at least 32 bytes (RFC 7518 section 3.2).
+_JWT_KEY = "test-only-csrf-jwt-key-32-bytes-long!"
+
 
 def _bearer(cfg: DlightragConfig) -> str:
     return jwt.encode(
@@ -18,7 +21,7 @@ def _bearer(cfg: DlightragConfig) -> str:
             "iss": "https://issuer.example.com",
             "exp": datetime.now(UTC) + timedelta(minutes=5),
         },
-        cfg.access.jwt_verification_key or "test-key",
+        _JWT_KEY,
         algorithm="HS256",
     )
 
@@ -46,7 +49,7 @@ def _jwt_config() -> DlightragConfig:
     return DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
         access={
             "auth_mode": "jwt",
-            "jwt_verification_key": "test-key",
+            "jwt_verification_key": _JWT_KEY,
         },
     )
 

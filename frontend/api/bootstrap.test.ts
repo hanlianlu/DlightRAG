@@ -32,19 +32,19 @@ test('bootstrap rejects malformed success JSON through its typed error', async (
   );
 });
 
-test('bootstrap v6 requires the agent effort offer', async () => {
+test('bootstrap v7 requires the agent effort offer', async () => {
   const fixture = {
-    contract_version: 6, workspaces: [], primary_workspace: '', active_workspaces: [],
+    contract_version: 7, workspaces: [], primary_workspace: '', active_workspaces: [],
     answer_attachments: {count_limit: 0, image_max_bytes: 1, document_max_bytes: 1,
       extensions: [], image_capability: 'unknown', image_limit: 0, accept: ''},
     active_html_preview_enabled: false,
     agent_effort: {levels: ['low', 'high', 'max'], default: 'high'},
-    answer_feedback_enabled: true,
+    answer_feedback_enabled: true, can_manage_models: false,
   };
   globalThis.fetch = async () => Response.json(fixture);
   const bootstrap = await getWebBootstrap();
   assert.deepEqual(bootstrap.agentEffort, {levels: ['low', 'high', 'max'], default: 'high'});
-  globalThis.fetch = async () => Response.json({...fixture, contract_version: 5});
+  globalThis.fetch = async () => Response.json({...fixture, contract_version: 6});
   await assert.rejects(getWebBootstrap(), ApiError);
   const {agent_effort: _offer, ...missing} = fixture;
   globalThis.fetch = async () => Response.json(missing);
@@ -57,13 +57,14 @@ test('bootstrap v6 requires the agent effort offer', async () => {
   assert.deepEqual((await getWebBootstrap()).agentEffort, {levels: ['low'], default: null});
 });
 
-test('bootstrap v6 states whether the reader is offered the thumbs under an answer', async () => {
+test('bootstrap v7 states whether the reader is offered the thumbs under an answer', async () => {
   const fixture = {
-    contract_version: 6, workspaces: [], primary_workspace: '', active_workspaces: [],
+    contract_version: 7, workspaces: [], primary_workspace: '', active_workspaces: [],
     answer_attachments: {count_limit: 0, image_max_bytes: 1, document_max_bytes: 1,
       extensions: [], image_capability: 'unknown', image_limit: 0, accept: ''},
     active_html_preview_enabled: false,
     agent_effort: {levels: ['low'], default: null},
+    can_manage_models: false,
   };
   globalThis.fetch = async () => Response.json({...fixture, answer_feedback_enabled: true});
   assert.equal((await getWebBootstrap()).answerFeedbackEnabled, true);
@@ -74,14 +75,32 @@ test('bootstrap v6 states whether the reader is offered the thumbs under an answ
   await assert.rejects(getWebBootstrap(), ApiError);
 });
 
-test('bootstrap carries the browser channel only where the server configured both its halves', async () => {
+test('bootstrap v7 states whether the reader holds models.manage, and is unreadable without it', async () => {
   const fixture = {
-    contract_version: 6, workspaces: [], primary_workspace: '', active_workspaces: [],
+    contract_version: 7, workspaces: [], primary_workspace: '', active_workspaces: [],
     answer_attachments: {count_limit: 0, image_max_bytes: 1, document_max_bytes: 1,
       extensions: [], image_capability: 'unknown', image_limit: 0, accept: ''},
     active_html_preview_enabled: false,
     agent_effort: {levels: ['low'], default: null},
-    answer_feedback_enabled: true,
+    answer_feedback_enabled: false,
+  };
+  globalThis.fetch = async () => Response.json({...fixture, can_manage_models: true});
+  assert.equal((await getWebBootstrap()).canManageModels, true);
+  globalThis.fetch = async () => Response.json({...fixture, can_manage_models: false});
+  assert.equal((await getWebBootstrap()).canManageModels, false);
+  // The offer is never assumed: a bootstrap that does not say is not one this page can read.
+  globalThis.fetch = async () => Response.json(fixture);
+  await assert.rejects(getWebBootstrap(), ApiError);
+});
+
+test('bootstrap carries the browser channel only where the server configured both its halves', async () => {
+  const fixture = {
+    contract_version: 7, workspaces: [], primary_workspace: '', active_workspaces: [],
+    answer_attachments: {count_limit: 0, image_max_bytes: 1, document_max_bytes: 1,
+      extensions: [], image_capability: 'unknown', image_limit: 0, accept: ''},
+    active_html_preview_enabled: false,
+    agent_effort: {levels: ['low'], default: null},
+    answer_feedback_enabled: true, can_manage_models: false,
   };
   globalThis.fetch = async () => Response.json(fixture);
   // The server omits the object when it has no channel to offer, and the page starts no SDK.

@@ -18,15 +18,20 @@ evidence for:
   embedding that outlasts its deadline only skips this leg
 
 Dense is opt-in: with the NullEmbedder, or an embedder without a relevance
-floor, the adapter searches with exact + sparse only.
-A changed embedder fingerprint leaves old rows out of the dense leg (exact and
-sparse still reach them); rows are never re-embedded in bulk. A remember that
-restates an active record gives it the current vector when the dense leg
-cannot read it: a row without a vector, whatever fingerprint it claims, or a
-vector from a retired model. Undo copies the restored record's vector and
-fingerprint from the row it restores inside the settlement transaction, so a
-restored record is exactly as reachable by the dense leg as the original was,
-without an embedding call.
+floor, the adapter searches with exact + sparse only. It is also off while the
+embedder has no space (``dim`` is 0) or its dimension is not the column's, which
+is created once: the other legs serve alone until the embedder is back in it.
+A row's fingerprint is the ``vector_space`` it was embedded in: the embedder's
+model and dimension, and nothing of where it is served from. A fingerprint in any
+other shape names no space this adapter knows, so its row is out of the dense leg until
+the host that wrote it renames it with ``restate_fingerprints``. A changed space
+(another model) leaves old rows out of the dense leg (exact and sparse still reach
+them); rows are never re-embedded in bulk. A remember that restates an active record
+gives it the current vector when the dense leg cannot read it: a row without a vector,
+whatever fingerprint it claims, or a vector from a retired model. Undo copies
+the restored record's vector and fingerprint from the row it restores inside
+the settlement transaction, so a restored record is exactly as reachable by
+the dense leg as the original was, without an embedding call.
 """
 
 from __future__ import annotations
@@ -34,9 +39,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -47,7 +53,7 @@ from dlightrag_memory._storage.pg_bm25 import (
     install_text_search,
     served_bm25_languages,
 )
-from dlightrag_memory.errors import MemoryWriteRejectedError
+from dlightrag_memory.errors import EmbeddingUnavailableError, MemoryWriteRejectedError
 from dlightrag_memory.models import (
     MEMORY_KINDS,
     MEMORY_OPERATION_ACTIONS,
@@ -64,6 +70,7 @@ from dlightrag_memory.models import (
 from dlightrag_memory.normalize import normalized_body
 from dlightrag_memory.ports import (
     BM25Languages,
+    ChangingEmbedder,
     ChineseAndEnglish,
     NullEmbedder,
     SearchCandidate,
@@ -82,6 +89,9 @@ from dlightrag_memory.store import (
 _logger = logging.getLogger(__name__)
 # Recall waits this long for the query embedding before matching facts by words.
 _QUERY_EMBEDDING_DEADLINE_SECONDS = 2.0
+# Stored fingerprints one restating statement rewrites: a few thousand rows take seconds, since an
+# HNSW entry is written for each.
+_RESTATE_BATCH_ROWS = 2000
 
 
 class PGConnection(Protocol):
@@ -206,6 +216,14 @@ def _vector_text(vector: Vector) -> str:
     return "[" + ",".join(f"{float(value):g}" for value in vector) + "]"
 
 
+@dataclass(frozen=True, slots=True)
+class _Embedded:
+    """A vector, and the space the embedder was in when the call that made it started."""
+
+    space: str
+    vector: Vector
+
+
 class PostgresMemoryStore:
     """Owner-isolated Memory Records in one package-owned PostgreSQL schema."""
 
@@ -226,12 +244,25 @@ class PostgresMemoryStore:
         self._owned_pool: Any = None
         self._embedder = embedder
         self._languages = languages
-        self._dense = not isinstance(embedder, NullEmbedder)
+        # The dimension of the column the dense leg lives in, once the schema says: it is created
+        # once, and ``None`` where there is none.
+        self._column_dim: int | None = None
+        # Set where restating the stored fingerprints failed: rows still in the old shape are not
+        # in the embedder's space, so the dense leg stays off until a start restates them.
+        self._dense_suspended = False
+        # A writer sets the schema up; a reader only follows it.
+        self._writer = False
+        self._following: set[asyncio.Task[None]] = set()
+        self._follow_lock = asyncio.Lock()
         self._bm25_languages: frozenset[str] = frozenset()
         self._initialized = False
+        if isinstance(embedder, ChangingEmbedder):
+            embedder.on_change(self._embedder_changed)
 
     async def aclose(self) -> None:
         """Close the adapter-owned pool; safe to call more than once."""
+        for task in tuple(self._following):
+            task.cancel()
         owned = self._owned_pool
         self._owned_pool = None
         if owned is not None:
@@ -264,19 +295,75 @@ class PostgresMemoryStore:
                     await conn.execute(statement)
                 await install_text_search(conn)
                 await ensure_bm25_indexes(conn, self._languages.text_configs)
-                if self._dense:
-                    dim = int(self._embedder.dim)
-                    if dim < 1:
-                        raise ValueError("embedder dim must be positive for the dense leg")
-                    await conn.execute(_embedding_column_sql(dim))
-                    await conn.execute(_embedding_index_sql())
+                if (dim := int(self._embedder.dim)) > 0:
+                    await _create_dense_schema(conn, dim)
             finally:
                 await conn.execute(_UNLOCK_SCHEMA)
 
+        self._writer = True
         acquire = await self._acquire_context()
         async with acquire as conn:
             await operation(conn)
         await self.verify()
+
+    async def restate_fingerprints(
+        self, rule: Callable[[str, int], str | None], *, batch_rows: int = _RESTATE_BATCH_ROWS
+    ) -> None:
+        """Rename the fingerprints of stored vectors that a host stamped in a shape of its own.
+
+        ``rule`` is given each distinct fingerprint a stored vector carries, and the dimension of
+        the vector column, which every vector in it has; it answers the ``vector_space`` that
+        fingerprint names, or ``None`` to leave it. Rows are rewritten in primary-key batches, one
+        statement each, outside the schema lock, so a rule that is idempotent makes this so.
+
+        A writer runs it once after ``initialize``. It never takes the process down: where it
+        fails, the dense leg is off until the next start, which is all that rows still in the old
+        shape cost, since their words still find them.
+        """
+        try:
+            acquire = await self._acquire_context()
+            async with acquire as conn:
+                if (dim := await embedding_column_dim(conn)) is None:
+                    return
+                for row in await conn.fetch(_DISTINCT_FINGERPRINTS):
+                    stored = str(row["embedding_fingerprint"])
+                    restated = rule(stored, dim)
+                    if restated is not None and restated != stored:
+                        await _restate_in_batches(conn, stored, restated, batch_rows)
+        except Exception:
+            self._dense_suspended = True
+            _logger.warning(
+                "Memory could not restate its stored embedding fingerprints; recall matches "
+                "records by their words until a start restates them",
+                exc_info=True,
+            )
+
+    def _embedder_changed(self) -> None:
+        """The embedder's space moved or appeared: follow it, off the caller's path."""
+        if not self._initialized:
+            return
+        task = asyncio.get_running_loop().create_task(self._follow_embedder())
+        self._following.add(task)
+        task.add_done_callback(self._following.discard)
+
+    async def _follow_embedder(self) -> None:
+        """A writer creates the vector column once the embedder has a dimension and the schema
+        has none, so a head published after the start turns the dense leg on without a restart;
+        every process then reads the column's dimension again."""
+        async with self._follow_lock:
+            try:
+                acquire = await self._acquire_context()
+                async with acquire as conn:
+                    dim = int(self._embedder.dim)
+                    if self._writer and dim > 0 and await embedding_column_dim(conn) is None:
+                        await conn.execute(_LOCK_SCHEMA)
+                        try:
+                            await _create_dense_schema(conn, dim)
+                        finally:
+                            await conn.execute(_UNLOCK_SCHEMA)
+                    self._column_dim = await embedding_column_dim(conn)
+            except Exception:
+                _logger.warning("Memory could not follow its embedder's space", exc_info=True)
 
     async def verify(self) -> None:
         """Validate the writer's schema and load search-index facts, no DDL."""
@@ -326,15 +413,36 @@ class PostgresMemoryStore:
             self._bm25_languages = await served_bm25_languages(
                 conn, self._languages.text_configs.keys()
             )
+            self._column_dim = await embedding_column_dim(conn)
+            dim = int(self._embedder.dim)
+            if dim > 0 and self._column_dim is not None and dim != self._column_dim:
+                _logger.warning(
+                    "Memory's vector column holds %d dimensions and the embedding has %d: "
+                    "recall matches records by their words until they agree",
+                    self._column_dim,
+                    dim,
+                )
 
         acquire = await self._acquire_context()
         async with acquire as conn:
             await operation(conn)
         self._initialized = True
 
-    def _embedder_fingerprint(self) -> str:
-        """One canonical embedding-space identity for TEXT persistence."""
-        return self._embedder.embedding_fingerprint
+    @property
+    def _dense(self) -> bool:
+        """Whether the dense leg reads and writes now: the embedder has a space, and it has the
+        dimension of the column. A head that is not there, or that moved to another dimension,
+        only takes this leg away."""
+        return (
+            not self._dense_suspended
+            and self._column_dim is not None
+            and int(self._embedder.dim) == self._column_dim
+        )
+
+    def _stores_vectors(self) -> bool:
+        """Whether the schema has the vector column: a restored record copies its vector from the
+        record it restores, whether or not an embedder is there to make new ones."""
+        return self._column_dim is not None
 
     async def apply_operation(
         self,
@@ -433,7 +541,7 @@ class PostgresMemoryStore:
         *,
         operation: MemoryOperation,
         change_id: str,
-        embedding: Vector | None,
+        embedding: _Embedded | None,
     ) -> tuple[MemoryOperationReceipt, tuple[MemoryRecord, ...]]:
         now = datetime.now(UTC)
         body = operation.body.strip()
@@ -467,8 +575,8 @@ class PostgresMemoryStore:
                     _REFRESH_UNREADABLE_EMBEDDING,
                     operation.owner_id,
                     _uuid(duplicate.memory_id, label="memory_id"),
-                    self._embedder_fingerprint(),
-                    _vector_text(embedding),
+                    embedding.space,
+                    _vector_text(embedding.vector),
                 )
             return (
                 operation_receipt(
@@ -811,7 +919,7 @@ class PostgresMemoryStore:
         *,
         operation: MemoryOperation,
         change_id: str,
-        embedding: Vector | None,
+        embedding: _Embedded | None,
     ) -> tuple[MemoryOperationReceipt, tuple[MemoryRecord, ...]]:
         """Replace several active records with one, atomically.
 
@@ -986,7 +1094,9 @@ class PostgresMemoryStore:
         if not restorations:
             return
         restored_rows = await conn.fetch(
-            _INSERT_RESTORED_BATCH_WITH_EMBEDDING if self._dense else _INSERT_RESTORED_BATCH,
+            _INSERT_RESTORED_BATCH_WITH_EMBEDDING
+            if self._stores_vectors()
+            else _INSERT_RESTORED_BATCH,
             operation.owner_id,
             operation.provenance.origin_kind,
             operation.provenance.origin_id,
@@ -1125,7 +1235,7 @@ class PostgresMemoryStore:
         cap = max(1, min(int(limit), 100))
         key = normalized_body(query)
         floor = self._embedder.relevance_floor if self._dense else None
-        vector = None if floor is None else await self._bounded_query_embedding(query)
+        queried = None if floor is None else await self._bounded_query_embedding(query)
 
         async def operation(conn: PGConnection) -> tuple[SearchCandidate, ...]:
             candidates = [
@@ -1148,12 +1258,12 @@ class PostgresMemoryStore:
                         break
                     sparse.append(SearchCandidate(record=_row(hit), leg="sparse", score=score))
             candidates.extend(sorted(sparse, key=lambda c: c.score, reverse=True)[:cap])
-            if floor is not None and vector is not None:
+            if floor is not None and queried is not None:
                 dense_rows = await conn.fetch(
                     _SEARCH_DENSE,
                     owner_id,
-                    self._embedder_fingerprint(),
-                    _vector_text(vector),
+                    queried.space,
+                    _vector_text(queried.vector),
                     cap,
                 )
                 candidates.extend(
@@ -1165,7 +1275,7 @@ class PostgresMemoryStore:
 
         return await self._read(operation)
 
-    async def _bounded_query_embedding(self, query: str) -> Vector | None:
+    async def _bounded_query_embedding(self, query: str) -> _Embedded | None:
         """The query vector, or None when the embedding call outlasts its deadline.
 
         The embedding endpoint queues behind chat and ingestion; a slow one only
@@ -1180,14 +1290,24 @@ class PostgresMemoryStore:
                 _QUERY_EMBEDDING_DEADLINE_SECONDS,
             )
             return None
+        except EmbeddingUnavailableError:
+            _logger.warning(
+                "Profile Memory query embedding is unavailable; records are matched by their words",
+                exc_info=True,
+            )
+            return None
 
-    async def _embedding(self, text: str) -> Vector:
+    async def _embedding(self, text: str) -> _Embedded:
+        # The space is read as the call starts, with nothing between, as the port promises: the
+        # vector is in the space it is stored under, whatever the embedder moves to meanwhile.
+        space = self._embedder.embedding_fingerprint
         (vector,) = await self._embedder.embed_documents((text,))
-        return vector
+        return _Embedded(space, vector)
 
-    async def _query_embedding(self, text: str) -> Vector:
+    async def _query_embedding(self, text: str) -> _Embedded:
         """Embed one query with the port's query context (asymmetric-aware)."""
-        return await self._embedder.embed_query(text)
+        space = self._embedder.embedding_fingerprint
+        return _Embedded(space, await self._embedder.embed_query(text))
 
     async def _write(self, operation: Any) -> Any:
         async with await self._acquire_context() as conn:
@@ -1243,14 +1363,21 @@ async def _insert_record(
     conn: PGConnection,
     *,
     record: MemoryRecord,
-    embedding: Vector | None,
+    embedding: _Embedded | None,
     change_id: str,
 ) -> None:
-    params = _insert_params(store, record=record, change_id=change_id)
+    params = _insert_params(
+        store,
+        record=record,
+        change_id=change_id,
+        space=None if embedding is None else embedding.space,
+    )
     if embedding is None:
         inserted = await conn.fetchval(_INSERT, *params)
     else:
-        inserted = await conn.fetchval(_INSERT_WITH_EMBEDDING, *params, _vector_text(embedding))
+        inserted = await conn.fetchval(
+            _INSERT_WITH_EMBEDDING, *params, _vector_text(embedding.vector)
+        )
     if inserted is None:
         # An idempotency key reused after its journal row aged out derives an
         # id another record already holds; never report its body as stored.
@@ -1376,7 +1503,7 @@ def _command_count(tag: Any) -> int:
 
 
 def _insert_params(
-    store: PostgresMemoryStore, *, record: MemoryRecord, change_id: str
+    store: PostgresMemoryStore, *, record: MemoryRecord, change_id: str, space: str | None
 ) -> tuple[Any, ...]:
     return (
         record.owner_id,
@@ -1390,7 +1517,7 @@ def _insert_params(
         record.provenance.session_id,
         record.status,
         _uuid(record.supersedes_id, label="supersedes_id") if record.supersedes_id else None,
-        store._embedder_fingerprint() if store._dense else None,  # noqa: SLF001
+        space,
         record.created_at,
         record.updated_at,
         store._languages.language_of(record.body),  # noqa: SLF001
@@ -1425,6 +1552,55 @@ def _restore_batch_json(
 
 def _embedding_column_sql(dim: int) -> str:  # noqa: S608 - dim is a validated int
     return f"ALTER TABLE dlightrag_memory_records ADD COLUMN IF NOT EXISTS embedding halfvec({dim})"
+
+
+_EMBEDDING_COLUMN_TYPE = """
+SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+WHERE attrelid = to_regclass('dlightrag_memory_records')
+  AND attname = 'embedding' AND NOT attisdropped
+"""
+_HALFVEC = re.compile(r"halfvec\((\d+)\)")
+_DISTINCT_FINGERPRINTS = """
+SELECT DISTINCT embedding_fingerprint FROM dlightrag_memory_records
+WHERE embedding_fingerprint IS NOT NULL AND embedding IS NOT NULL
+"""
+# One batch, in primary-key order after the last one, so each statement settles alone and the
+# walk is one pass of the key. It answers the last key it restated, or nothing when none is left.
+_RESTATE_BATCH = """
+WITH batch AS (
+    SELECT owner_id, memory_id FROM dlightrag_memory_records
+    WHERE (owner_id, memory_id) > ($1::text, $2::uuid)
+      AND embedding_fingerprint = $3 AND embedding IS NOT NULL
+    ORDER BY owner_id, memory_id
+    LIMIT $5
+), restated AS (
+    UPDATE dlightrag_memory_records AS records SET embedding_fingerprint = $4
+    FROM batch
+    WHERE records.owner_id = batch.owner_id AND records.memory_id = batch.memory_id
+    RETURNING records.owner_id, records.memory_id
+)
+SELECT owner_id, memory_id FROM restated ORDER BY owner_id DESC, memory_id DESC LIMIT 1
+"""
+_FIRST_ROW = ("", uuid.UUID(int=0))
+
+
+async def embedding_column_dim(conn: PGConnection) -> int | None:
+    """The dimension the vector column was created at, or ``None`` where it does not exist."""
+    declared = await conn.fetchval(_EMBEDDING_COLUMN_TYPE)
+    found = None if declared is None else _HALFVEC.fullmatch(str(declared))
+    return None if found is None else int(found.group(1))
+
+
+async def _restate_in_batches(conn: PGConnection, stored: str, restated: str, rows: int) -> None:
+    last: tuple[str, uuid.UUID] | None = _FIRST_ROW
+    while last is not None:
+        done = await conn.fetchrow(_RESTATE_BATCH, *last, stored, restated, rows)
+        last = None if done is None else (done["owner_id"], done["memory_id"])
+
+
+async def _create_dense_schema(conn: PGConnection, dim: int) -> None:
+    await conn.execute(_embedding_column_sql(dim))
+    await conn.execute(_embedding_index_sql())
 
 
 def _embedding_index_sql() -> str:

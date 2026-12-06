@@ -2,6 +2,7 @@
 """Five public child selectors preserve objectives and effective model bindings."""
 
 from dataclasses import asdict, replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
@@ -9,18 +10,36 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from pydantic import ValidationError
 
+from dlightrag.application.answer.capabilities import RequestModelContext
+from dlightrag.application.answer.client_contracts import AnswerEffort
+from dlightrag.application.answer.execution.contracts import AnswerExecutorSettings
+from dlightrag.application.answer.execution.input import (
+    PinnedModelProfile,
+    child_model_guidance,
+    model_reasoning_settings,
+    new_resource_identity,
+)
 from dlightrag.application.policies.service import (
     AGENT_EFFORT_CEILING,
     RuntimePolicies,
 )
+from dlightrag.engine.agent.run.agent_browser.run import (
+    RunBrowsing,
+)
+from dlightrag.engine.agent.run.children.runner import run_child_session
+from dlightrag.engine.agent.run.children.subagents import (
+    ChildRequest,
+    SpawnAgentInput,
+    SubagentHost,
+)
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.session.fold import PriorTurns
 from dlightrag.engine.agent.session.ids import OperationId, SessionId
 from dlightrag.engine.ai.capacity import (
-    CONTEXT_POLICY_REVISION,
     ModelCapabilityError,
     ModelProfile,
 )
-from dlightrag.engine.ai.catalog import current_model_catalog_revision
 from dlightrag.engine.ai.fingerprints import model_invocation_fingerprint
 from dlightrag.engine.ai.messages import AssistantTurn
 from dlightrag.engine.ai.reasoning import (
@@ -32,39 +51,20 @@ from dlightrag.engine.ai.reasoning import (
 )
 from dlightrag.engine.ai.settings import (
     CHAT_MODEL_SELECTORS,
-    ModelRoleOverrides,
-    ModelRoleSettings,
     ModelSettings,
 )
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
-from dlightrag.engine.answer.agent_browser.run import (
-    RunBrowsing,
-)
-from dlightrag.engine.answer.capabilities import RequestModelContext
-from dlightrag.engine.answer.client_contracts import AnswerEffort
-from dlightrag.engine.answer.execution.executor import AnswerExecutorSettings
-from dlightrag.engine.answer.execution.input import (
-    PinnedModelProfile,
-    child_model_guidance,
-    model_reasoning_settings,
-    new_resource_identity,
-)
-from dlightrag.engine.answer.research.runtime import FetchedResourceBuffer, run_child_session
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.tools.subagents import (
-    ChildRequest,
-    SpawnAgentInput,
-    SubagentHost,
-    subagent_tools,
-)
 from dlightrag.engine.rag.retrieval.models import (
     RetrievalOptions,
 )
-from dlightrag.engine.runtime.errors import IncompatibleActiveRunError
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
+from tests.support.assembly import assembled
 from tests.support.callers import ANONYMOUS as _ANON
 from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
+from tests.support.model_connections import StaticBindings, StaticBindingsSource
+from tests.support.modules import RESEARCH_ACCEPTED, registry_of, subagent_tools_of
 from tests.support.policy_store import InMemoryPolicyStore
+from tests.support.tool_shapes import ToolShape
 from tests.unit.test_answer_executor import _executor
 from tests.unit.test_answer_model_runtime import _runtime
 from tests.unit.test_subagents import _context_snapshot, _FakeSession
@@ -86,17 +86,15 @@ def test_spawn_rejects_unknown_selector_and_defaults_to_query():
         ChildRequest.model_validate({"objective": "Anything", "model_role": "strongest"})
 
 
-def _roles():
-    return ModelRoleSettings(
-        default=ModelSettings(model="general", api_key="fake", reasoning="low"),
-        roles=ModelRoleOverrides(
-            query=ModelSettings(model="strongest", api_key="fake", reasoning="high"),
-            keyword=ModelSettings(model="unauthorized-override"),
-            extract=ModelSettings(
-                model="routine", api_key="fake", reasoning="low", agentic_reasoning="medium"
-            ),
-            vlm=ModelSettings(model="visual", api_key="fake", agentic_reasoning="max"),
+def _bindings() -> StaticBindings:
+    """A revision whose ``keyword`` selector has no model of its own, so it answers the default."""
+    return StaticBindings(
+        ModelSettings(model="general", api_key="fake", reasoning="low"),
+        query=ModelSettings(model="strongest", api_key="fake", reasoning="high"),
+        extract=ModelSettings(
+            model="routine", api_key="fake", reasoning="low", agentic_reasoning="medium"
         ),
+        vlm=ModelSettings(model="visual", api_key="fake", agentic_reasoning="max"),
     )
 
 
@@ -104,48 +102,47 @@ def _roles():
 _EVERY_LEVEL = best_effort_reasoning_profile("openrouter")
 
 
-def _pins(roles, reasoning: ReasoningProfile | None = _EVERY_LEVEL):
+def _pins(bindings: StaticBindings, reasoning: ReasoningProfile | None = _EVERY_LEVEL):
     return tuple(
         PinnedModelProfile(
             role=role,
-            fingerprint=model_invocation_fingerprint(roles.resolve(role)),
+            fingerprint=model_invocation_fingerprint(bindings.options(role)),
             profile=ModelProfile(
                 context_window_tokens=100_000,
                 max_output_tokens=64_000,
                 supports_images=role == "vlm",
                 reasoning=reasoning,
             ),
-            reasoning_settings=model_reasoning_settings(roles.resolve(role)),
+            reasoning_settings=model_reasoning_settings(bindings.options(role)),
         )
         for role in CHAT_MODEL_SELECTORS
     )
 
 
-def test_runtime_default_is_not_query_and_complete_auth_fallback_is_preserved():
+def test_runtime_default_is_not_query_and_an_unset_selector_inherits_the_default():
     runtime = _runtime()
-    runtime._settings = replace(runtime._settings, model_roles=_roles())
-    with patch("dlightrag.engine.answer.model_runtime.ToolModel") as wrapper:
-        for role, name, reasoning in [
-            ("default", "general", "low"),
-            ("query", "strongest", "high"),
-            ("keyword", "general", "low"),
-            ("vlm", "visual", "max"),
-            ("extract", "routine", "medium"),
-        ]:
-            runtime.tool_model(role)  # type: ignore[arg-type]
-            settings = wrapper.call_args.args[0]
-            assert settings.model == name
-            assert settings.effective_agentic_reasoning == reasoning
-    with pytest.raises(ValueError, match="selector"):
-        runtime.tool_model("unknown")  # type: ignore[arg-type]
+    bindings = _bindings()
+    with patch("dlightrag.application.answer.model_runtime.ToolModel") as wrapper:
+        for role in ("default", "query", "keyword", "vlm", "extract"):
+            runtime.lease_tool_model(bindings, role).release()  # type: ignore[arg-type]
+        built = [call.args[0] for call in wrapper.call_args_list]
+
+    # The keyword override lacks its own auth, so it resolves to the default's complete settings
+    # and leases the default's client instead of building another.
+    assert [(s.model, s.effective_agentic_reasoning) for s in built] == [
+        ("general", "low"),
+        ("strongest", "high"),
+        ("visual", "max"),
+        ("routine", "medium"),
+    ]
 
 
 def test_spawn_guidance_uses_serialized_effective_profiles_not_tier_guarantees():
-    pins = _pins(_roles())
+    pins = _pins(_bindings())
     restored = tuple(PinnedModelProfile.from_json(pin.as_json()) for pin in pins)
     assert restored == pins
     guidance = child_model_guidance(restored, effort_ceiling="max")
-    tool = subagent_tools(host=SubagentHost(model_guidance=guidance))[0]
+    tool = subagent_tools_of(SubagentHost(model_guidance=guidance))[0]
     assert tool.contract_version == 5
     assert tool.input_model is SpawnAgentInput
     assert "default: general-purpose tier below query" in tool.description
@@ -177,7 +174,8 @@ _GUIDANCE_WITHOUT_A_CEILING = (
 
 def test_spawn_guidance_without_a_ceiling_is_the_text_it_always_was():
     assert (
-        child_model_guidance(_pins(_roles()), effort_ceiling="max") == _GUIDANCE_WITHOUT_A_CEILING
+        child_model_guidance(_pins(_bindings()), effort_ceiling="max")
+        == _GUIDANCE_WITHOUT_A_CEILING
     )
 
 
@@ -190,7 +188,7 @@ def test_spawn_guidance_under_a_ceiling_adds_one_sentence_naming_it(ceiling):
         "except a role that sets its own reasoning options."
     )
 
-    guidance = child_model_guidance(_pins(_roles()), effort_ceiling=ceiling)
+    guidance = child_model_guidance(_pins(_bindings()), effort_ceiling=ceiling)
 
     # The configured values stay as they are and the sentence comes after the roles it qualifies.
     assert guidance.split("\n") == [*lines[:-1], sentence, lines[-1]]
@@ -204,11 +202,11 @@ async def _prepared_executor(
     browsing: RunBrowsing | None = None,
     settings: AnswerExecutorSettings | None = None,
     effort_ceiling: AnswerEffort = "max",
-    roles: ModelRoleSettings | None = None,
+    bindings: StaticBindings | None = None,
     reasoning: ReasoningProfile | None = _EVERY_LEVEL,
 ):
-    roles = roles or _roles()
-    pins = _pins(roles, reasoning)
+    bindings = bindings or _bindings()
+    pins = _pins(bindings, reasoning)
     profiles = {cast(Any, pin.role): pin.profile for pin in pins}
     models = RequestModelContext(
         extract=profiles["extract"], query=profiles["query"], vlm=profiles["vlm"]
@@ -219,12 +217,8 @@ async def _prepared_executor(
     )
     monkeypatch.setattr("dlightrag.engine.ai.providers.get_provider", lambda *a, **kw: provider)
     runtime = _runtime()
-    runtime._settings = replace(runtime._settings, model_roles=roles)
     executor = _executor() if settings is None else _executor(settings=settings)
     executor._models = runtime
-    executor._model_invocation_fingerprint_for_role = lambda role: model_invocation_fingerprint(
-        roles.resolve(role)
-    )
     cast(Any, executor._capabilities).request_model_context.return_value = models
     executor._resources.resolve = AsyncMock(
         return_value=SimpleNamespace(
@@ -239,7 +233,9 @@ async def _prepared_executor(
             current_image_count=0,
         )
     )
-    run = await executor.prepare_orchestrated_run(
+    run = await assembled(
+        executor,
+        bindings=bindings,
         query="parent",
         workspaces=["test"],
         retrieval=RetrievalOptions(),
@@ -248,20 +244,19 @@ async def _prepared_executor(
         pinned_image_descriptions=(),
         projected_history=PriorTurns(),
         model_profiles=profiles,
-        resolved_mode="research",
         resource_identity=new_resource_identity(),
         pinned_models=pins,
         agent_effort=agent_effort,
         effort_ceiling=effort_ceiling,
         browsing=browsing,
+        accepted=RESEARCH_ACCEPTED,
     )
+    assert run.orchestrator is not None
     return executor, run.orchestrator, provider, pins
 
 
 @pytest.mark.parametrize("role", CHAT_MODEL_SELECTORS)
-async def test_selected_binding_survives_durable_continuation_recovery_and_rejects_drift(
-    monkeypatch, role
-):
+async def test_selected_binding_survives_durable_continuation_and_recovery(monkeypatch, role):
     executor, orchestrator, provider, pins = await _prepared_executor(monkeypatch)
     parent, child = SessionId.new(), SessionId.new()
     context = _context_snapshot(parent)
@@ -335,53 +330,8 @@ async def test_selected_binding_survives_durable_continuation_recovery_and_rejec
             recovered_provider.complete_tool_turn.call_args.kwargs["model_kwargs"]
             == (provider.complete_tool_turn.call_args.kwargs["model_kwargs"])
         )
-        # A new runtime after configuration drift cannot reconstruct this child on a new endpoint.
-        runtime = executor._models
-        runtime._tool_models.clear()
-        runtime._settings = replace(
-            runtime._settings, model_roles=ModelRoleSettings(default=ModelSettings(model="drifted"))
-        )
-        with pytest.raises(IncompatibleActiveRunError, match="binding changed"):
-            await run("third", "Do not reroute")
-        assert provider.complete_tool_turn.await_count == call_count
-        recovered_provider.complete_tool_turn.assert_awaited_once()
     finally:
         await executor._models.aclose()
-
-
-@pytest.mark.parametrize("drift", ["default_identity", "default_reasoning", "incomplete_pins"])
-def test_parent_recovery_fails_closed_on_default_or_reasoning_drift(drift):
-    executor = _executor()
-    roles = _roles()
-    pins = _pins(roles)
-    executor._model_invocation_fingerprint_for_role = lambda role: model_invocation_fingerprint(
-        roles.resolve(role)
-    )
-    executor._models.model_settings = roles.resolve
-    request = SimpleNamespace(
-        pinned_models=pins,
-        context_policy_revision=CONTEXT_POLICY_REVISION,
-        model_catalog_revision=current_model_catalog_revision(),
-    )
-    assert (
-        executor.validate_pinned_model_profiles(cast(Any, request))["default"] == pins[-1].profile
-    )
-    if drift == "default_identity":
-        executor._model_invocation_fingerprint_for_role = lambda role: (
-            model_invocation_fingerprint(ModelSettings(model="changed"))
-            if role == "default"
-            else model_invocation_fingerprint(roles.resolve(role))
-        )
-    elif drift == "default_reasoning":
-        executor._models.model_settings = lambda role: (
-            ModelSettings(model="general", reasoning="max")
-            if role == "default"
-            else roles.resolve(role)
-        )
-    else:
-        request.pinned_models = pins[:-1]
-    with pytest.raises(IncompatibleActiveRunError):
-        executor.validate_pinned_model_profiles(cast(Any, request))
 
 
 async def test_nonvisual_selected_model_rejects_image_inputs_without_provider_io(monkeypatch):
@@ -419,15 +369,15 @@ async def test_nonvisual_selected_model_rejects_image_inputs_without_provider_io
         )
         assert visual.model_profile.supports_images
         assert orchestrator._image_budget.count == 1
-        from dlightrag.engine.answer.errors import AnswerInputOverflowError
+        from dlightrag.engine.agent.run.errors import RunInputOverflowError
 
-        with pytest.raises(AnswerInputOverflowError, match="image budget"):
+        with pytest.raises(RunInputOverflowError, match="image budget"):
             orchestrator.prepare_child_session(
                 ChildRequest(objective="View again", context="parent", model_role="vlm"),
                 context_snapshot=context,
             )
         with pytest.raises(ModelCapabilityError, match="image inputs"):
-            await executor._models.tool_model("default")(
+            await executor._models.live_tool_model(_bindings(), "default")(
                 messages=context.messages,
                 tools=[],
                 model_profile=ModelProfile(context_window_tokens=100_000),
@@ -443,31 +393,22 @@ async def test_acceptance_and_execution_share_pinned_five_model_spawn_guidance(
 ):
     """The text is pinned with the Agent Plan and compared at execution, so the two ends must
     render it alike under every ceiling: a Run accepted under one is executed under the same."""
-    from dlightrag.engine.answer.execution.input import AnswerRunInput
+    from dlightrag.application.answer.execution.input import AnswerRunInput
     from tests.unit.test_answer_service import _OWNER, _request, _service
 
-    roles = _roles()
-    pins = _pins(roles)
+    bindings = _bindings()
+    pins = _pins(bindings)
     policies = RuntimePolicies(store=InMemoryPolicyStore())
     await policies.write(AGENT_EFFORT_CEILING, {"default": ceiling}, "admin")
-    service = _service(policies=policies)
-    service._models.model_settings = roles.resolve
-    service._model_invocation_fingerprint_for_role = lambda role: model_invocation_fingerprint(
-        roles.resolve(role)
-    )
-    cast(Any, service._capabilities).current_profiles = lambda: {
+    service = _service(policies=policies, modules=registry_of(ToolShape(environment=True), Path()))
+    service.runs._bindings = StaticBindingsSource(bindings)
+    cast(Any, service.runs._capabilities).current_profiles = lambda _bindings: {
         pin.role: pin.profile for pin in pins
     }
-    from dlightrag.engine.answer.tools.composition import research_tool_declarations
-    from dlightrag.engine.answer.tools.subagents import subagent_declarations
-
-    service._research_tool_declarations = lambda **options: research_tool_declarations(
-        web_search=options["web_search"],
-        injected=options["injected"],
-        subagents=subagent_declarations(model_guidance=options["model_guidance"]),
+    await service.runs.create(request=_request(mode="research"), owner_id=_OWNER, caller=_ANON)
+    accepted = AnswerRunInput.from_request(
+        cast(Any, service.runs._store).created[0]["prepared_input"]
     )
-    await service.create(request=_request(mode="research"), owner_id=_OWNER, caller=_ANON)
-    accepted = AnswerRunInput.from_request(cast(Any, service._store).created[0]["prepared_input"])
     assert accepted.pinned_models == pins
     assert accepted.effort_ceiling == ceiling
     assert accepted.agent_run_plan is not None
@@ -487,3 +428,32 @@ async def test_acceptance_and_execution_share_pinned_five_model_spawn_guidance(
         assert accepted_spawn.contract_version == runtime_spawn.contract_version == 5
     finally:
         await executor._models.aclose()
+
+
+async def test_a_child_checks_the_connection_of_its_own_role_before_each_effect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dlightrag.engine.agent.run.children import runner as research_children
+
+    run = AsyncMock()
+    monkeypatch.setattr(research_children, "run_child_session", run)
+    checked: list[str] = []
+    runner = research_children.bound_child_runner(
+        orchestrator=cast(Any, None),
+        telemetry=NOOP_TELEMETRY,
+        repository=cast(Any, None),
+        session=cast(Any, None),
+        fetched_buffer=cast(Any, None),
+        parent_session_id=SessionId.new(),
+        persist_child_runtime=cast(Any, None),
+        claim_child=cast(Any, None),
+        renew_child=cast(Any, None),
+        validate_child_pins=checked.append,
+    )
+
+    request = ChildRequest(objective="View", context="parent", model_role="vlm")
+    await runner(SessionId.new(), request, "call-1", cast(Any, None))
+
+    # The check the Child's effects make is for the Child's role, not the Run's answering one.
+    cast(Any, run.await_args).kwargs["validate_pins"]()
+    assert checked == ["vlm"]

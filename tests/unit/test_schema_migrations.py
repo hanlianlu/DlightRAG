@@ -168,7 +168,13 @@ async def test_apply_migrations_skips_versions_already_recorded_for_scope() -> N
 
 
 def _every_scope_migrations() -> dict[str, tuple[Migration, ...]]:
-    from dlightrag.adapters.postgres import connections, model_catalogue
+    from dlightrag.adapters.postgres import (
+        connections,
+        model_bindings,
+        model_catalogue,
+        model_connections,
+        notices,
+    )
     from dlightrag.adapters.postgres.corpus import pg_metadata_index, promotion_jobs, workspaces
     from dlightrag.adapters.postgres.runtime import run_store
     from dlightrag.adapters.postgres.web import web_conversations
@@ -180,7 +186,10 @@ def _every_scope_migrations() -> dict[str, tuple[Migration, ...]]:
         "doc_metadata": pg_metadata_index._SCHEMA_MIGRATIONS,
         "promotion_jobs": promotion_jobs._SCHEMA_MIGRATIONS,
         "workspace_registry": workspaces._SCHEMA_MIGRATIONS,
+        "model_bindings": model_bindings.MODEL_BINDINGS_MIGRATIONS,
         "model_catalogue": model_catalogue.MODEL_CATALOGUE_MIGRATIONS,
+        "model_connections": model_connections.MODEL_CONNECTIONS_MIGRATIONS,
+        "notices": notices.NOTICES_MIGRATIONS,
     }
 
 

@@ -1,36 +1,34 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """On-demand MCP resources: pinned declarations, measured guidance, one Run host."""
 
-from collections.abc import Sequence
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import BaseModel
 
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
+from dlightrag.agent_modules.connections.mcp_resource_host import RunMcpResourceHost
+from dlightrag.agent_modules.connections.module import (
+    ConnectionsModule,
+    ConnectionsPin,
+    ConnectionsResolved,
 )
-from dlightrag.engine.agent.session.fold import PriorTurns, WorkingContextProjection
-from dlightrag.engine.agent.session.plan import AgentToolPlan
-from dlightrag.engine.agent.tools.contracts import ToolResult, declaration_tokens
-from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
-from dlightrag.engine.answer.evidence import EvidenceLedger
-from dlightrag.engine.answer.execution.acceptance import research_history_input_measure
-from dlightrag.engine.answer.execution.connection_binding import (
+from dlightrag.application.answer.execution.acceptance import research_history_input_measure
+from dlightrag.application.answer.prompts.agent import agent_control_prompt
+from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.engine.agent.run.bindings import (
     ConnectionResourceOperations,
     ConnectionSurface,
     ResearchToolClaim,
 )
-from dlightrag.engine.answer.execution.mcp_resource_host import RunMcpResourceHost
-from dlightrag.engine.answer.prompts.agent import (
-    agent_control_prompt,
-    external_connection_context,
-)
-from dlightrag.engine.answer.research.context import ContextAssembler
-from dlightrag.engine.answer.tools.composition import (
-    compose_research_tools,
-    research_tool_declarations,
-)
+from dlightrag.engine.agent.run.composer import bind, compose, restore_pins
+from dlightrag.engine.agent.run.contract import NO_FACTS, RunFacts
+from dlightrag.engine.agent.session.fold import PriorTurns, WorkingContextProjection
+from dlightrag.engine.agent.session.plan import AgentToolPlan
+from dlightrag.engine.agent.tools.contracts import ToolDeclaration, ToolResult, declaration_tokens
+from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
+from dlightrag.engine.evidence.ledger import EvidenceLedger
+from tests.support.modules import PORTLESS_MODULES, RESEARCH_ACCEPTED, run_services
 from tests.support.tool_helpers import tool_runtime
 
 _RESOURCE_TOOLS = {"mcp_list_resources", "mcp_list_resource_templates", "mcp_read_resource"}
@@ -48,53 +46,67 @@ def _surface(*, instructions: str = "") -> tuple[ConnectionSurface, ...]:
     )
 
 
-def _composed(
-    declared: Sequence[Any], *, surface: tuple[ConnectionSurface, ...] | None
-) -> list[Any]:
-    host = (
-        None
-        if surface is None
-        else RunMcpResourceHost(
-            surface=surface,
-            operations=AsyncMock(spec=ConnectionResourceOperations),
-            claim=ResearchToolClaim("owner", "run", "worker", 1, AsyncMock()),
-        )
+def _host(surface: tuple[ConnectionSurface, ...]) -> RunMcpResourceHost:
+    return RunMcpResourceHost(
+        surface=surface,
+        operations=AsyncMock(spec=ConnectionResourceOperations),
+        claim=ResearchToolClaim("owner", "run", "worker", 1, AsyncMock()),
     )
-    return compose_research_tools(
-        evidence=EvidenceLedger(),
-        trace={},
-        retrieve_knowledge_base=AsyncMock(),
-        search_web=None,
-        register_web_source=None,
+
+
+def _run(surface: tuple[ConnectionSurface, ...] | None) -> Any:
+    """A Run's substrate that reads Resources, with the Connections' host when it has one."""
+    return run_services(
+        facts=RunFacts(
+            resolved={}
+            if surface is None
+            else {ConnectionsModule.key: ConnectionsResolved(host=_host(surface))}
+        ),
         resource_reader=AsyncMock(),
         resource_viewer=AsyncMock(),
         admitted_bytes_reader=AsyncMock(),
-        injected_tools=[],
-        mcp_resource_host=host,
-        search_toolchain=SearchToolchain(),
     )
+
+
+def _accepted(
+    *, connections: bool, surface: tuple[ConnectionSurface, ...] = ()
+) -> dict[str, object]:
+    pins: dict[str, object] = {"corpus": NO_FACTS, "resources": NO_FACTS}
+    if connections:
+        pins["connections"] = ConnectionsPin(resources=True, surface=surface)
+    return pins
 
 
 def test_resource_tools_are_pinned_only_for_a_run_with_connections() -> None:
-    declared = research_tool_declarations(
-        mcp_resources=True, resource_read=True, resource_view=True
-    )
-    bound = _composed(declared, surface=_surface())
+    modules = PORTLESS_MODULES
+    declared = compose(modules, _accepted(connections=True)).declarations
+    run = _run(_surface())
+    pins = restore_pins(modules, RESEARCH_ACCEPTED, run)
+    composition = compose(modules, pins)
+    bound = bind(modules, pins, composition, run)
 
     assert _RESOURCE_TOOLS <= {tool.name for tool in declared}
     assert [AgentToolPlan.from_tool(tool) for tool in bound] == [
         AgentToolPlan.from_tool(tool) for tool in declared
     ]
-    without = research_tool_declarations(mcp_resources=False)
+    without = compose(modules, _accepted(connections=False)).declarations
     assert not (_RESOURCE_TOOLS & {tool.name for tool in without})
     # A Run with no enabled Connection composes none of the three, so the plan it pins
     # also declares none.
-    assert not (_RESOURCE_TOOLS & {tool.name for tool in _composed(without, surface=None)})
+    none_run = _run(None)
+    unbound = bind(
+        modules,
+        restore_pins(modules, RESEARCH_ACCEPTED, none_run),
+        compose(modules, restore_pins(modules, RESEARCH_ACCEPTED, none_run)),
+        none_run,
+    )
+    assert not (_RESOURCE_TOOLS & {tool.name for tool in unbound})
 
 
 def test_acceptance_measure_counts_the_pinned_connection_guidance() -> None:
-    tools = research_tool_declarations(mcp_resources=True, resource_read=True, resource_view=True)
     surface = _surface(instructions="Use page bodies for evidence.")
+    composition = compose(PORTLESS_MODULES, _accepted(connections=True, surface=surface))
+    tools = composition.declarations
     kwargs: dict[str, Any] = {
         "model_profile": _QUERY_PROFILE,
         "context_policy": CONTEXT_POLICY,
@@ -103,15 +115,17 @@ def test_acceptance_measure_counts_the_pinned_connection_guidance() -> None:
         "resource_manifest": (),
         "image_budget": None,
         "tools": tools,
+        "sections": composition.system_sections(),
     }
     without = research_history_input_measure(**kwargs)
-    with_guidance = research_history_input_measure(**kwargs, connection_surface=surface)
+    references = composition.reference_texts()
+    with_guidance = research_history_input_measure(**kwargs, references=references)
 
     assert with_guidance([], "") > without([], "")
-    external = external_connection_context(surface, include_resources=True)
-    assert "Connections available for MCP resources: Notion." in external
-    assert "Use page bodies for evidence." in external
-    prompt = agent_control_prompt(mcp_resources=True)
+    resources, guidance = references
+    assert resources == "Connections available for MCP resources: Notion."
+    assert "Use page bodies for evidence." in guidance
+    prompt = agent_control_prompt(composition.system_sections())
     assert "mcp_list_resources" in prompt and "mcp_read_resource" in prompt
 
     # Acceptance measures the exact request execution assembles, external block included.
@@ -122,7 +136,8 @@ def test_acceptance_measure_counts_the_pinned_connection_guidance() -> None:
         history=PriorTurns([]),
         query_images=None,
         resource_manifest=(),
-        connection_surface=surface,
+        system_sections=composition.system_sections(),
+        references=references,
     )
     measured = context.measure_control_input(
         evidence=EvidenceLedger(), working=WorkingContextProjection()
@@ -130,14 +145,23 @@ def test_acceptance_measure_counts_the_pinned_connection_guidance() -> None:
     assert measured + declaration_tokens(tool.definition for tool in tools) == with_guidance([], "")
 
 
+class _SearchArguments(BaseModel):
+    query: str
+
+
 def test_a_narrowed_child_is_not_told_about_resource_tools_it_lacks() -> None:
     surface = _surface(instructions="Use page bodies for evidence.")
-    without_tools = research_tool_declarations(
-        mcp_resources=False, resource_read=True, resource_view=True
-    )
-    external = external_connection_context(surface, include_resources=False)
-    assert "Connections available for MCP resources" not in external
+    search = ToolDeclaration("mcp__notion__search", "Search the workspace.", _SearchArguments)
+    pins = {
+        **_accepted(connections=False),
+        "connections": ConnectionsPin(tools=(search,), resources=True, surface=surface),
+    }
+    composition = compose(PORTLESS_MODULES, pins, child=True, tool_names=("mcp__notion__search",))
+    without_tools = composition.declarations
+    assert "mcp_read_resource" not in {tool.name for tool in without_tools}
     # The server's instructions still ride with the Connection tools the Session has.
+    (external,) = composition.reference_texts()
+    assert "Connections available for MCP resources" not in external
     assert "Use page bodies for evidence." in external and "Notion" in external
 
     kwargs: dict[str, Any] = {
@@ -148,8 +172,9 @@ def test_a_narrowed_child_is_not_told_about_resource_tools_it_lacks() -> None:
         "resource_manifest": (),
         "image_budget": None,
         "tools": without_tools,
+        "sections": composition.system_sections(),
     }
-    measure = research_history_input_measure(**kwargs, connection_surface=surface)
+    measure = research_history_input_measure(**kwargs, references=composition.reference_texts())
     context = ContextAssembler(
         model_profile=_QUERY_PROFILE,
         context_policy=CONTEXT_POLICY,
@@ -157,8 +182,8 @@ def test_a_narrowed_child_is_not_told_about_resource_tools_it_lacks() -> None:
         history=PriorTurns([]),
         query_images=None,
         resource_manifest=(),
-        connection_surface=surface,
-        mcp_resources=False,
+        system_sections=composition.system_sections(),
+        references=composition.reference_texts(),
     )
     measured = context.measure_control_input(
         evidence=EvidenceLedger(), working=WorkingContextProjection()

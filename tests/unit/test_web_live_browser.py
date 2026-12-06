@@ -29,12 +29,11 @@ from dlightrag.adapters.http.server import create_app
 from dlightrag.application.config.loading import set_config
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.live_browser.models import LiveScreenshot, LiveSeat
-from dlightrag.engine.ai.settings import EmbeddingSettings, ModelRoleSettings, ModelSettings
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     browser_failure,
     page_failure,
 )
-from dlightrag.engine.answer.agent_browser.live import LivePreviewBudget, LiveUpdate
+from dlightrag.engine.agent.run.agent_browser.live import LivePreviewBudget, LiveUpdate
 from tests.support.application_double import application_double
 
 RUN = "11111111-1111-1111-1111-111111111111"
@@ -211,15 +210,6 @@ def _config(tmp_path: Path, **access: Any) -> DlightragConfig:
     return DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
         # type: ignore[call-arg]
         **settings,
-        models={
-            "chat": ModelRoleSettings(default=ModelSettings(model="gpt-5.4-mini", api_key="test")),
-            "embedding": EmbeddingSettings(
-                provider="voyage",
-                model="voyage-multimodal-3.5",
-                api_key="test",
-                startup_probe=False,
-            ),
-        },
     )
 
 

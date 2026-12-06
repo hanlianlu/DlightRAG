@@ -22,10 +22,9 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from dlightrag.engine.ai.embedding import MultimodalEmbedder, create_embedding_model
-from dlightrag.engine.ai.scheduler import ModelScheduler
+from dlightrag.engine.ai.bindings import ConnectionRevokedError, NoModelConfiguredError, pinned_to
 from dlightrag.engine.ai.telemetry import Telemetry
-from dlightrag.engine.dependencies import ParserUnavailableError
+from dlightrag.engine.dependencies import ParserUnavailableError, defer_cancellation
 from dlightrag.engine.rag.corpus.contracts import (
     DocStatusLookup,
     IngestDocument,
@@ -59,12 +58,15 @@ from dlightrag.engine.rag.corpus.sources.factory import (
 from dlightrag.engine.rag.corpus.sources.source_contract import (
     SourceDownloadContractError,
     local_source_uri,
-    safe_source_filename,
     validate_download_uri,
     validate_source_uri,
 )
 from dlightrag.engine.rag.corpus.visual_assets import ThumbnailCache, VisualAssetResolver
-from dlightrag.engine.rag.lightrag.models import LightRagChatModels, build_lightrag_embedding
+from dlightrag.engine.rag.lightrag.models import (
+    LightRagModels,
+    PinnedEmbedder,
+    build_lightrag_embedding,
+)
 from dlightrag.engine.rag.lightrag.status import lightrag_status
 from dlightrag.engine.rag.retrieval.metadata_fields import (
     INGEST_FINALIZATION_COMPLETE_FIELD,
@@ -72,22 +74,16 @@ from dlightrag.engine.rag.retrieval.metadata_fields import (
     SOURCE_RETRIEVAL_OPTIONS_FIELD,
 )
 from dlightrag.engine.rag.retrieval.models import MetadataFilter
-from dlightrag.engine.rag.retrieval.rerank import (
-    build_rerank_func,
-    rerank_consumes_images,
-)
-from dlightrag.engine.rag.retrieval.rerank_breaker import RerankBreaker
+from dlightrag.engine.rag.retrieval.rerank import Reranker
 from dlightrag.engine.rag.retrieval.results import (
     RetrievalResult,
 )
 from dlightrag.engine.rag.retrieval.visibility import ingest_finalization_complete
-from dlightrag.engine.rag.workspace.lifecycle import (
-    defer_cancellation,
-    shutdown_lightrag_worker_pools,
-)
+from dlightrag.engine.rag.workspace.lifecycle import shutdown_lightrag_worker_pools
 from dlightrag.engine.rag.workspace.ports import CorpusRuntimeModels, WorkspaceCorpusBackend
 from dlightrag.engine.rag.workspace.settings import RagSettings
 from dlightrag.engine.rag.workspace.workspaces import require_canonical_workspace_id
+from dlightrag.engine.sources import safe_source_filename
 
 if TYPE_CHECKING:
     from dlightrag.engine.rag.lightrag.stores import LightRAGStores
@@ -179,8 +175,12 @@ class _ResolvedModels:
     """The models one runtime is built from, settled before any storage is touched."""
 
     runtime: CorpusRuntimeModels
-    embedder: MultimodalEmbedder
+    embedder: PinnedEmbedder
     document_embedder: RobustDocumentEmbedder
+    #: The head the runtime was built from: the revision its construction calls models on.
+    revision: str
+    #: The embedding model and dimension the workspace's vectors are made with.
+    embedding_space: tuple[str, int]
 
 
 def _metadata_download_locator(metadata: object) -> str | None:
@@ -266,9 +266,8 @@ class WorkspaceRag:
             workspace_id="research",
             settings=settings,
             backend=backend,
-            scheduler=scheduler,
+            models=models,
             telemetry=telemetry,
-            rerank_breaker=rerank_breaker,
         )
     """
 
@@ -279,20 +278,16 @@ class WorkspaceRag:
         workspace_id: str,
         settings: RagSettings,
         backend: WorkspaceCorpusBackend,
-        scheduler: ModelScheduler,
+        models: LightRagModels,
         telemetry: Telemetry,
-        rerank_breaker: RerankBreaker,
-        rerank_supports_vision: bool | None = None,
     ) -> WorkspaceRag:
         """Create and initialize one workspace capability."""
         instance = cls(
             workspace_id=workspace_id,
             settings=settings,
             backend=backend,
-            scheduler=scheduler,
+            models=models,
             telemetry=telemetry,
-            rerank_supports_vision=rerank_supports_vision,
-            rerank_breaker=rerank_breaker,
         )
         try:
             await instance.initialize()
@@ -310,10 +305,8 @@ class WorkspaceRag:
         workspace_id: str,
         settings: RagSettings,
         backend: WorkspaceCorpusBackend,
-        scheduler: ModelScheduler,
+        models: LightRagModels,
         telemetry: Telemetry,
-        rerank_breaker: RerankBreaker,
-        rerank_supports_vision: bool | None = None,
     ) -> None:
         """Store immutable settings and collaborators without side effects."""
         self.workspace_id = require_canonical_workspace_id(workspace_id)
@@ -324,15 +317,11 @@ class WorkspaceRag:
         if backend.read_only != settings.read_only:
             raise ValueError("backend reader role does not match RagSettings")
         self.settings = settings
-        self._model_scheduler = scheduler
+        self._models = models
         self.telemetry = telemetry
         self._initialized: bool = False
         self._pipeline_recovery_task: asyncio.Task[None] | None = None
         self._corpus_backend: WorkspaceCorpusBackend = backend
-
-        self._rerank_supports_vision = rerank_supports_vision
-        self._rerank_breaker = rerank_breaker
-        self._rerank_consumes_images: bool = True
 
         # Direct LightRAG runtime and DlightRAG orchestration.
         self._lightrag: Any = None  # Direct LightRAG reference
@@ -342,9 +331,7 @@ class WorkspaceRag:
         self._ingestion_engine: UnifiedIngestionEngine | None = None
         self._bm25: BM25Search | None = None
         self._retrieval_orchestrator: UnifiedRetriever | None = None
-        self._chat_models: LightRagChatModels | None = None
-        self._multimodal_embedder: MultimodalEmbedder | None = None
-        self._rerank_func: Any = None
+        self._embedding_space: tuple[str, int] | None = None
         self._direct_image_embedding_enabled = False
         self._visual_asset_resolver: VisualAssetResolver | None = None
 
@@ -361,6 +348,18 @@ class WorkspaceRag:
     def backend(self) -> WorkspaceCorpusBackend:
         """Return the coherent backend bundle bound to this workspace."""
         return self._corpus_backend
+
+    @property
+    def embedding_space(self) -> tuple[str, int]:
+        """The embedding model and dimension this workspace was built to embed in. A head that
+        names another is one this workspace cannot serve, and it is built again."""
+        if self._embedding_space is None:
+            raise RuntimeError("WorkspaceRag is not built from a Model Bindings revision yet")
+        return self._embedding_space
+
+    @property
+    def embedding_model(self) -> str:
+        return self.embedding_space[0]
 
     def _require_writer(self, operation: str) -> None:
         if self.settings.read_only:
@@ -396,72 +395,62 @@ class WorkspaceRag:
         # lock is taken, so a process waiting for the lock never waits on a provider.
         models = await self._resolve_models()
         async with self.backend.coordination.workspace_initialization():
-            await self._do_initialize(models)
+            # Attaching storages may embed (LightRAG probes a container that predates its
+            # embedding baseline), so it runs on the revision the runtime was built from.
+            with pinned_to(models.revision):
+                await self._do_initialize(models)
 
         self._initialized = True
         logger.debug("WorkspaceRag initialized")
 
     async def _resolve_models(self) -> _ResolvedModels:
-        """Resolve the chat, rerank and embedding models, probing image embedding.
+        """Resolve the models LightRAG is handed, probing image embedding.
 
-        Reaches model providers, never corpus storage. Each client is recorded on
-        ``self`` as it is built, so ``aclose`` releases it whatever fails next.
+        Reaches the model provider, never corpus storage. What LightRAG is handed are the
+        process's dispatchers, which resolve the revision each call is pinned to; this reads the
+        head only for what is fixed when the runtime is built: the vector space it embeds in, and
+        the cache identity of its roles. A deployment with no head has nothing to build from.
         """
-        settings = self.settings
+        head = self._models.head()
+        if head is None:
+            raise NoModelConfiguredError
         logger.info("Initializing unified representational RAG mode...")
 
-        # Build one service-owned model bundle for LightRAG's default and role calls.
-        chat_models = await LightRagChatModels.acreate(
-            settings.model_roles,
-            scheduler=self._model_scheduler,
-            telemetry=self.telemetry,
-        )
-        self._chat_models = chat_models
-        default_func_lr = chat_models.default_func
-        resolved_rerank = settings.rerank
-        rerank_func = build_rerank_func(
-            resolved_rerank,
-            scoring_settings=settings.rerank_scoring_model,
-            scheduler=self._model_scheduler,
-            supports_vision=self._rerank_supports_vision,
-            telemetry=self.telemetry,
-            breaker=self._rerank_breaker,
-        )
-        self._rerank_func = rerank_func
-        self._rerank_consumes_images = rerank_consumes_images(
-            resolved_rerank,
-            supports_vision=self._rerank_supports_vision,
-        )
-        role_overrides = chat_models.role_configs
-        if role_overrides is not None:
-            logger.info("LightRAG role overrides: %s", sorted(role_overrides.keys()))
-
-        resolved_embedding = settings.embedding
-        multimodal_embedder = create_embedding_model(
-            resolved_embedding,
-            scheduler=self._model_scheduler,
-            telemetry=self.telemetry,
-        )
-        self._multimodal_embedder = multimodal_embedder
-        embedding_func = build_lightrag_embedding(resolved_embedding, multimodal_embedder)
-        self._direct_image_embedding_enabled = await resolve_direct_image_embedding_enabled(
-            multimodal_embedder,
-            startup_probe=resolved_embedding.startup_probe,
-            require_image_support=resolved_embedding.input_modality == "multimodal",
-        )
+        # What the vectors are made with is read without the Connection's key, so that a workspace
+        # is built (and reset, and deleted) while that Connection is revoked. The key is asked
+        # for only to probe the provider, and a revoked one leaves the probe out: the capability
+        # the provider states is then trusted, as ``startup_probe: false`` does.
+        embedding = head.embedding_options()
+        try:
+            keyed = head.embedding()
+        except ConnectionRevokedError:
+            keyed = None
+            logger.warning("The embedding Connection is revoked; its image probe is skipped")
+        reference = self._models.embeddings.new(keyed or embedding)
+        try:
+            self._direct_image_embedding_enabled = await resolve_direct_image_embedding_enabled(
+                reference,
+                startup_probe=embedding.startup_probe and keyed is not None,
+                require_image_support=embedding.input_modality == "multimodal",
+            )
+            embedder = self._models.pinned_embedder(reference)
+        finally:
+            await reference.aclose()
+        role_configs = self._models.role_configs(head)
+        logger.info("LightRAG role overrides: %s", sorted(role_configs))
         document_embedder = build_document_embedder(
-            settings,
-            multimodal_embedder,
-            image_enabled=self._direct_image_embedding_enabled,
+            self.settings, embedder, image_enabled=self._direct_image_embedding_enabled
         )
         return _ResolvedModels(
             runtime=CorpusRuntimeModels(
-                default_llm_func=default_func_lr,
-                embedding_func=embedding_func,
-                role_llm_configs=role_overrides,
+                default_llm_func=self._models.llm_func("default"),
+                embedding_func=build_lightrag_embedding(embedding, embedder),
+                role_llm_configs=role_configs,
             ),
-            embedder=multimodal_embedder,
+            embedder=embedder,
             document_embedder=document_embedder,
+            revision=head.revision,
+            embedding_space=(embedding.model, embedding.dim),
         )
 
     async def _do_initialize(self, models: _ResolvedModels) -> None:
@@ -485,6 +474,9 @@ class WorkspaceRag:
         settings = self.settings
         lightrag = self.backend.runtime.create(models=models.runtime, settings=settings)
         self._lightrag = lightrag
+        self._embedding_space = models.embedding_space
+        # From here its cache identity is the head's, whenever the head moves.
+        self._models.follow(lightrag)
         corpus_stores = await self.backend.runtime.attach(lightrag)
         logger.info(
             "LightRAG storages %s",
@@ -602,11 +594,19 @@ class WorkspaceRag:
         A safety net that has nothing to resume on almost every start, so it is not a
         unit of work and opens no observation. Model calls it does make have no root to
         nest under and surface as their own traces.
+
+        The sweep is a drain, and a drain is what pins: it has no Run, so it runs on the head.
+        Without one it drains nothing, since every document it processed would fail for want of
+        a model; they stay pending for the next sweep or retry.
         """
         try:
-            async with self.backend.coordination.pipeline_recovery():
-                await self._lightrag.apipeline_process_enqueue_documents()
-                logger.info("LightRAG startup pipeline recovery complete")
+            head = self._models.head()
+            if head is None:
+                raise NoModelConfiguredError
+            with pinned_to(head.revision):
+                async with self.backend.coordination.pipeline_recovery():
+                    await self._lightrag.apipeline_process_enqueue_documents()
+                    logger.info("LightRAG startup pipeline recovery complete")
         except Exception:
             logger.warning("LightRAG startup pipeline recovery failed", exc_info=True)
 
@@ -640,30 +640,8 @@ class WorkspaceRag:
         except Exception:
             logger.warning("Failed to shutdown LightRAG worker pools", exc_info=True)
 
-        if self._rerank_func is not None and hasattr(self._rerank_func, "aclose"):
-            try:
-                await self._rerank_func.aclose()
-            except asyncio.CancelledError as exc:
-                cancellation = defer_cancellation(cancellation, exc)
-            except Exception:
-                logger.warning("Failed to close rerank function", exc_info=True)
-
-        if self._multimodal_embedder is not None:
-            try:
-                await self._multimodal_embedder.aclose()
-            except asyncio.CancelledError as exc:
-                cancellation = defer_cancellation(cancellation, exc)
-            except Exception:  # noqa: BLE001
-                logger.warning("Failed to close multimodal embedder", exc_info=True)
-        if self._chat_models is not None:
-            try:
-                await self._chat_models.aclose()
-            except asyncio.CancelledError as exc:
-                cancellation = defer_cancellation(cancellation, exc)
-            except Exception:
-                logger.warning("Failed to close LightRAG chat models", exc_info=True)
-            self._chat_models = None
         if self._lightrag is not None:
+            self._models.unfollow(self._lightrag)
             try:
                 await self._lightrag.finalize_storages()
             except asyncio.CancelledError as exc:
@@ -712,7 +690,7 @@ class WorkspaceRag:
         return await self.backend.maintenance.create_workspace_record(
             workspace=self.workspace_id,
             display_name=display_name or self.workspace_id,
-            embedding_model=self.settings.embedding.model,
+            embedding_model=self.embedding_model,
             created_by=created_by,
         )
 
@@ -1420,6 +1398,7 @@ class WorkspaceRag:
         *,
         filter_source: str | None = None,
         bm25_query: str | None = None,
+        rerank: Reranker | None,
         **kwargs: Any,
     ) -> RetrievalResult:
         """Retrieve structured data without generating answer.
@@ -1432,6 +1411,8 @@ class WorkspaceRag:
         Args:
             filters: Optional MetadataFilter for structured metadata queries.
             filter_source: Whether filters are explicit or LLM-inferred.
+            rerank: The reranker of the Model Bindings revision this call runs on, or ``None``
+                where that revision has none (ADR 0127): the workspace holds none of its own.
         """
         self._ensure_initialized()
         if self._retrieval_orchestrator is None or self._metadata_index is None:
@@ -1453,6 +1434,7 @@ class WorkspaceRag:
 
         # --- Step 2.5: Hydrate provenance for the complete fused candidate set ---
         stores = self._lightrag_stores
+        consumes_images = rerank is not None and rerank.consumes_images
         provenance_cache: ProvenanceCache | None = None
         if stores is not None:
             from dlightrag.engine.rag.retrieval.provenance import (
@@ -1468,20 +1450,21 @@ class WorkspaceRag:
                 await hydrate_lightrag_chunk_provenance(
                     stores,
                     chunks_to_hydrate,
-                    include_image_data=self._rerank_consumes_images,
+                    include_image_data=consumes_images,
                     cache=provenance_cache,
                 )
 
         await self._rerank_retrieval_chunks(
             query,
             kg_result,
+            rerank,
             top_k=top_k,
             chunk_top_k=chunk_top_k,
         )
 
         # Text-reranker path: image bytes were deferred above, so hydrate them for
         # the surviving chunks now (already-hydrated chunks skip the read).
-        if stores is not None and not self._rerank_consumes_images:
+        if stores is not None and not consumes_images:
             survivors = kg_result.contexts.get("chunks", [])
             if survivors:
                 from dlightrag.engine.rag.retrieval.provenance import (
@@ -1514,6 +1497,7 @@ class WorkspaceRag:
         self,
         query: str,
         result: RetrievalResult,
+        rerank: Reranker | None,
         *,
         top_k: int | None,
         chunk_top_k: int | None,
@@ -1521,11 +1505,7 @@ class WorkspaceRag:
         chunks = result.contexts.get("chunks", [])
         result.trace.setdefault("reranked_chunk_count", 0)
         if not chunks:
-            logger.info(
-                "[Rerank] skipped: strategy=%s enabled=%s chunks=0 reason=no_chunks",
-                self.settings.rerank.strategy,
-                self.settings.rerank.enabled,
-            )
+            logger.info("[Rerank] skipped: chunks=0 reason=no_chunks")
             return
 
         limit = chunk_top_k or top_k or len(chunks)
@@ -1535,17 +1515,13 @@ class WorkspaceRag:
             query=query,
             chunks=chunks,
             top_k=limit,
-            rerank_func=self._rerank_func,
+            rerank_func=rerank.func if rerank is not None else None,
         )
         result.contexts["chunks"] = outcome.chunks
         result.trace["reranked_chunk_count"] = len(outcome.chunks)
-        if self._rerank_func is None:
+        if rerank is None:
             logger.info(
-                "[Rerank] skipped: strategy=%s enabled=%s chunks=%d limit=%d reason=no_function",
-                self.settings.rerank.strategy,
-                self.settings.rerank.enabled,
-                len(chunks),
-                limit,
+                "[Rerank] skipped: chunks=%d limit=%d reason=no_function", len(chunks), limit
             )
             return
         if outcome.error_type:
@@ -1556,8 +1532,8 @@ class WorkspaceRag:
         top_score = outcome.chunks[0].get("rerank_score") if outcome.chunks else None
         logger.info(
             "[Rerank] strategy=%s model=%s input_chunks=%d limit=%d output_chunks=%d top_score=%s",
-            self.settings.rerank.strategy,
-            self.settings.rerank.model,
+            rerank.strategy,
+            rerank.model,
             len(chunks),
             limit,
             result.trace["reranked_chunk_count"],

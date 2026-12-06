@@ -7,18 +7,18 @@ import zipfile
 import pytest
 from PIL import Image
 
-from dlightrag.engine.answer.errors import (
+from dlightrag.application.answer.errors import (
     UNSUPPORTED_ATTACHMENT_TYPE,
     UnsupportedAttachmentTypeError,
 )
-from dlightrag.engine.answer.resources.admission import (
+from dlightrag.application.answer.resources.admission import (
     READABLE_DOCUMENT_EXTENSIONS,
     TEXT_EXTENSIONS,
     require_readable_attachment,
 )
-from dlightrag.engine.answer.resources.converters import CONVERTED_EXTENSIONS, is_convertible
-from dlightrag.engine.answer.resources.models import ResourceDecodeError, ResourceInput
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
+from dlightrag.engine.agent.run.resources.models import ResourceDecodeError, ResourceInput
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
+from dlightrag.engine.documents.converters import CONVERTED_EXTENSIONS, is_convertible
 
 _OCTET = "application/octet-stream"
 #: Bytes no Run reads: not an image, and not text in any encoding.

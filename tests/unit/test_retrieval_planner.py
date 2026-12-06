@@ -697,7 +697,9 @@ class TestPlannerRetryOwnership:
 
         def client(**kwargs: Any) -> openai.AsyncOpenAI:
             transport = httpx2.MockTransport(endpoint)
-            return sdk_client(**kwargs, http_client=httpx2.AsyncClient(transport=transport))
+            # The provider names its own HTTP client (None follows redirects); the mock replaces it.
+            kwargs["http_client"] = httpx2.AsyncClient(transport=transport)
+            return sdk_client(**kwargs)
 
         monkeypatch.setattr(openai_compatible, "AsyncOpenAI", client)
         model = CompletionModel(

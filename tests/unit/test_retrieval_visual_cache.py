@@ -13,6 +13,13 @@ import pytest
 from PIL import Image
 
 from dlightrag.application.retrieval.service import RetrievalService, RetrievalSettings
+from dlightrag.engine.ai.bindings import (
+    ConnectionRevokedError,
+    EmbeddingSpaceChangedError,
+    ModelCredentialsUnreadableError,
+    UnpinnedModelCallError,
+)
+from dlightrag.engine.ai.capacity import ModelProfile
 from dlightrag.engine.ai.embedding import MultimodalEmbedder
 from dlightrag.engine.ai.fingerprints import model_endpoint_fingerprint
 from dlightrag.engine.ai.telemetry import NoopTelemetry
@@ -24,8 +31,17 @@ from dlightrag.engine.rag.retrieval.visual import (
     PreparedVisualQuery,
     VisualEmbeddingDomain,
 )
+from tests.support.model_connections import StaticBindings, StaticRerankers, static_source
 
 _MISSING = object()
+_BINDINGS = StaticBindings()
+#: The model-call failures no degradation answers (``MODEL_CALL_REFUSALS``).
+_REFUSALS: tuple[Exception, ...] = (
+    ConnectionRevokedError("revoked"),
+    EmbeddingSpaceChangedError("another space"),
+    ModelCredentialsUnreadableError("providers", "the ring cannot open the keys"),
+    UnpinnedModelCallError(),
+)
 
 
 def _image_block(color: tuple[int, int, int]) -> dict[str, Any]:
@@ -170,8 +186,8 @@ class _Planner:
 
 
 class _Planners:
-    def planner_for(self, model_profile: Any = None) -> Any:
-        del model_profile
+    def planner_for(self, bindings: Any, model_profile: Any = None) -> Any:
+        del bindings, model_profile
         return _Planner()
 
     async def aclose(self) -> None:
@@ -180,6 +196,7 @@ class _Planners:
 
 def _service(runtimes: dict[str, _Runtime]) -> RetrievalService:
     return RetrievalService(
+        rerankers=StaticRerankers(),
         pool=_Pool(runtimes),  # type: ignore[arg-type]
         planners=_Planners(),
         schema_lookup=AsyncMock(return_value={}),
@@ -193,6 +210,8 @@ def _service(runtimes: dict[str, _Runtime]) -> RetrievalService:
             workspace_fanout_concurrency=3,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
 
@@ -205,7 +224,9 @@ async def test_four_same_domain_workspaces_prepare_once_and_search_every_vdb() -
     service = _service(runtimes)
     images = (_image_block((255, 0, 0)), _image_block((0, 255, 0)))
 
-    result = await service.retrieve_result("query", workspaces=tuple(runtimes), query_images=images)
+    result = await service.retrieve_result(
+        "query", bindings=_BINDINGS, workspaces=tuple(runtimes), query_images=images
+    )
 
     assert _calls(embedder) == 1
     assert [chunk["chunk_id"] for chunk in result.contexts["chunks"]] == [
@@ -238,7 +259,10 @@ async def test_two_domains_prepare_once_each_and_never_cross_domains() -> None:
     service = _service(runtimes)
 
     await service.retrieve_result(
-        "query", workspaces=tuple(runtimes), query_images=(_image_block((1, 2, 3)),)
+        "query",
+        bindings=_BINDINGS,
+        workspaces=tuple(runtimes),
+        query_images=(_image_block((1, 2, 3)),),
     )
 
     assert _calls(first) == _calls(second) == 1
@@ -255,9 +279,11 @@ async def test_repeat_request_hits_cache_and_lru_evicts_oldest_without_raw_stora
     service = _service({"ws": runtime})
     first_image = _image_block((0, 0, 0))
 
-    first = await service.retrieve_result("query", workspaces=("ws",), query_images=(first_image,))
+    first = await service.retrieve_result(
+        "query", bindings=_BINDINGS, workspaces=("ws",), query_images=(first_image,)
+    )
     repeated = await service.retrieve_result(
-        "query", workspaces=("ws",), query_images=(first_image,)
+        "query", bindings=_BINDINGS, workspaces=("ws",), query_images=(first_image,)
     )
 
     assert _calls(embedder) == 1
@@ -267,11 +293,14 @@ async def test_repeat_request_hits_cache_and_lru_evicts_oldest_without_raw_stora
     for value in range(1, 33):
         await service.retrieve_result(
             "query",
+            bindings=_BINDINGS,
             workspaces=("ws",),
             query_images=(_image_block((value, value, value)),),
         )
     assert _calls(embedder) == 33
-    await service.retrieve_result("query", workspaces=("ws",), query_images=(first_image,))
+    await service.retrieve_result(
+        "query", bindings=_BINDINGS, workspaces=("ws",), query_images=(first_image,)
+    )
     assert _calls(embedder) == 34
     assert len(service._visual_query_cache) == 32
     assert all(
@@ -292,11 +321,15 @@ async def test_cancelled_waiter_does_not_cancel_visual_singleflight() -> None:
     image = _image_block((5, 6, 7))
 
     cancelled_waiter = asyncio.create_task(
-        service.retrieve_result("query", workspaces=("ws",), query_images=(image,))
+        service.retrieve_result(
+            "query", bindings=_BINDINGS, workspaces=("ws",), query_images=(image,)
+        )
     )
     await started.wait()
     completing_waiter = asyncio.create_task(
-        service.retrieve_result("query", workspaces=("ws",), query_images=(image,))
+        service.retrieve_result(
+            "query", bindings=_BINDINGS, workspaces=("ws",), query_images=(image,)
+        )
     )
     await asyncio.sleep(0)
     cancelled_waiter.cancel()
@@ -335,7 +368,7 @@ async def test_failed_or_empty_federated_preparation_is_shared_but_later_retries
     image = _image_block((8, 9, 10))
 
     degraded = await service.retrieve_result(
-        "query", workspaces=tuple(runtimes), query_images=(image,)
+        "query", bindings=_BINDINGS, workspaces=tuple(runtimes), query_images=(image,)
     )
 
     assert _calls(embedder) == 1
@@ -345,7 +378,7 @@ async def test_failed_or_empty_federated_preparation_is_shared_but_later_retries
     assert degraded.trace["visual_preparation_failed_count"] == 1
 
     recovered = await service.retrieve_result(
-        "query", workspaces=tuple(runtimes), query_images=(image,)
+        "query", bindings=_BINDINGS, workspaces=tuple(runtimes), query_images=(image,)
     )
 
     assert _calls(embedder) == 2
@@ -358,9 +391,12 @@ async def test_no_images_and_visual_disabled_workspace_do_zero_preparation() -> 
     disabled = _Runtime("disabled", embedder=None)
     service = _service({"enabled": enabled, "disabled": disabled})
 
-    await service.retrieve_result("query", workspaces=("enabled",))
+    await service.retrieve_result("query", bindings=_BINDINGS, workspaces=("enabled",))
     await service.retrieve_result(
-        "query", workspaces=("disabled",), query_images=(_image_block((11, 12, 13)),)
+        "query",
+        bindings=_BINDINGS,
+        workspaces=("disabled",),
+        query_images=(_image_block((11, 12, 13)),),
     )
 
     assert _calls(embedder) == 0
@@ -385,7 +421,10 @@ async def test_close_cancels_and_joins_inflight_visual_preparation() -> None:
     service = _service({"ws": runtime})
     retrieval = asyncio.create_task(
         service.retrieve_result(
-            "query", workspaces=("ws",), query_images=(_image_block((14, 15, 16)),)
+            "query",
+            bindings=_BINDINGS,
+            workspaces=("ws",),
+            query_images=(_image_block((14, 15, 16)),),
         )
     )
     await started.wait()
@@ -402,3 +441,53 @@ async def test_close_cancels_and_joins_inflight_visual_preparation() -> None:
         for task in asyncio.all_tasks()
         if task.get_name() == "retrieval-visual-prepare" and not task.done()
     ]
+
+
+@pytest.mark.parametrize("refusal", _REFUSALS, ids=lambda error: type(error).__name__)
+async def test_a_refused_model_call_in_query_image_preparation_ends_the_retrieval(
+    refusal: Exception,
+) -> None:
+    """A revoked Connection, keys the ring cannot open, a missing pin and a vector space that is
+    not the corpus's are not provider trouble: no BM25 result stands in for them."""
+    embedder = _embedder(outcomes=[refusal])
+    service = _service({"ws": _Runtime("ws", embedder=embedder)})
+
+    with pytest.raises(type(refusal)):
+        await service.retrieve_result(
+            "query", bindings=_BINDINGS, workspaces=("ws",), query_images=(_image_block((1, 2, 3)),)
+        )
+
+    assert service._visual_query_flights == {}
+
+
+async def test_a_retrieval_pinned_to_another_revision_does_not_join_a_flight_of_this_one() -> None:
+    """A flight embeds with the Connection of the revision that started it; what it makes is
+    one vector space's, so a later Retrieval on any revision reads it from the cache."""
+    started, release = asyncio.Event(), asyncio.Event()
+    embedder = _embedder(started=started, release=release)
+    service = _service({"ws": _Runtime("ws", embedder=embedder)})
+    image = _image_block((9, 8, 7))
+
+    def retrieve(revision: str) -> Any:
+        return asyncio.create_task(
+            service.retrieve_result(
+                "query",
+                bindings=StaticBindings(revision=revision),
+                workspaces=("ws",),
+                query_images=(image,),
+            )
+        )
+
+    first = retrieve("sha256:a")
+    await started.wait()
+    second, same = retrieve("sha256:b"), retrieve("sha256:a")
+    await asyncio.sleep(0)
+    flights = sorted(revision for revision, _key in service._visual_query_flights)
+    release.set()
+    results = await asyncio.gather(first, second, same)
+    later = await retrieve("sha256:c")
+
+    assert flights == ["sha256:a", "sha256:b"]
+    assert _calls(embedder) == 2
+    assert [r.trace["visual_preparation_singleflight_hit_count"] for r in results] == [0, 0, 1]
+    assert later.trace["visual_preparation_cache_hit_count"] == 1

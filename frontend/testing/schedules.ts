@@ -29,7 +29,7 @@ export interface WireSchedule {
   goal_max_rounds: number | null;
   state: 'active' | 'paused' | 'completed';
   pause_reason: string | null;
-  changed_by: 'owner' | 'agent';
+  changed_by: 'owner' | 'agent' | 'system';
   next_fire_at: string | null;
 }
 
@@ -101,6 +101,7 @@ export async function mountSidebar(parent: HTMLElement = document.body): Promise
 export function serving(routes: Record<string, Handler> = {}, schedules: WireSchedule[] = [], ceiling = 1_500_000): Wire {
   const api = wire({
     'GET /web/api/conversations': () => Response.json({items: [], next_cursor: null}),
+    'GET /web/api/notices/summary': () => Response.json({unread: {action: 0, alert: 0, info: 0}}),
     'GET /web/api/schedules': () => scheduleList(schedules, ceiling),
     ...routes,
   });
@@ -108,26 +109,26 @@ export function serving(routes: Record<string, Handler> = {}, schedules: WireSch
   return api;
 }
 
-/** Open the Schedules dialog from the sidebar's Scheduled row, and return it. */
+/** Open the Schedules workspace dialog from the sidebar's Scheduled row, and return it. */
 export async function listOpen(root: ParentNode): Promise<HTMLDialogElement> {
-  const dialog = root.querySelector<HTMLDialogElement>('dl-schedule-list dialog')!;
+  const dialog = root.querySelector<HTMLDialogElement>('#schedules-dialog')!;
   if (!dialog.open) root.querySelector<HTMLButtonElement>('#scheduled-btn')!.click();
   await waitFor(() => dialog.open);
   return dialog;
 }
 
-/** Wait until the open Schedules dialog has drawn `count` rows. */
+/** Wait until the open Schedules workspace has drawn `count` rows. */
 export async function rowsShown(root: ParentNode, count: number): Promise<HTMLElement[]> {
   await waitFor(() => root.querySelectorAll('dl-schedule-list [data-schedule-id]').length === count);
   return [...root.querySelectorAll<HTMLElement>('dl-schedule-list [data-schedule-id]')];
 }
 
-/** The button of a Schedule's row in the open Schedules dialog; `id` is the Schedule's, as `schedule-weekly-review`. */
+/** The button of a Schedule's row in the open Schedules workspace; `id` is the Schedule's, as `schedule-weekly-review`. */
 export function rowButton(root: ParentNode, id: string): HTMLButtonElement {
   return root.querySelector<HTMLButtonElement>(`dl-schedule-list [data-schedule-id="${id}"] button`)!;
 }
 
-/** Open the form for a new Schedule through the dialog's New schedule, once the list has been read. */
+/** Open the inline form for a new Schedule through the workspace's New schedule button, once the list has been read. */
 export async function newFormOpen(root: ParentNode): Promise<HTMLDialogElement> {
   await listOpen(root);
   const add = root.querySelector<HTMLButtonElement>('dl-schedule-list [data-new]')!;
@@ -136,18 +137,23 @@ export async function newFormOpen(root: ParentNode): Promise<HTMLDialogElement> 
   return await formOpen(root);
 }
 
-/** Open the form for a Schedule through its row and its detail's Edit. */
+/** Open the inline form for a Schedule through its row and its detail's Edit. */
 export async function editFormOpen(root: ParentNode, id: string): Promise<HTMLDialogElement> {
   await listOpen(root);
   await waitFor(() => root.querySelector(`dl-schedule-list [data-schedule-id="${id}"]`) !== null);
   rowButton(root, id).click();
-  const detail = await detailOpen(root);
-  detail.querySelector<HTMLButtonElement>('[data-action="edit"]')!.click();
+  const detail = await detailOpen(root, id);
+  detail.querySelector<HTMLButtonElement>('dl-schedule-detail [data-action="edit"]')!.click();
   return await formOpen(root);
 }
 
-/** What a Schedule dialog or the section has said through the shell's toast region of a tone. */
+/** What the Schedules workspace has said through its open dialog toast region, or the shell's toast region once closed. */
 export function noticeOf(shell: HTMLElement, tone: ToastTone = 'receipt'): string {
+  const openDialog = shell.querySelector<HTMLDialogElement>('#schedules-dialog[open]');
+  if (openDialog) {
+    const inDialog = toastRegionOf(openDialog, tone)?.textContent?.trim() ?? '';
+    if (inDialog) return inDialog;
+  }
   return toastRegionOf(shell, tone)?.textContent?.trim() ?? '';
 }
 
@@ -177,17 +183,21 @@ export function field<T extends HTMLElement = HTMLInputElement>(root: ParentNode
   return root.querySelector<T>(`dl-schedule-form [data-field="${name}"]`)!;
 }
 
-/** Wait for the form dialog to be showing, and return it. */
+/** Wait for the inline form to be showing in the workspace dialog, and return the workspace dialog. */
 export async function formOpen(root: ParentNode): Promise<HTMLDialogElement> {
-  const dialog = root.querySelector<HTMLDialogElement>('dl-schedule-form dialog')!;
-  await waitFor(() => dialog.open && field(root, "name") !== null);
+  const dialog = root.querySelector<HTMLDialogElement>('#schedules-dialog')!;
+  await waitFor(() => dialog.open && field(dialog, 'name') !== null);
   return dialog;
 }
 
-/** Wait for the detail dialog to be showing a Schedule, and return it. */
-export async function detailOpen(root: ParentNode): Promise<HTMLDialogElement> {
-  const dialog = root.querySelector<HTMLDialogElement>('dl-schedule-detail dialog')!;
-  await waitFor(() => dialog.open && dialog.querySelector('[data-detail]') !== null);
+/** Wait for the detail view to be showing a Schedule in the workspace dialog, and return the workspace dialog. */
+export async function detailOpen(root: ParentNode, scheduleId?: string): Promise<HTMLDialogElement> {
+  const dialog = root.querySelector<HTMLDialogElement>('#schedules-dialog')!;
+  await waitFor(() => {
+    if (!dialog.open) return false;
+    const detail = dialog.querySelector<HTMLElement>('dl-schedule-detail [data-detail]');
+    return detail !== null && (scheduleId === undefined || detail.dataset.detail === scheduleId);
+  });
   return dialog;
 }
 

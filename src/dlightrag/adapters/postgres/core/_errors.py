@@ -23,6 +23,14 @@ _UNAVAILABLE_EXCEPTIONS = (
     asyncpg.exceptions.InterfaceError,
 )
 
+# A transaction PostgreSQL itself rolled back because it ran beside another: 40001 is a
+# serialization failure and 40P01 a deadlock. Neither says the value was wrong, and both succeed
+# when the same transaction is tried again.
+_ROLLED_BACK_BESIDE_ANOTHER = (
+    asyncpg.exceptions.SerializationError,
+    asyncpg.exceptions.DeadlockDetectedError,
+)
+
 # PostgreSQL cannot carry U+0000 in a text value, so a payload that reaches the
 # server with one is refused rather than stored: 22P05 is
 # untranslatable_character (a \u0000 escape inside json/jsonb) and 22021 is
@@ -34,6 +42,12 @@ _UNREPRESENTABLE_SQLSTATES = frozenset({"22P05", "22021"})
 def is_postgres_unavailable(exc: BaseException) -> bool:
     """Return whether ``exc`` means the PostgreSQL session is unavailable."""
     return isinstance(exc, _UNAVAILABLE_EXCEPTIONS)
+
+
+def is_transient_postgres_failure(exc: BaseException) -> bool:
+    """Return whether ``exc`` is a failure a retry of the same transaction can get past: the
+    connection is gone or refused, or PostgreSQL rolled the transaction back beside another."""
+    return isinstance(exc, _UNAVAILABLE_EXCEPTIONS + _ROLLED_BACK_BESIDE_ANOTHER)
 
 
 def is_unrepresentable_payload(exc: BaseException) -> bool:
@@ -60,4 +74,9 @@ async def guard_payload[T](statement: Awaitable[T], *, surface: str) -> T:
         ) from exc
 
 
-__all__ = ["guard_payload", "is_postgres_unavailable", "is_unrepresentable_payload"]
+__all__ = [
+    "guard_payload",
+    "is_postgres_unavailable",
+    "is_transient_postgres_failure",
+    "is_unrepresentable_payload",
+]

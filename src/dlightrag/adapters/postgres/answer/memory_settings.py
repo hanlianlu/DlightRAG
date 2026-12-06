@@ -7,7 +7,7 @@ from typing import Any
 
 from dlightrag.adapters.postgres.core._migrations import TableRequirement
 from dlightrag.adapters.postgres.core._operations import ConnectionPool, PostgresOperationRunner
-from dlightrag.engine.answer.memory import MemoryCapability
+from dlightrag.agent_modules.profile_memory.memory import MemoryCapability
 
 _CREATE_MEMORY_SETTINGS = """
 CREATE TABLE IF NOT EXISTS dlightrag_answer_memory_settings (

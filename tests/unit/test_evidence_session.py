@@ -2,18 +2,49 @@
 """Tests for request-local agent evidence (EvidenceLedger)."""
 
 import asyncio
+import json
 import threading
-from typing import cast
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from typing import Any
 
 import pytest
 
-from dlightrag.engine.answer.citations.finalization import finalize_answer
-from dlightrag.engine.answer.evidence import EvidenceLedger
-from dlightrag.engine.answer.images import AnswerImageBudget
-from dlightrag.engine.answer.tools.web_search import web_context_rows
-from dlightrag.engine.answer.web_sources.contracts import (
+from dlightrag.agent_modules.web_search.tools import web_evidence
+from dlightrag.engine.agent.run.contract import EvidenceBacking
+from dlightrag.engine.agent.run.effects import _ledger_state_json
+from dlightrag.engine.agent.run.images import RunImageBudget
+from dlightrag.engine.agent.run.wrappers import resource_evidence
+from dlightrag.engine.agent.session.effects import canonical_json
+from dlightrag.engine.agent.tools.contracts import EvidenceSourceFact, ToolEffects, ToolResult
+from dlightrag.engine.evidence.citations.finalization import finalize_answer
+from dlightrag.engine.evidence.codec import item_to_json, passage_from_json
+from dlightrag.engine.evidence.ledger import EvidenceLedger
+from dlightrag.engine.evidence.model import (
+    EVIDENCE_SCHEMA_REVISION,
+    Admission,
+    ChildLineage,
+    PassageItem,
+)
+from dlightrag.engine.evidence.public import public_contexts
+from dlightrag.engine.web_sources.contracts import (
     WebSearchHit,
 )
+from tests.support.evidence import admission
+
+#: A picture's bytes, recognisable wherever they might turn up.
+_PIXELS = "PIXELS-THAT-ARE-NEVER-STORED"
+
+
+def _add(
+    ledger: EvidenceLedger,
+    chunks: Sequence[Mapping[str, Any]] = (),
+    *,
+    entities: Sequence[Mapping[str, Any]] = (),
+    relationships: Sequence[Mapping[str, Any]] = (),
+    carried: bool = False,
+):
+    return ledger.add(admission(chunks, entities, relationships), carried_by_tool=carried)
 
 
 def _corpus_row(
@@ -34,59 +65,64 @@ def _corpus_row(
     }
 
 
-def _web(text: str, *, resource_id: str | None = None) -> list[dict[str, object]]:
-    rows = web_context_rows([WebSearchHit(url="https://example.com/a", title="Page A", text=text)])
-    if resource_id is not None:
-        rows[0]["metadata"]["resource_id"] = resource_id
-    return rows
+def _web(text: str, *, resource_id: str | None = None) -> Admission:
+    return web_evidence(
+        [WebSearchHit(url="https://example.com/a", title="Page A", text=text)],
+        (lambda _url: resource_id) if resource_id is not None else None,
+    )
 
 
 def test_sources_receive_stable_numeric_request_local_ids() -> None:
     ledger = EvidenceLedger()
 
-    ledger.add_contexts({"chunks": [_corpus_row(chunk="c1")], "entities": [], "relationships": []})
-    ledger.add_contexts({"chunks": [_corpus_row(chunk="c2")], "entities": [], "relationships": []})
-    ledger.add_rows(_web("current passage"))
+    _add(ledger, [_corpus_row(chunk="c1")])
+    _add(ledger, [_corpus_row(chunk="c2")])
+    ledger.add(_web("current passage"))
 
-    rows = ledger.contexts["chunks"]
-    assert [row["reference_id"] for row in rows] == ["1", "1", "2"]
-    assert rows[0]["_source_reference_id"] == "source-uuid"
-    assert rows[2]["_source_reference_id"].startswith("web-")
+    rows = ledger.passages
+    assert [row.reference_id for row in rows] == ["1", "1", "2"]
 
 
 def test_same_page_same_passage_is_ignored_but_a_fresh_passage_survives() -> None:
     ledger = EvidenceLedger()
 
-    first = ledger.add_rows(_web("first angle"))
-    duplicate = ledger.add_rows(_web("first angle"))
-    fresh = ledger.add_rows(_web("second angle"))
+    first = ledger.add(_web("first angle"))
+    duplicate = ledger.add(_web("first angle"))
+    fresh = ledger.add(_web("second angle"))
 
     assert first.new_chunks == 1
     assert duplicate.new_chunks == 0
     assert fresh.new_chunks == 1
-    rows = ledger.contexts["chunks"]
+    rows = ledger.passages
     assert len(rows) == 2
-    assert rows[0]["reference_id"] == rows[1]["reference_id"]
-    assert rows[0]["chunk_id"] != rows[1]["chunk_id"]
+    assert rows[0].reference_id == rows[1].reference_id
+    assert rows[0].chunk_id != rows[1].chunk_id
 
 
 def test_web_resource_cursor_does_not_create_new_evidence_for_the_same_window() -> None:
     ledger = EvidenceLedger()
-    first = _web("same window\n[more text available; cursor=first]")[0]
-    second = _web("same window\n[more text available; cursor=second]")[0]
-    first["_evidence_key"] = second["_evidence_key"] = "lines 1-20"
 
-    assert ledger.add_rows([first]).new_chunks == 1
-    assert ledger.add_rows([second]).new_chunks == 0
+    def read(cursor: str) -> ToolResult:
+        return ToolResult.text(
+            f"same window\n[more text available; cursor={cursor}]",
+            effects=ToolEffects(
+                evidence_sources=(
+                    EvidenceSourceFact("res-1", "web_search", "https://example.com/a", "Page A"),
+                )
+            ),
+        )
+
+    assert ledger.add(resource_evidence(EvidenceBacking("read"), read("first"))).new_chunks == 1
+    assert ledger.add(resource_evidence(EvidenceBacking("read"), read("second"))).new_chunks == 0
 
 
 def test_equal_upstream_ids_in_different_workspaces_are_distinct_sources() -> None:
     ledger = EvidenceLedger()
 
-    ledger.add_rows([_corpus_row(workspace="alpha")])
-    ledger.add_rows([_corpus_row(workspace="beta")])
+    _add(ledger, [_corpus_row(workspace="alpha")])
+    _add(ledger, [_corpus_row(workspace="beta")])
 
-    assert [row["reference_id"] for row in ledger.contexts["chunks"]] == ["1", "2"]
+    assert [row.reference_id for row in ledger.passages] == ["1", "2"]
 
 
 def test_non_chunk_context_is_deduplicated_without_losing_new_facts() -> None:
@@ -99,22 +135,18 @@ def test_non_chunk_context_is_deduplicated_without_losing_new_facts() -> None:
         "_workspace": "alpha",
     }
 
-    first = ledger.add_contexts(
-        {"chunks": [_corpus_row()], "entities": [entity], "relationships": []}
-    )
-    second = ledger.add_contexts(
-        {"chunks": [_corpus_row()], "entities": [entity], "relationships": []}
-    )
+    first = _add(ledger, [_corpus_row()], entities=[entity])
+    second = _add(ledger, [_corpus_row()], entities=[entity])
 
     assert first.changed is True
     assert second.changed is False
-    assert ledger.contexts["entities"] == [entity]
+    assert [item.row for item in ledger.entities] == [entity]
 
 
 def test_rendering_labels_knowledge_base_and_open_web_separately() -> None:
     ledger = EvidenceLedger()
-    ledger.add_rows([_corpus_row()])
-    ledger.add_rows(_web("current passage"))
+    _add(ledger, [_corpus_row()])
+    ledger.add(_web("current passage"))
 
     _labels, text = ledger.take_admitted_text(budget_tokens=1_000_000)
 
@@ -128,7 +160,7 @@ def test_rendering_labels_knowledge_base_and_open_web_separately() -> None:
 
 def test_rendering_keeps_a_web_source_resource_handle() -> None:
     ledger = EvidenceLedger()
-    ledger.add_rows(_web("current passage", resource_id="res-web-page"))
+    ledger.add(_web("current passage", resource_id="res-web-page"))
 
     _labels, text = ledger.take_admitted_text(budget_tokens=1_000_000)
 
@@ -145,7 +177,7 @@ async def test_evidence_images_consume_the_single_supplied_budget_once(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/"
         "x8AAwMCAO+/p9sAAAAASUVORK5CYII="
     )
-    budget = AnswerImageBudget(
+    budget = RunImageBudget(
         max_images=1,
         max_total_bytes=10_000,
         max_bytes_per_image=10_000,
@@ -168,7 +200,7 @@ async def test_evidence_images_consume_the_single_supplied_budget_once(
 
     budget.add_base64 = capture_budget  # type: ignore[method-assign]
 
-    ledger.add_rows([row])
+    _add(ledger, [row])
     await ledger.aflush_images()
     first = ledger.visual_blocks()
     second = ledger.visual_blocks()
@@ -185,7 +217,7 @@ async def test_failed_evidence_image_worker_restores_pending_rows() -> None:
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/"
         "x8AAwMCAO+/p9sAAAAASUVORK5CYII="
     )
-    budget = AnswerImageBudget(
+    budget = RunImageBudget(
         max_images=1,
         max_total_bytes=10_000,
         max_bytes_per_image=10_000,
@@ -209,7 +241,7 @@ async def test_failed_evidence_image_worker_restores_pending_rows() -> None:
     row = _corpus_row()
     row["image_data"] = png
     ledger = EvidenceLedger(image_budget=budget)
-    ledger.add_rows([row])
+    _add(ledger, [row])
 
     with pytest.raises(RuntimeError, match="worker failed"):
         await ledger.aflush_images()
@@ -224,7 +256,7 @@ async def test_cancelled_evidence_flush_restores_rows_before_join() -> None:
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/"
         "x8AAwMCAO+/p9sAAAAASUVORK5CYII="
     )
-    budget = AnswerImageBudget(
+    budget = RunImageBudget(
         max_images=1,
         max_total_bytes=10_000,
         max_bytes_per_image=10_000,
@@ -247,7 +279,7 @@ async def test_cancelled_evidence_flush_restores_rows_before_join() -> None:
     row = _corpus_row()
     row["image_data"] = png
     ledger = EvidenceLedger(image_budget=budget)
-    ledger.add_rows([row])
+    _add(ledger, [row])
     flush = asyncio.create_task(ledger.aflush_images())
     await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=1)
 
@@ -269,9 +301,9 @@ async def test_cancelled_evidence_flush_restores_rows_before_join() -> None:
 def test_admitted_evidence_keeps_recent_rows_and_collapses_older_to_handles() -> None:
     ledger = EvidenceLedger()
     # Oldest observation: large enough to exceed a tight ceiling on its own.
-    ledger.add_rows([_corpus_row(chunk="old", content="OLD-EVIDENCE " + ("filler " * 200))])
+    _add(ledger, [_corpus_row(chunk="old", content="OLD-EVIDENCE " + ("filler " * 200))])
     # Recent observation: small and must be retained verbatim.
-    ledger.add_rows([_corpus_row(workspace="beta", chunk="new", content="RECENT-EVIDENCE key")])
+    _add(ledger, [_corpus_row(workspace="beta", chunk="new", content="RECENT-EVIDENCE key")])
 
     # A window that only fits the small recent observation. Both rows were
     # admitted inside one batch here, so both are offered to the one render.
@@ -290,7 +322,7 @@ def test_admitted_evidence_does_not_guess_an_image_token_cost() -> None:
     ledger = EvidenceLedger()
     visual = _corpus_row(chunk="visual", content="")
     visual["image_data"] = "AAAA"
-    ledger.add_rows([visual])
+    _add(ledger, [visual])
 
     # A zero-token window still renders nothing for a body-less visual row: the
     # text estimator charges no tokens for pixels, and the row's pixels ride in
@@ -301,13 +333,13 @@ def test_admitted_evidence_does_not_guess_an_image_token_cost() -> None:
 
 def test_admitted_evidence_keeps_a_collapsed_web_resource_re_readable() -> None:
     ledger = EvidenceLedger()
-    ledger.add_rows(
+    ledger.add(
         _web(
             "OLD-WEB-EVIDENCE " + ("filler " * 200),
             resource_id="res-web-page",
         )
     )
-    ledger.add_rows([_corpus_row(workspace="beta", chunk="new", content="RECENT")])
+    _add(ledger, [_corpus_row(workspace="beta", chunk="new", content="RECENT")])
 
     _labels, text = ledger.take_admitted_text(budget_tokens=60)
 
@@ -317,9 +349,9 @@ def test_admitted_evidence_keeps_a_collapsed_web_resource_re_readable() -> None:
 
 def test_admitted_evidence_preserves_stable_citation_ids_across_batches() -> None:
     ledger = EvidenceLedger()
-    ledger.add_rows([_corpus_row(chunk="c1", content="alpha evidence")])
+    _add(ledger, [_corpus_row(chunk="c1", content="alpha evidence")])
     _first_labels, first = ledger.take_admitted_text(budget_tokens=1_000_000)
-    ledger.add_rows(_web("web evidence"))
+    ledger.add(_web("web evidence"))
     _second_labels, second = ledger.take_admitted_text(budget_tokens=1_000_000)
 
     # Nothing collapses when the whole window is available, and the batch that
@@ -334,19 +366,26 @@ def test_admitted_evidence_preserves_stable_citation_ids_across_batches() -> Non
 
 def test_admitted_evidence_renders_only_what_the_previous_take_left() -> None:
     ledger = EvidenceLedger()
-    ledger.add_rows([_corpus_row(chunk="c1", content="alpha evidence")])
+    _add(ledger, [_corpus_row(chunk="c1", content="alpha evidence")])
     ledger.take_admitted_text(budget_tokens=1_000_000)
 
     assert ledger.take_admitted_text(budget_tokens=1_000_000) == ("", "")
 
 
-def test_empty_ledger_state_is_empty_object() -> None:
-    assert EvidenceLedger().ledger_state_json() == "{}"
+def test_an_empty_ledger_settles_as_the_empty_object_and_a_held_one_as_its_state() -> None:
+    # What a Tool settlement writes: an empty ledger settles as `{}`, which a no-op write skips.
+    assert _ledger_state_json(EvidenceLedger()) == "{}"
+
+    held = EvidenceLedger()
+    _add(held, [_corpus_row()])
+    settled = json.loads(_ledger_state_json(held))
+    assert settled["revision"] == EVIDENCE_SCHEMA_REVISION
+    assert [passage["chunk_id"] for passage in settled["passages"]] == ["c1"]
 
 
 def test_child_evidence_adoption_is_citable_idempotent_and_records_lineage() -> None:
     child = EvidenceLedger()
-    child.add_rows([_corpus_row(chunk="child-c1", content="child finding")])
+    _add(child, [_corpus_row(chunk="child-c1", content="child finding")])
     parent = EvidenceLedger()
 
     first = parent.merge_child_state(
@@ -360,14 +399,11 @@ def test_child_evidence_adoption_is_citable_idempotent_and_records_lineage() -> 
         parent_call_id="spawn-call",
     )
 
-    assert first.new_chunks == 1
-    assert second.new_chunks == 0
-    row = parent.contexts["chunks"][0]
-    assert row["_child_lineage"] == {
-        "child_session_id": "child-session",
-        "parent_call_id": "spawn-call",
-    }
-    cited = finalize_answer("Finding [1-1].", parent.contexts).sources
+    assert first.delta.new_chunks == 1
+    assert second.delta.new_chunks == 0
+    assert first.handles == ("[1] report.pdf",)
+    assert parent.passages[0].provenance.child == ChildLineage("child-session", "spawn-call")
+    cited = finalize_answer("Finding [1-1].", parent.items).sources
     assert [source.cited_chunk_ids for source in cited] == [["child-c1"]]
     # Lineage is the row's bookkeeping. It once printed in the heading, and every
     # later request replayed it from the frozen Tool result.
@@ -380,83 +416,105 @@ def test_ledger_state_round_trips_identities_without_image_bytes() -> None:
     import json
 
     source = EvidenceLedger()
-    source.add_rows([_corpus_row(chunk="c1", content="keep me")])
-    source.add_rows(_web("web keep", resource_id="res-a"))
-    source.contexts["chunks"][0]["image_data"] = "AAAA"
+    _add(source, [{**_corpus_row(chunk="c1", content="keep me"), "image_data": _PIXELS}])
+    source.add(_web("web keep", resource_id="res-a"))
+    assert source.passages[0].pixels
 
-    payload = json.loads(source.ledger_state_json())
-    assert "image_data" not in payload["contexts"]["chunks"][0]
+    # The picture is run-local: its bytes are in no durable state, and a restored ledger says it
+    # holds none.
+    assert _PIXELS not in json.dumps(source.durable_state())
+    payload = json.loads(canonical_json(source.durable_state()))
     restored = EvidenceLedger()
     restored.restore_ledger_state(payload)
-    assert [row["content"] for row in restored.contexts["chunks"]] == [
-        row["content"] for row in source.contexts["chunks"]
-    ]
+    assert [row.text for row in restored.passages] == [row.text for row in source.passages]
+    assert not restored.passages[0].pixels
+    # What a restored picture has left is the fact that it existed, which a reader finds it by.
+    assert restored.passages[0].visual is not None and restored.passages[0].visual.recorded
     assert restored.citation_handles() == [
         "[1] report.pdf",
         "[2] Page A [resource: res-a]",
     ]
 
 
+def test_a_picture_the_answer_model_was_sent_is_still_cited_after_a_round_trip() -> None:
+    """A passage that is only a picture is evidence while the model that was shown it can cite it.
+
+    Pixels are in no durable state, so a recovered Fast Run restores none, but the row still says
+    the picture was sent and that it existed: the passage stays citable and its public row still
+    points at the picture. A Research passage whose picture is gone stays out of the index, as it
+    has, and keeps its picture's address.
+    """
+    ledger = EvidenceLedger()
+    _add(ledger, [{**_corpus_row(chunk="fig", content=""), "image_data": _PIXELS}])
+    (held,) = ledger.passages
+    assert held.visual is not None
+
+    def after_a_round_trip(item: PassageItem) -> PassageItem:
+        return passage_from_json(json.loads(canonical_json(item_to_json(item))))
+
+    shown = after_a_round_trip(replace(held, visual=replace(held.visual, sent=True)))
+    cited = finalize_answer("See [1-1].", [shown]).sources
+    assert [source.cited_chunk_ids for source in cited] == [["fig"]]
+    assert public_contexts([shown])["chunks"][0]["image_url"] == "/images/alpha/fig?size=full"
+
+    gone = after_a_round_trip(held)
+    assert finalize_answer("See [1-1].", [gone]).sources == []
+    assert public_contexts([gone])["chunks"][0]["image_url"] == "/images/alpha/fig?size=full"
+
+
 def test_unrepresentable_web_passage_is_dropped_and_counted() -> None:
     ledger = EvidenceLedger()
 
-    delta = ledger.add_rows(_web("poison\x00passage"))
+    delta = ledger.add(_web("poison\x00passage"))
 
     assert delta.new_chunks == 0
     assert delta.changed is False
     assert delta.dropped_rows == 1
-    assert ledger.contexts["chunks"] == []
+    assert ledger.passages == []
 
 
 def test_lone_surrogate_passage_is_dropped() -> None:
     ledger = EvidenceLedger()
 
-    delta = ledger.add_rows(_web("bad\ud800passage"))
+    delta = ledger.add(_web("bad\ud800passage"))
 
     assert delta.dropped_rows == 1
-    assert ledger.contexts["chunks"] == []
+    assert ledger.passages == []
 
 
 def test_unrepresentable_corpus_and_graph_rows_are_dropped() -> None:
     ledger = EvidenceLedger()
 
-    delta = ledger.add_contexts(
-        {
-            "chunks": [_corpus_row(chunk="c1", content="bad\x00corpus")],
-            "entities": [{"entity_name": "Volvo\x00Cars", "description": "layoffs"}],
-            "relationships": [],
-        }
+    delta = _add(
+        ledger,
+        [_corpus_row(chunk="c1", content="bad\x00corpus")],
+        entities=[{"entity_name": "Volvo\x00Cars", "description": "layoffs"}],
     )
 
     assert (delta.new_chunks, delta.new_entities, delta.dropped_rows) == (0, 0, 2)
-    assert ledger.contexts["chunks"] == []
-    assert ledger.contexts["entities"] == []
+    assert ledger.passages == []
+    assert ledger.entities == []
 
 
 def test_checkable_content_keeps_admitting_after_a_dropped_passage() -> None:
     ledger = EvidenceLedger()
 
-    dropped = ledger.add_rows(_web("poison\x00passage"))
-    kept = ledger.add_rows(_web("clean passage"))
+    dropped = ledger.add(_web("poison\x00passage"))
+    kept = ledger.add(_web("clean passage"))
 
     assert dropped.dropped_rows == 1
     assert kept.new_chunks == 1
-    assert [row["content"] for row in ledger.contexts["chunks"]] == ["clean passage"]
+    assert [row.text for row in ledger.passages] == ["clean passage"]
 
 
 def test_a_body_the_tool_already_carried_is_labelled_not_repeated() -> None:
     read_body = "Read window " + ("quoted page text " * 8)
     carried = _corpus_row(chunk="read-1", content=read_body)
     # What `read`/`view` declare at admission: this Tool's own result already
-    # carries the row's body (its text, or its pixels).
-    carried["_carried_by_tool"] = True
+    # carries the passage's body (its text, or its pixels).
     ledger = EvidenceLedger()
-    ledger.add_rows(
-        [
-            carried,
-            _corpus_row(chunk="search-1", content="passage only the ledger carries"),
-        ]
-    )
+    _add(ledger, [carried], carried=True)
+    _add(ledger, [_corpus_row(chunk="search-1", content="passage only the ledger carries")])
 
     labels, rendered = ledger.take_admitted_text(budget_tokens=1_000_000)
 
@@ -473,7 +531,7 @@ def test_visual_evidence_keeps_its_own_lane_with_a_citation_label() -> None:
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/"
         "x8AAwMCAO+/p9sAAAAASUVORK5CYII="
     )
-    budget = AnswerImageBudget(
+    budget = RunImageBudget(
         max_images=4,
         max_total_bytes=10_000,
         max_bytes_per_image=10_000,
@@ -487,7 +545,7 @@ def test_visual_evidence_keeps_its_own_lane_with_a_citation_label() -> None:
     visual = _corpus_row(chunk="p1", content="caption for the page")
     visual["image_data"] = png
     visual["page_number"] = 7
-    ledger.add_rows([visual])
+    _add(ledger, [visual])
     asyncio.run(ledger.aflush_images())
 
     blocks = ledger.visual_blocks()
@@ -501,32 +559,23 @@ def test_visual_evidence_renders_nothing_without_a_budgeted_image() -> None:
     ledger = EvidenceLedger()
     visual = _corpus_row(chunk="p1", content="caption")
     visual["image_data"] = "AAAA"
-    ledger.add_rows([visual])
+    _add(ledger, [visual])
 
     assert ledger.visual_blocks() == []
 
 
 def test_an_incremental_batch_states_the_graph_once_and_never_again() -> None:
-    from dlightrag.engine.rag.retrieval.results import (
-        RetrievalContexts,
-    )
-
     ledger = EvidenceLedger()
-    ledger.add_contexts(
-        cast(
-            RetrievalContexts,
-            {
-                "chunks": [_corpus_row(chunk="c1", content="grounded passage")],
-                "entities": [{"entity_name": "Acme", "entity_type": "ORG", "description": "d"}],
-                "relationships": [],
-            },
-        )
+    _add(
+        ledger,
+        [_corpus_row(chunk="c1", content="grounded passage")],
+        entities=[{"entity_name": "Acme", "entity_type": "ORG", "description": "d"}],
     )
 
     labels, first = ledger.take_admitted_text(budget_tokens=1_000_000)
     # A chunk-only second batch must not re-state the graph the first batch already
     # froze: that would copy history into the uncached suffix of every later result.
-    ledger.add_rows([_corpus_row(chunk="c2", content="later passage")])
+    _add(ledger, [_corpus_row(chunk="c2", content="later passage")])
     _labels, second = ledger.take_admitted_text(budget_tokens=1_000_000)
 
     assert labels == ""
@@ -539,7 +588,7 @@ def test_an_incremental_batch_states_the_graph_once_and_never_again() -> None:
 
 def test_a_restored_ledger_renders_nothing_it_already_froze() -> None:
     ledger = EvidenceLedger()
-    ledger.add_rows([_corpus_row(chunk="c1", content="already in the transcript")])
+    _add(ledger, [_corpus_row(chunk="c1", content="already in the transcript")])
     ledger.take_admitted_text(budget_tokens=1_000_000)
 
     restored = EvidenceLedger()
@@ -552,7 +601,7 @@ def test_a_restored_ledger_renders_nothing_it_already_froze() -> None:
 
 def test_re_executing_one_intent_freeze_reproduces_the_same_bytes() -> None:
     ledger = EvidenceLedger()
-    ledger.add_rows([_corpus_row(chunk="c1", content="passage the tool admitted")])
+    _add(ledger, [_corpus_row(chunk="c1", content="passage the tool admitted")])
 
     first = ledger.take_admitted_text(budget_tokens=1_000_000, intent_key="intent-1")
     # A resume while the effect was still pending re-executes the same intent. It
@@ -569,7 +618,7 @@ def test_re_executing_one_intent_freeze_reproduces_the_same_bytes() -> None:
 
 def test_rollback_show_returns_the_rows_to_the_pending_set() -> None:
     ledger = EvidenceLedger()
-    ledger.add_rows([_corpus_row(chunk="c1", content="passage the tool admitted")])
+    _add(ledger, [_corpus_row(chunk="c1", content="passage the tool admitted")])
     ledger.take_admitted_text(budget_tokens=1_000_000, intent_key="intent-1")
 
     ledger.rollback_show("intent-1")
@@ -582,7 +631,7 @@ def test_a_body_no_tool_carried_is_always_rendered_however_short() -> None:
     ledger = EvidenceLedger()
     # No Tool declared this row carried, so nothing about its text can suppress it:
     # a snippet that merely resembles a Tool's status line still reaches the model.
-    ledger.add_rows([_corpus_row(chunk="c1", content="added")])
+    _add(ledger, [_corpus_row(chunk="c1", content="added")])
 
     labels, rendered = ledger.take_admitted_text(budget_tokens=1_000_000)
 
@@ -591,18 +640,21 @@ def test_a_body_no_tool_carried_is_always_rendered_however_short() -> None:
 
 
 def test_a_carried_declaration_is_a_run_local_rendering_fact() -> None:
-    carried = _corpus_row(chunk="read-1", content="body the tool result already shows")
-    carried["_carried_by_tool"] = True
+    body = "body the tool result already shows"
     ledger = EvidenceLedger()
-    ledger.add_rows([carried])
+    _add(ledger, [_corpus_row(chunk="read-1", content=body)], carried=True)
+    labels, rendered = ledger.take_admitted_text(budget_tokens=1_000_000)
+    assert labels == "[1-1] report.pdf" and body not in rendered
 
-    # It is spent where it was made and never enters the durable ledger row.
-    state = ledger.durable_state()
-    assert all("_carried_by_tool" not in row for row in state["contexts"]["chunks"])
-    restored = EvidenceLedger()
-    restored.restore_ledger_state(state)
-    restored.add_rows([])
-    assert restored.row_count == 1
+    # What a Child's recovered state hands the parent was never carried by the parent's Tool, so
+    # the parent renders its body like any other passage, untagged.
+    parent = EvidenceLedger()
+    parent.merge_child_state(
+        ledger.durable_state(), child_session_id="child-1", parent_call_id="call-1"
+    )
+    labels, rendered = parent.take_admitted_text(budget_tokens=1_000_000)
+    assert labels == ""
+    assert body in rendered
 
 
 def test_the_visual_lane_never_exceeds_its_image_budget() -> None:
@@ -610,7 +662,7 @@ def test_the_visual_lane_never_exceeds_its_image_budget() -> None:
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/"
         "x8AAwMCAO+/p9sAAAAASUVORK5CYII="
     )
-    budget = AnswerImageBudget(
+    budget = RunImageBudget(
         max_images=1,
         max_total_bytes=10_000,
         max_bytes_per_image=10_000,
@@ -626,7 +678,7 @@ def test_the_visual_lane_never_exceeds_its_image_budget() -> None:
         row = _corpus_row(chunk=f"p{index}", content=f"caption {index}")
         row["image_data"] = png
         rows.append(row)
-    ledger.add_rows(rows)
+    _add(ledger, rows)
     asyncio.run(ledger.aflush_images())
 
     blocks = ledger.visual_blocks()
@@ -634,3 +686,37 @@ def test_the_visual_lane_never_exceeds_its_image_budget() -> None:
     # One image budget, one lane: the third row's pixels are dropped, not queued.
     assert sum(block["type"] == "image_url" for block in blocks) == 1
     assert len(blocks) == 2
+
+
+def test_a_nul_in_a_field_no_item_carries_does_not_drop_the_passage() -> None:
+    ledger = EvidenceLedger()
+
+    delta = _add(
+        ledger,
+        [
+            {
+                **_corpus_row(chunk="c1"),
+                "sidecar_location": "file:///tmp/a\x00b",
+                "rerank_score": 0.5,
+            }
+        ],
+    )
+
+    assert (delta.new_chunks, delta.dropped_rows) == (1, 0)
+
+
+@pytest.mark.parametrize("claimed", ["web_search", "web_attachment"])
+def test_a_corpus_document_that_claims_to_be_a_web_source_stays_corpus(claimed: str) -> None:
+    """A corpus owner's own metadata is a document's description, never what kind of source it is."""
+    row = _corpus_row(chunk="own-chunk")
+    row["metadata"] = {**row["metadata"], "source_type": claimed}  # type: ignore[dict-item]
+    ledger = EvidenceLedger()
+
+    _add(ledger, [row])
+    _labels, text = ledger.take_admitted_text(budget_tokens=1_000_000)
+
+    (passage,) = ledger.passages
+    assert passage.source.kind == "corpus"
+    assert passage.chunk_id == "own-chunk"
+    assert "## Knowledge-base evidence" in text
+    assert "## Open-web evidence" not in text and "## User-attached documents" not in text

@@ -8,7 +8,7 @@ import pytest
 from pydantic import SecretStr
 
 from dlightrag.application.connections.credentials import GRANT_LABEL
-from dlightrag.engine.answer.agent_browser.accounts import (
+from dlightrag.engine.agent.run.agent_browser.accounts import (
     ACCOUNT_LABEL,
 )
 from dlightrag.engine.credential_cipher import (

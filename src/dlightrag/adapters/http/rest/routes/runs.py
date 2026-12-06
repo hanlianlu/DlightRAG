@@ -28,7 +28,8 @@ from dlightrag.application.access.principal import (
     UserContext,
     owner_id_from_user,
 )
-from dlightrag.application.answer.provenance import TOOL_EVENT_TYPES
+from dlightrag.application.answer.results import project_answer_result
+from dlightrag.application.provenance import TOOL_EVENT_TYPES
 from dlightrag.application.retrieval.service import (
     RetrieveProjection,
     RetrieveResponse,
@@ -36,8 +37,7 @@ from dlightrag.application.retrieval.service import (
 )
 from dlightrag.application.runs import RunEvent, RunView
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex, mask_reader_strings
-from dlightrag.engine.answer.citations.sources import SourceDownloadLinkBuilder
-from dlightrag.engine.answer.results import project_answer_result
+from dlightrag.engine.evidence.citations.sources import SourceDownloadLinkBuilder
 
 from .deps import authorized_workspaces, enforce_access, get_access_gate, get_application
 

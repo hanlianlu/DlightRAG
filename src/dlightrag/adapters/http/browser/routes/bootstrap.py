@@ -17,8 +17,14 @@ from dlightrag.adapters.http.browser.workspace_models import (
     WebBootstrapWorkspace,
     project_workspace_records,
 )
-from dlightrag.application.access.control import AccessAction
+from dlightrag.application.access.control import AccessAction, AccessDeniedError
 from dlightrag.application.access.workspaces import WorkspaceRecord
+from dlightrag.application.answer.client_contracts import (
+    AnswerEffort,
+    ClientContractModel,
+)
+from dlightrag.application.answer.image_capability import ImageCapabilityStatus
+from dlightrag.application.answer.resources.admission import READABLE_DOCUMENT_EXTENSIONS
 from dlightrag.application.corpus_admin.workspace_catalog import (
     WORKSPACE_CATALOG_PAGE_MAX_LIMIT,
     WorkspaceCatalogPageRequest,
@@ -28,12 +34,6 @@ from dlightrag.application.policies.service import (
     ANSWER_FEEDBACK,
     PolicyUnreadableError,
 )
-from dlightrag.engine.answer.client_contracts import (
-    AnswerEffort,
-    ClientContractModel,
-)
-from dlightrag.engine.answer.image_capability import ImageCapabilityStatus
-from dlightrag.engine.answer.resources.admission import READABLE_DOCUMENT_EXTENSIONS
 from dlightrag.engine.rag.workspace.workspaces import (
     normalize_workspace,
 )
@@ -82,7 +82,7 @@ class WebBootstrapObservability(ClientContractModel):
 
 
 class WebBootstrap(ClientContractModel):
-    contract_version: Literal[6] = 6
+    contract_version: Literal[7] = 7
     workspaces: list[WebBootstrapWorkspace]
     workspaces_next_cursor: str | None = None
     primary_workspace: str
@@ -95,6 +95,13 @@ class WebBootstrap(ClientContractModel):
     agent_effort: WebAnswerEffort
     # Whether the `answer_feedback` Runtime Policy offers this caller the thumbs under an answer.
     answer_feedback_enabled: bool
+    # Whether this caller holds `models.manage`, so Settings offers them the Models page. A hint
+    # for the page only: every Model Connections and Model Bindings route checks the action itself.
+    can_manage_models: bool
+    # Web Push (ADR 0131 Decision 12): offered only when the deployment has a key ring, a VAPID
+    # key pair, and the `notices` policy has `push` enabled.
+    push_enabled: bool = False
+    push_vapid_public_key: str | None = None
     # The browser channel exists only where an operator set both its destination and its key;
     # unset, the snapshot omits the object and the page starts no SDK.
     observability: WebBootstrapObservability | None = Field(
@@ -109,7 +116,7 @@ async def build_web_bootstrap(
     """Build the one authorized startup snapshot consumed by the browser."""
     application = get_application(request)
     default_workspace = application.config.deployment.workspace_id
-    capabilities = await application.answers.capabilities()
+    capabilities = await application.answers.runs.capabilities()
     records: list[WorkspaceRecord]
     try:
         records = await application.corpora.alist_workspace_records()
@@ -219,7 +226,7 @@ async def build_web_bootstrap(
     # The same for the effort ceiling: the page loads with no effort offered, and a submission
     # is refused until the document is replaced, since a default could admit what it forbids.
     try:
-        effort_offer = await application.answers.agent_effort_offer(user)
+        effort_offer = await application.answers.runs.agent_effort_offer(user)
         agent_effort = WebAnswerEffort(
             levels=list(effort_offer.levels),
             default=effort_offer.default,
@@ -229,6 +236,31 @@ async def build_web_bootstrap(
             "Runtime policy %s is unreadable; no effort is offered", AGENT_EFFORT_CEILING
         )
         agent_effort = WebAnswerEffort(levels=[], default=None)
+    # Whether to offer the Models page is a convenience of the page: a check that cannot be made
+    # offers it to no one, and the routes check the action on every call besides.
+    try:
+        await get_web_access_gate(request).check(AccessAction.MODELS_MANAGE)
+        can_manage_models = True
+    except AccessDeniedError:
+        can_manage_models = False
+    except Exception:
+        logger.warning(
+            "The %s access check failed; the Models page is not offered",
+            AccessAction.MODELS_MANAGE,
+            exc_info=True,
+        )
+        can_manage_models = False
+    push_vapid_public_key: str | None = None
+    try:
+        push_service = application.push
+    except RuntimeError:
+        push_service = None
+    if push_service is not None:
+        try:
+            raw_key = await push_service.bootstrap_vapid_public_key()
+            push_vapid_public_key = raw_key if isinstance(raw_key, str) and raw_key else None
+        except Exception:
+            logger.warning("Web Push bootstrap check failed; push is not offered", exc_info=True)
     return WebBootstrap(
         workspaces=workspaces,
         workspaces_next_cursor=next_cursor,
@@ -250,6 +282,9 @@ async def build_web_bootstrap(
         ),
         agent_effort=agent_effort,
         answer_feedback_enabled=feedback_offered,
+        can_manage_models=can_manage_models,
+        push_enabled=push_vapid_public_key is not None,
+        push_vapid_public_key=push_vapid_public_key,
         observability=observability,
     )
 

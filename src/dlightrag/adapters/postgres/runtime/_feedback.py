@@ -4,7 +4,7 @@
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
-from dlightrag.engine.answer.feedback import MAIN_AGENT, AnswerFeedback, Judgement
+from dlightrag.application.answer.feedback import MAIN_AGENT, AnswerFeedback, Judgement
 from dlightrag.engine.runtime.records import parse_run_id
 
 # Keeps one judgement, and only of a message there is to judge: an assistant message the Run itself

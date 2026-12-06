@@ -24,6 +24,7 @@ from dlightrag.engine.agent.tool_content import (
 )
 from dlightrag.engine.ai.messages import AssistantTurn, ToolChoice, ToolDefinition
 from dlightrag.engine.ai.tokens import estimate_tokens
+from dlightrag.engine.sources import DeclaredSource
 
 
 def declaration_tokens(
@@ -130,29 +131,6 @@ class ResourceAttachmentBytes:
     aliases: tuple[str, ...] = ()
     attributes: tuple[tuple[str, str], ...] = ()
     """Facts the Resource's row records beside its kind, such as how the bytes were acquired."""
-
-
-@dataclass(frozen=True, slots=True)
-class DeclaredSource:
-    """One file a published product was built from, and the handle it was published under.
-
-    A source is a dependency of the product it belongs to: carried with it, never delivered as a
-    product of its own, and named again when a later Run reopens it, so the program that produced
-    the deliverable can be read back and run again (ADR 0052).
-    """
-
-    path: str
-    """Where the file sits, relative to the Artifact root it was published under."""
-    resource_id: str
-    """The handle its bytes were published under, which is how a later Run reads them back."""
-
-    def __post_init__(self) -> None:
-        if not self.path or not self.resource_id:
-            raise ValueError("a declared source needs a path and a resource id")
-        if self.path.startswith("/") or "\\" in self.path or "\x00" in self.path:
-            raise ValueError("a declared source path must be relative to the Artifact root")
-        if any(part in {"", ".", ".."} for part in self.path.split("/")):
-            raise ValueError("a declared source path must stay beneath the Artifact root")
 
 
 @dataclass(frozen=True, slots=True)

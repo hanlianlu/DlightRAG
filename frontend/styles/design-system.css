@@ -124,6 +124,34 @@
     gap: var(--space-tight);
   }
 
+  /* The picker's panel is as wide as a workspace list. */
+  .ds-picker-panel {
+    width: 12rem;
+  }
+
+  /* The field specimens stack in one column as wide as a phone's form. */
+  .ds-fields {
+    display: grid;
+    gap: var(--space-component);
+    width: 14rem;
+  }
+
+  /* Two fields side by side, the second taller than the first: the first keeps its label on its control. */
+  .ds-field-row {
+    display: grid;
+    gap: var(--space-component);
+    grid-template-columns: 1fr 1fr;
+  }
+
+  /* A box that scrolls, with a picker at its foot: there is no room below the trigger, so the panel goes up. */
+  .ds-picker-bound {
+    border: 1px solid var(--color-border-subtle);
+    block-size: 9rem;
+    overflow-y: auto;
+    padding-block-start: 7rem;
+    padding-inline: var(--space-tight);
+  }
+
   /* A list card as wide as a phone's list, not as wide as the stage. */
   .ds-list-width {
     width: 14rem;

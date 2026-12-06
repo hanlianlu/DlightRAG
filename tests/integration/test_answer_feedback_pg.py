@@ -18,7 +18,7 @@ from typing import Any
 import asyncpg
 import pytest
 
-from dlightrag.engine.answer.feedback import FEEDBACK_NOTE_LIMIT, FEEDBACK_REASONS
+from dlightrag.application.answer.feedback import FEEDBACK_NOTE_LIMIT, FEEDBACK_REASONS
 from tests.conftest import FingerprintingRunStore
 from tests.support.child_sessions import spawn_child
 from tests.support.pg import PG_CONN_KWARGS, delete_runs, drop_database, skip_without_postgres

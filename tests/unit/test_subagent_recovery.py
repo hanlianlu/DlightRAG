@@ -9,6 +9,19 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from dlightrag.engine.agent.run.agentspace import RunAgentspace
+from dlightrag.engine.agent.run.children.runner import (
+    _child_agent_plan,
+    durable_child_usage,
+    run_child_session,
+)
+from dlightrag.engine.agent.run.children.subagents import (
+    ChildControlInput,
+    ChildOutcome,
+    ChildRequest,
+    SubagentHost,
+)
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, ResearchRuntimeEffects
 from dlightrag.engine.agent.session.ids import (
     AttemptId,
     EntryId,
@@ -22,23 +35,9 @@ from dlightrag.engine.agent.session.runtime import AgentSessionRuntime
 from dlightrag.engine.agent.tools.contracts import ToolResult
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
-from dlightrag.engine.answer.agentspace import RunAgentspace
-from dlightrag.engine.answer.research.runtime import (
-    FetchedResourceBuffer,
-    ResearchRuntimeEffects,
-    _child_agent_plan,
-    _durable_child_usage,
-    run_child_session,
-)
-from dlightrag.engine.answer.tools.subagents import (
-    ChildControlInput,
-    ChildOutcome,
-    ChildRequest,
-    SubagentHost,
-    subagent_tools,
-)
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
 from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
+from tests.support.modules import subagent_tools_of
 from tests.support.tool_helpers import tool_runtime
 from tests.unit.test_subagents import _child_orchestrator, _context_snapshot, _FakeSession
 
@@ -138,7 +137,7 @@ async def test_child_continuation_terminal_usage_is_operation_local(
             return_value=[{"operation_usage": [first.usage, second.usage]}]
         )
     )
-    total = await _durable_child_usage(
+    total = await durable_child_usage(
         store.list_child_sessions, owner_id="owner", run_id=parent.value
     )
     assert total == {
@@ -167,7 +166,7 @@ async def test_recovery_preserves_current_pinned_tools(tmp_path: Path):
     child = SessionId.new()
     context = _context_snapshot(parent)
     prepared = orchestrator.prepare_child_session(request, context_snapshot=context)
-    from dlightrag.engine.answer.research.runtime import _child_agent_plan
+    from dlightrag.engine.agent.run.children.runner import _child_agent_plan
 
     oldplan = _child_agent_plan(prepared, request)
     oldnames = {tool.name for tool in oldplan.tools}
@@ -365,7 +364,7 @@ async def test_user_continuation_status_and_cancel_ignore_stale_task():
         load_child=load_child,
         request_cancel=request_cancel,
     )
-    tools = {tool.name: tool for tool in subagent_tools(host=host)}
+    tools = {tool.name: tool for tool in subagent_tools_of(host)}
     status = await tools["subagent_status"].execute(
         ChildControlInput(child_session_id=child.value), tool_runtime(tool_name="subagent_status")
     )
@@ -400,7 +399,7 @@ async def test_wait_reads_durable_terminal_before_waiting_on_stale_task() -> Non
         ),
     )
     try:
-        tools = {tool.name: tool for tool in subagent_tools(host=host)}
+        tools = {tool.name: tool for tool in subagent_tools_of(host)}
         result = await asyncio.wait_for(
             tools["wait_subagent"].execute(
                 ChildControlInput(child_session_id=child.value),

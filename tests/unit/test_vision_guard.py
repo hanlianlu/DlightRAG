@@ -3,18 +3,18 @@
 
 import pytest
 
-from dlightrag.engine.ai.vision import ImageCapabilityStatus
-from dlightrag.engine.answer.errors import (
+from dlightrag.application.answer.errors import (
     ANSWER_IMAGE_CAPABILITY_UNKNOWN,
     CURRENT_IMAGES_UNSUPPORTED,
     AnswerImageError,
     CurrentImagePayloadError,
 )
-from dlightrag.engine.answer.image_capability import (
+from dlightrag.application.answer.image_capability import (
     AnswerImageCapability,
     check_answer_image_capability,
     check_answer_image_count,
 )
+from dlightrag.engine.ai.vision import ImageCapabilityStatus
 
 
 def _capability(status: ImageCapabilityStatus) -> AnswerImageCapability:

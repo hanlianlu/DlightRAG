@@ -11,10 +11,26 @@ from typing import Any, cast
 import pytest
 
 from dlightrag.adapters.postgres.answer.attachment_replay import retain_attachment_occurrences
+from dlightrag.adapters.postgres.core._version import ensure_postgres_major
 from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
+from dlightrag.agent_modules.resources.tools import make_resource_reader, make_resource_viewer
+from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.engine.agent.run.attachment_replay import (
+    AttachmentReplaySelection,
+    admit_durable_attachments,
 )
+from dlightrag.engine.agent.run.children.persistence import ResearchRunStore
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, ResearchRuntimeEffects
+from dlightrag.engine.agent.run.errors import RunInputOverflowError
+from dlightrag.engine.agent.run.execution.restore import (
+    restore_child_attachments,
+    restore_registry_fetches,
+    restore_selected_attachments,
+)
+from dlightrag.engine.agent.run.lanes import ensure_session_lane
+from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
+from dlightrag.engine.agent.run.resources.models import ResourceInput
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.session.fold import project_session_messages
 from dlightrag.engine.agent.session.ids import LaneId, SessionId
 from dlightrag.engine.agent.session.operation import OperationCompleted
@@ -28,18 +44,9 @@ from dlightrag.engine.agent.session.transactions import (
 )
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
-from dlightrag.engine.answer.attachment_replay import AttachmentReplaySelection
-from dlightrag.engine.answer.errors import AnswerInputOverflowError
-from dlightrag.engine.answer.execution.executor import AnswerExecutor
-from dlightrag.engine.answer.fast.session_host import ensure_session_lane
-from dlightrag.engine.answer.orchestration.orchestrator import AnswerOrchestrator
-from dlightrag.engine.answer.research.persistence import ResearchRunStore
-from dlightrag.engine.answer.research.runtime import FetchedResourceBuffer, ResearchRuntimeEffects
-from dlightrag.engine.answer.resources.models import ResourceInput
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
-from dlightrag.engine.answer.tools.resources import make_resource_reader, make_resource_viewer
 from dlightrag.engine.runtime.coordinator import LeaseLostError
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime, run_envelope
+from tests.support.modules import PORTLESS_MODULES, RESEARCH_ACCEPTED, corpus_hosts
 from tests.support.resources import pdf_bytes
 from tests.unit.conftest import answer_image_policy, answer_model_profile
 from tests.unit.test_research_runtime_migration import _Session
@@ -55,7 +62,7 @@ async def pg():
     # when the explicitly configured disposable PostgreSQL fixture is unavailable.
     async with isolated_run_runtime("attachment_replay") as pair:
         async with pair[1].acquire() as conn:
-            assert int(await conn.fetchval("SHOW server_version_num")) >= 180000
+            await ensure_postgres_major(conn)
         yield pair
 
 
@@ -89,14 +96,14 @@ async def record_fork_point(store: Any, session: Any) -> None:
     A fixture that skips this produces a Run the product would never produce — one
     with no Fork Point — and every Fork from it would refuse.
     """
-    from dlightrag.engine.answer.execution.executor import _lane_projection
+    from dlightrag.engine.agent.run.lanes import lane_projection
 
     routing = await store.load_routing(owner_id=session.owner_id, run_id=session.run_id)
     assert routing is not None
     snapshot = await session.execution.session_repository.load(SessionId(routing.agent_session_id))
     lane_id = LaneId(routing.agent_lane_id)
     head = snapshot.tree.lane(lane_id).head_entry_id
-    projection = _lane_projection(snapshot, lane_id)
+    projection = lane_projection(snapshot, lane_id)
     await store.record_fork_point(
         owner_id=session.owner_id,
         run_id=session.run_id,
@@ -119,22 +126,23 @@ async def finish(store, session):
     assert result.committed
 
 
-def orchestrator(model, *, registry=None, max_images=8, browser=None):
+def orchestrator(model, *, registry=None, max_images=8, browsing=None):
     async def retrieve(*args, **kwargs):
         raise AssertionError("no corpus or provider access")
 
-    return AnswerOrchestrator(
-        synthesizer=cast(Any, SimpleNamespace()),
-        retrieve_knowledge_base=retrieve,
+    return RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(retrieve),
+        context_factory=ContextAssembler,
         model_func=model,
         model_profile=answer_model_profile(supports_images=True),
         image_budget=answer_image_policy(max_images=max_images).new_budget(),
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="research",
+        registry=registry,
+        browsing=browsing,
         resource_reader=make_resource_reader(registry, 4000) if registry else None,
-        browser=browser,
         resource_viewer=make_resource_viewer(registry) if registry else None,
-        search_toolchain=SearchToolchain(),
     )
 
 
@@ -198,9 +206,7 @@ async def origin(pg, *, finish_run=True):
             return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
         host = orchestrator(model, registry=registry)
-        snapshot = await drive(
-            session, session_id, host, host.prepare_run("source", registry=registry)
-        )
+        snapshot = await drive(session, session_id, host, host.prepare_run("source"))
         cursor = registry.visual_cursor(resource_id, 1, "overview")
     if finish_run:
         await finish(store, session)
@@ -218,11 +224,9 @@ async def origin(pg, *, finish_run=True):
     return session, session_id, snapshot, selection, resource_id, cursor
 
 
-def executor(pg):
-    value = object.__new__(AnswerExecutor)
-    value._store = pg[0]
-    value._blob_store = PGRunBlobStore(pool=pg[1])
-    return value
+def ports(pg):
+    """The store and blob store a Run restores from, as the restore functions take them."""
+    return pg[0], PGRunBlobStore(pool=pg[1])
 
 
 async def retain(store, session, selection):
@@ -254,11 +258,11 @@ async def test_follow_up_fork_real_host_replay_and_multigeneration_retention(pg,
     async def forbidden(*args, **kwargs):
         raise AssertionError("historical hydration cannot reparse/refetch")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", forbidden)
-    snapshots = await executor(pg)._restore_selected_attachments(current, snapshot)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
+    snapshots = await restore_selected_attachments(*ports(pg), current, snapshot)
     assert len(await retain(pg[0], current, selection)) == 2  # Exact retry is idempotent.
     await delete_origin(pg, old)
-    assert snapshots == await executor(pg)._restore_selected_attachments(current, snapshot)
+    assert snapshots == await restore_selected_attachments(*ports(pg), current, snapshot)
     seen = []
 
     async def model(**kwargs):
@@ -273,8 +277,8 @@ async def test_follow_up_fork_real_host_replay_and_multigeneration_retention(pg,
         resource_secret=b"new-run", cursor_secret=b"new-cursor"
     ) as registry:
         assert (
-            await executor(pg)._restore_registry_fetches(
-                registry, owner_id=OWNER, run_id=current.run_id
+            await restore_registry_fetches(
+                *ports(pg), registry, owner_id=OWNER, run_id=current.run_id
             )
             == {}
         )
@@ -286,7 +290,7 @@ async def test_follow_up_fork_real_host_replay_and_multigeneration_retention(pg,
         messages = project_session_messages(
             snapshot.tree.ancestry(LaneId.main()), snapshot.active_projection
         )
-        admissions = host.admit_durable_attachments(messages, snapshots)
+        admissions = admit_durable_attachments(messages, snapshots, host._image_budget)
         assert host._image_budget is not None
         assert host._image_budget.count == 2
         prepared = host.prepare_run(
@@ -305,10 +309,10 @@ async def test_follow_up_fork_real_host_replay_and_multigeneration_retention(pg,
     await finish(pg[0], current)
     descendant, _ = await new_run(pg[0], session_id=session_id, lane=lane)
     next_snapshot = replace(next_snapshot, selected_lane_id=LaneId(lane))
-    inherited = await executor(pg)._restore_selected_attachments(descendant, next_snapshot)
+    inherited = await restore_selected_attachments(*ports(pg), descendant, next_snapshot)
     assert inherited == snapshots
     await delete_origin(pg, current)
-    assert inherited == await executor(pg)._restore_selected_attachments(descendant, next_snapshot)
+    assert inherited == await restore_selected_attachments(*ports(pg), descendant, next_snapshot)
     async with pg[1].acquire() as conn:
         origins = await conn.fetch(
             "SELECT capabilities->>'origin_run_id' AS origin FROM dlightrag_answer_resources WHERE run_id=$1",
@@ -402,7 +406,7 @@ async def test_replay_integrity_and_fence_fail_explicitly(pg, fault):
             current.owner_id = "wrong-owner"
     with pytest.raises(LeaseLostError if fault in {"fence", "owner"} else ValueError):
         if fault in {"missing_bytes", "corrupt_bytes"}:
-            await executor(pg)._restore_selected_attachments(current, snapshot)
+            await restore_selected_attachments(*ports(pg), current, snapshot)
         else:
             await retain(pg[0], current, selection)
 
@@ -410,11 +414,11 @@ async def test_replay_integrity_and_fence_fail_explicitly(pg, fault):
 async def test_replayed_occurrences_share_consuming_image_budget(pg):
     _, session_id, snapshot, _, _, _ = await origin(pg)
     current, _ = await new_run(pg[0], session_id=session_id)
-    snapshots = await executor(pg)._restore_selected_attachments(current, snapshot)
+    snapshots = await restore_selected_attachments(*ports(pg), current, snapshot)
     messages = project_session_messages(snapshot.entries, snapshot.active_projection)
     host = orchestrator(None, max_images=1)
-    with pytest.raises(AnswerInputOverflowError):
-        host.admit_durable_attachments(messages, snapshots)
+    with pytest.raises(RunInputOverflowError):
+        admit_durable_attachments(messages, snapshots, host._image_budget)
 
 
 @pytest.mark.parametrize("winner", ["adoption", "cleanup", "rollback"])
@@ -472,14 +476,14 @@ async def test_adoption_cleanup_lock_order_and_rollback(pg, winner):
 
 
 async def pin_child(pg, *, adopt=True, same_run=False):
-    from dlightrag.engine.answer.research.runtime import _bound_child_dispatch_preparer
-    from dlightrag.engine.answer.tools.subagents import ChildRequest, SubagentHost
+    from dlightrag.engine.agent.run.children.runner import bound_child_dispatch_preparer
+    from dlightrag.engine.agent.run.children.subagents import ChildRequest, SubagentHost
 
     old, session_id, snapshot, selection, _, _ = await origin(pg, finish_run=not same_run)
     current = old
     if not same_run:
         current, _ = await new_run(pg[0], session_id=session_id)
-    snapshots = await executor(pg)._restore_selected_attachments(current, snapshot) if adopt else {}
+    snapshots = await restore_selected_attachments(*ports(pg), current, snapshot) if adopt else {}
 
     async def unused_model(**kwargs):
         raise AssertionError("pinning cannot call a model")
@@ -501,9 +505,9 @@ async def pin_child(pg, *, adopt=True, same_run=False):
     # Freeze the same child plan without charging a second process's recovery budget.
     if not adopt:
         host.restore_child_attachment_snapshots(
-            await executor(pg)._restore_selected_attachments(current, snapshot)
+            await restore_selected_attachments(*ports(pg), current, snapshot)
         )
-    envelope = _bound_child_dispatch_preparer(host)(child_id, request, context)
+    envelope = bound_child_dispatch_preparer(host)(child_id, request, context)
     assert await pg[0].upsert_child_session(
         owner_id=OWNER,
         run_id=current.run_id,
@@ -569,14 +573,14 @@ async def test_child_pinned_pixels_survive_parent_compaction_and_origin_cleanup(
     import base64
     import json
 
-    from dlightrag.engine.answer.research.runtime import _check_child_write, run_child_session
-    from dlightrag.engine.answer.tools.subagents import SubagentHost, _dispatch_from_row
+    from dlightrag.engine.agent.run.children.runner import check_child_write, run_child_session
+    from dlightrag.engine.agent.run.children.subagents import SubagentHost, _dispatch_from_row
 
     child_store: ResearchRunStore = pg[0]
     old, current, snapshot, child_id, request, context = await pin_child(pg, same_run=same_run)
     compacted = await compact_parent(current, snapshot)
     assert AttachmentReplaySelection.from_snapshot(compacted).occurrences == ()
-    assert await executor(pg)._restore_selected_attachments(current, compacted) == {}
+    assert await restore_selected_attachments(*ports(pg), current, compacted) == {}
     if not same_run:
         await delete_origin(pg, old)
     rows = await pg[0].list_child_sessions(owner_id=OWNER, run_id=current.run_id)
@@ -585,7 +589,7 @@ async def test_child_pinned_pixels_survive_parent_compaction_and_origin_cleanup(
     assert "data_url" not in encoded and "base64" not in encoded
     decoded = _dispatch_from_row(SubagentHost(parent_session_id=snapshot.session_id), row)
     assert decoded is not None and decoded[3] == context
-    restored = await executor(pg)._restore_child_attachments(current, child_id, decoded[3])
+    restored = await restore_child_attachments(*ports(pg), current, child_id, decoded[3])
     assert len(restored) == 1  # Two occurrences; one shared pixel Blob.
     seen = []
 
@@ -609,18 +613,18 @@ async def test_child_pinned_pixels_survive_parent_compaction_and_origin_cleanup(
     async def forbidden(*args, **kwargs):
         raise AssertionError("pinned hydration cannot acquire or reparse")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", forbidden)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
     host = orchestrator(model, max_images=2)
     host._subagent_host = SubagentHost(parent_session_id=snapshot.session_id)
     host.prepare_run("compacted parent")  # Fresh process has no projected tool pixels.
-    persist = _check_child_write(
+    persist = check_child_write(
         partial(
             child_store.upsert_child_session,
             worker_id=current.worker_id,
             fencing_epoch=current.fencing_epoch,
         )
     )
-    claim = _check_child_write(
+    claim = check_child_write(
         partial(
             child_store.claim_child_session,
             worker_id=current.worker_id,
@@ -642,8 +646,8 @@ async def test_child_pinned_pixels_survive_parent_compaction_and_origin_cleanup(
         persist_child_runtime=persist,
         claim_child=claim,
         load_child=pg[0].load_child_session,
-        restore_child_attachments=lambda child, pin: executor(pg)._restore_child_attachments(
-            current, child, pin
+        restore_child_attachments=lambda child, pin: restore_child_attachments(
+            *ports(pg), current, child, pin
         ),
     )
     assert outcome.status == "succeeded" and len(seen) == 2
@@ -655,7 +659,7 @@ async def test_child_pinned_pixels_survive_parent_compaction_and_origin_cleanup(
     )
     stricter = orchestrator(model, max_images=1)
     stricter.restore_child_attachment_snapshots(restored)
-    with pytest.raises(AnswerInputOverflowError, match="image budget"):
+    with pytest.raises(RunInputOverflowError, match="image budget"):
         stricter.prepare_child_session(request, context_snapshot=context)
     nonvisual = orchestrator(model)
     nonvisual._child_model_resolver = lambda role: (
@@ -719,7 +723,7 @@ async def test_child_pinned_hydration_rejects_untrusted_or_missing_bindings(pg, 
     # The origin still exists: none of these failures may fall back to its row.
     assert old.run_id != current.run_id
     with pytest.raises(LeaseLostError if fault in {"fence", "owner"} else ValueError):
-        await executor(pg)._restore_child_attachments(current, child_id, context)
+        await restore_child_attachments(*ports(pg), current, child_id, context)
 
 
 async def test_unified_docx_host_settlement_restores_exact_text_assets_and_cursors(pg, monkeypatch):
@@ -771,9 +775,7 @@ async def test_unified_docx_host_settlement_restores_exact_text_assets_and_curso
             return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
         host = orchestrator(model, registry=registry)
-        settled = await drive(
-            session, session_id, host, host.prepare_run("read and view", registry=registry)
-        )
+        settled = await drive(session, session_id, host, host.prepare_run("read and view"))
         first = await registry.read(resource_id, max_window_tokens=700)
         assert first.next_cursor
         continuation = await registry.read(
@@ -798,13 +800,11 @@ async def test_unified_docx_host_settlement_restores_exact_text_assets_and_curso
     async def forbidden(*args, **kwargs):
         raise AssertionError("settled conversion cannot reparse or reselect")
 
-    monkeypatch.setattr("dlightrag.engine.answer.resources.registry.convert_resource", forbidden)
-    executor = object.__new__(AnswerExecutor)
-    executor._store, executor._blob_store = store, PGRunBlobStore(pool=pool)
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
     async with ResourceRegistry(resource_secret=b"docx", cursor_secret=b"docx-cursor") as restored:
         assert restored.register(source) == resource_id
-        returned = await executor._restore_registry_fetches(
-            restored, owner_id=OWNER, run_id=session.run_id
+        returned = await restore_registry_fetches(
+            store, PGRunBlobStore(pool=pool), restored, owner_id=OWNER, run_id=session.run_id
         )
         assert (await restored.read(resource_id, max_window_tokens=700)) == first
         assert (
@@ -836,8 +836,8 @@ async def test_view_of_a_workspace_image_settles_every_copy_under_the_name_the_m
 
     from PIL import Image
 
-    from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
-    from dlightrag.engine.answer.agentspace import RunAgentspace
+    from dlightrag.engine.agent.run.agentspace import RunAgentspace
+    from tests.support.host_sandbox import HostEnvironment
 
     store, pool = pg
     session, session_id = await new_run(store)
@@ -864,7 +864,7 @@ async def test_view_of_a_workspace_image_settles_every_copy_under_the_name_the_m
             epoch=1,
             workspace=tmp_path,
             spill_dir=tmp_path / "spill",
-            environment=LocalExecutionEnvironment(tmp_path),
+            environment=HostEnvironment(tmp_path),
         )
     )
     snapshot = await drive(session, session_id, host, host.prepare_run("view the chart"))

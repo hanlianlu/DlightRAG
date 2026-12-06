@@ -10,13 +10,12 @@ from pydantic import BaseModel
 
 from dlightrag.application.connections.models import CatalogueTool
 from dlightrag.application.connections.service import Connections
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
-)
+from dlightrag.engine.agent.run.bindings import is_connection_tool
+from dlightrag.engine.agent.run.continuation_handles import SESSION_NOTE_DIRECTORY
+from dlightrag.engine.agent.run.resources.models import PUBLISHED_ARTIFACT_HANDLE_PREFIX
 from dlightrag.engine.agent.session.ids import IntentId
 from dlightrag.engine.agent.session.plan import AgentRunPlan, AgentToolPlan
-from dlightrag.engine.agent.skills import SkillsBundleFactory
+from dlightrag.engine.agent.skills import SkillsBundleFactory, skill_declarations
 from dlightrag.engine.agent.tools.contracts import (
     AgentTool,
     ToolDeclaration,
@@ -24,22 +23,9 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolRuntime,
 )
 from dlightrag.engine.agent.tools.files import ls_declaration, materialize_declaration
-from dlightrag.engine.answer.continuation_handles import SESSION_NOTE_DIRECTORY
-from dlightrag.engine.answer.evidence import EvidenceLedger
-from dlightrag.engine.answer.execution.connection_binding import is_connection_tool
-from dlightrag.engine.answer.resources.models import PUBLISHED_ARTIFACT_HANDLE_PREFIX
-from dlightrag.engine.answer.tools.composition import (
-    compose_research_tools,
-    research_tool_declarations,
-)
-from dlightrag.engine.answer.tools.memory import MemoryHost
-from dlightrag.engine.answer.tools.subagents import (
-    SubagentHost,
-    child_guidance_declarations,
-    subagent_declarations,
-)
 from dlightrag.engine.credential_cipher import CredentialCipher
-from tests.support.agent_browser import StubMailbox, inert_browser_host
+from tests.support.modules import bound, declared
+from tests.support.tool_shapes import ToolShape
 
 
 class Arguments(BaseModel):
@@ -90,14 +76,8 @@ async def test_binding_preserves_the_plan_and_adds_real_execution() -> None:
     ],
 )
 @pytest.mark.parametrize(
-    ("agent_browser", "agent_may_register", "agent_mailbox"),
-    [
-        (False, False, False),
-        (True, False, False),
-        (True, True, False),
-        (True, False, True),
-        (True, True, True),
-    ],
+    "browser",
+    [None, "plain", "register", "mailbox", "both"],
 )
 def test_research_acceptance_and_execution_use_identical_declarations(
     tmp_path: Path,
@@ -107,86 +87,49 @@ def test_research_acceptance_and_execution_use_identical_declarations(
     skills: bool,
     child: bool,
     narrow: tuple[str, ...] | None,
-    agent_browser: bool,
-    agent_may_register: bool,
-    agent_mailbox: bool,
+    browser: Any,
 ) -> None:
-    factory = SkillsBundleFactory(global_root=tmp_path / "global", owner_root=tmp_path / "owners")
-    model_guidance = "Configured model roles."
-    connection = ToolDeclaration("mcp_test", "Remote tool.", Arguments)
-    declared = research_tool_declarations(
-        web_search=web,
-        resource_read=True,
-        agent_browser=agent_browser,
-        agent_may_register=agent_may_register,
-        agent_mailbox=agent_mailbox,
-        resource_view=True,
+    shape = ToolShape(
+        web=web,
+        browser=browser,
+        connections=True,
         environment=paths,
-        artifact_publication=paths,
         memory=memory,
-        skills=factory.declarations(child=child) if skills else (),
-        subagents=(
-            child_guidance_declarations()
-            if child
-            else subagent_declarations(model_guidance=model_guidance)
-        ),
-        injected=[connection],
+        skills="publish" if skills else "none",
         child=child,
-        tool_names=narrow,
+        narrow=narrow,
     )
-    bound = compose_research_tools(
-        evidence=EvidenceLedger(),
-        trace={},
-        retrieve_knowledge_base=AsyncMock(),
-        search_web=AsyncMock() if web else None,
-        register_web_source=None,
-        resource_reader=AsyncMock(),
-        browser=inert_browser_host(
-            may_register=agent_may_register, mailbox=StubMailbox() if agent_mailbox else None
-        )
-        if agent_browser
-        else None,
-        resource_viewer=AsyncMock(),
-        admitted_bytes_reader=AsyncMock(),
-        environment=LocalExecutionEnvironment(tmp_path) if paths else None,
-        artifacts_root=tmp_path / "artifacts" if paths else None,
-        subagent_host=SubagentHost(model_guidance=model_guidance),
-        memory_host=MemoryHost() if memory else None,
-        skill_tools=factory("real-owner").tools(child=child) if skills else [],
-        injected_tools=[connection.bind(AsyncMock())],
-        child=child,
-        tool_names=narrow,
-        search_toolchain=SearchToolchain(),
-    )
-    assert [AgentToolPlan.from_tool(tool) for tool in bound] == [
-        AgentToolPlan.from_tool(tool) for tool in declared
+    accepted = declared(shape, tmp_path)
+    restored = bound(shape, tmp_path)
+    assert [AgentToolPlan.from_tool(tool) for tool in restored] == [
+        AgentToolPlan.from_tool(tool) for tool in accepted
     ]
-    assert all(type(tool) is ToolDeclaration for tool in declared)
-    assert all(isinstance(tool, AgentTool) for tool in bound)
+    assert all(type(tool) is ToolDeclaration for tool in accepted)
+    assert all(isinstance(tool, AgentTool) for tool in restored)
     if child:
-        assert "attach_artifact" not in {tool.name for tool in declared}
-        assert "memory_remember" not in {tool.name for tool in declared}
-        assert "memory_undo" not in {tool.name for tool in declared}
-        assert "ask_parent" in {tool.name for tool in declared}
+        assert "attach_artifact" not in {tool.name for tool in accepted}
+        assert "memory_remember" not in {tool.name for tool in accepted}
+        assert "memory_undo" not in {tool.name for tool in accepted}
+        assert "ask_parent" in {tool.name for tool in accepted}
     # Copying a Resource into the workspace needs one, and every Session may ask for it.
-    assert ("materialize" in {tool.name for tool in declared}) == (paths and narrow is None)
+    assert ("materialize" in {tool.name for tool in accepted}) == (paths and narrow is None)
     # The browser is offered to every Session of a Run that has one, and to no other, and
     # it can send workspace files to a page only where there is a workspace.
-    browsers = [tool for tool in declared if tool.name == "browser"]
-    assert bool(browsers) == (agent_browser and (narrow is None))
-    for browser in browsers:
-        actions = browser.definition.parameters["properties"]["action"]["enum"]
+    browsers = [tool for tool in accepted if tool.name == "browser"]
+    assert bool(browsers) == (browser is not None and (narrow is None))
+    for tool in browsers:
+        actions = tool.definition.parameters["properties"]["action"]["enum"]
         assert ("upload" in actions) == paths
         # login is every browser's, since a Run with one has Agent Accounts, register is offered
         # where the Run may register, and inbox where it has an Agent Mailbox.
-        assert ("register" in actions, "login" in actions) == (agent_may_register, True)
-        assert ("inbox" in actions) == agent_mailbox
+        assert ("register" in actions, "login" in actions) == (shape.may_register, True)
+        assert ("inbox" in actions) == shape.mailbox
 
 
-def test_the_agent_browser_is_part_of_the_plan_a_run_is_pinned_to() -> None:
+def test_the_agent_browser_is_part_of_the_plan_a_run_is_pinned_to(tmp_path: Path) -> None:
     """Acceptance pins the tools, so a Run accepted with a browser executes with one."""
-    plain = research_tool_declarations(resource_read=True)
-    browsing = research_tool_declarations(resource_read=True, agent_browser=True)
+    plain = declared(ToolShape(), tmp_path)
+    browsing = declared(ToolShape(browser="plain"), tmp_path)
     plans = [
         AgentRunPlan.from_tools(tools, model_role="query", context_policy_revision="test-policy")
         for tools in (plain, browsing)
@@ -204,24 +147,15 @@ def test_the_agent_browser_is_part_of_the_plan_a_run_is_pinned_to() -> None:
 @pytest.mark.parametrize("child", [False, True])
 def test_no_built_in_tool_is_named_like_a_connection_tool(tmp_path: Path, child: bool) -> None:
     """The Connection prefix is Connections' alone, so their tools never meet a built-in name."""
-    factory = SkillsBundleFactory(global_root=tmp_path / "global", owner_root=tmp_path / "owners")
-    declared = research_tool_declarations(
-        web_search=True,
-        resource_read=True,
-        agent_browser=True,
-        resource_view=True,
+    shape = ToolShape(
+        web=True,
+        browser="plain",
         environment=True,
-        artifact_publication=True,
         memory=True,
-        skills=factory.declarations(child=child),
-        subagents=(
-            child_guidance_declarations()
-            if child
-            else subagent_declarations(model_guidance="Configured model roles.")
-        ),
+        skills="publish",
         child=child,
     )
-    assert [tool.name for tool in declared if is_connection_tool(tool.name)] == []
+    assert [tool.name for tool in declared(shape, tmp_path) if is_connection_tool(tool.name)] == []
 
 
 def test_only_tools_that_change_nothing_outside_their_run_are_read_only(tmp_path: Path) -> None:
@@ -230,21 +164,17 @@ def test_only_tools_that_change_nothing_outside_their_run_are_read_only(tmp_path
     A Connection tool stays sequential whatever its server claims: its effects are
     the remote account's, and nothing here can know them.
     """
-    factory = SkillsBundleFactory(global_root=tmp_path / "global", owner_root=tmp_path / "owners")
-    declared = research_tool_declarations(
-        web_search=True,
-        resource_read=True,
-        agent_browser=True,
-        resource_view=True,
+    shape = ToolShape(
+        web=True,
+        browser="plain",
+        connections=True,
         environment=True,
-        artifact_publication=True,
-        subagents=subagent_declarations(model_guidance="Configured model roles."),
         memory=True,
-        skills=factory.declarations(child=False),
-        injected=[ToolDeclaration("mcp__test__lookup", "Remote tool.", Arguments)],
+        skills="publish",
     )
+    tools = declared(shape, tmp_path)
 
-    assert {tool.name for tool in declared if tool.read_only} == {
+    assert {tool.name for tool in tools if tool.read_only} == {
         "search_knowledge_base",
         "search_web",
         "read",
@@ -266,27 +196,22 @@ def test_only_tools_that_change_nothing_outside_their_run_are_read_only(tmp_path
         "memory_undo",
         # Recall stays sequential though it only reads (ADR 0029).
         "memory_lookup",
-        "mcp__test__lookup",
-    } <= {tool.name for tool in declared if not tool.read_only}
+        "mcp__notion__search",
+    } <= {tool.name for tool in tools if not tool.read_only}
 
 
-def test_workspace_tools_state_what_a_run_workspace_holds() -> None:
+def test_workspace_tools_state_what_a_run_workspace_holds(tmp_path: Path) -> None:
     """All 24 `ls`, `find`, and `grep` calls of 34 live Research Runs met an empty
     workspace, some hunting knowledge-base documents as files, and follow-ups looked
     for an earlier Artifact at its old path. The shell and the listing tool say what it
     holds, once each, since the model reads every description; the tools themselves stay
     product-neutral."""
-    declared = {
-        tool.name: tool
-        for tool in research_tool_declarations(
-            resource_read=True, environment=True, artifact_publication=True
-        )
-    }
+    tools = {tool.name: tool for tool in declared(ToolShape(environment=True), tmp_path)}
 
     for name in ("find", "grep"):
-        assert "Session's workspace" not in declared[name].description
+        assert "Session's workspace" not in tools[name].description
     for name in ("bash", "ls"):
-        description = declared[name].description
+        description = tools[name].description
         assert "Each Run's workspace is the Session's workspace" in description
         assert "the files earlier Runs of this conversation left are already there" in description
         assert f"`{SESSION_NOTE_DIRECTORY}/` is its memory" in description
@@ -297,35 +222,31 @@ def test_workspace_tools_state_what_a_run_workspace_holds() -> None:
     assert SESSION_NOTE_DIRECTORY not in ls_declaration().description
 
 
-def test_materialize_states_what_copies_and_that_the_copy_is_not_the_source() -> None:
+def test_materialize_states_what_copies_and_that_the_copy_is_not_the_source(
+    tmp_path: Path,
+) -> None:
     """The model reads what a Run's Resources can become in the workspace on the tool that
     copies them, once; the tool itself stays product-neutral."""
-    declared = {
-        tool.name: tool for tool in research_tool_declarations(resource_read=True, environment=True)
-    }
+    tools = {tool.name: tool for tool in declared(ToolShape(environment=True), tmp_path)}
 
-    description = declared["materialize"].description
+    description = tools["materialize"].description
     assert "Agent Browser downloads and captures" in description
     assert "an earlier turn's Resources and Artifacts all copy" in description
     assert "cite what read_resource returns from it, never the copy" in description
     assert "Agent Browser" not in materialize_declaration().description
 
 
-def test_a_workspace_with_no_resource_reading_has_nothing_to_copy() -> None:
+def test_a_workspace_with_no_resource_reading_has_nothing_to_copy(tmp_path: Path) -> None:
     """A copy takes the bytes of a Resource, and a Run that cannot read Resources holds none."""
-    declared = {tool.name for tool in research_tool_declarations(environment=True)}
+    shape = ToolShape(resources=False, subagents=False, environment=True)
+    names = {tool.name for tool in declared(shape, tmp_path)}
 
-    assert {"read", "bash", "write"} <= declared
-    assert "materialize" not in declared
+    assert {"read", "bash", "write"} <= names
+    assert "materialize" not in names
 
 
-def test_read_resource_states_what_a_url_and_an_earlier_artifact_return() -> None:
-    publishing = {
-        tool.name: tool
-        for tool in research_tool_declarations(
-            resource_read=True, environment=True, artifact_publication=True
-        )
-    }
+def test_read_resource_states_what_a_url_and_an_earlier_artifact_return(tmp_path: Path) -> None:
+    publishing = {tool.name: tool for tool in declared(ToolShape(environment=True), tmp_path)}
     read = publishing["read_resource"].description
 
     assert "registers the page as a Resource" in read
@@ -337,9 +258,7 @@ def test_read_resource_states_what_a_url_and_an_earlier_artifact_return() -> Non
         f"`{PUBLISHED_ARTIFACT_HANDLE_PREFIX}…` id in its `artifact:` link." in read
     )
     # A Run that cannot publish has no earlier Artifact to reopen.
-    without_publication = {
-        tool.name: tool for tool in research_tool_declarations(resource_read=True)
-    }
+    without_publication = {tool.name: tool for tool in declared(ToolShape(), tmp_path)}
     assert "reopened by its resource_id" not in without_publication["read_resource"].description
 
 
@@ -351,7 +270,8 @@ def test_skill_declarations_need_no_owner_or_catalogue(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(SkillCatalog, "discover", forbid_discovery)
     factory = SkillsBundleFactory(global_root=tmp_path / "global", owner_root=tmp_path / "owners")
-    assert [tool.name for tool in factory.declarations(child=False)] == [
+    load, publish = factory.offers()
+    assert [tool.name for tool in skill_declarations(load=load, publish=publish, child=False)] == [
         "load_skill",
         "materialize_skill",
         "publish_skill",
@@ -359,12 +279,14 @@ def test_skill_declarations_need_no_owner_or_catalogue(tmp_path: Path, monkeypat
         "set_skill_enabled",
     ]
     # A kit write is the Run's construction work, not a Child's: it gets the read only.
-    assert [tool.name for tool in factory.declarations(child=True)] == ["load_skill"]
+    assert [tool.name for tool in skill_declarations(load=load, publish=publish, child=True)] == [
+        "load_skill"
+    ]
     assert list(tmp_path.iterdir()) == []
 
 
 async def test_connection_acceptance_returns_only_the_stored_declaration() -> None:
-    from dlightrag.engine.answer.execution.connection_binding import RunConnectionBinding
+    from dlightrag.engine.agent.run.bindings import RunConnectionBinding
 
     schema = {
         "type": "object",
@@ -401,7 +323,9 @@ async def test_connection_acceptance_returns_only_the_stored_declaration() -> No
     assert mcp.mock_calls == []
 
 
-def test_a_child_narrowed_to_read_keeps_what_read_could_do_before_the_split() -> None:
+def test_a_child_narrowed_to_read_keeps_what_read_could_do_before_the_split(
+    tmp_path: Path,
+) -> None:
     """ADR 0100: a list naming ``read`` keeps ``read_resource`` too, never more and never less.
 
     Before the split ``read`` also read Resources, including the spill any Tool's long output
@@ -409,16 +333,14 @@ def test_a_child_narrowed_to_read_keeps_what_read_could_do_before_the_split() ->
     """
     kept = {
         tool.name
-        for tool in research_tool_declarations(
-            resource_read=True, environment=True, child=True, tool_names=("bash", "read")
+        for tool in declared(
+            ToolShape(environment=True, child=True, narrow=("bash", "read")), tmp_path
         )
     }
     assert {"bash", "read", "read_resource"} <= kept
 
     without_read = {
         tool.name
-        for tool in research_tool_declarations(
-            resource_read=True, environment=True, child=True, tool_names=("bash",)
-        )
+        for tool in declared(ToolShape(environment=True, child=True, narrow=("bash",)), tmp_path)
     }
     assert "read_resource" not in without_read

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 
-from dlightrag.application.answer_runs.timeline import (
+from dlightrag.application.answer.views.timeline import (
     TIMELINE_KINDS,
     RunTimelinePosition,
     RunTimelineStep,

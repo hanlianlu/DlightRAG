@@ -179,6 +179,7 @@ export class DlConversationList extends LightElement {
   #renderRenameInput(conversation: ConversationSummary): TemplateResult {
     return html`
       <input
+        class="dl-input"
         type="text"
         aria-label=${msg('Conversation title', {id: 'conversationList.conversationTitle'})}
         maxlength="120"

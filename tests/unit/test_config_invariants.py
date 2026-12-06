@@ -17,8 +17,6 @@ from dlightrag.application.config.sections import (
     AccessControlConfig,
     AccessControlRuleConfig,
     AccessSectionSettings,
-    AgentBrowserConfig,
-    AgentExecutionConfig,
     AgentMailboxConfig,
     AnswerConfig,
     AnswerSectionSettings,
@@ -31,9 +29,8 @@ from dlightrag.application.config.sections import (
     ObservabilitySettings,
     PostgresSettings,
     StorageSettings,
-    WebSourceProviderConfig,
-    WebSourcesConfig,
 )
+from dlightrag.engine.ai.bindings import WebAccount
 from dlightrag.engine.ai.settings import (
     EmbeddingSettings,
     ModelSettings,
@@ -41,7 +38,6 @@ from dlightrag.engine.ai.settings import (
     RerankSettings,
 )
 from dlightrag.engine.ai.telemetry import is_secret_key
-from dlightrag.engine.answer.model_runtime import WebSourceRuntimeSettings
 from dlightrag.engine.rag.workspace.settings import (
     RERANK_DEADLINE_SECONDS,
     BM25ProfileSettings,
@@ -94,6 +90,7 @@ def test_model_provider_is_case_folded() -> None:
         {"provider": "anthropic", "model": "x", "api_family": "response"},
         {"model": "x", "api_family": "responses"},
         {"provider": "invalid", "model": "x"},
+        {"provider": "gemini", "model": "x", "request_headers": {"X-Gateway": "g"}},
     ],
 )
 def test_invalid_model_settings_are_rejected(values: dict[str, Any]) -> None:
@@ -101,25 +98,11 @@ def test_invalid_model_settings_are_rejected(values: dict[str, Any]) -> None:
         ModelSettings(**values)  # type: ignore[arg-type]
 
 
-def test_startup_catalogue_requires_complete_profile_facts() -> None:
-    with pytest.raises(ValidationError, match="max_input_tokens"):
-        ModelsSettings.model_validate(
-            {
-                "catalogue": [
-                    {
-                        "provider": "openai",
-                        "model": "new-model",
-                        "base_url": None,
-                        "profile": {
-                            "context_window_tokens": 100_000,
-                            "max_output_tokens": 10_000,
-                            "supports_images": False,
-                            "reasoning": None,
-                        },
-                    }
-                ]
-            }
-        )
+def test_request_headers_are_credentials_and_render_nowhere() -> None:
+    settings = ModelSettings(model="x", request_headers={"X-Gateway": "gateway-secret"})
+
+    assert "gateway-secret" not in repr(settings)
+    assert dict(settings.request_headers) == {"X-Gateway": "gateway-secret"}
 
 
 @pytest.mark.parametrize("values", [{"dim": 0}, {"max_token_size": 0}, {"batch_size": 0}])
@@ -150,16 +133,11 @@ def test_embedding_wire_protocols_are_accepted(provider: str) -> None:
         {"max_concurrency": 0},
         {"batch_size": 0},
         {"score_threshold": -0.1},
-        {"temperature": -0.1},
     ],
 )
 def test_invalid_rerank_bounds_are_rejected(values: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         RerankSettings(**values)
-
-
-def test_rerank_provider_is_case_folded() -> None:
-    assert RerankSettings(provider=cast(Any, " OpenAI ")).provider == "openai"
 
 
 @pytest.mark.parametrize(
@@ -349,17 +327,17 @@ def test_explicit_env_file_and_error_redaction(
     monkeypatch.chdir(tmp_path)
     env_file = tmp_path / ".env"
     env_file.write_text(
-        "DLIGHTRAG_MODELS__CHAT__DEFAULT__API_KEY=super-secret-value\n",
+        "DLIGHTRAG_STORAGE__POSTGRES__PASSWORD=super-secret-value\n",
         encoding="utf-8",
     )
     config = load_config(env_file)
-    assert config.models.chat.default.api_key == "super-secret-value"
+    assert config.storage.postgres.password == "super-secret-value"
     assert "super-secret-value" not in repr(config)
 
     bad = tmp_path / "bad.env"
     bad.write_text(
-        "DLIGHTRAG_MODELS__CHAT__DEFAULT__API_KEY=never-echo-me\n"
-        "DLIGHTRAG_MODELS__CHAT__DEFAULT__TIMEOUT=0\n",
+        "DLIGHTRAG_STORAGE__POSTGRES__PASSWORD=never-echo-me\n"
+        "DLIGHTRAG_STORAGE__POSTGRES__PORT=0\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError) as caught:
@@ -367,194 +345,10 @@ def test_explicit_env_file_and_error_redaction(
     assert "never-echo-me" not in str(caught.value)
 
 
-def test_incomplete_secret_only_role_error_never_echoes_key(
-    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    env_file = tmp_path / ".env"
-    env_file.write_text(
-        "DLIGHTRAG_MODELS__CHAT__ROLES__EXTRACT__API_KEY=never-echo-role-secret\n",
-        encoding="utf-8",
-    )
-
-    with pytest.raises(ValueError, match="models.chat.roles.extract.model") as caught:
-        load_config(env_file)
-    assert "never-echo-role-secret" not in str(caught.value)
-
-
-def test_web_source_orders_derive_from_available_credentials() -> None:
-    config = WebSourcesConfig(
-        exa=WebSourceProviderConfig(api_keys=("exa-key",)),
-        tavily=WebSourceProviderConfig(api_keys=("tavily-key",)),
-    )
-
-    assert config.search_order() == ("exa", "tavily")
-    assert config.extract_order() == ("exa", "tavily")
-
-
-def test_web_source_orders_put_deepseek_last_whatever_order_the_keys_were_given_in() -> None:
-    config = WebSourcesConfig(
-        deepseek=WebSourceProviderConfig(api_keys=("deepseek-key",)),
-        tavily=WebSourceProviderConfig(api_keys=("tavily-key",)),
-        exa=WebSourceProviderConfig(api_keys=("exa-key",)),
-    )
-
-    assert config.configured_providers() == ("exa", "tavily", "deepseek")
-    assert config.search_order() == ("exa", "tavily", "deepseek")
-    assert config.extract_order() == ("exa", "tavily", "deepseek")
-    assert WebSourcesConfig(
-        deepseek=WebSourceProviderConfig(api_keys=("deepseek-key",))
-    ).search_order() == ("deepseek",)
-
-
-def test_web_source_orders_may_name_deepseek_anywhere_and_the_browser_beside_it() -> None:
-    config = WebSourcesConfig(
-        exa=WebSourceProviderConfig(api_keys=("exa-key",)),
-        deepseek=WebSourceProviderConfig(api_keys=("deepseek-key",)),
-        search_providers=("deepseek", "exa"),
-        extract_providers=("deepseek", "browser", "exa"),
-    )
-
-    assert config.search_order() == ("deepseek", "exa")
-    assert config.extract_order() == ("deepseek", "browser", "exa")
-
-
-@pytest.mark.parametrize("field", ["search_providers", "extract_providers"])
-def test_web_source_order_naming_deepseek_without_its_key_is_refused(field: str) -> None:
-    with pytest.raises(ValidationError, match="lack API keys: deepseek"):
-        WebSourcesConfig(
-            exa=WebSourceProviderConfig(api_keys=("exa-key",)),
-            **{field: ("exa", "deepseek")},  # pyright: ignore[reportArgumentType]
-        )
-
-
-def test_the_extract_chain_puts_a_configured_browser_after_deepseek() -> None:
-    web_sources = WebSourcesConfig(
-        exa=WebSourceProviderConfig(api_keys=("exa-key",)),
-        tavily=WebSourceProviderConfig(api_keys=("tavily-key",)),
-        deepseek=WebSourceProviderConfig(api_keys=("deepseek-key",)),
-    )
-    browser = AgentBrowserConfig(
-        endpoints=("ws://agent-browser-1:3000/",),
-        egress_proxy="http://agent-browser-egress:3128",
-    )
-
-    with_browser = AnswerSectionSettings(
-        web_sources=web_sources, agent=AgentExecutionConfig(browser=browser)
-    )
-    without_browser = AnswerSectionSettings(web_sources=web_sources)
-
-    assert with_browser.extract_chain() == ("exa", "tavily", "deepseek", "browser")
-    assert without_browser.extract_chain() == ("exa", "tavily", "deepseek")
-
-
-def test_the_deepseek_web_key_comes_from_its_environment_variable(
-    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    env_file = tmp_path / ".env"
-    env_file.write_text(
-        "DLIGHTRAG_ANSWER__WEB_SOURCES__DEEPSEEK__API_KEYS=deepseek-key\n", encoding="utf-8"
-    )
-
-    config = load_config(env_file)
-
-    assert config.answer.web_sources.deepseek.api_keys == ("deepseek-key",)
-    assert config.answer.web_sources.search_order() == ("deepseek",)
-    assert "deepseek-key" not in repr(config)
-
-
-def test_web_source_orders_are_independent_and_empty_disables_operation() -> None:
-    config = WebSourcesConfig(
-        exa=WebSourceProviderConfig(api_keys=("exa-key",)),
-        tavily=WebSourceProviderConfig(api_keys=("tavily-key",)),
-        search_providers=("tavily", "exa"),
-        extract_providers=(),
-    )
-
-    assert config.search_order() == ("tavily", "exa")
-    assert config.extract_order() == ()
-
-
-def test_web_source_order_rejects_provider_without_credential() -> None:
-    with pytest.raises(ValidationError, match="lack API keys"):
-        WebSourcesConfig(search_providers=("tavily",))
-
-
-def test_web_source_order_rejects_duplicate_provider() -> None:
-    with pytest.raises(ValidationError, match="contain duplicates"):
-        WebSourcesConfig(
-            exa=WebSourceProviderConfig(api_keys=("exa-key",)),
-            search_providers=("exa", "exa"),
-        )
-
-
-def test_a_providers_keys_are_one_rotation_pool() -> None:
-    config = WebSourcesConfig(
-        exa=WebSourceProviderConfig(api_keys=("exa-two", "exa-one", "exa-two")),
-        tavily=WebSourceProviderConfig(api_keys=("tavily-one",)),
-    )
-
-    assert config.exa.api_keys == ("exa-two", "exa-one"), "duplicates collapse, order holds"
-    assert config.tavily.api_keys == ("tavily-one",)
-    assert config.search_order() == ("exa", "tavily")
-    assert config.extract_order() == ("exa", "tavily")
-
-
-def test_blank_key_entries_are_unset_and_trimmed() -> None:
-    assert WebSourceProviderConfig(api_keys=("  ", "\n")).api_keys == ()
-    assert WebSourceProviderConfig(api_keys="").api_keys == ()  # pyright: ignore[reportArgumentType]
-    assert WebSourceProviderConfig(api_keys=None).api_keys == ()  # pyright: ignore[reportArgumentType]
-    assert WebSourceProviderConfig(
-        api_keys=" exa-one , exa-two ,exa-one"  # pyright: ignore[reportArgumentType]
-    ).api_keys == (
-        "exa-one",
-        "exa-two",
-    )
-
-
-def test_the_removed_single_key_setting_is_refused() -> None:
-    """The plural setting is the only credential field; the old one fails loudly."""
-    with pytest.raises(ValidationError, match="api_key"):
-        WebSourceProviderConfig(api_key="exa-key")  # pyright: ignore[reportCallIssue,reportArgumentType]
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        pytest.param('["unterminated', id="json-array-is-refused"),
-        pytest.param(1, id="not-a-list"),
-        pytest.param(("key", 1), id="non-string-entry"),
-    ],
-)
-def test_the_key_setting_refuses_a_shape_it_cannot_read(value: object) -> None:
-    with pytest.raises(ValidationError):
-        WebSourceProviderConfig(api_keys=value)  # pyright: ignore[reportArgumentType]
-
-
-def test_the_web_key_pool_comes_from_the_environment_as_a_run(
-    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    env_file = tmp_path / ".env"
-    env_file.write_text(
-        "DLIGHTRAG_ANSWER__WEB_SOURCES__EXA__API_KEYS=exa-one,exa-two, exa-three\n"
-        "DLIGHTRAG_ANSWER__WEB_SOURCES__TAVILY__API_KEYS=tavily-one,tavily-two\n",
-        encoding="utf-8",
-    )
-
-    config = load_config(env_file)
-
-    assert config.answer.web_sources.exa.api_keys == ("exa-one", "exa-two", "exa-three")
-    assert config.answer.web_sources.tavily.api_keys == ("tavily-one", "tavily-two")
-    assert config.answer.web_sources.search_order() == ("exa", "tavily")
-    assert "exa-two" not in repr(config) and "tavily-one" not in repr(config)
-
-
 def test_config_composes_canonical_models_without_snapshot_copy() -> None:
     from dlightrag.application.settings.projections import rag_settings
 
-    models = ModelsSettings(embedding=EmbeddingSettings(startup_probe=False))
+    models = ModelsSettings(max_concurrency=4)
     answer = AnswerSectionSettings()
     config = DlightragConfig(models=models, answer=answer)
     runtime = rag_settings(config)
@@ -585,7 +379,7 @@ def test_every_secret_named_setting_is_hidden_from_repr() -> None:
     ]
     exposed += [
         f"{projection.__name__}.{item.name}"
-        for projection in (AuthenticationSettings, WebSourceRuntimeSettings)
+        for projection in (AuthenticationSettings, WebAccount)
         for item in dataclasses.fields(projection)
         if _secret_named(item.name) and item.repr
     ]
@@ -616,10 +410,6 @@ def test_nested_secret_settings_never_render_in_repr() -> None:
         ),
         AccessSectionSettings(api_token=_SECRET, jwt_verification_key=_SECRET),
         ObservabilitySettings(otlp_headers={"authorization": _SECRET}, browser_api_key=_SECRET),
-        WebSourceProviderConfig(api_keys=(_SECRET,)),
-        WebSourceProviderConfig(api_keys=(_SECRET,)),
-        WebSourcesConfig(exa=WebSourceProviderConfig(api_keys=(_SECRET,))),
-        WebSourcesConfig(tavily=WebSourceProviderConfig(api_keys=(_SECRET,))),
         AgentMailboxConfig(
             bucket="agent-mail",
             alias_domain="mail.example",
@@ -628,12 +418,7 @@ def test_nested_secret_settings_never_render_in_repr() -> None:
         ),
         MinerUSidecarSettings(api_token=_SECRET),
         SourceSettings(blob_connection_string=_SECRET),
-        WebSourceRuntimeSettings(
-            exa_api_keys=(_SECRET,),
-            tavily_api_keys=(_SECRET,),
-            deepseek_api_keys=(_SECRET,),
-        ),
-        WebSourcesConfig(deepseek=WebSourceProviderConfig(api_keys=(_SECRET,))),
+        WebAccount("connection", "tag", (_SECRET,)),
         AuthenticationSettings(api_token=_SECRET, jwt_verification_key=_SECRET),
     ]
     for item in rendered:
@@ -643,22 +428,23 @@ def test_nested_secret_settings_never_render_in_repr() -> None:
 
 def test_root_config_renders_no_part_of_a_secret() -> None:
     """str() and f-strings go through pydantic field reprs unless the root routes them."""
-    # Gateway credentials need not match any secret name pattern.
-    headers = {
-        "extra_headers": {"Helicone-Auth": _SECRET, "Cookie": _SECRET},
-        "authorization": {"bearer": _SECRET},
-    }
     config = DlightragConfig(
         storage=StorageSettings(postgres=PostgresSettings(password=_SECRET)),
-        models=ModelsSettings(
-            chat={"default": {"model": "m", "model_kwargs": headers}},  # pyright: ignore[reportArgumentType]
-        ),
     )
 
     for text in (repr(config), str(config), f"{config}", config.model_dump_json()):
         assert _SECRET[:4] not in text
         assert _SECRET[-4:] not in text
-    assert _SECRET not in repr(config.models.chat.default)
+
+
+def test_gateway_credentials_in_provider_options_render_nowhere() -> None:
+    # Gateway credentials need not match any secret name pattern.
+    headers = {
+        "extra_headers": {"Helicone-Auth": _SECRET, "Cookie": _SECRET},
+        "authorization": {"bearer": _SECRET},
+    }
+
+    assert _SECRET not in repr(ModelSettings(model="m", model_kwargs=headers))
 
 
 def test_dotenv_may_carry_client_and_test_names(
@@ -688,8 +474,4 @@ def test_client_and_test_names_are_not_settings_elsewhere() -> None:
 def test_nested_settings_hide_rejected_input_in_errors() -> None:
     with pytest.raises(ValidationError) as caught:
         PostgresSettings.model_validate({"passwrod": _SECRET})
-    assert _SECRET not in str(caught.value)
-
-    with pytest.raises(ValidationError) as caught:
-        WebSourceProviderConfig.model_validate({"api_key": _SECRET, "unexpected": _SECRET})
     assert _SECRET not in str(caught.value)

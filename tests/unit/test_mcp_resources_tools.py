@@ -6,13 +6,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from dlightrag.engine.agent.session.plan import AgentToolPlan
-from dlightrag.engine.agent.tools.contracts import (
-    AgentTool,
-    ToolResult,
-    ToolRuntime,
-)
-from dlightrag.engine.answer.tools.mcp_resources import (
+from dlightrag.agent_modules.connections.tools import (
     MCP_LIST_RESOURCE_TEMPLATES,
     MCP_LIST_RESOURCES,
     MCP_READ_RESOURCE,
@@ -21,6 +15,12 @@ from dlightrag.engine.answer.tools.mcp_resources import (
     ReadResourceInput,
     mcp_resource_declarations,
     mcp_resource_tools,
+)
+from dlightrag.engine.agent.session.plan import AgentToolPlan
+from dlightrag.engine.agent.tools.contracts import (
+    AgentTool,
+    ToolResult,
+    ToolRuntime,
 )
 from tests.support.tool_helpers import tool_runtime
 

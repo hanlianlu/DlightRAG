@@ -4,7 +4,7 @@
 Configuration is read when a process starts. A Runtime Policy is read when a request needs it,
 from PostgreSQL, so a change holds on the next request of every process, with no restart and no
 rebuild. One document is kept per policy and replaced whole, and the application knows each
-policy by its key: the shape its document must have, and the value that holds until one is
+policy by its key: the shape its document must have, and the document that holds until one is
 written.
 """
 
@@ -14,16 +14,18 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Annotated, Any, Protocol, cast
 
-from pydantic import Field, StrictBool, ValidationError
+from pydantic import BaseModel, Field, StrictBool, ValidationError
 
 from dlightrag.application.access.control import AccessSubject
+from dlightrag.application.answer.client_contracts import AnswerEffort
 from dlightrag.application.errors import (
     ApplicationInputError,
     ApplicationNotFoundError,
     ApplicationUnavailableError,
 )
+from dlightrag.application.notices import settings as notices_settings
 from dlightrag.application.policies.targeted import Targeted, resolve
-from dlightrag.engine.answer.client_contracts import AnswerEffort
+from dlightrag.engine.agent.environment.sandbox import EgressProfile
 
 #: Whether a reader is offered the thumbs under an answered message.
 ANSWER_FEEDBACK = "answer_feedback"
@@ -35,30 +37,47 @@ AGENT_EFFORT_CEILING = "agent_effort_ceiling"
 #: How many Answers one owner may have queued or running at once; no value is no limit.
 ACTIVE_ANSWER_RUNS = "active_answer_runs"
 
+#: How far the processes of an Answer's Agent may reach out: ``open`` allows the public network,
+#: ``allowlist`` only the operator's domains. Both always deny the non-public ranges (ADR 0122).
+SANDBOX_EGRESS = "sandbox_egress"
+
 #: A limit is a whole number of Answers, one or more. A JSON ``true`` or ``2.0`` is no count.
 type ActiveRunLimit = Annotated[int, Field(strict=True, ge=1)] | None
 
 
 @dataclass(frozen=True, slots=True)
-class Policy[T]:
-    """One policy the application knows: its key, the shape of its document, and the value that
+class Policy[D: BaseModel]:
+    """One policy the application knows: its key, the shape of its document, and the document that
     holds until an administrator writes one.
 
-    A policy is added by adding one of these to ``POLICIES``; nothing else here changes.
+    A policy is added by adding one of these to ``POLICIES``; nothing else here changes. Most are
+    targeted (:func:`targeted`); one that is the deployment's own, with no caller to tell apart, is
+    a plain document.
     """
 
     key: str
-    document: type[Targeted[T]]
-    default: T
+    document: type[D]
+    initial: D
+
+
+def targeted[T](key: str, shape: type[Targeted[T]], default: T) -> Policy[Targeted[T]]:
+    """A policy whose document is a default and the rules that give some callers another value."""
+    return Policy(key, shape, shape(default=default))
 
 
 POLICIES: Mapping[str, Policy[Any]] = MappingProxyType(
     {
         policy.key: policy
         for policy in (
-            Policy(ANSWER_FEEDBACK, Targeted[StrictBool], default=True),
-            Policy(AGENT_EFFORT_CEILING, Targeted[AnswerEffort], default="max"),
-            Policy(ACTIVE_ANSWER_RUNS, Targeted[ActiveRunLimit], default=None),
+            targeted(ANSWER_FEEDBACK, Targeted[StrictBool], True),
+            targeted(AGENT_EFFORT_CEILING, Targeted[AnswerEffort], "max"),
+            targeted(ACTIVE_ANSWER_RUNS, Targeted[ActiveRunLimit], None),
+            targeted(SANDBOX_EGRESS, Targeted[EgressProfile], "open"),
+            Policy(
+                notices_settings.NOTICES,
+                notices_settings.NoticesSettings,
+                notices_settings.NoticesSettings(),
+            ),
         )
     }
 )
@@ -109,7 +128,7 @@ class PolicyState:
     who wrote it nor when."""
 
     key: str
-    document: Targeted[Any]
+    document: BaseModel
     updated_at: datetime.datetime | None = None
     updated_by: str | None = None
 
@@ -142,8 +161,8 @@ class RuntimePolicies:
         return _state(policy, stored)
 
     async def value_for(self, key: str, subject: AccessSubject) -> Any:
-        """What the policy says for the caller a request is from."""
-        return resolve((await self.read(key)).document, subject)
+        """What a targeted policy says for the caller a request is from."""
+        return resolve(cast("Targeted[Any]", (await self.read(key)).document), subject)
 
     async def effort_ceiling(self, subject: AccessSubject) -> AnswerEffort:
         """The highest agent effort an Answer may run at for this caller; ``max`` is no ceiling."""
@@ -153,6 +172,15 @@ class RuntimePolicies:
         """How many Answers this caller's owner may have queued or running; None is no limit."""
         return cast("int | None", await self.value_for(ACTIVE_ANSWER_RUNS, subject))
 
+    async def sandbox_egress(self, subject: AccessSubject) -> EgressProfile:
+        """How far this caller's Answers may reach out from their sandbox; ``open`` until written."""
+        return cast(EgressProfile, await self.value_for(SANDBOX_EGRESS, subject))
+
+    async def notices(self) -> notices_settings.NoticesSettings:
+        """The Notices settings as they are now: read where they are used, never at start."""
+        state = await self.read(notices_settings.NOTICES)
+        return cast(notices_settings.NoticesSettings, state.document)
+
 
 def _known(key: str) -> Policy[Any]:
     try:
@@ -161,9 +189,9 @@ def _known(key: str) -> Policy[Any]:
         raise UnknownPolicyError() from None
 
 
-def _state[T](policy: Policy[T], stored: StoredPolicy | None) -> PolicyState:
+def _state(policy: Policy[Any], stored: StoredPolicy | None) -> PolicyState:
     if stored is None:
-        return PolicyState(policy.key, policy.document(default=policy.default))
+        return PolicyState(policy.key, policy.initial)
     try:
         document = policy.document.model_validate(stored.value)
     except ValidationError as exc:

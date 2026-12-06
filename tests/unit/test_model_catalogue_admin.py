@@ -3,7 +3,7 @@
 
 import hashlib
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 
 import pytest
 
@@ -15,6 +15,7 @@ from dlightrag.application.model_catalogue.service import (
     ModelCatalogueValidationError,
     StoredModelCatalogue,
 )
+from dlightrag.application.model_connections.audit import AuditEntry
 from dlightrag.engine.ai.catalog import (
     CatalogueEntry,
     ModelCatalogue,
@@ -25,15 +26,10 @@ from dlightrag.engine.ai.catalog import (
 from dlightrag.engine.ai.settings import ModelSettings
 
 
-def _entry(
-    *,
-    context: int = 100_000,
-    off: str | None = "disabled",
-    model: str = "test-model",
-) -> dict[str, object]:
+def _entry(*, context: int = 100_000, off: str | None = "disabled") -> dict[str, object]:
     return {
         "provider": "openai",
-        "model": model,
+        "model": "test-model",
         "base_url": "https://api.example.test/v1",
         "profile": {
             "context_window_tokens": context,
@@ -81,6 +77,9 @@ class FakeStore:
         self.overlay: object = []
         self.listener: Callable[[], Awaitable[None]] | None = None
         self.publishes: list[dict[str, object]] = []
+        self.audits: list[AuditEntry] = []
+        #: The chat models the Model Bindings head states, as the store reads them in its transaction.
+        self.bound: tuple[ModelSettings, ...] = ()
         self.publish_result = True
         self.initialized: bool | None = None
         self.closed = False
@@ -97,20 +96,23 @@ class FakeStore:
         expected_revision: str,
         revision: str,
         overlay: object,
-        actor: str,
+        audit: AuditEntry,
+        check_bound_models: Callable[[Sequence[ModelSettings]], None],
     ) -> bool:
+        check_bound_models(self.bound)
         self.publishes.append(
             {
                 "expected_revision": expected_revision,
                 "revision": revision,
                 "overlay": overlay,
-                "actor": actor,
+                "actor": audit.actor,
             }
         )
         if not self.publish_result or expected_revision != self.revision:
             return False
         self.revision = revision
         self.overlay = overlay
+        self.audits.append(audit)
         return True
 
     async def start_listener(self, on_change: Callable[[], Awaitable[None]]) -> None:
@@ -124,13 +126,8 @@ async def _admin(
     *,
     configured: tuple[ModelSettings, ...] = (),
     read_only: bool = False,
-    startup_context: int | None = None,
 ) -> tuple[ModelCatalogueAdmin, FakeStore, ModelCatalogue, list[str]]:
     catalogue = _catalogue()
-    if startup_context is not None:
-        catalogue.replace_startup(
-            (parse_catalogue_entry(_entry(context=startup_context, model="startup-model")),)
-        )
     store = FakeStore(catalogue)
     invalidations: list[str] = []
     admin = ModelCatalogueAdmin(
@@ -225,33 +222,6 @@ async def test_remove_restores_builtin_and_requires_an_existing_overlay() -> Non
 
 
 @pytest.mark.asyncio
-async def test_runtime_remove_restores_startup_config_before_builtin() -> None:
-    admin, _store, _catalogue_instance, _invalidations = await _admin(startup_context=150_000)
-    initial = admin.read()
-
-    configured = next(entry for entry in initial.models if entry.model == "startup-model")
-    assert configured.source == "config"
-    assert configured.profile["context_window_tokens"] == 150_000
-
-    changed = await admin.upsert(
-        _entry(context=200_000, model="startup-model"),
-        expected_revision=initial.revision,
-        actor="a",
-    )
-    restored = await admin.remove(
-        provider="openai",
-        model="startup-model",
-        base_url="https://api.example.test/v1",
-        expected_revision=changed.revision,
-        actor="a",
-    )
-
-    configured = next(entry for entry in restored.models if entry.model == "startup-model")
-    assert configured.source == "config"
-    assert configured.profile["context_window_tokens"] == 150_000
-
-
-@pytest.mark.asyncio
 async def test_update_that_breaks_a_configured_reasoning_role_is_not_published() -> None:
     settings = ModelSettings(
         provider="openai",
@@ -265,6 +235,43 @@ async def test_update_that_breaks_a_configured_reasoning_role_is_not_published()
         await admin.upsert(_entry(off=None), expected_revision=admin.revision, actor="a")
 
     assert store.publishes == []
+
+
+@pytest.mark.asyncio
+async def test_update_that_breaks_a_model_the_bindings_head_states_is_not_published() -> None:
+    """The head is read in the publication's own transaction, so it is the committed one."""
+    admin, store, _catalogue_instance, _invalidations = await _admin()
+    store.bound = (
+        ModelSettings(
+            provider="openai",
+            model="test-model",
+            base_url="https://api.example.test/v1",
+            reasoning="off",
+        ),
+    )
+
+    with pytest.raises(ModelCatalogueValidationError, match="would break configured model"):
+        await admin.upsert(_entry(off=None), expected_revision=admin.revision, actor="a")
+
+    assert store.revision == catalogue_overlay_revision(())
+    assert store.audits == []
+
+
+@pytest.mark.asyncio
+async def test_a_publication_is_audited_with_the_overlay_revisions_it_moved_between(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    admin, store, _catalogue_instance, _invalidations = await _admin()
+    before = store.revision
+
+    with caplog.at_level("INFO"):
+        await admin.upsert(_entry(context=200_000), expected_revision=admin.revision, actor="admin")
+
+    assert "model_config_audit" in caplog.text and '"action": "catalogue"' in caplog.text
+
+    (entry,) = store.audits
+    assert (entry.actor, entry.action, entry.subject) == ("admin", "catalogue", "model-catalogue")
+    assert (entry.from_revision, entry.to_revision) == (before, store.revision)
 
 
 @pytest.mark.asyncio

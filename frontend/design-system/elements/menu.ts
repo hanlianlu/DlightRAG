@@ -16,6 +16,14 @@
  *  roving step through rovingFocusKeydown(), which leaves the keys of an IME
  *  composition to the composition.
  *
+ *  The step passes over a natively disabled item and lands on an aria-disabled one. A tablist takes the horizontal form, `rovingFocusKeydown(event, tabs, {orientation: 'horizontal'})`:
+ *  ArrowRight and ArrowLeft move focus to the next and previous tab (the other way under right-to-left
+ *  text), Home and End to the first and last, and each step wraps. Only the selected tab is in the tab
+ *  order (`tabindex="0"`, the rest `-1`), and Tab leaves the tablist for the panel. Whether focus also
+ *  selects is the owner's: a tablist whose panes cost nothing to show selects on focus (automatic
+ *  activation), and one whose panes are costly waits for the Enter or Space that clicks a native button
+ *  (manual activation).
+ *
  *  Slotted items stay Light DOM; the host is the menu chrome and keyboard.
  */
 
@@ -65,21 +73,59 @@ function typeaheadIndex(event: KeyboardEvent, items: readonly HTMLElement[], cur
   return null;
 }
 
+/** The axis a roving step travels: a list's arrows are vertical, a tablist's horizontal. */
+export type RovingOrientation = 'vertical' | 'horizontal';
+
+export interface RovingOptions {
+  /** Which arrows move focus. `vertical` (the default) is a list or menu: ArrowDown and ArrowUp, and a typed
+   *  letter that moves to the next label starting with it. `horizontal` is a tablist or a toolbar:
+   *  ArrowRight and ArrowLeft (reversed under right-to-left text), and no typeahead, since the ARIA pattern
+   *  for those has none. Home and End jump to the ends of either, and each step wraps. */
+  readonly orientation?: RovingOrientation;
+}
+
+/** Whether the items run right to left, so that "next" is the arrow that points left. */
+function isRtl(item: HTMLElement | undefined): boolean {
+  return item !== undefined && getComputedStyle(item).direction === 'rtl';
+}
+
+/** The index a key moves to, or null when the key is not one of this orientation's. */
+function rovingIndex(
+  event: KeyboardEvent,
+  items: readonly HTMLElement[],
+  current: number,
+  orientation: RovingOrientation,
+): number | null {
+  if (event.key === 'Home') return 0;
+  if (event.key === 'End') return items.length - 1;
+  const horizontal = orientation === 'horizontal';
+  const rtl = horizontal && isRtl(items[0]);
+  const forward = horizontal ? (rtl ? 'ArrowLeft' : 'ArrowRight') : 'ArrowDown';
+  const backward = horizontal ? (rtl ? 'ArrowRight' : 'ArrowLeft') : 'ArrowUp';
+  if (event.key === forward) return current < 0 ? 0 : (current + 1) % items.length;
+  if (event.key === backward) return current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length;
+  return horizontal ? null : typeaheadIndex(event, items, current);
+}
+
 /** Apply the roving step for one key; true when the key moved focus. */
-export function rovingFocusKeydown(event: KeyboardEvent, items: readonly HTMLElement[]): boolean {
+export function rovingFocusKeydown(
+  event: KeyboardEvent,
+  candidates: readonly HTMLElement[],
+  {orientation = 'vertical'}: RovingOptions = {},
+): boolean {
   // The arrows that pick a candidate are the composition's: they must not carry focus out of a field.
-  if (items.length === 0 || isImeKey(event)) return false;
+  if (isImeKey(event)) return false;
+  // A natively disabled item cannot take focus, so the step passes over it: an arrow, Home and End never land
+  // on one, and a list of nothing else moves nothing. An `aria-disabled` item still takes focus and never
+  // activates, as the menu contract has it.
+  const items = candidates.filter((item) => !item.matches(':disabled'));
+  if (items.length === 0) return false;
   const current = items.indexOf(document.activeElement as HTMLElement);
   const inField = event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement;
-  // A field keeps its own caret keys; only the arrows leave it for the items.
-  if (inField && (event.key === 'Home' || event.key === 'End')) return false;
-  let next: number | null;
-  if (event.key === 'Home') next = 0;
-  else if (event.key === 'End') next = items.length - 1;
-  else if (event.key === 'ArrowDown') next = current < 0 ? 0 : (current + 1) % items.length;
-  else if (event.key === 'ArrowUp') {
-    next = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length;
-  } else next = typeaheadIndex(event, items, current);
+  // A field keeps its own caret keys: Home and End always, and the left and right arrows of a horizontal
+  // step. Only a vertical list's up and down arrows leave it for the items.
+  if (inField && (orientation === 'horizontal' || event.key === 'Home' || event.key === 'End')) return false;
+  const next = rovingIndex(event, items, current, orientation);
   if (next === null) return false;
   event.preventDefault();
   const item = items[next];

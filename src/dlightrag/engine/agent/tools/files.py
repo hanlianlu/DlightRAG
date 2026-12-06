@@ -26,7 +26,6 @@ from dlightrag.engine.agent.environment.access import (
     AgentspaceAccess,
     PathAccess,
 )
-from dlightrag.engine.agent.environment.child import build_child_environment
 from dlightrag.engine.agent.environment.errors import (
     TOOL_RESULT_MAX_BYTES,
     TOOL_RESULT_MAX_LINES,
@@ -36,9 +35,8 @@ from dlightrag.engine.agent.environment.errors import (
     PathRejected,
 )
 from dlightrag.engine.agent.environment.execution import ExecutionEnvironment
-from dlightrag.engine.agent.environment.local import ProcessChunk
+from dlightrag.engine.agent.environment.sandbox import ProcessChunk, process_environment
 from dlightrag.engine.agent.environment.text import decode_agentspace_text, encode_agentspace_text
-from dlightrag.engine.agent.environment.toolchain import SearchToolchain
 from dlightrag.engine.agent.tool_content import (
     ToolResourceAttachmentPart,
     ToolTextPart,
@@ -850,7 +848,6 @@ def grep_tool(
     environment: ExecutionEnvironment,
     scheduler: AccessScheduler,
     *,
-    search_toolchain: SearchToolchain,
     output_stage_factory: OutputStageFactory | None = None,
 ) -> AgentTool:
     async def execute(args: BaseModel, runtime: ToolRuntime) -> ToolResult:
@@ -864,13 +861,10 @@ def grep_tool(
         except PathRejected as exc:
             return ToolResult.text(str(exc), is_error=True)
         target = root.relative_to(environment.root).as_posix() if root != environment.root else "."
-        try:
-            ripgrep = await search_toolchain.path("rg")
-        except RuntimeError as exc:
-            return ToolResult.text(str(exc), is_error=True)
         await runtime.emit_update(ToolResult.text("", subject=grep_args.pattern))
+        # The sandbox image is the one source of truth for the toolchain: `rg` is what its PATH finds.
         argv = [
-            ripgrep,
+            "rg",
             "--json",
             "--no-config",
             "--hidden",
@@ -911,7 +905,7 @@ def grep_tool(
                 home, tmp = environment.prepare_process_directories()
                 completed = await environment.run(
                     argv,
-                    env=build_child_environment(home=home, tmp=tmp),
+                    env=process_environment(home=home, tmp=tmp),
                     cwd=environment.root,
                     on_output=capture,
                 )
@@ -1152,7 +1146,7 @@ def bash_tool(
                 try:
                     completed = await environment.run(
                         ["/bin/bash", "--noprofile", "--norc", "-c", args.command],
-                        env=build_child_environment(home=home, tmp=tmp),
+                        env=process_environment(home=home, tmp=tmp),
                         cwd=environment.root,
                         timeout_seconds=args.timeout_seconds,
                         on_output=capture,
@@ -1386,7 +1380,6 @@ def find_tool(
     environment: ExecutionEnvironment,
     scheduler: AccessScheduler,
     *,
-    search_toolchain: SearchToolchain,
     spill: SpillWriter | None = None,
 ) -> AgentTool:
     async def execute(args: BaseModel, runtime: ToolRuntime) -> ToolResult:
@@ -1402,13 +1395,12 @@ def find_tool(
                     f"find path is not a directory: {_escape_path(find_args.path)}",
                     is_error=True,
                 )
-            fd = await search_toolchain.path("fd")
-        except (PathRejected, OSError, RuntimeError) as exc:
+        except (PathRejected, OSError) as exc:
             return ToolResult.text(str(exc), is_error=True)
         await runtime.emit_update(ToolResult.text("", subject=find_args.pattern))
 
         argv = [
-            fd,
+            "fd",
             "--color",
             "never",
             "--hidden",
@@ -1430,7 +1422,7 @@ def find_tool(
                 home, tmp = environment.prepare_process_directories()
                 completed = await environment.run(
                     argv,
-                    env=build_child_environment(home=home, tmp=tmp),
+                    env=process_environment(home=home, tmp=tmp),
                     cwd=root,
                     on_output=collector.feed,
                 )

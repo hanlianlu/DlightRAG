@@ -18,17 +18,20 @@ from dlightrag.application.access.principal import (
     UserContext,
     owner_id_from_user,
 )
-from dlightrag.application.answer_runs.child_roster import ChildRosterCursorCodec, ChildRosterPage
-from dlightrag.application.answer_runs.service import (
+from dlightrag.application.answer.errors import ACTIVE_RUN_LIMIT_MESSAGE
+from dlightrag.application.answer.service.contracts import (
     ActiveRunLimitError,
     AnswerConnectionsChangedError,
+)
+from dlightrag.application.answer.views.child_roster import (
+    ChildRosterCursorCodec,
+    ChildRosterPage,
 )
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.policies.service import (
     PolicyUnreadableError,
 )
 from dlightrag.application.runs import IdempotencyKeyConflict, RunCancellation, RunView
-from dlightrag.engine.answer.errors import ACTIVE_RUN_LIMIT_MESSAGE
 from dlightrag.engine.runtime.records import (
     RunAccessScope,
     RunCreation,
@@ -92,32 +95,41 @@ class _RunApplication:
     """Run and answer behaviour that records what the REST routes asked for.
 
     The routes see ``application``, the strict double, whose RunService and
-    AnswerService methods delegate here: a call the real service would reject
+    Answer services' methods delegate here: a call the real service would reject
     fails before this behaviour runs.
     """
 
     def __init__(self, config: DlightragConfig) -> None:
         self.application = application_double(config)
         self.application.corpora.alist_workspace_records.return_value = [{"workspace": "default"}]
-        self.application.answers.child_roster_cursor_codec = ChildRosterCursorCodec(b"run-api-test")
+        self.application.answers.observation.roster_cursors = ChildRosterCursorCodec(
+            b"run-api-test"
+        )
         delegate(self.application.runs, self, "get", "get_global", "cancel", "subscribe")
+        answers = self.application.answers
         delegate(
-            self.application.answers,
+            answers.runs,
             self,
             "create",
-            "list_artifacts",
-            "artifact_size",
-            "read_artifact",
-            "open_artifact",
-            "steer",
-            "control_child",
-            "reply_to_child",
             "continuation_workspaces",
             "follow_up",
             "fork",
+        )
+        delegate(
+            answers.artifacts,
+            self,
+            list="list_artifacts",
+            size="artifact_size",
+            read="read_artifact",
+            open="open_artifact",
+        )
+        delegate(answers.control, self, "steer", child="control_child", reply="reply_to_child")
+        delegate(
+            answers.observation,
+            self,
             "transcript_tail",
             "children",
-            "observe_child",
+            child="observe_child",
         )
         self.created: list[dict[str, Any]] = []
         self.cancelled: list[str] = []
@@ -1394,11 +1406,12 @@ async def test_child_control_rejects_empty_content_before_application(
     _app: FastAPI, test_config: DlightragConfig, action: str, content: str | None
 ) -> None:
     # Production Application validation and real ASGI routing, not a permissive fake.
-    from dlightrag.application.answer_runs.service import AnswerService
+    from dlightrag.application.answer.service.control import AnswerControl
+    from tests.support.answers import answers_of
 
-    service: Any = object.__new__(AnswerService)
-    service._store = SimpleNamespace(get_run=AsyncMock(return_value=_record()))
-    _app.state.application = application_double(test_config, answers=service)
+    control: Any = object.__new__(AnswerControl)
+    control._store = SimpleNamespace(get_run=AsyncMock(return_value=_record()))
+    _app.state.application = application_double(test_config, answers=answers_of(control=control))
     body = {"action": action}
     if content is not None:
         body["content"] = content
@@ -1416,10 +1429,10 @@ async def test_child_control_rejects_empty_content_before_application(
 async def test_answer_control_input_errors_are_the_callers_to_fix(
     _app: FastAPI, test_config: DlightragConfig
 ) -> None:
-    from dlightrag.application.answer_runs.service import AnswerRequestError
+    from dlightrag.application.answer.service.contracts import AnswerRequestError
 
     application = application_double(test_config)
-    application.answers.control_child.side_effect = AnswerRequestError(
+    application.answers.control.child.side_effect = AnswerRequestError(
         "Child control idempotency key must be between 1 and 200 characters"
     )
     _app.state.application = application
@@ -1443,7 +1456,7 @@ async def test_child_control_does_not_translate_internal_value_error(
     _app: FastAPI, test_config: DlightragConfig
 ) -> None:
     application = application_double(test_config)
-    application.answers.control_child.side_effect = ValueError("internal invariant")
+    application.answers.control.child.side_effect = ValueError("internal invariant")
     _app.state.application = application
     async with AsyncClient(
         transport=ASGITransport(app=_app, raise_app_exceptions=False), base_url="http://test"
@@ -1455,7 +1468,7 @@ async def test_child_control_does_not_translate_internal_value_error(
         )
     assert response.status_code == 500
     # The 500 is the service's own ValueError, not a call the real signature refused.
-    application.answers.control_child.assert_awaited_once()
+    application.answers.control.child.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -1468,10 +1481,11 @@ async def test_child_control_does_not_translate_internal_value_error(
 async def test_child_command_validates_uuid_before_storage(
     _app: FastAPI, test_config: DlightragConfig, path: str
 ) -> None:
-    from dlightrag.application.answer_runs.service import AnswerService
+    from dlightrag.application.answer.service.control import AnswerControl
+    from tests.support.answers import answers_of
 
-    service: Any = object.__new__(AnswerService)
-    service._store = SimpleNamespace(
+    control: Any = object.__new__(AnswerControl)
+    control._store = SimpleNamespace(
         get_run=AsyncMock(return_value=_record()),
         enqueue_child_control=AsyncMock(
             side_effect=ValueError("child control ids must be canonical UUIDs")
@@ -1480,7 +1494,7 @@ async def test_child_command_validates_uuid_before_storage(
             side_effect=ValueError("guidance ids must be canonical UUIDs")
         ),
     )
-    _app.state.application = application_double(test_config, answers=service)
+    _app.state.application = application_double(test_config, answers=answers_of(control=control))
     async with AsyncClient(
         transport=ASGITransport(app=_app, raise_app_exceptions=False), base_url="http://test"
     ) as client:

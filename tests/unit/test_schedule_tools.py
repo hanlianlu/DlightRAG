@@ -9,24 +9,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from dlightrag.engine.agent.environment.toolchain import SearchToolchain
-from dlightrag.engine.agent.session.plan import AgentRunPlan
-from dlightrag.engine.agent.tools.contracts import AgentTool, ToolResult
-from dlightrag.engine.answer.evidence import EvidenceLedger
-from dlightrag.engine.answer.execution.executor import AnswerExecutor
-from dlightrag.engine.answer.tools.composition import (
-    CHILD_FORBIDDEN_TOOLS,
-    compose_research_tools,
-    research_tool_declarations,
-)
-from dlightrag.engine.answer.tools.schedules import (
+from dlightrag.agent_modules.schedules.module import SchedulesModule
+from dlightrag.agent_modules.schedules.tools import (
     SCHEDULE_INVALID,
     SCHEDULE_LIMIT,
     SCHEDULE_NOT_FOUND,
@@ -46,8 +37,14 @@ from dlightrag.engine.answer.tools.schedules import (
     schedule_tools,
     schedule_tools_offered,
 )
+from dlightrag.application.answer.research.driver import validate_pinned_agent_run_plan
+from dlightrag.engine.agent.run.composer import admit, child_forbidden_tools, compose
+from dlightrag.engine.agent.run.contract import NO_FACTS, Accepted, Door, RunFacts
+from dlightrag.engine.agent.session.plan import AgentRunPlan
+from dlightrag.engine.agent.tools.contracts import AgentTool, ToolResult
+from tests.support.modules import RESEARCH_PLAN, composed_tools, registry_of, run_services
 from tests.support.tool_helpers import tool_runtime
-from tests.unit.test_answer_executor import _executor
+from tests.support.tool_shapes import ToolShape
 
 _OWNER = "owner-1"
 _RUN = "run-1"
@@ -451,61 +448,56 @@ def test_only_the_kinds_of_turn_a_person_starts_are_offered_the_tools() -> None:
         assert not schedule_tools_offered(kind), kind
 
 
+_ACCEPTED_WITH_THE_TOOLS = Accepted(plan=RESEARCH_PLAN, prepared={SCHEDULE_TOOLS_PIN: True})
+
+
 def _compose(*, child: bool, narrow: tuple[str, ...] | None = None) -> list[AgentTool]:
-    host = ScheduleHost(service=FakePort(), owner_id=_OWNER, run_id=_RUN, workspaces=("alpha",))
-    return compose_research_tools(
-        evidence=EvidenceLedger(),
-        trace={},
-        retrieve_knowledge_base=AsyncMock(),
-        search_web=None,
-        register_web_source=None,
-        injected_tools=[],
-        schedule_host=host,
+    return composed_tools(
+        run_services(facts=RunFacts(owner_id=_OWNER, run_id=_RUN, workspaces=("alpha",))),
+        registry=registry_of(ToolShape(schedules=True), Path()),
+        accepted=_ACCEPTED_WITH_THE_TOOLS,
         child=child,
         tool_names=narrow,
-        search_toolchain=SearchToolchain(),
     )
 
 
 def test_a_child_never_holds_the_schedule_tools_even_when_it_asks_for_them() -> None:
-    assert set(SCHEDULE_TOOL_NAMES) <= CHILD_FORBIDDEN_TOOLS
+    assert set(SCHEDULE_TOOL_NAMES) <= child_forbidden_tools(registry_of(ToolShape(), Path()))
     parent = {tool.name for tool in _compose(child=False)}
     child = {tool.name for tool in _compose(child=True, narrow=SCHEDULE_TOOL_NAMES)}
 
     assert set(SCHEDULE_TOOL_NAMES) <= parent
     assert child & set(SCHEDULE_TOOL_NAMES) == set()
-    # Without a host no Run offers them, whoever it is.
-    plain = {tool.name for tool in research_tool_declarations(schedules=False)}
+    # Without the pin no Run offers them, whoever it is.
+    plain = {tool.name for tool in composed_tools(run_services())}
     assert plain & set(SCHEDULE_TOOL_NAMES) == set()
 
 
-def _declared(executor: AnswerExecutor, *, schedules: bool) -> set[str]:
-    declared = executor.research_tool_declarations(
+def _door(*, person_started: bool) -> Door:
+    return Door(
+        owner_id=_OWNER,
+        caller=None,
+        requested_mode="research",
+        allowed_modes=frozenset({"research"}),
+        person_started=person_started,
         web_search=False,
-        memory=False,
-        agent_may_register=False,
         model_guidance="",
-        injected=(),
-        schedules=schedules,
     )
-    return {tool.name for tool in declared}
 
 
-@pytest.mark.parametrize("schedules", [True, False])
+@pytest.mark.parametrize("person_started", [True, False])
 @pytest.mark.parametrize("service", [FakePort(), None])
-def test_acceptance_declares_the_tools_it_was_told_to_whatever_the_process_holds(
-    service: FakePort | None, schedules: bool
+async def test_acceptance_offers_the_tools_to_a_turn_a_person_started_whatever_the_process_holds(
+    service: FakePort | None, person_started: bool
 ) -> None:
-    held = _declared(_executor(schedule_service=service), schedules=schedules) & set(
-        SCHEDULE_TOOL_NAMES
+    modules = (SchedulesModule(service),)
+    admitted = await admit(modules, _door(person_started=person_started))
+    held = {tool.name for tool in compose(modules, admitted.pins).declarations}
+
+    assert held & set(SCHEDULE_TOOL_NAMES) == (
+        set(SCHEDULE_TOOL_NAMES) if person_started else set()
     )
-
-    assert held == (set(SCHEDULE_TOOL_NAMES) if schedules else set())
-
-
-def _run_session(*, accepted_with_tools: bool) -> Any:
-    prepared = {SCHEDULE_TOOLS_PIN: accepted_with_tools}
-    return SimpleNamespace(prepared_input=prepared, owner_id=_OWNER, run_id=_RUN)
+    assert admitted.stored == {SCHEDULE_TOOLS_PIN: person_started}
 
 
 @pytest.mark.parametrize("accepted_with_tools", [True, False])
@@ -514,44 +506,34 @@ def test_a_run_is_composed_with_the_tools_it_was_accepted_with_in_any_process(
     accepted_with_tools: bool, executing_has_service: bool
 ) -> None:
     """The API accepts, and an MCP or reader process may claim: the pin decides, not its flags."""
+    pins = {SCHEDULE_TOOLS_PIN: accepted_with_tools}
+    accepting = (SchedulesModule(FakePort()),)
     pinned = AgentRunPlan.from_tools(
-        research_tool_declarations(schedules=accepted_with_tools),
+        compose(accepting, {"schedules": NO_FACTS} if accepted_with_tools else {}).declarations,
         model_role="query",
         context_policy_revision="r",
     )
-    executor = _executor(schedule_service=FakePort() if executing_has_service else None)
-    host = executor._schedule_host(
-        _run_session(accepted_with_tools=accepted_with_tools),
-        cast(Any, SimpleNamespace(workspaces=("alpha",))),
-    )
-    tools = compose_research_tools(
-        evidence=EvidenceLedger(),
-        trace={},
-        retrieve_knowledge_base=AsyncMock(),
-        search_web=None,
-        register_web_source=None,
-        injected_tools=[],
-        schedule_host=host,
-        search_toolchain=SearchToolchain(),
+    modules = (SchedulesModule(FakePort() if executing_has_service else None),)
+    run = run_services(facts=RunFacts(owner_id=_OWNER, run_id=_RUN, workspaces=("alpha",)))
+    tools = composed_tools(
+        run, registry=modules, accepted=Accepted(plan=RESEARCH_PLAN, prepared=pins)
     )
 
-    AnswerExecutor.validate_pinned_agent_run_plan(
+    validate_pinned_agent_run_plan(
         cast(Any, SimpleNamespace(agent_run_plan=pinned, context_policy_revision="r")), tools
     )
 
-    assert (host is not None) == accepted_with_tools
+    assert bool(tools) == accepted_with_tools
 
 
 async def test_a_process_with_no_schedule_service_answers_the_pinned_tools_as_unavailable() -> None:
-    host = _executor()._schedule_host(
-        _run_session(accepted_with_tools=True), cast(Any, SimpleNamespace(workspaces=()))
+    tools = composed_tools(
+        run_services(facts=RunFacts(owner_id=_OWNER, run_id=_RUN)),
+        registry=(SchedulesModule(None),),
+        accepted=_ACCEPTED_WITH_THE_TOOLS,
     )
-    assert host is not None
 
-    result = await _call(
-        {tool.name: tool for tool in schedule_tools(host=host)}["list_schedules"],
-        ListSchedulesArgs(),
-    )
+    result = await _call({tool.name: tool for tool in tools}["list_schedules"], ListSchedulesArgs())
 
     assert result.is_error
     assert (result.details or {})["schedule_error"] == SCHEDULE_UNAVAILABLE

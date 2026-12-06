@@ -23,7 +23,6 @@ from dlightrag.application.config.sections import (
     PostgresSettings,
     StorageSettings,
 )
-from dlightrag.engine.ai.settings import EmbeddingSettings, ModelRoleSettings, ModelsSettings
 
 
 def _config(*, service_role: str = "writer", **overrides) -> DlightragConfig:
@@ -36,12 +35,6 @@ def _config(*, service_role: str = "writer", **overrides) -> DlightragConfig:
         _env_file=None,
         deployment=DeploymentSettings(service_role=cast(Any, service_role)),
         storage=StorageSettings(postgres=postgres),
-        models=ModelsSettings(
-            chat=ModelRoleSettings(),
-            embedding=EmbeddingSettings(
-                provider="voyage", model="m", api_key="k", dim=8, startup_probe=False
-            ),
-        ),
     )
 
 
@@ -51,14 +44,7 @@ class TestServiceRoleConfig:
 
     def test_env_spelling(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("DLIGHTRAG_DEPLOYMENT__SERVICE_ROLE", "reader")
-        cfg = cast(Any, DlightragConfig)(
-            _env_file=None,
-            models=ModelsSettings(
-                embedding=EmbeddingSettings(
-                    provider="voyage", model="m", api_key="k", dim=8, startup_probe=False
-                )
-            ),
-        )
+        cfg = cast(Any, DlightragConfig)(_env_file=None)
         assert cfg.is_reader is True
 
     def test_invalid_role_rejected(self) -> None:

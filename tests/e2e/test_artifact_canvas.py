@@ -125,7 +125,7 @@ def _open_ready_page(page: Page) -> None:
 
 def test_unpublished_link_becomes_one_unavailable_card_in_place(page: Page, tmp_path: Path) -> None:
     from dlightrag.adapters.http.browser.answer_events import render_done_event
-    from dlightrag.engine.answer.publication import validate_publication
+    from dlightrag.agent_modules.artifacts.publication import validate_publication
 
     answer = "Before [Report][r] after.\n\n`[Example](./report.html)`\n\n[r]: ./report.html"
     plan = validate_publication(tmp_path / "artifacts", answer=answer)
@@ -160,11 +160,10 @@ def test_unpublished_link_becomes_one_unavailable_card_in_place(page: Page, tmp_
 
 def test_finalized_answer_preserves_citation_context_in_browser(page: Page) -> None:
     from dlightrag.adapters.http.browser.answer_events import render_done_event
-    from dlightrag.engine.answer.citations.finalization import finalize_answer
-    from dlightrag.engine.answer.results import store_answer_result
-    from dlightrag.engine.rag.retrieval.results import (
-        RetrievalContexts,
-    )
+    from dlightrag.application.answer.results import store_answer_result
+    from dlightrag.engine.evidence.citations.finalization import finalize_answer
+    from dlightrag.engine.evidence.public import public_contexts
+    from tests.support.evidence import evidence
 
     answer = (
         "Read `values[9]`. Literal \\[2] remains text. Evidence [2-1].\n\n"
@@ -172,7 +171,7 @@ def test_finalized_answer_preserves_citation_context_in_browser(page: Page) -> N
         "```markdown\n## References\nCode example [9]\n```\n\n"
         "Explanation after the example.\n\n[1]: https://example.com/reference"
     )
-    contexts: RetrievalContexts = {
+    contexts = {
         "chunks": [
             {
                 "chunk_id": "citation-context-chunk",
@@ -189,11 +188,12 @@ def test_finalized_answer_preserves_citation_context_in_browser(page: Page) -> N
             }
         ],
     }
-    finalized = finalize_answer(answer, contexts)
+    items = evidence(contexts)
+    finalized = finalize_answer(answer, items)
     assert finalized.answer == answer
     stored = store_answer_result(
         answer=finalized.answer,
-        contexts=contexts,
+        contexts=public_contexts(items),
         sources=finalized.sources,
         evidence_images=[],
         trace={},

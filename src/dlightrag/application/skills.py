@@ -13,7 +13,7 @@ from dlightrag.application.settings.projections import (
     disabled_builtin_skills,
     owner_skills_root,
 )
-from dlightrag.engine.agent.environment.confinement import DeclaredLayer
+from dlightrag.engine.agent.environment.layers import DeclaredLayer
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
 from dlightrag.engine.agent.skills import (
     SkillCatalog,
@@ -26,15 +26,15 @@ from dlightrag.engine.agent.skills import (
 def skill_read_layers(config: DlightragConfig, *, owner_id: str) -> tuple[DeclaredLayer, ...]:
     """Return the Skill roots this owner's Agent processes read.
 
-    A Skill may point at an executable asset, so the roots have to be readable from
-    inside the confinement; the declaration lives here, beside the capability that
-    needs it, rather than in a list the execution environment owns (ADR 0024). The
-    owner's own shard is the unit, never the shared parent: one owner's skills are that
-    owner's, and an Agent must not be able to read a sibling owner's.
+    A Skill may point at an executable asset, so the roots are mounted read-only into the Run's
+    sandbox; the declaration lives here, beside the capability that needs it, rather than in a
+    list the execution environment owns (ADR 0024). The owner's own shard is the unit, never the
+    shared parent: one owner's skills are that owner's, and an Agent must not be able to read a
+    sibling owner's.
 
-    The packaged built-ins are absent on purpose: the serving process loads them
-    through its own ``load_skill`` tool, and their assets are reachable where the
-    install puts them under the runtime prefix.
+    The packaged built-ins are absent on purpose: the serving process loads them through its own
+    ``load_skill`` tool, and their assets are reachable where the install puts them, in the
+    sandbox image, which is the application's own image (ADR 0122).
     """
     return (
         DeclaredLayer(path=agent_skills_root(config), capability="skills (operator-global)"),

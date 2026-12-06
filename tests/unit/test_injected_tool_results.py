@@ -2,15 +2,16 @@
 """Injected tool results cross the ordinary Research/Child and resource read seams."""
 
 import uuid
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
 
-from dlightrag.engine.agent.environment.local import LocalExecutionEnvironment
-from dlightrag.engine.agent.environment.toolchain import (
-    SearchToolchain,
-)
+from dlightrag.agent_modules.connections.module import ConnectionsModule, ConnectionsResolved
+from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.engine.agent.run.agentspace import RunAgentspace
+from dlightrag.engine.agent.run.contract import RunFacts
+from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
 from dlightrag.engine.agent.session.ids import EntryId, IntentId, SessionId
 from dlightrag.engine.agent.tools.contracts import (
     AgentTool,
@@ -20,8 +21,8 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolRuntime,
 )
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
-from dlightrag.engine.answer.agentspace import RunAgentspace
-from dlightrag.engine.answer.orchestration.orchestrator import AnswerOrchestrator
+from tests.support.host_sandbox import HostEnvironment
+from tests.support.modules import PORTLESS_MODULES, RESEARCH_ACCEPTED, corpus_hosts
 from tests.unit.conftest import answer_model_profile
 
 
@@ -33,15 +34,15 @@ def prepared_run(
     tmp_path, injected, *, child=False, child_tools=("external", "read"), workspace=True
 ):
     profile = answer_model_profile()
-    orchestrator = AnswerOrchestrator(
-        synthesizer=MagicMock(),
-        retrieve_knowledge_base=AsyncMock(),
+    orchestrator = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=RESEARCH_ACCEPTED,
+        hosts=corpus_hosts(AsyncMock()),
+        context_factory=ContextAssembler,
         model_func=AsyncMock(),
-        injected_tools=[injected],
+        facts=RunFacts(resolved={ConnectionsModule.key: ConnectionsResolved(tools=(injected,))}),
         model_profile=profile,
         telemetry=NOOP_TELEMETRY,
-        resolved_mode="research",
-        search_toolchain=SearchToolchain(),
     )
     if workspace:
         orchestrator.bind_agentspace(
@@ -49,11 +50,14 @@ def prepared_run(
                 epoch=1,
                 workspace=tmp_path,
                 spill_dir=tmp_path / "spill",
-                environment=LocalExecutionEnvironment(tmp_path),
+                environment=HostEnvironment(tmp_path),
             )
         )
     if child:
-        from dlightrag.engine.answer.tools.subagents import ChildContextSnapshot, ChildRequest
+        from dlightrag.engine.agent.run.children.subagents import (
+            ChildContextSnapshot,
+            ChildRequest,
+        )
 
         return orchestrator.prepare_child_session(
             ChildRequest(objective="Anything", tools=child_tools),

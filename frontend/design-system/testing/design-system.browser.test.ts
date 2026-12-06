@@ -1,17 +1,19 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 
 import {expect} from '@esm-bundle/chai';
-import {resetMouse, sendMouse} from '@web/test-runner-commands';
-import {render} from 'lit';
+import {emulateMedia, resetMouse, sendKeys, sendMouse} from '@web/test-runner-commands';
+import {html, render} from 'lit';
 import {linkStyles} from '../../testing/dom.ts';
 import {
   DlIconButton,
   DlMenu,
+  DlPicker,
   DlSplitLayout,
   defineDesignSystemElements,
   icon,
   type IconName,
   type MenuDismissDetail,
+  type PickerChangeDetail,
   menuButtonFocus,
   rovingFocusKeydown,
 } from '../index.ts';
@@ -173,6 +175,7 @@ it('registers design-system elements idempotently', () => {
   expect(customElements.get('dl-split-layout')).to.equal(DlSplitLayout);
   expect(customElements.get('dl-icon-button')).to.equal(DlIconButton);
   expect(customElements.get('dl-menu')).to.equal(DlMenu);
+  expect(customElements.get('dl-picker')).to.equal(DlPicker);
 });
 
 it('renders a decorative icon inside an accessible host button', () => {
@@ -441,6 +444,27 @@ it('gives a link the button face, never the link underline', () => {
   expect(getComputedStyle(link).textDecorationLine).to.equal('none');
 });
 
+it('lays an icon beside the words of a button as a row, and leaves a text-only button its own flow', () => {
+  const row = document.createElement('div');
+  row.innerHTML = '<button class="dl-btn" type="button">Retry</button>';
+  const iconed = document.createElement('button');
+  iconed.className = 'dl-btn';
+  iconed.type = 'button';
+  render(html`${icon('add', {size: 'xs'})}<span>Add</span>`, iconed);
+  row.append(iconed);
+  document.body.append(row);
+  const [plain, withIcon] = [...row.querySelectorAll('button')];
+
+  expect(getComputedStyle(plain!).display, 'a text-only button keeps the native flow').to.equal('inline-block');
+  expect(getComputedStyle(withIcon!).display).to.equal('inline-flex');
+  const mark = withIcon!.querySelector('svg')!.getBoundingClientRect();
+  const word = withIcon!.querySelector('span')!.getBoundingClientRect();
+  expect(mark.right, 'the mark stands before the words, not over them').to.be.at.most(word.left);
+  expect(word.left - mark.right, 'by the inline gap').to.be.closeTo(Number.parseFloat(tokenOf('padding-left', '--space-inline')), 1);
+  expect((mark.top + mark.bottom) / 2, 'on the words\' own line').to.be.closeTo((word.top + word.bottom) / 2, 1);
+  expect(withIcon!.getBoundingClientRect().height, 'at the button height').to.equal(plain!.getBoundingClientRect().height);
+});
+
 it('lights a dialog checkbox row under the pointer, with its tint inset past the text', async () => {
   const host = document.createElement('div');
   host.style.cssText = 'width:300px;padding:40px';
@@ -502,13 +526,15 @@ it('draws a list card as one bordered, clipped list with a hairline before every
   expect(entries).to.deep.equal(['0px', '1px', '1px']);
 });
 
-it('draws the dialog\'s primary action on its plain actions\' geometry, dims it when disabled, and tints only an enabled one under the pointer', async () => {
+it('draws a primary button on the plain button\'s geometry, in a dialog row or out of one, dims it when disabled, and tints only an enabled one under the pointer', async () => {
   const host = document.createElement('div');
   host.innerHTML = '<div class="dl-dialog-actions"><button type="button">Close</button>'
-    + '<button type="button" class="dl-dialog-primary">Save</button>'
-    + '<button type="button" class="dl-dialog-primary" disabled>Saving</button></div>';
+    + '<button type="button" class="dl-btn dl-btn-primary">Save</button>'
+    + '<button type="button" class="dl-btn dl-btn-primary" disabled>Saving</button></div>'
+    + '<button type="button" class="dl-btn dl-btn-primary">Elsewhere</button>'
+    + '<button type="button" class="dl-btn">Plain</button>';
   document.body.append(host);
-  const [plain, primary, disabled] = [...host.querySelectorAll('button')];
+  const [plain, primary, disabled, elsewhere, outside] = [...host.querySelectorAll('button')];
   const face = (button: Element): string[] => {
     const style = getComputedStyle(button);
     return ['height', 'padding-left', 'padding-right', 'font-size', 'font-weight', 'border-top-width', 'border-top-left-radius']
@@ -516,8 +542,11 @@ it('draws the dialog\'s primary action on its plain actions\' geometry, dims it 
   };
 
   expect(face(primary!), 'the same geometry and weight as the button beside it').to.deep.equal(face(plain!));
-  expect(getComputedStyle(primary!).backgroundColor).to.equal(tokenOf('background-color', '--color-action-bg'));
-  expect(getComputedStyle(primary!).color).to.equal(tokenOf('color', '--color-on-action'));
+  expect(face(elsewhere!), 'and as the plain button out of a dialog').to.deep.equal(face(outside!));
+  for (const button of [primary!, elsewhere!]) {
+    expect(getComputedStyle(button).backgroundColor).to.equal(tokenOf('background-color', '--color-action-bg'));
+    expect(getComputedStyle(button).color).to.equal(tokenOf('color', '--color-on-action'));
+  }
   expect([getComputedStyle(disabled!).opacity, getComputedStyle(disabled!).cursor]).to.deep.equal(['0.5', 'not-allowed']);
 
   const under = async (button: Element): Promise<string> => {
@@ -528,10 +557,632 @@ it('draws the dialog\'s primary action on its plain actions\' geometry, dims it 
   };
   try {
     expect(await under(primary!), 'tinted under the pointer').to.equal(tokenOf('background-color', '--color-action-bg-hover'));
+    expect(await under(elsewhere!), 'in a dialog row or out of one').to.equal(tokenOf('background-color', '--color-action-bg-hover'));
     expect(await under(disabled!), 'a disabled one is not').to.equal(tokenOf('background-color', '--color-action-bg'));
   } finally {
     await resetMouse();
   }
+});
+
+it('sets code, kbd, samp and pre in the one monospace stack, and body text in the body face', () => {
+  const host = document.createElement('div');
+  host.innerHTML = '<code>id</code><kbd>Esc</kbd><samp>ok</samp><pre>x</pre><p>words</p>';
+  document.body.append(host);
+  const mono = tokenOf('font-family', '--font-mono');
+
+  for (const tag of ['code', 'kbd', 'samp', 'pre']) {
+    expect(getComputedStyle(host.querySelector(tag)!).fontFamily, tag).to.equal(mono);
+  }
+  expect(getComputedStyle(host.querySelector('p')!).fontFamily).to.equal(tokenOf('font-family', '--font-body'));
+  expect(mono, 'the generic closes the stack').to.match(/, monospace$/);
+  for (const tag of ['code', 'kbd', 'samp', 'pre']) {
+    expect(getComputedStyle(host.querySelector(tag)!).fontVariantLigatures, `${tag} sets no ligatures`).to.equal('none');
+  }
+});
+
+/** A key press, so that the page's last interaction was the keyboard's: a script focus then shows the ring a
+ *  keyboard focus does (`:focus-visible`), which an earlier pointer press in this file would otherwise suppress.
+ *  ArrowRight on the page moves nothing, and is no engine's shortcut for anything. */
+async function keyboardModality(): Promise<void> {
+  (document.activeElement as HTMLElement | null)?.blur();
+  await sendKeys({press: 'ArrowRight'});
+}
+
+/** A tablist of three tabs, the middle one selected, the way an owner draws one. */
+function tablist(): {list: HTMLElement; tabs: HTMLButtonElement[]} {
+  const list = document.createElement('div');
+  list.className = 'dl-tabs';
+  list.setAttribute('role', 'tablist');
+  list.innerHTML = ['Connections', 'Roles', 'History'].map((name, index) => (
+    `<button class="dl-tab" type="button" role="tab" aria-selected="${index === 1}" tabindex="${index === 1 ? 0 : -1}">${name}</button>`
+  )).join('');
+  document.body.append(list);
+  return {list, tabs: [...list.querySelectorAll('button')]};
+}
+
+it('draws a tablist as one bordered bar at the control height, one equal column per tab', () => {
+  const {list, tabs} = tablist();
+  const bar = getComputedStyle(list);
+  const widths = tabs.map((tab) => Math.round(tab.getBoundingClientRect().width));
+
+  expect([bar.borderTopWidth, bar.borderTopStyle, bar.borderTopColor])
+    .to.deep.equal(['1px', 'solid', tokenOf('color', '--color-border-strong')]);
+  expect(bar.borderTopLeftRadius).to.equal(tokenOf('border-radius', '--radius-control'));
+  expect(bar.overflow, 'the bar clips nothing, so a ring may stand outside a tab').to.equal('visible');
+  for (const tab of tabs) {
+    expect(tab.getBoundingClientRect().height, 'the control height').to.be.at.least(Number.parseFloat(tokenOf('height', '--size-button')));
+  }
+  expect(new Set(widths).size, 'equal columns').to.equal(1);
+  expect(getComputedStyle(tabs[1]!).borderInlineStartWidth, 'a hairline parts one tab from the one before').to.equal('1px');
+  expect(getComputedStyle(tabs[0]!).borderInlineStartWidth).to.equal('0px');
+});
+
+it('shows the selected tab with the navigation item\'s selected look, and a hover that leaves it alone', async () => {
+  const {tabs} = tablist();
+  const [first, selected] = tabs;
+  const hover = async (tab: HTMLElement): Promise<string> => {
+    const box = tab.getBoundingClientRect();
+    await sendMouse({type: 'move', position: [Math.round(box.left + box.width / 2), Math.round(box.top + box.height / 2)]});
+    await Promise.all(tab.getAnimations().map((animation) => animation.finished));
+    return getComputedStyle(tab).backgroundColor;
+  };
+
+  expect(getComputedStyle(selected!).backgroundColor).to.equal(tokenOf('background-color', '--color-selected-row'));
+  expect(getComputedStyle(selected!).color).to.equal(tokenOf('color', '--color-text-primary'));
+  expect(getComputedStyle(first!).backgroundColor, 'an unselected tab is bare').to.equal('rgba(0, 0, 0, 0)');
+  try {
+    expect(await hover(first!), 'an unselected tab is tinted under the pointer').to.equal(tokenOf('background-color', '--color-bg-hover'));
+    // The two tints are all but one colour on the dark page, so the cue that tells a hovered tab from the
+    // selected one is the indicator along the selected tab's foot.
+    expect(getComputedStyle(first!).boxShadow, 'a hovered tab has no indicator').to.equal('none');
+    expect(getComputedStyle(selected!).boxShadow, 'the selected one does').to.contain(tokenOf('color', '--color-accent-action'));
+    expect(getComputedStyle(selected!).boxShadow).to.contain('inset');
+    expect(await hover(selected!), 'the selected tab keeps its own tint').to.equal(tokenOf('background-color', '--color-selected-row'));
+    expect(getComputedStyle(selected!).boxShadow, 'and its indicator under the pointer').to.contain(tokenOf('color', '--color-accent-action'));
+  } finally {
+    await resetMouse();
+  }
+});
+
+it('rings a keyboard-focused tab outside it with the focus ring, and dims a disabled one', async () => {
+  const {tabs} = tablist();
+  tabs[2]!.disabled = true;
+  await keyboardModality();
+  tabs[1]!.focus();
+
+  const ring = getComputedStyle(tabs[1]!);
+  expect(document.activeElement).to.equal(tabs[1]);
+  expect(tabs[1]!.matches(':focus-visible')).to.equal(true);
+  expect([ring.outlineStyle, ring.outlineWidth, ring.outlineOffset]).to.deep.equal(['solid', '2px', '2px']);
+  expect(ring.outlineColor).to.equal(tokenOf('color', '--focus-ring-color'));
+  expect([getComputedStyle(tabs[2]!).opacity, getComputedStyle(tabs[2]!).cursor]).to.deep.equal(['0.5', 'not-allowed']);
+});
+
+it('keeps the selected tab distinguishable under forced colors without its tint', async function () {
+  const {tabs} = tablist();
+  const system = (color: string): string => {
+    const probe = document.createElement('div');
+    probe.style.backgroundColor = color;
+    document.body.append(probe);
+    const value = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return value;
+  };
+  try {
+    await emulateMedia({forcedColors: 'active'});
+    // Safari has no forced-colors mode to emulate, so there is nothing for its rule to answer there.
+    if (!matchMedia('(forced-colors: active)').matches) this.skip();
+    // The tint changes to the highlight over a transition, and a read mid-way is a blend of the two.
+    await Promise.all(tabs.flatMap((tab) => tab.getAnimations().map((animation) => animation.finished)));
+    expect(getComputedStyle(tabs[1]!).backgroundColor).to.equal(system('Highlight'));
+    expect(getComputedStyle(tabs[1]!).color).to.equal(system('HighlightText'));
+    expect(getComputedStyle(tabs[0]!).backgroundColor, 'the other tabs do not wear it').not.to.equal(system('Highlight'));
+  } finally {
+    await emulateMedia({forcedColors: 'none'});
+  }
+});
+
+/** One key sent to a tab, the way the browser delivers it. */
+function tabKey(from: HTMLElement, key: string, items: HTMLElement[], target: HTMLElement = from): boolean {
+  from.focus();
+  const event = new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true});
+  target.dispatchEvent(event);
+  return rovingFocusKeydown(event, items, {orientation: 'horizontal'});
+}
+
+it('moves focus among tabs with the horizontal arrows, Home and End, wrapping at both ends', () => {
+  const {tabs} = tablist();
+  const focused = (): HTMLElement => document.activeElement as HTMLElement;
+
+  expect(tabKey(tabs[0]!, 'ArrowRight', tabs)).to.equal(true);
+  expect(focused()).to.equal(tabs[1]);
+  tabKey(tabs[2]!, 'ArrowRight', tabs);
+  expect(focused(), 'ArrowRight wraps from the last to the first').to.equal(tabs[0]);
+  tabKey(tabs[0]!, 'ArrowLeft', tabs);
+  expect(focused(), 'ArrowLeft wraps from the first to the last').to.equal(tabs[2]);
+  tabKey(tabs[1]!, 'End', tabs);
+  expect(focused()).to.equal(tabs[2]);
+  tabKey(tabs[1]!, 'Home', tabs);
+  expect(focused()).to.equal(tabs[0]);
+
+  tabs[1]!.focus();
+  for (const key of ['ArrowDown', 'ArrowUp', 'r', 'Tab', 'Enter']) {
+    expect(tabKey(tabs[1]!, key, tabs), `${key} is not a tablist key`).to.equal(false);
+    expect(focused()).to.equal(tabs[1]);
+  }
+});
+
+it('steps over a disabled tab, lands on an aria-disabled one, and moves nothing in a list with no enabled tab', () => {
+  const {tabs} = tablist();
+  const focused = (): HTMLElement => document.activeElement as HTMLElement;
+  tabs[1]!.disabled = true;
+
+  tabKey(tabs[0]!, 'ArrowRight', tabs);
+  expect(focused(), 'ArrowRight passes over the disabled middle tab').to.equal(tabs[2]);
+  tabKey(tabs[2]!, 'ArrowLeft', tabs);
+  expect(focused(), 'and so does ArrowLeft').to.equal(tabs[0]);
+  tabKey(tabs[0]!, 'ArrowLeft', tabs);
+  expect(focused(), 'wrapping skips it too').to.equal(tabs[2]);
+  tabs[0]!.disabled = true;
+  tabKey(tabs[2]!, 'Home', tabs);
+  expect(focused(), 'Home is the first tab that can take focus').to.equal(tabs[2]);
+  tabs[0]!.disabled = false;
+  tabs[2]!.disabled = true;
+  tabKey(tabs[0]!, 'End', tabs);
+  expect(focused(), 'and End the last').to.equal(tabs[0]);
+
+  tabs[2]!.disabled = false;
+  tabs[1]!.disabled = false;
+  tabs[1]!.setAttribute('aria-disabled', 'true');
+  tabKey(tabs[0]!, 'ArrowRight', tabs);
+  expect(focused(), 'an aria-disabled tab still takes focus').to.equal(tabs[1]);
+
+  for (const tab of tabs) tab.disabled = true;
+  const anchor = document.createElement('button');
+  document.body.append(anchor);
+  anchor.focus();
+  const event = new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true, cancelable: true});
+  anchor.dispatchEvent(event);
+  expect(rovingFocusKeydown(event, tabs, {orientation: 'horizontal'}), 'nothing can take focus').to.equal(false);
+  expect([event.defaultPrevented, document.activeElement]).to.deep.equal([false, anchor]);
+});
+
+it('mirrors the tablist arrows under right-to-left text and leaves a field its caret keys', () => {
+  const {list, tabs} = tablist();
+  list.dir = 'rtl';
+  tabKey(tabs[0]!, 'ArrowLeft', tabs);
+  expect(document.activeElement, 'ArrowLeft is forward under RTL').to.equal(tabs[1]);
+  tabKey(tabs[1]!, 'ArrowRight', tabs);
+  expect(document.activeElement, 'ArrowRight is backward under RTL').to.equal(tabs[0]);
+
+  const field = document.createElement('input');
+  document.body.append(field);
+  tabs[1]!.focus();
+  field.focus();
+  const event = new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true, cancelable: true});
+  field.dispatchEvent(event);
+  expect(rovingFocusKeydown(event, tabs, {orientation: 'horizontal'}), 'a field keeps its caret keys').to.equal(false);
+  expect(event.defaultPrevented).to.equal(false);
+  expect(document.activeElement).to.equal(field);
+});
+
+it('draws a tag as a quiet caption pill on a hairline, on one line', () => {
+  const host = document.createElement('div');
+  host.style.width = '40px';
+  host.innerHTML = '<span class="dl-tag">a long state word</span>';
+  document.body.append(host);
+  const tag = getComputedStyle(host.querySelector('span')!);
+
+  expect([tag.borderTopWidth, tag.borderTopStyle, tag.borderTopColor])
+    .to.deep.equal(['1px', 'solid', tokenOf('color', '--color-border-subtle')]);
+  expect(tag.borderTopLeftRadius).to.equal(tokenOf('border-radius', '--radius-pill'));
+  expect(tag.color).to.equal(tokenOf('color', '--color-text-muted'));
+  expect(tag.fontSize).to.equal(tokenOf('font-size', '--font-size-caption'));
+  expect(tag.paddingLeft).to.equal(tokenOf('padding-left', '--space-tight'));
+  expect(tag.whiteSpace).to.equal('nowrap');
+});
+
+it('styles semantic tag tones and unread dots in dark, light, and forced-colors modes', async function () {
+  const host = document.createElement('div');
+  host.innerHTML = '<span class="dl-tag" data-tone="alert">Alert</span>'
+    + '<span class="dl-tag" data-tone="action">Action</span>'
+    + '<span class="dl-tag" data-tone="active">Active</span>'
+    + '<span class="dl-unread-dot"></span>'
+    + '<span class="dl-unread-dot" data-tone="alert"></span>';
+  document.body.append(host);
+  const [alertTag, actionTag, activeTag] = [...host.querySelectorAll<HTMLElement>('.dl-tag')];
+  const [actionDot, alertDot] = [...host.querySelectorAll<HTMLElement>('.dl-unread-dot')];
+
+  try {
+    for (const mode of ['dark', 'light'] as const) {
+      if (mode === 'light') document.documentElement.dataset.colorMode = 'light';
+      else delete document.documentElement.dataset.colorMode;
+
+      const alertStyle = getComputedStyle(alertTag!);
+      expect(alertStyle.color, `${mode} alert text`).to.equal(tokenOf('color', '--color-danger'));
+      expect(alertStyle.borderTopColor, `${mode} alert border`).to.equal(tokenOf('color', '--color-danger'));
+      expect(alertStyle.backgroundColor, `${mode} alert surface`).to.equal(tokenOf('background-color', '--color-danger-surface'));
+
+      const actionStyle = getComputedStyle(actionTag!);
+      expect(actionStyle.color, `${mode} action text`).to.equal(tokenOf('color', '--color-accent-text'));
+      expect(actionStyle.borderTopColor, `${mode} action border`).to.equal(tokenOf('color', '--color-accent-border'));
+      expect(actionStyle.backgroundColor, `${mode} action surface`).to.equal(tokenOf('background-color', '--color-action-bg-subtle'));
+
+      const activeStyle = getComputedStyle(activeTag!);
+      expect(activeStyle.color, `${mode} active text`).to.equal(tokenOf('color', '--color-text-secondary'));
+      expect(activeStyle.borderTopColor, `${mode} active border`).to.equal(tokenOf('color', '--color-border-strong'));
+      expect(activeStyle.backgroundColor, `${mode} active surface`).to.equal(tokenOf('background-color', '--color-bg-hover'));
+
+      const dotStyle = getComputedStyle(actionDot!);
+      expect([dotStyle.width, dotStyle.height], `${mode} dot size`).to.deep.equal(['6px', '6px']);
+      expect(dotStyle.backgroundColor, `${mode} action dot`).to.equal(tokenOf('background-color', '--color-accent-action'));
+      expect(getComputedStyle(alertDot!).backgroundColor, `${mode} alert dot`).to.equal(tokenOf('background-color', '--color-danger'));
+    }
+
+    delete document.documentElement.dataset.colorMode;
+    await emulateMedia({forcedColors: 'active'});
+    if (!matchMedia('(forced-colors: active)').matches) this.skip();
+    const system = (color: string): string => {
+      const probe = document.createElement('div');
+      probe.style.backgroundColor = color;
+      document.body.append(probe);
+      const value = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      return value;
+    };
+    expect(getComputedStyle(alertTag!).borderTopColor).to.equal(system('Highlight'));
+    expect(getComputedStyle(actionTag!).borderTopColor).to.equal(system('Highlight'));
+    expect(getComputedStyle(actionDot!).backgroundColor).to.equal(system('Highlight'));
+    expect(getComputedStyle(alertDot!).backgroundColor).to.equal(system('Highlight'));
+  } finally {
+    delete document.documentElement.dataset.colorMode;
+    await emulateMedia({forcedColors: 'none'});
+  }
+});
+
+it('stacks a field\'s label or legend over its control by one gap, and sets its error line at the detail size, not the caption size', () => {
+  const host = document.createElement('div');
+  host.style.width = '120px';
+  host.innerHTML = '<label class="dl-field"><span class="dl-field-label">Endpoint</span><input class="dl-input"></label>'
+    + '<fieldset class="dl-field"><legend class="dl-field-label">Mode</legend><input class="dl-input"></fieldset>'
+    + '<p class="dl-field-error">Refused.</p>';
+  document.body.append(host);
+  const [label, fieldset, legend, error] = ['label.dl-field', 'fieldset', 'legend', 'p']
+    .map((selector) => host.querySelector(selector)!);
+  const box = (node: Element) => node.getBoundingClientRect();
+  const gap = Number.parseFloat(tokenOf('padding-left', '--space-inline'));
+
+  expect(getComputedStyle(label!).display).to.equal('grid');
+  expect(box(label!.querySelector('input')!).top - box(label!.querySelector('span')!).bottom, 'the label stands the gap over its control')
+    .to.be.closeTo(gap, 1);
+  expect(box(fieldset!.querySelector('input')!).top - box(legend!).bottom, 'a legend is not a grid item, and stands the same gap over its control')
+    .to.be.closeTo(gap, 1);
+  expect(box(label!.querySelector('input')!).width, 'a field never widens past what holds it').to.be.at.most(120);
+  expect(box(fieldset!.querySelector('input')!).width).to.be.at.most(120);
+  expect(getComputedStyle(label!.querySelector('span')!).color).to.equal(tokenOf('color', '--color-text-muted'));
+  expect(getComputedStyle(label!.querySelector('span')!).fontSize).to.equal(tokenOf('font-size', '--font-size-caption'));
+  expect(getComputedStyle(legend!).fontSize, 'a legend is a label').to.equal(tokenOf('font-size', '--font-size-caption'));
+  expect([getComputedStyle(fieldset!).display, getComputedStyle(fieldset!).borderTopWidth]).to.deep.equal(['grid', '0px']);
+  expect(getComputedStyle(error!).color).to.equal(tokenOf('color', '--color-danger'));
+  expect(getComputedStyle(error!).fontSize).to.equal(tokenOf('font-size', '--font-size-detail'));
+  expect(getComputedStyle(error!).marginBottom).to.equal('0px');
+});
+
+it('keeps a field\'s label on its control when a taller neighbour stretches its row', () => {
+  const host = document.createElement('div');
+  host.style.cssText = 'display: grid; grid-template-columns: 1fr 1fr; width: 300px';
+  host.innerHTML = '<label class="dl-field"><span class="dl-field-label">Short</span><input class="dl-input"></label>'
+    + '<fieldset class="dl-field"><legend class="dl-field-label">Tall</legend><div style="height: 120px"></div></fieldset>';
+  document.body.append(host);
+  const [field, neighbour] = host.querySelectorAll('.dl-field');
+  const [label, input] = [field!.querySelector('span')!, field!.querySelector('input')!];
+
+  expect(neighbour!.getBoundingClientRect().height, 'the row is stretched').to.be.greaterThan(field!.getBoundingClientRect().height - 1);
+  expect(field!.getBoundingClientRect().height).to.equal(neighbour!.getBoundingClientRect().height);
+  expect(input.getBoundingClientRect().top - label.getBoundingClientRect().bottom, 'the control stands the inline gap under its label')
+    .to.be.closeTo(Number.parseFloat(tokenOf('padding-left', '--space-inline')), 1);
+});
+
+it('rings a focused button and a focused field with the focus ring, the field\'s inside its own box', async () => {
+  const host = document.createElement('div');
+  host.innerHTML = '<button class="dl-btn" type="button">Go</button><input class="dl-input" aria-label="Name">'
+    + '<textarea class="dl-dialog-input" aria-label="Notes"></textarea>';
+  document.body.append(host);
+  const [button, input, textarea] = [...host.children] as HTMLElement[];
+  await keyboardModality();
+
+  for (const [control, offset] of [[button!, '2px'], [input!, '-2px'], [textarea!, '-2px']] as const) {
+    control.focus();
+    expect(document.activeElement).to.equal(control);
+    expect(control.matches(':focus-visible')).to.equal(true);
+    const ring = getComputedStyle(control);
+    expect([ring.outlineStyle, ring.outlineWidth, ring.outlineOffset]).to.deep.equal(['solid', '2px', offset]);
+    expect(ring.outlineColor).to.equal(tokenOf('color', '--focus-ring-color'));
+  }
+});
+
+it('makes a chip the control height each way and reaches it from a text action without growing the line, whatever the ladder says', () => {
+  const host = document.createElement('div');
+  host.style.cssText = 'padding: 60px; width: 300px';
+  host.innerHTML = '<label class="dl-chip"><input type="radio" name="size">Daily</label>'
+    + '<label class="dl-chip"><input type="radio" name="size">On</label>'
+    + '<p class="dl-note">Some words <button class="dl-text-action" type="button">Retry</button> more words</p>';
+  document.body.append(host);
+  const [chip, short] = host.querySelectorAll('label');
+  const action = host.querySelector('button')!;
+  const size = (token: string): number => Number.parseFloat(tokenOf('height', token));
+  const line = host.querySelector('p')!;
+  const at = (x: number, y: number): Element | null => document.elementFromPoint(x, y);
+
+  for (const ladder of ['34px', '44px']) {
+    // The product states the ladder (it raises --size-button below 1200px); the primitives read it.
+    host.style.setProperty('--size-button', ladder);
+    const reach = Number.parseFloat(ladder);
+    const box = action.getBoundingClientRect();
+    const [middle, above, below] = [box.left + box.width / 2, box.top, box.bottom];
+    expect(chip!.getBoundingClientRect().height, `a chip is ${ladder} tall`).to.be.at.least(reach);
+    expect(short!.getBoundingClientRect().width, `and a short one is ${ladder} wide`).to.be.at.least(reach);
+    expect(box.height, 'the action keeps the caption line and the target floor').to.be.closeTo(size('--size-target-min'), 0.5);
+    expect(line.getBoundingClientRect().height, 'and the line is not made taller').to.be.at.most(size('--size-target-min') + 8);
+    const lack = (reach - box.height) / 2;
+    expect(at(middle, above - lack + 1), `${ladder}: a tap just above the words lands on the action`).to.equal(action);
+    expect(at(middle, below + lack - 1), `${ladder}: and just below`).to.equal(action);
+    expect(at(middle, above - lack - 3), `${ladder}: beyond the ladder it does not`).not.to.equal(action);
+  }
+});
+
+it('draws a refused field\'s border in the danger colour, for either field class', () => {
+  const host = document.createElement('div');
+  host.innerHTML = '<input class="dl-input" aria-label="One"><input class="dl-input" aria-label="Two" aria-invalid="true">'
+    + '<textarea class="dl-dialog-input" aria-label="Three" aria-invalid="true"></textarea>'
+    + '<input class="dl-input" aria-label="Four" aria-invalid="false">';
+  document.body.append(host);
+  const [plain, invalid, notes, valid] = [...host.children].map((field) => getComputedStyle(field).borderTopColor);
+
+  expect(plain).to.equal(tokenOf('border-top-color', '--color-border-subtle'));
+  expect(invalid).to.equal(tokenOf('border-top-color', '--color-danger'));
+  expect(notes, 'the dialog field too').to.equal(invalid);
+  expect(valid, 'aria-invalid=false is not refused').to.equal(plain);
+});
+
+it('sizes a textarea of either field class as a field of rows, not as a single-line control', () => {
+  const host = document.createElement('div');
+  host.innerHTML = '<textarea class="dl-input" aria-label="One"></textarea><textarea class="dl-dialog-input" aria-label="Two"></textarea>'
+    + '<input class="dl-input" aria-label="Three">';
+  document.body.append(host);
+  const [one, two, three] = [...host.children].map((node) => node.getBoundingClientRect().height);
+
+  expect(one, 'two lines at least').to.be.at.least(2 * Number.parseFloat(tokenOf('height', '--size-button')));
+  expect(two).to.equal(one);
+  expect(three, 'a single-line field is the control height').to.equal(Number.parseFloat(tokenOf('height', '--size-button')));
+  expect(getComputedStyle(host.children[0]!).resize).to.equal('vertical');
+});
+
+/** A picker of three choices, `b` chosen, beside a button outside it, recording what it says. */
+function pickerOf(value = 'b') {
+  const outside = document.createElement('button');
+  outside.textContent = 'Outside';
+  const picker = document.createElement('dl-picker') as DlPicker;
+  picker.setAttribute('value', value);
+  picker.innerHTML = '<button type="button" data-picker-trigger>Choose</button>'
+    + '<div class="dl-popover dl-anchored" data-picker-panel role="dialog" aria-label="Pick one">'
+    + [['a', 'Alpha'], ['b', 'Beta'], ['c', 'Gamma']].map(([each, name]) => `<button type="button" class="dl-popover-item" value="${each}">`
+      + `<span class="dl-popover-radio"></span>${name}</button>`).join('')
+    + '<input type="text" aria-label="New choice"></div>';
+  document.body.append(picker, outside);
+  const changes: string[] = [];
+  picker.addEventListener('dl-picker-change', (event: CustomEvent<PickerChangeDetail>) => { changes.push(event.detail.value); });
+  const trigger = picker.querySelector<HTMLButtonElement>('[data-picker-trigger]')!;
+  const panel = picker.querySelector<HTMLElement>('[data-picker-panel]')!;
+  const [a, b, c] = [...picker.querySelectorAll<HTMLButtonElement>('.dl-popover-item')];
+  const input = picker.querySelector('input')!;
+  return {picker, trigger, panel, a: a!, b: b!, c: c!, input, outside, changes};
+}
+
+const press = (target: HTMLElement, key: string, init: KeyboardEventInit = {}): KeyboardEvent => {
+  const event = new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true, ...init});
+  target.dispatchEvent(event);
+  return event;
+};
+
+it('owns the picker\'s trigger and panel state, and says which choice is current', () => {
+  const {picker, trigger, panel, a, b, c} = pickerOf();
+
+  expect(trigger.getAttribute('aria-haspopup'), 'the panel\'s role').to.equal('dialog');
+  expect(trigger.getAttribute('aria-controls')).to.equal(panel.id);
+  expect(panel.id, 'the element gives a panel without an id one').to.match(/^dl-picker-panel-\d+$/);
+  expect([trigger.getAttribute('aria-expanded'), panel.hidden, picker.hasAttribute('open')]).to.deep.equal(['false', true, false]);
+  expect([a, b, c].map((choice) => choice.getAttribute('aria-current'))).to.deep.equal([null, 'true', null]);
+  expect([a, b, c].map((choice) => choice.hasAttribute('aria-pressed')), 'a single choice is not a toggle').to.deep.equal([false, false, false]);
+
+  trigger.click();
+  expect([trigger.getAttribute('aria-expanded'), panel.hidden, picker.hasAttribute('open')]).to.deep.equal(['true', false, true]);
+  expect(document.activeElement, 'focus enters on the chosen choice').to.equal(b);
+  expect(getComputedStyle(panel).position, 'the panel is anchored to the picker').to.equal('absolute');
+
+  picker.value = 'c';
+  expect([a, b, c].map((choice) => choice.getAttribute('aria-current'))).to.deep.equal([null, null, 'true']);
+});
+
+it('states which choice is current for a choice the owner draws later', async () => {
+  const {panel} = pickerOf('d');
+  const late = document.createElement('button');
+  late.className = 'dl-popover-item';
+  late.value = 'd';
+  panel.append(late);
+  await new Promise((resolve) => queueMicrotask(() => { resolve(undefined); }));
+  expect(late.getAttribute('aria-current')).to.equal('true');
+});
+
+it('opens on the chosen choice from the arrows on its trigger, and the last from ArrowUp', () => {
+  const {picker, trigger, b, c} = pickerOf();
+
+  trigger.focus();
+  expect(press(trigger, 'ArrowDown').defaultPrevented).to.equal(true);
+  expect([picker.open, document.activeElement]).to.deep.equal([true, b]);
+  picker.close(true);
+  press(trigger, 'ArrowUp');
+  expect(document.activeElement, 'ArrowUp opens on the last choice').to.equal(c);
+});
+
+it('moves among the choices with the roving keys and leaves a field inside the panel its own', () => {
+  const {a, b, c, input} = pickerOf();
+  b.parentElement!.parentElement!.querySelector<HTMLButtonElement>('[data-picker-trigger]')!.click();
+
+  press(b, 'ArrowDown');
+  expect(document.activeElement).to.equal(c);
+  press(c, 'ArrowDown');
+  expect(document.activeElement, 'it wraps').to.equal(a);
+  press(a, 'End');
+  expect(document.activeElement).to.equal(c);
+  press(c, 'a');
+  expect(document.activeElement, 'typeahead reads the label').to.equal(a);
+
+  input.focus();
+  expect(press(input, 'Home').defaultPrevented, 'a field keeps its caret keys').to.equal(false);
+  expect(document.activeElement).to.equal(input);
+  press(input, 'ArrowUp');
+  expect(document.activeElement, 'the arrows leave it for the choices').to.equal(c);
+});
+
+/** A picker at `offset` px down a 200px scrolling box, inside a bordered card that does not clip. */
+function pickerInBox(offset: number) {
+  const box = document.createElement('div');
+  box.style.cssText = 'height: 200px; overflow-y: auto; margin: 20px';
+  const card = document.createElement('div');
+  card.style.cssText = `border: 1px solid; padding: ${offset}px 8px 8px`;
+  const picker = document.createElement('dl-picker') as DlPicker;
+  picker.setAttribute('value', 'a');
+  picker.innerHTML = '<button type="button" data-picker-trigger>Choose</button>'
+    + '<div class="dl-popover dl-anchored" data-picker-panel role="dialog" aria-label="Pick one">'
+    + Array.from({length: 12}, (_, index) => `<button type="button" class="dl-popover-item" value="${index ? `v${index}` : 'a'}">`
+      + `<span class="dl-popover-radio"></span>Choice ${index}</button>`).join('') + '</div>';
+  card.append(picker);
+  box.append(card);
+  document.body.append(box);
+  return {box, card, picker, panel: picker.querySelector<HTMLElement>('[data-picker-panel]')!, trigger: picker.querySelector<HTMLElement>('button')!};
+}
+
+it('opens below its trigger where the scroll container has room, and scrolls nothing but its own panel to the chosen choice', () => {
+  const {box, card, picker, panel} = pickerInBox(0);
+  picker.value = 'v11';
+  picker.show();
+  const [at, within] = [panel.getBoundingClientRect(), box.getBoundingClientRect()];
+
+  expect(panel.classList.contains('dl-anchored--above'), 'room below, so it opens below').to.equal(false);
+  expect([box.scrollTop, card.scrollTop], 'no ancestor was scrolled to show a choice').to.deep.equal([0, 0]);
+  expect(at.bottom, 'bounded to the room it opens into').to.be.at.most(within.bottom);
+  expect(panel.scrollTop, 'the panel itself is scrolled to the chosen choice').to.be.greaterThan(0);
+  const chosen = panel.querySelector('[value="v11"]')!.getBoundingClientRect();
+  expect([chosen.top >= at.top - 0.5, chosen.bottom <= at.bottom + 0.5]).to.deep.equal([true, true]);
+});
+
+it('opens upward where the space below cannot hold the panel and the space above has more, and a click on its last choice lands on it', () => {
+  const {box, card, picker, panel, trigger} = pickerInBox(150);
+  box.scrollTop = box.scrollHeight;
+  const before = box.scrollTop;
+  picker.show('last');
+  const [at, within, from] = [panel.getBoundingClientRect(), box.getBoundingClientRect(), trigger.getBoundingClientRect()];
+
+  expect(panel.classList.contains('dl-anchored--above')).to.equal(true);
+  expect([at.top >= within.top, at.bottom <= from.top + 0.5]).to.deep.equal([true, true]);
+  expect([box.scrollTop, card.scrollTop], 'nothing around it moved').to.deep.equal([before, 0]);
+  const last = panel.querySelector('[value="v11"]')!.getBoundingClientRect();
+  expect(document.elementFromPoint((last.left + last.right) / 2, (last.top + last.bottom) / 2), 'the last choice is not cut by the card or the box')
+    .to.equal(panel.querySelector('[value="v11"]'));
+});
+
+it('closes on Escape from anywhere and gives the trigger focus back, but not on the Escape of an IME composition', () => {
+  const {picker, trigger, input, outside} = pickerOf();
+  trigger.click();
+  input.focus();
+
+  for (const composing of [{isComposing: true}, {keyCode: 229}]) {
+    expect(press(input, 'Escape', composing).defaultPrevented, 'the composition keeps its key').to.equal(false);
+    expect(picker.open).to.equal(true);
+  }
+  const closing = new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true});
+  document.dispatchEvent(closing);
+  expect([closing.defaultPrevented, picker.open, document.activeElement]).to.deep.equal([true, false, trigger]);
+
+  // Escape with nothing open is nobody's: the page's own handlers still hear it.
+  outside.focus();
+  const idle = new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true});
+  document.dispatchEvent(idle);
+  expect(idle.defaultPrevented).to.equal(false);
+});
+
+it('takes the Escape of a modal dialog it stands in before the dialog does, and leaves the next one to it', async () => {
+  const {picker, trigger} = pickerOf();
+  const dialog = document.createElement('dialog');
+  document.body.append(dialog);
+  dialog.append(picker);
+  dialog.showModal();
+  try {
+    trigger.click();
+    expect(picker.open).to.equal(true);
+    await sendKeys({press: 'Escape'});
+    expect([picker.open, dialog.open, document.activeElement], 'the picker closes first').to.deep.equal([false, true, trigger]);
+    await sendKeys({press: 'Escape'});
+    expect(dialog.open, 'and the dialog closes on the next').to.equal(false);
+  } finally {
+    dialog.close();
+  }
+});
+
+it('raises a change with the chosen value, closes, and returns focus to the trigger, and stays silent for the value it has', () => {
+  const {picker, trigger, a, b, panel, changes} = pickerOf();
+  trigger.click();
+
+  a.click();
+  expect(changes).to.deep.equal(['a']);
+  expect([picker.value, a.getAttribute('aria-current'), b.getAttribute('aria-current')]).to.deep.equal(['a', 'true', null]);
+  expect([picker.open, panel.hidden, trigger.getAttribute('aria-expanded'), document.activeElement]).to.deep.equal([false, true, 'false', trigger]);
+
+  trigger.click();
+  a.click();
+  expect(changes, 'choosing what is chosen is no change').to.deep.equal(['a']);
+  expect(picker.open).to.equal(false);
+});
+
+it('closes for a click outside it and for focus that leaves it, and leaves focus where it went', async () => {
+  const {picker, trigger, input, outside} = pickerOf();
+  // The click that outside dismissal listens for is armed on the open picker's next task.
+  const nextTask = (): Promise<void> => new Promise((resolve) => { setTimeout(resolve, 0); });
+
+  trigger.click();
+  await nextTask();
+  outside.click();
+  expect(picker.open, 'a click outside').to.equal(false);
+
+  trigger.click();
+  outside.focus();
+  expect([picker.open, document.activeElement], 'focus moving out').to.deep.equal([false, outside]);
+
+  trigger.click();
+  await nextTask();
+  input.focus();
+  input.click();
+  expect(picker.open, 'a click inside is not outside').to.equal(true);
+
+  picker.remove();
+  expect(picker.open, 'it comes back closed').to.equal(false);
+  document.body.append(picker);
+  expect(trigger.getAttribute('aria-expanded')).to.equal('false');
+  expect(picker.querySelector<HTMLElement>('[data-picker-panel]')!.hidden).to.equal(true);
+});
+
+it('toggles on the trigger and ends its document listeners with it', () => {
+  const {picker, trigger, outside} = pickerOf();
+  trigger.click();
+  expect(picker.open).to.equal(true);
+  trigger.click();
+  expect(picker.open, 'the trigger closes what it opened').to.equal(false);
+
+  const idle = new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true});
+  outside.focus();
+  document.dispatchEvent(idle);
+  expect(idle.defaultPrevented, 'a closed picker holds no Escape').to.equal(false);
 });
 
 it('opens menus from their button with one key map', () => {
@@ -826,4 +1477,51 @@ it('asks its owner for the default width when the divider is double-clicked', ()
   split.addEventListener('dl-split-reset', (event) => resets.push(event));
   split.divider.dispatchEvent(new MouseEvent('dblclick', {bubbles: true}));
   expect(resets.length, 'a reset is a request: the default width belongs to whoever owns the panel').to.equal(1);
+});
+
+it('paints the nav-item count pill on the action and danger roles, and keeps it visible under forced colors', async function () {
+  const host = document.createElement('nav');
+  document.body.append(host);
+  render(html`
+    <button class="dl-nav-item" type="button" aria-label="Notices, 3 waiting">
+      <span class="dl-nav-item-icon">${icon('bell', {size: 'sm'})}</span>
+      <span class="dl-nav-item-text"><span class="dl-nav-item-label">Notices</span></span>
+      <span class="dl-nav-item-status dl-nav-item-status--count" data-action aria-hidden="true">3</span>
+    </button>
+    <button class="dl-nav-item" type="button" aria-label="Alerts, 2 waiting">
+      <span class="dl-nav-item-icon">${icon('bell', {size: 'sm'})}</span>
+      <span class="dl-nav-item-text"><span class="dl-nav-item-label">Alerts</span></span>
+      <span class="dl-nav-item-status dl-nav-item-status--count" data-tone="alert" data-alert aria-hidden="true">2</span>
+    </button>
+  `, host);
+  const action = host.querySelector<HTMLElement>('[data-action]')!;
+  const alert = host.querySelector<HTMLElement>('[data-alert]')!;
+
+  for (const mode of [null, 'light'] as const) {
+    if (mode) document.documentElement.dataset.colorMode = mode;
+    else delete document.documentElement.dataset.colorMode;
+    expect(getComputedStyle(action).backgroundColor).to.equal(tokenOf('background-color', '--color-action-bg'));
+    expect(getComputedStyle(action).color).to.equal(tokenOf('color', '--color-on-action'));
+    expect(getComputedStyle(alert).backgroundColor).to.equal(tokenOf('background-color', '--color-danger-bg'));
+    expect(getComputedStyle(alert).color).to.equal(tokenOf('color', '--color-on-danger'));
+  }
+  delete document.documentElement.dataset.colorMode;
+
+  try {
+    await emulateMedia({forcedColors: 'active'});
+    if (!matchMedia('(forced-colors: active)').matches) this.skip();
+    const probe = document.createElement('div');
+    probe.style.backgroundColor = 'Highlight';
+    probe.style.color = 'HighlightText';
+    document.body.append(probe);
+    const highlight = getComputedStyle(probe).backgroundColor;
+    const highlightText = getComputedStyle(probe).color;
+    probe.remove();
+    expect(getComputedStyle(action).backgroundColor).to.equal(highlight);
+    expect(getComputedStyle(action).color).to.equal(highlightText);
+    expect(getComputedStyle(alert).backgroundColor).to.equal(highlight);
+    expect(getComputedStyle(alert).color).to.equal(highlightText);
+  } finally {
+    await emulateMedia({forcedColors: 'none'});
+  }
 });

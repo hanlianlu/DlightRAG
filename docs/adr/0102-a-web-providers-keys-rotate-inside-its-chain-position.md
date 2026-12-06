@@ -1,6 +1,6 @@
 # ADR 0102 — a Web provider's keys rotate inside its chain position
 
-**Status**: Accepted on 2026-11-24.
+**Status**: Accepted on 2026-11-24. Amended by [ADR 0127](0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md): a provider's key pool is the keys of its Model Connection, its chain position is an entry of the Model Bindings' Web chains, and `answer.web_sources` and its `.env` variables are retired; the rotation rule here stands.
 
 **摘要**：Web 搜索与网页提取原来每个供应商（Exa、Tavily、DeepSeek）只能配一个 API key；第二条额度或第二个账号只能靠改 `api_key` 顶掉旧 key，第一条额度用尽后整条链就落到下一家。现在每个供应商携带一组可互换的 key：`api_keys` 是唯一的设置，没有单 key 别名，单 key 就是长度为 1 的池子；供应商在自己这一个链位上轮换所有 key（每次取最久未使用的一把），只有全部 key 都因凭证/额度/频率被拒之后，有序链才落到下一级供应商。轮换是通用能力：`engine.credential_rotation.CredentialPool` 只管"下一个用谁、谁说过 not now、什么时候值得探一次"，不认识任何供应商；`web_sources/rotation.RotatingWebSource` 用工厂把一个 provider 适配器按 key 实例化并套上池子。搜索与提取各自独立轮换；池子全部耗尽时整家供应商被冷却一分钟，模型侧契约不变。
 

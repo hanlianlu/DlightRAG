@@ -1,6 +1,7 @@
 # tests/unit/citations/test_processor.py
-from dlightrag.engine.answer.citations.contracts import SourceReference
-from dlightrag.engine.answer.citations.processor import CitationProcessor, CitationResult
+from dlightrag.engine.evidence.citations.contracts import SourceReference
+from dlightrag.engine.evidence.citations.processor import CitationProcessor, CitationResult
+from tests.support.evidence import passages
 
 
 def _metadata(file_name: str, file_path: str, **extra):
@@ -73,7 +74,7 @@ def _make_sources():
 def test_process_basic():
     contexts = _make_contexts()
     sources = _make_sources()
-    proc = CitationProcessor(contexts=contexts, available_sources=sources)
+    proc = CitationProcessor(passages(contexts), available_sources=sources)
     result = proc.process("Growth was strong [1-1] and trends are positive [2-1].")
 
     assert isinstance(result, CitationResult)
@@ -88,7 +89,7 @@ def test_process_basic():
 def test_process_removes_invalid_citations():
     contexts = _make_contexts()
     sources = _make_sources()
-    proc = CitationProcessor(contexts=contexts, available_sources=sources)
+    proc = CitationProcessor(passages(contexts), available_sources=sources)
     result = proc.process("Valid [1-1] and hallucinated [3-1] and [1-99].")
 
     assert "[1-1]" in result.answer
@@ -97,7 +98,7 @@ def test_process_removes_invalid_citations():
 
 
 def test_process_empty_answer():
-    proc = CitationProcessor(contexts=[], available_sources=[])
+    proc = CitationProcessor(passages([]), available_sources=[])
     result = proc.process("")
     assert result.answer == ""
     assert result.sources == []
@@ -106,7 +107,7 @@ def test_process_empty_answer():
 def test_cited_chunks_populated():
     contexts = _make_contexts()
     sources = _make_sources()
-    proc = CitationProcessor(contexts=contexts, available_sources=sources)
+    proc = CitationProcessor(passages(contexts), available_sources=sources)
     result = proc.process("See [1-1].")
     assert "1" in result.cited_chunks
     assert "c1" in result.cited_chunks["1"]
@@ -115,7 +116,7 @@ def test_cited_chunks_populated():
 def test_doc_level_and_chunk_level_sources_follow_inline_order():
     contexts = _make_contexts()
     sources = _make_sources()
-    proc = CitationProcessor(contexts=contexts, available_sources=sources)
+    proc = CitationProcessor(passages(contexts), available_sources=sources)
     result = proc.process("Overall trend is positive [2]. Growth was strong [1-1].")
 
     assert [s.id for s in result.sources] == ["2", "1"]
@@ -136,7 +137,7 @@ def test_image_only_chunk_is_citable():
     ]
     sources = [_source("1", "/data/chart.pdf", title="chart.pdf")]
 
-    proc = CitationProcessor(contexts=contexts, available_sources=sources)
+    proc = CitationProcessor(passages(contexts), available_sources=sources)
     result = proc.process("The chart shows the trend [1-1].")
 
     assert result.answer == "The chart shows the trend [1-1]."
@@ -167,7 +168,7 @@ def test_source_catalog_metadata_is_preserved():
         )
     ]
 
-    proc = CitationProcessor(contexts=contexts, available_sources=sources)
+    proc = CitationProcessor(passages(contexts), available_sources=sources)
     result = proc.process("Evidence [1-1].")
 
     assert result.sources[0].title == "Catalog title"
@@ -205,7 +206,7 @@ class TestCitationProcessorFlatPageNumber:
             _source("1", "/data/doc.pdf", title="doc.pdf"),
         ]
 
-        processor = CitationProcessor(contexts=contexts, available_sources=sources)
+        processor = CitationProcessor(passages(contexts), available_sources=sources)
         result = processor.process("According to [1], the data shows...")
 
         assert len(result.sources) == 1

@@ -25,8 +25,8 @@ from dlightrag.adapters.http.browser.deps import (
 from dlightrag.application.access.principal import (
     owner_id_from_user,
 )
-from dlightrag.application.answer_runs.service import AnswerService
-from dlightrag.application.answer_runs.timeline import RunTimelinePosition, RunTimelineStep
+from dlightrag.application.answer.service import Answers
+from dlightrag.application.answer.views.timeline import RunTimelinePosition, RunTimelineStep
 from dlightrag.application.web_conversations.service import WebConversationService
 
 from ._step_cursor import decode_step_cursor, encode_step_cursor
@@ -120,8 +120,8 @@ async def answer_run_step_search(
                 status_code=422, detail="`before` must be a cursor this route stated"
             )
     application = get_application(request)
-    answers: AnswerService = application.answers
-    read = await answers.search_run_steps(
+    answers: Answers = application.answers
+    read = await answers.observation.search_steps(
         owner_id=owner_id_from_user(user),
         run_id=run_id,
         query=q,

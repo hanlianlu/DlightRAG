@@ -6,7 +6,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import ANY, AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -17,7 +17,9 @@ from dlightrag.application.retrieval.service import (
     RetrievalSettings,
     RetrieveRequest,
 )
+from dlightrag.engine.ai.bindings import ConnectionRevokedError, current_pin
 from dlightrag.engine.ai.capacity import ModelProfile
+from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.telemetry import NoopTelemetry
 from dlightrag.engine.rag.retrieval.models import (
     MetadataFilter,
@@ -29,6 +31,14 @@ from dlightrag.engine.rag.retrieval.results import (
 from dlightrag.engine.rag.retrieval.runtime import RetrievalPlannerRuntime
 from dlightrag.engine.rag.workspace.pool import WorkspacePool
 from dlightrag.engine.rag.workspace.workspace_rag import WorkspaceRag
+from tests.support.model_connections import (
+    StaticBindings,
+    StaticBindingsSource,
+    StaticRerankers,
+    static_source,
+)
+
+_BINDINGS = StaticBindings()
 
 
 class _Planner:
@@ -49,8 +59,8 @@ class _Planners:
     def __init__(self, planner=None) -> None:
         self._planner = planner or _Planner()
 
-    def planner_for(self, model_profile: Any | None = None) -> Any:
-        del model_profile
+    def planner_for(self, bindings: Any, model_profile: Any | None = None) -> Any:
+        del bindings, model_profile
         return self._planner
 
     async def aclose(self) -> None:
@@ -65,9 +75,10 @@ async def _execute_request(service: RetrievalService, request: RetrieveRequest) 
         )
     service.warm(request.workspaces)
     images = tuple(dict(image) for image in request.query_images)
-    descriptions = await service.prepare_query_images(images)
+    descriptions = await service.prepare_query_images(_BINDINGS, images)
     return await service.retrieve_result(
         request.query,
+        bindings=_BINDINGS,
         workspaces=request.workspaces,
         retrieval=RetrievalOptions(
             top_k=request.top_k,
@@ -100,6 +111,7 @@ async def test_explicit_filters_and_bm25_override_planner_inference() -> None:
     projector = Mock()
     projector.return_value = ProjectedRetrieval(contexts={}, sources=())
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=pool,
         planners=_Planners(planner),
         schema_lookup=AsyncMock(return_value={}),
@@ -112,6 +124,8 @@ async def test_explicit_filters_and_bm25_override_planner_inference() -> None:
             query_image_limit=4,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     await _execute_request(
@@ -147,6 +161,7 @@ async def test_retrieve_projects_lightrag_mix_trace_vocabulary() -> None:
         )
     )
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=pool,
         planners=_Planners(),
         schema_lookup=AsyncMock(return_value={}),
@@ -159,6 +174,8 @@ async def test_retrieve_projects_lightrag_mix_trace_vocabulary() -> None:
             query_image_limit=4,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     response = await _execute_request(
@@ -177,6 +194,7 @@ async def test_schema_cache_is_set_keyed_bounded_and_uses_stale_on_refresh_failu
     now = 0.0
     lookup = AsyncMock(return_value={"revision": "current"})
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=AsyncMock(),
         planners=_Planners(),
         schema_lookup=lookup,
@@ -190,6 +208,8 @@ async def test_schema_cache_is_set_keyed_bounded_and_uses_stale_on_refresh_failu
         ),
         telemetry=NoopTelemetry(),
         clock=lambda: now,
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     first = await service.schema_for(("legal", "finance"))
@@ -213,6 +233,7 @@ async def test_schema_cache_is_set_keyed_bounded_and_uses_stale_on_refresh_failu
 async def test_cold_schema_failure_is_retried_and_recovered() -> None:
     lookup = AsyncMock(side_effect=RuntimeError("database unavailable"))
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=AsyncMock(),
         planners=_Planners(),
         schema_lookup=lookup,
@@ -225,6 +246,8 @@ async def test_cold_schema_failure_is_retried_and_recovered() -> None:
             query_image_limit=4,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     assert await service.schema_for(("reports",)) == {}
@@ -245,6 +268,7 @@ async def test_schema_lookup_is_single_flight_and_cache_is_not_mutable_by_caller
         return {"custom_keys": ["department"]}
 
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=AsyncMock(),
         planners=_Planners(),
         schema_lookup=lookup,
@@ -257,6 +281,8 @@ async def test_schema_lookup_is_single_flight_and_cache_is_not_mutable_by_caller
             query_image_limit=4,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     first = asyncio.create_task(service.schema_for(("reports",)))
@@ -281,6 +307,7 @@ async def test_schema_ttl_starts_when_successful_refresh_enters_cache() -> None:
 
     lookup = AsyncMock(side_effect=slow_lookup)
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=AsyncMock(),
         planners=_Planners(),
         schema_lookup=lookup,
@@ -294,6 +321,8 @@ async def test_schema_ttl_starts_when_successful_refresh_enters_cache() -> None:
         ),
         telemetry=NoopTelemetry(),
         clock=lambda: now,
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     assert await service.schema_for(("reports",)) == {"revision": "current"}
@@ -322,6 +351,7 @@ async def test_raw_retrieval_uses_history_profile_without_inline_projection_or_t
     projector = Mock()
     projector.side_effect = AssertionError("raw retrieval must not project")
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=pool,
         planners=planners,
         schema_lookup=AsyncMock(return_value={}),
@@ -334,11 +364,14 @@ async def test_raw_retrieval_uses_history_profile_without_inline_projection_or_t
             query_image_limit=4,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
     history = ({"role": "user", "content": "earlier"},)
 
     result = await service.retrieve_result(
         "query",
+        bindings=_BINDINGS,
         workspaces=("reports",),
         conversation_history=history,
         image_descriptions=("Image 1: chart",),
@@ -347,7 +380,7 @@ async def test_raw_retrieval_uses_history_profile_without_inline_projection_or_t
     )
 
     assert result is runtime.aretrieve.return_value
-    planners.planner_for.assert_called_once_with(profile)
+    planners.planner_for.assert_called_once_with(_BINDINGS, profile)
     assert planner.plan.await_args is not None
     assert planner.plan.await_args.kwargs["conversation_history"] == history
     assert planner.plan.await_args.kwargs["preserve_query"] is True
@@ -375,6 +408,7 @@ async def test_requested_workspace_schema_is_passed_to_planner() -> None:
     projector = Mock()
     projector.return_value = ProjectedRetrieval(contexts={}, sources=())
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=pool,
         planners=_Planners(planner),
         schema_lookup=lookup,
@@ -387,6 +421,8 @@ async def test_requested_workspace_schema_is_passed_to_planner() -> None:
             query_image_limit=4,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     await _execute_request(service, RetrieveRequest(query="query", workspaces=("reports",)))
@@ -426,6 +462,7 @@ async def test_retrieve_starts_workspace_warmup_before_planning() -> None:
     projector = Mock()
     projector.return_value = ProjectedRetrieval(contexts={}, sources=())
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=pool,
         planners=_Planners(planner),
         schema_lookup=AsyncMock(return_value={}),
@@ -438,6 +475,8 @@ async def test_retrieve_starts_workspace_warmup_before_planning() -> None:
             query_image_limit=4,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     task = asyncio.create_task(
@@ -463,6 +502,7 @@ async def test_one_thousand_identical_service_warms_share_one_outer_task() -> No
     pool = AsyncMock()
     pool.warm.side_effect = warm
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=pool,
         planners=_Planners(),
         schema_lookup=AsyncMock(return_value={}),
@@ -475,6 +515,8 @@ async def test_one_thousand_identical_service_warms_share_one_outer_task() -> No
             query_image_limit=4,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     for index in range(1000):
@@ -500,6 +542,7 @@ async def test_coalesced_warm_failure_is_observed_once() -> None:
     pool = AsyncMock()
     pool.warm.side_effect = warm
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=pool,
         planners=_Planners(),
         schema_lookup=AsyncMock(return_value={}),
@@ -512,6 +555,8 @@ async def test_coalesced_warm_failure_is_observed_once() -> None:
             query_image_limit=4,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     with patch("dlightrag.application.retrieval.service.logger.debug") as log_debug:
@@ -544,6 +589,7 @@ async def test_service_close_cancels_only_its_waiter_not_the_pool_flight() -> No
 
     pool = WorkspacePool(build=build)
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=pool,
         planners=_Planners(),
         schema_lookup=AsyncMock(return_value={}),
@@ -556,6 +602,8 @@ async def test_service_close_cancels_only_its_waiter_not_the_pool_flight() -> No
             query_image_limit=4,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     service.warm(("reports",))
@@ -588,6 +636,7 @@ async def test_close_cancels_warmups_and_closed_service_starts_no_new_warmup() -
     pool.warm.side_effect = warm
     planners = _Planners()
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=pool,
         planners=planners,
         schema_lookup=AsyncMock(return_value={}),
@@ -600,6 +649,8 @@ async def test_close_cancels_warmups_and_closed_service_starts_no_new_warmup() -
             query_image_limit=4,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     service.warm(("reports",))
@@ -614,9 +665,9 @@ async def test_close_cancels_warmups_and_closed_service_starts_no_new_warmup() -
     with pytest.raises(CorpusUnavailableError, match="Retrieval service is closed"):
         await _execute_request(service, request)
     with pytest.raises(CorpusUnavailableError, match="Retrieval service is closed"):
-        await service.retrieve_result("closed", workspaces=("reports",))
+        await service.retrieve_result("closed", bindings=_BINDINGS, workspaces=("reports",))
     with pytest.raises(CorpusUnavailableError, match="Retrieval service is closed"):
-        service.planner_for()
+        service.planner_for(_BINDINGS)
 
 
 async def test_concurrent_service_close_callers_join_the_same_cleanup() -> None:
@@ -630,6 +681,7 @@ async def test_concurrent_service_close_callers_join_the_same_cleanup() -> None:
 
     planners.aclose = close_planners  # type: ignore[method-assign]
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=AsyncMock(),
         planners=planners,
         schema_lookup=AsyncMock(return_value={}),
@@ -642,6 +694,8 @@ async def test_concurrent_service_close_callers_join_the_same_cleanup() -> None:
             query_image_limit=4,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     first = asyncio.create_task(service.aclose())
@@ -664,6 +718,7 @@ async def test_visual_disabled_does_not_receive_raw_query_images() -> None:
     projector = Mock()
     projector.return_value = ProjectedRetrieval(contexts={}, sources=())
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=pool,
         planners=_Planners(),
         schema_lookup=AsyncMock(return_value={}),
@@ -676,6 +731,8 @@ async def test_visual_disabled_does_not_receive_raw_query_images() -> None:
             query_image_limit=1,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     response = await _execute_request(
@@ -687,7 +744,7 @@ async def test_visual_disabled_does_not_receive_raw_query_images() -> None:
         ),
     )
 
-    image_preparer.assert_awaited_once_with(images)
+    image_preparer.assert_awaited_once_with(_BINDINGS, images)
     assert "query_image_blocks" not in runtime.aretrieve.await_args.kwargs
     assert "prepared_visual_query" not in runtime.aretrieve.await_args.kwargs
     assert response.image_descriptions == ["Image 1: chart"]
@@ -707,6 +764,7 @@ async def test_multiple_workspaces_use_federated_retrieval() -> None:
     projector = Mock()
     projector.return_value = ProjectedRetrieval(contexts={}, sources=())
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=pool,
         planners=_Planners(),
         schema_lookup=AsyncMock(return_value={}),
@@ -720,6 +778,8 @@ async def test_multiple_workspaces_use_federated_retrieval() -> None:
             workspace_fanout_concurrency=3,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     with patch(
@@ -755,14 +815,13 @@ _FEDERATION_SETTINGS = RetrievalSettings(
 )
 
 
-def _federated_service(
-    *,
-    factory: Any = None,
-) -> RetrievalService:
-    """One federation-test service with a mock pool, projector, and planner."""
+def _federated_service(*, rerankers: StaticRerankers | None = None) -> RetrievalService:
+    """One federation-test service with a mock pool, projector, and planner, whose head is another
+    revision than the one its requests pin."""
     projector = Mock()
     projector.return_value = ProjectedRetrieval(contexts={}, sources=())
     return RetrievalService(
+        rerankers=rerankers or StaticRerankers(),
         pool=AsyncMock(),
         planners=_Planners(),
         schema_lookup=AsyncMock(return_value={}),
@@ -770,7 +829,8 @@ def _federated_service(
         projector=projector,
         settings=_FEDERATION_SETTINGS,
         telemetry=NoopTelemetry(),
-        federated_reranker_factory=factory,
+        bindings=StaticBindingsSource(StaticBindings(revision="sha256:head")),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
 
@@ -808,17 +868,37 @@ async def test_federated_policy_reuses_the_requested_chunk_budget() -> None:
     assert policy.chunk_top_k == 3
 
 
-async def test_federated_rerank_flag_resolves_the_injected_reranker_once() -> None:
-    reranker = AsyncMock()
-    factory = Mock(return_value=reranker)
-    service = _federated_service(factory=factory)
+async def test_federated_rerank_flag_resolves_the_pinned_revisions_reranker_for_each_request() -> (
+    None
+):
+    reranker = SimpleNamespace(func=AsyncMock())
+    rerankers = StaticRerankers(reranker)
+    service = _federated_service(rerankers=rerankers)
 
     with _patched_federated_retrieve() as federated:
         for _ in range(2):
             await _execute_request(service, _flagged_request())
 
-    factory.assert_called_once()
-    assert all(call.kwargs["reranker"] is reranker for call in federated.await_args_list)
+    # The service's head is another revision: a Run resolves on the one it pinned.
+    assert rerankers.resolved == [_BINDINGS.revision] * 2
+    for call in federated.await_args_list:
+        assert call.kwargs["reranker"] is reranker.func
+        # Each workspace of the federation reranks on the same revision's reranker.
+        assert call.kwargs["rerank"] is reranker
+
+
+async def test_a_workspace_retrieval_reranks_without_the_federated_flag() -> None:
+    reranker = SimpleNamespace(func=AsyncMock())
+    runtime = AsyncMock()
+    runtime.aretrieve.return_value = RetrievalResult()
+    service = _federated_service(rerankers=StaticRerankers(reranker))
+    service._pool.acquire.return_value = runtime  # type: ignore[attr-defined]
+
+    await _execute_request(
+        service, RetrieveRequest(query="query", workspaces=("reports",), federated_rerank=False)
+    )
+
+    assert runtime.aretrieve.await_args.kwargs["rerank"] is reranker
 
 
 async def test_federated_rerank_flag_without_a_reranker_marks_unavailable() -> None:
@@ -832,73 +912,79 @@ async def test_federated_rerank_flag_without_a_reranker_marks_unavailable() -> N
     assert response.trace["federated_rerank_unavailable"] is True
 
 
-async def test_federated_rerank_factory_failure_is_remembered_not_retried() -> None:
-    factory = Mock(side_effect=RuntimeError("build boom"))
-    service = _federated_service(factory=factory)
-
-    with _patched_federated_retrieve(trace={"federated": True}):
-        for _ in range(2):
-            await _execute_request(service, _flagged_request())
-
-    factory.assert_called_once()
-
-
-async def test_federated_rerank_factory_returning_none_marks_unavailable_once() -> None:
-    """rerank.enabled=false makes the factory yield None; the flag degrades to
-    the default path with an unavailable marker, memoized across requests."""
-    factory = Mock(return_value=None)
-    service = _federated_service(factory=factory)
+async def test_a_reranker_that_fails_to_build_degrades_one_retrieval_and_is_built_again() -> None:
+    reranker = SimpleNamespace(func=AsyncMock())
+    rerankers = StaticRerankers(reranker)
+    rerankers.fail_with = RuntimeError("build boom")
+    service = _federated_service(rerankers=rerankers)
 
     with _patched_federated_retrieve(trace={"federated": True}) as federated:
-        for _ in range(2):
-            await _execute_request(service, _flagged_request())
+        first = await _execute_request(service, _flagged_request())
+        await _execute_request(service, _flagged_request())
 
-    factory.assert_called_once()
-    assert all(call.kwargs["reranker"] is None for call in federated.await_args_list)
+    assert first.trace["federated_rerank_unavailable"] is True
+    assert [call.kwargs["reranker"] for call in federated.await_args_list] == [
+        None,
+        reranker.func,
+    ]
 
 
-async def test_planner_runtime_caches_by_profile_and_closes_its_model_once() -> None:
+async def test_a_revoked_rerank_connection_fails_the_retrieval_instead_of_degrading_it() -> None:
+    rerankers = StaticRerankers()
+    rerankers.fail_with = ConnectionRevokedError("revoked")
+    service = _federated_service(rerankers=rerankers)
+
+    with _patched_federated_retrieve(), pytest.raises(ConnectionRevokedError):
+        await _execute_request(service, _flagged_request())
+
+
+async def test_planner_runtime_builds_one_client_per_settings_and_key_and_closes_it_once() -> None:
     default_profile = ModelProfile(context_window_tokens=200_000)
     pinned_profile = ModelProfile(context_window_tokens=125_000)
-    model_settings = Mock()
     scheduler = Mock()
-    model = AsyncMock()
+    models = [AsyncMock(return_value="plan"), AsyncMock(return_value="plan")]
+    rotated = StaticBindings(ModelSettings(model="test-model", api_key="rotated"))
 
     with patch(
-        "dlightrag.engine.rag.retrieval.runtime.CompletionModel",
-        return_value=model,
+        "dlightrag.engine.rag.retrieval.runtime.CompletionModel", side_effect=models
     ) as create_model:
         runtime = RetrievalPlannerRuntime(
-            model_settings=model_settings,
-            default_profile=lambda: default_profile,
+            default_profile=lambda _bindings: default_profile,
             scheduler=scheduler,
             telemetry=NoopTelemetry(),
         )
-        default_planner = runtime.planner_for()
-        pinned_planner = runtime.planner_for(pinned_profile)
-
-        assert runtime.planner_for() is default_planner
-        assert runtime.planner_for(pinned_profile) is pinned_planner
-        assert pinned_planner is not default_planner
-        create_model.assert_called_once_with(
-            model_settings,
-            scheduler=scheduler,
-            telemetry=ANY,
-        )
+        default_planner = runtime.planner_for(_BINDINGS)
+        pinned_planner = runtime.planner_for(_BINDINGS, pinned_profile)
+        other = runtime.planner_for(StaticBindings(revision="sha256:other"))
+        # A planner holds no client and opens no key until it makes a call, and leases one then.
+        assert create_model.call_count == 0
+        for planner in (default_planner, pinned_planner, other):
+            assert await cast(Any, planner)._llm_func(messages=[]) == "plan"
+        # The other revision reads the same settings and key, so it calls the same client.
+        assert create_model.call_count == 1
+        assert default_planner._model_profile == default_profile
+        assert pinned_planner._model_profile == pinned_profile
+        # The same settings after a rotation are another client, built by the next call, and the
+        # old key's client is retired as soon as nothing is calling through it.
+        assert await cast(Any, runtime.planner_for(rotated))._llm_func(messages=[]) == "plan"
+        assert create_model.call_count == 2
+        await asyncio.sleep(0)
+        models[0].aclose.assert_awaited_once()
 
         await runtime.aclose()
         await runtime.aclose()
 
-    model.aclose.assert_awaited_once()
+    for model in models:
+        model.aclose.assert_awaited_once()
     with pytest.raises(RuntimeError, match="closed"):
-        runtime.planner_for()
+        runtime.planner_for(_BINDINGS)
 
 
 async def test_concurrent_planner_runtime_close_callers_join_model_cleanup() -> None:
     default_profile = ModelProfile(context_window_tokens=200_000)
     close_started = asyncio.Event()
     release_close = asyncio.Event()
-    model = AsyncMock()
+    model = AsyncMock(return_value="plan")
 
     async def close_model() -> None:
         close_started.set()
@@ -907,12 +993,11 @@ async def test_concurrent_planner_runtime_close_callers_join_model_cleanup() -> 
     model.aclose.side_effect = close_model
     with patch("dlightrag.engine.rag.retrieval.runtime.CompletionModel", return_value=model):
         runtime = RetrievalPlannerRuntime(
-            model_settings=Mock(),
-            default_profile=lambda: default_profile,
+            default_profile=lambda _bindings: default_profile,
             scheduler=Mock(),
             telemetry=NoopTelemetry(),
         )
-        runtime.planner_for()
+        await cast(Any, runtime.planner_for(_BINDINGS))._llm_func(messages=[])
         first = asyncio.create_task(runtime.aclose())
         await close_started.wait()
         second = asyncio.create_task(runtime.aclose())
@@ -936,6 +1021,7 @@ async def test_retrieval_waits_for_the_dependency_that_keeps_a_workspace_down() 
         "Workspace 'default' is temporarily unavailable", component="providers"
     )
     service = RetrievalService(
+        rerankers=StaticRerankers(),
         pool=pool,
         planners=_Planners(Mock()),
         schema_lookup=AsyncMock(return_value={}),
@@ -948,9 +1034,53 @@ async def test_retrieval_waits_for_the_dependency_that_keeps_a_workspace_down() 
             query_image_limit=4,
         ),
         telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
     )
 
     with pytest.raises(ApplicationUnavailableError, match="model provider") as refused:
         await service._acquire("default")
 
     assert classify_transient_dependency(refused.value) == "providers"
+
+
+@pytest.mark.parametrize("workspaces", [("finance",), ("finance", "legal")])
+async def test_the_search_runs_on_the_revision_the_retrieval_is_pinned_to(
+    workspaces: tuple[str, ...],
+) -> None:
+    """LightRAG's keyword and embedding calls inside the search resolve the pin from the context
+    the search runs in, for one workspace and for the tasks a federation fans out."""
+    pins: list[str | None] = []
+
+    async def aretrieve(*_args: Any, **_kwargs: Any) -> RetrievalResult:
+        pins.append(current_pin())
+        return RetrievalResult(contexts={"chunks": [], "entities": [], "relationships": []})
+
+    runtime = AsyncMock()
+    runtime.aretrieve.side_effect = aretrieve
+    pool = AsyncMock()
+    pool.acquire.return_value = runtime
+    service = RetrievalService(
+        rerankers=StaticRerankers(),
+        pool=pool,
+        planners=_Planners(),
+        schema_lookup=AsyncMock(return_value={}),
+        image_preparer=AsyncMock(return_value=[]),
+        projector=Mock(),
+        settings=RetrievalSettings(
+            default_top_k=8, default_chunk_top_k=5, timeout_seconds=30, query_image_limit=4
+        ),
+        telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
+    )
+
+    await service.retrieve_result(
+        "report",
+        bindings=StaticBindings(revision="sha256:pinned"),
+        workspaces=workspaces,
+        retrieval=RetrievalOptions(),
+    )
+
+    assert pins == ["sha256:pinned"] * len(workspaces)
+    assert current_pin() is None

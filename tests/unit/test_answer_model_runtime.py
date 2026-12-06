@@ -2,26 +2,28 @@
 """Answer-owned model runtime behavior."""
 
 import asyncio
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from dlightrag.engine.ai.capacity import ModelProfile
-from dlightrag.engine.ai.scheduler import ModelScheduler
-from dlightrag.engine.ai.settings import ModelRoleSettings, ModelSettings
-from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
-from dlightrag.engine.answer.images import AnswerImagePolicy
-from dlightrag.engine.answer.model_runtime import (
+from dlightrag.application.answer.model_runtime import (
     AnswerModelRuntime,
     AnswerModelRuntimeClosedError,
     AnswerModelRuntimeSettings,
-    WebSourceRuntimeSettings,
 )
-from dlightrag.engine.answer.web_sources.rotation import RotatingWebSource
+from dlightrag.engine.agent.run.images import RunImagePolicy
+from dlightrag.engine.ai.bindings import BrowserStep, ConnectionRevokedError
+from dlightrag.engine.ai.capacity import ModelProfile
+from dlightrag.engine.ai.client_cache import ClientKey
+from dlightrag.engine.ai.scheduler import ModelScheduler
+from dlightrag.engine.ai.settings import ModelSettings
+from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
+from tests.support.model_connections import StaticBindings, StaticPosition
 
 
-def _policy(profile: ModelProfile) -> AnswerImagePolicy:
-    return AnswerImagePolicy(
+def _policy(profile: ModelProfile) -> RunImagePolicy:
+    return RunImagePolicy(
         max_images=3 if profile.supports_images else 0,
         max_total_bytes=3_000_000,
         max_bytes_per_image=1_000_000,
@@ -33,78 +35,124 @@ def _policy(profile: ModelProfile) -> AnswerImagePolicy:
     )
 
 
-def _runtime(
-    *,
-    vlm_profile: ModelProfile | None = None,
-    web_sources: WebSourceRuntimeSettings | None = None,
-) -> AnswerModelRuntime:
-    settings = AnswerModelRuntimeSettings(
-        model_roles=ModelRoleSettings(
-            default=ModelSettings(provider="openai", model="test-model", api_key="test")
-        ),
-        web_sources=web_sources
-        or WebSourceRuntimeSettings(
-            exa_api_keys=("exa-test",),
-            search_providers=("exa",),
-            extract_providers=("exa",),
-        ),
-        query_image_limit=3,
-    )
+def _runtime(*, vlm_profile: ModelProfile | None = None) -> AnswerModelRuntime:
     return AnswerModelRuntime(
-        settings=settings,
+        settings=AnswerModelRuntimeSettings(query_image_limit=3),
         scheduler=ModelScheduler(max_concurrency=1),
         telemetry=NOOP_TELEMETRY,
         answer_image_policy=_policy,
         vlm_image_policy=_policy,
-        vlm_profile=lambda: (
+        vlm_profile=lambda _bindings: (
             vlm_profile or ModelProfile(context_window_tokens=10_000, supports_images=True)
         ),
     )
 
 
-def test_synthesizer_cache_reuses_one_model_across_profiles() -> None:
+def _bindings(revision: str = "sha256:a", key: str = "key-1", **roles: ModelSettings):
+    return StaticBindings(
+        ModelSettings(provider="openai", model="test-model", api_key=key),
+        revision=revision,
+        **roles,
+    )
+
+
+async def _ask(completion: Any) -> Any:
+    """What the answer model answers: a call through the model its holder keeps."""
+    return await cast(Any, completion)()
+
+
+class _Client:
+    """A chat client that says which key it was built with, and whether it was closed."""
+
+    built: list[_Client] = []
+
+    def __init__(self, settings: ModelSettings, **_: object) -> None:
+        self.api_key = settings.api_key
+        self.closed = False
+        _Client.built.append(self)
+
+    async def __call__(self, **_: object) -> str:
+        return str(self.api_key)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def test_a_client_is_reused_for_one_use_and_key() -> None:
     runtime = _runtime()
-    live = ModelProfile(context_window_tokens=10_000, supports_images=True)
-    pinned = ModelProfile(context_window_tokens=8_000, supports_images=False)
-    model = MagicMock()
+    bindings = _bindings()
 
-    with patch(
-        "dlightrag.engine.answer.model_runtime.CompletionModel", return_value=model
-    ) as create:
-        live_synthesizer = runtime.answer_synthesizer(live)
-        pinned_synthesizer = runtime.answer_synthesizer(pinned)
+    with patch("dlightrag.application.answer.model_runtime.CompletionModel", _Client):
+        _Client.built.clear()
+        first = runtime.answer_completion(bindings)
+        second = runtime.answer_completion(bindings)
+        assert await _ask(first) == await _ask(second) == "key-1"
 
-    assert runtime.answer_synthesizer(live) is live_synthesizer
-    assert runtime.answer_synthesizer(pinned) is pinned_synthesizer
-    assert live_synthesizer.model_func is model
-    assert pinned_synthesizer.model_func is model
-    create.assert_called_once()
+    assert len(_Client.built) == 1
 
 
-def test_synthesizer_failure_does_not_construct_provider() -> None:
+async def test_a_rotated_key_gets_the_next_call_a_new_client_and_a_revision_shares_one() -> None:
     runtime = _runtime()
-    profile = ModelProfile(context_window_tokens=10_000)
 
-    with (
-        patch(
-            "dlightrag.engine.answer.model_runtime.AnswerSynthesizer",
-            side_effect=RuntimeError("synthesizer failed"),
-        ),
-        patch("dlightrag.engine.answer.model_runtime.CompletionModel") as completion,
-        pytest.raises(RuntimeError, match="synthesizer failed"),
-    ):
-        runtime.answer_synthesizer(profile)
+    with patch("dlightrag.application.answer.model_runtime.CompletionModel", _Client):
+        _Client.built.clear()
+        used = [
+            await _ask(runtime.answer_completion(_bindings())),
+            # The same revision, whose Connection was rotated: the registry hands out the new key.
+            await _ask(runtime.answer_completion(_bindings(key="key-2"))),
+            # Another revision that reads the same settings and key shares that client; a Run
+            # pinned to it and a Run on the head call one.
+            await _ask(runtime.answer_completion(_bindings("sha256:b", key="key-2"))),
+            # A Run still on the old key's revision gets a client for it, which retires the new.
+            await _ask(runtime.answer_completion(_bindings())),
+        ]
+        await asyncio.sleep(0)
 
-    completion.assert_not_called()
+    assert used == ["key-1", "key-2", "key-2", "key-1"]
+    assert [(client.api_key, client.closed) for client in _Client.built] == [
+        ("key-1", True),
+        ("key-2", True),
+        ("key-1", False),
+    ]
+
+
+async def test_a_run_holding_its_tool_model_sees_a_rotation_on_the_next_call() -> None:
+    runtime = _runtime()
+    bindings = _bindings()
+    used: list[str | None] = []
+
+    class Client:
+        def __init__(self, settings: ModelSettings, **_: object) -> None:
+            self.settings = settings
+
+        async def __call__(self, **_: object) -> str:
+            used.append(self.settings.api_key)
+            return "turn"
+
+        async def aclose(self) -> None:
+            return None
+
+    with patch("dlightrag.application.answer.model_runtime.ToolModel", Client):
+        held = runtime.live_tool_model(bindings, "query")
+        assert await held() == "turn"
+        bindings.roles["query"] = ModelSettings(model="test-model", api_key="rotated")
+        assert await held() == "turn"
+        bindings.fail_with = ConnectionRevokedError("revoked")
+        with pytest.raises(ConnectionRevokedError):
+            await held()
+
+    assert used == ["key-1", "rotated"]
 
 
 async def test_close_is_idempotent_and_prevents_recreation() -> None:
     runtime = _runtime()
-    components = [AsyncMock(), AsyncMock(), AsyncMock(), AsyncMock()]
-    runtime._tool_models[("query", None)] = components[0]
-    runtime._answer_model = components[1]
-    runtime._vlm_model = components[2]
-    runtime._web_sources = components[3]
+    bindings = _bindings()
+    components = [AsyncMock(), AsyncMock(), AsyncMock()]
+    runtime._tool_models.lease(
+        ClientKey.of(bindings.chat("query")), lambda: components[0]
+    ).release()
+    runtime._completions.lease(ClientKey.of(bindings.chat("vlm")), lambda: components[1]).release()
+    runtime._web = components[2]
 
     await runtime.aclose()
     await runtime.aclose()
@@ -112,98 +160,43 @@ async def test_close_is_idempotent_and_prevents_recreation() -> None:
     for component in components:
         component.aclose.assert_awaited_once()
     with pytest.raises(AnswerModelRuntimeClosedError):
-        runtime.query_tool_model()
+        runtime.lease_tool_model(bindings, "query")
     with pytest.raises(AnswerModelRuntimeClosedError):
-        runtime.vlm_func()
+        runtime.vlm_func(bindings)
     with pytest.raises(AnswerModelRuntimeClosedError):
-        runtime.web_sources()
+        runtime.web_sources(bindings)
 
 
-def test_the_browser_in_the_extract_chain_is_bound_per_run_and_builds_no_hosted_provider() -> None:
-    chain = WebSourceRuntimeSettings(
-        exa_api_keys=("exa-test",), search_providers=("exa",), extract_providers=("exa", "browser")
+def test_the_browser_alone_in_the_extract_chain_is_bound_per_run_and_names_no_hosted_provider() -> (
+    None
+):
+    exa, browser = StaticPosition("exa"), BrowserStep()
+
+    chain = _runtime().web_sources(
+        StaticBindings().with_uses(web_search=[exa], web_extract=[exa, browser])
     )
-    only_browser = WebSourceRuntimeSettings(extract_providers=("browser",))
+    only_browser = _runtime().web_sources(StaticBindings().with_uses(web_extract=[browser]))
+    nothing = _runtime().web_sources(StaticBindings())
 
-    assert _runtime(web_sources=chain).web_sources() is not None
-    assert _runtime(web_sources=only_browser).web_sources() is None
-
-
-async def test_every_configured_provider_joins_the_chains_in_their_configured_order() -> None:
-    settings = WebSourceRuntimeSettings(
-        exa_api_keys=("exa-test",),
-        tavily_api_keys=("tavily-test",),
-        deepseek_api_keys=("deepseek-test",),
-        search_providers=("exa", "tavily", "deepseek"),
-        extract_providers=("exa", "tavily", "deepseek", "browser"),
-    )
-    runtime = _runtime(web_sources=settings)
-
-    service = runtime.web_sources()
-
-    assert service is not None and service.search_enabled
-    assert [provider.name for provider in service._search_providers] == [
-        "exa",
-        "tavily",
-        "deepseek",
-    ]
-    assert [provider.name for provider in service._extract_providers] == [
-        "exa",
-        "tavily",
-        "deepseek",
-    ]
-    assert "deepseek-test" not in repr(settings)
-    await runtime.aclose()
+    assert chain is not None and chain.search_enabled
+    assert only_browser is None and nothing is None
 
 
-async def test_every_key_of_a_provider_joins_one_rotation_pool() -> None:
-    """A second account multiplies a source's quota; the chain still has one Exa entry."""
-    settings = WebSourceRuntimeSettings(
-        exa_api_keys=("exa-one", "exa-two"),
-        tavily_api_keys=("tavily-one", "tavily-two", "tavily-three"),
-        search_providers=("exa", "tavily"),
-        extract_providers=("exa",),
-    )
-    runtime = _runtime(web_sources=settings)
-
-    service = runtime.web_sources()
-
-    assert service is not None
-    exa, tavily = service._search_providers
-    assert isinstance(exa, RotatingWebSource) and isinstance(tavily, RotatingWebSource)
-    assert [item.secret for item in exa._search_pool.credentials] == ["exa-one", "exa-two"]
-    assert [item.secret for item in tavily._search_pool.credentials] == [
-        "tavily-one",
-        "tavily-two",
-        "tavily-three",
-    ]
-    # One wrapper serves both operations of a provider, so its clients close once.
-    assert service._extract_providers == (exa,)
-    assert "exa-one" not in repr(settings) and "tavily-one" not in repr(settings)
-    await runtime.aclose()
-
-
-async def test_deepseek_alone_is_a_complete_web_source() -> None:
-    runtime = _runtime(
-        web_sources=WebSourceRuntimeSettings(
-            deepseek_api_keys=("deepseek-test",),
-            search_providers=("deepseek",),
-            extract_providers=("deepseek",),
-        )
+def test_a_chain_of_hosted_extract_alone_is_a_web_source_without_search() -> None:
+    chains = _runtime().web_sources(
+        StaticBindings().with_uses(web_extract=[StaticPosition("tavily")])
     )
 
-    service = runtime.web_sources()
-
-    assert service is not None
-    assert [provider.name for provider in service._search_providers] == ["deepseek"]
-    await runtime.aclose()
+    assert chains is not None and not chains.search_enabled
 
 
 def test_query_image_describer_follows_vlm_profile() -> None:
     runtime = _runtime()
 
-    with patch("dlightrag.engine.answer.model_runtime.CompletionModel", return_value=MagicMock()):
-        describer = runtime.query_image_describer()
+    with patch(
+        "dlightrag.application.answer.model_runtime.CompletionModel", return_value=MagicMock()
+    ):
+        describer = runtime.query_image_describer(_bindings())
 
     assert describer._max_images == 3
     assert describer._image_policy.max_images == 3
@@ -214,8 +207,8 @@ async def test_query_image_describer_is_disabled_without_vlm_support() -> None:
         vlm_profile=ModelProfile(context_window_tokens=10_000, supports_images=False)
     )
 
-    with patch("dlightrag.engine.answer.model_runtime.CompletionModel") as create:
-        describer = runtime.query_image_describer()
+    with patch("dlightrag.application.answer.model_runtime.CompletionModel") as create:
+        describer = runtime.query_image_describer(_bindings())
 
     assert describer._max_images == 0
     assert await describer.describe([{"type": "image_url", "image_url": {"url": "data:x"}}]) == []
@@ -233,7 +226,7 @@ async def test_repeated_cancellation_still_joins_model_shutdown() -> None:
         await release_close.wait()
 
     model.aclose.side_effect = close
-    runtime._answer_model = model
+    runtime._completions.lease(ClientKey.of(_bindings().chat("query")), lambda: model).release()
     closing = asyncio.create_task(runtime.aclose())
     await close_started.wait()
 

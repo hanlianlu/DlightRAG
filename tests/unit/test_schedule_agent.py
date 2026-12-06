@@ -10,12 +10,7 @@ from typing import Any, cast
 import pytest
 
 from dlightrag.adapters.http.schedules import schedule_payload
-from dlightrag.application.access.principal import UserContext, owner_id_from_user
-from dlightrag.application.config.sections import SchedulesSettings
-from dlightrag.application.schedules.agent import AgentSchedules, OwnerCallers
-from dlightrag.application.schedules.model import ScheduleState
-from dlightrag.application.schedules.service import ScheduleService
-from dlightrag.engine.answer.tools.schedules import (
+from dlightrag.agent_modules.schedules.tools import (
     SCHEDULE_INVALID,
     SCHEDULE_LIMIT,
     SCHEDULE_NOT_FOUND,
@@ -23,6 +18,11 @@ from dlightrag.engine.answer.tools.schedules import (
     SCHEDULE_UNAVAILABLE,
     ScheduleRefusal,
 )
+from dlightrag.application.access.principal import UserContext, owner_id_from_user
+from dlightrag.application.config.sections import SchedulesSettings
+from dlightrag.application.schedules.agent import AgentSchedules, OwnerCallers
+from dlightrag.application.schedules.model import ScheduleState
+from dlightrag.application.schedules.service import ScheduleService
 from tests.support.schedules import Clock, FakeScheduleStore
 
 NOW = datetime(2026, 12, 7, 10, 0, 20, tzinfo=UTC)

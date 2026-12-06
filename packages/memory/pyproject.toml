@@ -2,16 +2,16 @@
 
 [project]
 name = "dlightrag-memory"
-version = "3.0.9"
+version = "4.0.0"
 description = "Reusable cross-conversation profile memory for DlightRAG"
 requires-python = ">=3.14"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 maintainers = [{ name = "HanlianLyu" }, { name = "hllyu" }]
 dependencies = [
-    "asyncpg>=0.31.0",
-    "mcp>=2.0.0",
-    "pydantic>=2.11.0",
+    "asyncpg>=0.32.0",
+    "mcp>=2.3.0",
+    "pydantic>=2.14.4",
 ]
 
 [project.scripts]
@@ -19,7 +19,7 @@ dlightrag-memory-mcp = "dlightrag_memory.mcp_server:main"
 
 [build-system]
 # Forward-only policy: CI verifies new backend releases; do not add an upper bound.
-requires = ["uv_build>=0.11.21"]
+requires = ["uv_build>=0.13.13"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]

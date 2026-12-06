@@ -3,8 +3,8 @@
 
 import pytest
 
-from dlightrag.engine.answer.router import AnswerModeRouter, RoutingFailedError
-from dlightrag.engine.answer.runs.routing import decide_resolved_mode
+from dlightrag.application.answer.records.routing import decide_resolved_mode
+from dlightrag.application.answer.router import AnswerModeRouter, RoutingFailedError
 
 
 def test_explicit_mode_resolves_without_a_router() -> None:

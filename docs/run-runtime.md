@@ -51,15 +51,18 @@ fingerprints and profiles, and model-catalogue and context-policy revisions. It
 keeps query-image bytes only while nonterminal; its terminal envelope keeps
 their count and SHA-256 digests. Answer also pins routing, its Agent Session and
 Lane, history, Resources, image descriptions, its Agent Plan, and a random
-resource identity that mints every Resource handle and cursor of the Run.
+resource identity that mints every Resource handle and cursor of the Run, and the
+sandbox egress profile its Runtime Policy named when it was accepted, so a recovered
+attempt opens its sandbox with the network access the Run was accepted with.
 Credentials take no part in a handle, so handles survive credential rotation.
 Execution rechecks the pins and fails closed rather than run with changed
 semantics.
 
-An executor ends each attempt with success, failure, a deferral, a wait for
-repair (Corpus Mutations only), or a terminal it committed itself. A transient
-interruption of corpus storage, the parser, a model provider, or the Agentspace
-volume defers the Run:
+An executor ends each attempt with success, failure, a deferral, or a wait for
+repair (Corpus Mutations only). A transient interruption of corpus storage, the
+parser, a model provider, the Agentspace volume, the Agent sandbox service, or
+the operational database (a dropped connection, or a transaction PostgreSQL
+rolls back beside another, at a Session commit) defers the Run:
 it checkpoints, releases its execution slot, and becomes claimable again at
 `next_attempt_at`, with backoff from five seconds (two for Corpus Mutations)
 doubling to 60. A Run has ten deferrals across all dependencies, about six to
@@ -134,7 +137,7 @@ Recovery and Fork rebuild from the selected local Context Projection, never from
 a remote response or conversation id.
 
 A Lane is held while it has an active Operation, and its Lane state names the
-holder, the Run that accepted it; a Fast reservation names its Run the same way.
+holder, the Run that accepted it.
 A Run's Operations hold the Lane one at a time, so the held one is the Run's
 program counter: a recovered attempt drives it to its end before it takes new
 input from pending follow-ups, controls, or Child results, takes no input twice,
@@ -142,8 +145,8 @@ and never succeeds while an Operation it accepted is open. A Run that finds its
 Lane held by another Run that is still nonterminal fails. A holder that has
 ended, whether cancelled while queued, swept, abandoned, out of deferrals, or
 refused as incompatible, can never release the Lane, so the next Run on it
-closes what that holder left: its Operation through the typed close a
-cancellation takes, or its reservation, keeping the unanswered question.
+closes the Operation that holder left, through the typed close a cancellation
+takes.
 
 Before each provider call the Runtime commits the exact request snapshot and
 attempt. Assistant settlement records the complete response and its ordered Tool
@@ -199,6 +202,14 @@ URIs (the transient request snapshot holds them until the assistant settles): a
 recovered Run re-renders no corpus pixels while its text and citations survive,
 and a missing or mismatched attachment blob fails the Run.
 
+A Run's processes run in one sandbox of its own, created when its first process starts and
+killed before the Run settles ([ADR 0122](adr/0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)).
+No process state is durable: a recovered attempt starts a new sandbox on first need, over
+the same Agentspace epoch, and the process tools are `never` effects, so a call interrupted by
+the crash settles `outcome_unknown`. A sandbox service that does not answer defers the Run as an
+`agent_sandbox` outage. A sandbox whose Run no longer holds a live lease at the epoch it was
+made for is killed by a periodic sweep, and its TTL ends it if nothing else does.
+
 A Fork opens its Lane at the parent Run's recorded Fork Point, not at the source
 Lane's current head, and a parent with no recorded Fork Point refuses the Fork
 with a remedy ([ADR 0019](adr/0019-turn-accurate-forking-and-the-carry-point.md)).
@@ -216,11 +227,16 @@ no handoff recorded is discarded. Content recovery refuses (a link or special
 file, a copy unlike its stable source, or a committed spill missing or unlike
 its record) fails the Run as `workspace_integrity_error`.
 
-Fast never enters the Agent interpreter. Acceptance appends the user message
-and a Host turn reservation. Before the assistant settles, the Host stages the
-complete canonical result at a deterministic stage, so a crash after the
-assistant commit ends the Run from that stage without retrieval or generation.
-A failure before staging clears the reservation and keeps the unanswered input.
+Fast is an Answer with no tools and one model call, driven by this Runtime under
+its own Plan. Retrieval is part of assembling its request: compaction is decided
+first, through the Runtime's own compaction states, then retrieval runs and the
+Request Snapshot commits in one transaction with the packed evidence it was built
+from. A crash before that commit repeats an assembly that only reads; a crash
+after it sends the same request again and finalizes the answer against the same
+evidence, with no second retrieval. A failure ends the Operation with the public
+kind and message the Answer fails with, keeps the unanswered question on the
+Lane, and never faults the Session. A Fast model call is asked once: a transient
+provider failure defers the Run instead of asking again.
 
 ## Lanes
 
@@ -578,11 +594,21 @@ starts claiming only once its cancellation listener is listening
 ([Operations](operations.md#runruntime-and-durable-query-and-corpus-mutation-runs)).
 
 Before it starts claiming, a process checks every active Retrieval and Answer
-Run against its own configuration. An active Retrieval whose pinned models,
-model catalogue, or context policy no longer match stops startup until it is
-drained or cancelled. An incompatible Answer does not: it fails when claimed,
-before any effect, and Research re-checks its pins before every provider and
-Tool effect.
+Run for what this release must still be able to execute: its stored input
+reads, it pins all five model selectors, and its context policy is this
+release's. A Retrieval that fails stops startup until it is drained or
+cancelled. An incompatible Answer does not: it fails when claimed, before any
+effect, and Research re-checks its Agent Plan before every provider and Tool
+effect. Which models a Run uses is not checked: a Run pins the Model Bindings
+revision at its door and resolves every model, rerank and Web use through it to
+the end ([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)),
+so a publication moves only the Runs accepted after it and needs no draining.
+Keys are not pinned: a rotation reaches a Run's next call, a Connection revoked
+since ends it as `model_connection_revoked`, and keys the key ring cannot open
+defer it with the usual backoff. A Run accepted before the pin existed resolves
+at the head, and ends as `incompatible_answer_run` or
+`retrieval_input_incompatible` ("start a new Run") where the head's models are
+not the ones it was accepted with.
 
 ### Leases And Fencing
 
@@ -597,7 +623,7 @@ fails to answer is retried, not taken as lease loss.
 
 A free worker reclaims a `running` Run whose lease expired.
 `durable_progress_version` advances with each fenced settlement: a model turn,
-a compaction, an effect, a Fast stage, or a Corpus Mutation checkpoint. The
+a compaction, an effect, or a Corpus Mutation checkpoint. The
 fourth consecutive reclaim without progress in between fails the Run as
 `run_abandoned`, so a long Run that keeps settling progress survives more
 restarts; the bound is fixed. The sweeper runs every second without a slot: it

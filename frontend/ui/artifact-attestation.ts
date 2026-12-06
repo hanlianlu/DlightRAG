@@ -42,7 +42,7 @@ import type {ArtifactAttestation} from '../api/conversations.ts';
 import {icon} from '../design-system/index.ts';
 
 /** What each reason in the server's closed vocabulary says in a reader's words. The tokens are the
- *  ones `application/answer/provenance.py` publishes; `ui/i18n-catalog.structure.test.ts` holds
+ *  ones `application/provenance.py` publishes; `ui/i18n-catalog.structure.test.ts` holds
  *  this map and the catalog to each other, so a reason cannot arrive without copy. */
 const REASON_TEXT: Record<string, string> = {
   no_skill_loaded: 'the Run loaded no Agent Skill at all',

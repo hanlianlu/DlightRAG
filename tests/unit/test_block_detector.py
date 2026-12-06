@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import pytest
 
-from dlightrag.engine.answer.agent_browser.block import (
+from dlightrag.engine.agent.run.agent_browser.block import (
     detect_block,
     refused_on_navigation,
 )
-from dlightrag.engine.answer.agent_browser.contracts import (
+from dlightrag.engine.agent.run.agent_browser.contracts import (
     refusal_failure,
 )
 

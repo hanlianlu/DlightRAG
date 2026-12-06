@@ -11,8 +11,8 @@ from dlightrag.application.access.workspaces import (
     AccessGate,
     WorkspaceRecord,
 )
+from dlightrag.application.answer.client_contracts import ClientContractModel
 from dlightrag.application.corpus_admin.mutations import CorpusMutationAction
-from dlightrag.engine.answer.client_contracts import ClientContractModel
 
 _MUTATIONS: tuple[CorpusMutationAction, ...] = get_args(CorpusMutationAction.__value__)
 

@@ -8,7 +8,8 @@ from fastapi.testclient import TestClient
 
 from dlightrag.adapters.http.errors import error_type_for_status, install_error_handlers
 from dlightrag.application.access.control import AccessDeniedError
-from dlightrag.application.answer_runs.service import ActiveRunLimitError
+from dlightrag.application.answer.errors import ACTIVE_RUN_LIMIT_MESSAGE
+from dlightrag.application.answer.service.contracts import ActiveRunLimitError
 from dlightrag.application.errors import (
     ApplicationClosedError,
     CorpusUnavailableError,
@@ -17,7 +18,6 @@ from dlightrag.application.errors import (
 )
 from dlightrag.application.memory.errors import MemoryDisabledError
 from dlightrag.application.runs import IdempotencyKeyConflict, RunAdmissionLimitExceededError
-from dlightrag.engine.answer.errors import ACTIVE_RUN_LIMIT_MESSAGE
 
 
 @pytest.mark.parametrize(

@@ -5,10 +5,12 @@ import {setViewport} from '@web/test-runner-commands';
 import {type AnswerArtifact, type AnswerPresentation, getArtifactPresentationAt} from '../api/conversations.ts';
 import {defineDesignSystemElements} from '../design-system/index.ts';
 import type {ChatTurnView} from '../lib/chat-views.ts';
-import {productionHandles} from '../stores/app-handles.ts';
+import {createAppHandles, productionHandles} from '../stores/app-handles.ts';
+import {NoticeStore} from '../stores/notice-store.ts';
 import {bootstrapResponse} from '../testing/app.ts';
 import {pressArea, seriousViolations} from '../testing/axe.ts';
 import {buttonNamed, waitFor} from '../testing/dom.ts';
+import {modelsRoutes, OLDER, OPENROUTER, REVISION, wireChat, wireDocument, wireRevision} from '../testing/models.ts';
 import {
   detailOpen,
   formOpen,
@@ -531,48 +533,67 @@ it('conversation list has no serious axe violations with older conversations to 
   });
 });
 
-it('the Scheduled row, the Schedules dialog, a Schedule\'s detail and the form that makes one have no serious axe violations', async () => {
-  servingSchedules({
-    'GET /web/api/schedules/schedule-weekly-review/fires': () => Response.json({fires: [
-      wireFire('f3', '2099-01-12T07:00:00.000000Z', 'succeeded', {conversation_id: 'conversation-3'}),
-      wireFire('f2', '2099-01-11T07:00:00.000000Z', 'skipped_busy', {reason: 'its previous run is still working'}),
-      wireFire('f1', '2099-01-10T07:00:00.000000Z', 'failed', {reason: 'the model refused'}),
-    ], next_cursor: '2099-01-10T07:00:00.000000Z'}),
-    'POST /web/api/schedules/preview': () => Response.json({zone: 'Europe/Stockholm', slots: [
-      {at: '2099-01-05T07:00:00.000000Z', local: '2099-01-05T08:00:00+01:00'},
-    ]}),
-  }, [
-    wireSchedule('Weekly review', {changed_by: 'agent', prompt: Array.from({length: 7}, (_, index) => `Line ${index + 1} of the prompt.`).join('\n')}),
-    wireSchedule('Filing watch', {state: 'paused', pause_reason: 'paused by its owner', next_fire_at: null}),
-    wireSchedule('Launch', {state: 'completed', cron: null, at: '2026-12-01T07:00:00Z', next_fire_at: null}),
-  ]);
-  const app = document.createElement('div');
-  app.className = 'app';
-  document.body.append(app);
-  const {sidebar, handles} = await mountSidebar(app);
-  useWorkspaces(handles, ['alpha', 'beta'], ['alpha']);
-  // The shell slides the compact drawer in by classing the body.
-  document.body.classList.add('conversation-drawer-open');
-  const section = sidebar.querySelector('dl-schedule-section')!;
-  await waitFor(() => section.querySelector('[data-count]') !== null);
-  expect(await seriousViolations(section)).to.deep.equal([]);
+it('the Scheduled row, the Schedules workspace (desktop & mobile), a Schedule\'s detail and the inline form have no serious axe violations', async () => {
+  const previousViewport = {width: window.innerWidth, height: window.innerHeight};
+  try {
+    await setViewport({width: 1400, height: 900});
+    servingSchedules({
+      'GET /web/api/schedules/schedule-weekly-review/fires': () => Response.json({fires: [
+        wireFire('f3', '2099-01-12T07:00:00.000000Z', 'succeeded', {conversation_id: 'conversation-3'}),
+        wireFire('f2', '2099-01-11T07:00:00.000000Z', 'skipped_busy', {reason: 'its previous run is still working'}),
+        wireFire('f1', '2099-01-10T07:00:00.000000Z', 'failed', {reason: 'the model refused'}),
+      ], next_cursor: '2099-01-10T07:00:00.000000Z'}),
+      'POST /web/api/schedules/preview': () => Response.json({zone: 'Europe/Stockholm', slots: [
+        {at: '2099-01-05T07:00:00.000000Z', local: '2099-01-05T08:00:00+01:00'},
+      ]}),
+    }, [
+      wireSchedule('Weekly review', {changed_by: 'agent', prompt: Array.from({length: 7}, (_, index) => `Line ${index + 1} of the prompt.`).join('\n')}),
+      wireSchedule('Filing watch', {state: 'paused', pause_reason: 'paused by its owner', next_fire_at: null}),
+      wireSchedule('Launch', {state: 'completed', cron: null, at: '2026-12-01T07:00:00Z', next_fire_at: null}),
+    ]);
+    const app = document.createElement('div');
+    app.className = 'app';
+    document.body.append(app);
+    const {sidebar, handles} = await mountSidebar(app);
+    useWorkspaces(handles, ['alpha', 'beta'], ['alpha']);
+    // The shell slides the compact drawer in by classing the body.
+    document.body.classList.add('conversation-drawer-open');
+    const section = sidebar.querySelector('dl-schedule-section')!;
+    await waitFor(() => section.querySelector('[data-count]') !== null);
+    expect(await seriousViolations(section)).to.deep.equal([]);
 
-  const list = await listOpen(sidebar);
-  await rowsShown(sidebar, 3);
-  expect(await seriousViolations(list)).to.deep.equal([]);
+    const dialog = await listOpen(sidebar);
+    await rowsShown(sidebar, 3);
+    await detailOpen(sidebar, 'schedule-weekly-review');
+    await waitFor(() => dialog.querySelectorAll('[data-fire]').length === 3);
+    expect(await seriousViolations(dialog)).to.deep.equal([]);
 
-  rowButton(sidebar, 'schedule-weekly-review').click();
-  const detail = await detailOpen(sidebar);
-  await waitFor(() => detail.querySelectorAll('[data-fire]').length === 3);
-  expect(await seriousViolations(detail)).to.deep.equal([]);
-  detail.querySelector<HTMLButtonElement>('[data-action="edit"]')!.click();
-  const form = await formOpen(sidebar);
-  form.querySelector<HTMLButtonElement>('[data-advanced]')!.click();
-  await waitFor(() => form.querySelector('[data-field="ceiling"]') !== null && form.querySelector('[data-next]') !== null);
-  // Weekly shows the day chips, and Advanced shows every field.
-  form.querySelector<HTMLInputElement>('[data-field="frequency"] input[value="weekly"]')!.click();
-  await waitFor(() => form.querySelector('[data-day]') !== null);
-  expect(await seriousViolations(form)).to.deep.equal([]);
+    dialog.querySelector<HTMLButtonElement>('dl-schedule-detail [data-action="edit"]')!.click();
+    await formOpen(sidebar);
+    dialog.querySelector<HTMLButtonElement>('[data-advanced]')!.click();
+    await waitFor(() => dialog.querySelector('[data-field="ceiling"]') !== null && dialog.querySelector('[data-next]') !== null);
+    // Weekly shows the day chips, and Advanced shows every field.
+    dialog.querySelector<HTMLInputElement>('[data-field="frequency"] input[value="weekly"]')!.click();
+    await waitFor(() => dialog.querySelector('[data-day]') !== null);
+    expect(await seriousViolations(dialog)).to.deep.equal([]);
+
+    // Mobile two-level list, detail, and form states.
+    dialog.close();
+    await waitFor(() => !dialog.open);
+    await setViewport({width: 360, height: 640});
+    await listOpen(sidebar);
+    await rowsShown(sidebar, 3);
+    expect(await seriousViolations(dialog)).to.deep.equal([]);
+    rowButton(sidebar, 'schedule-weekly-review').click();
+    await detailOpen(sidebar, 'schedule-weekly-review');
+    await waitFor(() => dialog.querySelectorAll('[data-fire]').length === 3);
+    expect(await seriousViolations(dialog)).to.deep.equal([]);
+    dialog.querySelector<HTMLButtonElement>('dl-schedule-detail [data-action="edit"]')!.click();
+    await formOpen(sidebar);
+    expect(await seriousViolations(dialog)).to.deep.equal([]);
+  } finally {
+    await setViewport(previousViewport);
+  }
 });
 
 it('the Schedules dialog has no serious axe violations while empty, loading, or when the list could not be read', async () => {
@@ -939,6 +960,97 @@ it('Settings MCP consent, credential, and create forms have no serious accessibl
   } finally {window.fetch = originalFetch;}
 });
 
+/** The Models page as an administrator reads it, with every pane's forms and lists open: judged as one page, at the
+ *  width the test has. */
+async function modelsPanesOpen(): Promise<{dialog: HTMLDialogElement; panes: Record<'connections' | 'roles' | 'history', () => Promise<void>>}> {
+  window.fetch = wire({
+    ...modelsRoutes(),
+    'POST /web/api/models/bindings/publish': () => Response.json({
+      detail: 'refused', error_type: 'validation', results: [{where: 'chat.default', step: 'live_check', reason: 'unauthorized'}],
+    }, {status: 422}),
+    'GET /web/api/models/bindings/revisions': () => Response.json({revisions: [wireRevision(REVISION, 'alice'), wireRevision(OLDER, 'bob')]}),
+    [`GET /web/api/models/bindings/revisions/${encodeURIComponent(OLDER)}`]: () => Response.json({...wireRevision(OLDER, 'bob'), document: {
+      ...wireDocument(), chat: {...(wireDocument() as {chat: object}).chat, default: wireChat(OPENROUTER, 'older-model')},
+    }}),
+  }).fetch;
+  const {settings} = mountSettings();
+  settings.canManageModels = true;
+  const dialog = await openSettings(settings, 'models');
+  const page = settings.querySelector('dl-settings-models')!;
+  await waitFor(() => page.querySelector('[role="tablist"]') !== null);
+  const show = async (pane: string) => {
+    page.querySelector<HTMLElement>(`#models-tab-${pane}`)!.click();
+    await page.updateComplete;
+  };
+  return {dialog, panes: {
+    connections: async () => {
+      await show('connections');
+      const connections = page.querySelector('dl-settings-models-connections')!;
+      connections.querySelector<HTMLElement>('[data-add]')!.click();
+      await connections.updateComplete;
+      connections.querySelector<HTMLElement>('[data-add-row="key"]')!.click();
+      connections.querySelector<HTMLElement>('[data-add-row="header"]')!.click();
+      buttonNamed(connections, 'Test OpenRouter')!.click();
+      await connections.updateComplete;
+    },
+    roles: async () => {
+      await show('roles');
+      const roles = page.querySelector('dl-settings-models-roles')!;
+      roles.querySelector<HTMLInputElement>('[data-role="extract"] input[value="own"]')!.click();
+      roles.querySelector<HTMLInputElement>('input[name="models-rerank-enabled"][value="on"]')!.click();
+      roles.querySelectorAll<HTMLElement>('[aria-controls$="-options"]').forEach((disclosure) => { disclosure.click(); });
+      roles.querySelector<HTMLElement>('[data-card="web-search"] [data-add-adapter="tavily"]')!.click();
+      await roles.updateComplete;
+      const model = roles.querySelector<HTMLInputElement>('#models-chat-default-model')!;
+      model.value = 'other';
+      model.dispatchEvent(new Event('change', {bubbles: true}));
+      await roles.updateComplete;
+      roles.querySelector<HTMLButtonElement>('[data-publish]')!.click();
+      await waitFor(() => roles.querySelector('[data-failure]') !== null);
+      // A picker that is open is part of the page a reader meets.
+      roles.querySelector<HTMLElement>('[data-card="embedding"] [data-picker-trigger]')!.click();
+    },
+    history: async () => {
+      await show('history');
+      const history = page.querySelector('dl-settings-models-history')!;
+      await waitFor(() => history.querySelectorAll('[data-view]').length === 2);
+      // The older revision, so the page shows what restoring it would change and the button that does.
+      const view = history.querySelector<HTMLElement>(`[data-revision="${OLDER}"] [data-view]`)!;
+      view.click();
+      await waitFor(() => view.getAttribute('aria-expanded') === 'true');
+    },
+  }};
+}
+
+it('the Settings Models panes, with their forms and a refused publication open, have no serious violations', async () => {
+  const originalFetch = window.fetch;
+  try {
+    const {dialog, panes} = await modelsPanesOpen();
+    await panes.connections();
+    expect(await seriousViolations(dialog), 'connections').to.deep.equal([]);
+    await panes.roles();
+    expect(await seriousViolations(dialog), 'roles').to.deep.equal([]);
+    await panes.history();
+    expect(await seriousViolations(dialog), 'history').to.deep.equal([]);
+  } finally {window.fetch = originalFetch;}
+});
+
+it('the Settings Models panes at the width of a phone have no serious violations', async () => {
+  const originalFetch = window.fetch;
+  const originalViewport = {width: window.innerWidth, height: window.innerHeight};
+  try {
+    await setViewport({width: 390, height: 844});
+    const {dialog, panes} = await modelsPanesOpen();
+    for (const pane of ['connections', 'roles', 'history'] as const) {
+      await panes[pane]();
+      expect(await seriousViolations(dialog), `${pane} on a phone`).to.deep.equal([]);
+    }
+  } finally {
+    window.fetch = originalFetch;
+    await setViewport(originalViewport);
+  }
+});
+
 it('every page of the Settings dialog has no serious accessible-name or structure violations', async () => {
   const originalFetch = window.fetch;
   window.fetch = wire({
@@ -967,7 +1079,7 @@ it('every page of the Settings dialog has no serious accessible-name or structur
   try {
     const {settings} = mountSettings();
     const dialog = await openSettings(settings);
-    for (const section of ['connections', 'agent-accounts', 'memory', 'skills', 'conversations', 'privacy', 'language']) {
+    for (const section of ['connections', 'agent-accounts', 'memory', 'skills', 'conversations', 'privacy', 'language', 'notifications']) {
       const row = settings.querySelector<HTMLButtonElement>(`nav [data-section="${section}"]`)!;
       row.click();
       await settings.updateComplete;
@@ -995,4 +1107,49 @@ it('every page of the Settings dialog has no serious accessible-name or structur
       expect(await seriousViolations(dialog), section).to.deep.equal([]);
     }
   } finally {window.fetch = originalFetch;}
+});
+
+it('Settings Notifications has no serious violations with push offered (on and off) and browser permissions', async () => {
+  const originalFetch = window.fetch;
+  const notificationDescriptor = Object.getOwnPropertyDescriptor(window, 'Notification');
+  window.fetch = wire().fetch;
+  try {
+    Object.defineProperty(window, 'Notification', {
+      configurable: true,
+      value: {permission: 'denied'},
+    });
+    const notices = new NoticeStore({
+      api: {
+        putPushSubscription: async () => ({subscriptionId: 'sub-1'}),
+        deletePushSubscription: async () => {},
+      },
+      pushDriver: {
+        isSupported: () => true,
+        permission: () => 'granted',
+        requestPermission: async () => 'granted',
+        getSubscription: async () => ({endpoint: 'https://push.example/sub/1', p256dh: 'p', auth: 'a'}),
+        subscribe: async () => ({endpoint: 'https://push.example/sub/1', p256dh: 'p', auth: 'a'}),
+        unsubscribe: async () => 'https://push.example/sub/1',
+        onPushArrived: () => () => {},
+      },
+    });
+    await notices.configurePush(true, 'vapid-pub-key', 'en');
+    const {settings} = mountSettings();
+    settings.handles = {...createAppHandles(), notices};
+    const dialog = await openSettings(settings, 'notifications');
+    await waitFor(() => settings.querySelector('#notifications-push-switch[aria-checked="true"]') !== null);
+    expect(await seriousViolations(dialog), 'push on + browser denied').to.deep.equal([]);
+
+    Object.defineProperty(window, 'Notification', {
+      configurable: true,
+      value: {permission: 'granted'},
+    });
+    settings.querySelector<HTMLButtonElement>('#notifications-push-switch')!.click();
+    await waitFor(() => settings.querySelector('#notifications-push-switch[aria-checked="false"]') !== null);
+    expect(await seriousViolations(dialog), 'push off + browser granted').to.deep.equal([]);
+  } finally {
+    window.fetch = originalFetch;
+    if (notificationDescriptor) Object.defineProperty(window, 'Notification', notificationDescriptor);
+    else Reflect.deleteProperty(window, 'Notification');
+  }
 });

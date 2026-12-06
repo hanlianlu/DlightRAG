@@ -144,6 +144,26 @@ test('a sign-in refusal was never accepted, so it stays editable without reconci
   actor.send({type: 'DISCARD'});
 });
 
+test('a refusal for want of a configured model is editable and offers no Retry', async () => {
+  let lookups = 0;
+  const adapter: AnswerSubmissionAdapter = {
+    submit: async () => {
+      throw new AnswerSubmissionError(503, 'service_unavailable', 'no model', 'no_model_configured');
+    },
+    lookup: async () => {
+      lookups += 1;
+      return null;
+    },
+  };
+  const actor = createAnswerSubmissionActor({intent, lease: lease(), adapter});
+  actor.start();
+  await waitFor(actor, (snapshot) => !snapshot.matches('submitting'));
+
+  assert.equal(answerSubmissionSnapshot(actor).status, 'editable');
+  assert.equal(lookups, 0, 'nothing was accepted, so there is nothing to look for');
+  actor.send({type: 'DISCARD'});
+});
+
 test('editable failures restore the same lease only after Edit', async () => {
   const held = lease();
   const adapter: AnswerSubmissionAdapter = {

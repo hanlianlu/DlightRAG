@@ -53,6 +53,12 @@ def get_live_browser_service(connection: HTTPConnection) -> LiveBrowserService:
     return get_application(connection).live_browser
 
 
+def web_actor(request: Request) -> str:
+    """Who an administrative change is recorded against: the signed-in user's id."""
+    user = getattr(request.state, "user_context", None)
+    return str(getattr(user, "user_id", None) or "anonymous")
+
+
 def get_web_access_gate(request: Request) -> AccessGate:
     return AccessGate(
         get_application(request).access_control,

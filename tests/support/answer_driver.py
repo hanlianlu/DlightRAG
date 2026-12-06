@@ -1,0 +1,875 @@
+# Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
+"""Whole Answers, driven at the executor layer over a scripted model provider.
+
+``research_rig`` stops at the first model call; ``AnswerWorld`` runs a Run to its end. It builds a
+real ``AnswerExecutor`` over a real ``AnswerModelRuntime`` (real ``ToolModel`` and
+``CompletionModel`` over a ``RecordingProvider``), the real resource resolver, and the in-memory
+Agent Session and workspace stores. The three seams the executor reaches outside its package are
+doubles that record: retrieval (``engine.rag`` answers a fixed ``RetrievalResult`` and notes each
+call) and the run store. What a Run hands back is what it sent a provider and what it stored, so a
+refactor under the executor is checked against bytes, not against its own structure.
+
+The driver relies on what ``AnswerExecutor.execute`` itself uses (a ``RunSession``, the Session
+repository, the stores). Every nondeterministic input is frozen by ``freeze_answer_inputs``.
+"""
+
+from __future__ import annotations
+
+import copy
+import datetime
+import hashlib
+import json
+import uuid
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock, Mock
+
+import pytest
+from dlightrag_memory import MemoryProvenance, MemoryRecord
+from dlightrag_memory.ports import SearchCandidate
+from pydantic import BaseModel
+
+from dlightrag.agent_modules.connections.module import ConnectionsModule
+from dlightrag.application.answer.capabilities import RequestModelContext
+from dlightrag.application.answer.execution.contracts import AnswerExecutorSettings
+from dlightrag.application.answer.execution.executor import AnswerExecutor
+from dlightrag.application.answer.execution.input import (
+    AnswerRunInput,
+    AttachmentReference,
+    PinnedModelProfile,
+    child_model_guidance,
+    model_reasoning_settings,
+)
+from dlightrag.application.answer.highlights import SemanticHighlightSettings
+from dlightrag.application.answer.image_capability import AnswerImageCapability
+from dlightrag.application.answer.model_runtime import (
+    AnswerModelRuntime,
+    AnswerModelRuntimeSettings,
+)
+from dlightrag.application.answer.records.routing import RoutingRecord
+from dlightrag.application.answer.resources.resolver import (
+    AnswerResourceResolver,
+    AnswerResourceSettings,
+)
+from dlightrag.engine.agent.environment.layers import DeclaredLayers
+from dlightrag.engine.agent.run.bindings import (
+    ConnectionResourceOperations,
+    ConnectionSurface,
+    RunConnectionBinding,
+)
+from dlightrag.engine.agent.run.composer import Registry, admit, compose
+from dlightrag.engine.agent.run.contract import Door
+from dlightrag.engine.agent.run.images import RunImagePolicy
+from dlightrag.engine.agent.session.ids import LaneId, SessionId
+from dlightrag.engine.agent.session.plan import AgentRunPlan
+from dlightrag.engine.agent.session.registers import LaneState
+from dlightrag.engine.agent.tools.contracts import ToolDeclaration
+from dlightrag.engine.ai.bindings import Bindings
+from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
+from dlightrag.engine.ai.fingerprints import model_invocation_fingerprint
+from dlightrag.engine.ai.messages import AssistantTurn
+from dlightrag.engine.ai.reasoning import ReasoningLevels, ReasoningProfile
+from dlightrag.engine.ai.scheduler import ModelScheduler
+from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS, ChatModelSelector, ModelSettings
+from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
+from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION
+from dlightrag.engine.rag.retrieval.models import MetadataFilter, RetrievalOptions
+from dlightrag.engine.rag.retrieval.planner import RetrievalPlanner
+from dlightrag.engine.rag.retrieval.results import RetrievalResult
+from dlightrag.engine.runtime.coordinator import LeaseLostError, RunSession
+from dlightrag.engine.runtime.errors import RunExecutionError
+from dlightrag.engine.runtime.records import Succeeded
+from dlightrag.engine.web_sources.rotation import KeyedWebSourceAdapter
+from dlightrag.engine.web_sources.service import WebSourceService
+from tests.support.answer_children import InMemoryChildStore
+from tests.support.host_sandbox import HostSandboxProvider
+from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
+from tests.support.model_connections import StaticBindings, StaticBindingsSource, StaticPosition
+from tests.support.model_provider import ProviderRequest, RecordingProvider
+from tests.support.modules import registry_of, replacing
+from tests.support.plans import fast_run_plan
+from tests.support.tool_shapes import ToolShape
+from tests.support.workspace_store import InMemoryWorkspaceStore
+
+#: The instant every clock the answer path reads is frozen at.
+FROZEN_NOW = datetime.datetime(2026, 3, 14, 9, 26, 53, tzinfo=datetime.UTC)
+#: The salt a Run mints its Resource handles from, fixed so the handles a request prints are too.
+RESOURCE_IDENTITY = "5e" * 32
+OWNER_ID = "owner-golden"
+SESSION_ID = "0192f0a0-0000-7000-8000-000000000001"
+WORKSPACE = "docs"
+
+_REASONING = ReasoningProfile(
+    format="openai",
+    levels=ReasoningLevels(
+        off="none", minimal=None, low="low", medium="medium", high="high", xhigh=None, max=None
+    ),
+)
+#: The facts every role is pinned with. The window puts Fast's compaction trigger at 12,000 tokens,
+#: so a modest history crosses it; reasoning is verified, so the ``medium`` the query role asks for
+#: reaches the wire.
+ANSWER_PROFILE = ModelProfile(
+    context_window_tokens=80_192, max_output_tokens=8_192, reasoning=_REASONING
+)
+#: A deployment's model before it moved to a smaller one. A Run pins the facts it was accepted
+#: with, so earlier turns of a Session may have been accepted under a window that held them whole.
+ROOMY_PROFILE = ModelProfile(
+    context_window_tokens=1_000_000, max_output_tokens=8_192, reasoning=_REASONING
+)
+
+type Step = str | AssistantTurn | Callable[[ProviderRequest], str | AssistantTurn]
+
+
+class Script:
+    """The replies a provider gives, in order within each lane.
+
+    A text step answers a streamed request and a turn step answers a tool turn; either may be a
+    function of the request, for a reply that must name something the request printed. ``route``
+    names the lane (one agent) a request belongs to, so Agents that run concurrently each read
+    their own steps. A request that finds the wrong kind of step, or none, fails the test at once.
+    """
+
+    def __init__(
+        self,
+        steps: Sequence[Step] | Mapping[str, Sequence[Step]],
+        route: Callable[[ProviderRequest], str] | None = None,
+    ) -> None:
+        lanes = steps if isinstance(steps, Mapping) else {"main": steps}
+        self._lanes = {lane: deque(items) for lane, items in lanes.items()}
+        self.route = route or (lambda _request: "main")
+
+    def _take(self, request: ProviderRequest, want: type) -> Any:
+        lane = self.route(request)
+        assert self._lanes[lane], f"the {lane} script ran out at a {want.__name__} request"
+        step = self._lanes[lane].popleft()
+        if callable(step):
+            step = step(request)
+        assert isinstance(step, want), f"the {lane} script has {step!r} for a {want.__name__}"
+        return step
+
+    def tool_turn(self, request: ProviderRequest) -> AssistantTurn:
+        return cast(AssistantTurn, self._take(request, AssistantTurn))
+
+    def text(self, request: ProviderRequest) -> str:
+        return cast(str, self._take(request, str))
+
+    def assert_spent(self) -> None:
+        left = {lane: len(steps) for lane, steps in self._lanes.items() if steps}
+        assert not left, f"scripted replies were never asked for: {left}"
+
+
+class ScriptedRetrieval:
+    """``engine.rag``'s retrieval, answered with fixed results and noting each call it was given.
+
+    ``results`` are served in order, the last repeating. ``after_call`` runs once a result is ready
+    and before it is returned, with the call's number, so a test can end a worker right there.
+    """
+
+    def __init__(
+        self, *results: RetrievalResult, after_call: Callable[[int], None] | None = None
+    ) -> None:
+        self._results = results or (RetrievalResult(),)
+        self._after_call = after_call
+        self.calls: list[dict[str, Any]] = []
+
+    async def __call__(
+        self,
+        query: str,
+        *,
+        bindings: Bindings,
+        workspaces: Sequence[str],
+        conversation_history: Sequence[Mapping[str, object]] | None = None,
+        retrieval: RetrievalOptions = RetrievalOptions(),
+        bm25_query: str | None = None,
+        filters: MetadataFilter | None = None,
+        query_images: Sequence[Mapping[str, Any]] = (),
+        image_descriptions: Sequence[str] = (),
+        preserve_query: bool | None = None,
+        model_profile: ModelProfile | None = None,
+    ) -> RetrievalResult:
+        self.calls.append(
+            {
+                "query": query,
+                "workspaces": list(workspaces),
+                "conversation_history": copy.deepcopy(list(conversation_history or ())),
+                "top_k": retrieval.top_k,
+                "chunk_top_k": retrieval.chunk_top_k,
+                "federated_rerank": retrieval.federated_rerank,
+                "bm25_query": bm25_query,
+                "filters": filters.model_dump(mode="json") if filters is not None else None,
+                "query_images": len(query_images),
+                "image_descriptions": list(image_descriptions),
+                "preserve_query": preserve_query,
+                "model_profile": asdict(model_profile) if model_profile is not None else None,
+            }
+        )
+        number = len(self.calls)
+        result = copy.deepcopy(self._results[min(number, len(self._results)) - 1])
+        if self._after_call is not None:
+            self._after_call(number)
+        return result
+
+
+class WorkerLost(Exception):
+    """A worker that died where the test said it would."""
+
+
+class _FrozenDatetime(datetime.datetime):
+    @classmethod
+    def now(cls, tz: datetime.tzinfo | None = None) -> _FrozenDatetime:
+        return cast(_FrozenDatetime, FROZEN_NOW if tz is None else FROZEN_NOW.astimezone(tz))
+
+
+def freeze_answer_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Freeze the clock line and every identifier the answer path draws.
+
+    Fast's clock line, the Session, Entry and Operation ids (UUIDv7), and the ids Research spills
+    tool output under become counters. A Run's own identities (the salt, the Session, the Run) are
+    passed in by the cases, not drawn.
+    """
+    monkeypatch.setattr("dlightrag.application.answer.fast.composer.datetime", _FrozenDatetime)
+    sessions = iter(range(1, 1_000_000))
+    monkeypatch.setattr(
+        "dlightrag.engine.agent.session.ids.new_uuid7",
+        lambda: str(uuid.UUID(int=next(sessions), version=7)),
+    )
+    spills = iter(range(1, 1_000_000))
+    monkeypatch.setattr(
+        "dlightrag.engine.agent.run.agentspace.uuid4",
+        lambda: uuid.UUID(int=next(spills), version=4),
+    )
+
+
+def role_settings(role: str) -> ModelSettings:
+    """What one chat role is configured with: a model of its own name, and sampling."""
+    return ModelSettings(
+        provider="openai",
+        model=f"golden-{role}",
+        api_key="test-key",
+        base_url="https://gateway.example/v1",
+        temperature=0.2,
+        reasoning="medium" if role == "query" else None,
+        model_kwargs={"top_p": 0.9},
+    )
+
+
+def model_bindings(web_search: Sequence[str] = ()) -> StaticBindings:
+    """The one Model Bindings revision every Run here is accepted on and executed on: a model of
+    its own for each chat role, and a Web Search chain of ``web_search``, in order."""
+    roles: dict[str, Any] = {
+        role: role_settings(role) for role in CHAT_MODEL_SELECTORS if role != "default"
+    }
+    return StaticBindings(role_settings("default"), **roles).with_uses(
+        web_search=[StaticPosition(adapter) for adapter in web_search]
+    )
+
+
+def pinned_models(
+    bindings: StaticBindings, profile: ModelProfile
+) -> tuple[PinnedModelProfile, ...]:
+    """What acceptance pins for every chat role: the endpoint it would call, and what it measured."""
+    return tuple(
+        PinnedModelProfile(
+            role=role,
+            fingerprint=model_invocation_fingerprint(bindings.options(role)),
+            profile=profile,
+            reasoning_settings=model_reasoning_settings(bindings.options(role)),
+        )
+        for role in CHAT_MODEL_SELECTORS
+    )
+
+
+def answer_image_policy(max_images: int = 0) -> RunImagePolicy:
+    """The transport policy of the answer model: images off unless a case opts in."""
+    return RunImagePolicy(
+        max_images=max_images,
+        max_total_bytes=24_000_000,
+        max_bytes_per_image=3_000_000,
+        max_pixels=4_000_000,
+        max_px=1536,
+        min_px=1024,
+        quality=89,
+        min_quality=79,
+    )
+
+
+class _Capabilities:
+    """The capability coordinator's answers the executor takes: pinned profiles and image policy."""
+
+    def __init__(self, image_policy: RunImagePolicy) -> None:
+        self._image_policy = image_policy
+
+    def request_model_context(
+        self, _bindings: Bindings, profiles: Mapping[ChatModelSelector, ModelProfile]
+    ) -> Any:
+        return RequestModelContext(
+            extract=profiles["extract"], query=profiles["query"], vlm=profiles["vlm"]
+        )
+
+    def answer_image_policy(self, _profile: ModelProfile) -> RunImagePolicy:
+        return self._image_policy
+
+    async def pinned_answer_context(self, bindings: Bindings, models: RequestModelContext) -> Any:
+        """The startup probe's answer: a case that gives the model images has a model that takes them."""
+        if self._image_policy.max_images <= 0:
+            return models, None
+        query = bindings.options("query")
+        return models, AnswerImageCapability(
+            status="supported",
+            configured_ceiling=self._image_policy.max_images,
+            effective_max_images=self._image_policy.max_images,
+            provider=query.provider,
+            base_url=query.base_url,
+            model=query.model,
+            failure_kind=None,
+        )
+
+
+class _Planning:
+    """The planner and schema a history is measured against; retrieval itself is a fixed result."""
+
+    def planner_for(
+        self, bindings: Bindings, model_profile: ModelProfile | None = None
+    ) -> RetrievalPlanner:
+        del bindings
+        return RetrievalPlanner(None, model_profile=model_profile or ModelProfile(1_000_000))
+
+    async def schema_for(self, workspaces: Sequence[str]) -> dict[str, Any]:
+        return {"filters": ["year", "region"]}
+
+
+class RunStore(InMemoryChildStore):
+    """The Answer run store as the executor reads it: one routing row, Children, no uploads."""
+
+    def __init__(self, mode: str) -> None:
+        self.fencing_epoch = 1
+        super().__init__(lambda: self.fencing_epoch)
+        self.mode = mode
+
+    async def load_routing(self, *, owner_id: str, run_id: str) -> RoutingRecord:
+        return RoutingRecord(
+            requested_mode=self.mode,
+            valid_modes=(self.mode,),
+            resolved_mode=self.mode,
+            agent_session_id=SESSION_ID,
+            agent_lane_id="main",
+            source_lane_id=None,
+        )
+
+    async def get_run(self, *, owner_id: str, run_id: str) -> None:
+        return None
+
+    async def record_fork_point(self, **_kwargs: Any) -> bool:
+        return True
+
+    async def list_artifact_attachments(self, **_kwargs: Any) -> tuple[()]:
+        return ()
+
+    async def list_fetched_resources(self, **_kwargs: Any) -> tuple[()]:
+        return ()
+
+    async def read_event_page(self, **_kwargs: Any) -> list[Any]:
+        return []
+
+
+class AnswerRepository(MemoryAgentSessionRepository[Any]):
+    """The in-memory Session store, reading back the evidence a Run's request was committed with, as
+    the PostgreSQL adapter does."""
+
+    def __init__(self) -> None:
+        super().__init__(fencing_epoch=1)
+
+    async def load_latest_evidence(self, session_id: Any) -> Any:
+        """The evidence the Session last settled, as the PostgreSQL adapter reads it back."""
+        for _intent, delta in reversed(self.applied_host_deltas(session_id)):
+            if delta.evidence:
+                return delta.evidence[-1]
+        return None
+
+
+def _json(value: object) -> Any:
+    """``value`` as the JSON a fixture stores, so a comparison is on bytes, not on Python types."""
+    return json.loads(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str))
+
+
+@dataclass
+class RunRecord:
+    """One attempt of a Run: what it sent, what retrieval was asked, what the client saw, its end."""
+
+    query: str
+    requests: dict[str, list[ProviderRequest]]
+    retrieval_calls: list[dict[str, Any]]
+    client_events: list[str]
+    tool_events: dict[str, list[dict[str, Any]]]
+    outcome: str
+    result: dict[str, Any] | None
+    #: What the Session held when the attempt ended, for a case that asks to see it.
+    session: dict[str, Any] | None = None
+
+    def as_json(self) -> dict[str, Any]:
+        return _json(
+            {
+                "query": self.query,
+                "outcome": self.outcome,
+                "requests": {
+                    lane: [asdict(request) for request in requests]
+                    for lane, requests in self.requests.items()
+                },
+                "retrieval_calls": self.retrieval_calls,
+                "client_events": self.client_events,
+                "tool_events": self.tool_events,
+                "result": self.result,
+                **({} if self.session is None else {"session": self.session}),
+            }
+        )
+
+
+#: What the driver's executor accepts and holds a Run with: the knowledge base, the Web,
+#: Resources, a sandbox and Artifacts, and Child Sessions. Every other Module is in the registry
+#: and holds nothing, as in a deployment that configures none of them.
+_MODULES = registry_of(ToolShape(environment=True), Path("."))
+
+#: The one Connection a case may enable: its id, its token, and the tool its server publishes.
+CONNECTION = ConnectionSurface(
+    connection_id="a" * 32,
+    token="notion",
+    label="Notion",
+    instructions="Search the workspace before fetching a page.",
+)
+CONNECTION_TOOL = "mcp__notion__search"
+
+
+class _SearchArguments(BaseModel):
+    query: str
+
+
+def _connection_declaration() -> ToolDeclaration:
+    return ToolDeclaration(CONNECTION_TOOL, "Search the connected workspace.", _SearchArguments)
+
+
+def _connection_binding() -> RunConnectionBinding:
+    return RunConnectionBinding(
+        owner_id=OWNER_ID,
+        connection_id=CONNECTION.connection_id,
+        generation=1,
+        activation_epoch=1,
+        catalogue_digest="b" * 64,
+    )
+
+
+async def _bind_connections(*, owner_id: str) -> Any:
+    """What binding the owner's one enabled Connection to a Run gives it."""
+    return SimpleNamespace(
+        tools=[_connection_declaration()],
+        bindings=(_connection_binding(),),
+        surface=(CONNECTION,),
+        resource_tools_available=True,
+    )
+
+
+async def _resolve_connection_tools(*, bindings: Any, claim: Any) -> tuple[Any, ...]:
+    return (_connection_declaration().bind(AsyncMock()),)
+
+
+class RecallStore:
+    """The memory store a Run recalls from: it finds the records it was given, and no standing ones."""
+
+    def __init__(self, records: Sequence[MemoryRecord]) -> None:
+        self._records = tuple(records)
+
+    async def search(self, *, owner_id: str, query: str, limit: int) -> tuple[SearchCandidate, ...]:
+        return tuple(
+            SearchCandidate(record=record, leg="dense", score=1.0) for record in self._records
+        )
+
+    async def list_standing(self, *, owner_id: str, limit: int) -> tuple[list[MemoryRecord], int]:
+        return [], 0
+
+
+def remembered(body: str) -> MemoryRecord:
+    """One fact the owner's memory holds."""
+    return MemoryRecord(
+        owner_id=OWNER_ID,
+        memory_id="memory-1",
+        kind="fact",
+        body=body,
+        provenance=MemoryProvenance(origin_kind="answer_run", origin_id="origin", run_id="origin"),
+    )
+
+
+@dataclass
+class AnswerWorld:
+    """One Session's executor, stores and provider, and the Runs driven through them in turn."""
+
+    executor: AnswerExecutor
+    provider: RecordingProvider
+    script: Script
+    retrieval: ScriptedRetrieval
+    repository: AnswerRepository
+    store: RunStore
+    mode: str
+    profile: ModelProfile
+    bindings: StaticBindings
+    tmp_path: Path
+    blobs: dict[str, bytes]
+    #: The Modules this process holds Runs with, and whether its owner's memory is on.
+    modules: Registry = _MODULES
+    memory: bool = False
+    runs: list[RunRecord] = field(default_factory=list)
+    _workspaces: dict[str, InMemoryWorkspaceStore] = field(default_factory=dict)
+    _notes: dict[str, dict[str, bytes]] = field(default_factory=dict)
+
+    def attach(self, filename: str, mime_type: str, content: bytes) -> AttachmentReference:
+        """Upload ``content`` as an attachment of the next Run, by its digest."""
+        digest = hashlib.sha256(content).hexdigest()
+        self.blobs[digest] = content
+        return AttachmentReference(digest, filename, mime_type, 0, len(content))
+
+    async def prepared_input(
+        self, query: str, *, run_id: str, attachments: Sequence[AttachmentReference]
+    ) -> dict[str, Any]:
+        """The input an accepted Run is stored with: this executor's pins and the Plan it composes."""
+        pins = pinned_models(self.bindings, self.profile)
+        plan = None
+        fast_plan = None
+        connections: dict[str, Any] = {}
+        if self.mode == "research":
+            admitted = await admit(
+                self.modules,
+                Door(
+                    owner_id=OWNER_ID,
+                    caller=None,
+                    requested_mode="research",
+                    allowed_modes=frozenset({"research"}),
+                    person_started=False,
+                    web_search=bool(self.bindings.web_search()),
+                    model_guidance=child_model_guidance(pins, effort_ceiling="max"),
+                ),
+            )
+            plan = AgentRunPlan.from_tools(
+                compose(self.modules, admitted.pins).declarations,
+                model_role="query",
+                context_policy_revision=CONTEXT_POLICY_REVISION,
+            )
+            connections = {
+                "run_connection_bindings": admitted.connection_bindings,
+                "connection_surface": admitted.connection_surface,
+            }
+        else:
+            # Acceptance pins Fast the plan it takes: no tools, and one call to its model.
+            fast_plan = fast_run_plan()
+        accepted = AnswerRunInput(
+            query=query,
+            workspaces=(WORKSPACE,),
+            pinned_models=pins,
+            context_policy_revision=CONTEXT_POLICY_REVISION,
+            model_bindings_revision=self.bindings.revision,
+            evidence_schema_revision=EVIDENCE_SCHEMA_REVISION,
+            idempotency_fingerprint=f"submission-{run_id}",
+            resource_identity=RESOURCE_IDENTITY,
+            agent_run_plan=plan,
+            fast_run_plan=fast_plan,
+            agent_session_id=SESSION_ID,
+            attachments=tuple(attachments),
+            **connections,
+        )
+        return {
+            **accepted.as_request(),
+            "profile_memory_enabled": self.memory,
+            "profile_memory_epoch": 0,
+        }
+
+    async def session_state(self) -> dict[str, Any]:
+        """What the Session holds, as a case that asks to see it records it: whether it is faulted,
+        whether its Lane is free for the next turn, and the turns it kept, by who spoke."""
+        snapshot = await self.repository.load(SessionId(SESSION_ID))
+        lane = snapshot.tree.lane(LaneId.main())
+        state = lane.state.value
+        assert isinstance(state, LaneState)
+        return {
+            "faulted": any(record.ref.kind == "session_fault" for record in snapshot.registers),
+            "lane_free": state.active_operation_id is None,
+            "turns": [
+                [type(entry).__name__, getattr(entry, "content", None)]
+                for entry in snapshot.tree.ancestry(LaneId.main())
+            ],
+        }
+
+    def lose_worker(self) -> None:
+        """Fence the claim in force, as a lease transfer does: its next write is refused."""
+        self.store.fencing_epoch += 1
+        self.repository.transfer_lease(self.store.fencing_epoch)
+
+    async def run(
+        self,
+        query: str,
+        *,
+        run_id: str,
+        record: bool = True,
+        attachments: Sequence[AttachmentReference] = (),
+        recovered: bool = False,
+        fails: bool = False,
+        mode: str | None = None,
+        observe_session: bool = False,
+    ) -> RunRecord:
+        """Execute one claimed Run to its end and return what it did.
+
+        ``recovered`` claims it again after a worker was lost: at the fencing epoch the loss moved
+        to, over the workspace the first attempt left. ``record`` False keeps a Run
+        that only builds history out of the case's record. ``mode`` is the mode this Run resolves
+        to, where a case moves between Fast and Research in one Session; ``observe_session`` adds
+        the Session as it stood when the Run ended.
+        """
+        if mode is not None:
+            self.mode = self.store.mode = mode
+        epoch = self.store.fencing_epoch
+        workspace_store = self._workspaces.setdefault(run_id, InMemoryWorkspaceStore())
+        workspace_store.session_notes = self._notes
+        events: list[str] = []
+        tool_events: dict[str, list[dict[str, Any]]] = {}
+
+        async def enter_phase(phase: str) -> None:
+            events.append(f"phase:{phase}")
+
+        async def emit_token(text: str) -> None:
+            events.append(f"token:{text}")
+
+        async def reset_output() -> None:
+            events.append("reset_output")
+
+        async def emit_tool_event(kind: str, payload: Mapping[str, Any]) -> None:
+            # What a client is told of a tool, without the wall time the call took and the id of
+            # the attempt; grouped by call, since two agents' calls interleave as they please.
+            shown = {k: v for k, v in payload.items() if k not in {"duration_ms", "attempt_id"}}
+            tool_events.setdefault(str(payload.get("call_id")), []).append({kind: shown})
+
+        async def nothing(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        session = MagicMock(
+            owner_id=OWNER_ID,
+            run_id=run_id,
+            worker_id=f"worker-{epoch}",
+            fencing_epoch=epoch,
+            durable_progress_version=0,
+            prepared_input=await self.prepared_input(query, run_id=run_id, attachments=attachments),
+            workspace_epoch=workspace_store.workspace_epoch if recovered else None,
+            checkpoint=None,
+            cancel_requested=False,
+            enter_phase=enter_phase,
+            emit_token=emit_token,
+            emit_tool_event=emit_tool_event,
+            reset_output=reset_output,
+            check_cancelled=nothing,
+            flush_tokens=nothing,
+        )
+        session.execution.session_repository = self.repository
+        session.execution.workspace_store = workspace_store
+        session.execution.fencing_epoch = epoch
+
+        first_request = len(self.provider.requests)
+        first_retrieval = len(self.retrieval.calls)
+        result: dict[str, Any] | None = None
+        try:
+            outcome = await self.executor.execute(cast(RunSession, session))
+            assert isinstance(outcome, Succeeded), outcome
+            result = _json(outcome.result)
+            ended = "completed"
+        except RunExecutionError as exc:
+            if not fails:
+                stopped = [
+                    getattr(record.value, "state", None)
+                    for record in (await self.repository.load(SessionId(SESSION_ID))).registers
+                    if record.ref.kind == "operation_state"
+                ]
+                raise AssertionError(
+                    f"the Run failed as {exc.kind}: {exc.public_message} ({exc.__cause__!r}); "
+                    f"its Operations ended {stopped}"
+                ) from exc
+            ended = f"failed:{exc.kind}"
+        except LeaseLostError:
+            # A fenced worker's write is refused and the Run is left for the next claim.
+            if not fails:
+                raise
+            ended = "lease_lost"
+        lanes: dict[str, list[ProviderRequest]] = {}
+        for request in self.provider.requests[first_request:]:
+            lanes.setdefault(self.script.route(request), []).append(request)
+        attempt = RunRecord(
+            query=query,
+            requests=lanes,
+            retrieval_calls=self.retrieval.calls[first_retrieval:],
+            client_events=events,
+            tool_events=tool_events,
+            outcome=ended,
+            result=result,
+            session=await self.session_state() if observe_session else None,
+        )
+        if record:
+            self.runs.append(attempt)
+        return attempt
+
+    def golden(self, case: str, description: str) -> dict[str, Any]:
+        """Everything the case recorded, in the shape its fixture stores."""
+        self.script.assert_spent()
+        document = golden_document(
+            case, description, runs=[attempt.as_json() for attempt in self.runs]
+        )
+        text = json.dumps(document)
+        leaked = [p for p in {str(self.tmp_path), str(self.tmp_path.resolve())} if p in text]
+        assert not leaked, f"a path of this test leaked into the record: {leaked}"
+        return document
+
+
+def golden_document(case: str, description: str, **body: Any) -> dict[str, Any]:
+    """The shape every fixture shares: what case it is, that its data is invented, and its body."""
+    return cast(
+        dict[str, Any],
+        _json(
+            {
+                "case": case,
+                "description": " ".join(description.split()),
+                "synthetic_data": "Every name, number and passage here is invented for this test.",
+                **body,
+            }
+        ),
+    )
+
+
+def answer_world(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    mode: str,
+    script: Script | Sequence[Step],
+    retrieval: ScriptedRetrieval,
+    profile: ModelProfile = ANSWER_PROFILE,
+    max_images: int = 0,
+    web_search: Mapping[str, Callable[[str], KeyedWebSourceAdapter]] | None = None,
+    recalled: Sequence[MemoryRecord] | None = None,
+    connections: bool = False,
+) -> AnswerWorld:
+    """A frozen executor for ``mode`` over a provider that answers from ``script``.
+
+    ``web_search`` names the Web Search chain of the Model Bindings the Run is accepted on, in order,
+    each position by its adapter and the source its key opens. ``recalled`` turns the owner's memory
+    on, holding those records; ``connections`` enables one Connection for the owner.
+    """
+    freeze_answer_inputs(monkeypatch)
+    scripted = script if isinstance(script, Script) else Script(script)
+    provider = RecordingProvider(reply=scripted.tool_turn, text=scripted.text)
+    monkeypatch.setattr(
+        "dlightrag.engine.ai.providers.get_provider", lambda *_args, **_kwargs: provider
+    )
+    bindings = model_bindings(tuple(web_search or ()))
+    policy = answer_image_policy(max_images)
+    models = AnswerModelRuntime(
+        settings=AnswerModelRuntimeSettings(query_image_limit=0),
+        scheduler=ModelScheduler(max_concurrency=4),
+        telemetry=NOOP_TELEMETRY,
+        answer_image_policy=lambda _profile: policy,
+        vlm_image_policy=lambda _profile: policy,
+        vlm_profile=lambda _bindings: profile,
+    )
+    if web_search:
+        models._web = WebSourceService(build=web_search)  # pyright: ignore[reportPrivateUsage]
+    capabilities = cast(Any, _Capabilities(policy))
+    resolver = AnswerResourceResolver(
+        settings=AnswerResourceSettings(
+            max_attachments=6,
+            max_attachment_bytes=10_000_000,
+            max_total_attachment_bytes=20_000_000,
+            image_max_bytes=5_000_000,
+            image_max_pixels=4_000_000,
+        ),
+        models=models,
+        capabilities=capabilities,
+    )
+    blobs: dict[str, bytes] = {}
+
+    async def stream(*, owner_id: str, digest: str, **_range: Any) -> Any:
+        if digest in blobs:
+            yield blobs[digest]
+
+    store = RunStore(mode)
+    (tmp_path / "corpus").mkdir()
+    modules = (
+        replacing(
+            _MODULES,
+            ConnectionsModule(
+                _bind_connections,
+                restore_tools=_resolve_connection_tools,
+                resources=AsyncMock(spec=ConnectionResourceOperations),
+            ),
+        )
+        if connections
+        else _MODULES
+    )
+    executor = AnswerExecutor(
+        store=cast(Any, store),
+        blob_store=cast(Any, SimpleNamespace(stream=stream)),
+        warm=Mock(),
+        retrieve=retrieval,
+        planning=_Planning(),
+        models=models,
+        capabilities=capabilities,
+        resources=resolver,
+        settings=AnswerExecutorSettings(
+            default_top_k=10,
+            default_chunk_top_k=20,
+            semantic_highlights=SemanticHighlightSettings(
+                enabled=False,
+                timeout=10.0,
+                max_concurrency=1,
+                batch_size=1,
+                max_input_chars=4096,
+                cache_size=1,
+            ),
+        ),
+        telemetry=NOOP_TELEMETRY,
+        bindings=StaticBindingsSource(bindings),
+        execution_environment="sandbox",
+        agent_layers=DeclaredLayers(),
+        sandbox=HostSandboxProvider(),
+        workspace_root=str(tmp_path / "workspaces"),
+        working_dir=str(tmp_path / "corpus"),
+        modules=modules,
+        memory_store=cast(Any, RecallStore(recalled)) if recalled is not None else None,
+        now=lambda: FROZEN_NOW,
+    )
+    return AnswerWorld(
+        executor=executor,
+        provider=provider,
+        script=scripted,
+        retrieval=retrieval,
+        repository=AnswerRepository(),
+        store=store,
+        mode=mode,
+        profile=profile,
+        bindings=bindings,
+        tmp_path=tmp_path,
+        blobs=blobs,
+        modules=modules,
+        memory=recalled is not None,
+    )
+
+
+__all__ = [
+    "ANSWER_PROFILE",
+    "CONNECTION_TOOL",
+    "FROZEN_NOW",
+    "ROOMY_PROFILE",
+    "WORKSPACE",
+    "AnswerWorld",
+    "RunRecord",
+    "Script",
+    "ScriptedRetrieval",
+    "WorkerLost",
+    "answer_world",
+    "golden_document",
+    "remembered",
+]

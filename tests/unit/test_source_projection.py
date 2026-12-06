@@ -2,13 +2,21 @@
 """Tests for client-safe retrieval source and context projection."""
 
 import logging
+from typing import Any
 
 import pytest
 
-from dlightrag.engine.answer.citations.contracts import ChunkSnippet, SourceReference
+from dlightrag.engine.evidence.citations.contracts import ChunkSnippet, SourceReference
+from dlightrag.engine.evidence.public import PublicContexts, public_contexts
 from dlightrag.engine.rag.retrieval.results import (
     RetrievalResult,
 )
+from tests.support.evidence import evidence
+
+
+def public_of(contexts: dict[str, list[dict[str, Any]]], **options: Any) -> PublicContexts:
+    """The public contexts of one retrieval result's rows."""
+    return public_contexts(evidence(contexts), **options)
 
 
 def _internal_source(*, chunks: list[ChunkSnippet] | None = None) -> SourceReference:
@@ -26,7 +34,7 @@ def _internal_source(*, chunks: list[ChunkSnippet] | None = None) -> SourceRefer
 def test_project_source_payloads_resolves_and_hides_raw_locator(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from dlightrag.engine.answer.citations.sources import (
+    from dlightrag.engine.evidence.citations.sources import (
         SourceDownloadLinkBuilder,
         project_source_payloads,
     )
@@ -39,7 +47,7 @@ def test_project_source_payloads_resolves_and_hides_raw_locator(
         download_locator="s3://bucket/report.pdf",
     )
 
-    with caplog.at_level(logging.INFO, logger="dlightrag.engine.answer.citations.sources"):
+    with caplog.at_level(logging.INFO, logger="dlightrag.engine.evidence.citations.sources"):
         projected = project_source_payloads([source], resolver=SourceDownloadLinkBuilder())[0]
 
     assert projected.download_url == "/files/raw/doc-report?workspace=finance"
@@ -60,7 +68,7 @@ def test_project_source_payloads_resolves_and_hides_raw_locator(
 def test_project_source_payloads_rejects_invalid_locator_without_logging_it(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from dlightrag.engine.answer.citations.sources import (
+    from dlightrag.engine.evidence.citations.sources import (
         SourceDownloadInvariantError,
         SourceDownloadLinkBuilder,
         project_source_payloads,
@@ -75,7 +83,7 @@ def test_project_source_payloads_rejects_invalid_locator_without_logging_it(
     )
 
     with (
-        caplog.at_level(logging.INFO, logger="dlightrag.engine.answer.citations.sources"),
+        caplog.at_level(logging.INFO, logger="dlightrag.engine.evidence.citations.sources"),
         pytest.raises(SourceDownloadInvariantError, match=r"unsafe\\nsource"),
     ):
         project_source_payloads([source], resolver=SourceDownloadLinkBuilder())
@@ -91,7 +99,7 @@ def test_project_source_payloads_rejects_invalid_locator_without_logging_it(
 
 
 def test_project_source_payloads_omits_link_without_download_permission() -> None:
-    from dlightrag.engine.answer.citations.sources import (
+    from dlightrag.engine.evidence.citations.sources import (
         SourceDownloadLinkBuilder,
         project_source_payloads,
     )
@@ -114,8 +122,6 @@ def test_project_source_payloads_omits_link_without_download_permission() -> Non
 
 
 def test_public_context_projection_strips_internal_source_metadata() -> None:
-    from dlightrag.engine.answer.citations.sources import project_contexts_for_client
-
     contexts = {
         "chunks": [
             {
@@ -134,7 +140,7 @@ def test_public_context_projection_strips_internal_source_metadata() -> None:
         "relationships": [],
     }
 
-    projected = project_contexts_for_client(contexts)
+    projected = public_of(contexts)
 
     assert projected["chunks"][0]["metadata"] == {"category": "research"}
     assert projected["chunks"][0]["file_path"] == "report.pdf"
@@ -194,9 +200,7 @@ def test_retrieval_projector_hides_composer_cache_and_vector_fields() -> None:
     assert private_fields.isdisjoint(payload["sources"][0]["chunks"][0])
 
 
-def test_project_contexts_for_client_strips_inline_images_and_adds_image_urls() -> None:
-    from dlightrag.engine.answer.citations.sources import project_contexts_for_client
-
+def test_public_contexts_strips_inline_images_and_adds_image_urls() -> None:
     contexts = {
         "chunks": [
             {
@@ -222,7 +226,7 @@ def test_project_contexts_for_client_strips_inline_images_and_adds_image_urls() 
         "entities": [{"entity_name": "ACME"}],
     }
 
-    public = project_contexts_for_client(contexts)
+    public = public_of(contexts)
 
     chunk = public["chunks"][0]
     assert "image_data" not in chunk
@@ -245,9 +249,7 @@ def test_project_contexts_for_client_strips_inline_images_and_adds_image_urls() 
 
 @pytest.mark.parametrize("workspace", ["__attachment__", "__web_search__"])
 def test_request_owned_visuals_do_not_require_corpus_acl(workspace: str) -> None:
-    from dlightrag.engine.answer.citations.sources import project_contexts_for_client
-
-    public = project_contexts_for_client(
+    public = public_of(
         {
             "chunks": [
                 {
@@ -265,9 +267,7 @@ def test_request_owned_visuals_do_not_require_corpus_acl(workspace: str) -> None
 
 
 def test_real_double_underscore_workspace_visuals_still_require_acl() -> None:
-    from dlightrag.engine.answer.citations.sources import project_contexts_for_client
-
-    public = project_contexts_for_client(
+    public = public_of(
         {
             "chunks": [
                 {
@@ -290,20 +290,22 @@ def test_real_double_underscore_workspace_visuals_still_require_acl() -> None:
     assert "image_mime_type" not in chunk
 
 
-def test_project_contexts_for_client_accepts_lightrag_id_alias() -> None:
-    from dlightrag.engine.answer.citations.sources import project_contexts_for_client
-
-    public = project_contexts_for_client({"chunks": [{"id": "c1", "content": "Evidence"}]})
+def test_public_contexts_accepts_lightrag_id_alias() -> None:
+    public = public_of({"chunks": [{"id": "c1", "content": "Evidence"}]})
 
     assert public["chunks"] == [
-        {"chunk_id": "c1", "reference_id": "", "file_path": "", "content": "Evidence"}
+        {
+            "chunk_id": "c1",
+            "reference_id": "",
+            "file_path": "",
+            "content": "Evidence",
+            "metadata": {},
+        }
     ]
 
 
-def test_project_contexts_for_client_adds_visual_chunk_urls_without_inline_image_data() -> None:
-    from dlightrag.engine.answer.citations.sources import project_contexts_for_client
-
-    public = project_contexts_for_client(
+def test_public_contexts_adds_visual_chunk_urls_without_inline_image_data() -> None:
+    public = public_of(
         {
             "chunks": [
                 {
@@ -329,16 +331,14 @@ def test_project_contexts_for_client_adds_visual_chunk_urls_without_inline_image
     assert "image_url" not in public["chunks"][1]
 
 
-def test_project_contexts_for_client_skips_chunks_without_public_id() -> None:
-    from dlightrag.engine.answer.citations.sources import project_contexts_for_client
-
-    public = project_contexts_for_client({"chunks": [{"content": "orphan"}]})
+def test_public_contexts_skips_chunks_without_public_id() -> None:
+    public = public_of({"chunks": [{"content": "orphan"}]})
 
     assert public["chunks"] == []
 
 
 def test_evidence_image_helper_derives_cited_visuals() -> None:
-    from dlightrag.engine.answer.media import evidence_images_from_sources
+    from dlightrag.engine.evidence.citations.media import evidence_images_from_sources
 
     sources = [
         _internal_source(

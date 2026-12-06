@@ -107,6 +107,23 @@ def validate_agent_public_url(raw_url: str) -> str:
     return raw_url
 
 
+def refuse_numeric_host_shorthand(raw_url: str, allow_private_hosts: Sequence[str] = ()) -> None:
+    """Refuse a host a resolver reads as an IPv4 address that its text does not state.
+
+    ``2130706433``, ``127.1`` and ``0x7f000001`` are all 127.0.0.1 to ``inet_aton``, and none is an
+    address to ``ipaddress``, so a check that parses the text alone takes them for names. A host
+    the caller allow-listed by name is still its own to name.
+    """
+    host = _normalize_host(urlparse(raw_url).hostname or "")
+    if _is_ip(host) or _host_allowed_private(host, _normalize_host_patterns(allow_private_hosts)):
+        return
+    try:
+        socket.inet_aton(host)
+    except OSError, ValueError:
+        return
+    raise PublicHttpPolicyError("url fetch does not accept a numeric host shorthand")
+
+
 def validate_credential_free_query(raw_url: str) -> None:
     """Reject credentials in URL query data, including redirects and metadata URLs."""
     for name, _value in parse_qsl(urlsplit(raw_url).query, keep_blank_values=True):

@@ -18,6 +18,8 @@ RUN_LEASE_SECONDS = 300
 #: Consecutive expired-lease reclaims allowed without durable progress before abandon.
 MAX_RECLAIMS_WITHOUT_PROGRESS = 4
 RUN_ABANDONED_ERROR_KIND = "run_abandoned"
+#: A Run an earlier release accepted that this one cannot continue.
+INCOMPATIBLE_ANSWER_RUN_ERROR_KIND = "incompatible_answer_run"
 
 __all__ = [
     "RUN_LEASE_SECONDS",
@@ -26,4 +28,5 @@ __all__ = [
     "CORPUS_MUTATION_RUN_RETENTION_SECONDS",
     "MAX_RECLAIMS_WITHOUT_PROGRESS",
     "RUN_ABANDONED_ERROR_KIND",
+    "INCOMPATIBLE_ANSWER_RUN_ERROR_KIND",
 ]

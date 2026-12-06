@@ -25,18 +25,18 @@ from dlightrag_memory.postgres import PostgresMemoryStore
 from dlightrag.adapters.postgres.answer.memory_settings import PGMemorySettingsStore
 from dlightrag.adapters.postgres.runtime._session_memory import _SWEEP, _TURNS_BEFORE
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
+from dlightrag.agent_modules.profile_memory.memory import (
+    MemoryCapability,
+    PendingSession,
+    SessionMemoryPlan,
+    render_auto_recall,
+)
 from dlightrag.application.memory import session_pass as session_pass_module
 from dlightrag.application.memory.service import MemoryService
 from dlightrag.application.memory.session_pass import (
     SessionMemoryPass,
     SessionMemoryPassRunner,
     SessionPassSettings,
-)
-from dlightrag.engine.answer.memory import (
-    MemoryCapability,
-    PendingSession,
-    SessionMemoryPlan,
-    render_auto_recall,
 )
 from dlightrag.engine.runtime.coordinator import SettledRun
 from tests.integration.run_runtime_pg_harness import run_envelope

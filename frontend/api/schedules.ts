@@ -26,8 +26,8 @@ const scheduleSchema = v.pipe(
     goal_max_rounds: v.nullable(v.number()),
     state: v.picklist(['active', 'paused', 'completed']),
     pause_reason: v.nullable(v.string()),
-    // Who last created, edited or resumed it.
-    changed_by: v.picklist(['owner', 'agent']),
+    // Who last created, edited or resumed it; `system` is a Schedule the deployment started for its owner.
+    changed_by: v.picklist(['owner', 'agent', 'system']),
     next_fire_at: v.nullable(timestamp),
   }),
   v.transform((w) => ({

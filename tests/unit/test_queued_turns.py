@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
-from dlightrag.application.answer.queued_turns import QueuedTurnDriver
+from dlightrag.application.answer.continuation.queued_turns import QueuedTurnDriver
 from dlightrag.application.runs import RunService
 from dlightrag.engine.runtime.contracts import RunKind
 from dlightrag.engine.runtime.coordinator import SettledRun

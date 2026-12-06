@@ -16,6 +16,7 @@ from dlightrag.application.connections.credentials import GrantCipher
 from dlightrag.application.connections.models import ConnectionCommand
 from dlightrag.application.connections.policy import ConnectionPolicy
 from dlightrag.application.connections.service import Connections
+from dlightrag.application.key_ring_maintenance import KeyRingMaintenance
 from dlightrag.engine.credential_cipher import CredentialCipher
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime
 from tests.integration.test_connection_authorization_pg import cipher
@@ -24,6 +25,11 @@ from tests.integration.test_connections_pg import stored_catalogue
 from tests.support.dns import public_dns
 from tests.support.pg import notification_hub
 from tests.unit.test_connection_oauth import refresh_credentials
+
+
+async def reseal(pool, ring: CredentialCipher) -> int:
+    """One pass of the writer's key ring upkeep over the Grants: how many it sealed anew."""
+    return await KeyRingMaintenance(stores=(PGConnectionsStore(pool=pool),), cipher=ring).maintain()
 
 
 async def oauth_connection(pool, remote):
@@ -100,10 +106,11 @@ async def test_cosmetic_reencryption_preserves_live_rotating_refresh(race, monke
                 )
             )
         )
-        maintenance = Connections(store=PGConnectionsStore(pool=pool), mcp=mcp, cipher=rotated)
         # Select before the refresh claim: its version/envelope stay unchanged
         # when the lease is claimed, so only the actual CAS lease guard can win.
-        (candidate,) = await store.rotation_candidates(key_ids=rotated.retired_key_ids, limit=100)
+        (candidate,) = await store.sealed_under(
+            key_ids=rotated.retired_key_ids, after=None, limit=100
+        )
         view = await service.read(owner_id="a")
         task = asyncio.create_task(
             service.change(
@@ -116,21 +123,19 @@ async def test_cosmetic_reencryption_preserves_live_rotating_refresh(race, monke
             await asyncio.wait_for(entered.wait(), 2)
             if race == "selection":
                 assert (
-                    await store.rotation_candidates(key_ids=rotated.retired_key_ids, limit=100)
+                    await store.sealed_under(key_ids=rotated.retired_key_ids, after=None, limit=100)
                     == ()
                 )
-                assert (await maintenance.maintain())["reencrypted"] == 0
+                assert await reseal(pool, rotated) == 0
             else:
                 key, envelope = GrantCipher(rotated).encrypt(
                     refresh_credentials(), owner_id="a", connection_id=identity, grant_id="grant"
                 )
-                assert not await store.reencrypt_grant(
-                    grant=candidate, key_id=key, envelope=envelope
-                )
+                assert not await store.reseal(candidate, key_id=key, envelope=envelope)
             release.set()
             view = await asyncio.wait_for(task, 3)
             assert view.connections[0].status == "ready"
-            assert (await maintenance.maintain())["reencrypted"] == 1
+            assert await reseal(pool, rotated) == 1
             _, (item,) = await store.read("a")
             assert item.envelope is not None and item.secret_version == 3
             credentials = json.loads(
@@ -166,7 +171,7 @@ async def test_cosmetic_reencryption_preserves_live_rotating_refresh(race, monke
             )
             assert view.connections[0].status == "ready"
             assert refresh_tokens == ["refresh-secret", "rotated-refresh-1"]
-            assert (await maintenance.maintain())["reencrypted"] == 0
+            assert await reseal(pool, rotated) == 0
         finally:
             release.set()
             task.cancel()
@@ -254,9 +259,7 @@ async def test_expiring_grant_lease_and_fenced_cas_cannot_overwrite_new_authorit
                 await conn.execute(
                     "UPDATE dlightrag_connection_grants SET refresh_expires_at=now()-interval '1 second'"
                 )
-            assert await b.reencrypt_grant(
-                grant=first.grant, key_id="new", envelope="rotated-ciphertext"
-            )
+            assert await b.reseal(first.grant, key_id="new", envelope="rotated-ciphertext")
         else:
             async with pool.acquire() as conn:
                 await conn.execute(
@@ -311,7 +314,7 @@ async def test_maintenance_retains_pins_then_run_cascade_releases_tombstone():
                 expected_revision=view.revision,
                 command=ConnectionCommand(kind="probe", connection_id=identity),
             )
-        assert (await service.maintain())["collected"] == 3
+        assert (await service.maintain()) == 3
         assert await store.pinned_catalogues(
             owner_id="a", run_id=accepted.run.run_id, bindings=bound.bindings
         ) == await stored_catalogue(store)
@@ -351,12 +354,8 @@ async def test_keyring_maintenance_is_cas_safe_and_old_key_can_be_removed():
             "next": base64.urlsafe_b64encode(b"n" * 32).decode(),
         }
         rotated = CredentialCipher(SecretStr(json.dumps({"active": "next", "keys": keys})))
-        workers = [
-            Connections(store=PGConnectionsStore(pool=pool), mcp=mcp, cipher=rotated)
-            for _ in range(2)
-        ]
-        results = await asyncio.gather(*(worker.maintain() for worker in workers))
-        assert sum(result["reencrypted"] for result in results) == 1
+        results = await asyncio.gather(*(reseal(pool, rotated) for _ in range(2)))
+        assert sum(results) == 1
         _, (item,) = await store.read("a")
         assert item.envelope is not None and item.grant_id is not None
         assert item.secret_version == 2
@@ -369,7 +368,7 @@ async def test_keyring_maintenance_is_cas_safe_and_old_key_can_be_removed():
             )
             == refresh_credentials()
         )
-        assert (await workers[0].maintain())["reencrypted"] == 0
+        assert await reseal(pool, rotated) == 0
         view = await service.read(owner_id="a")
         await service.change(
             owner_id="a",
@@ -396,13 +395,13 @@ async def test_gc_preserves_live_claims_and_expires_callback_ciphertext():
             worker_id="busy", lease_seconds=30, owner_id="a", connection_id=identity
         )
         assert claim is not None
-        assert (await service.maintain())["collected"] == 0
+        assert (await service.maintain()) == 0
         flow = OAuthFlow("flow", "a", identity, "flow-worker", "https://example.com/mcp")
         await store.create_oauth_flow(
             flow=flow, expected_revision=view.revision, lifetime=30, lease=10
         )
         await store.oauth_credentials(flow=flow, envelope="encrypted-fixture")
-        assert (await service.maintain())["collected"] == 0
+        assert (await service.maintain()) == 0
         async with pool.acquire() as conn:
             await conn.execute(
                 "UPDATE dlightrag_connection_oauth_flows SET expires_at=now()-interval '1 second'"
@@ -410,7 +409,7 @@ async def test_gc_preserves_live_claims_and_expires_callback_ciphertext():
             await conn.execute(
                 "UPDATE dlightrag_connection_heads SET refresh_expires_at=now()-interval '1 second'"
             )
-        assert (await service.maintain())["collected"] == 2
+        assert (await service.maintain()) == 2
         assert not await store.publish(
             claim=claim,
             catalogue=claim.connection.catalogue,
@@ -551,12 +550,8 @@ async def test_sdk_effect_refresh_is_fenced_before_and_after_remote_io(outcome, 
                 keys = json.loads(KEYRING)
                 keys["active"] = "next"
                 keys["keys"]["next"] = base64.urlsafe_b64encode(b"n" * 32).decode()
-                rotating = Connections(
-                    store=PGConnectionsStore(pool=pool),
-                    mcp=mcp,
-                    cipher=CredentialCipher(SecretStr(json.dumps(keys))),
-                )
-                assert (await rotating.maintain())["reencrypted"] == 0
+                rotating = CredentialCipher(SecretStr(json.dumps(keys)))
+                assert await reseal(pool, rotating) == 0
             release.set()
         result = await asyncio.wait_for(task, 3)
         if other is not None:
@@ -572,7 +567,7 @@ async def test_sdk_effect_refresh_is_fenced_before_and_after_remote_io(outcome, 
             assert mcp.call.call_args.kwargs["access"].token.get_secret_value() == "fresh-token"
         elif outcome == "rotation":
             assert rotating is not None
-            assert (await rotating.maintain())["reencrypted"] == 1
+            assert await reseal(pool, rotating) == 1
             _, (final,) = await store.read("a")
             assert final.envelope and '"key_id": "next"' in final.envelope
         elif outcome == "replacement":
@@ -781,12 +776,8 @@ async def test_in_flight_http_call_tracks_authorization_not_secret_version(
                 )
             elif mutation == "rotation":
                 keys["active"] = "next"
-                rotating = Connections(
-                    store=PGConnectionsStore(pool=pool),
-                    mcp=fake_mcp,
-                    cipher=CredentialCipher(SecretStr(json.dumps(keys))),
-                )
-                assert (await rotating.maintain())["reencrypted"] == 1
+                rotating = CredentialCipher(SecretStr(json.dumps(keys)))
+                assert await reseal(pool, rotating) == 1
             elif mutation == "replacement":
                 await b.replace_bearer(
                     owner_id="a",

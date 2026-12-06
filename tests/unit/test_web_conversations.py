@@ -13,7 +13,8 @@ from httpx import ASGITransport, AsyncClient
 
 from dlightrag.adapters.http.server import create_app
 from dlightrag.adapters.postgres.web import web_conversations as pg_web
-from dlightrag.application.answer_runs.service import AgentControlReceipt, AnswerService
+from dlightrag.agent_modules.goals.goal import GOAL_NOT_FOUND, GoalError
+from dlightrag.application.answer.service.contracts import AgentControlReceipt
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.errors import ApplicationInputError
 from dlightrag.application.runs import RunView
@@ -41,12 +42,12 @@ from dlightrag.application.web_conversations.models import (
     WebRunActivity,
 )
 from dlightrag.application.web_conversations.service import WebAnswerDelivery
-from dlightrag.engine.answer.goal import GOAL_NOT_FOUND, GoalError
+from tests.support.answers import answers_double
 from tests.support.application_double import application_double
 from tests.support.config_helpers import mutate_config
 from tests.support.pg_fakes import FakePool
 from tests.unit.conftest import answer_capabilities
-from tests.unit.web.answer_run_fixtures import FakeAnswers, web_answer_submission
+from tests.unit.web.answer_run_fixtures import fake_answers, web_answer_submission
 
 _CID = "00000000-0000-0000-0000-000000000001"
 _MID = "00000000-0000-0000-0000-000000000002"
@@ -60,7 +61,7 @@ _MID = "00000000-0000-0000-0000-000000000002"
 @pytest.fixture
 def application(test_config: DlightragConfig) -> Any:
     application = application_double(test_config)
-    application.answers.capabilities.return_value = answer_capabilities()
+    application.answers.runs.capabilities.return_value = answer_capabilities()
     return application
 
 
@@ -643,7 +644,7 @@ def _submission_seed(
     )
 
 
-def _delivery_service(store: AsyncMock, answers: AsyncMock, workspace_heads: Any = None) -> Any:
+def _delivery_service(store: AsyncMock, answers: Any, workspace_heads: Any = None) -> Any:
     from dlightrag.application.web_conversations.service import WebConversationService
 
     return WebConversationService(
@@ -680,7 +681,7 @@ async def test_a_send_while_a_run_is_live_is_queued() -> None:
     store.submission_seed.return_value = _submission_seed()
     store.live_answer_run.return_value = LiveAnswerRun(run_id="run-live", status="running")
     store.append_queued_message.return_value = _queued_message(content="continue")
-    answers = AsyncMock(spec=AnswerService)
+    answers = answers_double()
     service = _delivery_service(store, answers)
 
     result = await service.start_answer(
@@ -695,8 +696,8 @@ async def test_a_send_while_a_run_is_live_is_queued() -> None:
     assert result.mode == "queue"
     assert result.queued is not None and result.queued.content == "continue"
     store.append_queued_message.assert_awaited_once()
-    answers.accept.assert_not_awaited()
-    answers.steer.assert_not_awaited()
+    answers.runs.accept.assert_not_awaited()
+    answers.control.steer.assert_not_awaited()
 
 
 async def test_a_steer_delivery_injects_into_the_live_run() -> None:
@@ -704,8 +705,8 @@ async def test_a_steer_delivery_injects_into_the_live_run() -> None:
     store.replay_answer_turn.return_value = None
     store.submission_seed.return_value = _submission_seed()
     store.live_answer_run.return_value = LiveAnswerRun(run_id="run-live", status="running")
-    answers = AsyncMock(spec=AnswerService)
-    answers.steer.return_value = AgentControlReceipt(
+    answers = answers_double()
+    answers.control.steer.return_value = AgentControlReceipt(
         run_id="run-live", control_sequence=4, kind="steer"
     )
     service = _delivery_service(store, answers)
@@ -725,9 +726,9 @@ async def test_a_steer_delivery_injects_into_the_live_run() -> None:
         "run-live",
         4,
     )
-    assert answers.steer.await_args.kwargs["instruction"] == "not that"
+    assert answers.control.steer.await_args.kwargs["instruction"] == "not that"
     store.append_queued_message.assert_not_awaited()
-    answers.accept.assert_not_awaited()
+    answers.runs.accept.assert_not_awaited()
 
 
 async def test_a_closed_steer_falls_back_to_the_queue() -> None:
@@ -736,8 +737,8 @@ async def test_a_closed_steer_falls_back_to_the_queue() -> None:
     store.submission_seed.return_value = _submission_seed()
     store.live_answer_run.return_value = LiveAnswerRun(run_id="run-live", status="running")
     store.append_queued_message.return_value = _queued_message(content="not that")
-    answers = AsyncMock(spec=AnswerService)
-    answers.steer.return_value = None
+    answers = answers_double()
+    answers.control.steer.return_value = None
     service = _delivery_service(store, answers)
 
     result = await service.start_answer(
@@ -752,7 +753,7 @@ async def test_a_closed_steer_falls_back_to_the_queue() -> None:
     assert isinstance(result, WebAnswerDelivery)
     assert result.mode == "queue"
     store.append_queued_message.assert_awaited_once()
-    answers.accept.assert_not_awaited()
+    answers.runs.accept.assert_not_awaited()
 
 
 async def test_a_send_without_a_live_run_is_accepted() -> None:
@@ -760,8 +761,8 @@ async def test_a_send_without_a_live_run_is_accepted() -> None:
     store.replay_answer_turn.return_value = None
     store.submission_seed.return_value = _submission_seed()
     store.live_answer_run.return_value = None
-    answers = AsyncMock(spec=AnswerService)
-    answers.accept.return_value = None
+    answers = answers_double()
+    answers.runs.accept.return_value = None
     service = _delivery_service(store, answers)
 
     result = await service.start_answer(
@@ -773,9 +774,9 @@ async def test_a_send_without_a_live_run_is_accepted() -> None:
     )
 
     assert result is None
-    answers.accept.assert_awaited_once()
+    answers.runs.accept.assert_awaited_once()
     store.append_queued_message.assert_not_awaited()
-    answers.steer.assert_not_awaited()
+    answers.control.steer.assert_not_awaited()
 
 
 async def test_attachments_are_refused_while_a_run_is_live() -> None:
@@ -785,7 +786,7 @@ async def test_attachments_are_refused_while_a_run_is_live() -> None:
     store.replay_answer_turn.return_value = None
     store.submission_seed.return_value = _submission_seed()
     store.live_answer_run.return_value = LiveAnswerRun(run_id="run-live", status="running")
-    answers = AsyncMock(spec=AnswerService)
+    answers = answers_double()
     service = _delivery_service(store, answers)
     attachment = SimpleNamespace(
         filename="a.pdf",
@@ -806,7 +807,7 @@ async def test_attachments_are_refused_while_a_run_is_live() -> None:
             attachments=(attachment,),  # type: ignore[arg-type]
         )
 
-    answers.accept.assert_not_awaited()
+    answers.runs.accept.assert_not_awaited()
     store.append_queued_message.assert_not_awaited()
 
 
@@ -829,8 +830,8 @@ async def test_a_settled_run_delivers_the_queue_as_one_turn() -> None:
             position=2,
         ),
     )
-    answers = AsyncMock(spec=AnswerService)
-    answers.accept.return_value = object()
+    answers = answers_double()
+    answers.runs.accept.return_value = object()
     service = _delivery_service(store, answers)
 
     delivered = await service.accept_queued_turn(
@@ -838,16 +839,16 @@ async def test_a_settled_run_delivers_the_queue_as_one_turn() -> None:
     )
 
     assert delivered is True
-    request = answers.accept.await_args.kwargs["request"]
+    request = answers.runs.accept.await_args.kwargs["request"]
     assert request.parent_run_id == "run-live"
     assert request.agent_session_id == _CID
     assert "answer them together" in request.query
     assert request.query.index("first") < request.query.index("second")
-    assert answers.accept.await_args.kwargs["owner_id"] == "owner-1"
-    assert answers.accept.await_args.kwargs["caller"] is None
+    assert answers.runs.accept.await_args.kwargs["owner_id"] == "owner-1"
+    assert answers.runs.accept.await_args.kwargs["caller"] is None
     from dlightrag.application.web_conversations.models import queued_delivery_digest
 
-    guard = answers.accept.await_args.kwargs["acceptor"].queue_guard
+    guard = answers.runs.accept.await_args.kwargs["acceptor"].queue_guard
     assert guard is not None
     assert guard.message_ids == (_MID, "00000000-0000-0000-0000-000000000003")
     assert guard.digest == queued_delivery_digest(store.queue_messages.return_value)
@@ -860,14 +861,14 @@ async def test_a_retried_delivery_reuses_the_same_submission_id() -> None:
     store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
     store.submission_seed.return_value = _submission_seed(parent_run_id="run-live")
     store.queue_messages.return_value = (_queued_message(content="first", position=1),)
-    answers = AsyncMock(spec=AnswerService)
-    answers.accept.return_value = object()
+    answers = answers_double()
+    answers.runs.accept.return_value = object()
     service = _delivery_service(store, answers)
 
     await service.accept_queued_turn("owner-1", parent_run_id="run-live", workspaces=("default",))
     await service.accept_queued_turn("owner-1", parent_run_id="run-live", workspaces=("default",))
 
-    keys = [call.kwargs["idempotency_key"] for call in answers.accept.await_args_list]
+    keys = [call.kwargs["idempotency_key"] for call in answers.runs.accept.await_args_list]
     assert keys[0] == keys[1]
     assert str(UUID(keys[0])) == keys[0]
 
@@ -878,7 +879,7 @@ async def test_no_queued_messages_leave_the_settlement_to_the_goal() -> None:
     store = AsyncMock()
     store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
     store.queue_messages.return_value = ()
-    answers = AsyncMock(spec=AnswerService)
+    answers = answers_double()
     service = _delivery_service(store, answers)
 
     delivered = await service.accept_queued_turn(
@@ -886,7 +887,7 @@ async def test_no_queued_messages_leave_the_settlement_to_the_goal() -> None:
     )
 
     assert delivered is False
-    answers.accept.assert_not_awaited()
+    answers.runs.accept.assert_not_awaited()
 
 
 async def test_a_refused_accept_delivers_nothing() -> None:
@@ -896,8 +897,8 @@ async def test_a_refused_accept_delivers_nothing() -> None:
     store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
     store.submission_seed.return_value = _submission_seed(parent_run_id="run-live")
     store.queue_messages.return_value = (_queued_message(content="first"),)
-    answers = AsyncMock(spec=AnswerService)
-    answers.accept.return_value = None
+    answers = answers_double()
+    answers.runs.accept.return_value = None
     service = _delivery_service(store, answers)
 
     delivered = await service.accept_queued_turn(
@@ -910,7 +911,7 @@ async def test_a_refused_accept_delivers_nothing() -> None:
 async def test_a_run_with_no_conversation_delivers_nothing() -> None:
     store = AsyncMock()
     store.find_turn_by_run.return_value = None
-    answers = AsyncMock(spec=AnswerService)
+    answers = answers_double()
     service = _delivery_service(store, answers)
 
     assert not await service.accept_queued_turn(
@@ -945,7 +946,7 @@ async def test_store_unavailability_returns_retryable_503(
     application = create_app()
     service = WebConversationService(
         store=store,
-        answers=FakeAnswers(),
+        answers=fake_answers(),
         max_attachments=6,
         cursor_secret=b"unit-test-cursor-secret",
     )
@@ -1019,7 +1020,7 @@ async def test_data_and_programmer_errors_are_not_mislabeled_as_store_unavailabi
     application = create_app()
     service = WebConversationService(
         store=store,
-        answers=FakeAnswers(),
+        answers=fake_answers(),
         max_attachments=6,
         cursor_secret=b"unit-test-cursor-secret",
     )
@@ -1040,7 +1041,7 @@ async def test_the_queue_service_trims_content_and_delegates_the_order() -> None
     store.append_queued_message.return_value = _queued_message(content="hold this")
     service = WebConversationService(
         store=store,
-        answers=FakeAnswers(),
+        answers=fake_answers(),
         max_attachments=6,
         cursor_secret=b"unit-test-cursor-secret",
     )
@@ -1090,7 +1091,7 @@ async def test_application_page_uses_extra_row_proof_and_last_returned_item_curs
     )
     service = WebConversationService(
         store=store,
-        answers=FakeAnswers(),
+        answers=fake_answers(),
         max_attachments=6,
         cursor_secret=b"unit-test-cursor-secret",
     )
@@ -1124,7 +1125,7 @@ async def test_a_conversation_row_a_schedule_wrote_reaches_the_browser_with_the_
     )
     service = WebConversationService(
         store=store,
-        answers=FakeAnswers(),
+        answers=fake_answers(),
         max_attachments=6,
         cursor_secret=b"unit-test-cursor-secret",
     )
@@ -2016,12 +2017,12 @@ def _command_service(
     goal_round_canceller: Any = None,
     parent_run_id: str | None = "run-parent",
 ) -> Any:
+    from dlightrag.agent_modules.goals.goal_service import GoalService
     from dlightrag.application.access.principal import (
         owner_id_from_user,
     )
     from dlightrag.application.web_conversations.models import SubmissionSeed
     from dlightrag.application.web_conversations.service import WebConversationService
-    from dlightrag.engine.answer.goal_service import AnswerGoalService
     from tests.support.goals import FakeGoalStore
 
     goals = goal_store if goal_store is not None else FakeGoalStore()
@@ -2045,10 +2046,10 @@ def _command_service(
     store.submission_exists.return_value = False
     return WebConversationService(
         store=store,
-        answers=FakeAnswers(),
+        answers=fake_answers(),
         max_attachments=6,
         cursor_secret=b"unit-test-cursor-secret",
-        goals=AnswerGoalService(store=goals),
+        goals=GoalService(store=goals),
         goal_rounds=goal_rounds,
         goal_round_canceller=goal_round_canceller,
     )
@@ -2280,10 +2281,10 @@ async def test_a_bare_goal_command_reads_the_state_with_no_goal() -> None:
 
 
 async def test_the_goal_status_text_names_the_canonical_blocked_sentence() -> None:
+    from dlightrag.agent_modules.goals.goal import Goal, GoalPhase
     from dlightrag.application.access.principal import (
         owner_id_from_user,
     )
-    from dlightrag.engine.answer.goal import Goal, GoalPhase
     from tests.support.goals import FakeGoalStore
 
     goal_store = FakeGoalStore()
@@ -2333,7 +2334,7 @@ async def test_goal_commands_create_edit_cap_pause_resume_and_clear() -> None:
     for raw in ("ship the report", "cap 12", "edit ship it well", "pause", "resume", "clear"):
         await service.command(None, _CID, "goal", raw)
 
-    from dlightrag.engine.answer.goal import DEFAULT_MAX_ROUNDS
+    from dlightrag.agent_modules.goals.goal import DEFAULT_MAX_ROUNDS
 
     results = [call.kwargs["result"] for call in store.append_command.await_args_list]
     assert results[0] == (
@@ -2474,7 +2475,7 @@ def _activity_service(store: AsyncMock) -> Any:
 
     return WebConversationService(
         store=store,
-        answers=FakeAnswers(),
+        answers=fake_answers(),
         max_attachments=6,
         cursor_secret=b"unit-test-cursor-secret",
     )
@@ -2862,7 +2863,7 @@ async def test_deleting_a_conversation_reclaims_its_session_heads() -> None:
     store.conversation_agent_session.return_value = "session-1"
     store.delete_conversation.return_value = True
     heads = _HeadReclaimer()
-    service = _delivery_service(store, AsyncMock(spec=AnswerService), heads)
+    service = _delivery_service(store, answers_double(), heads)
 
     assert await service.delete(None, _CID) is True
 
@@ -2880,7 +2881,7 @@ async def test_a_refused_or_missing_conversation_reclaims_nothing() -> None:
     store.conversation_agent_session.return_value = None
     store.delete_conversation.return_value = True
     heads = _HeadReclaimer()
-    service = _delivery_service(store, AsyncMock(spec=AnswerService), heads)
+    service = _delivery_service(store, answers_double(), heads)
     assert await service.delete(None, _CID) is True
     assert heads.sessions == []
 
@@ -2896,7 +2897,7 @@ async def test_a_reclaim_failure_never_undoes_the_deletion() -> None:
     store.delete_conversation.return_value = True
     heads = _HeadReclaimer()
     heads.raises = RuntimeError("volume gone")
-    service = _delivery_service(store, AsyncMock(spec=AnswerService), heads)
+    service = _delivery_service(store, answers_double(), heads)
 
     assert await service.delete(None, _CID) is True
 
@@ -2906,7 +2907,7 @@ async def test_deleting_every_conversation_reclaims_every_owner_head() -> None:
     store.agent_sessions.return_value = ("session-1", "session-2")
     store.delete_all_conversations.return_value = 2
     heads = _HeadReclaimer()
-    service = _delivery_service(store, AsyncMock(spec=AnswerService), heads)
+    service = _delivery_service(store, answers_double(), heads)
 
     assert await service.delete_all(None) == 2
 
@@ -3098,7 +3099,7 @@ async def test_the_service_reset_reclaims_the_session_trees_after_clearing_rows(
     store = AsyncMock()
     store.reset_session_agentspace.return_value = "session-1"
     heads = _HeadReclaimer()
-    service = _delivery_service(store, AsyncMock(spec=AnswerService), heads)
+    service = _delivery_service(store, answers_double(), heads)
 
     assert await service.reset_agentspace(None, _CID) is True
 
@@ -3109,7 +3110,7 @@ async def test_a_reset_that_lost_the_session_still_removes_nothing_else() -> Non
     store = AsyncMock()
     store.reset_session_agentspace.return_value = None
     heads = _HeadReclaimer()
-    service = _delivery_service(store, AsyncMock(spec=AnswerService), heads)
+    service = _delivery_service(store, answers_double(), heads)
 
     assert await service.reset_agentspace(None, _CID) is False
     assert heads.sessions == []
@@ -3122,7 +3123,7 @@ async def test_a_reset_that_lost_the_session_still_removes_nothing_else() -> Non
 
 def _goal_round_service(
     store: AsyncMock,
-    answers: AsyncMock,
+    answers: Any,
     *,
     phase: Any,
     rounds_started: int = 4,
@@ -3179,10 +3180,10 @@ async def test_a_goal_round_is_delivered_as_the_next_turn_at_rest() -> None:
     store.queue_messages.return_value = ()
     store.pending_goal_round.return_value = _pending_goal_round()
     store.submission_seed.return_value = _submission_seed(parent_run_id="run-parent")
-    answers = AsyncMock(spec=AnswerService)
-    answers.accept.return_value = object()
+    answers = answers_double()
+    answers.runs.accept.return_value = object()
     service = _goal_round_service(store, answers, phase="active")
-    from dlightrag.engine.answer.goal import GoalPhase
+    from dlightrag.agent_modules.goals.goal import GoalPhase
 
     service = _goal_round_service(store, answers, phase=GoalPhase.ACTIVE)
 
@@ -3191,14 +3192,14 @@ async def test_a_goal_round_is_delivered_as_the_next_turn_at_rest() -> None:
     )
 
     assert delivered is True
-    request = answers.accept.await_args.kwargs["request"]
+    request = answers.runs.accept.await_args.kwargs["request"]
     assert request.continuation_kind == "goal_round"
     assert request.mode == "research"
     assert request.goal_id == "goal-1"
     assert request.goal_revision == 4
     assert request.goal_round == 4
     assert "finish the model" in request.query
-    acceptor = answers.accept.await_args.kwargs["acceptor"]
+    acceptor = answers.runs.accept.await_args.kwargs["acceptor"]
     assert isinstance(acceptor.goal_round_guard, GoalRoundGuard)
     assert acceptor.goal_round_guard.prompt_digest == "a" * 64
     assert acceptor.goal_round_guard.goal_id == "goal-1"
@@ -3209,14 +3210,14 @@ async def test_a_goal_round_is_delivered_as_the_next_turn_at_rest() -> None:
 async def test_a_paused_goal_drops_its_pending_round_instead_of_continuing() -> None:
     from types import SimpleNamespace
 
-    from dlightrag.engine.answer.goal import GoalPhase
+    from dlightrag.agent_modules.goals.goal import GoalPhase
 
     store = AsyncMock()
     store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
     store.queue_messages.return_value = ()
     store.pending_goal_round.return_value = _pending_goal_round()
     store.submission_seed.return_value = _submission_seed(parent_run_id="run-parent")
-    answers = AsyncMock(spec=AnswerService)
+    answers = answers_double()
     service = _goal_round_service(store, answers, phase=GoalPhase.PAUSED)
 
     delivered = await service.accept_queued_turn(
@@ -3224,7 +3225,7 @@ async def test_a_paused_goal_drops_its_pending_round_instead_of_continuing() -> 
     )
 
     assert delivered is False
-    answers.accept.assert_not_awaited()
+    answers.runs.accept.assert_not_awaited()
     store.clear_goal_round.assert_awaited_once_with(
         "owner-1",
         _CID,
@@ -3240,16 +3241,16 @@ async def test_human_queued_words_win_over_a_pending_goal_round() -> None:
     store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
     store.queue_messages.return_value = (_queued_message(content="mine first"),)
     store.submission_seed.return_value = _submission_seed(parent_run_id="run-parent")
-    answers = AsyncMock(spec=AnswerService)
-    answers.accept.return_value = object()
-    from dlightrag.engine.answer.goal import GoalPhase
+    answers = answers_double()
+    answers.runs.accept.return_value = object()
+    from dlightrag.agent_modules.goals.goal import GoalPhase
 
     service = _goal_round_service(store, answers, phase=GoalPhase.ACTIVE)
 
     assert await service.accept_queued_turn(
         "owner-1", parent_run_id="run-parent", workspaces=("default",)
     )
-    acceptor = answers.accept.await_args.kwargs["acceptor"]
+    acceptor = answers.runs.accept.await_args.kwargs["acceptor"]
     assert acceptor.goal_round_guard is None
     assert acceptor.queue_guard is not None
     store.pending_goal_round.assert_not_awaited()
@@ -3259,14 +3260,14 @@ async def test_a_dropped_pending_round_releases_the_admission_it_burned() -> Non
     """A continuation dropped for a paused goal must not count against the round cap."""
     from types import SimpleNamespace
 
-    from dlightrag.engine.answer.goal import GoalPhase
+    from dlightrag.agent_modules.goals.goal import GoalPhase
 
     store = AsyncMock()
     store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
     store.queue_messages.return_value = ()
     store.pending_goal_round.return_value = _pending_goal_round()
     store.submission_seed.return_value = _submission_seed(parent_run_id="run-parent")
-    answers = AsyncMock(spec=AnswerService)
+    answers = answers_double()
     releases = AsyncMock()
     service = _goal_round_service(store, answers, phase=GoalPhase.PAUSED, releases=releases)
 
@@ -3275,7 +3276,7 @@ async def test_a_dropped_pending_round_releases_the_admission_it_burned() -> Non
     )
 
     assert delivered is False
-    answers.accept.assert_not_awaited()
+    answers.runs.accept.assert_not_awaited()
     store.clear_goal_round.assert_awaited_once_with(
         "owner-1",
         _CID,
@@ -3290,14 +3291,14 @@ async def test_a_dropped_pending_round_releases_the_admission_it_burned() -> Non
 async def test_a_continuation_from_a_replaced_goal_is_dropped_without_a_release() -> None:
     from types import SimpleNamespace
 
-    from dlightrag.engine.answer.goal import GoalPhase
+    from dlightrag.agent_modules.goals.goal import GoalPhase
 
     store = AsyncMock()
     store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
     store.queue_messages.return_value = ()
     store.pending_goal_round.return_value = _pending_goal_round()
     store.submission_seed.return_value = _submission_seed(parent_run_id="run-parent")
-    answers = AsyncMock(spec=AnswerService)
+    answers = answers_double()
     releases = AsyncMock()
     service = _goal_round_service(
         store, answers, phase=GoalPhase.ACTIVE, goal_id="goal-replacement", releases=releases
@@ -3320,7 +3321,7 @@ async def test_a_delivery_refused_by_the_fenced_transaction_refunds_the_round() 
     """The transaction's own re-read is authoritative: a refused row is dropped and refunded."""
     from types import SimpleNamespace
 
-    from dlightrag.engine.answer.goal import GoalPhase
+    from dlightrag.agent_modules.goals.goal import GoalPhase
 
     store = AsyncMock()
     store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
@@ -3329,8 +3330,8 @@ async def test_a_delivery_refused_by_the_fenced_transaction_refunds_the_round() 
     store.submission_seed.return_value = _submission_seed(parent_run_id="run-parent")
     store.clear_goal_round.return_value = True
     store.submission_exists.return_value = False
-    answers = AsyncMock(spec=AnswerService)
-    answers.accept.return_value = None
+    answers = answers_double()
+    answers.runs.accept.return_value = None
     releases = AsyncMock()
     service = _goal_round_service(
         store, answers, phase=GoalPhase.ACTIVE, rounds_started=4, releases=releases
@@ -3353,7 +3354,7 @@ async def test_a_delivery_that_committed_a_turn_is_never_refunded() -> None:
     """A row gone because its turn committed is not a dropped round: the cap stays spent."""
     from types import SimpleNamespace
 
-    from dlightrag.engine.answer.goal import GoalPhase
+    from dlightrag.agent_modules.goals.goal import GoalPhase
 
     store = AsyncMock()
     store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
@@ -3361,8 +3362,8 @@ async def test_a_delivery_that_committed_a_turn_is_never_refunded() -> None:
     store.pending_goal_round.return_value = _pending_goal_round()
     store.submission_seed.return_value = _submission_seed(parent_run_id="run-parent")
     store.clear_goal_round.return_value = True
-    answers = AsyncMock(spec=AnswerService)
-    answers.accept.return_value = None
+    answers = answers_double()
+    answers.runs.accept.return_value = None
     releases = AsyncMock()
     service = _goal_round_service(
         store, answers, phase=GoalPhase.ACTIVE, rounds_started=4, releases=releases
@@ -3380,7 +3381,7 @@ async def test_a_drop_that_deleted_nothing_does_not_refund() -> None:
     """The clear reports deletion; a row that was already consumed cannot be refunded twice."""
     from types import SimpleNamespace
 
-    from dlightrag.engine.answer.goal import GoalPhase
+    from dlightrag.agent_modules.goals.goal import GoalPhase
 
     store = AsyncMock()
     store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
@@ -3389,7 +3390,7 @@ async def test_a_drop_that_deleted_nothing_does_not_refund() -> None:
     store.submission_seed.return_value = _submission_seed(parent_run_id="run-parent")
     store.clear_goal_round.return_value = False
     store.submission_exists.return_value = False
-    answers = AsyncMock(spec=AnswerService)
+    answers = answers_double()
     releases = AsyncMock()
     service = _goal_round_service(
         store, answers, phase=GoalPhase.PAUSED, rounds_started=4, releases=releases
@@ -3434,7 +3435,7 @@ async def test_a_stale_refund_cannot_delete_a_newer_reservation() -> None:
     """The attempt's stale read names its own row; a newer reservation is left untouched."""
     from types import SimpleNamespace
 
-    from dlightrag.engine.answer.goal import GoalPhase
+    from dlightrag.agent_modules.goals.goal import GoalPhase
 
     stale = _pending_goal_round()
     newer = _pending_goal_round()
@@ -3449,7 +3450,7 @@ async def test_a_stale_refund_cannot_delete_a_newer_reservation() -> None:
     store.clear_goal_round.side_effect = _identity_clear(rows, calls)
     releases = AsyncMock()
     service = _goal_round_service(
-        store, AsyncMock(spec=AnswerService), phase=GoalPhase.PAUSED, releases=releases
+        store, answers_double(), phase=GoalPhase.PAUSED, releases=releases
     )
 
     assert not await service.accept_queued_turn(
@@ -3467,7 +3468,7 @@ async def test_a_refund_deletes_and_releases_only_its_own_reservation() -> None:
     """Now that the delete is by identity, the attempt that still owns its row refunds it."""
     from types import SimpleNamespace
 
-    from dlightrag.engine.answer.goal import GoalPhase
+    from dlightrag.agent_modules.goals.goal import GoalPhase
 
     pending = _pending_goal_round()
     rows: dict[str, Any] = {"value": pending}
@@ -3480,7 +3481,7 @@ async def test_a_refund_deletes_and_releases_only_its_own_reservation() -> None:
     store.submission_seed.return_value = _submission_seed(parent_run_id="run-parent")
     releases = AsyncMock()
     service = _goal_round_service(
-        store, AsyncMock(spec=AnswerService), phase=GoalPhase.PAUSED, releases=releases
+        store, answers_double(), phase=GoalPhase.PAUSED, releases=releases
     )
 
     assert not await service.accept_queued_turn(
@@ -3500,7 +3501,7 @@ async def test_a_withdrawal_clears_exactly_its_own_reservation() -> None:
     store = AsyncMock()
     store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
     store.clear_goal_round.return_value = True
-    service = _delivery_service(store, AsyncMock(spec=AnswerService))
+    service = _delivery_service(store, answers_double())
 
     assert (
         await service.withdraw_goal_round(
@@ -3527,7 +3528,7 @@ async def test_a_withdrawal_of_a_consumed_or_replaced_reservation_returns_false(
     store = AsyncMock()
     store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
     store.clear_goal_round.return_value = False
-    service = _delivery_service(store, AsyncMock(spec=AnswerService))
+    service = _delivery_service(store, answers_double())
 
     assert (
         await service.withdraw_goal_round(
@@ -3553,7 +3554,7 @@ async def test_a_web_conversation_holds_and_reports_a_goal_round_request() -> No
     store = AsyncMock()
     store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
     store.enqueue_goal_round.return_value = True
-    answers = AsyncMock(spec=AnswerService)
+    answers = answers_double()
     service = _delivery_service(store, answers)
 
     reservation = await service.request_goal_round(
@@ -3586,7 +3587,7 @@ async def test_a_web_conversation_holds_and_reports_a_goal_round_request() -> No
 async def test_a_run_without_a_conversation_has_no_goal_round_request() -> None:
     store = AsyncMock()
     store.find_turn_by_run.return_value = None
-    answers = AsyncMock(spec=AnswerService)
+    answers = answers_double()
     service = _delivery_service(store, answers)
 
     assert (
@@ -3609,8 +3610,8 @@ async def test_a_created_goal_starts_a_round_in_a_fresh_conversation() -> None:
 
     store = AsyncMock()
     store.submission_seed.return_value = _submission_seed(parent_run_id=None)
-    answers = AsyncMock(spec=AnswerService)
-    answers.accept.return_value = object()
+    answers = answers_double()
+    answers.runs.accept.return_value = object()
     service = WebConversationService(
         store=store,
         answers=answers,
@@ -3629,7 +3630,7 @@ async def test_a_created_goal_starts_a_round_in_a_fresh_conversation() -> None:
     )
 
     assert started is True
-    kwargs = answers.accept.await_args.kwargs
+    kwargs = answers.runs.accept.await_args.kwargs
     request = kwargs["request"]
     assert request.continuation_kind == "goal_round"
     assert request.mode == "research"
@@ -3650,10 +3651,13 @@ async def test_a_created_goal_starts_a_round_in_a_fresh_conversation() -> None:
         goal_revision=2,
         goal_round=1,
     )
-    assert answers.accept.await_args_list[1].kwargs["idempotency_key"] == kwargs["idempotency_key"]
+    assert (
+        answers.runs.accept.await_args_list[1].kwargs["idempotency_key"]
+        == kwargs["idempotency_key"]
+    )
 
 
-def _scheduled_service(store: AsyncMock, answers: AsyncMock) -> Any:
+def _scheduled_service(store: AsyncMock, answers: Any) -> Any:
     from dlightrag.application.web_conversations.service import WebConversationService
 
     return WebConversationService(
@@ -3680,8 +3684,8 @@ async def test_a_scheduled_turn_opens_a_conversation_whose_id_the_key_decides() 
 
     caller = UserContext(user_id="dave", auth_mode="jwt", claims={"iss": "https://issuer"})
     store = AsyncMock()
-    answers = AsyncMock(spec=AnswerService)
-    answers.accept.return_value = _accepted_turn("conversation-from-the-store")
+    answers = answers_double()
+    answers.runs.accept.return_value = _accepted_turn("conversation-from-the-store")
     service = _scheduled_service(store, answers)
     key = "0f0c3c9a-6d2e-5d4f-9a53-000000000001"
 
@@ -3706,7 +3710,7 @@ async def test_a_scheduled_turn_opens_a_conversation_whose_id_the_key_decides() 
 
     assert (turn.run_id, turn.conversation_id) == ("run-1", "conversation-from-the-store")
     store.submission_seed.assert_not_awaited()
-    first, second = answers.accept.await_args_list
+    first, second = answers.runs.accept.await_args_list
     request = first.kwargs["request"]
     assert request.continuation_kind == "scheduled"
     assert request.mode == "fast"
@@ -3730,8 +3734,8 @@ async def test_a_scheduled_turn_is_the_next_turn_of_the_conversation_a_schedule_
     caller = UserContext(user_id="dave", auth_mode="none")
     store = AsyncMock()
     store.submission_seed.return_value = _submission_seed(parent_run_id="run-0")
-    answers = AsyncMock(spec=AnswerService)
-    answers.accept.return_value = _accepted_turn()
+    answers = answers_double()
+    answers.runs.accept.return_value = _accepted_turn()
     service = _scheduled_service(store, answers)
 
     turn = await service.accept_scheduled_turn(
@@ -3745,7 +3749,7 @@ async def test_a_scheduled_turn_is_the_next_turn_of_the_conversation_a_schedule_
     )
 
     assert turn.conversation_id == _CID
-    kwargs = answers.accept.await_args.kwargs
+    kwargs = answers.runs.accept.await_args.kwargs
     assert kwargs["request"].parent_run_id == "run-0"
     assert kwargs["request"].agent_session_id == _CID
     acceptor = kwargs["acceptor"]
@@ -3760,7 +3764,7 @@ async def test_a_scheduled_turn_into_a_vanished_conversation_or_a_busy_session_i
 
     caller = UserContext(user_id="dave", auth_mode="none")
     store = AsyncMock()
-    answers = AsyncMock(spec=AnswerService)
+    answers = answers_double()
     service = _scheduled_service(store, answers)
     call: dict[str, Any] = {
         "caller": caller,
@@ -3775,10 +3779,10 @@ async def test_a_scheduled_turn_into_a_vanished_conversation_or_a_busy_session_i
     store.submission_seed.return_value = None
     with pytest.raises(ApplicationNotFoundError):
         await service.accept_scheduled_turn(**call)
-    answers.accept.assert_not_awaited()
+    answers.runs.accept.assert_not_awaited()
 
     store.submission_seed.return_value = _submission_seed()
-    answers.accept.side_effect = SessionWorkBusyError("run-live")
+    answers.runs.accept.side_effect = SessionWorkBusyError("run-live")
     with pytest.raises(SessionWorkBusyError):
         await service.accept_scheduled_turn(**call)
 
@@ -3888,8 +3892,8 @@ async def test_a_goal_round_start_that_cannot_happen_is_a_false() -> None:
 
     store = AsyncMock()
     store.submission_seed.return_value = _submission_seed(parent_run_id=None)
-    answers = AsyncMock(spec=AnswerService)
-    answers.accept.side_effect = SessionWorkBusyError("run-live")
+    answers = answers_double()
+    answers.runs.accept.side_effect = SessionWorkBusyError("run-live")
     service = WebConversationService(
         store=store,
         answers=answers,
@@ -3930,8 +3934,8 @@ async def test_a_goal_fire_makes_its_conversation_first_and_then_takes_the_round
     derived = _new_conversation_id(owner_id_from_user(caller), key)
     store = AsyncMock()
     store.submission_seed.return_value = _submission_seed(derived)
-    answers = AsyncMock(spec=AnswerService)
-    answers.accept.return_value = _accepted_turn(derived)
+    answers = answers_double()
+    answers.runs.accept.return_value = _accepted_turn(derived)
     service = _scheduled_service(store, answers)
 
     made = await service.ensure_scheduled_conversation(
@@ -3954,11 +3958,11 @@ async def test_a_goal_fire_makes_its_conversation_first_and_then_takes_the_round
     assert (made.conversation_id, made.session_id) == (derived, derived)
     assert kept == made
     store.ensure_conversation.assert_awaited_once_with(owner_id_from_user(caller), derived)
-    request = answers.accept.await_args.kwargs["request"]
+    request = answers.runs.accept.await_args.kwargs["request"]
     assert request.continuation_kind == "goal_round"
     assert (request.goal_id, request.goal_revision, request.goal_round) == ("goal-1", 2, 1)
     assert request.mode == "research"
-    assert answers.accept.await_args.kwargs["acceptor"].create_conversation is False
+    assert answers.runs.accept.await_args.kwargs["acceptor"].create_conversation is False
     assert turn.conversation_id == derived
 
 
@@ -3968,7 +3972,7 @@ async def test_a_goal_fire_into_a_vanished_conversation_is_refused() -> None:
 
     store = AsyncMock()
     store.submission_seed.return_value = None
-    service = _scheduled_service(store, AsyncMock(spec=AnswerService))
+    service = _scheduled_service(store, answers_double())
 
     with pytest.raises(ApplicationNotFoundError):
         await service.ensure_scheduled_conversation(
@@ -3983,7 +3987,7 @@ async def test_a_scheduled_turn_already_accepted_under_its_key_is_found_as_the_f
 
     caller = UserContext(user_id="dave", auth_mode="jwt", claims={"iss": "https://issuer"})
     key = "0f0c3c9a-6d2e-5d4f-9a53-000000000003"
-    service = _scheduled_service(AsyncMock(), AsyncMock(spec=AnswerService))
+    service = _scheduled_service(AsyncMock(), answers_double())
     submission = AsyncMock(return_value=None)
     service.submission = submission
 

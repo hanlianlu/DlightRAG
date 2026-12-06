@@ -19,18 +19,18 @@ from PIL import Image
 from pptx import Presentation
 from pptx.util import Inches
 
-from dlightrag.engine.answer.resources.converters import (
+from dlightrag.engine.agent.run.resources.models import ResourceInput
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
+from dlightrag.engine.documents.converters import (
     ConvertedResource,
-    ResourceConversionError,
+    DocumentConversionError,
     UnsafeArchiveError,
     convert_resource,
     is_convertible,
 )
-from dlightrag.engine.answer.resources.converters import (
+from dlightrag.engine.documents.converters import (
     _validate_archive_sizes as validate_archive_sizes,
 )
-from dlightrag.engine.answer.resources.models import ResourceInput
-from dlightrag.engine.answer.resources.registry import ResourceRegistry
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "resources"
 
@@ -193,7 +193,7 @@ def test_is_convertible_routing() -> None:
 
 
 async def test_unconvertible_resource_is_rejected() -> None:
-    with pytest.raises(ResourceConversionError):
+    with pytest.raises(DocumentConversionError):
         await convert_resource(b"plain", filename="notes.txt", declared_mime="text/plain")
 
 
@@ -370,12 +370,10 @@ def test_the_conversion_path_disables_model_telemetry_once(monkeypatch) -> None:
     """The ONNX runtime's telemetry worker must never start: it races its own teardown."""
     import onnxruntime
 
-    from dlightrag.engine.answer.resources import converters
+    from dlightrag.engine.documents import converters
 
     calls: list[bool] = []
-    monkeypatch.setattr(
-        onnxruntime, "disable_telemetry_events", lambda: calls.append(True), raising=False
-    )
+    monkeypatch.setattr(onnxruntime, "disable_telemetry_events", lambda: calls.append(True))
     monkeypatch.setattr(converters, "_MODEL_TELEMETRY_DISABLED", False)
     monkeypatch.delenv("ORT_DISABLE_TELEMETRY", raising=False)
 

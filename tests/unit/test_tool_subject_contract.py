@@ -14,7 +14,7 @@ from tests.support.source_tree import python_files, source_text
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _WIRE_SPELLING = "object_label"
-# The Engine sink that projects a reported subject onto the run event, the browser edge that
+# The Engine sinks that project a reported subject onto the run event, the browser edge that
 # keeps its own display cap, the Application derivation that reads the same durable payload
 # back to learn which Skill a Run loaded and what a call ran, the Engine module that reads it
 # back for which document a ``load_skill`` call answered (the derivation and the in-loop ledger
@@ -22,9 +22,10 @@ _WIRE_SPELLING = "object_label"
 # historical trace steps showed. No other Engine module may name the wire field, and every owner
 # except the sink only reads it.
 _WIRE_SPELLING_OWNERS = {
-    Path("src/dlightrag/engine/answer/research/runtime.py"),
+    Path("src/dlightrag/engine/agent/run/execution/operations.py"),
+    Path("src/dlightrag/engine/agent/run/effects.py"),
     Path("src/dlightrag/adapters/http/browser/answer_events.py"),
-    Path("src/dlightrag/application/answer/provenance.py"),
+    Path("src/dlightrag/application/provenance.py"),
     Path("src/dlightrag/engine/agent/skill_reads.py"),
     Path("src/dlightrag/adapters/postgres/runtime/run_store.py"),
 }

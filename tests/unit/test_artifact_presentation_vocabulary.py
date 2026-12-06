@@ -18,7 +18,7 @@ import pytest
 from dlightrag.adapters.http.browser.presentation import PresentationArtifact
 from dlightrag.adapters.http.rest.models import AnswerArtifactResponse
 from dlightrag.adapters.postgres.runtime import run_store
-from dlightrag.engine.answer.publication import PresentationCapability
+from dlightrag.agent_modules.artifacts.publication import PresentationCapability
 from dlightrag.engine.runtime.settlements import ArtifactAttachmentUpdate
 
 _REPO = Path(__file__).resolve().parents[2]

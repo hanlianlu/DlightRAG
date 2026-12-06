@@ -27,12 +27,14 @@ import {LightElement, MediaController} from '../lib/lit-host.ts';
 import {type AppHandles, productionHandles} from '../stores/app-handles.ts';
 import styles from '../styles/settings-dialog.module.css';
 import shared from '../styles/settings-page.module.css';
-import {publishModalState, showOwnedModal} from './modal.ts';
+import {modalResult, publishModalState, showOwnedModal} from './modal.ts';
 import './settings-agent-accounts.ts';
 import './settings-connections.ts';
 import './settings-conversations.ts';
 import {languageLabel} from './settings-language.ts';
 import './settings-memory.ts';
+import './settings-models.ts';
+import './settings-notifications.ts';
 import './settings-privacy.ts';
 import './settings-skills.ts';
 import type {SettingsSection, SettingsSummary} from './settings-summary.ts';
@@ -40,7 +42,7 @@ import './toast.ts';
 import {requestToast} from './toast-request.ts';
 import {type ToastRequestDetail, toastRegionOf} from './toast.ts';
 
-type Group = 'agent' | 'data' | 'general';
+type Group = 'agent' | 'data' | 'general' | 'deployment';
 
 interface SectionDefinition {
   section: SettingsSection;
@@ -119,12 +121,33 @@ const SECTIONS: readonly [SectionDefinition, ...SectionDefinition[]] = [
     label: () => msg('Language', {id: 'settings.language'}),
     description: () => msg('The language of the interface.', {id: 'settings.languageDescription'}),
   },
+  {
+    section: 'notifications',
+    group: 'general',
+    icon: 'bell',
+    label: () => msg('Notifications', {id: 'settings.notifications'}),
+    description: () => msg(
+      'Choose how DlightRAG alerts you when a Run finishes or a Notice arrives.',
+      {id: 'settings.notificationsDescription'},
+    ),
+  },
+  {
+    section: 'models',
+    group: 'deployment',
+    icon: 'models',
+    label: () => msg('Models', {id: 'settings.models'}),
+    description: () => msg(
+      'The accounts and keys this deployment calls models with, and which model each role uses. A change applies to Runs accepted after it is published.',
+      {id: 'settings.modelsDescription'},
+    ),
+  },
 ];
 
 const GROUPS: readonly {group: Group; label: () => string}[] = [
   {group: 'agent', label: () => msg('Agent', {id: 'settings.groupAgent'})},
   {group: 'data', label: () => msg('Data', {id: 'settings.groupData'})},
   {group: 'general', label: () => msg('General', {id: 'settings.groupGeneral'})},
+  {group: 'deployment', label: () => msg('Deployment', {id: 'settings.groupDeployment'})},
 ];
 
 /** A short status for a desktop row, and the full line a phone's list shows under the name. */
@@ -177,6 +200,22 @@ function statusOf(summary: SettingsSummary | undefined): {short: string; detail:
       };
     case 'language':
       return {short: '', detail: languageLabel(summary.preference)};
+    case 'notifications': {
+      if (!summary.pushOffered) return none;
+      const label = summary.pushSubscribed
+        ? msg('On', {id: 'settings.status.notificationsOn'})
+        : msg('Off', {id: 'settings.status.notificationsOff'});
+      return {short: label, detail: label};
+    }
+    case 'models':
+      return {
+        short: summary.connections === 0 ? '' : String(summary.connections),
+        detail: !summary.configured
+          ? msg('Not configured yet', {id: 'settings.status.modelsNone'})
+          : summary.connections === 1
+            ? msg('1 Connection', {id: 'settings.status.modelsOne'})
+            : msg(str`${summary.connections} Connections`, {id: 'settings.status.models'}),
+      };
   }
 }
 
@@ -185,6 +224,7 @@ export class DlSettingsDialog extends LightElement {
   static properties = {
     handles: {attribute: false},
     deleteAllConversations: {attribute: false},
+    canManageModels: {attribute: false},
     mounted: {state: true},
     page: {state: true},
     level: {state: true},
@@ -193,6 +233,8 @@ export class DlSettingsDialog extends LightElement {
 
   declare handles: AppHandles;
   declare deleteAllConversations: (returnFocus?: HTMLElement | null) => Promise<boolean>;
+  /** The bootstrap says the reader holds `models.manage`: only then is the Models page theirs to see. */
+  declare canManageModels: boolean;
   /** The pages are in the dialog: it is open, or it is about to be. */
   declare mounted: boolean;
   declare page: SettingsSection;
@@ -207,6 +249,7 @@ export class DlSettingsDialog extends LightElement {
     super();
     this.handles = productionHandles();
     this.deleteAllConversations = async () => false;
+    this.canManageModels = false;
     this.mounted = false;
     this.page = 'connections';
     this.level = 'list';
@@ -235,8 +278,10 @@ export class DlSettingsDialog extends LightElement {
       await this.updateComplete;
       if (signal.aborted) return;
     }
-    this.page = page ?? 'connections';
-    this.level = page === undefined ? 'list' : 'page';
+    // A page the reader is not offered (Models, without `models.manage`) is no page to open on.
+    const target = this.#sections().some((item) => item.section === page) ? page : undefined;
+    this.page = target ?? 'connections';
+    this.level = target === undefined ? 'list' : 'page';
     this.mounted = true;
     await this.updateComplete;
     if (signal.aborted) return;
@@ -261,13 +306,19 @@ export class DlSettingsDialog extends LightElement {
     this.querySelector('dl-settings-memory')?.handleOperation(event);
   }
 
+  /** The pages this reader is offered. */
+  #sections(): readonly SectionDefinition[] {
+    return SECTIONS.filter((item) => item.section !== 'models' || this.canManageModels);
+  }
+
   protected override render(): TemplateResult {
     const phone = this.#phone.matches;
-    const definition = SECTIONS.find((item) => item.section === this.page) ?? SECTIONS[0];
+    const sections = this.#sections();
+    const definition = sections.find((item) => item.section === this.page) ?? SECTIONS[0];
     const isPage = (section: SettingsSection): boolean => this.page === section;
     return html`
       <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title"
-              @click=${this.#scrimClick} @close=${this.#closed}
+              @click=${this.#scrimClick} @cancel=${this.#cancelled} @close=${this.#closed}
               @dl-settings-summary=${this.#summarized} @dl-toast-request=${this.#toastRequested}>
         <div class=${styles.frame} data-level=${this.level}>
           <dl-icon-button class="${styles.close} ${shared.iconAction}" name="close" size="sm"
@@ -276,11 +327,11 @@ export class DlSettingsDialog extends LightElement {
           <nav class=${styles.nav} aria-label=${msg('Settings', {id: 'settings.title'})}
                @keydown=${this.#navKeydown}>
             <h2 id="settings-title" class=${styles.navTitle}>${msg('Settings', {id: 'settings.title'})}</h2>
-            ${GROUPS.map(({group, label}) => html`
+            ${GROUPS.filter(({group}) => sections.some((item) => item.group === group)).map(({group, label}) => html`
               <div class=${styles.group} role="group" aria-labelledby="settings-group-${group}">
                 <span id="settings-group-${group}" class=${styles.groupLabel}>${label()}</span>
                 <div class=${styles.groupItems}>
-                  ${SECTIONS.filter((item) => item.group === group).map((item) => this.#navItem(item, phone))}
+                  ${sections.filter((item) => item.group === group).map((item) => this.#navItem(item, phone))}
                 </div>
               </div>`)}
           </nav>
@@ -305,13 +356,27 @@ export class DlSettingsDialog extends LightElement {
                   .deleteAll=${this.#deleteAll} ?hidden=${!isPage('conversations')}></dl-settings-conversations>
                 <dl-settings-privacy class=${styles.page} ?hidden=${!isPage('privacy')}></dl-settings-privacy>
                 <dl-settings-language class=${styles.page}
-                  ?hidden=${!isPage('language')}></dl-settings-language>` : nothing}
+                  ?hidden=${!isPage('language')}></dl-settings-language>
+                <dl-settings-notifications class=${styles.page} .handles=${this.handles}
+                  ?hidden=${!isPage('notifications')}></dl-settings-notifications>` : nothing}
+              ${this.mounted && this.canManageModels ? html`
+                <dl-settings-models class=${styles.page} ?hidden=${!isPage('models')}></dl-settings-models>` : nothing}
             </div>
           </section>
         </div>
         ${this.mounted ? html`
           <dl-toast-region class="toast"></dl-toast-region>
           <dl-toast-region class="toast" tone="error"></dl-toast-region>` : nothing}
+        <dialog id="settings-discard" class="confirm-dialog" aria-labelledby="settings-discard-title">
+          <form method="dialog" novalidate>
+            <h2 id="settings-discard-title">${msg('Discard unpublished model changes?', {id: 'settings.discardTitle'})}</h2>
+            <p>${msg('Your changes to the models have not been published. Closing Settings discards them.', {id: 'settings.discardBody'})}</p>
+            <div class="dl-dialog-actions">
+              <button type="submit" value="cancel">${msg('Keep editing', {id: 'settings.keepEditing'})}</button>
+              <button type="submit" value="discard" class="dl-dialog-danger">${msg('Discard', {id: 'settings.discard'})}</button>
+            </div>
+          </form>
+        </dialog>
       </dialog>
     `;
   }
@@ -374,7 +439,28 @@ export class DlSettingsDialog extends LightElement {
   };
 
   #close = (): void => {
+    void this.#requestClose();
+  };
+
+  /** Close Settings, asking first when the Models page holds changes that were not published: closing tears it down. */
+  async #requestClose(): Promise<void> {
+    const confirm = this.querySelector<HTMLDialogElement>('#settings-discard');
+    if (this.#holdsUnpublished() && confirm) {
+      const answer = await modalResult(this, confirm, () => undefined, this.lifetime);
+      if (answer !== 'discard') return;
+    }
     this.#dialog()?.close();
+  }
+
+  #holdsUnpublished(): boolean {
+    return this.querySelector('dl-settings-models')?.dirty ?? false;
+  }
+
+  /** Escape asks as the close button does. */
+  #cancelled = (event: Event): void => {
+    if (!this.#holdsUnpublished()) return;
+    event.preventDefault();
+    void this.#requestClose();
   };
 
   #navKeydown = (event: KeyboardEvent): void => {
@@ -383,8 +469,7 @@ export class DlSettingsDialog extends LightElement {
   };
 
   #scrimClick = (event: MouseEvent): void => {
-    const dialog = this.#dialog();
-    if (dialog && event.target === dialog) dialog.close();
+    if (event.target === this.#dialog()) void this.#requestClose();
   };
 
   #summarized = (event: CustomEvent<SettingsSummary>): void => {

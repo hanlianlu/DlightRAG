@@ -283,12 +283,12 @@ class _RecordingRunSession:
 
 async def test_the_answer_sink_forwards_facts_onto_the_durable_tool_event() -> None:
     """The event log carries the same structure as the entry, so both transports can state it."""
+    from dlightrag.engine.agent.run.execution.operations import run_tool_event_sink
     from dlightrag.engine.agent.session.ids import LaneId, OperationId
     from dlightrag.engine.agent.session.runtime import AgentSessionEvent
-    from dlightrag.engine.answer.research.runtime import _answer_runtime_event_sink
 
     session = _RecordingRunSession()
-    sink = _answer_runtime_event_sink(session)  # type: ignore[arg-type]
+    sink = run_tool_event_sink(session)  # type: ignore[arg-type]
     await sink(
         AgentSessionEvent(
             kind="tool_result_committed",
@@ -324,12 +324,12 @@ async def test_the_answer_sink_forwards_facts_onto_the_durable_tool_event() -> N
 
 
 async def test_the_answer_sink_still_drops_events_with_no_tool_settlement() -> None:
+    from dlightrag.engine.agent.run.execution.operations import run_tool_event_sink
     from dlightrag.engine.agent.session.ids import LaneId, OperationId
     from dlightrag.engine.agent.session.runtime import AgentSessionEvent
-    from dlightrag.engine.answer.research.runtime import _answer_runtime_event_sink
 
     session = _RecordingRunSession()
-    sink = _answer_runtime_event_sink(session)  # type: ignore[arg-type]
+    sink = run_tool_event_sink(session)  # type: ignore[arg-type]
     await sink(
         AgentSessionEvent(
             kind="model_start",

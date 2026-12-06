@@ -34,20 +34,22 @@ from dlightrag_memory.policy import (
     RECALL_TOP_K,
     STANDING_FETCH_LIMIT,
 )
-from dlightrag_memory.ports import BM25Languages, ChineseAndEnglish, NullEmbedder, TextEmbedder
-from dlightrag_memory.postgres import PostgresMemoryStore
+from dlightrag_memory.ports import (
+    BM25Languages,
+    ChineseAndEnglish,
+    NullEmbedder,
+    TextEmbedder,
+    vector_space,
+)
+from dlightrag_memory.postgres import PostgresMemoryStore, embedding_column_dim
 from dlightrag_memory.store import operation_change_id, operation_record_id
 
 from dlightrag.adapters.postgres.answer.memory_settings import (
     MEMORY_SETTINGS_DDL,
     PGMemorySettingsStore,
 )
-from dlightrag.application.memory.errors import MemoryDisabledError
-from dlightrag.application.memory.memory_list import MemoryListPageRequest
-from dlightrag.application.memory.service import MemoryService
-from dlightrag.engine.agent.tools.contracts import ToolResult
-from dlightrag.engine.answer.memory import render_auto_recall
-from dlightrag.engine.answer.tools.memory import (
+from dlightrag.agent_modules.profile_memory.memory import render_auto_recall
+from dlightrag.agent_modules.profile_memory.tools import (
     ForgetInput,
     LookupInput,
     MemoryHost,
@@ -58,6 +60,17 @@ from dlightrag.engine.answer.tools.memory import (
     remember_tool,
     undo_tool,
 )
+from dlightrag.application.memory.embedder import HeadMemoryEmbedder
+from dlightrag.application.memory.errors import MemoryDisabledError
+from dlightrag.application.memory.fingerprints import restated_space
+from dlightrag.application.memory.memory_list import MemoryListPageRequest
+from dlightrag.application.memory.service import MemoryService
+from dlightrag.application.model_connections.registry import (
+    ModelConnectionRevoked,
+    ModelSecretsUnreadable,
+)
+from dlightrag.engine.agent.tools.contracts import ToolResult
+from tests.support.model_connections import Deployment, embedding_clients, ring, secret
 from tests.support.pg import PG_CONN_KWARGS, drop_database, skip_without_postgres
 from tests.support.tool_helpers import recording_tool_runtime, tool_runtime
 
@@ -110,10 +123,11 @@ class _TopicEmbedder:
     def __init__(self, relevance_floor: float | None = 0.5) -> None:
         self.document_calls: list[tuple[str, ...]] = []
         self._relevance_floor = relevance_floor
+        self.fingerprint = vector_space("topic", 3)
 
     @property
     def embedding_fingerprint(self) -> str:
-        return "test:topic@local"
+        return self.fingerprint
 
     @property
     def relevance_floor(self) -> float | None:
@@ -1630,6 +1644,360 @@ async def test_pg_restating_a_record_keeps_a_vector_the_dense_leg_reads(
     assert await _dense_state(store, remembered.memory_id) == before
 
 
+class _HeadVectors:
+    """What a provider answers for the head's embedding: a topic axis per word, at the head's
+    dimension. It records the settings each call was built with."""
+
+    _TOPICS = ("tea", "coffee", "train")
+
+    def __init__(self) -> None:
+        self.settings: list[Any] = []
+
+    def build(self, settings: Any) -> Any:
+        self.settings.append(settings)
+        dim = settings.dim
+
+        def vector(text: str) -> list[float]:
+            lowered = text.lower()
+            axes = [1.0 if topic in lowered else 0.01 for topic in self._TOPICS]
+            return axes + [0.0] * (dim - len(axes))
+
+        class _Built:
+            async def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+                return [vector(text) for text in texts]
+
+            async def embed_query(self, text: str) -> list[float]:
+                return vector(text)
+
+            async def aclose(self) -> None:
+                return None
+
+        return _Built()
+
+
+def _head_embedder(deployment: Deployment, vectors: _HeadVectors) -> HeadMemoryEmbedder:
+    return HeadMemoryEmbedder(deployment.registry, clients=embedding_clients(vectors.build))
+
+
+async def test_pg_memory_follows_the_head_embedding_across_connections_and_models() -> None:
+    """No head leaves the dense leg off and the process up; a head sets the column's dimension;
+    another account for the model keeps every row in the dense leg; another model of the same
+    dimension takes old rows out of it, and their words still find them."""
+    deployment = await Deployment().start()
+    vectors = _HeadVectors()
+    embedder = _head_embedder(deployment, vectors)
+    model = {"model": "voyage-multimodal-3.5", "dim": 1024}
+    async with _scratch_store(embedder) as started:
+        # No head: the store came up with no vector column, and recall serves by words.
+        assert started._column_dim is None
+        without_head = await _remember(Memory(started), "Prefers green tea.")
+        assert without_head.outcome == "changed"
+        assert await _dense_ids(started, "tea") == []
+        assert vectors.settings == []
+
+        # A restart with a head: the column takes the head's dimension, the record written before
+        # has no vector, and a restatement gives it one.
+        await deployment.publish_embedding(**model)
+        store = PostgresMemoryStore(pool=started._pool, embedder=embedder)
+        await store.initialize()
+        assert store._column_dim == 1024
+        memory = Memory(store)
+        assert await _dense_ids(store, "tea") == []
+        restated = await _remember(memory, "prefers  GREEN tea.")
+        assert restated.memory_ids == (without_head.memory_id,)
+        assert await _dense_ids(store, "tea") == [without_head.memory_id]
+
+        # Another account for the model: the same space, so nothing leaves the dense leg.
+        second = await deployment.service.create(
+            name="voyage-second", base_url=None, secret=secret("sk-second"), actor="admin"
+        )
+        await deployment.publish_embedding(connection=second.connection_id, **model)
+        assert await _dense_ids(store, "tea") == [without_head.memory_id]
+        assert vectors.settings[-1].api_key == "sk-second"
+
+        # Another model at the same dimension is another space: the old row leaves the dense
+        # leg and is still found by its words.
+        await deployment.publish_embedding(
+            connection=second.connection_id, **{**model, "model": "another-model"}
+        )
+        assert await _dense_ids(store, "tea") == []
+        found = await store.search(owner_id="alpha", query="green tea", limit=10)
+        assert without_head.memory_id in {c.record.memory_id for c in found if c.leg == "sparse"}
+
+        # A revoked Connection fails the call.
+        await deployment.service.revoke(second.connection_id, actor="admin")
+        assert deployment.connections_store.listener is not None
+        await deployment.connections_store.listener()
+        with pytest.raises(ModelConnectionRevoked):
+            await _remember(memory, "Takes the night train.")
+
+
+_HASH = "ab" * 32
+_VOYAGE = {"model": "voyage-multimodal-3.5", "dim": 1024}
+
+
+async def _fingerprints(store: PostgresMemoryStore) -> dict[str, str | None]:
+    async with store._pool.acquire() as conn:  # type: ignore[union-attr]
+        rows = await conn.fetch(
+            "SELECT memory_id, embedding_fingerprint FROM dlightrag_memory_records"
+        )
+    return {str(row["memory_id"]): row["embedding_fingerprint"] for row in rows}
+
+
+async def _set_fingerprint(store: PostgresMemoryStore, memory_id: str | None, value: str) -> None:
+    assert memory_id is not None
+    async with store._pool.acquire() as conn:  # type: ignore[union-attr]
+        await conn.execute(
+            "UPDATE dlightrag_memory_records SET embedding_fingerprint = $1 WHERE memory_id = $2",
+            value,
+            uuid.UUID(memory_id),
+        )
+
+
+async def test_pg_restating_reaches_only_the_legacy_fingerprints_and_the_head_reaches_them() -> (
+    None
+):
+    """The shapes the earlier release wrote for DlightRAG's wire protocols are restated to a
+    model and dimension, once; what is not that shape is left alone; and the dense leg of the
+    head's embedding then reads the rows that were its model's."""
+    deployment = await Deployment().start()
+    await deployment.publish_embedding(**_VOYAGE)
+    embedder = _head_embedder(deployment, _HeadVectors())
+    space = vector_space("voyage-multimodal-3.5", 1024)
+    async with _scratch_store(embedder) as store:
+        memory = Memory(store)
+        bodies = {
+            "hashed": "Prefers green tea.",
+            "plain": "Drinks black tea.",
+            "colon": "Brews oolong tea.",
+            "at_slash": "Sips white tea.",
+            "slash": "Steeps mate tea.",
+            "restated": "Likes iced tea.",
+            "no_vector": "Pours herbal tea.",
+            "foreign": "Serves hot tea.",
+            "other_provider": "Stirs chai tea.",
+        }
+        rows = {name: (await _remember(memory, body)).memory_id for name, body in bodies.items()}
+        legacy = {
+            "hashed": f"voyage:voyage-multimodal-3.5@{_HASH}",
+            # The old code left the endpoint out where it had none.
+            "plain": "voyage:voyage-multimodal-3.5",
+            "colon": f"openai_compatible:nomic-embed-text:latest@{_HASH}",
+            "at_slash": f"openai_compatible:@cf/baai/bge-m3@{_HASH}",
+            "slash": f"jina:BAAI/bge-m3@{_HASH}",
+            "no_vector": f"voyage:voyage-multimodal-3.5@{_HASH}",
+            "foreign": "test:retired@local",
+            "other_provider": f"acme:their-model@{_HASH}",
+        }
+        for name, fingerprint in legacy.items():
+            await _set_fingerprint(store, rows[name], fingerprint)
+        async with store._pool.acquire() as conn:  # type: ignore[union-attr]
+            await conn.execute(
+                "UPDATE dlightrag_memory_records SET embedding = NULL WHERE memory_id = $1",
+                uuid.UUID(str(rows["no_vector"])),
+            )
+        assert await _dense_ids(store, "tea") == [rows["restated"]]
+
+        await store.restate_fingerprints(restated_space)
+
+        expected = {
+            "hashed": space,
+            "plain": space,
+            "colon": vector_space("nomic-embed-text:latest", 1024),
+            "at_slash": vector_space("@cf/baai/bge-m3", 1024),
+            "slash": vector_space("BAAI/bge-m3", 1024),
+            "restated": space,
+            # A row with no vector has no space, and what DlightRAG never wrote is not its to touch.
+            "no_vector": legacy["no_vector"],
+            "foreign": legacy["foreign"],
+            "other_provider": legacy["other_provider"],
+        }
+        assert await _fingerprints(store) == {rows[name]: value for name, value in expected.items()}
+        # The head's dense leg reads the rows that were its model's, and only those.
+        assert set(await _dense_ids(store, "tea")) == {
+            rows["hashed"],
+            rows["plain"],
+            rows["restated"],
+        }
+        before = await _fingerprints(store)
+        await store.restate_fingerprints(restated_space)
+        assert await _fingerprints(store) == before
+
+
+async def test_pg_restating_walks_the_key_in_batches_and_gives_the_rule_the_columns_dimension() -> (
+    None
+):
+    seen: list[tuple[str, int]] = []
+
+    def rule(fingerprint: str, dim: int) -> str | None:
+        seen.append((fingerprint, dim))
+        return vector_space("topic", dim) if fingerprint == "old:topic" else None
+
+    async with _scratch_store(_TopicEmbedder()) as store:
+        memory = Memory(store)
+        receipts = [
+            (await _remember(memory, f"Prefers tea number {n}.", owner_id=f"owner-{n % 2}"))
+            for n in range(5)
+        ]
+        for receipt in receipts:
+            await _set_fingerprint(store, receipt.memory_id, "old:topic")
+        kept = await _remember(memory, "Drinks coffee.")
+
+        await store.restate_fingerprints(rule, batch_rows=2)
+
+        restated = await _fingerprints(store)
+        assert {restated[str(receipt.memory_id)] for receipt in receipts} == {
+            vector_space("topic", 3)
+        }
+        assert restated[str(kept.memory_id)] == vector_space("topic", 3)
+        assert sorted(seen) == [("old:topic", 3), (vector_space("topic", 3), 3)]
+
+
+async def test_pg_a_restatement_that_fails_only_takes_the_dense_leg_away(
+    dense_store: tuple[PostgresMemoryStore, _TopicEmbedder],
+) -> None:
+    store, embedder = dense_store
+    memory = Memory(store)
+    first = await _remember(memory, "Prefers green tea.")
+    assert await _dense_ids(store, "tea") == [first.memory_id]
+    await _set_fingerprint(store, first.memory_id, f"voyage:topic@{_HASH}")
+
+    def times_out(_fingerprint: str, _dim: int) -> str | None:
+        raise TimeoutError("the statement ran past the command timeout")
+
+    await store.restate_fingerprints(times_out)
+
+    # The start went on: recall serves by words, and writes carry no vector rather than fail.
+    written = await _remember(memory, "Drinks black tea.")
+    assert await _dense_state(store, written.memory_id) == (None, None)
+    found = await store.search(owner_id="alpha", query="tea", limit=10)
+    assert {c.leg for c in found} == {"sparse"}
+    assert len(embedder.document_calls) == 1
+
+
+async def test_pg_a_schema_with_no_vector_column_has_nothing_to_restate(
+    store: PostgresMemoryStore,
+) -> None:
+    def never(_fingerprint: str, _dim: int) -> str | None:
+        raise AssertionError("no vector carries a fingerprint")
+
+    await store.restate_fingerprints(never)
+
+    assert (await _remember(Memory(store), "Prefers green tea.")).outcome == "changed"
+
+
+async def test_pg_a_head_of_another_dimension_than_the_column_takes_the_dense_leg_away() -> None:
+    deployment = await Deployment().start()
+    await deployment.publish_embedding(**_VOYAGE)
+    embedder = _head_embedder(deployment, _HeadVectors())
+    async with _scratch_store(embedder) as store:
+        memory = Memory(store)
+        first = await _remember(memory, "Prefers green tea.")
+        assert await _dense_ids(store, "tea") == [first.memory_id]
+
+        await deployment.publish_embedding(model="voyage-multimodal-3.5", dim=2048)
+        await store.initialize()  # a restart under that head: the process stays up
+
+        assert store._column_dim == 1024
+        written = await _remember(memory, "Drinks black tea.")
+        assert written.outcome == "changed"
+        assert await _dense_state(store, written.memory_id) == (None, None)
+        found = await store.search(owner_id="alpha", query="tea", limit=10)
+        assert {c.leg for c in found} == {"sparse"}
+
+
+async def test_pg_undo_restores_a_record_in_a_schema_with_no_vector_column(
+    store: PostgresMemoryStore,
+) -> None:
+    memory = Memory(store)
+    remembered = await _remember(memory, "Prefers green tea.")
+    forgotten = await memory.forget(
+        owner_id="alpha",
+        memory_id=remembered.memory_id,
+        provenance=_provenance(),
+        idempotency_key="forget-1",
+    )
+    assert store._column_dim is None and not store._stores_vectors()
+
+    undone = await _undo(memory, forgotten.change_id, key="undo-1")
+
+    assert undone.outcome == "changed"
+    assert [record.body for record in await _active(memory)] == ["Prefers green tea."]
+
+
+@pytest.mark.parametrize("failure", ["revoked", "unreadable"])
+async def test_pg_recall_serves_by_words_when_the_embedding_connection_is_out_and_a_write_fails(
+    failure: str,
+) -> None:
+    """Recall is not worth failing for a dense leg; a write does not go on without its vector,
+    and it keeps the error it has today (revoked ends it, unreadable keys defer it)."""
+    # Keys the ring cannot open: no call could embed anything.
+    deployment = await Deployment(ring("gone", "gone") if failure == "unreadable" else None).start()
+    await deployment.publish_embedding(**_VOYAGE)
+    embedder = _head_embedder(deployment, _HeadVectors())
+    async with _scratch_store(embedder) as store:
+        await _plant(store, _record(body="Prefers green tea."))
+        if failure == "revoked":
+            await deployment.service.revoke(deployment.ids["voyage"], actor="admin")
+            assert deployment.connections_store.listener is not None
+            await deployment.connections_store.listener()
+
+        found = await store.search(owner_id="alpha", query="green tea", limit=10)
+
+        assert found and {c.leg for c in found} <= {"exact", "sparse"}
+        before = await _fingerprints(store)
+        expected = ModelConnectionRevoked if failure == "revoked" else ModelSecretsUnreadable
+        with pytest.raises(expected):
+            await _remember(Memory(store), "Takes the night train.")
+        assert await _fingerprints(store) == before
+
+
+async def test_pg_the_dense_leg_follows_a_head_first_published_after_the_start() -> None:
+    deployment = await Deployment().start()
+    vectors = _HeadVectors()
+    embedder = _head_embedder(deployment, vectors)
+    async with _scratch_store(NullEmbedder()) as base:
+        async with base._pool.acquire() as conn:  # type: ignore[union-attr]
+            # The host schema owns pgvector; a scratch database has to add it.
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        writer = PostgresMemoryStore(pool=base._pool, embedder=embedder)
+        reader = PostgresMemoryStore(pool=base._pool, embedder=embedder)
+        await writer.initialize()
+        await reader.verify()
+        before = await _remember(Memory(writer), "Prefers green tea.")
+        assert writer._column_dim is None and reader._column_dim is None
+
+        await deployment.publish_embedding(**_VOYAGE)
+        await asyncio.gather(*writer._following, *reader._following)
+
+        # The writer made the column; the reader, which never makes one, read it when told
+        # again, and the record from before the head has none until it is restated.
+        assert writer._column_dim == 1024
+        await deployment.publish_embedding(**_VOYAGE, batch_size=3)
+        await asyncio.gather(*writer._following, *reader._following)
+        assert reader._column_dim == 1024
+        memory = Memory(writer)
+        assert await _dense_ids(writer, "tea") == []
+        await _remember(memory, "prefers  GREEN tea.")
+        assert await _dense_ids(writer, "tea") == [before.memory_id]
+        await writer.aclose()
+
+
+async def test_pg_a_reader_never_creates_the_vector_column() -> None:
+    deployment = await Deployment().start()
+    embedder = _head_embedder(deployment, _HeadVectors())
+    async with _scratch_store(NullEmbedder()) as base:
+        reader = PostgresMemoryStore(pool=base._pool, embedder=embedder)
+        await reader.verify()
+
+        await deployment.publish_embedding(**_VOYAGE)
+        await asyncio.gather(*reader._following)
+
+        assert reader._column_dim is None
+        async with base._pool.acquire() as conn:  # type: ignore[union-attr]
+            assert await embedding_column_dim(conn) is None
+
+
 async def test_pg_list_active_page_traverses_ties_and_over_hundred_rows(
     store: PostgresMemoryStore,
 ) -> None:
@@ -1777,6 +2145,9 @@ def _host(store: PostgresMemoryStore) -> MemoryHost:
         run_id="11111111-1111-1111-1111-111111111111",
         session_id="22222222-2222-2222-2222-222222222222",
         memory=Memory(store),
+        enabled=True,
+        epoch=0,
+        capability_current=None,
     )
 
 

@@ -19,8 +19,8 @@ import pytest
 from dlightrag_observability import otlp as otlp_module
 from dlightrag_observability.otlp import shutdown_log_export, start_log_export
 from dlightrag_observability.privacy import private_path_placeholder
-from opentelemetry.sdk._logs import ReadableLogRecord
-from opentelemetry.sdk._logs.export import LogRecordExporter, LogRecordExportResult
+from opentelemetry.sdk.logs import ReadableLogRecord
+from opentelemetry.sdk.logs.export import LogRecordExporter, LogRecordExportResult
 
 from tests.unit.conftest import OtlpExport, OtlpLogs
 
@@ -38,7 +38,7 @@ async def test_a_record_carries_the_trace_and_span_that_logged_it(
 
     with otlp_export.telemetry.trace(session_id="sess-1", user_id="owner-1"):
         async with otlp_export.telemetry.observe("run-answer") as observation:
-            _log("engine.answer", "the run started")
+            _log("application.answer", "the run started")
             observation.update(output={"answer": "ok"})
 
     (span,) = otlp_export.spans()
@@ -96,9 +96,9 @@ def test_a_record_names_its_code_location_with_the_stable_attributes(
     logs = start_otlp_logs()
     # A checkout under a home directory, wherever this suite really runs: the path is masked (D3)
     # while the basename a reader follows survives.
-    pathname = "/home/operator/checkout/src/dlightrag/engine/answer.py"
+    pathname = "/home/operator/checkout/src/dlightrag/application/answer.py"
     record = logging.LogRecord(
-        name="dlightrag.engine.answer",
+        name="dlightrag.application.answer",
         level=logging.WARNING,
         pathname=pathname,
         lineno=42,
@@ -108,7 +108,7 @@ def test_a_record_names_its_code_location_with_the_stable_attributes(
     )
     record.funcName = "execute"
 
-    logging.getLogger("dlightrag.engine.answer").handle(record)
+    logging.getLogger("dlightrag.application.answer").handle(record)
 
     (exported,) = logs.records()
     attributes = logs.attributes(exported)
@@ -127,7 +127,7 @@ def test_a_record_outside_any_home_directory_keeps_its_whole_path() -> None:
     cost a reader the line without protecting anyone.
     """
     record = logging.LogRecord(
-        name="dlightrag.engine.answer",
+        name="dlightrag.application.answer",
         level=logging.WARNING,
         pathname="/app/.venv/lib/python3.14/site-packages/dlightrag/answer.py",
         lineno=42,
@@ -193,8 +193,8 @@ class _FailingExporter(LogRecordExporter):
             raise ConnectionError("the collector is not answering")
         return LogRecordExportResult.SUCCESS
 
-    def shutdown(self) -> None:
-        return
+    def shutdown(self, timeout_millis: float = 30_000) -> None:
+        del timeout_millis
 
     def force_flush(self, timeout_millis: int = 30_000) -> bool:
         del timeout_millis
@@ -210,7 +210,7 @@ def test_a_dead_destination_neither_raises_nor_floods_a_logging_call(
     try:
         with caplog.at_level(logging.DEBUG, logger="dlightrag_observability.otlp"):
             for index in range(5):
-                _log("engine.answer", f"attempt {index}")
+                _log("application.answer", f"attempt {index}")
             warnings = [
                 record
                 for record in caplog.records
@@ -221,7 +221,7 @@ def test_a_dead_destination_neither_raises_nor_floods_a_logging_call(
                 "OTLP log export is failing; telemetry is dropped until the collector answers"
             ]
             exporter.failing = False
-            _log("engine.answer", "after the outage")
+            _log("application.answer", "after the outage")
         recovered = [
             record
             for record in caplog.records
@@ -252,8 +252,8 @@ class _RecordingExporter(LogRecordExporter):
         del batch
         return LogRecordExportResult.SUCCESS
 
-    def shutdown(self) -> None:
-        return
+    def shutdown(self, timeout_millis: float = 30_000) -> None:
+        del timeout_millis
 
     def force_flush(self, timeout_millis: int = 30_000) -> bool:
         del timeout_millis

@@ -7,7 +7,7 @@ claim the Skill makes about itself, so this layer does two things with it and no
 reads the claim, and it refuses a Skill whose claim the Skill cannot honour. It never runs the
 script and never checks a read -- running the verifier and making the reads are the Run's business,
 and whether the Run did is derived from the Run's own records in
-``dlightrag.application.answer.provenance``.
+``dlightrag.application.provenance``.
 """
 
 from __future__ import annotations

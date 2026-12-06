@@ -15,3 +15,23 @@ body {
   font-size: var(--font-size-body);
   -webkit-font-smoothing: antialiased;
 }
+
+/* A heading a page moves focus to (tabindex="-1", so a reader who deleted the last row or opened a page is
+   put where the page now begins) is no control, so it draws no ring. This is the one place a ring is taken
+   away; every control draws one. */
+:is(h1, h2, h3, h4, h5, h6)[tabindex='-1']:focus {
+  /* stylelint-disable-next-line declaration-property-value-allowed-list */
+  outline: none;
+}
+
+/* The browser's default for these is the bare `monospace` generic, a face nothing else in the product
+   uses. Every element that carries code wears the design system's one stack instead. */
+code,
+kbd,
+samp,
+pre {
+  font-family: var(--font-mono);
+
+  /* An identifier is read letter by letter: no face's ligatures turn `->` or `!=` into one glyph. */
+  font-variant-ligatures: none;
+}

@@ -6,6 +6,7 @@ import {
   WebRouter,
   conversationRoute,
   newChatRoute,
+  noticeRoute,
   parseWebRoute,
   routePath,
   type NavigationDriver,
@@ -68,6 +69,11 @@ test('route parser distinguishes new chat, conversations, and unsupported pages'
     parseWebRoute('https://app.example.com/web/conversations/a%20b'),
     conversationRoute('a b'),
   );
+  assert.deepEqual(
+    parseWebRoute('https://app.example.com/web/notices/notice-42'),
+    noticeRoute('notice-42'),
+  );
+  assert.equal(routePath(noticeRoute('n/1')), '/web/notices/n%2F1');
   assert.deepEqual(parseWebRoute('https://app.example.com/web/files'), {kind: 'not-found'});
   assert.equal(routePath(conversationRoute('a/b')), '/web/conversations/a%2Fb');
 });

@@ -52,7 +52,7 @@ class _Drawing:
         """Whether the diagram names this thing.
 
         A long name is found in the drawing's whole text, so the box that says
-        `PostgreSQL 18` names the service `postgres`. A short one is found as a word,
+        `PostgreSQL 19` names the service `postgres`. A short one is found as a word,
         so renaming the `AI` box cannot pass on the `ai` inside another word.
         """
         squashed = _squashed(name)

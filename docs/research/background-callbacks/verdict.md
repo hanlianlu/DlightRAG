@@ -100,7 +100,7 @@
 - 生命周期 = 当前 Run：Run 终态时取消全部 job（与 Child Session 同规则），不跨 Run、不跨进程重启恢复。
 - 数据：`run_jobs(job_id, run_id, tool_call_id, command, status, started_at, finished_at, output_handle, exit_code)`；或更轻：直接复用 Run 事件日志 + spill/resource 句柄，不建表。
 - 模型面：只加 `bash_background`（或 bash 的 `run_in_background` 参数）+ `job_status`/`job_output`/`job_cancel`。
-- 通知：job settle 时按 child-notification 通道把一条消息注入父 Run（复用 `completed_dispatch_notifications`/父 Run park-wake 模式，`engine/answer/execution/executor.py:1813-1834`）；父 Run 空闲时用 follow-up 唤醒（已有 `RuntimeControlPort` 的 follow-up 语义）。
+- 通知：job settle 时按 child-notification 通道把一条消息注入父 Run（复用 `completed_dispatch_notifications`/父 Run park-wake 模式，`application/answer/execution/executor.py:1813-1834`）；父 Run 空闲时用 follow-up 唤醒（已有 `RuntimeControlPort` 的 follow-up 语义）。
 - 输出：有界 ring + 绝对字节 offset + 双游标（模型消费 / UI 只读）——DSH 这套设计值得直接抄（见 §5）。
 - **不做**：跨 Run job、cron、webhook、worker-only 进程、新建 Run kind、跨重启 job 恢复。崩溃时按现有 effect 语义记 `outcome_unknown`（bash 的 `replay_policy="never"`，`contracts.py`），不要发明第二套恢复逻辑。
 - 准入门槛：长尾指标 ≥ 阈值（例如单 tool call P95 > 2–3 分钟且占比不可忽略），否则不做。
@@ -176,7 +176,7 @@
 ### 3.4 一个必须处理的发现：CheckpointProvider 文档漂移
 
 - ADR-0060 第 4 条仍写："The extension point is a `CheckpointProvider`. The round prompt is composed from registered providers..."（`docs/adr/0060-...md:70-76`）；`CONTEXT.md:44-47` 也把 checkpoint provider 定义为 harness extension。
-- 但 HEAD 的 `application/answer/goal_rounds.py:300-314` 只有写死的 `goal_round_prompt(goal, round_number)`，`src/` 检索不到 `CheckpointProvider`；`application/answer/checkpoints.py` 源文件已不在，只剩一个陈旧的 `__pycache__/checkpoints.cpython-314.pyc`。
+- 但 HEAD 的 `application/answer_runs/goal_rounds.py:300-314` 只有写死的 `goal_round_prompt(goal, round_number)`，`src/` 检索不到 `CheckpointProvider`；`application/answer/checkpoints.py` 源文件已不在，只剩一个陈旧的 `__pycache__/checkpoints.cpython-314.pyc`。
 - `git show fb456692` 确认：这次提交移除了 `providers`、`_findings()` 与 findings 注入，改成"Run 自己的 pre-delivery checkpoint 在轮内处理"；而提交标题是 "feat(agent): a pre-delivery checkpoint lets the model correct a skipped required read"。`85d70cff` 删除了 Protocol 文件。
 - **影响**：文档在向客户/团队承诺一个不存在的扩展点；任何按 ADR 实现的集成都会扑空。要么恢复一个真正的 `CheckpointProvider` 注册表（把 delivery findings 作为它的一个实现），要么把 ADR-0060 与 CONTEXT.md 改成当前状态。并加一条契约测试：文档宣称的扩展点必须在代码里存在。
 
@@ -300,8 +300,8 @@ class RunObserver(Protocol):
 | 工具契约/只读并发 | `src/dlightrag/engine/agent/tools/contracts.py:530-620`；`src/dlightrag/engine/agent/session/interpreter.py:53` |
 | bash | `src/dlightrag/engine/agent/tools/files.py:340-348,971-1060` |
 | 子进程清理 | `src/dlightrag/engine/agent/environment/local.py:310-333,344-475` |
-| Child Session 异步 | `src/dlightrag/engine/answer/tools/subagents.py:106-107,647-820`；`src/dlightrag/engine/answer/execution/executor.py:1807-1834`；`docs/domain-language.md:199-205` |
-| Goal Round / CheckpointProvider 漂移 | `src/dlightrag/application/answer/goal_rounds.py:82-100,300-314`；`docs/adr/0060-...md:70-76`；`CONTEXT.md:44-47`；提交 `fb456692`、`85d70cff` |
+| Child Session 异步 | `src/dlightrag/engine/agent/run/children/subagents.py:106-107,647-820`；`src/dlightrag/application/answer/execution/executor.py:1807-1834`；`docs/domain-language.md:199-205` |
+| Goal Round / CheckpointProvider 漂移 | `src/dlightrag/application/answer_runs/goal_rounds.py:82-100,300-314`；`docs/adr/0060-...md:70-76`；`CONTEXT.md:44-47`；提交 `fb456692`、`85d70cff` |
 | Memory Pass | `src/dlightrag/application/memory/session_pass.py:1-30,470-518` |
 | 前端通知/可见性 | `frontend/ui/notifications.ts:54-92`；`frontend/ui/app.ts:387-389`；`frontend/lib/run-controller.ts:109-111,189-296`；`frontend/lib/chat-views.ts:19-21` |
 | REST Run 列表 | `src/dlightrag/adapters/http/rest/routes/runs.py:113-119` |

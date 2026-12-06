@@ -12,26 +12,26 @@ import pytest
 
 from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore, write_blob_content
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
+from dlightrag.agent_modules.resources.tools import make_resource_reader, make_resource_viewer
 from dlightrag.engine.agent.environment.access import AccessScheduler
-from dlightrag.engine.agent.session.ids import IntentId
-from dlightrag.engine.agent.tools.contracts import (
-    ResourceAttachmentBytes,
-    ToolResult,
-)
-from dlightrag.engine.agent.tools.files import read_resource_tool, view_tool
-from dlightrag.engine.answer.execution.executor import AnswerExecutor
-from dlightrag.engine.answer.execution.lineage import RetainedResourceLoader
-from dlightrag.engine.answer.resources.converters import ExtractedVisual
-from dlightrag.engine.answer.resources.lineage import (
+from dlightrag.engine.agent.run.execution.lineage import RetainedResourceLoader
+from dlightrag.engine.agent.run.execution.restore import restore_registry_fetches
+from dlightrag.engine.agent.run.resources.lineage import (
     ASSET_KIND,
     LINEAGE_ADOPTION_KIND,
     SNAPSHOT_KIND,
     LineageAdoptionConflict,
     adopt_lineage_resource,
 )
-from dlightrag.engine.answer.resources.registry import ResourceEffectOwner, ResourceRegistry
-from dlightrag.engine.answer.resources.snapshots import ConversionSnapshot
-from dlightrag.engine.answer.tools.resources import make_resource_reader, make_resource_viewer
+from dlightrag.engine.agent.run.resources.registry import ResourceEffectOwner, ResourceRegistry
+from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
+from dlightrag.engine.agent.session.ids import IntentId
+from dlightrag.engine.agent.tools.contracts import (
+    ResourceAttachmentBytes,
+    ToolResult,
+)
+from dlightrag.engine.agent.tools.files import read_resource_tool, view_tool
+from dlightrag.engine.documents.converters import ExtractedVisual
 from dlightrag.engine.runtime.coordinator import LeaseLostError
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime, run_envelope
 from tests.support.pg import delete_runs
@@ -209,12 +209,11 @@ async def _resumed(
     max_attachments: int = 6,
 ) -> ResourceRegistry:
     """The Run's registry after a resume: its own rows only, no lineage loader at all."""
-    executor = object.__new__(AnswerExecutor)
-    executor._store = store
-    executor._blob_store = PGRunBlobStore(pool=db)
     registry = ResourceRegistry(resource_secret=resource_secret, max_attachments=max_attachments)
     try:
-        await executor._restore_registry_fetches(registry, owner_id=OWNER, run_id=run_id)
+        await restore_registry_fetches(
+            store, PGRunBlobStore(pool=db), registry, owner_id=OWNER, run_id=run_id
+        )
     except BaseException:
         await registry.aclose()
         raise
@@ -630,7 +629,7 @@ async def test_adopts_the_artifact_a_conversation_published_earlier() -> None:
     Tool can hand the model a handle before the publication exists, and the bytes a
     later Run of the same Session adopts are the version that was published.
     """
-    from dlightrag.engine.answer.publication import artifact_resource_id
+    from dlightrag.engine.agent.run.published_artifacts import artifact_resource_id
     from dlightrag.engine.runtime.records import PendingPublication
 
     async with isolated_run_runtime("resource_lineage_artifact") as (_, db):
@@ -714,7 +713,7 @@ async def test_adoption_reads_the_newest_published_version_of_one_path() -> None
     Without a recency tie-break the read could return the version the conversation
     published first, which is the opposite of iterating on a deliverable.
     """
-    from dlightrag.engine.answer.publication import artifact_resource_id
+    from dlightrag.engine.agent.run.published_artifacts import artifact_resource_id
     from dlightrag.engine.runtime.records import PendingPublication
 
     async with isolated_run_runtime("resource_lineage_versions") as (_, db):
@@ -835,7 +834,8 @@ async def test_unknown_handles_load_nothing(resource_id: str) -> None:
 
 
 def _product(path: str, media_type: str, content: bytes) -> Any:
-    from dlightrag.engine.answer.publication import StagedArtifact, artifact_resource_id
+    from dlightrag.agent_modules.artifacts.publication import StagedArtifact
+    from dlightrag.engine.agent.run.published_artifacts import artifact_resource_id
 
     return StagedArtifact(
         relative_path=path,
@@ -869,16 +869,16 @@ _XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 async def _publish(store: PGRunStore, session_id: str, products: tuple[Any, ...]) -> str:
     """Publish products the way the executor does: views built, staged, committed."""
-    from dlightrag.engine.answer.execution.executor import (
-        _publication_views,
-        _stage_publications,
+    from dlightrag.agent_modules.artifacts.publication import PublicationPlan
+    from dlightrag.application.answer.execution.finish import (
+        publication_views,
+        stage_publications,
     )
-    from dlightrag.engine.answer.publication import PublicationPlan
 
     claim = await _claimed_run(store, worker_id=f"publisher-{uuid.uuid4().hex[:8]}")
     async with ResourceRegistry() as registry:
-        views = await _publication_views(products, registry=registry)
-    publications, _descriptors, _sources = _stage_publications(
+        views = await publication_views(products, registry=registry)
+    publications, _descriptors, _sources = stage_publications(
         plan=PublicationPlan(answer="published", artifacts=products),
         answer="published",
         session_id=session_id,

@@ -26,6 +26,7 @@ from dlightrag.application.access.control import AccessAction
 from dlightrag.application.access.scope import (
     current_request_scope,
 )
+from dlightrag.application.answer.image_capability import answer_image_capability_summary
 from dlightrag.application.corpus_admin.file_panel import (
     FILE_PANEL_PAGE_DEFAULT_LIMIT,
     FILE_PANEL_PAGE_MAX_LIMIT,
@@ -43,7 +44,6 @@ from dlightrag.application.policies.service import (
     PolicyUnreadableError,
 )
 from dlightrag.application.runs import RunCreation
-from dlightrag.engine.answer.image_capability import answer_image_capability_summary
 from dlightrag.engine.rag.corpus.contracts import SourceType
 
 logger = logging.getLogger(__name__)
@@ -95,11 +95,11 @@ async def list_workspaces_tool() -> dict[str, Any]:
 )
 async def get_capabilities_tool() -> dict[str, Any]:
     application = await mcp_server._ensure_application()
-    capabilities = await application.answers.capabilities()
+    capabilities = await application.answers.runs.capabilities()
     # A ceiling that cannot be read offers nothing, as it does in the browser: this still
     # answers, and a submission is refused until an administrator replaces the document.
     try:
-        offer = await application.answers.agent_effort_offer(current_request_scope())
+        offer = await application.answers.runs.agent_effort_offer(current_request_scope())
         effort_levels = list(offer.levels)
     except PolicyUnreadableError:
         logger.warning(

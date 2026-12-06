@@ -37,6 +37,18 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
+def dedicated_connection_kwargs(config: Any) -> dict[str, Any]:
+    """What asyncpg connects with for a connection the process keeps outside the pool.
+
+    The pool's session settings too: among them may be the idle-session timeout a deployment
+    relaxes for DlightRAG, and no connection idles more than one that is only kept.
+    """
+    return {
+        **pg_connection_kwargs(config.storage.postgres),
+        "server_settings": domain_pool_server_settings(config),
+    }
+
+
 class PGPool:
     """Lazy-created asyncpg pool for DlightRAG domain stores."""
 
@@ -127,13 +139,7 @@ class PGPool:
         return self._notifications
 
     def _listener_connection(self) -> AbstractAsyncContextManager[Any]:
-        # The pool's session settings too: among them may be the idle-session timeout a
-        # deployment relaxes for DlightRAG, and no connection idles more than this one.
-        config = self._active_config()
-        server_settings = domain_pool_server_settings(config)
-        return dedicated_connection(
-            {**pg_connection_kwargs(config.storage.postgres), "server_settings": server_settings}
-        )
+        return dedicated_connection(dedicated_connection_kwargs(self._active_config()))
 
     async def run(
         self,

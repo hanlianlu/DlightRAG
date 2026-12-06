@@ -19,7 +19,7 @@ from dlightrag.application.config.sections import (
     PostgresSettings,
     StorageSettings,
 )
-from dlightrag.engine.ai.settings import ModelSettings, ModelsSettings
+from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.rag.workspace.settings import (
     CorpusSettings,
     MinerUSidecarSettings,
@@ -55,12 +55,12 @@ def test_session_notes_bounds_are_configurable_and_bounded(
 
 def test_nested_environment_loading(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DLIGHTRAG_STORAGE__POSTGRES__HOST", "db.internal")
-    monkeypatch.setenv("DLIGHTRAG_MODELS__EMBEDDING__DIM", "768")
+    monkeypatch.setenv("DLIGHTRAG_MODELS__MAX_CONCURRENCY", "4")
     monkeypatch.setenv("DLIGHTRAG_CORPUS__RETRIEVAL__TOP_K", "42")
     monkeypatch.setenv("DLIGHTRAG_CORPUS__PROMOTION__DOC_THRESHOLD", "3")
     config = DlightragConfig()
     assert config.storage.postgres.host == "db.internal"
-    assert config.models.embedding.dim == 768
+    assert config.models.max_concurrency == 4
     assert config.corpus.retrieval.top_k == 42
     assert config.corpus.promotion.doc_threshold == 3
 
@@ -130,20 +130,86 @@ def test_the_shared_env_uses_the_reserved_namespace_only_for_config_fields(
 
 
 def test_settings_are_deeply_immutable() -> None:
-    config = DlightragConfig(
-        models=ModelsSettings(
-            chat={  # pyright: ignore[reportArgumentType]
-                "default": {"model": "x", "model_kwargs": {"nested": {"enabled": True}}}
-            }
-        )
-    )
+    config = DlightragConfig()
     with pytest.raises(ValidationError, match="frozen"):
-        config.models.embedding.dim = 2
+        config.models.max_concurrency = 2
+    settings = ModelSettings(model="x", model_kwargs={"nested": {"enabled": True}})
     with pytest.raises(TypeError):
-        config.models.chat.default.model_kwargs["x"] = 1  # type: ignore[index]
-    nested = config.models.chat.default.model_kwargs["nested"]
+        settings.model_kwargs["x"] = 1  # type: ignore[index]
+    nested = settings.model_kwargs["nested"]
     with pytest.raises(TypeError):
         nested["enabled"] = False  # type: ignore[index]
+
+
+#: The settings ADR 0127 moved into the database, and where a deployment may still be writing them.
+_RETIRED_VARIABLES = (
+    "DLIGHTRAG_MODELS__CHAT__DEFAULT__API_KEY",
+    *(
+        f"DLIGHTRAG_MODELS__CHAT__ROLES__{role}__API_KEY"
+        for role in ("EXTRACT", "KEYWORD", "QUERY", "VLM")
+    ),
+    "DLIGHTRAG_MODELS__EMBEDDING__API_KEY",
+    "DLIGHTRAG_MODELS__RERANK__API_KEY",
+    *(f"DLIGHTRAG_ANSWER__WEB_SOURCES__{name}__API_KEYS" for name in ("EXA", "TAVILY", "DEEPSEEK")),
+    # A whole section written as one JSON value, and the startup catalogue.
+    "DLIGHTRAG_MODELS__CHAT",
+    "DLIGHTRAG_MODELS__CATALOGUE",
+    "DLIGHTRAG_ANSWER__WEB_SOURCES",
+)
+
+
+@pytest.mark.parametrize("source", [".env", "environment"])
+@pytest.mark.parametrize("variable", _RETIRED_VARIABLES)
+def test_a_retired_model_or_web_variable_is_refused_naming_it_and_never_its_value(
+    variable: str, source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "retired-secret-value-0123"
+    monkeypatch.chdir(tmp_path)
+    load: Callable[[], object] = DlightragConfig
+    if source == ".env":
+        (tmp_path / ".env").write_text(f"{variable}={secret}\n", encoding="utf-8")
+        load = partial(load_config, tmp_path / ".env")
+    else:
+        monkeypatch.setenv(variable, secret)
+
+    with pytest.raises(ValueError, match="Retired DlightRAG environment variables") as refused:
+        load()
+
+    assert variable in str(refused.value)
+    assert secret not in str(refused.value)
+
+
+def test_only_the_retired_roots_are_named() -> None:
+    from dlightrag.application.config.sections import retired_variable_names
+
+    assert retired_variable_names(
+        [
+            "dlightrag_models__chat__default__api_key",
+            "DLIGHTRAG_MODELS__CHATTER",
+            "DLIGHTRAG_MODELS__MAX_CONCURRENCY",
+        ]
+    ) == ["DLIGHTRAG_MODELS__CHAT__DEFAULT__API_KEY"]
+
+
+@pytest.mark.parametrize(
+    ("document", "key"),
+    [
+        ("models:\n  chat:\n    default:\n      model: m\n", "models.chat"),
+        ("models:\n  embedding:\n    dim: 8\n", "models.embedding"),
+        ("models:\n  rerank:\n    enabled: false\n", "models.rerank"),
+        ("models:\n  catalogue: []\n", "models.catalogue"),
+        ("answer:\n  web_sources:\n    exa:\n      api_keys: [k]\n", "answer.web_sources"),
+    ],
+)
+def test_a_retired_model_or_web_key_in_config_yaml_is_refused_naming_it(
+    document: str, key: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "config.yaml").write_text(document, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(DlightragConfig.model_config, "env_file", None)
+
+    with pytest.raises(ValueError, match=re.escape(key)):
+        load_config()
 
 
 def test_model_provider_validation_and_mutable_provider_copy() -> None:
@@ -177,36 +243,6 @@ def test_an_access_rule_that_names_no_action_is_refused() -> None:
         actions=["common_user", "admin", "workspace.query", "workspace.*", "*"],
     )
     assert accepted.actions == ["common_user", "admin", "workspace.query", "workspace.*", "*"]
-
-
-def test_models_accept_complete_startup_catalogue_entries() -> None:
-    row = {
-        "provider": " OpenAI ",
-        "model": "vendor/new-model",
-        "base_url": "https://api.vendor.example/v1",
-        "profile": {
-            "context_window_tokens": 262_144,
-            "max_input_tokens": None,
-            "max_output_tokens": 32_768,
-            "supports_images": True,
-            "reasoning": {
-                "format": "openai",
-                "levels": {
-                    "off": "none",
-                    "minimal": None,
-                    "low": "low",
-                    "medium": "medium",
-                    "high": "high",
-                    "xhigh": None,
-                    "max": None,
-                },
-            },
-        },
-    }
-
-    settings = ModelsSettings.model_validate({"catalogue": [row]})
-
-    assert settings.catalogue_data() == [{**row, "provider": "openai"}]
 
 
 def test_postgres_projection_and_reader_settings() -> None:

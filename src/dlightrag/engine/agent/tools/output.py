@@ -7,7 +7,7 @@ import codecs
 from dataclasses import dataclass
 from typing import Protocol
 
-from dlightrag.engine.agent.environment.local import ProcessChunk
+from dlightrag.engine.agent.environment.sandbox import ProcessChunk
 from dlightrag.engine.agent.tools.contracts import CommittedOutput
 
 _SINGLE_CHARACTER_LINE_BREAKS = frozenset("\v\f\x1c\x1d\x1e\x85\u2028\u2029")

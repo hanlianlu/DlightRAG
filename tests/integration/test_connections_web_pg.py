@@ -25,14 +25,6 @@ async def test_web_owner_lifecycle_and_csrf(mode, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     config = DlightragConfig(
         _env_file=None,
-        models={
-            "chat": {
-                "roles": {
-                    role: {"model": "fixture-model"}
-                    for role in ("extract", "query", "keyword", "vlm")
-                }
-            }
-        },
         access={
             "auth_mode": mode,
             "jwt_verification_key": "test-only-web-jwt-key-not-for-production",
@@ -127,14 +119,6 @@ async def test_web_sdk_oauth_authenticated_callback_strips_query_and_returns_fix
     monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
     config = DlightragConfig(
         _env_file=None,
-        models={
-            "chat": {
-                "roles": {
-                    role: {"model": "fixture-model"}
-                    for role in ("extract", "query", "keyword", "vlm")
-                }
-            }
-        },
         access={
             "auth_mode": mode,
             "jwt_verification_key": "test-only-web-jwt-key-not-for-production",
@@ -255,14 +239,6 @@ async def test_published_client_metadata_is_fetchable_without_a_session(tmp_path
     monkeypatch.chdir(tmp_path)
     config = DlightragConfig(
         _env_file=None,
-        models={
-            "chat": {
-                "roles": {
-                    role: {"model": "fixture-model"}
-                    for role in ("extract", "query", "keyword", "vlm")
-                }
-            }
-        },
         access={
             "auth_mode": "jwt",
             "jwt_verification_key": "test-only-web-jwt-key-not-for-production",
@@ -345,14 +321,6 @@ async def test_a_refused_callback_finishes_the_flow_it_named(tmp_path, monkeypat
     monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
     config = DlightragConfig(
         _env_file=None,
-        models={
-            "chat": {
-                "roles": {
-                    role: {"model": "fixture-model"}
-                    for role in ("extract", "query", "keyword", "vlm")
-                }
-            }
-        },
         access={
             "auth_mode": "jwt",
             "jwt_verification_key": "test-only-web-jwt-key-not-for-production",

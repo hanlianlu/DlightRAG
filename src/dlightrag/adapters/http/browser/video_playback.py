@@ -18,7 +18,7 @@ import httpx
 from pydantic import Field
 
 from dlightrag.adapters.http.browser.oembed_catalogue import oembed_provider, permitted_player
-from dlightrag.engine.answer.client_contracts import ClientContractModel
+from dlightrag.application.answer.client_contracts import ClientContractModel
 from dlightrag.engine.public_http import (
     fetch_public_http,
     validate_agent_public_url,

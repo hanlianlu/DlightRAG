@@ -31,7 +31,7 @@ from typing import Any
 from fastapi import Request
 
 from dlightrag.adapters.http.errors import invalid_request
-from dlightrag.engine.answer.client_contracts import model_dump_json_safe
+from dlightrag.application.answer.client_contracts import model_dump_json_safe
 
 #: A queued or quiet SSE subscription keeps its connection alive with comments, not events.
 SSE_KEEPALIVE_SECONDS = 10.0

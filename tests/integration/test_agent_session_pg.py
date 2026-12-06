@@ -18,15 +18,16 @@ from pydantic import BaseModel
 
 from dlightrag.adapters.postgres.answer.session_repository import (
     PGAgentSessionRepository,
-    PGProgressStore,
 )
 from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
-from dlightrag.application.answer_runs.service import AnswerService
+from dlightrag.application.answer.service import build_answers
+from dlightrag.engine.agent.run.execution.restore import held_image_ids
+from dlightrag.engine.agent.run.lanes import ensure_session_lane
+from dlightrag.engine.agent.run.resource_settlement import attached_resource_update
 from dlightrag.engine.agent.session.effects import ToolResultEntry
 from dlightrag.engine.agent.session.entries import (
     AssistantMessageEntry,
-    CompactionEntry,
     SessionEntry,
     ToolResultMessageEntry,
     UserMessageEntry,
@@ -37,9 +38,7 @@ from dlightrag.engine.agent.session.ids import (
     IntentId,
     LaneId,
     OperationId,
-    ProjectionId,
     SessionId,
-    StageIntentId,
 )
 from dlightrag.engine.agent.session.operation import (
     OperationCompleted,
@@ -48,11 +47,6 @@ from dlightrag.engine.agent.session.operation import (
     ToolEffectPending,
 )
 from dlightrag.engine.agent.session.plan import AgentRunPlan
-from dlightrag.engine.agent.session.projection import (
-    CompactionSummary,
-    ContextProjection,
-    projection_source_digest,
-)
 from dlightrag.engine.agent.session.registers import (
     DeleteRegister,
     LaneHead,
@@ -66,6 +60,8 @@ from dlightrag.engine.agent.session.registers import (
 from dlightrag.engine.agent.session.repository import UnrepresentablePayloadError
 from dlightrag.engine.agent.session.runtime import (
     AgentSessionRuntime,
+    AssembledRequest,
+    OperationEffectFailed,
     RuntimeContext,
     ToolEffectResult,
 )
@@ -83,17 +79,9 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolResult,
 )
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
-from dlightrag.engine.answer.execution.executor import AnswerExecutor
-from dlightrag.engine.answer.fast.session_host import FastSessionHost, ensure_session_lane
-from dlightrag.engine.answer.resource_settlement import attached_resource_update
 from dlightrag.engine.runtime.blob_chunks import BLOB_CHUNK_BYTES, plan_blob
 from dlightrag.engine.runtime.coordinator import RunSession
-from dlightrag.engine.runtime.progress import (
-    StageCommit,
-    StageEvidenceConflict,
-    StageLeaseLost,
-    StageProgressConflict,
-)
+from dlightrag.engine.runtime.errors import RunSchemaError
 from dlightrag.engine.runtime.records import (
     ClaimedRun,
     PendingArtifact,
@@ -115,12 +103,9 @@ from dlightrag.engine.runtime.settlements import (
 )
 from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 from tests.support.pg import PG_CONN_KWARGS, drop_database, skip_without_postgres
+from tests.support.session_turns import commit_turn
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
-
-
-async def _no_settled_result() -> None:
-    return None
 
 
 _ADMIN: dict[str, Any] = PG_CONN_KWARGS
@@ -209,13 +194,14 @@ async def _store(pool) -> PGRunStore:
     return store
 
 
-async def _claim(
+async def _accept(
     pool,
     *,
     session_id: SessionId | None = None,
     lane_id: LaneId = LaneId.main(),
     source_lane_id: LaneId | None = None,
-) -> ClaimedRun:
+) -> str:
+    """Accept one Run, which stays queued, and return its id."""
     store = await _store(pool)
     run_id = str(uuid.uuid7())
     prepared_input = {
@@ -231,7 +217,18 @@ async def _claim(
         envelope=_run_envelope(prepared_input, submission_key=run_id),
         run_id=run_id,
     )
-    claimed = await store.claim_next(worker_id=_WORKER)
+    return run_id
+
+
+async def _claim(
+    pool,
+    *,
+    session_id: SessionId | None = None,
+    lane_id: LaneId = LaneId.main(),
+    source_lane_id: LaneId | None = None,
+) -> ClaimedRun:
+    await _accept(pool, session_id=session_id, lane_id=lane_id, source_lane_id=source_lane_id)
+    claimed = await (await _store(pool)).claim_next(worker_id=_WORKER)
     assert claimed is not None
     return claimed
 
@@ -268,16 +265,18 @@ class Effects:
 
     async def assemble_request(
         self, context: RuntimeContext, *, compaction_declined: bool = False
-    ) -> RequestSnapshot:
-        return RequestSnapshot.from_values(
-            operation_id=context.operation_id,
-            turn_number=getattr(context.state, "turn_count", 0) + 1,
-            plan_digest=context.meta.plan_digest,
-            model_role="query",
-            messages=[{"role": "user", "content": "exact"}],
-            tools=[],
-            tool_choice="auto",
-            max_tokens=100,
+    ) -> AssembledRequest[Any]:
+        return AssembledRequest(
+            RequestSnapshot.from_values(
+                operation_id=context.operation_id,
+                turn_number=getattr(context.state, "turn_count", 0) + 1,
+                plan_digest=context.meta.plan_digest,
+                model_role="query",
+                messages=[{"role": "user", "content": "exact"}],
+                tools=[],
+                tool_choice="auto",
+                max_tokens=100,
+            )
         )
 
     async def call_provider(
@@ -1390,7 +1389,6 @@ async def test_pg_every_transaction_needs_the_complete_main_lane_pair(
 
 
 async def test_host_delta_identity_conflict_rolls_back_entry_and_register(pool) -> None:
-    from dlightrag.adapters.postgres.answer.session_repository import _EvidenceIdentityConflict
 
     claimed = await _claim(pool)
     store = claimed.execution.session_repository
@@ -1450,7 +1448,7 @@ async def test_host_delta_identity_conflict_rolls_back_entry_and_register(pool) 
         evidence=(different,),
     )
     second_intent = IntentId.new()
-    with pytest.raises(_EvidenceIdentityConflict):
+    with pytest.raises(OperationEffectFailed) as conflict:
         await _append_transaction_entry(
             store,
             session_id,
@@ -1459,6 +1457,7 @@ async def test_host_delta_identity_conflict_rolls_back_entry_and_register(pool) 
             intent_id=second_intent,
             host_delta=EffectHostUpdate(evidence=(prefix,), fetched=(fetched,)),
         )
+    assert conflict.value.kind == "evidence_conflict"
     after = await store.load(session_id)
     assert after.commit_sequence == before.commit_sequence
     assert after.entries == before.entries
@@ -1653,11 +1652,10 @@ async def test_the_images_a_run_attached_are_the_rows_its_answer_may_place(pool)
     )
     assert isinstance(outcome, TransactionCommit)
     runs = await _store(pool)
-    answering = SimpleNamespace(_store=runs)
     run = SimpleNamespace(owner_id=_OWNER, run_id=claimed.run.run_id)
 
-    held = await AnswerExecutor._held_image_ids(
-        cast(AnswerExecutor, answering),
+    held = await held_image_ids(
+        runs,
         cast(RunSession, run),
         "![chart](evidence:res-view-held) ![logo](evidence:res-web-image)",
     )
@@ -1670,8 +1668,85 @@ async def test_the_images_a_run_attached_are_the_rows_its_answer_may_place(pool)
     assert served.mime_type == "image/png"
 
 
+async def test_fetched_evidence_is_written_in_two_statements_whatever_its_size(pool) -> None:
+    """A fetched Resource brings the passages it was read into: one batch, not one write each."""
+    statements: list[int] = []
+    for rows in (1, 1000):
+        claimed = await _claim(pool)
+        epoch = claimed.execution.fencing_epoch
+        session_id = _claimed_session(claimed)
+        await _seed_transaction_session(claimed.execution.session_repository, session_id, epoch)
+        calls: list[tuple[str, str, int]] = []
+        measured = PGAgentSessionRepository(
+            pool=cast(Any, _CountingPool(pool, calls)),
+            owner_id=_OWNER,
+            run_id=uuid.UUID(claimed.run.run_id),
+            worker_id=_WORKER,
+            lease_owner=_WORKER,
+            fencing_epoch=epoch,
+        )
+        intent_id = IntentId.new()
+        body = f"fetched {rows}".encode()
+        blob = plan_blob(body)
+        content, locator = b"counted evidence", b"counted locator"
+        fetched = FetchedResourceSettlementUpdate(
+            resource=OpaqueFetchedResourceWrite(
+                resource_id=f"fetched-{rows}",
+                ordinal=0,
+                safe_name="counted.txt",
+                media_type="text/plain",
+                capabilities={},
+                blob_digest=blob.digest,
+                source_locator_digest=hashlib.sha256(locator).hexdigest(),
+                source_locator=locator,
+                session_id=session_id.value,
+                intent_id=intent_id.value,
+            ),
+            complete_blob=CompleteBlobDescriptor(
+                digest=blob.digest, total_bytes=blob.total_bytes, chunks=(body,)
+            ),
+            evidence=tuple(
+                OpaqueEvidenceWrite(
+                    session_id=session_id.value,
+                    intent_id=intent_id.value,
+                    result_ordinal=ordinal,
+                    content_digest=hashlib.sha256(content).hexdigest(),
+                    locator_digest=hashlib.sha256(locator).hexdigest(),
+                    content=content,
+                    locator=locator,
+                )
+                for ordinal in range(rows)
+            ),
+        )
+
+        outcome = await _append_transaction_entry(
+            measured,
+            session_id,
+            _tool_result(session_id, intent_id),
+            fencing_epoch=epoch,
+            intent_id=intent_id,
+            host_delta=EffectHostUpdate(fetched=(fetched,)),
+        )
+
+        assert isinstance(outcome, TransactionCommit)
+        evidence_calls = [call for call in calls if "dlightrag_answer_evidence" in call[1]]
+        assert [method for method, _query, _rows in evidence_calls] == ["execute", "fetchval"]
+        statements.append(len(evidence_calls))
+        async with pool.acquire() as conn:
+            assert (
+                await conn.fetchval(
+                    "SELECT count(*) FROM dlightrag_answer_evidence"
+                    " WHERE owner_id = $1 AND run_id = $2",
+                    _OWNER,
+                    uuid.UUID(claimed.run.run_id),
+                )
+                == rows
+            )
+
+    assert statements == [2, 2]
+
+
 async def test_fetched_blob_size_collision_is_an_evidence_identity_conflict(pool) -> None:
-    from dlightrag.adapters.postgres.answer.session_repository import _EvidenceIdentityConflict
 
     claimed = await _claim(pool)
     store = claimed.execution.session_repository
@@ -1709,7 +1784,7 @@ async def test_fetched_blob_size_collision_is_an_evidence_identity_conflict(pool
         ),
     )
 
-    with pytest.raises(_EvidenceIdentityConflict):
+    with pytest.raises(OperationEffectFailed) as conflict:
         await _append_transaction_entry(
             store,
             session_id,
@@ -1719,6 +1794,7 @@ async def test_fetched_blob_size_collision_is_an_evidence_identity_conflict(pool
             host_delta=EffectHostUpdate(fetched=(fetched,)),
         )
 
+    assert conflict.value.kind == "evidence_conflict"
     after = await store.load(session_id)
     assert after.commit_sequence == before.commit_sequence
     assert after.entries == before.entries
@@ -2312,221 +2388,6 @@ async def test_live_session_progress_and_passive_events_are_distinct(pool) -> No
     assert await _progress(pool, claimed.run.run_id) == 2
 
 
-async def test_fast_stage_progress_never_creates_agent_session(pool) -> None:
-    claimed = await _claim(pool)
-    stage_id = StageIntentId.deterministic(
-        run_id=claimed.run.run_id,
-        name="fast:planner:0",
-    )
-    settled = await claimed.execution.progress_store.settle_stage(
-        expected_progress_version=0,
-        stage_intent_id=stage_id,
-        stage_name="planner",
-        state={"plan": "canonical"},
-        evidence=(),
-    )
-    assert settled.__class__.__name__ == "StageCommit"
-    assert await _progress(pool, claimed.run.run_id) == 1
-    async with pool.acquire() as conn:
-        assert (
-            await conn.fetchval(
-                "SELECT count(*) FROM dlightrag_agent_sessions"
-                " WHERE owner_id = $1 AND lease_run_id = $2",
-                _OWNER,
-                uuid.UUID(claimed.run.run_id),
-            )
-            == 0
-        )
-
-
-async def test_fast_stage_evidence_conflict_rolls_back_batch_prefix(pool) -> None:
-    claimed = await _claim(pool)
-    stage_id = StageIntentId.deterministic(
-        run_id=claimed.run.run_id,
-        name="fast:retrieval:0",
-    )
-    identity_session = SessionId.new()
-    intent_id = IntentId.new()
-    first_content = b"first"
-    first = OpaqueEvidenceWrite(
-        session_id=identity_session.value,
-        intent_id=intent_id.value,
-        result_ordinal=0,
-        content_digest=hashlib.sha256(first_content).hexdigest(),
-        locator_digest=hashlib.sha256(b"locator").hexdigest(),
-        content=first_content,
-        locator=b"locator",
-    )
-    changed_content = b"changed"
-    conflicting = replace(
-        first,
-        content=changed_content,
-        content_digest=hashlib.sha256(changed_content).hexdigest(),
-    )
-
-    settled = await claimed.execution.progress_store.settle_stage(
-        expected_progress_version=0,
-        stage_intent_id=stage_id,
-        stage_name="retrieval",
-        state={"results": []},
-        evidence=(first, conflicting),
-    )
-
-    assert isinstance(settled, StageEvidenceConflict)
-    assert await _progress(pool, claimed.run.run_id) == 0
-    assert await claimed.execution.progress_store.load_stage(stage_id) is None
-    async with pool.acquire() as conn:
-        assert (
-            await conn.fetchval(
-                "SELECT count(*) FROM dlightrag_answer_evidence"
-                " WHERE owner_id = $1 AND run_id = $2",
-                _OWNER,
-                uuid.UUID(claimed.run.run_id),
-            )
-            == 0
-        )
-
-
-async def test_fast_stage_exact_duplicate_evidence_is_idempotent(pool) -> None:
-    claimed = await _claim(pool)
-    first_stage_id = StageIntentId.deterministic(
-        run_id=claimed.run.run_id,
-        name="fast:retrieval:duplicates",
-    )
-    content = b"same evidence"
-    locator = b"same locator"
-    write = OpaqueEvidenceWrite(
-        session_id=SessionId.new().value,
-        intent_id=IntentId.new().value,
-        result_ordinal=0,
-        content_digest=hashlib.sha256(content).hexdigest(),
-        locator_digest=hashlib.sha256(locator).hexdigest(),
-        content=content,
-        locator=locator,
-    )
-
-    first = await claimed.execution.progress_store.settle_stage(
-        expected_progress_version=0,
-        stage_intent_id=first_stage_id,
-        stage_name="retrieval",
-        state={"results": ["same"]},
-        evidence=(write, write),
-    )
-
-    assert isinstance(first, StageCommit)
-    assert first.evidence_count == 2
-    assert await _progress(pool, claimed.run.run_id) == 1
-    async with pool.acquire() as conn:
-        assert (
-            await conn.fetchval(
-                "SELECT count(*) FROM dlightrag_answer_evidence"
-                " WHERE owner_id = $1 AND run_id = $2",
-                _OWNER,
-                uuid.UUID(claimed.run.run_id),
-            )
-            == 1
-        )
-
-    replay_stage_id = StageIntentId.deterministic(
-        run_id=claimed.run.run_id,
-        name="fast:retrieval:identity-replay",
-    )
-    identity_replay = await claimed.execution.progress_store.settle_stage(
-        expected_progress_version=1,
-        stage_intent_id=replay_stage_id,
-        stage_name="retrieval",
-        state={"results": ["replayed identity"]},
-        evidence=(write,),
-    )
-    assert isinstance(identity_replay, StageCommit)
-    assert identity_replay.evidence_count == 1
-    assert await _progress(pool, claimed.run.run_id) == 2
-
-    stage_replay = await claimed.execution.progress_store.settle_stage(
-        expected_progress_version=2,
-        stage_intent_id=replay_stage_id,
-        stage_name="retrieval",
-        state={"results": ["replayed identity"]},
-        evidence=(write,),
-    )
-    assert isinstance(stage_replay, StageCommit)
-    assert stage_replay.evidence_count == 0
-    assert await _progress(pool, claimed.run.run_id) == 2
-    async with pool.acquire() as conn:
-        assert (
-            await conn.fetchval(
-                "SELECT count(*) FROM dlightrag_answer_evidence"
-                " WHERE owner_id = $1 AND run_id = $2",
-                _OWNER,
-                uuid.UUID(claimed.run.run_id),
-            )
-            == 1
-        )
-
-
-async def test_fast_evidence_write_statement_count_is_constant_for_1_and_1000_rows(pool) -> None:
-    statement_counts: list[int] = []
-    for count in (1, 1000):
-        claimed = await _claim(pool)
-        calls: list[tuple[str, str, int]] = []
-        measured = PGProgressStore(
-            pool=cast(Any, _CountingPool(pool, calls)),
-            owner_id=_OWNER,
-            run_id=uuid.UUID(claimed.run.run_id),
-            worker_id=_WORKER,
-            lease_owner=_WORKER,
-            fencing_epoch=claimed.execution.fencing_epoch,
-        )
-        content = b"counted evidence"
-        locator = b"counted locator"
-        identity_session = SessionId.new().value
-        intent_id = IntentId.new().value
-        evidence = tuple(
-            OpaqueEvidenceWrite(
-                session_id=identity_session,
-                intent_id=intent_id,
-                result_ordinal=ordinal,
-                content_digest=hashlib.sha256(content).hexdigest(),
-                locator_digest=hashlib.sha256(locator).hexdigest(),
-                content=content,
-                locator=locator,
-            )
-            for ordinal in range(count)
-        )
-
-        settled = await measured.settle_stage(
-            expected_progress_version=0,
-            stage_intent_id=StageIntentId.deterministic(
-                run_id=claimed.run.run_id,
-                name="fast:retrieval:statement-count",
-            ),
-            stage_name="retrieval",
-            state={"count": count},
-            evidence=evidence,
-        )
-
-        assert isinstance(settled, StageCommit)
-        assert settled.evidence_count == count
-        evidence_calls = [call for call in calls if "dlightrag_answer_evidence" in call[1]]
-        assert [method for method, _query, _rows in evidence_calls] == [
-            "execute",
-            "fetchval",
-        ]
-        statement_counts.append(len(evidence_calls))
-        async with pool.acquire() as conn:
-            assert (
-                await conn.fetchval(
-                    "SELECT count(*) FROM dlightrag_answer_evidence"
-                    " WHERE owner_id = $1 AND run_id = $2",
-                    _OWNER,
-                    uuid.UUID(claimed.run.run_id),
-                )
-                == count
-            )
-
-    assert statement_counts == [2, 2]
-
-
 async def test_postgres_and_service_transcript_project_typed_tool_result_parts(pool) -> None:
     session_id = SessionId.new()
     claimed = await _claim(pool, session_id=session_id)
@@ -2622,7 +2483,7 @@ async def test_postgres_and_service_transcript_project_typed_tool_result_parts(p
         ],
         "is_error": False,
     }
-    service = AnswerService(
+    service = build_answers(
         store=run_store,
         blob_store=PGRunBlobStore(pool=pool),
         coordinator=cast(Any, None),
@@ -2631,13 +2492,13 @@ async def test_postgres_and_service_transcript_project_typed_tool_result_parts(p
         capability_view=cast(Any, None),
         models=cast(Any, None),
         resources=cast(Any, None),
-        model_invocation_fingerprint_for_role=cast(Any, None),
-        agent_may_register=cast(Any, None),
+        bindings=cast(Any, None),
         policies=cast(Any, None),
+        modules=(),
         child_roster_cursor_secret=b"agent-session-child-roster-test",
         protected_skill_documents=lambda: frozenset(),
     )
-    transcript = await service.transcript_tail(
+    transcript = await service.observation.transcript_tail(
         owner_id=_OWNER,
         run_id=claimed.run.run_id,
     )
@@ -2645,128 +2506,15 @@ async def test_postgres_and_service_transcript_project_typed_tool_result_parts(p
     assert transcript.messages[-1] == projected[-1]
 
 
-async def test_fast_compaction_recovers_between_projection_and_assistant(pool) -> None:
-    session_id = SessionId.new()
-    first = await _claim(pool, session_id=session_id)
-    first_host = FastSessionHost(
-        repository=first.execution.session_repository,
-        initial_snapshot=await first.execution.session_repository.load(session_id),
-        load_settled_result=_no_settled_result,
-        fencing_epoch=first.execution.fencing_epoch,
-    )
-    await first_host.accept(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id=first.run.run_id,
-        idempotency_key="first-compaction-turn",
-        content="old question",
-    )
-    await first_host.complete(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id=first.run.run_id,
-        content="old answer",
-    )
-    run_store = await _store(pool)
-    await run_store.finish_success(
-        owner_id=_OWNER,
-        run_id=first.run.run_id,
-        worker_id=_WORKER,
-        fencing_epoch=first.execution.fencing_epoch,
-        result={"answer": "old answer"},
-    )
-
-    second = await _claim(pool, session_id=session_id)
-    settled_result: dict[str, Any] | None = None
-
-    async def load_settled_result() -> dict[str, Any] | None:
-        return settled_result
-
-    second_host = FastSessionHost(
-        repository=second.execution.session_repository,
-        initial_snapshot=await second.execution.session_repository.load(session_id),
-        load_settled_result=load_settled_result,
-        fencing_epoch=second.execution.fencing_epoch,
-    )
-    await second_host.accept(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id=second.run.run_id,
-        idempotency_key="second-compaction-turn",
-        content="current question",
-    )
-    before = await second_host.snapshot(session_id)
-    ancestry = before.tree.ancestry()
-    projection = ContextProjection(
-        projection_id=ProjectionId.new(),
-        covered_through_sequence=ancestry[1].sequence,
-        first_retained_sequence=ancestry[2].sequence,
-        summary=CompactionSummary(goal="old turn").canonical_json(),
-        covered_through_entry_id=ancestry[1].entry_id,
-        first_retained_entry_id=ancestry[2].entry_id,
-        source_digest=projection_source_digest([entry.entry_id for entry in ancestry[:2]]),
-    )
-    await second_host.commit_compaction(
-        snapshot=before,
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id=second.run.run_id,
-        projection=projection,
-    )
-
-    settled_result = {
-        "answer": "recovered answer",
-        "contexts": {"chunks": []},
-        "sources": [],
-        "artifacts": [],
-        "usage": {"input_tokens": 4, "output_tokens": 2},
-    }
-    replay = await second_host.accept(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id=second.run.run_id,
-        idempotency_key="second-compaction-turn",
-        content="current question",
-    )
-
-    assert replay.settled_payload == settled_result
-    recovered = await second.execution.session_repository.load(session_id)
-    assert [entry.entry_type for entry in recovered.tree.ancestry()] == [
-        "user_message",
-        "assistant_message",
-        "user_message",
-        "compaction",
-        "assistant_message",
-    ]
-    checkpoint = recovered.tree.ancestry()[-2]
-    assistant = recovered.tree.ancestry()[-1]
-    assert isinstance(checkpoint, CompactionEntry)
-    assert isinstance(assistant, AssistantMessageEntry)
-    assert assistant.parent_entry_id == checkpoint.entry_id
-    assert recovered.active_projection == projection
-
-
 async def test_product_session_spans_answer_runs_and_projects_selected_lane(pool) -> None:
     session_id = SessionId.new()
     first = await _claim(pool, session_id=session_id)
-    first_host = FastSessionHost(
-        repository=first.execution.session_repository,
-        initial_snapshot=await first.execution.session_repository.load(session_id),
-        load_settled_result=_no_settled_result,
+    await commit_turn(
+        first.execution.session_repository,
+        session_id,
+        "first question",
+        "first answer",
         fencing_epoch=first.execution.fencing_epoch,
-    )
-    await first_host.accept(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id=first.run.run_id,
-        idempotency_key="first",
-        content="first question",
-    )
-    await first_host.complete(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id=first.run.run_id,
-        content="first answer",
     )
     run_store = await _store(pool)
     await run_store.finish_success(
@@ -2778,24 +2526,12 @@ async def test_product_session_spans_answer_runs_and_projects_selected_lane(pool
     )
 
     second = await _claim(pool, session_id=session_id)
-    second_host = FastSessionHost(
-        repository=second.execution.session_repository,
-        initial_snapshot=await second.execution.session_repository.load(session_id),
-        load_settled_result=_no_settled_result,
+    await commit_turn(
+        second.execution.session_repository,
+        session_id,
+        "second question",
+        "second answer",
         fencing_epoch=second.execution.fencing_epoch,
-    )
-    await second_host.accept(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id=second.run.run_id,
-        idempotency_key="second",
-        content="second question",
-    )
-    await second_host.complete(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        reservation_id=second.run.run_id,
-        content="second answer",
     )
     await run_store.finish_success(
         owner_id=_OWNER,
@@ -2821,24 +2557,13 @@ async def test_product_session_spans_answer_runs_and_projects_selected_lane(pool
         source_lane_id=LaneId.main(),
         lane_id=branch_id,
     )
-    branch_host = FastSessionHost(
-        repository=branch.execution.session_repository,
-        initial_snapshot=branch_snapshot,
-        load_settled_result=_no_settled_result,
+    await commit_turn(
+        branch.execution.session_repository,
+        session_id,
+        "branch question",
+        "branch answer",
+        lane_id=branch_id,
         fencing_epoch=branch.execution.fencing_epoch,
-    )
-    await branch_host.accept(
-        session_id=session_id,
-        lane_id=branch_id,
-        reservation_id=branch.run.run_id,
-        idempotency_key="branch",
-        content="branch question",
-    )
-    await branch_host.complete(
-        session_id=session_id,
-        lane_id=branch_id,
-        reservation_id=branch.run.run_id,
-        content="branch answer",
     )
     snapshot = await branch.execution.session_repository.load(session_id)
     assert [
@@ -3019,134 +2744,6 @@ async def test_lane_register_cas_does_not_conflict_across_branches(pool) -> None
     )
 
 
-async def _settlement_footprint(pool, run_id: str) -> tuple[Any, ...]:
-    """Everything a stage or terminal settlement writes for one Run."""
-    key = (_OWNER, uuid.UUID(run_id))
-    async with pool.acquire() as conn:
-        run = await conn.fetchrow(
-            "SELECT status, durable_progress_version FROM dlightrag_runs"
-            " WHERE owner_id = $1 AND run_id = $2",
-            *key,
-        )
-        counts = [
-            await conn.fetchval(
-                f"SELECT count(*) FROM {table} WHERE owner_id = $1 AND run_id = $2",  # noqa: S608
-                *key,
-            )
-            for table in (
-                "dlightrag_answer_run_stages",
-                "dlightrag_answer_evidence",
-                "dlightrag_run_events",
-            )
-        ]
-    assert run is not None
-    return (run["status"], run["durable_progress_version"], *counts)
-
-
-@pytest.mark.parametrize("fault", ["stale_epoch", "wrong_progress"])
-async def test_progress_settlements_outside_the_fenced_run_write_nothing(pool, fault: str) -> None:
-    claimed = await _claim(pool)
-    run_id = claimed.run.run_id
-    epoch = claimed.execution.fencing_epoch
-    progress = PGProgressStore(
-        pool=pool,
-        owner_id=_OWNER,
-        run_id=uuid.UUID(run_id),
-        worker_id=_WORKER,
-        lease_owner=_WORKER,
-        fencing_epoch=epoch - 1 if fault == "stale_epoch" else epoch,
-    )
-    expected_progress = 1 if fault == "wrong_progress" else 0
-    content = b"stage evidence"
-    evidence = OpaqueEvidenceWrite(
-        session_id=SessionId.new().value,
-        intent_id=IntentId.new().value,
-        result_ordinal=0,
-        content_digest=hashlib.sha256(content).hexdigest(),
-        locator_digest=hashlib.sha256(b"locator").hexdigest(),
-        content=content,
-        locator=b"locator",
-    )
-    before = await _settlement_footprint(pool, run_id)
-
-    stage = await progress.settle_stage(
-        expected_progress_version=expected_progress,
-        stage_intent_id=StageIntentId.deterministic(run_id=run_id, name="fast:retrieval:0"),
-        stage_name="retrieval",
-        state={"results": []},
-        evidence=(evidence,),
-    )
-    terminal = await progress.settle_terminal(
-        expected_progress_version=expected_progress,
-        stage_intent_id=StageIntentId.deterministic(run_id=run_id, name="fast:final:0"),
-        state={"answer": "done"},
-        result={"answer": "done"},
-    )
-
-    refusal = StageProgressConflict if fault == "wrong_progress" else StageLeaseLost
-    assert isinstance(stage, refusal)
-    assert isinstance(terminal, refusal)
-    assert await _settlement_footprint(pool, run_id) == before
-
-
-async def test_progress_settlements_after_a_lapse_are_the_owner_s_to_write(pool) -> None:
-    """A lapsed window is reclaimability, not ownership loss: the epoch fences, not the clock.
-
-    Settlements that go outside the run's fenced write are guarded by ownership -- owner, lease_owner
-    and fencing_epoch -- so a worker that stalled past the window and came back still settles its own
-    stage. What must refuse it is a reclaim (the epoch moved) or a stale progress version, and both
-    of those are pinned by ``test_progress_settlements_outside_the_fenced_run_write_nothing`` and
-    ``test_stale_epoch_writes_zero_rows``.
-    """
-    claimed = await _claim(pool)
-    run_id = claimed.run.run_id
-    epoch = claimed.execution.fencing_epoch
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE dlightrag_runs SET lease_expires_at = NOW() - INTERVAL '1 second'"
-            " WHERE owner_id = $1 AND run_id = $2",
-            _OWNER,
-            uuid.UUID(run_id),
-        )
-    progress = PGProgressStore(
-        pool=pool,
-        owner_id=_OWNER,
-        run_id=uuid.UUID(run_id),
-        worker_id=_WORKER,
-        lease_owner=_WORKER,
-        fencing_epoch=epoch,
-    )
-    content = b"stage evidence"
-    evidence = OpaqueEvidenceWrite(
-        session_id=SessionId.new().value,
-        intent_id=IntentId.new().value,
-        result_ordinal=0,
-        content_digest=hashlib.sha256(content).hexdigest(),
-        locator_digest=hashlib.sha256(b"locator").hexdigest(),
-        content=content,
-        locator=b"locator",
-    )
-    before = await _settlement_footprint(pool, run_id)
-
-    stage = await progress.settle_stage(
-        expected_progress_version=0,
-        stage_intent_id=StageIntentId.deterministic(run_id=run_id, name="fast:retrieval:0"),
-        stage_name="retrieval",
-        state={"results": []},
-        evidence=(evidence,),
-    )
-    terminal = await progress.settle_terminal(
-        expected_progress_version=0,
-        stage_intent_id=StageIntentId.deterministic(run_id=run_id, name="fast:final:0"),
-        state={"answer": "done"},
-        result={"answer": "done"},
-    )
-
-    assert not isinstance(stage, StageLeaseLost)
-    assert not isinstance(terminal, StageLeaseLost)
-    assert await _settlement_footprint(pool, run_id) != before
-
-
 async def test_stale_epoch_writes_zero_rows(pool) -> None:
     claimed = await _claim(pool)
     stale = PGAgentSessionRepository(
@@ -3234,3 +2831,203 @@ async def test_pg_unrepresentable_payload_is_classified_and_rolled_back(pool) ->
         ),
     )
     assert isinstance(recovered, TransactionCommit)
+
+
+# ----------------------------------------------------------------------
+# The Fast turn reservations the previous version left behind (ADR 0124, step 3)
+# ----------------------------------------------------------------------
+
+
+_ALLOW_RESERVATIONS = """
+ALTER TABLE dlightrag_agent_session_registers
+    DROP CONSTRAINT IF EXISTS dlightrag_agent_session_registers_kind_check;
+ALTER TABLE dlightrag_agent_session_registers
+    ADD CONSTRAINT dlightrag_agent_session_registers_kind_check CHECK (register_kind IN (
+        'lane_head', 'lane_state', 'operation_meta', 'operation_state', 'request_snapshot',
+        'tool_arguments', 'pending_input', 'host_turn_reservation', 'context_projection',
+        'session_fault'
+    ))
+"""
+
+
+async def _reserve_a_fast_turn(
+    pool, session_id: SessionId, *, holder: str, allowed: bool = True
+) -> None:
+    """Store a Fast turn's reservation of the Lane as the previous version wrote it.
+
+    A database that version created still allows the register kind, which this one's schema does
+    not, so the constraint is put back as it was unless the caller is asking whether it is gone.
+    """
+    async with pool.acquire() as conn:
+        if allowed:
+            await conn.execute(_ALLOW_RESERVATIONS)
+        await conn.execute(
+            "INSERT INTO dlightrag_agent_session_registers"
+            " (owner_id, session_id, register_kind, register_key, sequence, payload_json)"
+            " VALUES ($1, $2, 'host_turn_reservation', 'main', 1, $3::jsonb)",
+            _OWNER,
+            uuid.UUID(session_id.value),
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "lane_id": "main",
+                    "reservation_id": holder,
+                    "idempotency_key": f"fast-turn-{holder}",
+                    "user_entry_id": str(uuid.uuid7()),
+                }
+            ),
+        )
+
+
+async def _reservations(pool) -> list[str]:
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT payload_json->>'reservation_id' AS holder"
+            " FROM dlightrag_agent_session_registers"
+            " WHERE register_kind = 'host_turn_reservation' ORDER BY 1"
+        )
+    return [row["holder"] for row in rows]
+
+
+async def _restart(pool) -> None:
+    """Start the store again, as a process does: its schema is verified and reconciled."""
+    await PGRunStore(pool=pool).initialize()
+
+
+_OLD_STAGES = """
+CREATE TABLE IF NOT EXISTS dlightrag_answer_run_stages (stage_intent_id UUID PRIMARY KEY)
+"""
+
+
+async def _as_the_previous_version_left_it(pool) -> None:
+    """The stages table and the register kind that version's schema held."""
+    async with pool.acquire() as conn:
+        await conn.execute(_OLD_STAGES)
+        await conn.execute(_ALLOW_RESERVATIONS)
+
+
+async def _table_exists(pool, name: str) -> bool:
+    async with pool.acquire() as conn:
+        return await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", name)
+
+
+async def _run_row(pool, run_id: str) -> Any:
+    async with pool.acquire() as conn:
+        return await conn.fetchrow(
+            "SELECT status, error_kind, lease_expires_at FROM dlightrag_runs"
+            " WHERE owner_id = $1 AND run_id = $2",
+            _OWNER,
+            uuid.UUID(run_id),
+        )
+
+
+async def _expire_lease(pool, run_id: str) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE dlightrag_runs SET lease_expires_at = NOW() - INTERVAL '1 second'"
+            " WHERE owner_id = $1 AND run_id = $2",
+            _OWNER,
+            uuid.UUID(run_id),
+        )
+
+
+async def test_starting_clears_the_reservations_of_runs_that_ended_or_are_gone(pool) -> None:
+    ended = await _claim(pool)
+    gone = await _claim(pool)
+    run_store = await _store(pool)
+    for claimed, holder in ((ended, ended.run.run_id), (gone, str(uuid.uuid7()))):
+        await _seed_transaction_session(
+            claimed.execution.session_repository,
+            _claimed_session(claimed),
+            claimed.execution.fencing_epoch,
+        )
+        await _reserve_a_fast_turn(pool, _claimed_session(claimed), holder=holder)
+    await run_store.finish_failure(
+        owner_id=_OWNER,
+        run_id=ended.run.run_id,
+        worker_id=_WORKER,
+        fencing_epoch=ended.execution.fencing_epoch,
+        error_kind="answer_stream_failed",
+        error_message="Answer run failed.",
+    )
+    assert len(await _reservations(pool)) == 2
+
+    await _restart(pool)
+
+    assert await _reservations(pool) == []
+    # The question the unanswered turn left stays on its Lane.
+    snapshot = await gone.execution.session_repository.load(_claimed_session(gone))
+    assert [entry.entry_type for entry in snapshot.tree.ancestry()] == ["user_message"]
+
+
+async def test_starting_refuses_while_a_live_lease_holds_a_reservation(pool) -> None:
+    claimed = await _claim(pool)
+    run_store = await _store(pool)
+    session_id = _claimed_session(claimed)
+    await _seed_transaction_session(
+        claimed.execution.session_repository, session_id, claimed.execution.fencing_epoch
+    )
+    holder = claimed.run.run_id
+    await _reserve_a_fast_turn(pool, session_id, holder=holder)
+
+    with pytest.raises(RunSchemaError, match=holder):
+        await _restart(pool)
+
+    assert await _reservations(pool) == [holder]
+    assert (await _run_row(pool, holder))["status"] == "running"
+    # Once that Run has ended the same start goes through.
+    await run_store.finish_failure(
+        owner_id=_OWNER,
+        run_id=holder,
+        worker_id=_WORKER,
+        fencing_epoch=claimed.execution.fencing_epoch,
+        error_kind="answer_stream_failed",
+        error_message="Answer run failed.",
+    )
+    await _restart(pool)
+    assert await _reservations(pool) == []
+
+
+@pytest.mark.parametrize("state", ["queued", "lease_expired"])
+async def test_starting_ends_a_holder_that_cannot_continue_as_incompatible(
+    pool, state: str
+) -> None:
+    claimed = await _claim(pool)
+    session_id = _claimed_session(claimed)
+    await _seed_transaction_session(
+        claimed.execution.session_repository, session_id, claimed.execution.fencing_epoch
+    )
+    if state == "queued":
+        holder = await _accept(pool)
+    else:
+        holder = claimed.run.run_id
+        await _expire_lease(pool, holder)
+    await _reserve_a_fast_turn(pool, session_id, holder=holder)
+
+    await _restart(pool)
+
+    assert await _reservations(pool) == []
+    row = await _run_row(pool, holder)
+    assert (row["status"], row["error_kind"]) == ("failed", "incompatible_answer_run")
+    events = await (await _store(pool)).read_event_page(owner_id=_OWNER, run_id=holder)
+    assert [(event.event_type, event.payload["kind"]) for event in events] == [
+        ("error", "incompatible_answer_run")
+    ]
+
+
+async def test_starting_drops_the_old_stages_table_and_the_old_register_kind(pool) -> None:
+    claimed = await _claim(pool)
+    session_id = _claimed_session(claimed)
+    await _seed_transaction_session(
+        claimed.execution.session_repository, session_id, claimed.execution.fencing_epoch
+    )
+    await _as_the_previous_version_left_it(pool)
+    assert await _table_exists(pool, "dlightrag_answer_run_stages")
+
+    await _restart(pool)
+
+    assert not await _table_exists(pool, "dlightrag_answer_run_stages")
+    with pytest.raises(asyncpg.CheckViolationError):
+        await _reserve_a_fast_turn(pool, session_id, holder=str(uuid.uuid7()), allowed=False)
+    # A database this version created is left as it is, and starting it again is harmless.
+    await _restart(pool)

@@ -96,7 +96,7 @@ def _corpus_admin(config: Any) -> Any:
 
     backend = build_pg_corpus_backend(config)
     return CorpusAdmin(
-        settings=corpus_admin_settings(config),
+        settings=corpus_admin_settings(config, default_embedding_model=lambda: "embedding-model"),
         pool=cast(Any, SimpleNamespace()),
         maintenance=backend.maintenance,
         file_panel=cast(Any, SimpleNamespace()),
@@ -379,7 +379,6 @@ class TestPGWorkspaceDiscovery:
         """list_workspaces() returns workspaces found in dlightrag_workspace_meta."""
         from dlightrag.adapters.postgres.core._pool import pg_pool
         from dlightrag.application.config.loading import set_config
-        from dlightrag.engine.ai.settings import EmbeddingSettings
 
         pool, registry = await _open_workspace_registry()
         try:
@@ -395,16 +394,7 @@ class TestPGWorkspaceDiscovery:
                 embedding_model="voyage-multimodal-3.5",
             )
 
-            cfg = _test_config(
-                models={
-                    "embedding": EmbeddingSettings(
-                        provider="voyage",
-                        model="voyage-multimodal-3.5",
-                        api_key="test",
-                        startup_probe=False,
-                    ),
-                },
-            )
+            cfg = _test_config()
             set_config(cfg)
 
             pg_pool.bind(cfg)
@@ -424,7 +414,6 @@ class TestPGWorkspaceDiscovery:
         """Empty workspace metadata falls back to config.deployment.workspace."""
         from dlightrag.adapters.postgres.core._pool import pg_pool
         from dlightrag.application.config.loading import set_config
-        from dlightrag.engine.ai.settings import EmbeddingSettings
 
         pool, registry = await _open_workspace_registry()
         try:
@@ -432,14 +421,6 @@ class TestPGWorkspaceDiscovery:
             cfg = _test_config(
                 deployment={
                     "workspace": "test-fallback-ws",
-                },
-                models={
-                    "embedding": EmbeddingSettings(
-                        provider="voyage",
-                        model="voyage-multimodal-3.5",
-                        api_key="test",
-                        startup_probe=False,
-                    ),
                 },
             )
             set_config(cfg)
@@ -456,6 +437,38 @@ class TestPGWorkspaceDiscovery:
         finally:
             await _delete_test_workspaces(registry, "test-fallback-ws")
             await pool.close()
+
+
+@pytest.mark.usefixtures("pg_check")
+async def test_registering_a_workspace_with_no_embedding_model_keeps_the_one_recorded() -> None:
+    """The default workspace is registered at every start under the Model Bindings head's embedding
+    model, which is empty where there is no head: an empty one is no change to what a row holds."""
+    pool, registry = await _open_workspace_registry()
+    try:
+        await _delete_test_workspaces(registry)
+        await registry.upsert(
+            workspace=_TEST_WORKSPACE_ALPHA,
+            display_name="Alpha",
+            embedding_model="voyage-multimodal-3.5",
+        )
+
+        await registry.upsert(
+            workspace=_TEST_WORKSPACE_ALPHA, display_name="Alpha renamed", embedding_model=""
+        )
+        row = await registry.get_row(_TEST_WORKSPACE_ALPHA)
+        assert row is not None
+        assert row["display_name"] == "Alpha renamed"
+        assert row["embedding_model"] == "voyage-multimodal-3.5"
+
+        await registry.upsert(
+            workspace=_TEST_WORKSPACE_ALPHA, display_name="Alpha", embedding_model="another-model"
+        )
+        row = await registry.get_row(_TEST_WORKSPACE_ALPHA)
+        assert row is not None
+        assert row["embedding_model"] == "another-model"
+    finally:
+        await _delete_test_workspaces(registry)
+        await pool.close()
 
 
 # ---------------------------------------------------------------------------
@@ -604,7 +617,7 @@ async def test_child_roster_traverses_newest_first_with_timestamp_ties() -> None
     import asyncpg
 
     from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
-    from dlightrag.application.answer_runs.child_roster import (
+    from dlightrag.application.answer.views.child_roster import (
         ChildRosterCursor,
         ChildRosterPageRequest,
     )

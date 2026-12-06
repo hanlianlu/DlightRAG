@@ -10,7 +10,7 @@ from typing import Any
 from dlightrag.adapters.postgres.core._migrations import TableRequirement
 from dlightrag.adapters.postgres.core._operations import ConnectionPool, PostgresOperationRunner
 from dlightrag.application.agent_accounts import AgentAccountSummary
-from dlightrag.engine.answer.agent_browser.accounts import (
+from dlightrag.engine.agent.run.agent_browser.accounts import (
     StoredAgentAccount,
 )
 
@@ -218,10 +218,12 @@ class PGAgentAccountStore(PostgresOperationRunner):
         await self._run(operation)
 
     async def sealed_under(
-        self, *, key_ids: Sequence[str], after: tuple[str, str] = ("", ""), limit: int
+        self, *, key_ids: Sequence[str], after: tuple[str, ...] | None, limit: int
     ) -> tuple[StoredAgentAccount, ...]:
+        owner_id, site = after or ("", "")
+
         async def operation(conn: Any) -> tuple[StoredAgentAccount, ...]:
-            rows = await conn.fetch(_SELECT_SEALED_UNDER, list(key_ids), *after, limit)
+            rows = await conn.fetch(_SELECT_SEALED_UNDER, list(key_ids), owner_id, site, limit)
             return tuple(_stored(row) for row in rows)
 
         return await self._run(operation)
