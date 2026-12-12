@@ -3,9 +3,11 @@
 /* === Settings Dialog === */
 
 /* The box itself: a centered modal with a hairline border, and on a phone the whole screen. What
- * is inside it (navigation, pages, notices) is styled by settings-dialog.module.css. */
+ * is inside it (navigation, pages, notices) is styled by settings-dialog.module.css. The Schedules
+ * workspace is the same box, a class of its own so neither is mistaken for the other. */
 
-.settings-dialog {
+.settings-dialog,
+.schedules-dialog {
     /* Icon buttons follow the control ladder here: compact beside a pointer, 44px under 1200px. */
     --control-hit-target: var(--size-button);
 
@@ -27,13 +29,15 @@
     width: min(55rem, calc(100vw - 2 * var(--space-layout)));
 }
 
-.settings-dialog::backdrop {
+.settings-dialog::backdrop,
+.schedules-dialog::backdrop {
     background: var(--color-scrim-strong);
 }
 
 /* The phone layout; lib/breakpoints.ts repeats this query for what only script can decide. */
 @media (width <= 720px), (height <= 480px) {
-    .settings-dialog {
+    .settings-dialog,
+    .schedules-dialog {
         border: 0;
         border-radius: 0;
         box-shadow: none;

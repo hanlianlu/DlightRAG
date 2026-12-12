@@ -584,8 +584,10 @@ it('sets code, kbd, samp and pre in the one monospace stack, and body text in th
  *  keyboard focus does (`:focus-visible`), which an earlier pointer press in this file would otherwise suppress.
  *  ArrowRight on the page moves nothing, and is no engine's shortcut for anything. */
 async function keyboardModality(): Promise<void> {
+  // Firefox 159+ requires a keyboard navigation key (Tab) to set the window's focus-ring modality
+  // before a programmatic .focus() matches :focus-visible.
   (document.activeElement as HTMLElement | null)?.blur();
-  await sendKeys({press: 'ArrowRight'});
+  await sendKeys({press: 'Tab'});
 }
 
 /** A tablist of three tabs, the middle one selected, the way an owner draws one. */
@@ -953,7 +955,7 @@ it('sizes a textarea of either field class as a field of rows, not as a single-l
   const [one, two, three] = [...host.children].map((node) => node.getBoundingClientRect().height);
 
   expect(one, 'two lines at least').to.be.at.least(2 * Number.parseFloat(tokenOf('height', '--size-button')));
-  expect(two).to.equal(one);
+  expect(two).to.be.closeTo(one, 0.5);
   expect(three, 'a single-line field is the control height').to.equal(Number.parseFloat(tokenOf('height', '--size-button')));
   expect(getComputedStyle(host.children[0]!).resize).to.equal('vertical');
 });

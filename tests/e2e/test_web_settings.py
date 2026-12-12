@@ -345,7 +345,7 @@ def _walk_settings(page: Page, settings: Locator, check: Callable[[str], None]) 
     connections.get_by_role("button", name="Team wiki").click()
     connections.get_by_role("button", name="Change endpoint").click()
     check("an open Connection whose endpoint is being changed")
-    connections.get_by_role("button", name="Static token", exact=True).click()
+    connections.locator("label.dl-chip", has_text="Static token").click()
     expect(connections.get_by_label("Credential value")).to_be_visible()
     check("a Connection on a static token in the default header")
     connections.get_by_label("In a header of my own").click()
@@ -358,7 +358,7 @@ def _walk_settings(page: Page, settings: Locator, check: Callable[[str], None]) 
     check("a Connection stating a request header")
     connections.get_by_role("button", name="Remove header").first.click()
     check("a Connection whose stated header was dropped")
-    connections.get_by_role("button", name="OAuth", exact=True).click()
+    connections.locator("label.dl-chip", has_text="OAuth").click()
     # The one click on `Authorize with OAuth` sends the browser to the provider, and this walk
     # reads *this* app: the navigation is stubbed at the seam the component's own browser test
     # stubs, so what is read here is the card's own state. A real navigation replaces the

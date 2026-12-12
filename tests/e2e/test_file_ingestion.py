@@ -86,7 +86,7 @@ def test_file_panel_workspace_switch_replaces_loading_state(page):
     page.wait_for_selector("#panel-content #upload-zone", timeout=10000)
 
     page.click("[data-ingest-pill]")
-    page.locator(".dl-popover--ingest .dl-popover-item", has_text="Research").click()
+    page.locator("#ingest-target-popover .dl-popover-item", has_text="Research").click()
 
     page.wait_for_function(
         "!document.querySelector('#panel-content')?.textContent.includes('Loading files...')"
@@ -102,7 +102,7 @@ def test_file_panel_uses_last_selected_topbar_workspace(page):
     page.wait_for_selector(".app", timeout=10000)
 
     page.click("#workspace-selector")
-    page.locator(".dl-popover--workspace .dl-popover-item", has_text="Default").click()
+    page.locator("#workspace-popover .dl-popover-item", has_text="Default").click()
     page.click("#files-btn")
 
     page.wait_for_selector("#panel-content #upload-zone", timeout=10000)

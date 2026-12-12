@@ -15,8 +15,8 @@ def test_workspace_popover_opens(page):
     selector.click()
 
     # Popover should be visible with at least one workspace item
-    page.wait_for_selector(".dl-popover--workspace", timeout=5000)
-    popover = page.locator(".dl-popover--workspace")
+    page.wait_for_selector("#workspace-popover", timeout=5000)
+    popover = page.locator("#workspace-popover")
     assert popover.is_visible()
 
     # "Default" workspace should be listed
@@ -31,12 +31,12 @@ def test_workspace_popover_closes(page):
     page.wait_for_selector("#workspace-selector", timeout=10000)
 
     page.locator("#workspace-selector").click()
-    page.wait_for_selector(".dl-popover--workspace", timeout=5000)
-    assert page.locator(".dl-popover--workspace").is_visible()
+    page.wait_for_selector("#workspace-popover", timeout=5000)
+    assert page.locator("#workspace-popover").is_visible()
 
     # Click outside — the popover should go away
     page.locator(".app").click(position={"x": 10, "y": 10})
-    expect(page.locator(".dl-popover--workspace")).to_be_hidden()
+    expect(page.locator("#workspace-popover")).to_be_hidden()
 
 
 @pytest.mark.e2e
@@ -64,7 +64,7 @@ def test_workspace_popover_is_arrow_navigable(page):
     page.wait_for_selector("#workspace-selector", timeout=10000)
 
     page.locator("#workspace-selector").click()
-    page.wait_for_selector(".dl-popover--workspace", timeout=5000)
+    page.wait_for_selector("#workspace-popover", timeout=5000)
 
     focused_index = """() => {
         const choices = [...document.querySelectorAll('[data-workspace-choice]')];
@@ -118,7 +118,7 @@ def test_workspace_create_input_visible(page):
     page.wait_for_selector("#workspace-selector", timeout=10000)
 
     page.locator("#workspace-selector").click()
-    page.wait_for_selector(".dl-popover--workspace", timeout=5000)
+    page.wait_for_selector("#workspace-popover", timeout=5000)
 
     # The create-row with input and button should be present
     popover = page.get_by_role("dialog", name="Workspaces")
@@ -135,13 +135,13 @@ def test_workspace_selector_labels_all_when_scope_covers_every_workspace(page):
     page.wait_for_selector("#workspace-selector", timeout=10000)
 
     page.locator("#workspace-selector").click()
-    page.locator(".dl-popover--workspace .dl-popover-item", has_text="Research").click()
-    page.locator(".dl-popover--workspace .dl-popover-item", has_text="Research").click()
+    page.locator("#workspace-popover .dl-popover-item", has_text="Research").click()
+    page.locator("#workspace-popover .dl-popover-item", has_text="Research").click()
 
     assert page.locator("#workspace-label").text_content() == "All workspaces (2)"
     assert (
         page.locator(
-            ".dl-popover--workspace .dl-popover-item", has_text="All workspaces"
+            "#workspace-popover .dl-popover-item", has_text="All workspaces"
         ).get_attribute("aria-pressed")
         == "true"
     )
@@ -157,7 +157,7 @@ def test_workspace_selector_all_sets_default_primary(page):
     page.wait_for_selector("#workspace-selector", timeout=10000)
 
     page.locator("#workspace-selector").click()
-    options = page.locator(".dl-popover--workspace .dl-popover-item")
+    options = page.locator("#workspace-popover .dl-popover-item")
     options.filter(has_text="Default").click()
     expect(page.locator("#workspace-label")).to_have_text("Research")
     options.filter(has_text="All workspaces").click()
@@ -180,8 +180,8 @@ def test_workspace_selector_auto_all_keeps_last_explicit_primary(page):
     page.wait_for_selector("#workspace-selector", timeout=10000)
 
     page.locator("#workspace-selector").click()
-    page.locator(".dl-popover--workspace .dl-popover-item", has_text="Research").click()
-    page.locator(".dl-popover--workspace .dl-popover-item", has_text="Research").click()
+    page.locator("#workspace-popover .dl-popover-item", has_text="Research").click()
+    page.locator("#workspace-popover .dl-popover-item", has_text="Research").click()
     page.locator("#files-btn").click()
 
     page.wait_for_selector("#panel-content #upload-zone", timeout=10000)
@@ -213,9 +213,9 @@ def test_workspace_corpus_reset_server_round_trip(page):
 
     expect(dialog).to_be_hidden()
     page.locator("#workspace-selector").click()
-    expect(
-        page.locator(".dl-popover--workspace .dl-popover-item", has_text="Research")
-    ).to_have_count(1)
+    expect(page.locator("#workspace-popover .dl-popover-item", has_text="Research")).to_have_count(
+        1
+    )
 
 
 @pytest.mark.e2e
@@ -249,6 +249,4 @@ def test_workspace_delete_server_round_trip(page):
     expect(page.locator("[data-ingest-name]")).to_have_text("Default")
     expect(page.get_by_role("button", name="Delete workspace…", exact=True)).to_have_count(0)
     page.locator("#workspace-selector").click()
-    expect(
-        page.locator(".dl-popover--workspace .dl-popover-item", has_text="Scratch")
-    ).to_have_count(0)
+    expect(page.locator("#workspace-popover .dl-popover-item", has_text="Scratch")).to_have_count(0)

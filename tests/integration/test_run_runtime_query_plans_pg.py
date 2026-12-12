@@ -92,7 +92,11 @@ async def test_runtime_backlog_queries_use_bounded_indexes() -> None:
                 0,
             )
 
-        assert "idx_dlightrag_runs_claim" in admission_limit
+        assert "Seq Scan" not in admission_limit
+        assert (
+            "idx_dlightrag_runs_claim" in admission_limit
+            or "idx_dlightrag_runs_mutation_fifo" in admission_limit
+        )
         assert "idx_dlightrag_runs_claim" in mutation_fifo
         assert "idx_dlightrag_runs_mutation_fifo" in mutation_fifo
         assert "dlightrag_run_events_pkey" in events

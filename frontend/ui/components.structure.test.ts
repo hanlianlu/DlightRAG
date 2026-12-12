@@ -32,7 +32,7 @@ function markupFiles(): string[] {
   return [...uiSourceFiles(), ...pages.map((name) => join(FRONTEND_DIR, name))];
 }
 
-const DIALOG_CLASSES = new Set(['confirm-dialog', 'settings-dialog', 'workspace-dialog']);
+const DIALOG_CLASSES = new Set(['confirm-dialog', 'settings-dialog', 'schedules-dialog', 'workspace-dialog']);
 
 test('every dialog carries a primitive dialog class', () => {
   for (const file of uiSourceFiles()) {

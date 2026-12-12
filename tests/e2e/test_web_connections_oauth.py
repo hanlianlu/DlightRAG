@@ -42,7 +42,7 @@ LABEL = "Fixture server"
 # What the page needs to boot. None of it is the journey under test: the shell's own reads are
 # answered by the browser, so the one thing that runs on the real server is Connections.
 BOOTSTRAP = {
-    "contract_version": 6,
+    "contract_version": 7,
     "workspaces": [
         {
             "workspace": "default",
@@ -68,6 +68,9 @@ BOOTSTRAP = {
     "active_html_preview_enabled": True,
     "agent_effort": {"levels": ["low", "high", "max"], "default": "high"},
     "answer_feedback_enabled": True,
+    "can_manage_models": False,
+    "push_enabled": False,
+    "push_vapid_public_key": None,
 }
 
 
@@ -336,7 +339,7 @@ def test_a_reader_authorizes_a_connection_and_the_card_says_so(
     # The reader opens the card they just made, picks the credential it needs, and authorizes:
     # one click, and the browser is on its way to the provider.
     card.locator("[data-card]").click()
-    card.get_by_role("button", name="OAuth", exact=True).click()
+    card.locator("label.dl-chip", has_text="OAuth").click()
     card.get_by_role("button", name="Authorize with OAuth").click()
     _wait_for(
         page,

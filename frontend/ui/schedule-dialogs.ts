@@ -556,7 +556,7 @@ export class DlScheduleDialogs extends LightElement {
     const paneBadge = !inForm && selectedSchedule !== null ? scheduleStateBadge(selectedSchedule.state) : null;
 
     return html`
-      <dialog id="schedules-dialog" class="settings-dialog" aria-labelledby="schedules-title"
+      <dialog id="schedules-dialog" class="schedules-dialog" aria-labelledby="schedules-title"
         @click=${this.#scrimClick} @cancel=${this.#cancelled} @close=${this.#closed}
         @dl-toast-request=${this.#toastRequested} @dl-schedule-form-done=${this.#formDone}>
         ${this.mounted ? html`
