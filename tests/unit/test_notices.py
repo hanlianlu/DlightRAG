@@ -250,7 +250,8 @@ def test_a_stored_target_that_no_longer_validates_is_no_target_rather_than_an_er
 
 def test_the_settings_sections_are_the_ones_the_web_ships() -> None:
     source = Path(__file__).resolve().parents[2] / "frontend/ui/settings-summary.ts"
-    match = re.search(r"export type SettingsSection =((?:\s*\|\s*'[a-z-]+')+);", source.read_text())
+    uncommented = re.sub(r"//.*", "", source.read_text())
+    match = re.search(r"export type SettingsSection =((?:\s*\|\s*'[a-z-]+')+);", uncommented)
     assert match is not None
     assert tuple(re.findall(r"'([a-z-]+)'", match.group(1))) == SETTINGS_SECTIONS
 

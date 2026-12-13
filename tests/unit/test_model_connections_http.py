@@ -279,3 +279,37 @@ def test_the_browser_routes_need_the_same_action_and_record_the_signed_in_user(
     gate.assert_awaited_once()
     assert gate.await_args_list[-1].args[1] == AccessAction.MODELS_MANAGE
     application.model_connections.retire.assert_awaited_once_with(ID, actor="alice")
+
+
+def test_rotate_route_accepts_granular_key_slots_and_returns_key_tags(application: Any) -> None:
+    from dataclasses import replace
+
+    from dlightrag.application.model_connections.models import RotationResult
+
+    multi = replace(_view(), key_tags=("a1b2c3", "d4e5f6", "012345"))
+    application.model_connections.rotate.return_value = RotationResult(multi)
+
+    ok = _client(application).post(
+        f"/models/connections/{ID}/rotate",
+        json={
+            "key_slots": [{"keep": "a1b2c3"}, {"replace": "sk-new-second"}, {"keep": "012345"}],
+            "keep_headers": True,
+        },
+    )
+    assert ok.status_code == 200
+    assert ok.json()["connection"]["key_tags"] == ["a1b2c3", "d4e5f6", "012345"]
+    call = application.model_connections.rotate.await_args
+    assert call is not None
+    assert call.kwargs["secret"] is None
+    assert call.kwargs["keep_headers"] is True
+    assert len(call.kwargs["key_slots"]) == 3
+
+    for bad_body in (
+        {"keys": ["sk-one"], "key_slots": [{"keep": "a1b2c3"}]},
+        {"key_slots": []},
+        {"key_slots": [{"keep": "not-hex"}]},
+        {"key_slots": [{"keep": "a1b2c3"}], "keep_headers": True, "headers": {"X-Org": "a"}},
+    ):
+        bad = _client(application).post(f"/models/connections/{ID}/rotate", json=bad_body)
+        assert bad.status_code == 422
+        assert "sk-one" not in bad.text

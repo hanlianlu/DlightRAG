@@ -565,3 +565,86 @@ async def test_no_key_header_value_or_envelope_reaches_a_view_a_log_an_audit_row
     text = "\n".join(seen)
     assert KEY not in text and "gateway-secret-value" not in text and envelope not in text
     assert checked.last_check is not None and checked.last_check.error_class == "unauthorized"
+
+
+async def test_listing_exposes_every_key_tag_and_granular_rotation_keeps_replaces_appends_and_removes(
+    store: MemoryModelConnectionsStore, service: ModelConnections
+) -> None:
+    from dlightrag.application.model_connections.secret import KeySlot, SecretSealer, key_tag_of
+
+    k1, k2, k3 = "sk-exa-one-11111111", "sk-exa-two-22222222", "sk-exa-three-33333333"
+    k2_new, k4 = "sk-exa-two-rotated-9", "sk-exa-four-44444444"
+    t1, t2, t3 = key_tag_of(k1), key_tag_of(k2), key_tag_of(k3)
+    t2_new, t4 = key_tag_of(k2_new), key_tag_of(k4)
+
+    created = await service.create(
+        name="Exa",
+        base_url=None,
+        secret=ConnectionSecret(
+            keys=(SecretStr(k1), SecretStr(k2), SecretStr(k3)),
+            headers={"X-Org": SecretStr("acme")},
+        ),
+        actor="admin",
+    )
+    assert created.key_tag == t1
+    assert created.key_tags == (t1, t2, t3)
+
+    listed = await service.list_connections()
+    assert len(listed) == 1
+    assert listed[0].key_tags == (t1, t2, t3)
+    assert all(raw not in repr(listed) for raw in (k1, k2, k3))
+
+    # Replace key 2, append key 4, and preserve keys 1 & 3 plus existing headers without re-entering them.
+    rotated = await service.rotate(
+        created.connection_id,
+        key_slots=(
+            KeySlot(keep=t1),
+            KeySlot(replace=SecretStr(k2_new)),
+            KeySlot(keep=t3),
+            KeySlot(replace=SecretStr(k4)),
+        ),
+        keep_headers=True,
+        use=None,
+        actor="admin",
+    )
+    assert rotated.connection.key_tag == t1
+    assert rotated.connection.key_tags == (t1, t2_new, t3, t4)
+
+    sealed = store.secrets[created.connection_id]
+    opened = SecretSealer(service._sealer._cipher).open(  # pyright: ignore[reportPrivateUsage]
+        sealed.envelope,
+        connection_id=created.connection_id,
+        secret_version=rotated.connection.secret_version,
+    )
+    assert [item.get_secret_value() for item in opened.keys] == [k1, k2_new, k3, k4]
+    assert {name: val.get_secret_value() for name, val in opened.headers.items()} == {
+        "X-Org": "acme"
+    }
+
+    # Remove keys 2 and 4 while keeping 1 and 3.
+    trimmed = await service.rotate(
+        created.connection_id,
+        key_slots=(KeySlot(keep=t1), KeySlot(keep=t3)),
+        keep_headers=True,
+        use=None,
+        actor="admin",
+    )
+    assert trimmed.connection.key_tags == (t1, t3)
+
+    # Stale tag is rejected with conflict; duplicating a kept key is rejected as invalid input.
+    with pytest.raises(ApplicationConflictError, match=t2):
+        await service.rotate(
+            created.connection_id,
+            key_slots=(KeySlot(keep=t2),),
+            keep_headers=True,
+            use=None,
+            actor="admin",
+        )
+    with pytest.raises(ApplicationInputError, match="listed twice"):
+        await service.rotate(
+            created.connection_id,
+            key_slots=(KeySlot(keep=t1), KeySlot(replace=SecretStr(k1))),
+            keep_headers=True,
+            use=None,
+            actor="admin",
+        )

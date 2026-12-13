@@ -308,7 +308,14 @@ export class DlSettingsDialog extends LightElement {
 
   /** The pages this reader is offered. */
   #sections(): readonly SectionDefinition[] {
-    return SECTIONS.filter((item) => item.section !== 'models' || this.canManageModels);
+    return SECTIONS.filter((item) => {
+      if (item.section === 'models') return this.canManageModels;
+      return true;
+    });
+  }
+
+  #renderDeploymentExtras(_isPage: (section: SettingsSection) => boolean): TemplateResult | typeof nothing {
+    return nothing;
   }
 
   protected override render(): TemplateResult {
@@ -359,6 +366,7 @@ export class DlSettingsDialog extends LightElement {
                   ?hidden=${!isPage('language')}></dl-settings-language>
                 <dl-settings-notifications class=${styles.page} .handles=${this.handles}
                   ?hidden=${!isPage('notifications')}></dl-settings-notifications>` : nothing}
+              ${this.#renderDeploymentExtras(isPage)}
               ${this.mounted && this.canManageModels ? html`
                 <dl-settings-models class=${styles.page} ?hidden=${!isPage('models')}></dl-settings-models>` : nothing}
             </div>

@@ -6,9 +6,11 @@ A body that does not parse names its field and never repeats its value, so a mis
 echoed back.
 """
 
+from collections.abc import Mapping
 from datetime import datetime
+from typing import Self
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 from dlightrag.application.model_connections.models import (
     ConnectionState,
@@ -16,7 +18,11 @@ from dlightrag.application.model_connections.models import (
     ModelConnectionView,
     RotationResult,
 )
-from dlightrag.application.model_connections.secret import ConnectionSecret
+from dlightrag.application.model_connections.secret import (
+    MAX_KEYS,
+    ConnectionSecret,
+    KeySlot,
+)
 from dlightrag.application.model_connections.uses import ConnectionUse
 
 
@@ -43,11 +49,38 @@ class RenameConnectionPayload(_Payload):
     name: str
 
 
-class RotateConnectionPayload(_SecretPayload):
-    """A Connection's new secret, and the use to check it for, if any."""
+class RotateConnectionPayload(_Payload):
+    """A Connection's new secret (either full replacement via ``keys`` or granular per-slot
+    rotation via ``key_slots``), and the use to check it for, if any."""
 
+    keys: tuple[SecretStr, ...] | None = None
+    key_slots: tuple[KeySlot, ...] | None = None
+    headers: Mapping[str, SecretStr] = {}
+    keep_headers: bool = False
     #: Without a use there is nothing to call, and the Connection reads as unchecked afterwards.
     use: ConnectionUse | None = None
+
+    @model_validator(mode="after")
+    def _validate_secret_shape(self) -> Self:
+        if (self.keys is None) == (self.key_slots is None):
+            raise ValueError("rotate states either keys or key_slots, not both")
+        if self.keys is not None:
+            if self.keep_headers:
+                raise ValueError("keep_headers requires key_slots")
+            ConnectionSecret(keys=self.keys, headers=self.headers)
+        elif self.key_slots is not None:
+            if not 1 <= len(self.key_slots) <= MAX_KEYS:
+                raise ValueError(f"a Connection holds between 1 and {MAX_KEYS} keys")
+            if self.keep_headers and self.headers:
+                raise ValueError("headers cannot be set when keep_headers is true")
+            if not self.keep_headers and self.headers:
+                ConnectionSecret(keys=(SecretStr("placeholder"),), headers=self.headers)
+        return self
+
+    def secret(self) -> ConnectionSecret | None:
+        if self.keys is None:
+            return None
+        return ConnectionSecret(keys=self.keys, headers=self.headers)
 
 
 class CheckConnectionPayload(_Payload):
@@ -65,6 +98,7 @@ class ModelConnectionResponse(BaseModel):
     state: ConnectionState
     secret_version: int
     key_tag: str | None
+    key_tags: list[str] = Field(default_factory=list)
     last_check: LastCheck | None
     created_at: datetime
     created_by: str

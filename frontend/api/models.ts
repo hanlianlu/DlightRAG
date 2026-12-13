@@ -35,11 +35,18 @@ const connection = v.pipe(
   v.strictObject({
     connection_id: v.string(), name: v.string(), host: v.nullable(v.string()),
     state: v.picklist(['active', 'retired', 'revoked']), secret_version: v.number(), key_tag: v.nullable(v.string()),
+    key_tags: v.optional(v.array(v.string())),
     last_check: v.nullable(lastCheck),
     created_at: timestamp, created_by: v.string(), updated_at: timestamp, updated_by: v.string(),
   }),
   v.transform((w) => ({
-    connectionId: w.connection_id, name: w.name, host: w.host, state: w.state, keyTag: w.key_tag, lastCheck: w.last_check,
+    connectionId: w.connection_id,
+    name: w.name,
+    host: w.host,
+    state: w.state,
+    keyTag: w.key_tag,
+    keyTags: w.key_tags ?? (w.key_tag === null ? [] : [w.key_tag]),
+    lastCheck: w.last_check,
   })),
 );
 /** One account at one endpoint, as an administrator sees it: never a key, header value or envelope. */
@@ -57,6 +64,14 @@ export interface ConnectionSecret {
   keys: string[];
   headers: Record<string, string>;
 }
+
+/** One slot in a granular rotation: keep an existing key by its 6-hex tag, or supply a new key. */
+export type RotationKeySlot = {keep: string} | {replace: string};
+
+/** Either full replacement (`keys` + `headers`) or granular per-slot rotation (`keySlots`). */
+export type RotateSecretInput =
+  | ConnectionSecret
+  | {keySlots: RotationKeySlot[]; headers?: Record<string, string>; keepHeaders?: boolean};
 
 // ── Bindings ──
 
@@ -197,9 +212,20 @@ export const createModelConnection = (
 ): Promise<ModelConnection> => send('POST', '/connections', connection, {name: input.name, base_url: input.baseUrl, ...input.secret}, signal);
 export const renameModelConnection = (id: string, name: string, signal?: AbortSignal): Promise<ModelConnection> =>
   send('PATCH', at(id), connection, {name}, signal);
-/** Replace a Connection's secret; the reply lists each call the new key was saved but did not pass. */
-export const rotateModelConnection = (id: string, secret: ConnectionSecret, signal?: AbortSignal): Promise<{failures: RotationFailure[]}> =>
-  send('POST', `${at(id)}/rotate`, rotation, secret, signal);
+/** Replace or partially rotate a Connection's secret; the reply lists each call the new key was saved but did not pass. */
+export const rotateModelConnection = (
+  id: string,
+  secret: RotateSecretInput,
+  signal?: AbortSignal,
+): Promise<{failures: RotationFailure[]}> => {
+  const body = 'keySlots' in secret
+    ? {
+        key_slots: secret.keySlots,
+        ...(secret.keepHeaders ? {keep_headers: true} : {headers: secret.headers ?? {}}),
+      }
+    : secret;
+  return send('POST', `${at(id)}/rotate`, rotation, body, signal);
+};
 export const checkModelConnection = (id: string, use: ConnectionUse, signal?: AbortSignal): Promise<ModelConnection> =>
   send('POST', `${at(id)}/check`, connection, {use}, signal);
 export const retireModelConnection = (id: string, signal?: AbortSignal): Promise<ModelConnection> =>

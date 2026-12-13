@@ -190,6 +190,12 @@
     min-inline-size: 0;
   }
 
+  .keyLabel {
+    align-items: center;
+    display: inline-flex;
+    gap: var(--space-inline);
+  }
+
   /* The providers of a Web chain stand apart as the cards do: each is a name and a Connection of its own. */
   .chain {
     display: grid;

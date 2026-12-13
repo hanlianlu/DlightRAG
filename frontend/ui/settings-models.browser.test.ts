@@ -236,6 +236,56 @@ describe('Connections', () => {
     expect(connections.querySelector('form[data-form]')).to.equal(null);
   });
 
+  it('shows every key tag on a multi-key Connection and lets the administrator replace, remove, or append one key without re-entering the rest', async () => {
+    const exa = wireConnection(OPENROUTER, 'Exa', {
+      host: null,
+      key_tag: '5f1f93',
+      key_tags: ['5f1f93', 'a1b2c3', 'd4e5f6'],
+    });
+    const {connections, sent, toast} = await openModels({
+      'GET /web/api/models/connections': () => Response.json({connections: [exa]}),
+      [`POST ${OPENROUTER_PATH}/rotate`]: () => Response.json({
+        connection: wireConnection(OPENROUTER, 'Exa', {
+          host: null,
+          key_tag: '5f1f93',
+          key_tags: ['5f1f93', '999999', '888888'],
+        }),
+        failures: [],
+      }),
+    });
+    await waitFor(() => connections.querySelectorAll('article').length === 1);
+    const cardText = connections.querySelector('article')!.textContent!.replace(/\s+/g, ' ');
+    expect(cardText).to.contain('3 keys (5f1f93, a1b2c3, d4e5f6)');
+
+    buttonNamed(connections, 'Rotate Exa')!.click();
+    await connections.updateComplete;
+    const form = connections.querySelector<HTMLFormElement>('form[data-form="rotate"]')!;
+    const rowsBefore = [...form.querySelectorAll<HTMLElement>('[data-row="key"]')];
+    expect(rowsBefore.map((item) => item.getAttribute('data-existing-tag'))).to.deep.equal(['5f1f93', 'a1b2c3', 'd4e5f6']);
+
+    // Replace only key 2, remove key 3, and append key 4; leave key 1 blank to keep it.
+    form.querySelectorAll<HTMLInputElement>('[name="key"]')[1]!.value = 'sk-exa-second-new';
+    buttonNamed(form, 'Remove key 3')!.click();
+    await connections.updateComplete;
+    buttonNamed(form, 'Add another key')!.click();
+    await connections.updateComplete;
+    const inputs = [...form.querySelectorAll<HTMLInputElement>('[name="key"]')];
+    expect(inputs).to.have.length(3);
+    inputs[2]!.value = 'sk-exa-fourth-new';
+
+    form.requestSubmit();
+    await waitFor(() => sent('POST', '/rotate').length === 1);
+    expect(sent('POST', '/rotate')[0]!.body).to.deep.equal({
+      key_slots: [
+        {keep: '5f1f93'},
+        {replace: 'sk-exa-second-new'},
+        {replace: 'sk-exa-fourth-new'},
+      ],
+      keep_headers: true,
+    });
+    await waitFor(() => toast.request?.message === 'Rotated the keys of Exa.');
+  });
+
   it('tests a Connection for the use the reader names, and says how the call went', async () => {
     const {connections, sent} = await openModels({
       [`POST ${OPENROUTER_PATH}/check`]: () => Response.json(wireConnection(OPENROUTER, 'OpenRouter', {last_check: {at: '2026-12-04T10:05:00Z', outcome: 'ok', latency_ms: 120, error_class: null}})),

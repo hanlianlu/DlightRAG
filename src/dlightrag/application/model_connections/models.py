@@ -145,9 +145,18 @@ class ModelConnectionView:
     created_by: str
     updated_at: datetime
     updated_by: str
+    #: The 6-hex tag of every key currently sealed in the Connection, in pool order.
+    key_tags: tuple[str, ...] = ()
 
     @classmethod
-    def of(cls, stored: StoredModelConnection) -> ModelConnectionView:
+    def of(
+        cls, stored: StoredModelConnection, *, key_tags: tuple[str, ...] | None = None
+    ) -> ModelConnectionView:
+        resolved_tags = (
+            key_tags
+            if key_tags is not None
+            else (() if stored.key_tag is None else (stored.key_tag,))
+        )
         return cls(
             connection_id=stored.connection_id,
             name=stored.name,
@@ -155,6 +164,7 @@ class ModelConnectionView:
             state=stored.state,
             secret_version=stored.secret_version,
             key_tag=stored.key_tag,
+            key_tags=resolved_tags,
             last_check=stored.last_check,
             created_at=stored.created_at,
             created_by=stored.created_by,

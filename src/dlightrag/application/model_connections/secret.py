@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Self
 
-from pydantic import BaseModel, ConfigDict, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, SecretStr, field_validator, model_validator
 
 from dlightrag.application.connections.policy import (
     MAX_ENDPOINT_HEADERS,
@@ -89,9 +89,14 @@ class ConnectionSecret(BaseModel):
         return headers
 
     @property
+    def key_tags(self) -> tuple[str, ...]:
+        """The 6-hex tag of every key in pool order (:func:`key_tag_of`)."""
+        return tuple(key_tag_of(key.get_secret_value()) for key in self.keys)
+
+    @property
     def key_tag(self) -> str:
         """The tag of the first key (:func:`key_tag_of`)."""
-        return key_tag_of(self.keys[0].get_secret_value())
+        return self.key_tags[0]
 
     def as_document(self) -> SecretStr:
         return SecretStr(
@@ -109,6 +114,29 @@ class ConnectionSecret(BaseModel):
     @classmethod
     def from_document(cls, document: SecretStr) -> Self:
         return cls.model_validate_json(document.get_secret_value())
+
+
+_KEY_TAG_RE = re.compile(r"^[0-9a-f]{6}$")
+
+
+class KeySlot(BaseModel):
+    """One slot in a granular key rotation: either keep an existing key by its 6-hex tag,
+    or supply a new write-only replacement/added key."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    keep: str | None = None
+    replace: SecretStr | None = None
+
+    @model_validator(mode="after")
+    def _one_choice(self) -> Self:
+        if (self.keep is None) == (self.replace is None):
+            raise ValueError("a key slot states either keep or replace, not both")
+        if self.keep is not None and _KEY_TAG_RE.fullmatch(self.keep) is None:
+            raise ValueError("keep must name a 6-character key tag")
+        if self.replace is not None and not is_key(self.replace.get_secret_value()):
+            raise ValueError("a key is empty, too long, or holds a space or control character")
+        return self
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +189,7 @@ __all__ = [
     "MAX_KEYS",
     "MODEL_CONNECTION_LABEL",
     "ConnectionSecret",
+    "KeySlot",
     "SealedSecret",
     "SecretSealer",
     "is_key",

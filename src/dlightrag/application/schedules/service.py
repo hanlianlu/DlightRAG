@@ -119,6 +119,10 @@ class ScheduleService:
         """
         return await self._store.principal_of(owner_id)
 
+    async def remember_principal(self, owner_id: str, user: UserContext) -> None:
+        """Record an authenticated owner's current identity so deployment-initiated Schedules can act for them."""
+        await self._store.remember_principal(owner_id, user)
+
     async def get(self, user: UserContext, schedule_id: str) -> Schedule | None:
         return await self._store.get(owner_id_from_user(user), schedule_id)
 

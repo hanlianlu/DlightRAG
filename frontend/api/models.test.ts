@@ -37,9 +37,16 @@ test('a Connection reads as its name, host, key tag, last check and state, and n
   const [first, second] = await getModelConnections();
   assert.deepEqual(first, {
     connectionId: OPENROUTER, name: 'OpenRouter', host: 'openrouter.example.test', state: 'active', keyTag: 'a1b2c3',
+    keyTags: ['a1b2c3'],
     lastCheck: {at: new Date('2026-12-04T10:05:00Z'), outcome: 'failed', latencyMs: 80, errorClass: 'unauthorized'},
   });
-  assert.deepEqual([second?.host, second?.keyTag, second?.state, second?.lastCheck], [null, null, 'revoked', null]);
+  assert.deepEqual([second?.host, second?.keyTag, second?.keyTags, second?.state, second?.lastCheck], [null, null, [], 'revoked', null]);
+
+  answering(() => Response.json({connections: [
+    wireConnection(OPENROUTER, 'Exa', {host: null, key_tag: '5f1f93', key_tags: ['5f1f93', 'a1b2c3', 'd4e5f6']}),
+  ]}));
+  const [exa] = await getModelConnections();
+  assert.deepEqual(exa?.keyTags, ['5f1f93', 'a1b2c3', 'd4e5f6']);
 });
 
 test('a reply that carries a key, a header value or an envelope is refused, not dropped', async () => {
@@ -67,6 +74,16 @@ test('Connection commands send their keys and headers once, with the CSRF token,
   // A rotation that passed says no failure, and a reply in the old shape or with more than it should say is refused.
   answering(() => Response.json({connection: wireConnection(OPENROUTER, 'OpenRouter'), failures: []}));
   assert.deepEqual(await rotateModelConnection(OPENROUTER, {keys: ['new'], headers: {}}), {failures: []});
+
+  sent = answering(() => Response.json({connection: wireConnection(OPENROUTER, 'OpenRouter'), failures: []}));
+  assert.deepEqual(
+    await rotateModelConnection(OPENROUTER, {keySlots: [{keep: '5f1f93'}, {replace: 'sk-two-new'}], keepHeaders: true}),
+    {failures: []},
+  );
+  assert.deepEqual(JSON.parse(String(sent[0]?.init.body)), {
+    key_slots: [{keep: '5f1f93'}, {replace: 'sk-two-new'}],
+    keep_headers: true,
+  });
   for (const reply of [{warning: 'saved, not accepted'}, {failures: [{where: null, error_class: 'timeout', reason: 'x'}]}, {failures: [{where: 'embedding'}]}]) {
     answering(() => Response.json({connection: wireConnection(OPENROUTER, 'OpenRouter'), ...reply}));
     await assert.rejects(rotateModelConnection(OPENROUTER, {keys: ['new'], headers: {}}), ApiError);

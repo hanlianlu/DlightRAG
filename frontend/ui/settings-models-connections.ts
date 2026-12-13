@@ -13,7 +13,7 @@ import {html, nothing, type TemplateResult} from 'lit';
 import {repeat} from 'lit/directives/repeat.js';
 import {
   type BindingsHead, checkModelConnection, type ConnectionSecret, type ConnectionUse, createModelConnection, type ModelConnection,
-  renameModelConnection, retireModelConnection, revokeModelConnection, rotateModelConnection,
+  renameModelConnection, retireModelConnection, revokeModelConnection, type RotateSecretInput, rotateModelConnection, type RotationKeySlot,
 } from '../api/models.ts';
 import type {DlIconButton} from '../design-system/index.ts';
 import {getLocale} from '../i18n/locale.ts';
@@ -94,6 +94,13 @@ const KEY_CHARS = 4096;
 const HEADER_NAME_CHARS = 64;
 const HEADER_VALUE_CHARS = 1024;
 
+/** One key slot in the Add or Rotate form; existing keys carry their 6-hex tag so leaving the field
+ *  blank keeps that key without re-entering it. */
+interface KeyRow {
+  id: number;
+  existingTag: string | null;
+}
+
 /** A pair of header fields. A value with no name would be dropped without a word, so the name is required
  *  once the value holds something; the page knows that much of the value and no more. */
 interface HeaderRow {
@@ -109,12 +116,39 @@ const fieldText = (data: FormData, name: string): string => {
 const fieldTexts = (data: FormData, name: string): string[] => data.getAll(name).flatMap((value) => (typeof value === 'string' ? [value.trim()] : []));
 
 /** The keys and headers a form states; a blank field states nothing. */
-function secretOf(data: FormData): ConnectionSecret {
+function headersOf(data: FormData): Record<string, string> {
   const [names, values] = [fieldTexts(data, 'header-name'), fieldTexts(data, 'header-value')];
+  return Object.fromEntries(names.flatMap((name, index) => (name === '' ? [] : [[name, values[index] ?? '']] as const)));
+}
+
+function secretOf(data: FormData): ConnectionSecret {
   return {
     keys: fieldTexts(data, 'key').filter((key) => key !== ''),
-    headers: Object.fromEntries(names.flatMap((name, index) => (name === '' ? [] : [[name, values[index] ?? '']] as const))),
+    headers: headersOf(data),
   };
+}
+
+/** Build either a classic full replacement (when every slot supplies a new key) or a granular slot patch
+ *  (when at least one existing key is kept untouched by leaving its input blank). */
+function rotationSecretOf(data: FormData, rows: readonly KeyRow[], hasHeaderRows: boolean): RotateSecretInput {
+  const typed = fieldTexts(data, 'key');
+  const headers = headersOf(data);
+  const slots: RotationKeySlot[] = [];
+  for (const [index, row] of rows.entries()) {
+    const entered = typed[index] ?? '';
+    if (entered !== '') slots.push({replace: entered});
+    else if (row.existingTag !== null) slots.push({keep: row.existingTag});
+  }
+  const keepsExisting = slots.some((slot) => 'keep' in slot);
+  if (!keepsExisting) {
+    return {
+      keys: slots.flatMap((slot) => ('replace' in slot ? [slot.replace] : [])),
+      headers,
+    };
+  }
+  return hasHeaderRows
+    ? {keySlots: slots, headers, keepHeaders: false}
+    : {keySlots: slots, keepHeaders: true};
 }
 
 class DlSettingsModelsConnections extends LightElement {
@@ -130,7 +164,7 @@ class DlSettingsModelsConnections extends LightElement {
   declare action: Action | null;
   /** The key fields a secret form shows, and its pairs of header fields, by a number each: a row that is removed
    *  takes what was typed in it, and no other. */
-  declare keyRows: number[];
+  declare keyRows: KeyRow[];
   declare headerRows: HeaderRow[];
   /** What the test form calls: its kind, and the fields it states. */
   declare useKind: UseKind;
@@ -162,7 +196,15 @@ class DlSettingsModelsConnections extends LightElement {
     this.#returnTo = action === null ? '[data-add]' : `[data-connection="${action.id}"] [data-act="${action.kind}"]`;
     this.adding = action === null;
     this.action = action;
-    this.keyRows = [this.#rowCount++];
+    if (action?.kind === 'rotate') {
+      const target = this.connections.find((item) => item.connectionId === action.id);
+      const tags = target?.keyTags ?? [];
+      this.keyRows = tags.length > 0
+        ? tags.map((tag) => ({id: this.#rowCount++, existingTag: tag}))
+        : [{id: this.#rowCount++, existingTag: null}];
+    } else {
+      this.keyRows = [{id: this.#rowCount++, existingTag: null}];
+    }
     this.headerRows = [];
     this.useKind = 'chat';
     this.use = startOf('chat');
@@ -223,14 +265,23 @@ class DlSettingsModelsConnections extends LightElement {
   }
 
   /** A secret is typed once and kept by no one: password managers are told to leave the field alone. */
-  #sealed(name: string, id: string, label: string, max: number, required: boolean, onInput?: (event: Event) => void): TemplateResult {
+  #sealed(
+    name: string,
+    id: string,
+    label: string,
+    max: number,
+    required: boolean,
+    onInput?: (event: Event) => void,
+    placeholder?: string,
+  ): TemplateResult {
     return html`<input id=${id} class="dl-input ${styles.control}" type="password" name=${name} maxlength=${max} autocomplete="off"
-      data-1p-ignore data-lpignore="true" data-bwignore ?required=${required} aria-label=${label} @input=${onInput}>`;
+      data-1p-ignore data-lpignore="true" data-bwignore ?required=${required} aria-label=${label}
+      placeholder=${placeholder ?? nothing} @input=${onInput}>`;
   }
 
   /** A row is added, and the reader is where they type into it. */
   async #addRow(kind: 'key' | 'header'): Promise<void> {
-    if (kind === 'key') this.keyRows = [...this.keyRows, this.#rowCount++];
+    if (kind === 'key') this.keyRows = [...this.keyRows, {id: this.#rowCount++, existingTag: null}];
     else this.headerRows = [...this.headerRows, {id: this.#rowCount++, valued: false}];
     await this.updateComplete;
     [...this.querySelectorAll(`[data-row="${kind}"]`)].at(-1)?.querySelector('input')?.focus();
@@ -249,14 +300,44 @@ class DlSettingsModelsConnections extends LightElement {
     if (row.valued !== valued) this.headerRows = this.headerRows.map((each) => (each === row ? {...each, valued} : each));
   }
 
-  #secretFields(): TemplateResult {
+  #secretFields(mode: 'add' | 'rotate' = 'add'): TemplateResult {
+    const hasExisting = mode === 'rotate' && this.keyRows.some((row) => row.existingTag !== null);
     return html`
       <fieldset class="dl-field">
         <legend class="dl-field-label">${msg('Keys', {id: 'models.keys'})}</legend>
-        ${repeat(this.keyRows, (row) => row, (row, index) => html`<div class=${styles.secretRow} data-row="key">
-          ${this.#sealed('key', `models-key-${row}`, msg(str`Key ${index + 1}`, {id: 'models.keyN'}), KEY_CHARS, index === 0)}
+        ${repeat(this.keyRows, (row) => row.id, (row, index) => html`<div class=${styles.secretRow} data-row="key" data-existing-tag=${row.existingTag ?? nothing}>
+          ${mode === 'rotate'
+            ? html`<div class="dl-field">
+                <label class="dl-field-label ${styles.keyLabel}" for="models-key-${row.id}">
+                  <span>${msg(str`Key ${index + 1}`, {id: 'models.keyN'})}</span>
+                  ${row.existingTag !== null ? html`<span class="dl-tag">${row.existingTag}</span>` : nothing}
+                </label>
+                ${row.existingTag !== null
+                  ? this.#sealed(
+                      'key',
+                      `models-key-${row.id}`,
+                      msg(str`Key ${index + 1} (${row.existingTag})`, {id: 'models.keyNTag'}),
+                      KEY_CHARS,
+                      false,
+                      undefined,
+                      msg(str`Leave blank to keep ${row.existingTag}`, {id: 'models.keepKeyPlaceholder'}),
+                    )
+                  : this.#sealed(
+                      'key',
+                      `models-key-${row.id}`,
+                      msg(str`Key ${index + 1}`, {id: 'models.keyN'}),
+                      KEY_CHARS,
+                      true,
+                      undefined,
+                      msg('Enter new key', {id: 'models.newKeyPlaceholder'}),
+                    )}
+              </div>`
+            : this.#sealed('key', `models-key-${row.id}`, msg(str`Key ${index + 1}`, {id: 'models.keyN'}), KEY_CHARS, index === 0)}
           ${iconAction('remove', msg(str`Remove key ${index + 1}`, {id: 'models.removeKey'}), () => { void this.#removeRow('key', index); }, this.keyRows.length === 1)}
         </div>`)}
+        ${hasExisting
+          ? html`<p class="dl-note">${msg('Leave an existing key blank to keep it, enter a new value to replace it, or remove it.', {id: 'models.rotateKeysHint'})}</p>`
+          : nothing}
         <button type="button" class="dl-btn ${styles.lone}" data-add-row="key" @click=${() => { void this.#addRow('key'); }}>${msg('Add another key', {id: 'models.addKey'})}</button>
       </fieldset>
       <fieldset class="dl-field">
@@ -347,13 +428,14 @@ class DlSettingsModelsConnections extends LightElement {
 
   #rotateForm(connection: ModelConnection): TemplateResult {
     return html`<form class=${styles.form} data-form="rotate" @submit=${this.#submit(connection.connectionId, async (data, signal) => {
-      const {failures} = await rotateModelConnection(connection.connectionId, secretOf(data), signal);
+      const payload = rotationSecretOf(data, this.keyRows, this.headerRows.length > 0);
+      const {failures} = await rotateModelConnection(connection.connectionId, payload, signal);
       return failures.length === 0
         ? {toast: msg(str`Rotated the keys of ${connection.name}.`, {id: 'models.rotated'})}
         : {notice: {tone: 'problem', text: rotationFailureNote(failures)}};
     })}>
       <p class="dl-note">${msg('The new keys replace the old ones for every use of this Connection, including Runs already going.', {id: 'models.rotateHint'})}</p>
-      ${this.#secretFields()}
+      ${this.#secretFields('rotate')}
       ${this.#actions(msg('Rotate keys', {id: 'models.rotateKeys'}))}
     </form>`;
   }
@@ -408,11 +490,16 @@ class DlSettingsModelsConnections extends LightElement {
         @click=${(event: Event) => { if (event.currentTarget instanceof HTMLElement) action.run(event.currentTarget); }}>${action.label}</button>`;
     const open = (kind: Action['kind']) => (): void => { this.#open({id, kind}); };
     const endpoint = connection.host ?? msg('The provider\'s own endpoint', {id: 'models.ownEndpoint'});
+    const endpointSummary = connection.keyTags.length === 0
+      ? endpoint
+      : connection.keyTags.length === 1
+        ? msg(str`${endpoint} · Key ${connection.keyTags[0]}`, {id: 'models.endpointKey'})
+        : msg(str`${endpoint} · ${connection.keyTags.length} keys (${connection.keyTags.join(', ')})`, {id: 'models.endpointKeys'});
     return html`<article class=${shared.card} data-connection=${id}><div class=${styles.body}>
       <div class=${styles.head}>
         <h4 class=${styles.title} tabindex="-1" data-heading>${name}</h4><span class="dl-tag">${STATE_LABEL[state]()}</span>
       </div>
-      <p class="dl-note">${connection.keyTag === null ? endpoint : msg(str`${endpoint} · Key ${connection.keyTag}`, {id: 'models.endpointKey'})}</p>
+      <p class="dl-note">${endpointSummary}</p>
       <p class="dl-note">${this.#checkLine(connection)}</p>
       <p class="dl-note">${this.#usedBy(this.head?.uses[id] ?? [])}</p>
       ${state === 'revoked' ? nothing : html`<div class=${styles.actions}>

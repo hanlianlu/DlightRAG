@@ -10,14 +10,18 @@ tell its keys apart, and every change leaves an audit row and one log line.
 
 import asyncio
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Protocol
+
+from pydantic import SecretStr, ValidationError
 
 from dlightrag.application.errors import (
     ApplicationConflictError,
     ApplicationInputError,
     ApplicationNotFoundError,
+    ApplicationUnavailableError,
 )
 from dlightrag.application.model_connections.audit import AuditEntry
 from dlightrag.application.model_connections.bindings import BoundUse
@@ -36,8 +40,10 @@ from dlightrag.application.model_connections.models import (
 )
 from dlightrag.application.model_connections.secret import (
     ConnectionSecret,
+    KeySlot,
     SealedSecret,
     SecretSealer,
+    key_tag_of,
 )
 from dlightrag.application.model_connections.uses import ConnectionUse
 from dlightrag.engine.ai.settings import reject_url_credentials
@@ -166,10 +172,10 @@ class ModelConnections:
         await self._store.initialize(validate_only=validate_only)
 
     async def list_connections(self) -> tuple[ModelConnectionView, ...]:
-        return tuple(ModelConnectionView.of(item) for item in await self._store.connections())
+        return await self._views_of(await self._store.connections())
 
     async def read(self, connection_id: str) -> ModelConnectionView:
-        return ModelConnectionView.of(await self._require(connection_id))
+        return await self._view_of(await self._require(connection_id))
 
     async def endpoint_of(self, connection_id: str) -> str | None:
         """The endpoint a Connection was created with (``None``: the SDK's own). It is not a
@@ -208,7 +214,7 @@ class ModelConnections:
         )
         await self._store.create(stored, sealed, audit=audit)
         audit.record()
-        return ModelConnectionView.of(stored)
+        return ModelConnectionView.of(stored, key_tags=secret.key_tags)
 
     async def rename(self, connection_id: str, *, name: str, actor: str) -> ModelConnectionView:
         self._require_writable()
@@ -221,32 +227,42 @@ class ModelConnections:
         if renamed is None:
             raise ApplicationNotFoundError("Model Connection not found")
         audit.record()
-        return ModelConnectionView.of(renamed)
+        return await self._view_of(renamed)
 
     async def rotate(
         self,
         connection_id: str,
         *,
-        secret: ConnectionSecret,
+        secret: ConnectionSecret | None = None,
+        key_slots: Sequence[KeySlot] | None = None,
+        headers: Mapping[str, SecretStr] | None = None,
+        keep_headers: bool = False,
         use: ConnectionUse | None,
         actor: str,
     ) -> RotationResult:
-        """Replace the Connection's secret. The new secret is saved even when its check fails:
-        the old key may already be dead, so the failure is recorded and returned, place by place,
-        for the client to word. It is checked for ``use``, or without one for every wire the
-        published Model Bindings call the Connection over; with none of those there is nothing to
-        check, and it reads as unchecked."""
+        """Replace or partially rotate the Connection's secret. The new secret is saved even when
+        its check fails: the old key may already be dead, so the failure is recorded and returned,
+        place by place, for the client to word. It is checked for ``use``, or without one for every
+        wire the published Model Bindings call the Connection over; with none of those there is
+        nothing to check, and it reads as unchecked."""
         self._require_writable()
         stored = await self._require_active(connection_id)
+        resolved_secret = await self._resolve_rotation_secret(
+            stored,
+            secret=secret,
+            key_slots=key_slots,
+            headers=headers,
+            keep_headers=keep_headers,
+        )
         called = self._head_uses(stored.connection_id)
         uses = (use,) if use is not None else tuple(dict.fromkeys(bound.use for bound in called))
         if uses:
             await self._admit_endpoint(stored.base_url)
         for checked_use in uses:
-            self._checker.validate(checked_use, base_url=stored.base_url, secret=secret)
+            self._checker.validate(checked_use, base_url=stored.base_url, secret=resolved_secret)
         version, at = stored.secret_version + 1, self._clock()
         sealed = self._sealer.seal(
-            secret, connection_id=stored.connection_id, secret_version=version
+            resolved_secret, connection_id=stored.connection_id, secret_version=version
         )
         audit = AuditEntry(
             at=at,
@@ -259,7 +275,7 @@ class ModelConnections:
             stored.connection_id,
             expected_version=stored.secret_version,
             secret=sealed,
-            key_tag=secret.key_tag,
+            key_tag=resolved_secret.key_tag,
             actor=actor,
             at=at,
             audit=audit,
@@ -270,11 +286,18 @@ class ModelConnections:
             )
         audit.record()
         if not uses:
-            return RotationResult(ModelConnectionView.of(rotated))
+            return RotationResult(
+                ModelConnectionView.of(rotated, key_tags=resolved_secret.key_tags)
+            )
         try:
             async with asyncio.TaskGroup() as group:
                 checks = [
-                    (item, group.create_task(self._run_check(rotated, item, secret, actor=actor)))
+                    (
+                        item,
+                        group.create_task(
+                            self._run_check(rotated, item, resolved_secret, actor=actor)
+                        ),
+                    )
                     for item in uses
                 ]
         except ExceptionGroup as failed:
@@ -290,7 +313,10 @@ class ModelConnections:
         )
         # Concurrent checks each wrote the Connection's last check: what is stored is what shows.
         return RotationResult(
-            ModelConnectionView.of(await self._store.connection(rotated.connection_id) or rotated),
+            ModelConnectionView.of(
+                await self._store.connection(rotated.connection_id) or rotated,
+                key_tags=resolved_secret.key_tags,
+            ),
             failures,
         )
 
@@ -318,7 +344,7 @@ class ModelConnections:
             raise ApplicationConflictError(
                 "This Connection's key changed while it was being checked; check it again"
             )
-        return ModelConnectionView.of(checked)
+        return ModelConnectionView.of(checked, key_tags=secret.key_tags)
 
     async def retire(self, connection_id: str, *, actor: str) -> ModelConnectionView:
         """Retire a Connection no published Model Bindings call. Its secret stays; erasing it once
@@ -333,7 +359,7 @@ class ModelConnections:
         if retired is None:
             raise ApplicationConflictError("This Connection changed while it was being retired")
         audit.record()
-        return ModelConnectionView.of(retired)
+        return await self._view_of(retired)
 
     async def revoke(self, connection_id: str, *, actor: str) -> ModelConnectionView:
         """Erase the Connection's secret now.
@@ -392,6 +418,80 @@ class ModelConnections:
         if recorded is not None:
             audit.record()
         return recorded
+
+    async def _views_of(
+        self, items: Sequence[StoredModelConnection]
+    ) -> tuple[ModelConnectionView, ...]:
+        live_ids = [item.connection_id for item in items if item.key_tag is not None]
+        access = await self._store.access(live_ids) if live_ids else {}
+        return tuple(self._view_with_tags(item, access.get(item.connection_id)) for item in items)
+
+    async def _view_of(self, stored: StoredModelConnection) -> ModelConnectionView:
+        return (await self._views_of((stored,)))[0]
+
+    def _view_with_tags(
+        self, stored: StoredModelConnection, access: ConnectionAccess | None
+    ) -> ModelConnectionView:
+        if stored.key_tag is None or access is None or access.envelope is None:
+            return ModelConnectionView.of(stored)
+        try:
+            secret = self._sealer.open(
+                access.envelope,
+                connection_id=access.connection_id,
+                secret_version=access.secret_version,
+            )
+            return ModelConnectionView.of(stored, key_tags=secret.key_tags)
+        except ApplicationConflictError, ApplicationUnavailableError:
+            # A missing or rotated-out key ring must never block listing so an admin can rotate.
+            return ModelConnectionView.of(stored)
+
+    async def _resolve_rotation_secret(
+        self,
+        stored: StoredModelConnection,
+        *,
+        secret: ConnectionSecret | None,
+        key_slots: Sequence[KeySlot] | None,
+        headers: Mapping[str, SecretStr] | None,
+        keep_headers: bool,
+    ) -> ConnectionSecret:
+        if (secret is None) == (key_slots is None):
+            raise ApplicationInputError("rotate states either secret or key_slots, not both")
+        if secret is not None:
+            return secret
+        if key_slots is None:
+            raise ApplicationInputError("rotate states either secret or key_slots, not both")
+        sealed = await self._store.sealed(stored.connection_id)
+        if sealed is None or sealed.secret_version != stored.secret_version:
+            raise ApplicationConflictError(
+                "This Connection changed while its key was being rotated; try again"
+            )
+        current = self._sealer.open(
+            sealed.envelope,
+            connection_id=sealed.connection_id,
+            secret_version=sealed.secret_version,
+        )
+        by_tag: dict[str, deque[SecretStr]] = {}
+        for existing in current.keys:
+            by_tag.setdefault(key_tag_of(existing.get_secret_value()), deque()).append(existing)
+        merged_keys: list[SecretStr] = []
+        for slot in key_slots:
+            if slot.keep is not None:
+                bucket = by_tag.get(slot.keep)
+                if not bucket:
+                    raise ApplicationConflictError(
+                        f"Key {slot.keep} is no longer on this Connection; reload and try again"
+                    )
+                merged_keys.append(bucket.popleft())
+            elif slot.replace is not None:
+                merged_keys.append(slot.replace)
+        merged_headers: Mapping[str, SecretStr] = (
+            current.headers if keep_headers else (headers or {})
+        )
+        try:
+            return ConnectionSecret(keys=tuple(merged_keys), headers=merged_headers)
+        except ValidationError as exc:
+            first = exc.errors()[0]["msg"] if exc.errors() else "invalid connection secret"
+            raise ApplicationInputError(first) from None
 
     async def _admit_endpoint(self, base_url: str | None) -> None:
         """Refuse an endpoint the deployment's policy does not admit, names that lead to a

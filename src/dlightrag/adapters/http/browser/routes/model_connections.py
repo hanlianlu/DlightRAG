@@ -83,6 +83,9 @@ async def rotate_model_connection(
         await connections.rotate(
             str(connection_id),
             secret=payload.secret(),
+            key_slots=payload.key_slots,
+            headers=payload.headers,
+            keep_headers=payload.keep_headers,
             use=payload.use,
             actor=web_actor(request),
         )
