@@ -6,6 +6,8 @@
 
 import {expect} from '@esm-bundle/chai';
 import {sendMouse, setViewport} from '@web/test-runner-commands';
+import dialogStyles from '../styles/schedule-dialogs.module.css';
+import {seriousViolations} from '../testing/axe.ts';
 import {waitFor} from '../testing/dom.ts';
 import {
   choose,
@@ -21,7 +23,6 @@ import {
   wireFire,
   wireSchedule,
 } from '../testing/schedules.ts';
-import dialogStyles from '../styles/schedule-dialogs.module.css';
 
 const originalFetch = window.fetch;
 
@@ -294,4 +295,51 @@ it('fits the inline form on a phone: stays inside the screen, footer pinned with
   expect(submit.bottom).to.be.at.most(window.innerHeight + 0.5);
   expect(submit.right).to.be.at.most(window.innerWidth + 0.5);
   expect(cancel.right, 'Cancel and Create do not overlap').to.be.at.most(submit.left);
+});
+
+it('fits Clear done, Select mode checkboxes, and the bulk bar cleanly on desktop and phone with zero serious axe violations', async () => {
+  const active = wireSchedule('Weekly review');
+  const paused = wireSchedule('Filing watch', {state: 'paused', next_fire_at: null});
+  const done = wireSchedule('Launch', {state: 'completed', cron: null, at: '2026-12-01T07:00:00Z', next_fire_at: null});
+  const routes = {
+    [`GET /web/api/schedules/${active.schedule_id}/fires`]: () => Response.json({fires: [], next_cursor: null}),
+    [`GET /web/api/schedules/${paused.schedule_id}/fires`]: () => Response.json({fires: [], next_cursor: null}),
+    [`GET /web/api/schedules/${done.schedule_id}/fires`]: () => Response.json({fires: [], next_cursor: null}),
+  };
+
+  for (const viewport of [{width: 1400, height: 900}, {width: 360, height: 640}]) {
+    await setViewport(viewport);
+    serving(routes, [done, active, paused]);
+    const {sidebar} = await mountSidebar();
+    const dialog = await listOpen(sidebar);
+    await rowsShown(sidebar, 3);
+
+    // Header actions sit inside the list header without clipping or overlapping the Close button.
+    const listCol = dialog.querySelector<HTMLElement>('dl-schedule-list')!;
+    const clearBtn = dialog.querySelector<HTMLElement>('dl-schedule-list [data-clear-done]')!;
+    const selectBtn = dialog.querySelector<HTMLElement>('dl-schedule-list [data-select-toggle]')!;
+    expect(clearBtn.getBoundingClientRect().right).to.be.at.most(selectBtn.getBoundingClientRect().left + 0.5);
+    expect(selectBtn.getBoundingClientRect().right).to.be.at.most(listCol.getBoundingClientRect().right + 0.5);
+    if (viewport.width <= 720) {
+      const closeBtn = dialog.querySelector<HTMLElement>('[data-close]')!;
+      expect(selectBtn.getBoundingClientRect().right, 'Select clears the phone Close button')
+        .to.be.at.most(closeBtn.getBoundingClientRect().left + 0.5);
+    }
+
+    // Enter select mode and select all rows so Pause, Resume, and Delete all render inside .dl-bulk-bar.
+    selectBtn.click();
+    await waitFor(() => dialog.querySelector('dl-schedule-list [data-bulk-bar]') !== null);
+    dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-select-all]')!.click();
+    await waitFor(() => dialog.querySelector('dl-schedule-list [data-bulk-pause]') !== null);
+
+    const listBody = dialog.querySelector<HTMLElement>('dl-schedule-list [data-body]')!;
+    const footer = dialog.querySelector<HTMLElement>('[data-list-footer]')!;
+    expect(listBody.scrollWidth, `no horizontal overflow in list body at ${viewport.width}px`).to.be.at.most(listBody.clientWidth + 1);
+    expect(footer.scrollWidth, `no horizontal overflow in bulk bar at ${viewport.width}px`).to.be.at.most(footer.clientWidth + 1);
+    expect(footer.getBoundingClientRect().bottom).to.be.at.most(dialog.getBoundingClientRect().bottom + 0.5);
+
+    const violations = await seriousViolations(dialog);
+    expect(violations, `no serious axe violations in select mode at ${viewport.width}px`).to.deep.equal([]);
+    document.body.replaceChildren();
+  }
 });

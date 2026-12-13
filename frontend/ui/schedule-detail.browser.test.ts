@@ -307,3 +307,26 @@ it('auto-selects the next remaining Schedule when the active one is deleted or d
   await waitFor(() => dialog.querySelector('[data-pane-empty]') !== null);
   await waitFor(() => document.activeElement === sidebar.querySelector('dl-schedule-list [data-new]'));
 });
+
+it('selects the next item in displayed order after deleting when completed schedules preceded active ones on the wire', async () => {
+  const done = wireSchedule('Old launch', {state: 'completed', cron: null, at: '2026-12-01T07:00:00Z', next_fire_at: null});
+  serving({
+    ...firesWire(),
+    'GET /web/api/schedules/schedule-filing-watch/fires': () => Response.json({fires: [], next_cursor: null}),
+    'GET /web/api/schedules/schedule-old-launch/fires': () => Response.json({fires: [], next_cursor: null}),
+    'DELETE /web/api/schedules/schedule-weekly-review': () => new Response(null, {status: 204}),
+  }, [done, WEEKLY, PAUSED]);
+  const {sidebar} = await mountSidebar();
+  const dialog = await listOpen(sidebar);
+  await rowsShown(sidebar, 3);
+  await detailOpen(sidebar, 'schedule-weekly-review');
+
+  const confirm = sidebar.querySelector<HTMLDialogElement>('#schedule-delete-dialog')!;
+  action(dialog, 'delete')!.click();
+  await waitFor(() => confirm.open);
+  confirm.querySelector<HTMLButtonElement>('button[value=delete]')!.click();
+  await waitFor(() => !confirm.open);
+
+  await detailOpen(sidebar, 'schedule-filing-watch');
+  expect(dialog.querySelector('#schedule-pane-title')!.textContent).to.equal('Filing watch');
+});

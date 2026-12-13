@@ -1,7 +1,7 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 
 import {msg, str} from '@lit/localize';
-import {html, nothing, type TemplateResult} from 'lit';
+import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import {repeat} from 'lit/directives/repeat.js';
 import type {ConversationSummary} from '../api/conversations.ts';
 import {
@@ -29,6 +29,10 @@ export interface ConversationRetryDetail {
   kind: 'reload' | 'new';
 }
 
+export interface ConversationToggleSelectDetail extends ConversationIntentDetail {
+  selected: boolean;
+}
+
 const SKELETON_COUNT = 3;
 
 function actionsMenuId(conversationId: string): string {
@@ -40,12 +44,16 @@ export class DlConversationList extends LightElement {
   static properties = {
     handles: {attribute: false},
     busy: {attribute: false},
+    selectMode: {attribute: false},
+    selectedIds: {attribute: false},
     openMenuId: {state: true},
     renameId: {state: true},
   };
 
   declare handles: AppHandles;
   declare busy: boolean;
+  declare selectMode: boolean;
+  declare selectedIds: ReadonlySet<string>;
   declare openMenuId: string | null;
   declare renameId: string | null;
 
@@ -53,6 +61,8 @@ export class DlConversationList extends LightElement {
     super();
     this.handles = productionHandles();
     this.busy = false;
+    this.selectMode = false;
+    this.selectedIds = new Set();
     this.openMenuId = null;
     this.renameId = null;
     /** Store reads: conversations, listState, olderConversations, activeConversationId, and the
@@ -67,6 +77,13 @@ export class DlConversationList extends LightElement {
       if (this.#row(this.openMenuId)?.contains(event.target)) return;
       this.openMenuId = null;
     }, {signal: this.lifetime});
+  }
+
+  protected override willUpdate(changed: PropertyValues<this>): void {
+    if (changed.has('selectMode') && this.selectMode) {
+      this.openMenuId = null;
+      this.renameId = null;
+    }
   }
 
   get menuOpen(): boolean {
@@ -118,7 +135,7 @@ export class DlConversationList extends LightElement {
   }
 
   #selectFromPointer = (event: MouseEvent): void => {
-    if (this.busy) return;
+    if (this.busy || this.selectMode) return;
     if (event.detail >= 2) return;
     const conversationId = this.#rowIdFromEvent(event);
     if (!conversationId) return;
@@ -126,6 +143,7 @@ export class DlConversationList extends LightElement {
   };
 
   #renameFromPointer = (event: MouseEvent): void => {
+    if (this.selectMode) return;
     const conversationId = this.#rowIdFromEvent(event);
     if (conversationId) this.#startRename(conversationId);
   };
@@ -291,6 +309,45 @@ export class DlConversationList extends LightElement {
   #renderRow(conversation: ConversationSummary): TemplateResult {
     const conversationId = conversation.conversationId;
     const active = conversationId === this.handles.conversations.activeConversationId;
+    if (this.selectMode) {
+      return html`
+        <div
+          class="conversation-row conversation-row--selecting"
+          role="listitem"
+          data-conversation-id=${conversationId}
+          aria-current=${active ? 'page' : nothing}
+        >
+          <label class="conversation-select-label">
+            <input
+              type="checkbox"
+              class="dl-checkbox"
+              .checked=${this.selectedIds.has(conversationId)}
+              ?disabled=${this.busy}
+              @change=${(event: Event) => {
+                raise(this, 'dl-conversation-toggle-select', {
+                  conversationId,
+                  selected: (event.currentTarget as HTMLInputElement).checked,
+                });
+              }}
+            >
+            <span class="conversation-select-text">
+              <span class="conversation-select-title">
+                ${this.#renderScheduleMark(conversation)}${conversation.title || msg('New chat', {id: 'conversationList.newChat'})}
+              </span>
+              ${conversation.forkedFromTitle ? html`
+                <span
+                  class="conversation-lineage"
+                  title=${msg('Forked from another conversation', {id: 'conversationList.forkedFromTitle'})}
+                >
+                  ${msg(str`Forked from ${conversation.forkedFromTitle}`, {id: 'conversationList.forkedFrom'})}
+                </span>
+              ` : nothing}
+            </span>
+          </label>
+          ${this.#renderRunMarkers(conversationId)}
+        </div>
+      `;
+    }
     const renaming = this.renameId === conversationId;
     const expanded = this.openMenuId === conversationId;
     return html`
@@ -408,5 +465,6 @@ declare global {
     'dl-conversation-delete': CustomEvent<ConversationIntentDetail>;
     'dl-conversation-rename': CustomEvent<ConversationRenameDetail>;
     'dl-conversation-retry': CustomEvent<ConversationRetryDetail>;
+    'dl-conversation-toggle-select': CustomEvent<ConversationToggleSelectDetail>;
   }
 }

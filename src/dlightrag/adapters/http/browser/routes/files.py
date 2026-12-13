@@ -397,9 +397,8 @@ async def delete_files(
     request: Request,
     workspace: str = Depends(get_workspace),
 ):
-    """Accept an exact file deletion as a durable Corpus Mutation Run."""
-    file_path = request.query_params.get("file_path", "")
-    file_paths = [file_path] if file_path else []
+    """Accept exact file deletion(s) as a durable Corpus Mutation Run."""
+    file_paths = list(dict.fromkeys(p for p in request.query_params.getlist("file_path") if p))
     application = get_application(request)
     selected_workspace = _resolve_workspace(request.query_params.get("workspace"), workspace)
     await enforce_web_access(request, AccessAction.WORKSPACE_DELETE_FILES, selected_workspace)

@@ -404,7 +404,12 @@ export class DlNoticesDialog extends LightElement {
   protected override render(): TemplateResult {
     if (!this.shown) return html``;
     const store = this.handles.notices;
-    const hasUnreadOpen = store.notices('open').some((n) => !n.read);
+    const openNotices = store.notices('open');
+    const hasUnreadOpen = openNotices.length > 0 && (
+      openNotices.some((n) => !n.read)
+      || store.waitingCount > 0
+      || store.summary.info > 0
+    );
     const panelId = this.tab === 'open' ? 'notices-panel-open' : 'notices-panel-resolved';
     const tabId = this.tab === 'open' ? 'notices-tab-open' : 'notices-tab-resolved';
 

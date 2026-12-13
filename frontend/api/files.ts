@@ -113,18 +113,28 @@ export async function uploadFileBatch(
   return parseWire(response, corpusRunReceipt);
 }
 
-export async function deleteFileRequest(
+export async function deleteFilesRequest(
   workspace: string,
-  filePath: string,
+  filePaths: readonly string[],
   signal?: AbortSignal,
 ): Promise<WebCorpusRunReceipt> {
   const target = new URL('/web/api/files', window.location.origin);
   target.searchParams.set('workspace', workspace);
-  target.searchParams.set('file_path', filePath);
+  for (const filePath of filePaths) {
+    target.searchParams.append('file_path', filePath);
+  }
   const response = await fetch(target.pathname + target.search, {
     method: 'DELETE',
     headers: csrfHeaders(),
     signal,
   });
   return parseWire(response, corpusRunReceipt);
+}
+
+export async function deleteFileRequest(
+  workspace: string,
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<WebCorpusRunReceipt> {
+  return deleteFilesRequest(workspace, [filePath], signal);
 }

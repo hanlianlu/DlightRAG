@@ -980,3 +980,163 @@ it('parks an upload Run for operator repair and resumes that same Run', async ()
     window.setTimeout = originalSetTimeout;
   }
 });
+
+it('disables per-row delete buttons while a Corpus mutation Run is active', async () => {
+  window.fetch = async (input) => {
+    const url = new URL(String(input), window.location.origin);
+    if (url.pathname.endsWith('/files/upload')) {
+      return Response.json(corpusReceipt('run-busy', 'running'), {status: 202});
+    }
+    if (url.pathname === '/web/api/corpus-runs/run-busy') {
+      return Response.json(corpusReceipt('run-busy', 'running'));
+    }
+    if (url.pathname.endsWith('/files/failed')) {
+      return Response.json({workspace: 'default', failed: [], next_cursor: null});
+    }
+    return Response.json(snapshot([
+      {file_name: 'alpha.pdf', file_path: '/docs/alpha.pdf'},
+    ], null));
+  };
+  const panel = document.createElement('dl-inspector-files') as DlInspectorFiles;
+  panel.active = true;
+  document.body.appendChild(panel);
+  await waitFor(() => panel.loading === false);
+
+  const deleteButton = panel.querySelector<HTMLButtonElement>('[data-file-delete]')!;
+  expect(deleteButton.disabled).to.equal(false);
+
+  await panel.upload([new File(['hello'], 'beta.pdf', {type: 'application/pdf'})]);
+  await panel.updateComplete;
+
+  expect(panel.querySelector<HTMLButtonElement>('[data-file-delete]')?.disabled).to.equal(true);
+  panel.pause();
+});
+
+it('shows a case-insensitive filename filter when at least 8 files are loaded', async () => {
+  const eightFiles = Array.from({length: 8}, (_, index) => ({
+    file_name: index === 3 ? 'Quarterly_Report.pdf' : `doc-${index + 1}.txt`,
+    file_path: `/docs/file-${index + 1}`,
+  }));
+  window.fetch = async (input) => {
+    const url = new URL(String(input), window.location.origin);
+    if (url.pathname.endsWith('/files/failed')) {
+      return Response.json({workspace: 'default', failed: [], next_cursor: null});
+    }
+    return Response.json(snapshot(eightFiles, null));
+  };
+  const panel = document.createElement('dl-inspector-files') as DlInspectorFiles;
+  panel.active = true;
+  document.body.appendChild(panel);
+  await waitFor(() => panel.loading === false);
+
+  const filter = panel.querySelector<HTMLInputElement>('[data-file-filter]')!;
+  expect(filter).not.to.equal(null);
+  expect(panel.querySelectorAll('[data-file-item]')).to.have.length(8);
+
+  filter.value = 'quarterly';
+  filter.dispatchEvent(new Event('input', {bubbles: true}));
+  await panel.updateComplete;
+  expect([...panel.querySelectorAll('.file-name')].map((el) => el.textContent)).to.deep.equal([
+    'Quarterly_Report.pdf',
+  ]);
+  expect(panel.querySelector('[data-file-filter-empty]')).to.equal(null);
+
+  filter.value = 'does-not-exist';
+  filter.dispatchEvent(new Event('input', {bubbles: true}));
+  await panel.updateComplete;
+  expect(panel.querySelectorAll('[data-file-item]')).to.have.length(0);
+  expect(panel.querySelector('[data-file-filter-empty]')?.textContent?.trim()).to.equal(
+    'No matching files.',
+  );
+});
+
+it('supports multi-select bulk delete in one atomic Corpus Run and exits select mode', async () => {
+  const deleteUrls: string[] = [];
+  const toasts: string[] = [];
+  let deleted = false;
+  window.fetch = async (input, init) => {
+    const url = new URL(String(input), window.location.origin);
+    if (init?.method === 'DELETE') {
+      deleted = true;
+      deleteUrls.push(url.pathname + url.search);
+      return Response.json(corpusReceipt('run-bulk-del'), {status: 202});
+    }
+    if (url.pathname === '/web/api/corpus-runs/run-bulk-del') {
+      return Response.json(corpusReceipt('run-bulk-del', 'succeeded'));
+    }
+    if (url.pathname.endsWith('/files/failed')) {
+      return Response.json({workspace: 'default', failed: [], next_cursor: null});
+    }
+    return Response.json(snapshot(
+      deleted
+        ? [{file_name: 'c.pdf', file_path: '/docs/c.pdf'}]
+        : [
+          {file_name: 'a.pdf', file_path: '/docs/a.pdf'},
+          {file_name: 'b.pdf', file_path: '/docs/b.pdf'},
+          {file_name: 'c.pdf', file_path: '/docs/c.pdf'},
+        ],
+      null,
+    ));
+  };
+  const panel = document.createElement('dl-inspector-files') as DlInspectorFiles;
+  panel.addEventListener('dl-toast-request', (event) => { toasts.push(event.detail.message); });
+  panel.active = true;
+  document.body.appendChild(panel);
+  await waitFor(() => panel.loading === false);
+
+  // Filter is hidden for < 8 files, while Select is shown for > 1 files.
+  expect(panel.querySelector('[data-file-filter]')).to.equal(null);
+  const selectToggle = panel.querySelector<HTMLButtonElement>('[data-select-files]')!;
+  expect(selectToggle.textContent?.trim()).to.equal('Select');
+  selectToggle.click();
+  await panel.updateComplete;
+
+  expect(selectToggle.textContent?.trim()).to.equal('Cancel');
+  expect(panel.querySelector('[data-file-delete]')).to.equal(null);
+  const checkboxes = [...panel.querySelectorAll<HTMLInputElement>('input[type="checkbox"].dl-checkbox')];
+  expect(checkboxes).to.have.length(3);
+  for (const box of checkboxes) {
+    const label = box.closest('label');
+    expect(label).not.to.equal(null);
+    expect(label?.querySelector('button')).to.equal(null);
+  }
+  const bulkDelete = panel.querySelector<HTMLButtonElement>('[data-delete-selected-files]')!;
+  expect(bulkDelete.disabled).to.equal(true);
+  expect(panel.querySelector('[data-selected-file-count]')?.textContent?.trim()).to.equal('0 selected');
+
+  // Select all -> Deselect all -> pick first two.
+  const selectAll = panel.querySelector<HTMLButtonElement>('[data-select-all-files]')!;
+  selectAll.click();
+  await panel.updateComplete;
+  expect(selectAll.textContent?.trim()).to.equal('Deselect all');
+  expect(panel.querySelector('[data-selected-file-count]')?.textContent?.trim()).to.equal('3 selected');
+  selectAll.click();
+  await panel.updateComplete;
+  expect(panel.querySelector('[data-selected-file-count]')?.textContent?.trim()).to.equal('0 selected');
+
+  checkboxes[0]!.click();
+  checkboxes[1]!.click();
+  await panel.updateComplete;
+  expect(panel.querySelector('[data-selected-file-count]')?.textContent?.trim()).to.equal('2 selected');
+  expect(bulkDelete.disabled).to.equal(false);
+
+  bulkDelete.click();
+  await panel.updateComplete;
+  const dialog = panel.querySelector<HTMLDialogElement>('#delete-file-dialog')!;
+  expect(dialog.open).to.equal(true);
+  expect(panel.querySelector('#delete-file-title')?.textContent).to.equal('Delete 2 files?');
+  expect(panel.querySelector('#delete-file-message')?.textContent).to.contain(
+    '2 files will be permanently removed',
+  );
+
+  confirmDeleteDialog(panel, 'confirm');
+  await waitFor(() => panel.snapshot?.files.length === 1);
+  await panel.updateComplete;
+
+  expect(deleteUrls).to.deep.equal([
+    '/web/api/files?workspace=default&file_path=%2Fdocs%2Fa.pdf&file_path=%2Fdocs%2Fb.pdf',
+  ]);
+  expect(panel.querySelector('.dl-bulk-bar')).to.equal(null);
+  expect(panel.querySelector('[data-select-files]')).to.equal(null);
+  expect(toasts).to.include('Deletion of 2 files accepted.');
+});

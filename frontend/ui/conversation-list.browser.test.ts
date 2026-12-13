@@ -3,7 +3,7 @@
 
 import {expect} from '@esm-bundle/chai';
 import {defineDesignSystemElements} from '../design-system/index.ts';
-import {productionHandles} from '../stores/app-handles.ts';
+import {createAppHandles, productionHandles} from '../stores/app-handles.ts';
 import type {DlConversationList} from './conversation-list.ts';
 import './conversation-list.ts';
 
@@ -91,4 +91,52 @@ it('marks a conversation a Schedule wrote with a clock before its title, named f
   expect(marked.firstElementChild).to.equal(mark);
   expect(marked.textContent!.trim()).to.equal('Conversation scheduled');
   expect(list.querySelector('[data-conversation-id="typed"] .conversation-schedule-mark')).to.equal(null);
+});
+
+it('renders accessible checkbox labels without nested buttons in select mode', async () => {
+  const handles = createAppHandles();
+  handles.conversations.upsertSummary({
+    conversationId: 'c-1',
+    title: 'Alpha chat',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-02T00:00:00Z',
+    forkedFromConversationId: null,
+    forkedFromTitle: null,
+    schedule: null,
+  });
+  handles.conversations.upsertSummary({
+    conversationId: 'c-2',
+    title: 'Beta chat',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+    forkedFromConversationId: null,
+    forkedFromTitle: null,
+    schedule: null,
+  });
+  const list = document.createElement('dl-conversation-list') as DlConversationList;
+  list.handles = handles;
+  list.selectMode = true;
+  list.selectedIds = new Set(['c-1']);
+  document.body.appendChild(list);
+  await list.updateComplete;
+
+  expect(list.querySelector('.conversation-actions-button')).to.equal(null);
+  const checkboxes = [...list.querySelectorAll<HTMLInputElement>('input[type="checkbox"].dl-checkbox')];
+  expect(checkboxes).to.have.length(2);
+  expect(checkboxes[0]!.checked).to.equal(true);
+  expect(checkboxes[1]!.checked).to.equal(false);
+  for (const box of checkboxes) {
+    const label = box.closest('label');
+    expect(label).not.to.equal(null);
+    expect(label?.querySelector('button')).to.equal(null);
+  }
+
+  const toggled: Array<{conversationId: string; selected: boolean}> = [];
+  const selectedEvents: string[] = [];
+  list.addEventListener('dl-conversation-toggle-select', (event) => { toggled.push(event.detail); });
+  list.addEventListener('dl-conversation-select', (event) => { selectedEvents.push(event.detail.conversationId); });
+
+  checkboxes[1]!.click();
+  expect(toggled).to.deep.equal([{conversationId: 'c-2', selected: true}]);
+  expect(selectedEvents).to.deep.equal([]);
 });

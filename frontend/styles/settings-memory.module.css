@@ -35,6 +35,10 @@
     padding: var(--space-tight) var(--space-component);
   }
 
+  .filterBar {
+    padding: 0 var(--space-component) var(--space-tight);
+  }
+
   .listTitle {
     color: var(--color-text-primary);
     font-size: var(--font-size-detail);

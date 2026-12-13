@@ -124,6 +124,44 @@
     background: var(--color-selected-row);
 }
 
+:global(.conversation-row--selecting) {
+    grid-template-columns: minmax(0, 1fr) auto;
+}
+
+:global(.conversation-select-label) {
+    align-items: center;
+    color: var(--color-text-muted);
+    cursor: pointer;
+    display: flex;
+    font-size: var(--font-size-detail);
+    gap: var(--space-tight);
+    min-height: var(--size-button);
+    min-width: 0;
+    padding: var(--space-tight);
+}
+
+:global(.conversation-row[aria-current="page"] .conversation-select-label) {
+    color: var(--color-text-primary);
+    font-weight: 550;
+}
+
+:global(.conversation-select-label:has(input:disabled)) {
+    cursor: not-allowed;
+    opacity: 0.46;
+}
+
+:global(.conversation-select-text) {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+:global(.conversation-select-title) {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 :global(.conversation-select) {
     background: transparent;
     border: 0;
@@ -294,8 +332,21 @@
 }
 
 /* Recents and Settings stand on the content column, as the nav rows above do. */
-:global(#chat-sidebar > .dl-nav-group-label) {
+:global(.conversation-recents-header) {
+    align-items: baseline;
+    display: flex;
+    flex: 0 0 auto;
+    justify-content: space-between;
     margin-inline: var(--space-component);
+}
+
+:global(.conversation-select-toggle) {
+    padding-inline-end: var(--space-tight);
+}
+
+:global(.conversation-bulk-bar) {
+    flex: 0 0 auto;
+    padding: var(--space-tight) var(--space-component) 0;
 }
 
 :global(#settings-btn) {

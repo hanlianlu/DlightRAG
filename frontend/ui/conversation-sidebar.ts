@@ -1,6 +1,6 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 
-import {msg} from '@lit/localize';
+import {msg, str} from '@lit/localize';
 import {html, nothing, type TemplateResult} from 'lit';
 import {clearMemory} from '../api/memory.ts';
 import {icon, isImeKey} from '../design-system/index.ts';
@@ -18,6 +18,7 @@ import type {
   ConversationIntentDetail,
   ConversationRenameDetail,
   ConversationRetryDetail,
+  ConversationToggleSelectDetail,
   DlConversationList,
 } from './conversation-list.ts';
 import type {DlNoticesDialog} from './notices-dialog.ts';
@@ -52,6 +53,9 @@ export class DlConversationSidebar extends LightElement {
     desktopCollapsed: {state: true},
     pendingLifecycleAction: {state: true},
     shellInert: {state: true},
+    selectMode: {state: true},
+    selectedConversationIds: {state: true},
+    bulkDeleteConfirm: {state: true},
   };
 
   declare handles: AppHandles;
@@ -62,6 +66,9 @@ export class DlConversationSidebar extends LightElement {
   declare desktopCollapsed: boolean;
   declare pendingLifecycleAction: boolean;
   declare shellInert: boolean;
+  declare selectMode: boolean;
+  declare selectedConversationIds: ReadonlySet<string>;
+  declare bulkDeleteConfirm: {count: number; discardsDraft: boolean} | null;
 
   #drawerReturnFocus: HTMLElement | null = null;
   readonly #desktop = new MediaController(this, DESKTOP_SHELL_MEDIA, () => { this.#breakpointCrossed(); });
@@ -76,7 +83,10 @@ export class DlConversationSidebar extends LightElement {
     this.desktopCollapsed = this.#collapsedPreference();
     this.pendingLifecycleAction = false;
     this.shellInert = false;
-    /** Store reads: activeConversationId, fallbackConversationId, mutationPending. */
+    this.selectMode = false;
+    this.selectedConversationIds = new Set();
+    this.bulkDeleteConfirm = null;
+    /** Store reads: conversations, activeConversationId, fallbackConversationId, mutationPending. */
     new StoreController(this, () => [this.handles.conversations]);
   }
 
@@ -382,6 +392,125 @@ export class DlConversationSidebar extends LightElement {
   }
 
 
+  #enterSelectMode = (): void => {
+    if (this.#busy || this.handles.conversations.conversations.length <= 1) return;
+    this.#list()?.closeMenu();
+    this.selectMode = true;
+    this.selectedConversationIds = new Set();
+  };
+
+  #exitSelectMode = (): void => {
+    this.selectMode = false;
+    this.selectedConversationIds = new Set();
+  };
+
+  #toggleSelectConversation = (event: CustomEvent<ConversationToggleSelectDetail>): void => {
+    event.stopPropagation();
+    const {conversationId, selected} = event.detail;
+    const next = new Set(this.selectedConversationIds);
+    if (selected) next.add(conversationId);
+    else next.delete(conversationId);
+    this.selectedConversationIds = next;
+  };
+
+  #toggleSelectAll = (): void => {
+    const conversations = this.handles.conversations.conversations;
+    const availableIds = conversations.map((conversation) => conversation.conversationId);
+    const allSelected = availableIds.length > 0
+      && availableIds.every((id) => this.selectedConversationIds.has(id));
+    this.selectedConversationIds = allSelected ? new Set() : new Set(availableIds);
+  };
+
+  #requestBulkDelete = async (): Promise<void> => {
+    if (this.#busy || this.#lifecycleBlocked()) return;
+    const conversations = this.handles.conversations.conversations;
+    const ids = conversations
+      .map((conversation) => conversation.conversationId)
+      .filter((conversationId) => this.selectedConversationIds.has(conversationId));
+    if (ids.length === 0) return;
+
+    const activeId = this.handles.conversations.activeConversationId;
+    const includesActive = activeId !== null && ids.includes(activeId);
+    const discardsDraft = includesActive && this.#hasUnsavedDraft();
+    this.bulkDeleteConfirm = {count: ids.length, discardsDraft};
+    await this.updateComplete;
+    const dialog = this.#dialog('delete-selected-conversations-dialog');
+    const answer = dialog
+      ? await modalResult(
+        this,
+        dialog,
+        () => {
+          this.querySelector<HTMLElement>('[data-delete-selected-conversations]')?.focus();
+        },
+        this.lifetime,
+      )
+      : '';
+    this.bulkDeleteConfirm = null;
+    if (answer !== 'delete') return;
+    if (this.#lifecycleBlocked()) return;
+
+    const signal = this.lifetime;
+    if (signal.aborted) return;
+
+    let deletedCount = 0;
+    let failedCount = 0;
+    let activeDeleted = false;
+    this.#holdNavigation(true);
+    try {
+      const currentActiveId = this.handles.conversations.activeConversationId;
+      if (currentActiveId !== null && ids.includes(currentActiveId)) {
+        this.routes?.beforeDeleting();
+      }
+      for (const id of ids) {
+        if (signal.aborted) return;
+        const result = await this.handles.conversations.delete(id, signal);
+        if (signal.aborted) return;
+        if (result === 'error') {
+          failedCount += 1;
+        } else {
+          deletedCount += 1;
+          if (id === currentActiveId) activeDeleted = true;
+        }
+      }
+      if (activeDeleted) {
+        this.routes?.afterDeleting();
+        const fallback = this.handles.conversations.fallbackConversationId;
+        await webRouter.navigate(
+          fallback ? conversationRoute(fallback) : newChatRoute(),
+          {replace: true, bypassGuard: true},
+        );
+      }
+      if (signal.aborted) return;
+      this.#exitSelectMode();
+      if (failedCount === 0) {
+        requestToast(this, {
+          message: deletedCount === 1
+            ? msg('Deleted 1 conversation.', {id: 'conversationSidebar.deletedOne'})
+            : msg(str`Deleted ${deletedCount} conversations.`, {id: 'conversationSidebar.deletedMany'}),
+        });
+      } else if (deletedCount > 0) {
+        requestToast(this, {
+          tone: 'error',
+          message: msg(str`Deleted ${deletedCount} conversations; ${failedCount} could not be deleted.`, {
+            id: 'conversationSidebar.deletedPartial',
+          }),
+        });
+      } else {
+        requestToast(this, {
+          tone: 'error',
+          message: msg('Could not delete the selected conversations.', {
+            id: 'conversationSidebar.deleteSelectedFailed',
+          }),
+        });
+      }
+    } finally {
+      this.#holdNavigation(false);
+    }
+    if (signal.aborted) return;
+    await this.updateComplete;
+    await this.#focusSurvivingConversation();
+  };
+
   /**
    * Puts the sidebar away: where it is drawn beside the chat it collapses to its rail, and where it
    * covers the chat it closes. What its own control does, and what a drag that takes its width away
@@ -409,8 +538,14 @@ export class DlConversationSidebar extends LightElement {
 
   #documentKeydown = (event: KeyboardEvent): void => {
     // An Escape that cancels an IME composition belongs to the composition, not to the drawer.
-    if (isImeKey(event) || event.key !== 'Escape' || this.#desktop.matches || !this.drawerOpen) return;
+    if (isImeKey(event) || event.key !== 'Escape') return;
     if (document.querySelector('dialog[open]') || this.#list()?.menuOpen) return;
+    if (this.selectMode && this.#expanded) {
+      event.preventDefault();
+      this.#exitSelectMode();
+      return;
+    }
+    if (this.#desktop.matches || !this.drawerOpen) return;
     event.preventDefault();
     void this.close(true);
   };
@@ -487,6 +622,15 @@ export class DlConversationSidebar extends LightElement {
   protected override render(): TemplateResult {
     const expanded = this.#expanded;
     const modal = this.enabled && !this.#desktop.matches && this.drawerOpen;
+    const conversations = this.handles.conversations.conversations;
+    const canSelect = conversations.length > 1;
+    const selecting = this.selectMode && (canSelect || this.pendingLifecycleAction);
+    const availableIds = new Set(conversations.map((conversation) => conversation.conversationId));
+    const selectedIds = new Set(
+      [...this.selectedConversationIds].filter((conversationId) => availableIds.has(conversationId)),
+    );
+    const selectedCount = selectedIds.size;
+    const allSelected = conversations.length > 0 && selectedCount === conversations.length;
     return html`
       <nav
         id="chat-sidebar"
@@ -534,14 +678,58 @@ export class DlConversationSidebar extends LightElement {
           .enabled=${this.enabled}
           @dl-schedule-intent=${this.#scheduleIntent}
         ></dl-schedule-section>
-        <p class="dl-nav-group-label">${msg('Recents', {id: 'conversationSidebar.recents'})}</p>
+        <div class="conversation-recents-header">
+          <p class="dl-nav-group-label">${msg('Recents', {id: 'conversationSidebar.recents'})}</p>
+          ${!selecting && canSelect ? html`
+            <button
+              type="button"
+              class="dl-text-action conversation-select-toggle"
+              data-select-conversations
+              ?disabled=${this.#busy}
+              @click=${this.#enterSelectMode}
+            >${msg('Select', {id: 'conversationSidebar.select'})}</button>
+          ` : nothing}
+        </div>
+        ${selecting ? html`
+          <div class="dl-bulk-bar conversation-bulk-bar">
+            <button
+              type="button"
+              class="dl-text-action"
+              data-select-all-conversations
+              ?disabled=${this.#busy || conversations.length === 0}
+              @click=${this.#toggleSelectAll}
+            >${allSelected
+              ? msg('Deselect all', {id: 'conversationSidebar.deselectAll'})
+              : msg('Select all', {id: 'conversationSidebar.selectAll'})}</button>
+            <span class="dl-bulk-count" data-selected-conversation-count>
+              ${msg(str`${selectedCount} selected`, {id: 'conversationSidebar.nSelected'})}
+            </span>
+            <button
+              type="button"
+              class="dl-btn dl-btn-danger-text"
+              data-delete-selected-conversations
+              ?disabled=${this.#busy || selectedCount === 0}
+              @click=${() => { void this.#requestBulkDelete(); }}
+            >${msg('Delete', {id: 'conversationSidebar.delete'})}</button>
+            <button
+              type="button"
+              class="dl-text-action"
+              data-cancel-select-conversations
+              ?disabled=${this.#busy}
+              @click=${this.#exitSelectMode}
+            >${msg('Cancel', {id: 'conversationSidebar.cancel'})}</button>
+          </div>
+        ` : nothing}
         <dl-conversation-list
           .handles=${this.handles}
           .busy=${this.#busy}
+          .selectMode=${selecting}
+          .selectedIds=${selectedIds}
           @dl-conversation-select=${this.#selectConversation}
           @dl-conversation-delete=${this.#deleteConversation}
           @dl-conversation-rename=${this.#renameConversation}
           @dl-conversation-retry=${this.#retryConversation}
+          @dl-conversation-toggle-select=${this.#toggleSelectConversation}
         ></dl-conversation-list>
         <button id="settings-btn" class="dl-nav-item" type="button"
                 aria-label=${msg('Settings', {id: 'conversationSidebar.settings'})}
@@ -584,6 +772,39 @@ export class DlConversationSidebar extends LightElement {
             })}
           </p>
           <p id="delete-conversation-draft-warning" hidden>
+            ${msg('Your unsent draft and attachments will also be discarded.', {
+              id: 'conversationSidebar.deleteConversationDraftWarning',
+            })}
+          </p>
+          <div class="dl-dialog-actions">
+            <button type="submit" value="cancel">${msg('Cancel', {id: 'conversationSidebar.cancel'})}</button>
+            <button type="submit" value="delete" class="dl-dialog-danger">${msg('Delete', {id: 'conversationSidebar.delete'})}</button>
+          </div>
+        </form>
+      </dialog>
+      <dialog id="delete-selected-conversations-dialog" class="confirm-dialog"
+              aria-labelledby="delete-selected-conversations-title"
+              aria-describedby=${this.bulkDeleteConfirm?.discardsDraft
+                ? 'delete-selected-conversations-message delete-selected-conversations-draft-warning'
+                : 'delete-selected-conversations-message'}>
+        <form method="dialog">
+          <h2 id="delete-selected-conversations-title">
+            ${(this.bulkDeleteConfirm?.count ?? 0) === 1
+              ? msg('Delete 1 conversation?', {id: 'conversationSidebar.deleteSelectedOneTitle'})
+              : msg(str`Delete ${this.bulkDeleteConfirm?.count ?? 0} conversations?`, {
+                id: 'conversationSidebar.deleteSelectedTitle',
+              })}
+          </h2>
+          <p id="delete-selected-conversations-message">
+            ${(this.bulkDeleteConfirm?.count ?? 0) === 1
+              ? msg('This conversation and its history will be permanently deleted.', {
+                id: 'conversationSidebar.deleteConversationBody',
+              })
+              : msg(str`These ${this.bulkDeleteConfirm?.count ?? 0} conversations and their history will be permanently deleted.`, {
+                id: 'conversationSidebar.deleteSelectedBody',
+              })}
+          </p>
+          <p id="delete-selected-conversations-draft-warning" ?hidden=${!this.bulkDeleteConfirm?.discardsDraft}>
             ${msg('Your unsent draft and attachments will also be discarded.', {
               id: 'conversationSidebar.deleteConversationDraftWarning',
             })}

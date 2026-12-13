@@ -151,7 +151,10 @@ const GROUPS: readonly {group: Group; label: () => string}[] = [
 ];
 
 /** A short status for a desktop row, and the full line a phone's list shows under the name. */
-function statusOf(summary: SettingsSummary | undefined): {short: string; detail: string} {
+function statusOf(
+  summary: SettingsSummary | undefined,
+  hasOlderConversations = false,
+): {short: string; detail: string} {
   const none = {short: '', detail: ''};
   if (!summary) return none;
   switch (summary.section) {
@@ -185,12 +188,19 @@ function statusOf(summary: SettingsSummary | undefined): {short: string; detail:
           detail: msg(str`${summary.enabled} of ${summary.total} on`, {id: 'settings.status.skills'}),
         };
     case 'conversations':
-      return {
-        short: String(summary.count),
-        detail: summary.count === 1
-          ? msg('1 conversation · kept 365 days', {id: 'settings.status.conversationsOne'})
-          : msg(str`${summary.count} conversations · kept 365 days`, {id: 'settings.status.conversations'}),
-      };
+      return hasOlderConversations
+        ? {
+          short: `${summary.count}+`,
+          detail: msg(str`${summary.count}+ conversations · kept 365 days`, {
+            id: 'settings.status.conversationsMore',
+          }),
+        }
+        : {
+          short: String(summary.count),
+          detail: summary.count === 1
+            ? msg('1 conversation · kept 365 days', {id: 'settings.status.conversationsOne'})
+            : msg(str`${summary.count} conversations · kept 365 days`, {id: 'settings.status.conversations'}),
+        };
     case 'privacy':
       return {
         short: '',
@@ -391,7 +401,10 @@ export class DlSettingsDialog extends LightElement {
 
   /** One row of the navigation: beside a pointer it shows its short status, on a phone's list its full line. */
   #navItem(item: SectionDefinition, phone: boolean): TemplateResult {
-    const status = statusOf(this.summaries[item.section]);
+    const status = statusOf(
+      this.summaries[item.section],
+      this.handles.conversations.olderConversations.hasOlder,
+    );
     const label = `settings-nav-${item.section}-label`;
     const detail = `settings-nav-${item.section}-detail`;
     // Only a dialog that is showing has a current page, and a phone's list shows no page at all.

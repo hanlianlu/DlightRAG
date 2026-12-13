@@ -2,6 +2,7 @@
 
 import {expect} from '@esm-bundle/chai';
 import {sendKeys} from '@web/test-runner-commands';
+import {createAppHandles} from '../stores/app-handles.ts';
 import {buttonNamed, waitFor} from '../testing/dom.ts';
 import {
   memorySettings,
@@ -302,6 +303,17 @@ it('starts a session of its own when it opens before the last close has been rep
 it('deletes every conversation through the sidebar\'s command, and closes only once it ran', async () => {
   window.fetch = populated().fetch;
   const {settings} = mountSettings();
+  const handles = createAppHandles();
+  handles.conversations.upsertSummary({
+    conversationId: 'c-1',
+    title: 'Saved chat',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+    forkedFromConversationId: null,
+    forkedFromTitle: null,
+    schedule: null,
+  });
+  settings.handles = handles;
   const asked: Array<HTMLElement | null | undefined> = [];
   let outcome = false;
   settings.deleteAllConversations = async (returnFocus) => {
@@ -321,6 +333,49 @@ it('deletes every conversation through the sidebar\'s command, and closes only o
   button.click();
   await waitFor(settingsClosed);
   expect(asked).to.have.length(2);
+});
+
+it('disables Delete all conversations when empty and appends + when older pages exist', async () => {
+  const api = populated();
+  const handles = createAppHandles();
+  window.fetch = async (input, init) => {
+    const url = new URL(String(input), window.location.origin);
+    if (url.pathname === '/web/api/conversations') {
+      return Response.json({
+        items: [
+          {conversation_id: 'c-1', title: 'One', created_at: '2026-01-02T00:00:00Z', updated_at: '2026-01-02T00:00:00Z'},
+          {conversation_id: 'c-2', title: 'Two', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z'},
+        ],
+        next_cursor: url.searchParams.has('cursor') ? null : 'page-2',
+      });
+    }
+    return api.fetch(input, init);
+  };
+  const {settings} = mountSettings();
+  settings.handles = handles;
+  await openSettings(settings, 'conversations');
+
+  const button = buttonNamed<HTMLButtonElement>(settings, 'Delete all conversations')!;
+  expect(button.disabled, 'cannot click Delete all when empty').to.equal(true);
+
+  await handles.conversations.loadList();
+  await waitFor(() => row(settings, 'conversations').querySelector('.dl-nav-item-status')?.textContent?.trim() === '2+');
+  await settings.updateComplete;
+  expect(button.disabled).to.equal(false);
+  expect(pageElement(settings, 'dl-settings-conversations').textContent).to.contain('2+ conversations');
+  const navRow = row(settings, 'conversations');
+  expect(document.getElementById(navRow.getAttribute('aria-describedby')!)?.textContent?.trim()).to.equal(
+    '2+ conversations · kept 365 days',
+  );
+
+  await handles.conversations.loadOlder();
+  await waitFor(() => row(settings, 'conversations').querySelector('.dl-nav-item-status')?.textContent?.trim() === '2');
+  await settings.updateComplete;
+  expect(pageElement(settings, 'dl-settings-conversations').textContent).to.contain('2 conversations');
+  expect(pageElement(settings, 'dl-settings-conversations').textContent).not.to.contain('2+');
+  expect(document.getElementById(navRow.getAttribute('aria-describedby')!)?.textContent?.trim()).to.equal(
+    '2 conversations · kept 365 days',
+  );
 });
 
 it('shows a page\'s notice in its own region while open, and hands it to the shell while closed', async () => {

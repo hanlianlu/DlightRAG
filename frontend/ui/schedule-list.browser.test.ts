@@ -5,10 +5,12 @@ import {sendKeys, sendMouse} from '@web/test-runner-commands';
 import {createAppHandles} from '../stores/app-handles.ts';
 import {buttonNamed, waitFor} from '../testing/dom.ts';
 import {
+  asked,
   detailOpen,
   formOpen,
   listOpen,
   mountSidebar,
+  noticeOf,
   rowButton,
   rowsShown,
   scheduleList,
@@ -348,4 +350,224 @@ it('closes the whole Scheduled workspace on one Close click or Escape in Detail,
   await formOpen(sidebar);
   dialog.querySelector<HTMLElement>('[data-close]')!.click();
   await waitFor(() => !dialog.open && document.activeElement === sidebar.querySelector('#scheduled-btn'));
+});
+
+it('orders non-completed schedules ahead of completed ones while preserving relative server order and auto-selecting the first displayed row', async () => {
+  const doneFirst = wireSchedule('Old release', {state: 'completed', cron: null, at: '2026-11-01T07:00:00Z', next_fire_at: null});
+  const doneSecond = wireSchedule('Launch', {state: 'completed', cron: null, at: '2026-12-01T07:00:00Z', next_fire_at: null});
+  serving({
+    ...emptyFires,
+    'GET /web/api/schedules/schedule-old-release/fires': () => Response.json({fires: [], next_cursor: null}),
+  }, [doneFirst, PAUSED, doneSecond, WEEKLY]);
+  const {sidebar, handles} = await mountSidebar();
+  const dialog = await listOpen(sidebar);
+  const rows = await rowsShown(sidebar, 4);
+
+  expect(rows.map((item) => item.dataset.scheduleId)).to.deep.equal([
+    'schedule-filing-watch',
+    'schedule-weekly-review',
+    'schedule-old-release',
+    'schedule-launch',
+  ]);
+  await detailOpen(sidebar, 'schedule-filing-watch');
+  expect(dialog.querySelector('#schedule-pane-title')!.textContent).to.equal('Filing watch');
+
+  // Dropping the selected row advances to the next item in displayed order (Weekly review, then Old release).
+  handles.schedules.drop('schedule-filing-watch');
+  await detailOpen(sidebar, 'schedule-weekly-review');
+  handles.schedules.drop('schedule-weekly-review');
+  await detailOpen(sidebar, 'schedule-old-release');
+});
+
+it('offers Clear done when completed schedules exist, confirms with count, deletes them, and reports one toast (including partial failures)', async () => {
+  const doneOne = wireSchedule('Old release', {state: 'completed', cron: null, at: '2026-11-01T07:00:00Z', next_fire_at: null});
+  const doneTwo = wireSchedule('Launch', {state: 'completed', cron: null, at: '2026-12-01T07:00:00Z', next_fire_at: null});
+  const api = serving({
+    ...emptyFires,
+    'GET /web/api/schedules/schedule-old-release/fires': () => Response.json({fires: [], next_cursor: null}),
+    'DELETE /web/api/schedules/schedule-old-release': () => new Response(null, {status: 204}),
+    'DELETE /web/api/schedules/schedule-launch': () => new Response(null, {status: 204}),
+  }, [WEEKLY, doneOne, doneTwo]);
+  const {sidebar, shell} = await mountSidebar();
+  const dialog = await listOpen(sidebar);
+  await rowsShown(sidebar, 3);
+
+  const clearBtn = dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-clear-done]')!;
+  expect(clearBtn.classList.contains('dl-text-action')).to.equal(true);
+  expect(text(clearBtn)).to.equal('Clear done');
+
+  // Cancel leaves completed schedules intact.
+  const confirm = dialog.querySelector<HTMLDialogElement>('#schedule-delete-dialog')!;
+  clearBtn.click();
+  await waitFor(() => confirm.open);
+  expect(text(confirm.querySelector('#schedule-delete-title'))).to.equal('Clear 2 completed schedules?');
+  expect(text(confirm.querySelector('p'))).to.equal('This deletes their schedule records and run logs. The conversations their runs wrote stay.');
+  confirm.querySelector<HTMLButtonElement>('button[value=cancel]')!.click();
+  await waitFor(() => !confirm.open);
+  expect(dialog.querySelectorAll('dl-schedule-list [data-schedule-id]')).to.have.length(3);
+
+  // Confirm clears all completed schedules and hides Clear done.
+  clearBtn.click();
+  await waitFor(() => confirm.open);
+  confirm.querySelector<HTMLButtonElement>('button[value=delete]')!.click();
+  await waitFor(() => !confirm.open);
+  await rowsShown(sidebar, 1);
+  expect(asked(api, 'DELETE', '/web/api/schedules/schedule-old-release')).to.have.length(1);
+  expect(asked(api, 'DELETE', '/web/api/schedules/schedule-launch')).to.have.length(1);
+  expect(dialog.querySelector('dl-schedule-list [data-clear-done]')).to.equal(null);
+  await waitFor(() => noticeOf(shell) === 'Cleared 2 completed schedules.');
+  document.body.replaceChildren();
+
+  // Partial failure reports cleared and failed counts as an error toast.
+  serving({
+    ...emptyFires,
+    'GET /web/api/schedules/schedule-old-release/fires': () => Response.json({fires: [], next_cursor: null}),
+    'DELETE /web/api/schedules/schedule-old-release': () => new Response(null, {status: 204}),
+    'DELETE /web/api/schedules/schedule-launch': () => new Response('boom', {status: 500}),
+  }, [WEEKLY, doneOne, doneTwo]);
+  const partial = await mountSidebar();
+  const partialDialog = await listOpen(partial.sidebar);
+  await rowsShown(partial.sidebar, 3);
+  partialDialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-clear-done]')!.click();
+  const partialConfirm = partialDialog.querySelector<HTMLDialogElement>('#schedule-delete-dialog')!;
+  await waitFor(() => partialConfirm.open);
+  partialConfirm.querySelector<HTMLButtonElement>('button[value=delete]')!.click();
+  await waitFor(() => !partialConfirm.open);
+  await rowsShown(partial.sidebar, 2);
+  await waitFor(() => noticeOf(partial.shell, 'error') === 'Cleared 1 completed; 1 failed.');
+});
+
+it('supports Select mode with label+checkbox rows, Select all/Deselect all, pruning, bulk Pause/Resume/Delete, and reset on close', async () => {
+  const secondActive = wireSchedule('Daily digest', {cron: '0 9 * * *'});
+  const secondPaused = wireSchedule('Nightly check', {state: 'paused', next_fire_at: null, cron: '0 22 * * *'});
+  let current = [WEEKLY, secondActive, PAUSED, secondPaused, DONE];
+  let failSecondActivePause = false;
+  const api = serving({
+    ...emptyFires,
+    'GET /web/api/schedules': () => scheduleList(current),
+    'GET /web/api/schedules/schedule-daily-digest/fires': () => Response.json({fires: [], next_cursor: null}),
+    'GET /web/api/schedules/schedule-nightly-check/fires': () => Response.json({fires: [], next_cursor: null}),
+    'POST /web/api/schedules/schedule-weekly-review/pause': () => Response.json({...WEEKLY, state: 'paused', next_fire_at: null}),
+    'POST /web/api/schedules/schedule-daily-digest/pause': () => (
+      failSecondActivePause
+        ? new Response('server error', {status: 500})
+        : Response.json({...secondActive, state: 'paused', next_fire_at: null})
+    ),
+    'POST /web/api/schedules/schedule-filing-watch/resume': () => Response.json({...PAUSED, state: 'active'}),
+    'POST /web/api/schedules/schedule-nightly-check/resume': () => Response.json({...secondPaused, state: 'active'}),
+    'DELETE /web/api/schedules/schedule-weekly-review': () => {
+      current = current.filter((item) => item.schedule_id !== 'schedule-weekly-review');
+      return new Response(null, {status: 204});
+    },
+    'DELETE /web/api/schedules/schedule-launch': () => {
+      current = current.filter((item) => item.schedule_id !== 'schedule-launch');
+      return new Response(null, {status: 204});
+    },
+  });
+  const {sidebar, shell, handles} = await mountSidebar();
+  const dialog = await listOpen(sidebar);
+  await rowsShown(sidebar, 5);
+
+  const selectToggle = dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-select-toggle]')!;
+  expect(selectToggle.classList.contains('dl-text-action')).to.equal(true);
+  expect(text(selectToggle)).to.equal('Select');
+  selectToggle.click();
+
+  // Header swaps to Select all + Cancel, Clear done is hidden, footer swaps to .dl-bulk-bar, rows become labels with checkboxes.
+  await waitFor(() => dialog.querySelector('dl-schedule-list [data-bulk-bar]') !== null);
+  expect(dialog.querySelector('dl-schedule-list [data-clear-done]')).to.equal(null);
+  expect(dialog.querySelector('dl-schedule-list [data-select-toggle]')).to.equal(null);
+  expect(dialog.querySelector('dl-schedule-list [data-new]')).to.equal(null);
+  expect(text(dialog.querySelector('dl-schedule-list [data-select-all]'))).to.equal('Select all');
+  expect(text(dialog.querySelector('dl-schedule-list [data-select-cancel]'))).to.equal('Cancel');
+  expect(text(dialog.querySelector('dl-schedule-list [data-bulk-count]'))).to.equal('0 selected');
+  expect(dialog.querySelector('dl-schedule-list [data-bulk-pause]')).to.equal(null);
+  expect(dialog.querySelector('dl-schedule-list [data-bulk-resume]')).to.equal(null);
+  expect(dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-bulk-delete]')!.disabled).to.equal(true);
+
+  const rows = [...dialog.querySelectorAll<HTMLElement>('dl-schedule-list [data-schedule-id]')];
+  for (const item of rows) {
+    const label = item.querySelector('label')!;
+    const checkbox = label.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(item.querySelector('button'), 'no button wrapping checkbox in select mode').to.equal(null);
+    expect(label.classList.contains('dl-nav-item') && label.classList.contains('dl-nav-item--list')).to.equal(true);
+    expect(checkbox.classList.contains('dl-checkbox')).to.equal(true);
+  }
+
+  // Select all -> Deselect all.
+  const selectAll = dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-select-all]')!;
+  selectAll.click();
+  await waitFor(() => text(dialog.querySelector('dl-schedule-list [data-bulk-count]')) === '5 selected');
+  expect(text(selectAll)).to.equal('Deselect all');
+  expect(dialog.querySelector('dl-schedule-list [data-bulk-pause]')).not.to.equal(null);
+  expect(dialog.querySelector('dl-schedule-list [data-bulk-resume]')).not.to.equal(null);
+  expect(dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-bulk-delete]')!.disabled).to.equal(false);
+  selectAll.click();
+  await waitFor(() => text(dialog.querySelector('dl-schedule-list [data-bulk-count]')) === '0 selected');
+  expect(text(selectAll)).to.equal('Select all');
+
+  const check = (id: string): void => {
+    dialog.querySelector<HTMLInputElement>(`dl-schedule-list [data-schedule-id="${id}"] input[type="checkbox"]`)!.click();
+  };
+
+  // Partial failure on bulk Pause keeps only the failed item selected.
+  failSecondActivePause = true;
+  check('schedule-weekly-review');
+  check('schedule-daily-digest');
+  await waitFor(() => text(dialog.querySelector('dl-schedule-list [data-bulk-count]')) === '2 selected');
+  expect(dialog.querySelector('dl-schedule-list [data-bulk-resume]')).to.equal(null);
+  dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-bulk-pause]')!.click();
+  await waitFor(() => noticeOf(shell, 'error') === 'Paused 1; 1 failed.');
+  await waitFor(() => text(dialog.querySelector('dl-schedule-list [data-bulk-count]')) === '1 selected');
+  expect(dialog.querySelector<HTMLInputElement>('dl-schedule-list [data-schedule-id="schedule-daily-digest"] input[type="checkbox"]')!.checked).to.equal(true);
+  expect(dialog.querySelector<HTMLInputElement>('dl-schedule-list [data-schedule-id="schedule-weekly-review"] input[type="checkbox"]')!.checked).to.equal(false);
+
+  // Retry bulk Pause now succeeds and exits select mode cleanly.
+  failSecondActivePause = false;
+  dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-bulk-pause]')!.click();
+  await waitFor(() => noticeOf(shell) === 'Paused 1 schedule.');
+  await waitFor(() => dialog.querySelector('dl-schedule-list [data-bulk-bar]') === null);
+  expect(dialog.querySelector('dl-schedule-list [data-new]')).not.to.equal(null);
+
+  // Bulk Resume across 2 paused schedules.
+  dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-select-toggle]')!.click();
+  await waitFor(() => dialog.querySelector('dl-schedule-list [data-bulk-bar]') !== null);
+  check('schedule-filing-watch');
+  check('schedule-nightly-check');
+  await waitFor(() => dialog.querySelector('dl-schedule-list [data-bulk-resume]') !== null);
+  dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-bulk-resume]')!.click();
+  await waitFor(() => noticeOf(shell) === 'Resumed 2 schedules.');
+  await waitFor(() => dialog.querySelector('dl-schedule-list [data-bulk-bar]') === null);
+
+  // Automatic pruning when a checked schedule disappears from store, then Bulk Delete with one confirmation.
+  dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-select-toggle]')!.click();
+  await waitFor(() => dialog.querySelector('dl-schedule-list [data-bulk-bar]') !== null);
+  check('schedule-weekly-review');
+  check('schedule-daily-digest');
+  check('schedule-launch');
+  await waitFor(() => text(dialog.querySelector('dl-schedule-list [data-bulk-count]')) === '3 selected');
+  current = current.filter((item) => item.schedule_id !== 'schedule-daily-digest');
+  handles.schedules.drop('schedule-daily-digest');
+  await waitFor(() => text(dialog.querySelector('dl-schedule-list [data-bulk-count]')) === '2 selected');
+
+  dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-bulk-delete]')!.click();
+  const confirm = dialog.querySelector<HTMLDialogElement>('#schedule-delete-dialog')!;
+  await waitFor(() => confirm.open);
+  expect(text(confirm.querySelector('#schedule-delete-title'))).to.equal('Delete 2 schedules?');
+  confirm.querySelector<HTMLButtonElement>('button[value=delete]')!.click();
+  await waitFor(() => !confirm.open);
+  await waitFor(() => noticeOf(shell) === 'Deleted 2 schedules.');
+  await waitFor(() => dialog.querySelector('dl-schedule-list [data-bulk-bar]') === null);
+  expect(asked(api, 'DELETE', '/web/api/schedules/schedule-weekly-review')).to.have.length(1);
+  expect(asked(api, 'DELETE', '/web/api/schedules/schedule-launch')).to.have.length(1);
+
+  // Closing the Scheduled dialog while in select mode resets select mode cleanly.
+  dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-select-toggle]')!.click();
+  await waitFor(() => dialog.querySelector('dl-schedule-list [data-bulk-bar]') !== null);
+  dialog.querySelector<HTMLElement>('[data-close]')!.click();
+  await waitFor(() => !dialog.open);
+  await listOpen(sidebar);
+  await rowsShown(sidebar, 2);
+  expect(dialog.querySelector('dl-schedule-list [data-bulk-bar]')).to.equal(null);
+  expect(dialog.querySelector('dl-schedule-list [data-new]')).not.to.equal(null);
 });

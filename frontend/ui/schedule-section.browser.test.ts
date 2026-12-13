@@ -15,6 +15,7 @@ afterEach(() => {
 
 const WEEKLY = wireSchedule('Weekly review');
 const PAUSED = wireSchedule('Filing watch', {state: 'paused', next_fire_at: null, cron: '30 7 * * 1-5'});
+const DONE = wireSchedule('Launch', {state: 'completed', cron: null, at: '2026-12-01T07:00:00Z', next_fire_at: null});
 
 function row(root: ParentNode): HTMLButtonElement {
   return root.querySelector<HTMLButtonElement>('dl-schedule-section #scheduled-btn')!;
@@ -67,6 +68,26 @@ it('follows the count as Schedules come and go', async () => {
 
   handles.schedules.drop('schedule-weekly-review');
   await waitFor(() => row(sidebar).querySelector('[data-count]') === null);
+});
+
+it('counts only non-completed Schedules in the sidebar badge, and hides the badge when all Schedules are completed', async () => {
+  serving({}, [WEEKLY, PAUSED, DONE]);
+  const mixed = await mountSidebar();
+  await waitFor(() => row(mixed.sidebar).querySelector('[data-count]')?.textContent === '2');
+
+  mixed.handles.schedules.drop('schedule-weekly-review');
+  await waitFor(() => row(mixed.sidebar).querySelector('[data-count]')?.textContent === '1');
+  mixed.handles.schedules.drop('schedule-filing-watch');
+  await waitFor(() => row(mixed.sidebar).querySelector('[data-count]') === null);
+  expect(row(mixed.sidebar).textContent!.trim()).to.equal('Scheduled');
+  document.body.replaceChildren();
+
+  serving({}, [DONE]);
+  const allDone = await mountSidebar();
+  await waitFor(() => allDone.handles.schedules.listState === 'ready');
+  await allDone.sidebar.querySelector('dl-schedule-section')!.updateComplete;
+  expect(row(allDone.sidebar).querySelector('[data-count]')).to.equal(null);
+  expect(row(allDone.sidebar).textContent!.trim()).to.equal('Scheduled');
 });
 
 it('asks for the list when it is pressed, which opens the Schedules dialog, and focus comes back to the row when it closes', async () => {

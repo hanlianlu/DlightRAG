@@ -212,13 +212,15 @@ it('rejects a delayed memory read after a newer toggle mutation settles', async 
   expect(memoryStatus(settings)).to.equal('');
 });
 
-it('browses paginated memories, retries a page, forgets one item, and restores it with Undo', async () => {
+it('browses paginated memories, retries a page, forgets one item in place, and restores it with Undo', async () => {
   let forgotten = false;
   let olderAttempts = 0;
+  let listReads = 0;
   const mutations: Array<{method: string; key: string | null}> = [];
   window.fetch = wire({
     'GET /web/api/memory/settings': () => memorySettings(true, forgotten ? 1 : 2),
     'GET /web/api/memory': (request) => {
+      listReads += 1;
       if (new URLSearchParams(request.search).has('cursor')) {
         olderAttempts += 1;
         if (olderAttempts === 1) return new Response('Unavailable', {status: 503});
@@ -252,11 +254,14 @@ it('browses paginated memories, retries a page, forgets one item, and restores i
   expect(settings.querySelector('dl-settings-memory img')).to.equal(null);
   expect(remembered(settings)[1]).to.equal('<img src=x> Lives in Sweden');
   expect(settings.querySelector('[data-load-older="memories"]')).to.equal(null);
+  const readsBeforeForget = listReads;
 
   const forget = settings.querySelector<HTMLElement>('dl-settings-memory li dl-icon-button')!;
   expect(forget.getAttribute('aria-label')).to.equal('Forget this memory');
   forget.click();
-  await waitFor(() => remembered(settings).length === 1 && remembered(settings)[0] === 'Lives in Sweden');
+  await waitFor(() => remembered(settings).length === 1 && remembered(settings)[0] === '<img src=x> Lives in Sweden');
+  expect(listReads, 'forget drops in place without wiping loaded pages').to.equal(readsBeforeForget);
+  expect(memoryStatus(settings)).to.equal('1');
   const toast = notice(settings);
   expect(toast.textContent).to.contain('Forgot: Use concise answers');
   const undo = buttonNamed(toast, 'Undo')!;
@@ -266,7 +271,9 @@ it('browses paginated memories, retries a page, forgets one item, and restores i
   expect(toast.inert).to.equal(false);
 
   undo.click();
-  await waitFor(() => remembered(settings).includes('Use concise answers'));
+  await waitFor(() => remembered(settings).length === 2 && remembered(settings)[0] === 'Use concise answers');
+  expect(listReads, 'undo restores in place without resetting pagination').to.equal(readsBeforeForget);
+  expect(memoryStatus(settings)).to.equal('2');
   expect(mutations.map((item) => item.method)).to.deep.equal(['DELETE', 'POST']);
   expect(mutations.every((item) => Boolean(item.key))).to.equal(true);
 });
@@ -294,7 +301,7 @@ it('retries a failed first memory page from its own note', async () => {
   expect(buttonNamed(page, 'Retry')).to.equal(null);
 });
 
-it('says so when there is nothing stored', async () => {
+it('says so when there is nothing stored and disables Clear all memories', async () => {
   window.fetch = wire({
     'GET /web/api/memory/settings': () => memorySettings(true, 0),
     'GET /web/api/memory': () => memoryPage([]),
@@ -304,6 +311,59 @@ it('says so when there is nothing stored', async () => {
 
   await waitFor(() => settings.querySelector('dl-settings-memory')!.textContent!.includes('No stored memories.'));
   expect(remembered(settings)).to.deep.equal([]);
+  const clear = buttonNamed<HTMLButtonElement>(settings, 'Clear all memories')!;
+  expect(clear.disabled).to.equal(true);
+});
+
+it('filters stored memories by kind when multiple kinds exist and resets when the filtered kind empties', async () => {
+  window.fetch = wire({
+    'GET /web/api/memory/settings': () => memorySettings(true, 3),
+    'GET /web/api/memory': () => memoryPage([
+      {id: 'pref-1', kind: 'preference', body: 'Use concise bullets'},
+      {id: 'fact-1', kind: 'fact', body: 'Lives in Sweden'},
+      {id: 'exp-1', kind: 'experience', body: 'Corpus needs pg_jieba'},
+    ]),
+    'DELETE /web/api/memory/fact-1': () => Response.json({
+      action: 'forget', outcome: 'changed', change_id: 'forgot-fact', memory_ids: ['fact-1'],
+      body: 'Lives in Sweden',
+    }),
+  }).fetch;
+  const {settings} = mountSettings();
+  await openMemory(settings);
+  await waitFor(() => remembered(settings).length === 3);
+
+  const filter = settings.querySelector<HTMLElement>('[data-kind-filter]')!;
+  expect(filter).not.to.equal(null);
+  expect(filter.getAttribute('role')).to.equal('radiogroup');
+  expect([...filter.querySelectorAll('label')].map((label) => label.textContent!.trim()))
+    .to.deep.equal(['All', 'Preference', 'Fact', 'Experience']);
+
+  filter.querySelector<HTMLInputElement>('input[value="fact"]')!.click();
+  await waitFor(() => remembered(settings).length === 1);
+  expect(remembered(settings)).to.deep.equal(['Lives in Sweden']);
+
+  // Forgetting the last Fact resets the filter to All so remaining memories stay visible.
+  settings.querySelector<HTMLElement>('dl-settings-memory li dl-icon-button')!.click();
+  await waitFor(() => remembered(settings).length === 2);
+  expect(remembered(settings)).to.deep.equal(['Use concise bullets', 'Corpus needs pg_jieba']);
+  expect(settings.querySelector<HTMLInputElement>('[data-kind-filter] input[value="all"]')!.checked).to.equal(true);
+  expect([...settings.querySelectorAll('[data-kind-filter] label')].map((label) => label.textContent!.trim()))
+    .to.deep.equal(['All', 'Preference', 'Experience']);
+});
+
+it('hides the kind filter when all loaded memories share a single kind', async () => {
+  window.fetch = wire({
+    'GET /web/api/memory/settings': () => memorySettings(true, 2),
+    'GET /web/api/memory': () => memoryPage([
+      {id: 'pref-1', kind: 'preference', body: 'Use concise bullets'},
+      {id: 'pref-2', kind: 'preference', body: 'Prefer tables'},
+    ]),
+  }).fetch;
+  const {settings} = mountSettings();
+  await openMemory(settings);
+  await waitFor(() => remembered(settings).length === 2);
+
+  expect(settings.querySelector('[data-kind-filter]')).to.equal(null);
 });
 
 it('rejects a stale list page after memory is disabled, even when transport ignores abort', async () => {

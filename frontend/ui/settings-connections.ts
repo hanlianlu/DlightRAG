@@ -14,22 +14,23 @@ import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import {repeat} from 'lit/directives/repeat.js';
 import {
   beginConnectionAuthorization,
-  changeConnection,
-  ConnectionsApiError,
-  getConnections,
   type Connection,
+  ConnectionsApiError,
   type ConnectionsView,
+  changeConnection,
   type EndpointHeaderPair,
+  getConnections,
   type Preset,
 } from '../api/connections.ts';
 import {icon} from '../design-system/index.ts';
 import {getLocale} from '../i18n/locale.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import {formatCompactCount} from '../lib/number-format.ts';
-import shared from '../styles/settings-page.module.css';
 import styles from '../styles/settings-connections.module.css';
+import shared from '../styles/settings-page.module.css';
 import {modalResult} from './modal.ts';
 import {reportSettingsSummary} from './settings-summary.ts';
+import {requestToast} from './toast-request.ts';
 import {tokenCountLabel} from './token-count.ts';
 
 const POLL_MILLISECONDS = 5000;
@@ -81,8 +82,10 @@ class DlSettingsConnections extends LightElement {
     draftCredential: {state: true},
     newHeaders: {state: true},
     pending: {state: true},
+    probing: {state: true},
     busy: {state: true},
     deleting: {state: true},
+    revoking: {state: true},
     adding: {state: true},
     error: {state: true},
     refusal: {state: true},
@@ -102,10 +105,14 @@ class DlSettingsConnections extends LightElement {
   declare newHeaders: EndpointHeaderPair[];
   /** The Connection whose switch or credential control owns the in-flight command. */
   declare pending: string | null;
+  /** The Connection whose explicit Probe button is in flight. */
+  declare probing: string | null;
   /** Any command is in flight, including create, which has no Connection id yet. */
   declare busy: boolean;
   /** The Connection the delete dialog is asking about, so the copy can name it. */
   declare deleting: string | null;
+  /** The Connection the revoke dialog is asking about, so the copy can name it. */
+  declare revoking: string | null;
   declare adding: boolean;
   declare error: boolean;
   /** What the Connections module said when it refused, when it said anything: product copy it
@@ -136,8 +143,10 @@ class DlSettingsConnections extends LightElement {
     this.draftCredential = {};
     this.newHeaders = [];
     this.pending = null;
+    this.probing = null;
     this.busy = false;
     this.deleting = null;
+    this.revoking = null;
     this.adding = false;
     this.error = false;
     this.refusal = null;
@@ -605,12 +614,18 @@ class DlSettingsConnections extends LightElement {
    */
   #authBlock(connection: Connection, auth: Authentication): TemplateResult {
     if (auth === 'oauth') {
+      const canRevoke = connection.authentication === 'oauth' && connection.status !== 'revoked';
       return html`<div class=${styles.stackTight}>
         <span class=${styles.inline}>
-          <button class="dl-btn" type="button"
+          <button class="dl-btn" type="button" ?disabled=${this.busy}
             @click=${(event: Event) => {
               void this.#beginAuthorization(connection, event.currentTarget as HTMLElement);
             }}>${msg('Authorize with OAuth', {id: 'connections.oauthBegin'})}</button>
+          ${canRevoke ? html`<button class="dl-btn dl-btn-danger-text" type="button"
+            data-revoke=${connection.connectionId} ?disabled=${this.busy}
+            @click=${() => {
+              void this.#requestRevoke(connection);
+            }}>${msg('Revoke…', {id: 'connections.revoke'})}</button>` : nothing}
           <span class="${shared.hint} ${styles.inlineHint}">${msg(
             'Authorization must finish in this session. Tokens refresh automatically inside the consented scopes.',
             {id: 'connections.oauthRestart'},
@@ -939,6 +954,87 @@ class DlSettingsConnections extends LightElement {
     }
   }
 
+  async #probe(connection: Connection, trigger: HTMLElement): Promise<void> {
+    if (!this.view || this.busy || this.lifetime.aborted) return;
+    this.probing = connection.connectionId;
+    let updated: ConnectionsView | null = null;
+    try {
+      updated = await this.#command(
+        {kind: 'probe', connectionId: connection.connectionId},
+        trigger,
+      );
+    } finally {
+      if (!this.lifetime.aborted) this.probing = null;
+    }
+    if (this.lifetime.aborted) return;
+    if (!updated) {
+      requestToast(this, {
+        tone: 'error',
+        message: this.refusal ?? msg('Could not probe this connection.', {id: 'connections.probeFailed'}),
+      });
+      return;
+    }
+    const current = updated.connections.find((item) => item.connectionId === connection.connectionId);
+    if (!current) return;
+    if (current.status === 'ready') {
+      const tools = current.toolCount;
+      const message = tools === null || tools === undefined
+        ? msg(str`${current.label} is ready.`, {id: 'connections.probeReady'})
+        : tools === 1
+          ? msg(str`${current.label} is ready (1 tool).`, {id: 'connections.probeReadyOne'})
+          : msg(str`${current.label} is ready (${formatCompactCount(tools, getLocale())} tools).`, {
+            id: 'connections.probeReadyMany',
+          });
+      requestToast(this, {message});
+      return;
+    }
+    const status = this.#statusOf(current);
+    requestToast(this, {
+      tone: status.tone === styles.dotProblem ? 'error' : 'receipt',
+      message: msg(str`Probe for ${current.label}: ${status.label}.`, {id: 'connections.probeStatus'}),
+    });
+  }
+
+  #probeRow(connection: Connection): TemplateResult | typeof nothing {
+    const canProbe = connection.enabled
+      || connection.status === 'degraded'
+      || connection.status === 'no-tools'
+      || connection.status === 'needs-auth';
+    if (!canProbe) return nothing;
+    const isProbing = this.probing === connection.connectionId;
+    return html`<div class=${styles.inline}>
+      <button class="dl-btn" type="button" data-probe=${connection.connectionId}
+        aria-busy=${isProbing ? 'true' : nothing} ?disabled=${this.busy}
+        @click=${(event: Event) => {
+          void this.#probe(connection, event.currentTarget as HTMLElement);
+        }}>${isProbing
+          ? msg('Probing…', {id: 'connections.probing'})
+          : msg('Probe', {id: 'connections.probe'})}</button>
+    </div>`;
+  }
+
+  async #requestRevoke(connection: Connection): Promise<void> {
+    if (this.busy || this.lifetime.aborted) return;
+    this.revoking = connection.connectionId;
+    await this.updateComplete;
+    const trigger = this.querySelector<HTMLElement>(`[data-revoke="${connection.connectionId}"]`);
+    const outcome = await this.#ask('#connections-revoke', trigger);
+    this.revoking = null;
+    if (outcome !== 'revoke' || this.lifetime.aborted) return;
+    const cardToggle = this.querySelector<HTMLElement>(`[data-card="${connection.connectionId}"]`);
+    const updated = await this.#command(
+      {kind: 'revoke', connectionId: connection.connectionId},
+      cardToggle,
+    );
+    if (updated && !this.lifetime.aborted) {
+      requestToast(this, {
+        message: msg(str`Revoked authorization for ${connection.label}.`, {
+          id: 'connections.revokedToast',
+        }),
+      });
+    }
+  }
+
   async #requestDelete(connection: Connection): Promise<void> {
     this.deleting = connection.connectionId;
     await this.updateComplete;
@@ -977,6 +1073,7 @@ class DlSettingsConnections extends LightElement {
           ${this.#endpointField(connection)}
         </div>
         ${this.#declarationCost(connection)}
+        ${this.#probeRow(connection)}
         <div class=${styles.stackTight}>
           <fieldset class="dl-field">
             <legend class="dl-field-label">${msg('Credential', {id: 'connections.credential'})}</legend>
@@ -1180,6 +1277,25 @@ class DlSettingsConnections extends LightElement {
             <button type="submit" value="cancel">${msg('Cancel', {id: 'connections.cancel'})}</button>
             <button type="submit" value="enable" class="dl-dialog-danger">${msg(
               'I understand', {id: 'connections.consentAccept'})}</button>
+          </div>
+        </form>
+      </dialog>
+
+      <dialog class="confirm-dialog" id="connections-revoke" aria-labelledby="connections-revoke-title">
+        <form method="dialog" novalidate>
+          <h2 id="connections-revoke-title">${this.revoking
+            ? msg(str`Revoke authorization for ${this.#labelOf(this.revoking)}?`, {id: 'connections.revokeTitle'})
+            : msg('Revoke this authorization?', {id: 'connections.revokeTitleEmpty'})}</h2>
+          <p>${msg(
+            'This clears the stored OAuth tokens and switches the Connection off. The endpoint and request headers stay saved so you can authorize again later.',
+            {id: 'connections.revokeBody'},
+          )}</p>
+          <div class="dl-dialog-actions">
+            <button type="submit" value="cancel">${msg('Cancel', {id: 'connections.cancel'})}</button>
+            <button type="submit" value="revoke" class="dl-dialog-danger">${msg(
+              'Revoke authorization',
+              {id: 'connections.revokeConfirm'},
+            )}</button>
           </div>
         </form>
       </dialog>

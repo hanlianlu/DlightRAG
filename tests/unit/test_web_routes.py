@@ -1889,6 +1889,27 @@ class TestWebFiles:
             submitted_by=DEPLOYMENT_OWNER_ID,
         )
 
+    async def test_delete_files_accepts_multiple_file_paths_deduplicated(
+        self, client: AsyncClient, mock_application
+    ) -> None:
+        response = await client.request(
+            "DELETE",
+            "/web/api/files",
+            params=[
+                ("file_path", "/tmp/first.pdf"),
+                ("file_path", "/tmp/second.pdf"),
+                ("file_path", "/tmp/first.pdf"),
+                ("file_path", ""),
+            ],
+        )
+        assert response.status_code == 202
+        assert response.json()["run_kind"] == "corpus_mutation"
+        mock_application.corpus_mutations.create_delete.assert_awaited_once_with(
+            workspace="default",
+            file_paths=["/tmp/first.pdf", "/tmp/second.pdf"],
+            submitted_by=DEPLOYMENT_OWNER_ID,
+        )
+
     async def test_delete_files_reports_an_invalid_identifier_as_a_client_error(
         self, client: AsyncClient, mock_application
     ) -> None:

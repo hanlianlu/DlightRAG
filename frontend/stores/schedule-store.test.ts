@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type {Schedule, ScheduleFire} from '../api/schedules.ts';
 import {ApiError} from '../api/wire.ts';
-import {type ScheduleApi, ScheduleStore} from './schedule-store.ts';
+import {orderSchedules, type ScheduleApi, ScheduleStore} from './schedule-store.ts';
 
 function schedule(id: string, extra: Partial<Schedule> = {}): Schedule {
   return {
@@ -199,4 +199,31 @@ test('forgetting empties the store, and an answer still on its way is dropped', 
   await loading;
 
   assert.deepEqual([store.listState, store.schedules.length], ['idle', 0]);
+});
+
+test('orderedSchedules places non-completed schedules ahead of completed while preserving relative order, and nonCompletedCount excludes completed', async () => {
+  const rows = [
+    schedule('done-1', {state: 'completed'}),
+    schedule('paused-1', {state: 'paused'}),
+    schedule('done-2', {state: 'completed'}),
+    schedule('active-1', {state: 'active'}),
+    schedule('paused-2', {state: 'paused'}),
+  ];
+  assert.deepEqual(
+    orderSchedules(rows).map((row) => row.scheduleId),
+    ['paused-1', 'active-1', 'paused-2', 'done-1', 'done-2'],
+  );
+
+  const store = new ScheduleStore(api({list: async () => ({schedules: rows, defaultMaxTokensPerDay: 1})}));
+  await store.load();
+  assert.deepEqual(store.orderedSchedules.map((row) => row.scheduleId), ['paused-1', 'active-1', 'paused-2', 'done-1', 'done-2']);
+  assert.equal(store.nonCompletedCount, 3);
+
+  store.drop('paused-1');
+  assert.deepEqual(store.orderedSchedules.map((row) => row.scheduleId), ['active-1', 'paused-2', 'done-1', 'done-2']);
+  assert.equal(store.nonCompletedCount, 2);
+
+  store.drop('active-1');
+  store.drop('paused-2');
+  assert.equal(store.nonCompletedCount, 0);
 });

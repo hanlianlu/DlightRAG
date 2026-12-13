@@ -62,6 +62,8 @@ export class ScheduleStore extends Store {
   /** Schedules with a command in flight; each is answered by its own request, so rows never wait for each other. */
   readonly #pending = new Set<string>();
   #schedules: readonly Schedule[] = [];
+  #orderedSource: readonly Schedule[] | null = null;
+  #orderedCache: readonly Schedule[] = [];
   #defaultCeiling = 0;
   #listState: ScheduleListState = 'idle';
 
@@ -72,6 +74,25 @@ export class ScheduleStore extends Store {
 
   /** The owner's Schedules, in the order the server lists them; empty until the first read answers. */
   get schedules(): readonly Schedule[] { return this.#schedules; }
+
+  /** The owner's Schedules ordered for display: non-completed (`active`, `paused`) ahead of `completed`,
+   *  preserving relative server order within each group. */
+  get orderedSchedules(): readonly Schedule[] {
+    if (this.#orderedSource !== this.#schedules) {
+      this.#orderedSource = this.#schedules;
+      this.#orderedCache = orderSchedules(this.#schedules);
+    }
+    return this.#orderedCache;
+  }
+
+  /** How many Schedules are not yet completed (`active` or `paused`). */
+  get nonCompletedCount(): number {
+    let count = 0;
+    for (const schedule of this.#schedules) {
+      if (schedule.state !== 'completed') count += 1;
+    }
+    return count;
+  }
 
   /** The daily token ceiling a new Schedule starts with. */
   get defaultCeiling(): number { return this.#defaultCeiling; }
@@ -208,6 +229,18 @@ export class ScheduleStore extends Store {
     this.#schedules = this.#schedules.filter((schedule) => schedule.scheduleId !== scheduleId);
     this.changed();
   }
+}
+
+/** Order schedules so non-completed (`active`, `paused`) items appear ahead of `completed` ones,
+ *  preserving relative order within each group. */
+export function orderSchedules(schedules: readonly Schedule[]): Schedule[] {
+  const open: Schedule[] = [];
+  const completed: Schedule[] = [];
+  for (const schedule of schedules) {
+    if (schedule.state === 'completed') completed.push(schedule);
+    else open.push(schedule);
+  }
+  return [...open, ...completed];
 }
 
 function failure(error: unknown): ScheduleOutcome<never> {

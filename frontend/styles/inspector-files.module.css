@@ -64,7 +64,55 @@
     }
 }
 
-.file-delete:hover {
+.file-controls {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-tight);
+    margin-bottom: var(--space-tight);
+    padding-inline: var(--space-component);
+}
+
+.file-controls-row {
+    align-items: center;
+    display: flex;
+    gap: var(--space-tight);
+}
+
+.file-filter {
+    flex: 1;
+    min-width: 0;
+}
+
+.file-select-toggle {
+    margin-inline-start: auto;
+}
+
+.file-filter-empty {
+    margin: 0;
+    padding: var(--space-tight) var(--space-component);
+}
+
+.file-select-label {
+    align-items: center;
+    cursor: pointer;
+    display: flex;
+    flex: 1;
+    gap: var(--space-tight);
+    min-height: var(--size-button);
+    min-width: 0;
+}
+
+.file-select-label:has(input:disabled) {
+    cursor: not-allowed;
+    opacity: 0.5;
+}
+
+.file-delete:disabled {
+    cursor: not-allowed;
+    opacity: 0.35;
+}
+
+.file-delete:hover:not(:disabled) {
     background: var(--color-danger-surface);
     color: var(--color-danger);
 }

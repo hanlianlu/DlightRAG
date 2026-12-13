@@ -12,26 +12,27 @@
 
 import {msg} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
+import {live} from 'lit/directives/live.js';
 import {repeat} from 'lit/directives/repeat.js';
 import {
   clearMemory,
   forgetMemory,
   getMemorySettings,
   listMemories,
-  putMemorySettings,
-  undoMemoryChange,
   type MemoryOperationEvent,
   type MemoryPage,
   type MemoryRecord,
   type MemorySettings,
+  putMemorySettings,
+  undoMemoryChange,
 } from '../api/memory.ts';
 import {icon} from '../design-system/index.ts';
 import {PHONE_DIALOG_MEDIA} from '../lib/breakpoints.ts';
 import {raise} from '../lib/dom.ts';
 import {LightElement, MediaController} from '../lib/lit-host.ts';
 import {KeysetPager} from '../lib/paged.ts';
-import shared from '../styles/settings-page.module.css';
 import styles from '../styles/settings-memory.module.css';
+import shared from '../styles/settings-page.module.css';
 import {loadOlderControl} from './load-older.ts';
 import {memoryKindLabel, memorySummary} from './memory-words.ts';
 import {modalResult} from './modal.ts';
@@ -40,7 +41,14 @@ import {reportSettingsSummary} from './settings-summary.ts';
 import {requestToast} from './toast-request.ts';
 
 const MAX_SEEN_MEMORY_OPERATIONS = 500;
+const KIND_ORDER: readonly MemoryRecord['kind'][] = ['preference', 'fact', 'experience'];
+type MemoryKindFilter = 'all' | MemoryRecord['kind'];
 type MemoryReadResult = 'loaded' | 'stale' | 'failed';
+interface ReceiveOptions {
+  takeFocus?: boolean;
+  refresh?: boolean;
+  restored?: {record: MemoryRecord; index: number};
+}
 
 /** Owns Profile Memory state: its asynchronous reads and mutations, receipts, and focus. */
 class DlSettingsMemory extends LightElement {
@@ -51,6 +59,7 @@ class DlSettingsMemory extends LightElement {
     loading: {state: true},
     pending: {state: true},
     records: {state: true},
+    kindFilter: {state: true},
   };
 
   /** Settings is open: this page may read, and its navigation row wants its status. */
@@ -61,6 +70,7 @@ class DlSettingsMemory extends LightElement {
   declare loading: boolean;
   declare pending: boolean;
   declare records: MemoryRecord[] | null;
+  declare kindFilter: MemoryKindFilter;
 
   readonly #seenOperations = new Set<string>();
   #readGeneration = 0;
@@ -78,6 +88,7 @@ class DlSettingsMemory extends LightElement {
     this.loading = false;
     this.pending = false;
     this.records = null;
+    this.kindFilter = 'all';
   }
 
   override disconnectedCallback(): void {
@@ -94,6 +105,7 @@ class DlSettingsMemory extends LightElement {
       } else if (changed.get('active')) {
         this.#invalidateReads();
         this.memory = null;
+        this.kindFilter = 'all';
       }
     } else if (changed.has('current') && this.current && this.records === null
       && this.#pager.state !== 'loading') {
@@ -116,11 +128,12 @@ class DlSettingsMemory extends LightElement {
 
   /** Consume one live Profile Memory domain fact from Chat composition. */
   handleOperation(event: MemoryOperationEvent): void {
-    this.#receive(event, false);
+    this.#receive(event);
   }
 
   /** Turn one live fact into its receipt; `takeFocus` is for a change whose own control is gone. */
-  #receive(event: MemoryOperationEvent, takeFocus: boolean): void {
+  #receive(event: MemoryOperationEvent, options: ReceiveOptions = {}): void {
+    const {takeFocus = false, refresh = true, restored} = options;
     if (!event.live) return;
     const identity = event.changeId || `${event.intentId || ''}:${event.operation}:${event.outcome}`;
     if (!identity || this.#seenOperations.has(identity)) return;
@@ -133,6 +146,7 @@ class DlSettingsMemory extends LightElement {
     if (event.outcome !== 'changed' || !event.changeId) {
       const refused = event.outcome === 'conflict' || event.outcome === 'rejected';
       requestToast(this, {message, tone: refused ? 'error' : 'receipt'});
+      if (refresh) void this.#refresh();
       return;
     }
     const changeId = event.changeId;
@@ -145,14 +159,39 @@ class DlSettingsMemory extends LightElement {
         onAction: async () => {
           if (this.pending) throw new Error('Memory operation in progress');
           this.pending = true;
-          this.#invalidateReads();
+          let shouldRefresh = !restored;
+          if (restored) {
+            this.#readGeneration += 1;
+          } else {
+            this.#invalidateReads();
+          }
           try {
             const receipt = await undoMemoryChange(changeId, signal);
-            if (receipt.outcome !== 'changed') throw new Error('Memory undo conflicted');
+            if (receipt.outcome !== 'changed') {
+              shouldRefresh = true;
+              throw new Error('Memory undo conflicted');
+            }
+            if (restored && !signal.aborted && this.active) {
+              if (this.records !== null) {
+                if (!this.records.some((item) => item.memoryId === restored.record.memoryId)) {
+                  const next = [...this.records];
+                  next.splice(Math.min(restored.index, next.length), 0, restored.record);
+                  this.records = next;
+                  if (this.memory && this.memory.activeCount !== null) {
+                    this.memory = {...this.memory, activeCount: this.memory.activeCount + 1};
+                  }
+                }
+              } else {
+                shouldRefresh = true;
+              }
+            }
             this.#profileChanged();
+          } catch (error) {
+            shouldRefresh = true;
+            throw error;
           } finally {
             this.pending = false;
-            void this.#refresh();
+            if (shouldRefresh) void this.#refresh();
           }
           if (!signal.aborted) requestToast(this, {
             message: msg('Profile Memory change undone.', {id: 'settings.memory.changeUndone'}),
@@ -161,7 +200,7 @@ class DlSettingsMemory extends LightElement {
         },
       },
     });
-    void this.#refresh();
+    if (refresh) void this.#refresh();
   }
 
   protected override render(): TemplateResult {
@@ -212,7 +251,7 @@ class DlSettingsMemory extends LightElement {
           disabled: this.loading || this.pending,
           onToggle: this.#toggle,
         })}
-        ${memory.enabled ? html`${this.#list(memory)}${this.#clearCard()}` : html`
+        ${memory.enabled ? html`${this.#list(memory)}${this.#clearCard(memory)}` : html`
           <div class=${styles.info}>
             <span class=${styles.infoIcon}>${icon('info', {size: 'sm'})}</span>
             <span>${msg('Turn it on to view, forget or clear the stored memories.', {
@@ -222,11 +261,53 @@ class DlSettingsMemory extends LightElement {
       </div>`;
   }
 
+  #renderKindFilter(
+    presentKinds: readonly MemoryRecord['kind'][],
+    activeFilter: MemoryKindFilter,
+  ): TemplateResult {
+    return html`
+      <div
+        class="dl-chips ${styles.filterBar}"
+        role="radiogroup"
+        aria-label=${msg('Filter by kind', {id: 'settings.memory.filterLabel'})}
+        data-kind-filter
+      >
+        <label class="dl-chip">
+          <input
+            type="radio"
+            name="memory-kind-filter"
+            value="all"
+            .checked=${live(activeFilter === 'all')}
+            @change=${() => { this.kindFilter = 'all'; }}
+          >${msg('All', {id: 'settings.memory.filterAll'})}
+        </label>
+        ${presentKinds.map((kind) => html`
+          <label class="dl-chip">
+            <input
+              type="radio"
+              name="memory-kind-filter"
+              value=${kind}
+              .checked=${live(activeFilter === kind)}
+              @change=${() => { this.kindFilter = kind; }}
+            >${memoryKindLabel(kind)}
+          </label>`)}
+      </div>`;
+  }
+
   #list(memory: MemorySettings): TemplateResult {
     const pager = this.#pager;
     const firstPage = this.records === null;
     const count = memory.activeCount ?? this.records?.length ?? null;
-    const rows = this.records ?? [];
+    const allRows = this.records ?? [];
+    const presentKinds = KIND_ORDER.filter((kind) => allRows.some((record) => record.kind === kind));
+    const showFilter = presentKinds.length > 1;
+    const activeFilter: MemoryKindFilter = showFilter && this.kindFilter !== 'all'
+      && presentKinds.includes(this.kindFilter)
+      ? this.kindFilter
+      : 'all';
+    const rows = activeFilter === 'all'
+      ? allRows
+      : allRows.filter((record) => record.kind === activeFilter);
     return html`
       <section class="dl-list-card ${styles.listCard}"
                aria-labelledby="memory-list-title">
@@ -235,6 +316,7 @@ class DlSettingsMemory extends LightElement {
             msg('Stored memories', {id: 'settings.memory.stored'})}</h4>
           ${count === null ? nothing : html`<span class=${styles.badge}>${count}</span>`}
         </div>
+        ${showFilter ? this.#renderKindFilter(presentKinds, activeFilter) : nothing}
         ${rows.length ? html`
           <div class=${styles.listWindow} data-memory-window role="region" tabindex="0"
                aria-labelledby="memory-list-title">
@@ -278,13 +360,14 @@ class DlSettingsMemory extends LightElement {
       </section>`;
   }
 
-  #clearCard(): TemplateResult {
+  #clearCard(memory: MemorySettings): TemplateResult {
+    const count = memory.activeCount ?? this.records?.length ?? null;
     return dangerCard({
       action: msg('Clear all memories', {id: 'settings.clearAll'}),
       short: msg('Clear…', {id: 'settings.clearButton'}),
       caption: this.#clearBody(),
       phone: this.#phone.matches,
-      disabled: this.pending,
+      disabled: this.pending || count === 0,
       onClick: this.#clear,
     });
   }
@@ -312,6 +395,7 @@ class DlSettingsMemory extends LightElement {
     if (signal.aborted || !confirm || this.pending) return;
     if (await modalResult(this, confirm, () => button.focus(), signal) !== 'clear') return;
     this.pending = true;
+    this.kindFilter = 'all';
     this.#invalidateReads();
     try {
       await clearMemory(signal);
@@ -374,20 +458,43 @@ class DlSettingsMemory extends LightElement {
   async #forget(record: MemoryRecord): Promise<void> {
     const signal = this.lifetime;
     if (signal.aborted || this.pending || this.loading) return;
+    const index = this.records?.findIndex((item) => item.memoryId === record.memoryId) ?? -1;
     this.pending = true;
-    this.#invalidateReads();
+    this.#readGeneration += 1;
     // The row the reader is on is about to go: the Undo that replaces it takes focus, or the list's
     // title does when nothing can be undone.
     let undoable = false;
+    let needsRefresh = false;
     try {
       const receipt = await forgetMemory(record.memoryId, signal);
       if (signal.aborted) return;
+      if (receipt.outcome === 'changed' || receipt.outcome === 'unchanged') {
+        const removed = this.records?.some((item) => item.memoryId === record.memoryId) ?? false;
+        if (this.records && removed) {
+          this.records = this.records.filter((item) => item.memoryId !== record.memoryId);
+          if (this.memory && this.memory.activeCount !== null) {
+            this.memory = {
+              ...this.memory,
+              activeCount: Math.max(0, this.memory.activeCount - 1),
+            };
+          }
+          if (this.kindFilter !== 'all' && !this.records.some((item) => item.kind === this.kindFilter)) {
+            this.kindFilter = 'all';
+          }
+        }
+      } else {
+        needsRefresh = true;
+      }
       this.#profileChanged();
       undoable = receipt.outcome === 'changed' && receipt.changeId !== '';
       this.#receive({
         live: true, operation: 'forget', outcome: receipt.outcome,
         changeId: receipt.changeId, intentId: null, body: receipt.body || record.body,
-      }, undoable);
+      }, {
+        takeFocus: undoable,
+        refresh: false,
+        restored: undoable ? {record, index: Math.max(index, 0)} : undefined,
+      });
     } catch {
       if (!signal.aborted) requestToast(this, {
         tone: 'error',
@@ -396,7 +503,7 @@ class DlSettingsMemory extends LightElement {
     } finally {
       if (!signal.aborted) {
         this.pending = false;
-        void this.#refresh();
+        if (needsRefresh) void this.#refresh();
         await this.updateComplete;
         if (!undoable) this.#listTitle()?.focus();
       }

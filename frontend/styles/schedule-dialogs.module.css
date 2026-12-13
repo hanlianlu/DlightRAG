@@ -43,6 +43,7 @@
     align-items: center;
     display: flex;
     flex: none;
+    gap: var(--space-tight);
     padding: var(--space-related) var(--space-component) var(--space-tight);
   }
 
@@ -52,7 +53,16 @@
     font-weight: 600;
     line-height: var(--line-height-control);
     margin: 0;
+    min-width: 0;
     padding-inline: var(--space-tight);
+  }
+
+  .listHeaderActions {
+    align-items: center;
+    display: flex;
+    flex: none;
+    gap: var(--space-component);
+    margin-inline-start: auto;
   }
 
   .listBody {
@@ -77,6 +87,18 @@
   .newButton {
     justify-content: center;
     width: 100%;
+  }
+
+  .bulkActions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-tight);
+  }
+
+  .selectRow[data-selected],
+  .selectRow[data-selected]:hover {
+    background: var(--color-selected-row);
+    color: var(--color-text-primary);
   }
 
   .stateBadge {

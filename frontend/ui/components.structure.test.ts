@@ -49,15 +49,24 @@ test('every dialog carries a primitive dialog class', () => {
   }
 });
 
-test('every checkbox lives inside the .dl-dialog-checkbox or .dl-chip primitive', () => {
+test('every checkbox lives inside .dl-dialog-checkbox, .dl-chip, or wears .dl-checkbox inside a label', () => {
   for (const file of uiSourceFiles()) {
     const source = readFileSync(file, 'utf8');
-    // A checkbox is legal only when the nearest primitive label opens after the last label closed.
+    // A checkbox is legal only when it wears .dl-checkbox inside a <label>, or sits inside a
+    // .dl-dialog-checkbox / .dl-chip label that opened after the last </label>.
     for (const match of source.matchAll(/<input[^>]*type="checkbox"[^>]*>/g)) {
+      const tag = match[0];
       const before = source.slice(0, match.index ?? 0);
+      const lastClose = before.lastIndexOf('</label>');
+      const inPrimitiveLabel = Math.max(
+        before.lastIndexOf('dl-dialog-checkbox'),
+        before.lastIndexOf('<label class="dl-chip"'),
+      ) > lastClose;
+      const inlinePrimitive = /\bclass="[^"]*\bdl-checkbox\b[^"]*"/.test(tag)
+        && before.lastIndexOf('<label') > lastClose;
       assert.ok(
-        Math.max(before.lastIndexOf('dl-dialog-checkbox'), before.lastIndexOf('<label class="dl-chip"')) > before.lastIndexOf('</label>'),
-        `${file}: checkbox must sit inside a .dl-dialog-checkbox or .dl-chip label`,
+        inPrimitiveLabel || inlinePrimitive,
+        `${file}: checkbox must sit inside a .dl-dialog-checkbox or .dl-chip label, or wear .dl-checkbox inside a <label>`,
       );
     }
   }

@@ -1105,6 +1105,45 @@ dl-picker:not([open]) > [data-picker-panel] {
     border-color: var(--color-action-border-hover);
 }
 
+/* === Inline selection & bulk bar ===
+ *
+ * Compact checkbox and horizontal bulk-action strip shared by collection views that offer multi-select
+ * management (Scheduled, Conversations, Inspector Files). Uses the same accent and focus ring as
+ * `.dl-dialog-checkbox` without dialog margins. */
+.dl-checkbox {
+    accent-color: var(--color-accent-action);
+    cursor: pointer;
+    flex: 0 0 auto;
+    height: var(--size-icon-sm);
+    margin: 0;
+    width: var(--size-icon-sm);
+}
+
+.dl-checkbox:focus-visible {
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: 2px;
+}
+
+.dl-checkbox:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+}
+
+.dl-bulk-bar {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-tight);
+    width: 100%;
+}
+
+.dl-bulk-count {
+    color: var(--color-text-muted);
+    font-size: var(--font-size-caption);
+    font-variant-numeric: tabular-nums;
+    margin-inline-end: auto;
+}
+
 /* === Product variants ===
  *
  * Controls this file does not ship, recorded where the rule above can see them. Each was weighed for a

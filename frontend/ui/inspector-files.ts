@@ -4,7 +4,7 @@ import {msg, str} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import {repeat} from 'lit/directives/repeat.js';
 import {
-  deleteFileRequest,
+  deleteFilesRequest,
   getFilePanel,
   uploadFileBatch,
   type WebFilePanelSnapshot,
@@ -54,6 +54,9 @@ export class DlInspectorFiles extends LightElement {
     actionIntent: {state: true},
     actionPending: {state: true},
     actionConfirmed: {state: true},
+    fileFilter: {state: true},
+    selectMode: {state: true},
+    selectedPaths: {state: true},
   };
 
   declare handles: AppHandles;
@@ -67,6 +70,9 @@ export class DlInspectorFiles extends LightElement {
   declare actionIntent: WorkspaceActionIntent | null;
   declare actionPending: boolean;
   declare actionConfirmed: boolean;
+  declare fileFilter: string;
+  declare selectMode: boolean;
+  declare selectedPaths: ReadonlySet<string>;
   #actionReturnFocus: HTMLElement | null = null;
   /** The accepted Workspace Delete Run this panel is still tracking. */
   #deleteRunId: string | null = null;
@@ -103,6 +109,9 @@ export class DlInspectorFiles extends LightElement {
     this.actionIntent = null;
     this.actionPending = false;
     this.actionConfirmed = false;
+    this.fileFilter = '';
+    this.selectMode = false;
+    this.selectedPaths = new Set();
     this.#workspace = this.handles.ingest.workspace;
     /** Store reads: this.handles.ingest.workspace. */
     new StoreController(this, () => [this.handles.ingest]);
@@ -159,6 +168,9 @@ export class DlInspectorFiles extends LightElement {
       this.acceptedFiles = 0;
       this.#tracker.clear();
       this.#deleteRunId = null;
+      this.fileFilter = '';
+      this.selectMode = false;
+      this.selectedPaths = new Set();
     }
     this.#workspace = workspace;
     this.uploading = false;
@@ -174,6 +186,15 @@ export class DlInspectorFiles extends LightElement {
       this.snapshot = snapshot;
       this.#olderFiles.reset(snapshot.nextCursor);
       if (!this.#tracker.active) this.acceptedFiles = 0;
+      if (this.selectMode) {
+        if (snapshot.files.length <= 1) {
+          this.selectMode = false;
+          this.selectedPaths = new Set();
+        } else {
+          const valid = new Set(snapshot.files.map((file) => file.filePath));
+          this.selectedPaths = new Set([...this.selectedPaths].filter((path) => valid.has(path)));
+        }
+      }
     } catch (error) {
       if (
         isAbortError(error)
@@ -293,14 +314,33 @@ export class DlInspectorFiles extends LightElement {
 
   async #deleteFile(filePath: string): Promise<void> {
     if (!filePath) return;
-    const filename = filePath.split('/').pop() || filePath;
+    await this.#deleteFiles([filePath], false);
+  }
+
+  async #deleteFiles(filePaths: readonly string[], fromSelectMode = false): Promise<void> {
+    const paths = [...new Set(filePaths.filter(Boolean))];
+    if (paths.length === 0) return;
     const dialog = this.querySelector<HTMLDialogElement>('#delete-file-dialog');
+    const title = this.querySelector<HTMLElement>('#delete-file-title');
     const message = this.querySelector<HTMLElement>('#delete-file-message');
-    if (!dialog || !message) return;
-    message.textContent = msg(
-      str`${filename} will be permanently removed from this workspace.`,
-      {id: 'inspectorFiles.deleteNotice'},
-    );
+    if (!dialog || !title || !message) return;
+    if (paths.length === 1) {
+      const filename = paths[0].split('/').pop() || paths[0];
+      title.textContent = msg('Delete file', {id: 'inspectorFiles.deleteTitle'});
+      message.textContent = msg(
+        str`${filename} will be permanently removed from this workspace.`,
+        {id: 'inspectorFiles.deleteNotice'},
+      );
+    } else {
+      title.textContent = msg(
+        str`Delete ${paths.length} files?`,
+        {id: 'inspectorFiles.deleteMultipleTitle'},
+      );
+      message.textContent = msg(
+        str`${paths.length} files will be permanently removed from this workspace.`,
+        {id: 'inspectorFiles.deleteMultipleNotice'},
+      );
+    }
     if (await modalResult(this, dialog, () => this.#restoreDeleteTrigger(), this.lifetime) !== 'confirm') return;
     const workspace = this.handles.ingest.workspace;
     this.#invalidateOlderFiles();
@@ -310,10 +350,16 @@ export class DlInspectorFiles extends LightElement {
     let followed = false;
     this.error = null;
     try {
-      const receipt = await deleteFileRequest(workspace, filePath, signal);
+      const receipt = await deleteFilesRequest(workspace, paths, signal);
       if (!this.#isCurrent(signal, workspace)) return;
+      if (fromSelectMode) {
+        this.selectMode = false;
+        this.selectedPaths = new Set();
+      }
       requestToast(this, {
-        message: msg('File deletion accepted.', {id: 'inspectorFiles.fileDeleted'}),
+        message: paths.length === 1
+          ? msg('File deletion accepted.', {id: 'inspectorFiles.fileDeleted'})
+          : msg(str`Deletion of ${paths.length} files accepted.`, {id: 'inspectorFiles.filesDeleted'}),
       });
       this.#tracker.follow(receipt);
       followed = true;
@@ -334,6 +380,31 @@ export class DlInspectorFiles extends LightElement {
       if (!followed) this.#resumeFollowing();
       this.#reloadIfDeferred();
     }
+  }
+
+  #toggleSelectMode = (): void => {
+    this.selectMode = !this.selectMode;
+    this.selectedPaths = new Set();
+  };
+
+  #toggleFileSelection(filePath: string, checked: boolean): void {
+    const next = new Set(this.selectedPaths);
+    if (checked) next.add(filePath);
+    else next.delete(filePath);
+    this.selectedPaths = next;
+  }
+
+  #toggleSelectAll(
+    visibleFiles: readonly WebFilePanelSnapshot['files'][number][],
+    allSelected: boolean,
+  ): void {
+    const next = new Set(this.selectedPaths);
+    if (allSelected) {
+      for (const file of visibleFiles) next.delete(file.filePath);
+    } else {
+      for (const file of visibleFiles) next.add(file.filePath);
+    }
+    this.selectedPaths = next;
   }
 
   async #mutationSettled(run: TrackedCorpusRun): Promise<void> {
@@ -620,7 +691,7 @@ export class DlInspectorFiles extends LightElement {
       <dialog id="delete-file-dialog" class="confirm-dialog"
               aria-labelledby="delete-file-title" aria-describedby="delete-file-message">
         <form method="dialog">
-          <h2 id="delete-file-title">${msg('Delete file', {id: 'inspectorFiles.deleteTitle'})}</h2>
+          <h2 id="delete-file-title"></h2>
           <p id="delete-file-message"></p>
           <div class="dl-dialog-actions">
             <button type="submit" value="cancel">${msg('Cancel', {id: 'inspectorFiles.cancel'})}</button>
@@ -669,6 +740,18 @@ export class DlInspectorFiles extends LightElement {
     const isDefault = workspace === this.handles.workspaces.deploymentDefault;
     const resettable = changes.includes('reset');
     const deletable = changes.includes('delete_workspace');
+    const canDelete = changes.includes('delete');
+    const showFilter = files.length >= 8;
+    const filterQuery = showFilter ? this.fileFilter.trim().toLowerCase() : '';
+    const visibleFiles = filterQuery
+      ? files.filter((file) => file.fileName.toLowerCase().includes(filterQuery))
+      : files;
+    const canSelect = canDelete && files.length > 1;
+    const selecting = this.selectMode && canSelect;
+    const availablePaths = new Set(files.map((file) => file.filePath));
+    const selected = new Set([...this.selectedPaths].filter((path) => availablePaths.has(path)));
+    const allVisibleSelected = visibleFiles.length > 0
+      && visibleFiles.every((file) => selected.has(file.filePath));
     return html`
       ${this.#progress()}
       ${this.error
@@ -701,27 +784,110 @@ export class DlInspectorFiles extends LightElement {
         <div class=${fileStyles['file-status']}><div class=${fileStyles.spinner}></div><span>${msg('Loading files...', {id: 'inspectorFiles.loadingFiles'})}</span></div>
       ` : nothing}
       ${!this.loading ? html`
+        ${showFilter || canSelect ? html`
+          <div class=${fileStyles['file-controls']}>
+            <div class=${fileStyles['file-controls-row']}>
+              ${showFilter ? html`
+                <input
+                  type="search"
+                  class="dl-input ${fileStyles['file-filter']}"
+                  data-file-filter
+                  aria-label=${msg('Filter files', {id: 'inspectorFiles.filterFilesAria'})}
+                  placeholder=${msg('Filter files…', {id: 'inspectorFiles.filterFilesPlaceholder'})}
+                  .value=${this.fileFilter}
+                  @input=${(event: Event) => {
+                    this.fileFilter = (event.currentTarget as HTMLInputElement).value;
+                  }}
+                >
+              ` : nothing}
+              ${canSelect ? html`
+                <button
+                  type="button"
+                  class=${`dl-text-action ${fileStyles['file-select-toggle']}`}
+                  data-select-files
+                  ?disabled=${actionsBusy && !selecting}
+                  @click=${this.#toggleSelectMode}
+                >${selecting
+                  ? msg('Cancel', {id: 'inspectorFiles.cancel'})
+                  : msg('Select', {id: 'inspectorFiles.select'})}</button>
+              ` : nothing}
+            </div>
+            ${selecting ? html`
+              <div class="dl-bulk-bar">
+                <button
+                  type="button"
+                  class="dl-text-action"
+                  data-select-all-files
+                  ?disabled=${actionsBusy || visibleFiles.length === 0}
+                  @click=${() => { this.#toggleSelectAll(visibleFiles, allVisibleSelected); }}
+                >${allVisibleSelected
+                  ? msg('Deselect all', {id: 'inspectorFiles.deselectAll'})
+                  : msg('Select all', {id: 'inspectorFiles.selectAll'})}</button>
+                <span class="dl-bulk-count" data-selected-file-count>
+                  ${msg(str`${selected.size} selected`, {id: 'inspectorFiles.nSelected'})}
+                </span>
+                <button
+                  type="button"
+                  class="dl-btn dl-btn-danger-text"
+                  data-delete-selected-files
+                  ?disabled=${selected.size === 0 || actionsBusy}
+                  @click=${(event: Event) => {
+                    this.#deleteTrigger = event.currentTarget as HTMLElement;
+                    const ordered = files
+                      .map((file) => file.filePath)
+                      .filter((path) => selected.has(path));
+                    void this.#deleteFiles(ordered, true);
+                  }}
+                >${msg('Delete', {id: 'inspectorFiles.delete'})}</button>
+              </div>
+            ` : nothing}
+          </div>
+        ` : nothing}
         <div id="file-list" role="list" aria-label=${msg('Processed files', {id: 'inspectorFiles.processedFilesAria'})} tabindex="-1">
           ${repeat(
-            files,
+            visibleFiles,
             (file) => file.filePath,
             (file) => html`
               <div class=${fileStyles['file-item']} role="listitem" data-file-item>
-                <span class=${fileStyles['file-name']} title=${file.filePath}>${file.fileName}</span>
-                ${changes.includes('delete') ? html`
-                <button class=${fileStyles['file-delete']} type="button" data-file-delete
-                        aria-label=${msg(str`Delete ${file.fileName}`, {id: 'inspectorFiles.deleteFileAria'})}
-                        @click=${(event: Event) => {
-                          this.#deleteTrigger = event.currentTarget as HTMLElement;
-                          void this.#deleteFile(file.filePath);
-                        }}>
-                  ${icon('close', {size: 'sm', className: fileStyles['file-delete-icon']})}
-                </button>
-                ` : nothing}
+                ${selecting ? html`
+                  <label class=${fileStyles['file-select-label']}>
+                    <input
+                      type="checkbox"
+                      class="dl-checkbox"
+                      .checked=${selected.has(file.filePath)}
+                      ?disabled=${actionsBusy}
+                      @change=${(event: Event) => {
+                        this.#toggleFileSelection(
+                          file.filePath,
+                          (event.currentTarget as HTMLInputElement).checked,
+                        );
+                      }}
+                    >
+                    <span class=${fileStyles['file-name']} title=${file.filePath}>${file.fileName}</span>
+                  </label>
+                ` : html`
+                  <span class=${fileStyles['file-name']} title=${file.filePath}>${file.fileName}</span>
+                  ${canDelete ? html`
+                  <button class=${fileStyles['file-delete']} type="button" data-file-delete
+                          ?disabled=${actionsBusy}
+                          aria-label=${msg(str`Delete ${file.fileName}`, {id: 'inspectorFiles.deleteFileAria'})}
+                          @click=${(event: Event) => {
+                            this.#deleteTrigger = event.currentTarget as HTMLElement;
+                            void this.#deleteFile(file.filePath);
+                          }}>
+                    ${icon('close', {size: 'sm', className: fileStyles['file-delete-icon']})}
+                  </button>
+                  ` : nothing}
+                `}
               </div>
             `,
           )}
         </div>
+        ${filterQuery && visibleFiles.length === 0 ? html`
+          <p class=${`dl-note ${fileStyles['file-filter-empty']}`} data-file-filter-empty>
+            ${msg('No matching files.', {id: 'inspectorFiles.noMatchingFiles'})}
+          </p>
+        ` : nothing}
         ${loadOlderControl({
           list: 'files',
           pages: this.#olderFiles,

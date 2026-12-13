@@ -2,7 +2,7 @@
 
 [project]
 name = "dlightrag-mineru"
-version = "4.0.4"
+version = "4.0.5"
 description = "Host-side MinerU sidecar manager: install, launch, and background-service it"
 requires-python = ">=3.14"
 license = "Apache-2.0"

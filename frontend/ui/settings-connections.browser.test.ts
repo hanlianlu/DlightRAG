@@ -884,3 +884,113 @@ it('still tells a reader authorizing that the flow failed', async () => {
 
   expect(feature.textContent).to.contain('Authorization failed or expired');
 });
+
+it('exposes an explicit Probe button for enabled or problem cards, shows busy state, and reports the result', async () => {
+  const commands: Wire[] = [];
+  let releaseProbe!: (response: Response) => void;
+  const noTools = {...draft, enabled: true, status: 'no-tools'};
+  window.fetch = async (url, init) => {
+    if (init?.method) {
+      commands.push({url: String(url), method: init.method, body: JSON.parse(String(init.body))});
+      return new Promise<Response>((resolve) => { releaseProbe = resolve; });
+    }
+    return Response.json({revision: '1', connections: [noTools], presets: []});
+  };
+  const feature = mount();
+  const toasts: Array<{message: string; tone?: string}> = [];
+  feature.addEventListener('dl-toast-request', (event) => {
+    toasts.push((event as CustomEvent<{message: string; tone?: string}>).detail);
+  });
+  await openCard(feature, 'fixture');
+
+  const probe = feature.querySelector<HTMLButtonElement>('[data-probe="fixture"]')!;
+  expect(probe).not.to.equal(null);
+  expect(probe.classList.contains('dl-btn')).to.equal(true);
+  expect(probe.textContent!.trim()).to.equal('Probe');
+
+  probe.click();
+  await waitFor(() => commands.length === 1);
+  expect(commands[0]!.url).to.equal('/web/api/connections/mcp/fixture/probe');
+  expect(commands[0]!.method).to.equal('POST');
+  expect(probe.disabled).to.equal(true);
+  expect(probe.getAttribute('aria-busy')).to.equal('true');
+  expect(probe.textContent!.trim()).to.equal('Probing…');
+
+  releaseProbe(Response.json({revision: '2', connections: [published], presets: []}));
+  await waitFor(() => !feature.busy);
+
+  expect(probe.disabled).to.equal(false);
+  expect(probe.hasAttribute('aria-busy')).to.equal(false);
+  expect(probe.textContent!.trim()).to.equal('Probe');
+  expect(feature.querySelector('[data-card="fixture"]')!.closest('article')!.textContent)
+    .to.contain('≈ 12.3K tokens per request · 12 tools');
+  expect(toasts).to.deep.equal([{message: 'External is ready (12 tools).'}]);
+});
+
+it('hides Probe on plain disabled connections and shows an error toast when a probe reports a problem', async () => {
+  const plainDisabled = {...draft, connection_id: 'off', enabled: false, status: 'disabled'};
+  const degraded = {...draft, connection_id: 'bad', label: 'Broken', enabled: false, status: 'degraded'};
+  window.fetch = replies([plainDisabled, degraded]);
+  const feature = mount();
+  const toasts: Array<{message: string; tone?: string}> = [];
+  feature.addEventListener('dl-toast-request', (event) => {
+    toasts.push((event as CustomEvent<{message: string; tone?: string}>).detail);
+  });
+
+  await openCard(feature, 'off');
+  expect(feature.querySelector('[data-probe="off"]')).to.equal(null);
+
+  await openCard(feature, 'bad');
+  const probe = feature.querySelector<HTMLButtonElement>('[data-probe="bad"]')!;
+  expect(probe).not.to.equal(null);
+  probe.click();
+  await waitFor(() => toasts.length === 1);
+  expect(toasts[0]).to.deep.equal({tone: 'error', message: 'Probe for Broken: Not responding.'});
+});
+
+it('confirms and revokes an active OAuth authorization without showing Revoke when already revoked', async () => {
+  const commands: Wire[] = [];
+  let revoked = false;
+  const activeOauth = {...draft, authentication: 'oauth', enabled: true, status: 'ready'};
+  window.fetch = async (url, init) => {
+    if (init?.method) {
+      commands.push({url: String(url), method: init.method, body: JSON.parse(String(init.body))});
+      if (String(url).endsWith('/revoke')) revoked = true;
+    }
+    const current = revoked
+      ? {...activeOauth, enabled: false, status: 'revoked'}
+      : activeOauth;
+    return Response.json({revision: revoked ? '2' : '1', connections: [current], presets: []});
+  };
+  const feature = mount();
+  const toasts: Array<{message: string; tone?: string}> = [];
+  feature.addEventListener('dl-toast-request', (event) => {
+    toasts.push((event as CustomEvent<{message: string; tone?: string}>).detail);
+  });
+  await openCard(feature, 'fixture');
+
+  const revokeBtn = feature.querySelector<HTMLButtonElement>('[data-revoke="fixture"]')!;
+  expect(revokeBtn).not.to.equal(null);
+  expect(revokeBtn.classList.contains('dl-btn')).to.equal(true);
+  expect(revokeBtn.classList.contains('dl-btn-danger-text')).to.equal(true);
+
+  revokeBtn.click();
+  const dialog = feature.querySelector<HTMLDialogElement>('#connections-revoke')!;
+  await waitFor(() => dialog.open);
+  expect(dialog.textContent).to.contain('Revoke authorization for External?');
+  dialog.querySelector<HTMLButtonElement>('button[value="cancel"]')!.click();
+  await waitFor(() => !dialog.open && document.activeElement === revokeBtn);
+  expect(commands).to.deep.equal([]);
+
+  revokeBtn.click();
+  await waitFor(() => dialog.open);
+  dialog.querySelector<HTMLButtonElement>('button[value="revoke"]')!.click();
+  await waitFor(() => commands.length === 1 && !feature.busy);
+
+  expect(commands[0]!.url).to.equal('/web/api/connections/mcp/fixture/revoke');
+  expect(commands[0]!.method).to.equal('POST');
+  expect(commands[0]!.body).to.deep.equal({expected_revision: '1'});
+  expect(feature.querySelector('[data-revoke="fixture"]')).to.equal(null);
+  expect(feature.querySelector('[data-card="fixture"]')!.textContent).to.contain('Revoked');
+  expect(toasts).to.deep.equal([{message: 'Revoked authorization for External.'}]);
+});

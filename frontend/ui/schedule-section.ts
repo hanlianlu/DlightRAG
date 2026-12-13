@@ -13,14 +13,28 @@ import {raise} from '../lib/dom.ts';
 import {LightElement, StoreController} from '../lib/lit-host.ts';
 import {type AppHandles, productionHandles} from '../stores/app-handles.ts';
 
-/** `list` opens the Schedules dialog; the rest are asked of one Schedule (`new` of none). */
-export type ScheduleIntent = 'list' | 'open' | 'new' | 'edit' | 'run' | 'pause' | 'resume' | 'delete';
+/** `list` opens the Schedules dialog; batch intents operate on multiple Schedules; the rest act on one (`new` of none). */
+export type ScheduleIntent =
+  | 'list'
+  | 'open'
+  | 'new'
+  | 'edit'
+  | 'run'
+  | 'pause'
+  | 'resume'
+  | 'delete'
+  | 'clear-done'
+  | 'bulk-pause'
+  | 'bulk-resume'
+  | 'bulk-delete';
 
 /** What a reader asked, and the control they asked with, which focus returns to. */
 export interface ScheduleIntentDetail {
   intent: ScheduleIntent;
-  /** Null for `list` and `new`. */
+  /** Null for `list`, `new`, and batch intents. */
   scheduleId: string | null;
+  /** Selected Schedule IDs for `bulk-pause`, `bulk-resume`, and `bulk-delete`. */
+  scheduleIds?: readonly string[];
   trigger: HTMLElement | null;
 }
 
@@ -48,7 +62,7 @@ export class DlScheduleSection extends LightElement {
 
   protected override render(): TemplateResult {
     const store = this.handles.schedules;
-    const count = store.listState === 'ready' ? store.schedules.length : 0;
+    const count = store.listState === 'ready' ? store.nonCompletedCount : 0;
     return html`
       <button type="button" id="scheduled-btn" class="dl-nav-item" aria-haspopup="dialog"
         @click=${(event: Event) => {

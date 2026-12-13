@@ -453,11 +453,17 @@ it('shows in the open Settings dialog what the sidebar reports of a delete-all t
   window.fetch = async (input, init) => (
     String(input) === '/web/api/conversations' && init?.method === 'DELETE'
       ? new Response(null, {status: 500})
-      : bootstrapResponse(input)
+      : bootstrapResponse(input, [{
+        conversation_id: 'c1',
+        title: 'First chat',
+        created_at: '2026-04-01T00:00:00Z',
+        updated_at: '2026-04-01T00:00:00Z',
+      }])
   );
   const app = document.createElement('dl-app') as DlApp;
   document.body.appendChild(app);
   await app.ready;
+  await waitFor(() => productionHandles().conversations.listState === 'ready');
   const settings = app.querySelector<DlSettingsDialog>('dl-settings-dialog')!;
   await settings.open(null, 'conversations');
   const settingsDialog = dialogNamed(settings, 'Settings')!;

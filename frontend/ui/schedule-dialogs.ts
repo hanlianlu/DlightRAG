@@ -29,10 +29,36 @@ import type {DlScheduleForm, ScheduleFormResult} from './schedule-form.ts';
 import {type DlScheduleList, scheduleStateBadge} from './schedule-list.ts';
 import type {ScheduleIntentDetail} from './schedule-section.ts';
 import './toast.ts';
-import {requestToast} from './toast-request.ts';
 import {type ToastRequestDetail, toastRegionOf} from './toast.ts';
+import {requestToast} from './toast-request.ts';
 
 type PaneMode = 'detail' | 'new' | 'edit';
+
+type DeleteConfirm =
+  | {kind: 'single'; name: string}
+  | {kind: 'clear-done'; count: number}
+  | {kind: 'bulk'; count: number};
+
+const BULK_CONCURRENCY = 4;
+
+async function runBounded<T, R>(
+  items: readonly T[],
+  limit: number,
+  work: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array<R>(items.length);
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      const item = items[index];
+      if (item !== undefined) results[index] = await work(item);
+    }
+  };
+  await Promise.all(Array.from({length: Math.min(limit, items.length)}, () => worker()));
+  return results;
+}
 
 export class DlScheduleDialogs extends LightElement {
   static properties = {
@@ -42,7 +68,8 @@ export class DlScheduleDialogs extends LightElement {
     paneMode: {state: true},
     level: {state: true},
     formSession: {state: true},
-    deleting: {state: true},
+    confirmDelete: {state: true},
+    bulkBusy: {state: true},
   };
 
   declare handles: AppHandles;
@@ -56,8 +83,10 @@ export class DlScheduleDialogs extends LightElement {
   declare level: 'list' | 'pane';
   /** Incremented for each new form session so background store refreshes never reset edits. */
   declare formSession: number;
-  /** The name of the Schedule the delete dialog is asking about, so its copy can name it. */
-  declare deleting: string | null;
+  /** What the confirmation dialog is asking to delete (one Schedule, completed Schedules, or a batch). */
+  declare confirmDelete: DeleteConfirm | null;
+  /** True while a batch operation (Clear done, bulk pause/resume/delete) is running. */
+  declare bulkBusy: boolean;
 
   /** Where focus returns when the workspace dialog closes. */
   #returnFocus: HTMLElement | null = null;
@@ -71,12 +100,16 @@ export class DlScheduleDialogs extends LightElement {
   constructor() {
     super();
     this.handles = productionHandles();
+    this.#list()?.exitSelectMode();
+    this.bulkBusy = false;
+    this.confirmDelete = null;
     this.mounted = false;
     this.selectedId = null;
     this.paneMode = 'detail';
     this.level = 'list';
     this.formSession = 0;
-    this.deleting = null;
+    this.confirmDelete = null;
+    this.bulkBusy = false;
     /** Store reads: Schedules list, loading/error state, and live additions/removals. */
     new StoreController(this, () => [this.handles.schedules]);
   }
@@ -96,7 +129,7 @@ export class DlScheduleDialogs extends LightElement {
 
   protected override willUpdate(): void {
     const store = this.handles.schedules;
-    const schedules = store.schedules;
+    const schedules = store.orderedSchedules;
     const ids = schedules.map((schedule) => schedule.scheduleId);
     if (this.mounted && store.listState === 'ready') {
       const active = document.activeElement;
@@ -194,6 +227,19 @@ export class DlScheduleDialogs extends LightElement {
       return;
     }
 
+    if (ask.intent === 'clear-done') {
+      return this.#clearDone(ask.trigger);
+    }
+    if (ask.intent === 'bulk-pause') {
+      return this.#bulkSetPaused(ask.scheduleIds ?? [], true);
+    }
+    if (ask.intent === 'bulk-resume') {
+      return this.#bulkSetPaused(ask.scheduleIds ?? [], false);
+    }
+    if (ask.intent === 'bulk-delete') {
+      return this.#bulkDelete(ask.scheduleIds ?? [], ask.trigger);
+    }
+
     if (ask.scheduleId !== null && store.listState !== 'ready') {
       await (store.listState === 'idle' ? store.load() : store.refresh());
     }
@@ -252,7 +298,10 @@ export class DlScheduleDialogs extends LightElement {
     if (signal.aborted) return;
     if (this.mounted && this.#dialog()?.open === false) {
       // A previous close event is still queued: reset cleanly before starting this session.
-      this.mounted = false;
+      this.#list()?.exitSelectMode();
+    this.bulkBusy = false;
+    this.confirmDelete = null;
+    this.mounted = false;
       await this.updateComplete;
       if (signal.aborted) return;
     }
@@ -264,8 +313,8 @@ export class DlScheduleDialogs extends LightElement {
     if (options.mode !== 'detail') this.formSession += 1;
     if (options.scheduleId !== null) {
       this.selectedId = options.scheduleId;
-    } else if (options.mode === 'detail' && !this.#phone.matches && store.listState === 'ready' && store.schedules.length > 0) {
-      this.selectedId = store.schedules[0]?.scheduleId ?? null;
+    } else if (options.mode === 'detail' && !this.#phone.matches && store.listState === 'ready' && store.orderedSchedules.length > 0) {
+      this.selectedId = store.orderedSchedules[0]?.scheduleId ?? null;
     } else {
       this.selectedId = null;
     }
@@ -308,10 +357,11 @@ export class DlScheduleDialogs extends LightElement {
     this.#formReturnFocus = null;
     this.paneMode = 'detail';
     if (wasNew) {
+      const ordered = this.handles.schedules.orderedSchedules;
       if (this.#phone.matches) {
         this.level = 'list';
-      } else if (this.selectedId === null && this.handles.schedules.schedules.length > 0) {
-        this.selectedId = this.handles.schedules.schedules[0]?.scheduleId ?? null;
+      } else if (this.selectedId === null && ordered.length > 0) {
+        this.selectedId = ordered[0]?.scheduleId ?? null;
       }
     }
     await this.updateComplete;
@@ -366,7 +416,7 @@ export class DlScheduleDialogs extends LightElement {
     }
     // `gone`: the edited Schedule no longer exists.
     this.paneMode = 'detail';
-    const remaining = this.handles.schedules.schedules;
+    const remaining = this.handles.schedules.orderedSchedules;
     if (this.#phone.matches) {
       this.level = 'list';
       this.selectedId = null;
@@ -434,6 +484,9 @@ export class DlScheduleDialogs extends LightElement {
         requestToast(this, {...notice, tone: toast.tone, action: notice.action && {...notice.action, focus: false}});
       }
     }
+    this.#list()?.exitSelectMode();
+    this.bulkBusy = false;
+    this.confirmDelete = null;
     this.mounted = false;
     this.selectedId = null;
     this.paneMode = 'detail';
@@ -489,20 +542,243 @@ export class DlScheduleDialogs extends LightElement {
   async #delete(schedule: Schedule, trigger: HTMLElement | null): Promise<void> {
     const signal = this.lifetime;
     const dialog = this.querySelector<HTMLDialogElement>('#schedule-delete-dialog');
-    if (signal.aborted || !dialog || this.handles.schedules.isPending(schedule.scheduleId)) return;
+    if (signal.aborted || !dialog || this.bulkBusy || this.handles.schedules.isPending(schedule.scheduleId)) return;
     const returnControl = trigger ?? this.querySelector<HTMLElement>('dl-schedule-detail [data-action="delete"]');
-    this.deleting = schedule.name;
+    this.confirmDelete = {kind: 'single', name: schedule.name};
     await this.updateComplete;
     const answer = await modalResult(this, dialog, () => {
       if (returnControl?.isConnected) returnControl.focus();
     }, signal);
-    this.deleting = null;
+    this.confirmDelete = null;
     if (answer !== 'delete' || signal.aborted) return;
     const outcome = await this.handles.schedules.remove(schedule.scheduleId);
     if (signal.aborted) return;
     if (this.#told(outcome, schedule, msg(str`Could not delete ${schedule.name}.`, {id: 'schedules.deleteFailed'}))) {
       this.#notify({message: msg(str`Deleted ${schedule.name}.`, {id: 'schedules.deleted'})});
     }
+  }
+
+  async #keepFocusInDialog(): Promise<void> {
+    await this.updateComplete;
+    const open = this.openDialog;
+    if (!open) return;
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || !open.contains(active)) {
+      await this.#list()?.focusEntry(this.selectedId);
+    }
+  }
+
+  async #clearDone(trigger: HTMLElement | null): Promise<void> {
+    const signal = this.lifetime;
+    const store = this.handles.schedules;
+    const dialog = this.querySelector<HTMLDialogElement>('#schedule-delete-dialog');
+    if (signal.aborted || !dialog || this.bulkBusy) return;
+    const completed = store.schedules.filter((schedule) => schedule.state === 'completed');
+    if (completed.length === 0) return;
+    const returnControl = trigger ?? this.querySelector<HTMLElement>('dl-schedule-list [data-clear-done]');
+    this.confirmDelete = {kind: 'clear-done', count: completed.length};
+    await this.updateComplete;
+    const answer = await modalResult(this, dialog, () => {
+      if (returnControl?.isConnected) returnControl.focus();
+    }, signal);
+    this.confirmDelete = null;
+    if (answer !== 'delete' || signal.aborted) return;
+    const ids = store.schedules.filter((schedule) => schedule.state === 'completed').map((schedule) => schedule.scheduleId);
+    if (ids.length === 0) return;
+    this.bulkBusy = true;
+    let outcomes: ScheduleOutcome<null>[];
+    try {
+      outcomes = await runBounded(ids, BULK_CONCURRENCY, (id) => store.remove(id));
+    } finally {
+      this.bulkBusy = false;
+    }
+    if (signal.aborted) return;
+    let cleared = 0;
+    let failed = 0;
+    for (const outcome of outcomes) {
+      if (outcome.kind === 'ok' || outcome.kind === 'gone') cleared += 1;
+      else failed += 1;
+    }
+    if (failed === 0 && cleared > 0) {
+      this.#notify({
+        message: cleared === 1
+          ? msg('Cleared 1 completed schedule.', {id: 'schedules.clearedDoneOne'})
+          : msg(str`Cleared ${cleared} completed schedules.`, {id: 'schedules.clearedDoneMany'}),
+      });
+    } else if (failed > 0 && cleared > 0) {
+      this.#notify({
+        tone: 'error',
+        message: msg(str`Cleared ${cleared} completed; ${failed} failed.`, {id: 'schedules.clearedDonePartial'}),
+      });
+    } else if (failed > 0) {
+      this.#notify({
+        tone: 'error',
+        message: msg('Could not clear completed schedules.', {id: 'schedules.clearDoneFailed'}),
+      });
+    }
+    await this.#keepFocusInDialog();
+  }
+
+  async #bulkSetPaused(scheduleIds: readonly string[], pause: boolean): Promise<void> {
+    const signal = this.lifetime;
+    const store = this.handles.schedules;
+    if (signal.aborted || this.bulkBusy) return;
+    const expectedState = pause ? 'active' : 'paused';
+    const ids = scheduleIds.filter((id) => store.get(id)?.state === expectedState);
+    if (ids.length === 0) return;
+    this.bulkBusy = true;
+    let results: {id: string; outcome: ScheduleOutcome<Schedule>}[];
+    try {
+      results = await runBounded(ids, BULK_CONCURRENCY, async (id) => ({
+        id,
+        outcome: await (pause ? store.pause(id) : store.resume(id)),
+      }));
+    } finally {
+      this.bulkBusy = false;
+    }
+    if (signal.aborted) return;
+    let changed = 0;
+    let gone = 0;
+    const failedIds: string[] = [];
+    for (const {id, outcome} of results) {
+      if (outcome.kind === 'ok') changed += 1;
+      else if (outcome.kind === 'gone') gone += 1;
+      else failedIds.push(id);
+    }
+    if (failedIds.length === 0) this.#list()?.exitSelectMode();
+    else this.#list()?.retainSelection(new Set(failedIds));
+
+    if (failedIds.length === 0 && changed > 0) {
+      this.#notify({
+        message: pause
+          ? (changed === 1
+            ? msg('Paused 1 schedule.', {id: 'schedules.bulkPausedOne'})
+            : msg(str`Paused ${changed} schedules.`, {id: 'schedules.bulkPausedMany'}))
+          : (changed === 1
+            ? msg('Resumed 1 schedule.', {id: 'schedules.bulkResumedOne'})
+            : msg(str`Resumed ${changed} schedules.`, {id: 'schedules.bulkResumedMany'})),
+      });
+    } else if (failedIds.length > 0 && changed > 0) {
+      this.#notify({
+        tone: 'error',
+        message: pause
+          ? msg(str`Paused ${changed}; ${failedIds.length} failed.`, {id: 'schedules.bulkPausedPartial'})
+          : msg(str`Resumed ${changed}; ${failedIds.length} failed.`, {id: 'schedules.bulkResumedPartial'}),
+      });
+    } else if (failedIds.length > 0) {
+      this.#notify({
+        tone: 'error',
+        message: pause
+          ? msg('Could not pause selected schedules.', {id: 'schedules.bulkPauseFailed'})
+          : msg('Could not resume selected schedules.', {id: 'schedules.bulkResumeFailed'}),
+      });
+    } else if (gone > 0) {
+      this.#notify({
+        tone: 'error',
+        message: msg('Selected schedules no longer exist.', {id: 'schedules.bulkGone'}),
+      });
+    }
+    await this.#keepFocusInDialog();
+  }
+
+  async #bulkDelete(scheduleIds: readonly string[], trigger: HTMLElement | null): Promise<void> {
+    const signal = this.lifetime;
+    const store = this.handles.schedules;
+    const dialog = this.querySelector<HTMLDialogElement>('#schedule-delete-dialog');
+    if (signal.aborted || !dialog || this.bulkBusy) return;
+    const initialIds = scheduleIds.filter((id) => store.get(id) !== null);
+    if (initialIds.length === 0) return;
+    const returnControl = trigger ?? this.querySelector<HTMLElement>('dl-schedule-list [data-bulk-delete]');
+    this.confirmDelete = {kind: 'bulk', count: initialIds.length};
+    await this.updateComplete;
+    const answer = await modalResult(this, dialog, () => {
+      if (returnControl?.isConnected) returnControl.focus();
+    }, signal);
+    this.confirmDelete = null;
+    if (answer !== 'delete' || signal.aborted) return;
+    const ids = initialIds.filter((id) => store.get(id) !== null);
+    if (ids.length === 0) {
+      this.#list()?.exitSelectMode();
+      await this.#keepFocusInDialog();
+      return;
+    }
+    this.bulkBusy = true;
+    let results: {id: string; outcome: ScheduleOutcome<null>}[];
+    try {
+      results = await runBounded(ids, BULK_CONCURRENCY, async (id) => ({
+        id,
+        outcome: await store.remove(id),
+      }));
+    } finally {
+      this.bulkBusy = false;
+    }
+    if (signal.aborted) return;
+    let deleted = 0;
+    const failedIds: string[] = [];
+    for (const {id, outcome} of results) {
+      if (outcome.kind === 'ok' || outcome.kind === 'gone') deleted += 1;
+      else failedIds.push(id);
+    }
+    if (failedIds.length === 0) this.#list()?.exitSelectMode();
+    else this.#list()?.retainSelection(new Set(failedIds));
+
+    if (failedIds.length === 0 && deleted > 0) {
+      this.#notify({
+        message: deleted === 1
+          ? msg('Deleted 1 schedule.', {id: 'schedules.bulkDeletedOne'})
+          : msg(str`Deleted ${deleted} schedules.`, {id: 'schedules.bulkDeletedMany'}),
+      });
+    } else if (failedIds.length > 0 && deleted > 0) {
+      this.#notify({
+        tone: 'error',
+        message: msg(str`Deleted ${deleted}; ${failedIds.length} failed.`, {id: 'schedules.bulkDeletedPartial'}),
+      });
+    } else if (failedIds.length > 0) {
+      this.#notify({
+        tone: 'error',
+        message: msg('Could not delete selected schedules.', {id: 'schedules.bulkDeleteFailed'}),
+      });
+    }
+    await this.#keepFocusInDialog();
+  }
+
+  #deleteDialogCopy(confirm: DeleteConfirm | null): {title: string; body: string; confirmLabel: string} {
+    if (confirm?.kind === 'clear-done') {
+      return {
+        title: confirm.count === 1
+          ? msg('Clear 1 completed schedule?', {id: 'schedules.clearDoneTitleOne'})
+          : msg(str`Clear ${confirm.count} completed schedules?`, {id: 'schedules.clearDoneTitleMany'}),
+        body: msg(
+          'This deletes their schedule records and run logs. The conversations their runs wrote stay.',
+          {id: 'schedules.clearDoneBody'},
+        ),
+        confirmLabel: msg('Clear done', {id: 'schedules.clearDoneConfirm'}),
+      };
+    }
+    if (confirm?.kind === 'bulk') {
+      return {
+        title: confirm.count === 1
+          ? msg('Delete 1 schedule?', {id: 'schedules.bulkDeleteTitleOne'})
+          : msg(str`Delete ${confirm.count} schedules?`, {id: 'schedules.bulkDeleteTitleMany'}),
+        body: msg(
+          'This stops their future runs and deletes their history. The conversations their runs wrote stay.',
+          {id: 'schedules.bulkDeleteBody'},
+        ),
+        confirmLabel: confirm.count === 1
+          ? msg('Delete schedule', {id: 'schedules.deleteConfirm'})
+          : msg('Delete schedules', {id: 'schedules.bulkDeleteConfirm'}),
+      };
+    }
+    return {
+      title: confirm?.kind === 'single'
+        ? msg(str`Delete ${confirm.name}?`, {id: 'schedules.deleteTitle'})
+        : msg('Delete this schedule?', {id: 'schedules.deleteTitleEmpty'}),
+      body: msg(
+        'This stops its future runs and deletes its history. The conversations its runs wrote stay.',
+        {id: 'schedules.deleteBody'},
+      ),
+      confirmLabel: msg('Delete schedule', {id: 'schedules.deleteConfirm'}),
+    };
   }
 
   #renderPaneBody(selectedSchedule: Schedule | null): TemplateResult {
@@ -565,7 +841,7 @@ export class DlScheduleDialogs extends LightElement {
               data-close aria-label=${msg('Close', {id: 'scheduleDetail.close'})}
               @click=${this.#close}></dl-icon-button>
             <dl-schedule-list class=${styles.listCol} .handles=${this.handles}
-              .selectedId=${navSelectedId}></dl-schedule-list>
+              .selectedId=${navSelectedId} .busy=${this.bulkBusy}></dl-schedule-list>
             <section class=${styles.pane} role="region" aria-labelledby="schedule-pane-title">
               <header class=${styles.paneHeader}>
                 <dl-icon-button class=${styles.back} name="previous" size="md" data-back
@@ -585,21 +861,22 @@ export class DlScheduleDialogs extends LightElement {
           </div>
           <dl-toast-region class="toast"></dl-toast-region>
           <dl-toast-region class="toast" tone="error"></dl-toast-region>` : nothing}
-        <dialog id="schedule-delete-dialog" class="confirm-dialog" aria-labelledby="schedule-delete-title">
-          <form method="dialog" novalidate>
-            <h2 id="schedule-delete-title">${this.deleting
-              ? msg(str`Delete ${this.deleting}?`, {id: 'schedules.deleteTitle'})
-              : msg('Delete this schedule?', {id: 'schedules.deleteTitleEmpty'})}</h2>
-            <p>${msg(
-              'This stops its future runs and deletes its history. The conversations its runs wrote stay.',
-              {id: 'schedules.deleteBody'},
-            )}</p>
-            <div class="dl-dialog-actions">
-              <button type="submit" value="cancel">${msg('Cancel', {id: 'schedules.cancel'})}</button>
-              <button type="submit" value="delete" class="dl-dialog-danger">${msg('Delete schedule', {id: 'schedules.deleteConfirm'})}</button>
-            </div>
-          </form>
-        </dialog>
+        ${this.#renderDeleteDialog()}
+      </dialog>`;
+  }
+
+  #renderDeleteDialog(): TemplateResult {
+    const copy = this.#deleteDialogCopy(this.confirmDelete);
+    return html`
+      <dialog id="schedule-delete-dialog" class="confirm-dialog" aria-labelledby="schedule-delete-title">
+        <form method="dialog" novalidate>
+          <h2 id="schedule-delete-title">${copy.title}</h2>
+          <p>${copy.body}</p>
+          <div class="dl-dialog-actions">
+            <button type="submit" value="cancel">${msg('Cancel', {id: 'schedules.cancel'})}</button>
+            <button type="submit" value="delete" class="dl-dialog-danger">${copy.confirmLabel}</button>
+          </div>
+        </form>
       </dialog>`;
   }
 }

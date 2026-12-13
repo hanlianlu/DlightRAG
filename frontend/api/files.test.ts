@@ -2,7 +2,13 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {getFailedFiles, getFilePanel, startFailedFileRetry} from './files.ts';
+import {
+  deleteFileRequest,
+  deleteFilesRequest,
+  getFailedFiles,
+  getFilePanel,
+  startFailedFileRetry,
+} from './files.ts';
 
 const originalDocument = globalThis.document;
 const originalFetch = globalThis.fetch;
@@ -99,6 +105,48 @@ test('failed-file recovery uses bounded pages and accepts a durable Run', async 
       url: '/web/api/files/retry?workspace=finance',
       method: 'POST',
       headers: {'X-CSRF-Token': 'test-token'},
+    },
+  ]);
+});
+
+test('deleteFileRequest and deleteFilesRequest send repeated file_path query params with CSRF header', async () => {
+  const seen: Array<{url: string; method: string; headers?: HeadersInit; signal: AbortSignal | null | undefined}> = [];
+  globalThis.fetch = async (input, init) => {
+    seen.push({
+      url: String(input),
+      method: init?.method ?? 'GET',
+      headers: init?.headers,
+      signal: init?.signal,
+    });
+    return new Response(JSON.stringify({
+      run_id: 'run-del-1',
+      run_kind: 'corpus_mutation',
+      lane: 'corpus_mutation',
+      workspace: 'finance',
+      status: 'queued',
+      status_url: '/web/api/corpus-runs/run-del-1',
+      events_url: '/web/api/corpus-runs/run-del-1/events',
+      cancel_url: '/web/api/corpus-runs/run-del-1',
+      resume_url: '/web/api/corpus-runs/run-del-1/resume',
+    }), {status: 202, headers: {'Content-Type': 'application/json'}});
+  };
+  const controller = new AbortController();
+
+  await deleteFileRequest('finance', '/docs/one.pdf', controller.signal);
+  await deleteFilesRequest('finance', ['/docs/a.pdf', '/docs/b.pdf'], controller.signal);
+
+  assert.deepEqual(seen, [
+    {
+      url: '/web/api/files?workspace=finance&file_path=%2Fdocs%2Fone.pdf',
+      method: 'DELETE',
+      headers: {'X-CSRF-Token': 'test-token'},
+      signal: controller.signal,
+    },
+    {
+      url: '/web/api/files?workspace=finance&file_path=%2Fdocs%2Fa.pdf&file_path=%2Fdocs%2Fb.pdf',
+      method: 'DELETE',
+      headers: {'X-CSRF-Token': 'test-token'},
+      signal: controller.signal,
     },
   ]);
 });
