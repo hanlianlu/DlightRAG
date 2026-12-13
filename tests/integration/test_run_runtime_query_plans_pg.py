@@ -52,6 +52,9 @@ async def test_runtime_backlog_queries_use_bounded_indexes() -> None:
         )
 
         async with pool.acquire() as connection, connection.transaction():
+            # Seed finished history so partial active-run indexes (`WHERE status IN ('queued', 'running')`)
+            # are meaningfully narrower than full-table indexes, as in production.
+            await connection.execute(_HISTORY, "history-owner", 1_000)
             await connection.execute("ANALYZE dlightrag_runs")
             await connection.execute("ANALYZE dlightrag_run_events")
             await connection.execute("SET LOCAL enable_seqscan = off")
@@ -81,6 +84,20 @@ async def test_runtime_backlog_queries_use_bounded_indexes() -> None:
                 ["corpus_mutation"],
                 ["corpus_mutation"],
             )
+            query_claim = await _plan(
+                connection,
+                "SELECT r.owner_id, r.run_id FROM dlightrag_runs r "
+                "WHERE r.run_kind = ANY($2::text[]) AND r.lane = ANY($3::text[]) "
+                "AND r.cancel_requested_at IS NULL "
+                "AND (r.next_attempt_at IS NULL OR r.next_attempt_at <= NOW()) "
+                "AND (r.status = 'queued' OR "
+                "(r.status = 'running' AND r.lease_expires_at < NOW() "
+                "AND r.reclaims_without_progress < $1)) "
+                "ORDER BY r.created_at, r.run_id LIMIT 1",
+                MAX_RECLAIMS_WITHOUT_PROGRESS,
+                ["retrieval"],
+                ["query"],
+            )
             events = await _plan(
                 connection,
                 "SELECT event_sequence, event_type, payload, created_at "
@@ -97,7 +114,9 @@ async def test_runtime_backlog_queries_use_bounded_indexes() -> None:
             "idx_dlightrag_runs_claim" in admission_limit
             or "idx_dlightrag_runs_mutation_fifo" in admission_limit
         )
-        assert "idx_dlightrag_runs_claim" in mutation_fifo
+        assert "Seq Scan" not in query_claim
+        assert "idx_dlightrag_runs_claim" in query_claim
+        assert "Seq Scan" not in mutation_fifo
         assert "idx_dlightrag_runs_mutation_fifo" in mutation_fifo
         assert "dlightrag_run_events_pkey" in events
 

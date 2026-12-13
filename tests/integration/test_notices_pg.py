@@ -644,3 +644,30 @@ async def test_an_owners_erasure_covers_their_notices_and_their_receipts_on_the_
         receipts = await conn.fetch("SELECT reader_owner_id FROM dlightrag_notice_reads")
     assert sorted(row["reader_owner_id"] for row in receipts) == ["erin"] * 4
     assert (await store.unread(Reader("erin", deployment=False), types=types)).action == 0
+
+
+async def test_push_subscription_store_claims_due_subscriptions(
+    pool: Any, store: PGNoticeStore
+) -> None:
+    from dlightrag.adapters.postgres.notices_push import PGPushSubscriptionStore
+    from dlightrag.application.access.principal import UserContext
+
+    push_store = PGPushSubscriptionStore(pool=pool)
+
+    sub_id = str(uuid.uuid7())
+    await push_store.upsert(
+        subscription_id=sub_id,
+        owner_id="dave",
+        endpoint_hash="hash-dave-1",
+        key_id="kid-1",
+        envelope="sealed-payload",
+        principal=UserContext(user_id="dave", auth_mode="disabled"),
+        locale="en",
+        origin="https://example.test",
+    )
+    service = _service(store)
+    await service.raise_notice(_paused("due-push"))
+
+    claimed = await push_store.claim_due(limit=10, lease_seconds=60)
+    assert [sub.subscription_id for sub in claimed.subscriptions] == [sub_id]
+    assert claimed.max_seq >= 1

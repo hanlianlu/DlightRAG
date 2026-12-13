@@ -179,6 +179,7 @@ _SUB_COLUMNS = (
     "subscription_id, owner_id, endpoint_hash, key_id, envelope, principal, locale, origin, "
     "created_at, renewed_at, delivered_seq, window_started_at, sent_in_window, failures, next_attempt_at"
 )
+_SUB_COLUMNS_S = ", ".join(f"s.{col.strip()}" for col in _SUB_COLUMNS.split(","))
 
 _SELECT_SUB_ID_BY_OWNER_HASH = """
 SELECT subscription_id
@@ -254,7 +255,7 @@ UPDATE dlightrag_push_subscriptions s
 SET next_attempt_at = clock_timestamp() + make_interval(secs => $2)
 FROM due
 WHERE s.subscription_id = due.subscription_id
-RETURNING {_SUB_COLUMNS}, clock_timestamp() AS claimed_at,
+RETURNING {_SUB_COLUMNS_S}, clock_timestamp() AS claimed_at,
           COALESCE((SELECT max(opened_seq) FROM dlightrag_notices), 0) AS current_max_seq
 """  # noqa: S608 - only constants are spliced in
 

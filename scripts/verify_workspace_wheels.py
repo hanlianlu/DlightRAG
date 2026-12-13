@@ -1438,12 +1438,22 @@ def _venv_executable(venv: Path, name: str) -> Path:
     return venv / "bin" / name
 
 
+def _uv_override_dependencies(config_path: Path) -> tuple[str, ...]:
+    data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    uv_config = data.get("tool", {}).get("uv", {})
+    raw = uv_config.get("override-dependencies", ()) if isinstance(uv_config, dict) else ()
+    if not isinstance(raw, list):
+        return ()
+    return tuple(str(entry).strip() for entry in raw if str(entry).strip())
+
+
 def smoke_installed(dist_dir: Path, *, config_path: Path) -> None:
     dist_dir = dist_dir.resolve()
     config_path = config_path.resolve()
     uv_executable = shutil.which("uv")
     if uv_executable is None:
         raise ValueError("uv is required to smoke installed wheels")
+    overrides = _uv_override_dependencies(config_path)
     smoke_cases = (("memory", ("dlightrag-memory",), _MEMORY_SMOKE),)
     required_distributions = {
         requirement.partition("[")[0]
@@ -1470,6 +1480,11 @@ def smoke_installed(dist_dir: Path, *, config_path: Path) -> None:
                 env=base_env,
             )
             python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            override_args: list[str] = []
+            if overrides:
+                overrides_file = temp / "overrides.txt"
+                overrides_file.write_text("\n".join(overrides) + "\n", encoding="utf-8")
+                override_args = ["--overrides", str(overrides_file)]
             _run_checked(
                 [
                     uv_executable,
@@ -1477,6 +1492,7 @@ def smoke_installed(dist_dir: Path, *, config_path: Path) -> None:
                     "install",
                     "--python",
                     str(python),
+                    *override_args,
                     *(
                         f"{requirement} @ {wheel_paths[requirement.partition('[')[0]].as_uri()}"
                         if "[" in requirement
@@ -1498,6 +1514,11 @@ def smoke_installed(dist_dir: Path, *, config_path: Path) -> None:
             env=base_env,
         )
         python = _venv_executable(venv, "python")
+        override_args = []
+        if overrides:
+            overrides_file = temp / "overrides.txt"
+            overrides_file.write_text("\n".join(overrides) + "\n", encoding="utf-8")
+            override_args = ["--overrides", str(overrides_file)]
         _run_checked(
             [
                 uv_executable,
@@ -1505,6 +1526,7 @@ def smoke_installed(dist_dir: Path, *, config_path: Path) -> None:
                 "install",
                 "--python",
                 str(python),
+                *override_args,
                 *(str(_wheel_path(dist_dir, distribution)) for distribution in _EXPECTED_PACKAGES),
             ],
             cwd=temp,
