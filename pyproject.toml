@@ -121,6 +121,7 @@ dev = [
     # Tokenizes a Skill hub in its unit test. The budget is published in tokens, and a word
     # count misreads a Chinese hub by several times, so the measurement has to be real.
     "tiktoken>=0.14.0",
+    "pytest-xdist>=3.9.0",
 ]
 
 [project.urls]

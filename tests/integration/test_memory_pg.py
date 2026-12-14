@@ -62,7 +62,6 @@ from dlightrag.agent_modules.profile_memory.tools import (
 )
 from dlightrag.application.memory.embedder import HeadMemoryEmbedder
 from dlightrag.application.memory.errors import MemoryDisabledError
-from dlightrag.application.memory.fingerprints import restated_space
 from dlightrag.application.memory.memory_list import MemoryListPageRequest
 from dlightrag.application.memory.service import MemoryService
 from dlightrag.application.model_connections.registry import (
@@ -1752,76 +1751,6 @@ async def _set_fingerprint(store: PostgresMemoryStore, memory_id: str | None, va
             value,
             uuid.UUID(memory_id),
         )
-
-
-async def test_pg_restating_reaches_only_the_legacy_fingerprints_and_the_head_reaches_them() -> (
-    None
-):
-    """The shapes the earlier release wrote for DlightRAG's wire protocols are restated to a
-    model and dimension, once; what is not that shape is left alone; and the dense leg of the
-    head's embedding then reads the rows that were its model's."""
-    deployment = await Deployment().start()
-    await deployment.publish_embedding(**_VOYAGE)
-    embedder = _head_embedder(deployment, _HeadVectors())
-    space = vector_space("voyage-multimodal-3.5", 1024)
-    async with _scratch_store(embedder) as store:
-        memory = Memory(store)
-        bodies = {
-            "hashed": "Prefers green tea.",
-            "plain": "Drinks black tea.",
-            "colon": "Brews oolong tea.",
-            "at_slash": "Sips white tea.",
-            "slash": "Steeps mate tea.",
-            "restated": "Likes iced tea.",
-            "no_vector": "Pours herbal tea.",
-            "foreign": "Serves hot tea.",
-            "other_provider": "Stirs chai tea.",
-        }
-        rows = {name: (await _remember(memory, body)).memory_id for name, body in bodies.items()}
-        legacy = {
-            "hashed": f"voyage:voyage-multimodal-3.5@{_HASH}",
-            # The old code left the endpoint out where it had none.
-            "plain": "voyage:voyage-multimodal-3.5",
-            "colon": f"openai_compatible:nomic-embed-text:latest@{_HASH}",
-            "at_slash": f"openai_compatible:@cf/baai/bge-m3@{_HASH}",
-            "slash": f"jina:BAAI/bge-m3@{_HASH}",
-            "no_vector": f"voyage:voyage-multimodal-3.5@{_HASH}",
-            "foreign": "test:retired@local",
-            "other_provider": f"acme:their-model@{_HASH}",
-        }
-        for name, fingerprint in legacy.items():
-            await _set_fingerprint(store, rows[name], fingerprint)
-        async with store._pool.acquire() as conn:  # type: ignore[union-attr]
-            await conn.execute(
-                "UPDATE dlightrag_memory_records SET embedding = NULL WHERE memory_id = $1",
-                uuid.UUID(str(rows["no_vector"])),
-            )
-        assert await _dense_ids(store, "tea") == [rows["restated"]]
-
-        await store.restate_fingerprints(restated_space)
-
-        expected = {
-            "hashed": space,
-            "plain": space,
-            "colon": vector_space("nomic-embed-text:latest", 1024),
-            "at_slash": vector_space("@cf/baai/bge-m3", 1024),
-            "slash": vector_space("BAAI/bge-m3", 1024),
-            "restated": space,
-            # A row with no vector has no space, and what DlightRAG never wrote is not its to touch.
-            "no_vector": legacy["no_vector"],
-            "foreign": legacy["foreign"],
-            "other_provider": legacy["other_provider"],
-        }
-        assert await _fingerprints(store) == {rows[name]: value for name, value in expected.items()}
-        # The head's dense leg reads the rows that were its model's, and only those.
-        assert set(await _dense_ids(store, "tea")) == {
-            rows["hashed"],
-            rows["plain"],
-            rows["restated"],
-        }
-        before = await _fingerprints(store)
-        await store.restate_fingerprints(restated_space)
-        assert await _fingerprints(store) == before
 
 
 async def test_pg_restating_walks_the_key_in_batches_and_gives_the_rule_the_columns_dimension() -> (

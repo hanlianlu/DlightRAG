@@ -547,7 +547,6 @@ class Application:
         """
         from dlightrag.engine.runtime.errors import RunSchemaError
 
-        from .memory.fingerprints import restated_space
         from .web_conversations.models import WebConversationSchemaError
 
         components = self._components
@@ -559,9 +558,6 @@ class Application:
                 await components.memory_store.verify()
             else:
                 await components.memory_store.initialize()
-                # Once the store has its schema, and before anything serves recall. It never
-                # raises: a failure only turns Memory's dense leg off until the next start.
-                await components.memory_store.restate_fingerprints(restated_space)
         except RunSchemaError, WebConversationSchemaError:
             raise
         except Exception as exc:

@@ -183,9 +183,6 @@ class _MemoryStore(_Collaborator):
     async def verify(self) -> None:
         self._record("verify")
 
-    async def restate_fingerprints(self, rule: Any) -> None:
-        self._record("restate_fingerprints")
-
 
 class _CancellationListener:
     def __init__(self, recorder: _Recorder) -> None:
@@ -556,7 +553,6 @@ async def test_application_exposes_only_typed_services_and_closes_in_dependency_
         "run_store:initialize:False",
         "web_store:initialize:False",
         "memory_store:initialize",
-        "memory_store:restate_fingerprints",
         "run_store:iter_active_run_requirements",
         "corpora:initialize",
         f"pool:acquire:{normalize_workspace(test_config.deployment.workspace)}",
@@ -823,8 +819,7 @@ async def test_key_ring_maintenance_runs_from_the_stores_start_to_the_applicatio
     # It needs the table the run stores create, and runs before anything starts claiming Runs.
     started = parts.recorder.started()
     assert (
-        started.index("key_ring_maintenance:start")
-        == started.index("memory_store:restate_fingerprints") + 1
+        started.index("key_ring_maintenance:start") == started.index("memory_store:initialize") + 1
     )
     assert started.index("key_ring_maintenance:start") < started.index("coordinator:start")
 
@@ -1032,10 +1027,9 @@ async def test_a_reader_validates_the_durable_schema_it_does_not_own(
     started = parts.recorder.started()
     assert "run_store:initialize:True" in started
     assert "web_store:initialize:True" in started
-    # A reader only follows the schema a writer set up, and restates nothing in it.
+    # A reader only follows the schema a writer set up.
     assert "memory_store:verify" in started
     assert "memory_store:initialize" not in started
-    assert "memory_store:restate_fingerprints" not in started
 
 
 async def test_a_non_web_process_does_not_start_conversation_retention(
