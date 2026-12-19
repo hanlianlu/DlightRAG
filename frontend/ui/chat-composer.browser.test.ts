@@ -7,7 +7,7 @@ import {sendKeys} from '@web/test-runner-commands';
 import {AGENT_EFFORT_STORAGE_KEY} from '../lib/agent-effort.ts';
 import {setLanguagePreference} from '../i18n/locale.ts';
 import {policy, restoreChatFeatureFixtures} from '../testing/chat-feature.ts';
-import {waitFor, chooseFiles} from '../testing/dom.ts';
+import {waitFor, chooseFiles, pageGoesAway} from '../testing/dom.ts';
 import './chat-composer.ts';
 import './chat-feature.ts';
 import {forgetStoredDraft, type ComposerSubmitDetail, type DlChatComposer} from './chat-composer.ts';
@@ -35,11 +35,6 @@ async function type(composer: DlChatComposer, text: string): Promise<void> {
 
 function boxOf(composer: DlChatComposer): string {
   return composer.querySelector<HTMLTextAreaElement>('.composer-input')!.value;
-}
-
-/** What the page does when the browser takes it away: the message is written before it goes. */
-function pageGoesAway(): void {
-  window.dispatchEvent(new Event('pagehide'));
 }
 
 const settle = (): Promise<void> => new Promise((resolve) => { setTimeout(resolve, 500); });

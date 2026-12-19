@@ -71,10 +71,8 @@ class CorpusChunkStore(MetadataScopeStore, Protocol):
 class ChunkVectorStore(Protocol):
     """DlightRAG's own operations on LightRAG's chunk vectors.
 
-    A vector storage DlightRAG supports in full provides them all: search scoped
-    by document metadata where the vectors live, and fused visual vectors written
-    over the text vectors LightRAG inserted. A workspace on a vector storage
-    without them keeps LightRAG's own vector operations only.
+    Search scoped by document metadata where the vectors live, and fused visual
+    vectors written over the text vectors LightRAG inserted.
     """
 
     async def search(

@@ -482,14 +482,6 @@ class WorkspaceRag:
             "LightRAG storages %s",
             "attached (read-only)" if settings.read_only else "initialized",
         )
-        if self._direct_image_embedding_enabled and corpus_stores.chunk_vectors is None:
-            from dlightrag.engine.rag.lightrag.stores import UNFUSED_VECTOR_STORAGE
-
-            # The probe settled on fused visual vectors that only a storage with
-            # DlightRAG's vector operations can hold: refuse now, before ingestion
-            # writes a document the runtime cannot complete.
-            raise ValueError(UNFUSED_VECTOR_STORAGE)
-
         # Wrap chunks_vdb for metadata in-filtering
         if lightrag.chunks_vdb is not None:
             from dlightrag.engine.rag.retrieval.filtering import FilteredVectorStorage
@@ -497,7 +489,6 @@ class WorkspaceRag:
             filtered_vdb = FilteredVectorStorage(
                 original=lightrag.chunks_vdb,
                 embedding_func=models.runtime.embedding_func,
-                visibility_lookup=corpus_stores.metadata_index,
                 chunk_vectors=corpus_stores.chunk_vectors,
             )
             lightrag.chunks_vdb = filtered_vdb  # type: ignore[assignment]
@@ -511,7 +502,6 @@ class WorkspaceRag:
 
             lightrag.text_chunks = FilteredChunkStore(  # type: ignore[assignment]
                 original=lightrag.text_chunks,
-                visibility_lookup=corpus_stores.metadata_index,
                 scoped_reader=corpus_stores.scoped_chunk_reader,
             )
 

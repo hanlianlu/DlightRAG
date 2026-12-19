@@ -24,13 +24,6 @@ class _StatusModel(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
 
-class HealthStorageResponse(_StatusModel):
-    vector: str
-    graph: str
-    kv: str
-    doc_status: str
-
-
 class HealthComponentResponse(_StatusModel):
     status: Literal["healthy", "degraded", "starting", "unknown", "stopped"]
     detail: str | None = None
@@ -102,7 +95,6 @@ class HealthResponse(_StatusModel):
     models: ModelsHealthResponse
     crafted_by: str
     maintained_by: str
-    storage: HealthStorageResponse
     components: dict[str, HealthComponentResponse]
     warnings: list[str] | None = None
     answer_image_capability: AnswerImageCapabilityResponse | None = None
@@ -143,12 +135,6 @@ async def health(request: Request) -> dict[str, object]:
         "models": application_health.models,
         "crafted_by": "hllyu",
         "maintained_by": "HanlianLyu",
-        "storage": {
-            "vector": config.storage.lightrag.vector_storage,
-            "graph": config.storage.lightrag.graph_storage,
-            "kv": config.storage.lightrag.kv_storage,
-            "doc_status": config.storage.lightrag.doc_status_storage,
-        },
         "components": application_health.components,
         "answer_image_capability": application_health.answer_image_capability,
     }

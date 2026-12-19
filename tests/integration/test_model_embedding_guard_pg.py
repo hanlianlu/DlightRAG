@@ -116,8 +116,6 @@ async def test_the_guard_reads_every_workspaces_baselines_and_memorys_column(
     try:
         held = PGHeldEmbeddings(
             lightrag_environment=database,
-            kv_storage="PGKVStorage",
-            vector_storage="PGVectorStorage",
             pool=pool,
         )
         # A deployment that has registered no workspace and used no Memory holds nothing.
@@ -171,8 +169,6 @@ async def test_baselines_that_cannot_be_read_refuse_the_publication_and_say_wher
     )
     held = PGHeldEmbeddings(
         lightrag_environment=database,
-        kv_storage="PGKVStorage",
-        vector_storage="PGVectorStorage",
         pool=pool,
     )
     caplog.set_level(logging.WARNING)

@@ -365,7 +365,7 @@ must also read.
 | `access.*` (mode, API token, JWT issuer, audience, rules) | decides who is an administrator, so it cannot be edited by one |
 | Sandbox service API key ([ADR 0122](0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)) | Compose passes the same value to the OpenSandbox server |
 | OTLP headers | telemetry starts before the database is reachable |
-| Mailbox S3 keys, the MinerU token, the blob connection string, `AWS_*`, the Milvus token | credentials of other services, some read by processes that never open the database |
+| Mailbox S3 keys, the MinerU token, the blob connection string, `AWS_*` | credentials of other services, some read by processes that never open the database |
 
 The **key ring is not an environment variable**: it is the working-directory file `connection-keyring.json`, created
 by the first writer (a reader never creates one) and mounted, in SaaS, from the same secret store that mounts the

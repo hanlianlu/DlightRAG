@@ -67,3 +67,20 @@ export function chooseFiles(host: ParentNode, files: readonly File[]): void {
   input.files = transfer.files;
   input.dispatchEvent(new Event('change', {bubbles: true}));
 }
+
+/**
+ * What the page does when the browser takes it away: `pagehide` reaches the page's own listeners.
+ * The test runner's dev server also closes its socket on `pagehide`, so that a page it navigates
+ * away from does not linger in the back/forward cache, and a runner whose socket closes mid-test
+ * ends the file as interrupted. A synthetic event is no navigation: the socket stays open for it.
+ */
+export function pageGoesAway(): void {
+  const runner = (window as unknown as {__WDS_WEB_SOCKET__?: {webSocket: WebSocket}}).__WDS_WEB_SOCKET__;
+  const socket = runner?.webSocket;
+  if (socket) socket.close = () => undefined;
+  try {
+    window.dispatchEvent(new Event('pagehide'));
+  } finally {
+    if (socket) delete (socket as {close?: unknown}).close;
+  }
+}

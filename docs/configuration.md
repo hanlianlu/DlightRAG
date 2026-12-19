@@ -164,7 +164,6 @@ settings, with an error that names the field and never repeats the value:
 
 - `corpus.sidecars.mineru.official_endpoint`, `.local_endpoint`, and
   `corpus.sidecars.docling.endpoint`
-- `storage.lightrag.milvus_uri`
 - `access.jwt_issuer`, `access.jwt_jwks_url`, `access.web_identity.issuer`, and
   `access.web_identity.jwks_url`
 - `interfaces.mcp.resource_server_url` and `observability.otlp_endpoint`
@@ -174,7 +173,7 @@ settings, with an error that names the field and never repeats the value:
 - `answer.agent.browser.endpoints[]`, `.headed_endpoints[]`, and `.egress_proxy`
 
 Put the credential in the service's own secret setting instead (`api_key`,
-`api_token`, `milvus_token`, and so on). A model catalogue entry published at
+`api_token`, and so on). A model catalogue entry published at
 runtime, and a Model Connection's `base_url`, is refused the same way.
 
 ## Container And Kubernetes Contract
@@ -814,51 +813,20 @@ bytes, and an explicitly supplied mirror `download_uri` has its own routing.
 
 ## PostgreSQL And Process Role
 
-DlightRAG requires PostgreSQL 19 for KV, graph, document status, BM25, metadata,
-and Operational State. LightRAG's storage names stay at these defaults:
+DlightRAG requires PostgreSQL 19 for KV, vectors, graph, document status, BM25,
+metadata, and Operational State. LightRAG runs on `PGKVStorage`, `PGVectorStorage`
+(pgvector), `PGTableGraphStorage`, and `PGDocStatusStorage`. They are fixed in code, not
+settings: `storage.lightrag` takes only the [vector index fields](#vector-index-fields),
+and any other key under it is refused at startup. Connection budgets and pool sizing are
+in [PostgreSQL](postgresql.md#tuning-boundaries).
 
 ```yaml
 storage:
-  lightrag:
-    vector_storage: PGVectorStorage
-    graph_storage: PGTableGraphStorage
-    kv_storage: PGKVStorage
-    doc_status_storage: PGDocStatusStorage
   postgres:
     pool_min_size: 2
     pool_max_size: 16
     lightrag_pool_max_size: 16
 ```
-
-`kv_storage`, `graph_storage`, and `doc_status_storage` accept only the values
-above. The only vector alternative is LightRAG's `MilvusVectorDBStorage`; every
-other storage class is rejected rather than substituted. Connection budgets and
-pool sizing are in [PostgreSQL](postgresql.md#tuning-boundaries).
-
-For a writer deployment using Milvus or a Milvus-compatible Zilliz endpoint,
-install the client extra (`dlightrag[milvus]`) and select:
-
-```yaml
-storage:
-  lightrag:
-    vector_storage: MilvusVectorDBStorage
-    milvus_uri: https://example-compatible-endpoint
-    milvus_db_name: default
-```
-
-Keep `milvus_token` in `DLIGHTRAG_STORAGE__LIGHTRAG__MILVUS_TOKEN`. Resolved
-DlightRAG values overwrite inherited `MILVUS_URI`, `MILVUS_TOKEN`, and
-`MILVUS_DB_NAME`; an unset optional binding leaves the corresponding upstream
-environment behavior untouched. DlightRAG never connects to Milvus for health
-checks and never creates, copies, or drops Milvus infrastructure itself. Zilliz
-uses `MilvusVectorDBStorage`, not a separate storage class.
-
-DlightRAG's own chunk-vector operations exist for `PGVectorStorage` only, so on
-Milvus a metadata scope filters vector results after retrieval rather than
-inside the search, and a workspace whose embedding settles on fused visual
-vectors refuses to start (set the embedding's `input_modality: text`). Readers
-and workspace promotion require `PGVectorStorage`; LightRAG offers no
-non-mutating reader attach for an external vector adapter.
 
 | Field | Default | Meaning |
 |---|---|---|
@@ -867,10 +835,6 @@ non-mutating reader attach for an external vector adapter.
 | `deployment.working_dir` | `./dlightrag_storage` | Corpus/input/artifact root; resolved absolute. Operators place local sources in `inputs/<workspace>`, which DlightRAG only reads; `corpus/` is DlightRAG's own |
 | `deployment.goal_recovery` | `true` | Whether this process runs Goal recovery — the startup scan and a scan about once a minute. Each pass continues every active Goal whose Session is idle, delivers a continuation a previous process left pending, and takes up a Goal with no answer Run to continue from through its Web conversation. It also starts the turns an owner's `active_answer_runs` limit held back (queued messages, a goal's round, a message's wake) once the owner has a place free. The Web/API process keeps it on; a second process such as the MCP service sets `DLIGHTRAG_DEPLOYMENT__GOAL_RECOVERY=false` so only one process scans. Rounds stay fenced by the durable goal's compare-and-set revision and the pending-round row either way ([ADR 0077](adr/0077-goal-mode-continues-automatically-and-pause-stops-the-running-round.md)) |
 | `deployment.schedules` | `true` | Whether this process looks for due Schedules about every `schedules.look_interval_seconds` and starts their Runs. It does not decide whether the Agent holds the Schedule tools: a Run is accepted with them or without them, whichever process accepts it, and any process executes it as accepted. A fire becomes a Web conversation turn, so only a process that hosts Web conversations looks even when this is on; the MCP-only service sets `DLIGHTRAG_DEPLOYMENT__SCHEDULES=false`, as it does for goal recovery. Any number of processes may look: the database gives each slot to one of them ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md)) |
-| `storage.lightrag.vector_storage` | `PGVectorStorage` | `PGVectorStorage` or explicit `MilvusVectorDBStorage` |
-| `storage.lightrag.milvus_uri` | unset | Optional `MILVUS_URI` bridge; may be a Milvus-compatible Zilliz URI |
-| `storage.lightrag.milvus_token` | unset | Optional secret `MILVUS_TOKEN` bridge |
-| `storage.lightrag.milvus_db_name` | unset | Optional `MILVUS_DB_NAME` bridge |
 | `storage.postgres.host` | `localhost` | PostgreSQL host |
 | `storage.postgres.port` | `5432` | PostgreSQL port |
 | `storage.postgres.user` | `dlightrag` | Login role |
@@ -947,6 +911,7 @@ Advanced fields:
 | `bm25_profiles` | built-in language set | pg_textsearch index signatures and language labels |
 | `rrf_k` | `60` | Reciprocal-rank fusion constant |
 | `metadata_filter_exact_vector_threshold` | `8192` | Exact vector scoring cutoff for a filtered candidate set |
+| `vector_cosine_threshold` | `0.2` | `[0, 1)`; a chunk, entity or relationship vector is returned only when its cosine similarity to the query is above it. Read when LightRAG is built, so a change takes a restart |
 | `max_entity_tokens` | `6000` | KG entity context ceiling |
 | `max_relation_tokens` | `8000` | KG relation context ceiling |
 | `max_total_tokens` | `40000` | Total LightRAG context ceiling |
@@ -1612,10 +1577,4 @@ storage:
     hnsw_m: 32
     hnsw_ef_construction: 256
     hnsw_ef_search: 256
-    vector_db_kwargs: {}
 ```
-
-`vector_db_kwargs` holds at most 16 scalar adapter options in 4096 encoded
-bytes; secrets and endpoint URIs are rejected. Milvus accepts only LightRAG's
-documented index, metric, HNSW, SQ, and IVF keys and
-`cosine_better_than_threshold`.

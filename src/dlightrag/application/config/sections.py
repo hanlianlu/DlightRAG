@@ -14,7 +14,6 @@ them, so constructing a configuration never mutates the process environment.
 """
 
 import json
-import math
 import os
 import re
 import warnings
@@ -1211,7 +1210,7 @@ class PostgresSettings(FrozenSettings):
 
 
 class LightRAGStorageSettings(FrozenSettings):
-    """Deployment-static LightRAG storage names and narrow vector bindings."""
+    """Deployment-static PostgreSQL vector index settings of LightRAG's corpus storage."""
 
     model_config = ConfigDict(
         extra="forbid",
@@ -1224,80 +1223,6 @@ class LightRAGStorageSettings(FrozenSettings):
     hnsw_m: int = 32
     hnsw_ef_construction: int = 256
     hnsw_ef_search: int = 256
-    vector_storage: Literal["PGVectorStorage", "MilvusVectorDBStorage"] = "PGVectorStorage"
-    graph_storage: Literal["PGTableGraphStorage"] = "PGTableGraphStorage"
-    kv_storage: Literal["PGKVStorage"] = "PGKVStorage"
-    doc_status_storage: Literal["PGDocStatusStorage"] = "PGDocStatusStorage"
-    milvus_uri: ServiceUrl | None = Field(default=None, repr=False)
-    milvus_token: str | None = Field(default=None, repr=False)
-    milvus_db_name: str | None = None
-    vector_db_kwargs: Mapping[str, Any] = Field(default_factory=dict)
-
-    @field_validator("milvus_uri", "milvus_token", "milvus_db_name", mode="before")
-    @classmethod
-    def _normalize_optional_milvus_binding(cls, value: Any) -> Any:
-        if value is None:
-            return None
-        if not isinstance(value, str):
-            return value
-        return value.strip() or None
-
-    @field_validator("vector_db_kwargs", mode="after")
-    @classmethod
-    def _freeze_vector_kwargs(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
-        if len(value) > 16:
-            raise ValueError("vector_db_kwargs accepts at most 16 entries")
-        normalized: dict[str, Any] = {}
-        for raw_key, item in value.items():
-            key = str(raw_key).strip()
-            if not key or len(key) > 64:
-                raise ValueError("vector_db_kwargs keys must contain 1 to 64 characters")
-            if any(marker in key.lower() for marker in ("password", "secret", "token", "uri")):
-                raise ValueError("vector_db_kwargs must not contain credentials or endpoint URIs")
-            if item is not None and not isinstance(item, str | int | float | bool):
-                raise ValueError("vector_db_kwargs values must be scalar")
-            if isinstance(item, str) and len(item) > 128:
-                raise ValueError("vector_db_kwargs string values must not exceed 128 characters")
-            if isinstance(item, float) and not math.isfinite(item):
-                raise ValueError("vector_db_kwargs numeric values must be finite")
-            normalized[key] = item
-        if len(json.dumps(normalized, separators=(",", ":"), default=str).encode()) > 4096:
-            raise ValueError("vector_db_kwargs exceeds the 4096-byte configuration bound")
-        return freeze_settings_value(normalized)
-
-    @model_validator(mode="after")
-    def _validate_vector_kwargs(self) -> Self:
-        if self.vector_storage != "MilvusVectorDBStorage":
-            if any((self.milvus_uri, self.milvus_token, self.milvus_db_name)):
-                raise ValueError(
-                    "milvus_uri, milvus_token, and milvus_db_name require "
-                    "vector_storage='MilvusVectorDBStorage'"
-                )
-            return self
-        supported = {
-            "cosine_better_than_threshold",
-            "index_type",
-            "metric_type",
-            "hnsw_m",
-            "hnsw_ef_construction",
-            "hnsw_ef",
-            "sq_type",
-            "sq_refine",
-            "sq_refine_type",
-            "sq_refine_k",
-            "ivf_nlist",
-            "ivf_nprobe",
-        }
-        unknown = sorted(set(self.vector_db_kwargs).difference(supported))
-        if unknown:
-            raise ValueError(
-                "Milvus vector_db_kwargs contains unsupported keys: " + ", ".join(unknown)
-            )
-        return self
-
-    @field_serializer("vector_db_kwargs")
-    def _serialize_vector_kwargs(self, value: Mapping[str, Any]) -> dict[str, Any]:
-        return thaw_settings_value(value)
 
 
 class StorageSettings(FrozenSettings):
@@ -1517,24 +1442,7 @@ class DlightragConfig(BaseSettings):
                 "rerank deadline"
             )
         self._validate_auth()
-        self._validate_storage_composition()
         return self
-
-    def _validate_storage_composition(self) -> None:
-        lightrag = self.storage.lightrag
-        if lightrag.vector_storage != "MilvusVectorDBStorage":
-            return
-        if self.is_reader:
-            raise ValueError(
-                "service_role='reader' does not support MilvusVectorDBStorage; "
-                "use the writer role or PGVectorStorage"
-            )
-        promotion = self.corpus.promotion
-        if promotion.doc_threshold is not None or promotion.chunk_threshold is not None:
-            raise ValueError(
-                "workspace promotion thresholds require PGVectorStorage and cannot be used "
-                "with MilvusVectorDBStorage"
-            )
 
     def _validate_auth(self) -> None:
         access, api, mcp = self.access, self.interfaces.api, self.interfaces.mcp

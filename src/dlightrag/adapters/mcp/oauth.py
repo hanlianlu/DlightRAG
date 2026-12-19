@@ -38,6 +38,17 @@ from .personal_http import (
 logger = logging.getLogger(__name__)
 
 
+async def _request_offered_scopes(offered: list[str]) -> list[str]:
+    """Request the scopes the SDK offers: the server's own, else every one the authorization server lists.
+
+    A server that states no scope leaves the request to the authorization server's list, and the SDK
+    falls back to all of it with a deprecation warning unless the caller chooses. The choice is made
+    here and is the same one; the owner consents to these scopes at the provider, and the token is
+    held to them (``_FlowTokenStorage.consented_scopes``).
+    """
+    return offered
+
+
 class _FlowTokenStorage(TokenStorage):
     def __init__(self, save: Callable[[SecretStr], Awaitable[None]]) -> None:
         self.consented_scopes: set[str] = set()
@@ -247,6 +258,7 @@ class PersonalOAuthClient:
             client_metadata_url=client_metadata_url(callback_url),
             redirect_handler=admitted_redirect,
             callback_handler=sdk_callback,
+            select_scopes=_request_offered_scopes,
         )
         try:
             discovered = await self._mcp.discover_authorized(

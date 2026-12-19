@@ -126,7 +126,7 @@ _TLS_PROTOCOL_MISMATCH_REASONS = frozenset(
     }
 )
 _PROVIDER_MODULE_PREFIXES = ("openai", "anthropic", "google.genai", "google.api_core")
-_STORAGE_MODULE_PREFIXES = ("asyncpg", "pymilvus", "grpc")
+_STORAGE_MODULE_PREFIXES = ("asyncpg",)
 _AUTH_NAME_MARKERS = ("authentication", "unauthorized", "permissiondenied", "forbidden")
 _TRANSIENT_PROVIDER_CLASS_NAMES = frozenset(
     {

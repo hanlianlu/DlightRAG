@@ -4,6 +4,7 @@
 import base64
 import hashlib
 import json
+import warnings
 from urllib.parse import parse_qs, urlsplit
 
 import httpx2
@@ -23,6 +24,10 @@ class FakeAuthorizationServer:
         self.fail_discovery = False
         self.scope = "read"
         self.granted_scope = "read"
+        # Whether the MCP server states its scopes, in its resource metadata and in its challenge;
+        # a server that does not leaves the choice to the authorization server's own list.
+        self.declares_scope = True
+        self.authorization_server_scopes: list[str] | None = None
         self.authorization_endpoint = "https://as.example/authorize"
         # An authorization server that advertises a Client ID Metadata Document offers the
         # spec-preferred alternative to dynamic client registration.
@@ -42,7 +47,7 @@ class FakeAuthorizationServer:
                 json={
                     "resource": self.resource,
                     "authorization_servers": ["https://as.example"],
-                    "scopes_supported": self.scope.split(),
+                    **({"scopes_supported": self.scope.split()} if self.declares_scope else {}),
                 },
             )
         if host == "as.example":
@@ -57,6 +62,11 @@ class FakeAuthorizationServer:
                         "response_types_supported": ["code"],
                         "code_challenge_methods_supported": ["S256"],
                         "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+                        **(
+                            {"scopes_supported": self.authorization_server_scopes}
+                            if self.authorization_server_scopes
+                            else {}
+                        ),
                         **({"client_id_metadata_document_supported": True} if self.cimd else {}),
                     },
                 )
@@ -112,7 +122,8 @@ class FakeAuthorizationServer:
                 return httpx2.Response(
                     401,
                     headers={
-                        "www-authenticate": f'Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource", scope="{self.scope}"'
+                        "www-authenticate": 'Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource"'
+                        + (f', scope="{self.scope}"' if self.declares_scope else "")
                     },
                 )
             if self.fail_discovery:
@@ -181,6 +192,56 @@ async def test_sdk_authorization_pkce_resource_and_token_storage(monkeypatch, ca
     assert "test-client-secret" not in caplog.text
     assert "test-access-token" not in caplog.text
     assert "test-code" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_states_no_scope_is_asked_for_the_scopes_the_authorization_server_lists(
+    monkeypatch,
+):
+    """The SDK's fallback to every listed scope is chosen here, not left to a deprecated default."""
+    from mcp.shared.exceptions import MCPDeprecationWarning
+
+    from dlightrag.adapters.mcp.oauth import PersonalOAuthClient
+
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    server = FakeAuthorizationServer()
+    server.declares_scope = False
+    server.authorization_server_scopes = ["read", "write"]
+    server.granted_scope = "read write"
+
+    async def redirect(url):
+        server.authorization = parse_qs(urlsplit(url).query)
+
+    async def callback():
+        return SecretStr(
+            json.dumps(
+                {
+                    "code": "test-code",
+                    "state": server.authorization["state"][0],
+                    "iss": "https://as.example",
+                }
+            )
+        )
+
+    async def save(secret):
+        return None
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = await PersonalOAuthClient(
+            transport_factory=lambda: httpx2.MockTransport(server)
+        ).authorize(
+            endpoint="https://mcp.example/mcp",
+            callback_url="https://app.example/web/oauth/connections/mcp/callback",
+            policy=ConnectionPolicy(),
+            redirect=redirect,
+            callback=callback,
+            save=save,
+        )
+
+    assert server.authorization["scope"] == ["read write"]
+    assert result.scopes == ("read", "write")
+    assert [w for w in caught if issubclass(w.category, MCPDeprecationWarning)] == []
 
 
 @pytest.mark.asyncio

@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """LightRAG's environment interface, written from the typed configuration.
 
-LightRAG reads its PostgreSQL, Milvus, parser-sidecar, and runtime settings from
+LightRAG reads its PostgreSQL, parser-sidecar, and runtime settings from
 process environment variables. The PostgreSQL corpus adapter is what constructs
 LightRAG, so the bridge lives here and runs when that adapter is built;
 configuration only holds the settings and never mutates the environment.
@@ -19,12 +19,12 @@ from dlightrag.application.config.sections import DlightragConfig
 
 
 def lightrag_backend_env(config: DlightragConfig) -> dict[str, str]:
-    """LightRAG's PostgreSQL and vector-store variables for this configuration.
+    """LightRAG's PostgreSQL variables for this configuration.
 
     ``POSTGRES_WORKSPACE`` is always cleared: DlightRAG multiplexes WorkspaceRag
     instances in one process, and LightRAG's process-global workspace override
     would bind every storage instance to one workspace. An optional binding that
-    is unset (SSL files, Milvus fields) is omitted, leaving an inherited value.
+    is unset (the SSL files) is omitted, leaving an inherited value.
     """
     pg, vector = config.storage.postgres, config.storage.lightrag
     endpoint = pg_connection_kwargs(pg)
@@ -54,9 +54,6 @@ def lightrag_backend_env(config: DlightragConfig) -> dict[str, str]:
         "POSTGRES_SSL_KEY": pg.ssl_key,
         "POSTGRES_SSL_ROOT_CERT": pg.ssl_root_cert,
         "POSTGRES_SSL_CRL": pg.ssl_crl,
-        "MILVUS_URI": vector.milvus_uri,
-        "MILVUS_TOKEN": vector.milvus_token,
-        "MILVUS_DB_NAME": vector.milvus_db_name,
     }.items():
         if (text := setting_text(value)) is not None:
             rendered[key] = text

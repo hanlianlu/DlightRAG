@@ -1890,26 +1890,18 @@ class TestWorkspaceRagLightRAGMainPath:
         assert roles["keyword"].metadata["model"] == "base"
         assert all(config.timeout is None for config in roles.values())
 
-    @pytest.mark.parametrize("case", ["reader_attach_drift", "fused_vectors_without_a_store"])
-    async def test_initialization_stops_on_storage_the_runtime_cannot_use(
-        self, test_config: DlightragConfig, monkeypatch: pytest.MonkeyPatch, case: str
+    async def test_initialization_stops_on_reader_attach_drift(
+        self, test_config: DlightragConfig, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         service = _service(test_config)
         attach = cast(Any, service.backend.runtime.attach)
-        if case == "reader_attach_drift":
-            mutate_config(test_config, "deployment.service_role", "reader")
-            attach.side_effect = RuntimeError("reader attach drift")
-            refusal: tuple[type[Exception], str] = (RuntimeError, "reader attach drift")
-        else:
-            # The probe settled on fused visual vectors, but the attached vector
-            # storage has no operations to write them with.
-            attach.return_value.chunk_vectors = None
-            refusal = (ValueError, "holds no fused visual vectors")
+        mutate_config(test_config, "deployment.service_role", "reader")
+        attach.side_effect = RuntimeError("reader attach drift")
 
         _build_with(service, _Embedder())
         monkeypatch.setattr(
             "dlightrag.engine.rag.workspace.workspace_rag.resolve_direct_image_embedding_enabled",
-            AsyncMock(return_value=case == "fused_vectors_without_a_store"),
+            AsyncMock(return_value=False),
         )
         monkeypatch.setattr(
             WorkspaceRag, "_build_retrieval_backend", lambda self, *args, **kwargs: object()
@@ -1927,7 +1919,7 @@ class TestWorkspaceRagLightRAGMainPath:
                 "dlightrag.engine.rag.retrieval.retriever.UnifiedRetriever", return_value=object()
             ),
         ):
-            with pytest.raises(refusal[0], match=refusal[1]):
+            with pytest.raises(RuntimeError, match="reader attach drift"):
                 await service._do_initialize_unified(await service._resolve_models())
 
     async def test_aingest_azure_blob_single(self, test_config: DlightragConfig) -> None:

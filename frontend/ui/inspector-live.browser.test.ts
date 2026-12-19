@@ -10,7 +10,7 @@
 
 import {expect} from '@esm-bundle/chai';
 import {defineDesignSystemElements} from '../design-system/index.ts';
-import {waitFor} from '../testing/dom.ts';
+import {pageGoesAway, waitFor} from '../testing/dom.ts';
 import './inspector-live.ts';
 import type {DlInspectorLive} from './inspector-live.ts';
 
@@ -443,7 +443,7 @@ it('stops listening to the page once the dock has left it', async () => {
 
   pageVisible(false);
   pageVisible(true);
-  window.dispatchEvent(new Event('pagehide'));
+  pageGoesAway();
   window.dispatchEvent(new Event('resume'));
   await new Promise((resolve) => { setTimeout(resolve, 40); });
 

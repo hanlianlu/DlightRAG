@@ -81,7 +81,6 @@ SECRET_KEY_PATTERNS: tuple[str, ...] = (
     "verification_key",
     "password",
     "connection_string",
-    "milvus_uri",
     "account_key",
     "sas_token",
     "token",

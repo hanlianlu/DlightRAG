@@ -1318,7 +1318,6 @@ class TestHealthEndpoint:
         assert "rag_initialized" in body
         # An operator reads what an Agent's processes run in here (ADR 0122).
         assert body["agent_shell_confinement"] in {"disabled", "opensandbox:docker"}
-        assert body["storage"]["doc_status"] == "PGDocStatusStorage"
         assert set(body["components"]) == {
             "process",
             "operational_state",

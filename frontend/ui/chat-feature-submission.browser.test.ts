@@ -12,7 +12,7 @@ import {productionHandles} from '../stores/app-handles.ts';
 import {DRAFT_KEY, attachmentStore, conversationStore, conversationWire, policy, restoreChatFeatureFixtures, settle, storedTurn, submissions, workspaceStore} from '../testing/chat-feature.ts';
 import {EVERY_CHANGE} from '../testing/workspaces.ts';
 import {followConversationView} from '../testing/conversation-view.ts';
-import {chooseFiles, waitFor} from '../testing/dom.ts';
+import {chooseFiles, pageGoesAway, waitFor} from '../testing/dom.ts';
 import './chat-composer.ts';
 import './chat-feature.ts';
 import type {DlChatComposer} from './chat-composer.ts';
@@ -336,7 +336,7 @@ it('puts the message being edited first and keeps what the reader typed since af
   const input = await typeInto(feature, 'A thought typed meanwhile');
   await edit();
   expect(input.value).to.equal('The first question\n\nA thought typed meanwhile');
-  window.dispatchEvent(new Event('pagehide'));
+  pageGoesAway();
   expect(localStorage.getItem(DRAFT_KEY), 'and what is kept is what is in the box')
     .to.equal('The first question\n\nA thought typed meanwhile');
 
@@ -473,7 +473,7 @@ it('keeps a new message in the box, and in storage, while an earlier one that fa
   expect(posts, 'nothing was sent').to.have.length(1);
   expect(feature.turns, 'and no turn was added').to.have.length(1);
   expect(input.value, 'the words are still in the box').to.equal('The second question');
-  window.dispatchEvent(new Event('pagehide'));
+  pageGoesAway();
   expect(localStorage.getItem(DRAFT_KEY), 'and in storage').to.equal('The second question');
   expect(toasts, 'the server refused it, so there is no Retry to name').to.deep.equal([
     'Edit or discard your earlier message first.',
@@ -581,7 +581,7 @@ it('keeps the message in the box, and says so, while the conversation is still l
   expect(requests.filter((url) => url === '/web/api/answer'), 'nothing was sent').to.deep.equal([]);
   expect(feature.turns).to.have.length(0);
   expect(input.value, 'the words are still in the box').to.equal('Typed while it loads');
-  window.dispatchEvent(new Event('pagehide'));
+  pageGoesAway();
   expect(localStorage.getItem(DRAFT_KEY), 'and in storage').to.equal('Typed while it loads');
   expect(toasts).to.deep.equal(['This conversation is still loading. Your message is still in the box.']);
 
@@ -622,7 +622,7 @@ it('keeps the message in the box when the conversation is unavailable, with the 
 
   expect(feature.turns).to.have.length(0);
   expect(input.value).to.equal('Typed into a conversation that is gone');
-  window.dispatchEvent(new Event('pagehide'));
+  pageGoesAway();
   expect(localStorage.getItem(DRAFT_KEY)).to.equal('Typed into a conversation that is gone');
   expect(toasts).to.deep.equal(['Conversation service is unavailable. Please retry loading the conversation.']);
 });
@@ -745,7 +745,7 @@ it('clears the box and its stored draft for a message the feature takes, and sen
   await settle(feature);
 
   const input = await typeInto(feature, 'A question that goes');
-  window.dispatchEvent(new Event('pagehide'));
+  pageGoesAway();
   expect(localStorage.getItem(DRAFT_KEY)).to.equal('A question that goes');
   await pressEnter(feature);
 

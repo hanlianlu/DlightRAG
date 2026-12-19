@@ -303,8 +303,8 @@ has created them; readers issue no DDL:
   failed documents;
 - with BM25 enabled, `LIGHTRAG_DOC_CHUNKS` gets the `dlightrag_bm25_language`
   column and its indexes; and
-- `LIGHTRAG_DOC_CHUNKS`, and with `PGVectorStorage` LightRAG's chunk-vector
-  table, become workspace-partitioned parents.
+- `LIGHTRAG_DOC_CHUNKS` and LightRAG's chunk-vector table become
+  workspace-partitioned parents.
 
 `dlightrag_doc_metadata` holds the publication marker
 `_dlightrag_finalization_complete`, non-null and false by default, with a

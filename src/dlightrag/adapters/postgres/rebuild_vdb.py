@@ -23,20 +23,23 @@ from typing import Any, Literal
 from dlightrag_observability.otlp import OtlpTelemetry
 from lightrag.base import DocStatus
 from lightrag.config_store import resolve_configuration_storage
-from lightrag.constants import DEFAULT_COSINE_THRESHOLD
 from lightrag.kg.working_dir_lock import release_working_dir_lock
 from lightrag.namespace import NameSpace
 from lightrag.tools.rebuild_vdb import DEFAULT_BATCH_SIZE, RebuildTool
 from lightrag.utils import get_env_value
 
 from dlightrag.adapters.postgres.core._pool import pg_pool
-from dlightrag.adapters.postgres.corpus.corpus import (
-    chunk_vector_store,
-    verify_lightrag_storage_configuration,
-)
+from dlightrag.adapters.postgres.corpus.corpus import chunk_vector_store
 from dlightrag.adapters.postgres.corpus.lightrag_environment import (
     apply_lightrag_environment,
     lightrag_backend_env,
+)
+from dlightrag.adapters.postgres.corpus.lightrag_storage import (
+    DOC_STATUS_STORAGE,
+    GRAPH_STORAGE,
+    KV_STORAGE,
+    VECTOR_STORAGE,
+    verify_lightrag_storage_implementations,
 )
 from dlightrag.adapters.postgres.held_embeddings import PGHeldEmbeddings
 from dlightrag.adapters.postgres.rebuild_bm25 import canonical_workspace_config, run_rebuild_bm25
@@ -64,7 +67,7 @@ from dlightrag.engine.rag.corpus.ingestion.document_embedding import (
 from dlightrag.engine.rag.corpus.ingestion.engine import UnifiedIngestionEngine
 from dlightrag.engine.rag.corpus.ingestion.paths import workspace_input_root
 from dlightrag.engine.rag.lightrag.models import build_lightrag_embedding
-from dlightrag.engine.rag.lightrag.stores import UNFUSED_VECTOR_STORAGE, LightRAGStores
+from dlightrag.engine.rag.lightrag.stores import LightRAGStores
 from dlightrag.engine.rag.workspace.settings import RagSettings
 
 logger = logging.getLogger(__name__)
@@ -189,16 +192,15 @@ class DlightRAGRebuildTool(RebuildTool):
         self._held_chunks: dict[str, Any] | None = None
 
     def resolve_storage_names(self) -> dict[str, str]:
-        lightrag = self.config.storage.lightrag
         return {
-            "graph": lightrag.graph_storage,
-            "vector": lightrag.vector_storage,
-            "kv": lightrag.kv_storage,
-            "doc_status": lightrag.doc_status_storage,
+            "graph": GRAPH_STORAGE,
+            "vector": VECTOR_STORAGE,
+            "kv": KV_STORAGE,
+            "doc_status": DOC_STATUS_STORAGE,
             # Where the server records baselines: resolved as it resolves it, or a baseline is
             # recorded where nothing reads it.
             "config": resolve_configuration_storage(
-                os.environ.get("LIGHTRAG_CONFIG_STORAGE", ""), kv_storage=lightrag.kv_storage
+                os.environ.get("LIGHTRAG_CONFIG_STORAGE", ""), kv_storage=KV_STORAGE
             ),
         }
 
@@ -216,17 +218,10 @@ class DlightRAGRebuildTool(RebuildTool):
             "workspace": self.workspace,
             "embedding_batch_num": self.embedding.batch_size,
             "vector_db_storage_cls_kwargs": {
-                "cosine_better_than_threshold": get_env_value(
-                    "COSINE_THRESHOLD",
-                    DEFAULT_COSINE_THRESHOLD,
-                    float,
-                )
+                "cosine_better_than_threshold": self.config.corpus.retrieval.vector_cosine_threshold
             },
             "embedding_func": self.embedding_func,
         }
-        global_config["vector_db_storage_cls_kwargs"].update(
-            self.config.storage.lightrag.vector_db_kwargs
-        )
 
         max_token_size = getattr(self.embedding_func, "max_token_size", None)
         if max_token_size:
@@ -246,7 +241,7 @@ class DlightRAGRebuildTool(RebuildTool):
         from lightrag.kg.factory import get_storage_class
 
         apply_lightrag_environment(self.config)
-        verify_lightrag_storage_configuration(self.config)
+        verify_lightrag_storage_implementations()
         # The anchor and the directory lock are the server's own: the directory it runs on.
         os.environ["WORKING_DIR"] = str(self.config.working_dir_path)
         if not await super().setup_storages():
@@ -420,7 +415,6 @@ async def run_rebuild(
         # first write: once the chunk vectors are rewritten text-only, only a
         # completed restoration puts the fused visual vectors back.
         restore_fused_vectors = False
-        chunk_vectors = None
         # (A check returned above, and is the one target with no provider client.)
         if (
             restore_sidecar_alignment
@@ -443,10 +437,6 @@ async def run_rebuild(
                 return 1
             if restore_fused_vectors:
                 _verify_restoration_surface(_lightrag_surface(tool))
-                chunk_vectors = chunk_vector_store(_lightrag_surface(tool), resolved_config)
-                if chunk_vectors is None:
-                    print(f"Nothing was rebuilt: {UNFUSED_VECTOR_STORAGE}", file=sys.stderr)
-                    return 1
         # The chunks' baseline says their vectors are in the new space, drawings included, so
         # it is recorded after the drawings' fused vectors are put back, not before.
         tool.hold_chunks_baseline = restore_fused_vectors
@@ -487,7 +477,7 @@ async def run_rebuild(
                         stores=LightRAGStores(
                             lightrag_surface,
                             chunk_store=PGCorpusChunkStore(lightrag_surface),
-                            chunk_vectors=chunk_vectors,
+                            chunk_vectors=chunk_vector_store(lightrag_surface, resolved_config),
                         ),
                         multimodal_embedder=multimodal_embedder,
                         telemetry=OtlpTelemetry(
@@ -648,11 +638,7 @@ async def _held_embeddings(config: DlightragConfig) -> AsyncIterator[PGHeldEmbed
     """What the stored vectors say they were made with, read as a publication reads it."""
     pg_pool.bind(config)
     try:
-        yield PGHeldEmbeddings(
-            lightrag_environment=lightrag_backend_env(config),
-            kv_storage=config.storage.lightrag.kv_storage,
-            vector_storage=config.storage.lightrag.vector_storage,
-        )
+        yield PGHeldEmbeddings(lightrag_environment=lightrag_backend_env(config))
     finally:
         await pg_pool.close()
 

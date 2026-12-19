@@ -20,11 +20,6 @@ from typing import Any
 
 from dlightrag.engine.rag.retrieval.models import MetadataScope
 from dlightrag.engine.rag.retrieval.ports import ChunkVectorStore, ScopedChunkReader
-from dlightrag.engine.rag.retrieval.visibility import (
-    VisibleDocumentLookup,
-    bounded_visibility_candidate_limit,
-    retain_visible_chunks,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -39,8 +34,6 @@ class MetadataFilterStats:
     graph_strategy: bool = False
     vector_candidate_shortfall: int | None = None
     bm25_candidate_shortfall: int | None = None
-    visibility_strategy: str | None = None
-    visibility_dropped: int = 0
     visibility_shortfall: int | None = None
 
 
@@ -81,9 +74,8 @@ async def metadata_filter_scope(
 class FilteredVectorStorage:
     """Wrap LightRAG chunk queries with the always-on visibility barrier.
 
-    Native adapters push visibility (and an optional user metadata scope) into
-    storage. Other adapters over-fetch one bounded neighbor window and ask the
-    visibility lookup only about document ids present in that window.
+    Visibility (and an optional user metadata scope) is pushed into the vector
+    search itself, so a hidden document never takes a place in the top ``k``.
     """
 
     def __init__(
@@ -91,12 +83,10 @@ class FilteredVectorStorage:
         original: Any,
         embedding_func: Callable[..., Any],
         *,
-        visibility_lookup: VisibleDocumentLookup,
-        chunk_vectors: ChunkVectorStore | None,
+        chunk_vectors: ChunkVectorStore,
     ) -> None:
         self._original = original
         self._embedding_func = embedding_func
-        self._visibility_lookup = visibility_lookup
         self._chunk_vectors = chunk_vectors
 
     async def query(
@@ -107,44 +97,22 @@ class FilteredVectorStorage:
         if scope is not None and not scope:
             return []
 
-        if self._chunk_vectors is not None:
-            if query_embedding is None:
-                if isinstance(query, str):
-                    embeddings = await self._embedding_func([query], context="query")
-                    emb = embeddings[0]
-                    query_embedding = emb.tolist() if hasattr(emb, "tolist") else list(emb)
-                else:
-                    query_embedding = query
-            if query_embedding is None:
-                raise RuntimeError("Filtered vector search requires a query embedding")
-            rows = await self._chunk_vectors.search(
-                query_embedding,
-                scope=scope,
-                top_k=top_k,
-            )
-            stats = _active_stats.get()
-            if stats is not None:
-                stats.visibility_strategy = "pushdown" if scope is not None else "bounded_pushdown"
-                shortfall = max(0, int(top_k) - len(rows))
-                if shortfall:
-                    stats.visibility_shortfall = shortfall
-            return rows
-
-        overfetch = bounded_visibility_candidate_limit(top_k)
-        candidates = await self._original.query(query, overfetch, query_embedding)
-        rows = await retain_visible_chunks(
-            candidates or [],
-            lookup=self._visibility_lookup,
-            requested_k=top_k,
+        if query_embedding is None:
+            if isinstance(query, str):
+                embeddings = await self._embedding_func([query], context="query")
+                emb = embeddings[0]
+                query_embedding = emb.tolist() if hasattr(emb, "tolist") else list(emb)
+            else:
+                query_embedding = query
+        if query_embedding is None:
+            raise RuntimeError("Filtered vector search requires a query embedding")
+        rows = await self._chunk_vectors.search(
+            query_embedding,
             scope=scope,
+            top_k=top_k,
         )
         stats = _active_stats.get()
         if stats is not None:
-            stats.visibility_strategy = "postfilter"
-            if len(rows) < int(top_k):
-                # Only a short result proves every non-retained bounded
-                # candidate was dropped rather than merely truncated.
-                stats.visibility_dropped += max(0, len(candidates or []) - len(rows))
             shortfall = max(0, int(top_k) - len(rows))
             if shortfall:
                 stats.visibility_shortfall = shortfall
@@ -175,11 +143,9 @@ class FilteredChunkStore:
         self,
         original: Any,
         *,
-        visibility_lookup: VisibleDocumentLookup,
-        scoped_reader: ScopedChunkReader | None = None,
+        scoped_reader: ScopedChunkReader,
     ) -> None:
         self._original = original
-        self._visibility_lookup = visibility_lookup
         self._scoped_reader = scoped_reader
 
     async def get_by_ids(self, ids: list[str]) -> list[dict[str, Any] | None]:
@@ -194,32 +160,8 @@ class FilteredChunkStore:
         rows: list[dict[str, Any] | None]
         if scope is not None and not scope:
             rows = [None] * len(ids)
-        elif self._scoped_reader is not None:
-            rows = await self._scoped_reader.read_scoped(scope, list(ids))
         else:
-            candidates = await self._original.get_by_ids(ids)
-            doc_ids = list(
-                dict.fromkeys(
-                    doc_id
-                    for row in candidates
-                    if isinstance(row, dict)
-                    and isinstance((doc_id := row.get("full_doc_id")), str)
-                    and doc_id
-                )
-            )
-            visible = (
-                await self._visibility_lookup.visible_subset(doc_ids, scope=scope)
-                if doc_ids
-                else frozenset()
-            )
-            rows = [
-                row
-                if isinstance(row, dict)
-                and isinstance((doc_id := row.get("full_doc_id")), str)
-                and doc_id in visible
-                else None
-                for row in candidates
-            ]
+            rows = await self._scoped_reader.read_scoped(scope, list(ids))
         dropped = sum(1 for row in rows if row is None)
         if dropped:
             stats.kg_chunks_dropped += dropped

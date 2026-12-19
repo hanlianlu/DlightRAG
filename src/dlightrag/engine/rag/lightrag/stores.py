@@ -31,11 +31,6 @@ from dlightrag.engine.rag.retrieval.models import (
 )
 from dlightrag.engine.rag.retrieval.ports import ChunkVectorStore, CorpusChunkStore
 
-UNFUSED_VECTOR_STORAGE = (
-    "The configured vector storage holds no fused visual vectors: set "
-    "models.embedding.input_modality to text, or use PGVectorStorage"
-)
-
 
 class LightRAGStores:
     """Typed accessor for the LightRAG storage surface DlightRAG touches directly."""
@@ -50,7 +45,7 @@ class LightRAGStores:
         lightrag: Any,
         *,
         chunk_store: CorpusChunkStore,
-        chunk_vectors: ChunkVectorStore | None,
+        chunk_vectors: ChunkVectorStore,
     ) -> None:
         self.raw = lightrag
         self.chunks_vdb = lightrag.chunks_vdb
@@ -153,8 +148,6 @@ class LightRAGStores:
         *,
         embedding_dim: int,
     ) -> None:
-        if self._chunk_vectors is None:
-            raise RuntimeError(UNFUSED_VECTOR_STORAGE)
         await self._chunk_vectors.overwrite(vectors, embedding_dim=embedding_dim)
 
     async def resolve_scope(self, filters: MetadataFilter) -> MetadataScope:

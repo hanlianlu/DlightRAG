@@ -2,7 +2,7 @@
 
 [project]
 name = "dlightrag-observability"
-version = "5.0.1"
+version = "5.1.0"
 description = "The privacy classifier, the OTLP export, and the ClickStack stack for DlightRAG"
 requires-python = ">=3.14"
 license = "Apache-2.0"
@@ -11,14 +11,14 @@ maintainers = [{ name = "HanlianLyu" }, { name = "hllyu" }]
 dependencies = [
     # The transport this package owns. The application depends on the package and
     # never imports these directly.
-    "opentelemetry-sdk>=1.46.1",
-    "opentelemetry-exporter-otlp-proto-http>=1.46.1",
+    "opentelemetry-sdk>=1.46.2",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.2",
     # The registry the constants in `otlp.py` and the SQL the stack ships are verified
     # against, declared here rather than left to the SDK's own pin: the GenAI attributes
     # are still incubating — `opentelemetry.semconv.attributes` carries no
     # `gen_ai_attributes` — so the tests read `semconv._incubating`, and the version that
     # defines those names is this package's dependency to keep.
-    "opentelemetry-semantic-conventions>=0.67b1",
+    "opentelemetry-semantic-conventions>=0.67b2",
 ]
 
 [project.scripts]

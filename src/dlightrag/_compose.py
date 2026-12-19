@@ -864,11 +864,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         checker=connection_checker,
         catalogue=MODEL_CATALOGUE,
         embedding_guard=EmbeddingGuard(
-            PGHeldEmbeddings(
-                lightrag_environment=lightrag_backend_env(config),
-                kv_storage=config.storage.lightrag.kv_storage,
-                vector_storage=config.storage.lightrag.vector_storage,
-            )
+            PGHeldEmbeddings(lightrag_environment=lightrag_backend_env(config))
         ),
         browser_enabled=lambda: config.answer.agent.browser.enabled,
         read_only=config.is_reader,

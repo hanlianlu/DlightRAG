@@ -21,7 +21,7 @@ class FakeLightRAG:
 
 
 def _stores(fake: FakeLightRAG) -> LightRAGStores:
-    return LightRAGStores(fake, chunk_store=AsyncMock(), chunk_vectors=None)
+    return LightRAGStores(fake, chunk_store=AsyncMock(), chunk_vectors=AsyncMock())
 
 
 def test_lightrag_stores_validates_required_surfaces() -> None:

@@ -273,6 +273,9 @@ class RetrievalSettings(FrozenSettings):
     rrf_k: int = Field(default=60, ge=1)
     direct_visual_top_k: int = Field(default=20, ge=0)
     metadata_filter_exact_vector_threshold: int = Field(default=8192, ge=0)
+    # LightRAG's own default. A chunk, entity or relationship vector is returned only when its
+    # cosine similarity to the query is above it.
+    vector_cosine_threshold: float = Field(default=0.2, ge=0, lt=1)
     max_entity_tokens: int = Field(default=6000, ge=1)
     max_relation_tokens: int = Field(default=8000, ge=1)
     max_total_tokens: int = Field(default=40000, ge=1)

@@ -258,8 +258,6 @@ async def test_a_rebuild_to_another_model_records_the_baselines_the_publication_
         await registry.upsert(workspace=_WORKSPACE, display_name=None, embedding_model="label")
         held = PGHeldEmbeddings(
             lightrag_environment=environment,
-            kv_storage="PGKVStorage",
-            vector_storage="PGVectorStorage",
             pool=pool,
         )
         guard = EmbeddingGuard(held)
@@ -361,8 +359,6 @@ async def test_the_command_moves_a_corpus_to_another_model_and_names_what_is_lef
         assert provider.texts[0] == "probe"
         held = PGHeldEmbeddings(
             lightrag_environment=_environment(database),
-            kv_storage="PGKVStorage",
-            vector_storage="PGVectorStorage",
             pool=pool,
         )
         recorded = {(item.workspace, item.model) for item in await held.corpus()}

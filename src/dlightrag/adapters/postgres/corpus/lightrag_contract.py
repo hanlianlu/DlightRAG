@@ -36,7 +36,7 @@ class PGLightRAGContractGuard:
     """Validates LightRAG internal API assumptions at startup.
 
     Collects all errors before raising, producing one report instead of
-    failing on the first issue. PostgreSQL is the only supported backend.
+    failing on the first issue. PostgreSQL is the only backend.
     """
 
     _REQUIRED_CALLABLES = (
@@ -89,22 +89,21 @@ class PGLightRAGContractGuard:
                 + "\n".join(f"  - {error}" for error in errors)
             )
 
-    async def verify_all(self, *, vector_storage: str = "PGVectorStorage") -> None:
-        """Validate the PostgreSQL KV/BM25 leg and the selected vector contract."""
+    async def verify_all(self) -> None:
+        """Validate the PostgreSQL KV/BM25 leg and the PostgreSQL vector contract."""
         errors: list[str] = []
         self._require_pg_text_chunks(errors)
         if not errors:
             await self._check_bm25_table(errors)
-            if vector_storage == "PGVectorStorage":
-                self._require_pg_vector(errors)
-                if not errors:
-                    await self._check_chunks_table_schema(errors)
+            self._require_pg_vector(errors)
+            if not errors:
+                await self._check_chunks_table_schema(errors)
         if errors:
             raise RuntimeError(
                 f"LightRAG contract check failed "
                 f"({len(errors)} issue(s)):\n" + "\n".join(f"  - {e}" for e in errors)
             )
-        logger.info("LightRAG contract check passed (vector=%s)", vector_storage)
+        logger.info("LightRAG contract check passed")
 
     def verify_read_only_attach_contract(self) -> None:
         """Validate the private surfaces the read-only attach adapter relies on."""
@@ -117,7 +116,7 @@ class PGLightRAGContractGuard:
             )
 
     def _require_pg_text_chunks(self, errors: list[str]) -> None:
-        """Require the fixed PostgreSQL chunk-KV leg used by BM25 and metadata reads."""
+        """Require the PostgreSQL chunk-KV leg used by BM25 and metadata reads."""
         chunks = getattr(self._lightrag, "text_chunks", None)
         if chunks is None:
             errors.append("text_chunks missing (PGKVStorage required)")
@@ -130,7 +129,7 @@ class PGLightRAGContractGuard:
             errors.append("text_chunks.db.pool missing (PGKVStorage required)")
 
     def _require_pg_vector(self, errors: list[str]) -> None:
-        """Require PostgreSQL vector internals only for explicit PGVectorStorage."""
+        """Require the PostgreSQL vector internals of PGVectorStorage."""
         vdb = getattr(self._lightrag, "chunks_vdb", None)
         if vdb is None:
             errors.append("chunks_vdb missing (PGVectorStorage required)")

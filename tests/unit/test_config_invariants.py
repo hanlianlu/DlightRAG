@@ -21,7 +21,6 @@ from dlightrag.application.config.sections import (
     AnswerConfig,
     AnswerSectionSettings,
     ApiInterfaceSettings,
-    DeploymentSettings,
     DlightragConfig,
     InterfacesSettings,
     LightRAGStorageSettings,
@@ -161,69 +160,46 @@ def test_invalid_visual_asset_bounds_are_rejected(values: dict[str, Any]) -> Non
         VisualAssetSettings(**values)
 
 
-def test_only_an_explicit_milvus_vector_alternative_is_accepted_for_storage() -> None:
-    assert (
-        LightRAGStorageSettings(vector_storage="MilvusVectorDBStorage").vector_storage
-        == "MilvusVectorDBStorage"
-    )
-    for values in (
-        {"vector_storage": "QdrantStorage"},
-        {"graph_storage": "PGGraphStorage"},
-        {"graph_storage": "AGEStorage"},
-        {"kv_storage": "RedisKVStorage"},
-        {"doc_status_storage": "JsonDocStatusStorage"},
-    ):
-        with pytest.raises(ValidationError):
-            LightRAGStorageSettings(**values)  # type: ignore[arg-type]
-
-
-def test_milvus_reader_and_pg_only_options_are_rejected_without_secret_echo() -> None:
-    secret = "never-echo-this-milvus-token"
-    storage = StorageSettings(
-        lightrag=LightRAGStorageSettings(
-            vector_storage="MilvusVectorDBStorage",
-            milvus_uri="https://milvus.example",
-            milvus_token=secret,
-            milvus_db_name="default",
-        )
-    )
-    with pytest.raises(ValidationError) as raised:
-        DlightragConfig(
-            deployment=DeploymentSettings(service_role="reader"),
-            storage=storage,
-        )
+@pytest.mark.parametrize(
+    "key",
+    [
+        "vector_storage",
+        "graph_storage",
+        "kv_storage",
+        "doc_status_storage",
+        "milvus_uri",
+        "milvus_token",
+        "milvus_db_name",
+        "vector_db_kwargs",
+    ],
+)
+def test_the_storage_implementations_are_not_configuration(key: str) -> None:
+    secret = "never-echo-this-leftover-value"
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted") as raised:
+        LightRAGStorageSettings(**{key: secret})  # type: ignore[arg-type]
     assert secret not in str(raised.value)
 
-    with pytest.raises(ValidationError, match="require"):
-        LightRAGStorageSettings(milvus_token=secret)
+
+def test_a_leftover_storage_environment_variable_is_refused_without_its_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "never-echo-this-leftover-token"
+    monkeypatch.setenv("DLIGHTRAG_STORAGE__LIGHTRAG__MILVUS_TOKEN", secret)
+
+    with pytest.raises(ValueError, match="storage.lightrag.milvus_token") as raised:
+        load_config()
+
+    assert secret not in str(raised.value)
 
 
-def test_milvus_vector_kwargs_are_bounded_and_exclude_credentials() -> None:
-    with pytest.raises(ValidationError, match="unsupported keys"):
-        LightRAGStorageSettings(
-            vector_storage="MilvusVectorDBStorage",
-            vector_db_kwargs={"unknown_index_knob": 1},
-        )
-    with pytest.raises(ValidationError, match="must not contain credentials"):
-        LightRAGStorageSettings(vector_db_kwargs={"token": "secret"})
-    with pytest.raises(ValidationError, match="at most 16"):
-        LightRAGStorageSettings(vector_db_kwargs={f"key_{index}": index for index in range(17)})
+def test_the_vector_cosine_threshold_keeps_lightrags_default_and_stays_below_one() -> None:
+    from lightrag.constants import DEFAULT_COSINE_THRESHOLD
 
-
-def test_milvus_rejects_postgres_only_promotion_configuration() -> None:
-    with pytest.raises(ValidationError, match="promotion thresholds require PGVectorStorage"):
-        DlightragConfig(
-            storage=StorageSettings(
-                lightrag=LightRAGStorageSettings(
-                    vector_storage="MilvusVectorDBStorage",
-                    milvus_uri="https://milvus.example",
-                    milvus_db_name="default",
-                )
-            ),
-            corpus=CorpusSettings(
-                promotion={"chunk_threshold": 100},  # type: ignore[arg-type]
-            ),
-        )
+    assert RetrievalSettings().vector_cosine_threshold == DEFAULT_COSINE_THRESHOLD
+    assert RetrievalSettings(vector_cosine_threshold=0).vector_cosine_threshold == 0
+    for value in (-0.1, 1, 1.5, float("nan")):
+        with pytest.raises(ValidationError):
+            RetrievalSettings(vector_cosine_threshold=value)
 
 
 @pytest.mark.parametrize("timeout", [1, RERANK_DEADLINE_SECONDS - 1, RERANK_DEADLINE_SECONDS])
@@ -405,9 +381,6 @@ def test_nested_secret_settings_never_render_in_repr() -> None:
         EmbeddingSettings(model="e", api_key=_SECRET),
         RerankSettings(api_key=_SECRET),
         PostgresSettings(password=_SECRET),
-        LightRAGStorageSettings(
-            vector_storage="MilvusVectorDBStorage", milvus_uri=_SECRET, milvus_token=_SECRET
-        ),
         AccessSectionSettings(api_token=_SECRET, jwt_verification_key=_SECRET),
         ObservabilitySettings(otlp_headers={"authorization": _SECRET}, browser_api_key=_SECRET),
         AgentMailboxConfig(

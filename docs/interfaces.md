@@ -1843,8 +1843,7 @@ where no key ring is configured.
 corpus, or database I/O. Its bounded `components` map distinguishes `process`,
 `operational_state`, `run_coordinator`, `cancellation_listener`,
 `corpus_storage`, `parser`, `providers`, `agent_workspace`, `agent_sandbox`, and `database`; details and
-warnings use fixed sanitized text. The four LightRAG storage class names and
-`answer_image_capability` are also reported, as is `agent_shell_confinement`: what the
+warnings use fixed sanitized text. `answer_image_capability` is also reported, as is `agent_shell_confinement`: what the
 Agent's processes run in, one of `disabled` (no Agent environment), `opensandbox:docker` or
 `opensandbox:kubernetes`, with `+kata` when a secure runtime is configured. `agent_browser`
 reports `{"state": "configured" | "disabled", "endpoints": <n>, "sandbox": <bool>,
@@ -1866,8 +1865,8 @@ remains HTTP 200.
 
 `GET /ready` checks only the authority required to durably admit and coordinate
 Runs: Application Operational State plus the injected writable Operational
-State database probe. It does not probe the reader corpus or external vector,
-parser, or model providers. The endpoint returns fixed-detail HTTP 503 when
+State database probe. It does not probe the reader corpus, parser, or model
+providers. The endpoint returns fixed-detail HTTP 503 when
 that authority is unavailable. Readiness checks are single-flighted and
 memoized for two seconds.
 

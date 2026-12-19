@@ -33,6 +33,7 @@ from pgvector.asyncpg import register_vector
 from dlightrag.adapters.postgres.core._retry import retry_transient
 from dlightrag.adapters.postgres.core.identifiers import pg_qualified_identifier
 from dlightrag.adapters.postgres.corpus.lightrag_contract import READ_ONLY_STORAGE_ATTRS
+from dlightrag.adapters.postgres.corpus.lightrag_storage import VECTOR_STORAGE
 from dlightrag.engine.rag.workspace.ports import CorpusSchemaError
 
 logger = logging.getLogger(__name__)
@@ -132,33 +133,18 @@ class ReadOnlyPostgreSQLDB(PostgreSQLDB):
         )
 
 
-_VECTOR_STORAGE_ATTRS = frozenset({"entities_vdb", "relationships_vdb", "chunks_vdb"})
-
-
-def _active_lightrag_storages(
-    lightrag: Any,
-    *,
-    vector_storage: str = "PGVectorStorage",
-) -> list[Any]:
-    """Return only storages owned by the shared PostgreSQL client.
-
-    External vector adapters must never receive ``ReadOnlyPostgreSQLDB``.  The
-    public reader contract currently cannot initialize them without mutation,
-    so deployment validation rejects reader+Milvus before this attach path.
-    """
+def _active_lightrag_storages(lightrag: Any) -> list[Any]:
+    """The LightRAG storages the reader attaches, all on the shared PostgreSQL client."""
     return [
         storage
         for name in READ_ONLY_STORAGE_ATTRS
-        if not (name in _VECTOR_STORAGE_ATTRS and vector_storage != "PGVectorStorage")
         if (storage := getattr(lightrag, name, None)) is not None
     ]
 
 
-def _read_only_vector_signature(
-    *, vector_storage: str | None
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    db_config = ClientManager.get_config(vector_storage=vector_storage)
-    signature = ClientManager._build_vector_signature(db_config, vector_storage)
+def _read_only_vector_signature() -> tuple[dict[str, Any], dict[str, Any]]:
+    db_config = ClientManager.get_config(vector_storage=VECTOR_STORAGE)
+    signature = ClientManager._build_vector_signature(db_config, VECTOR_STORAGE)
     return db_config, signature
 
 
@@ -313,26 +299,10 @@ def _bind_default_workspace(lightrag: Any) -> None:
         set_default_workspace(lightrag.workspace)
 
 
-async def attach_lightrag_storages_read_only(
-    lightrag: Any,
-    *,
-    config: Any,
-    vector_storage: str | None = None,
-) -> None:
+async def attach_lightrag_storages_read_only(lightrag: Any, *, config: Any) -> None:
     """Attach LightRAG PostgreSQL storages to a read-only pool without DDL."""
-    selected_vector = (
-        config.storage.lightrag.vector_storage if vector_storage is None else vector_storage
-    )
-    if selected_vector != "PGVectorStorage":
-        raise ValueError(
-            "reader storage attach supports PGVectorStorage only; "
-            "MilvusVectorDBStorage has no public nonmutating reader lifecycle"
-        )
-    active_storages = _active_lightrag_storages(
-        lightrag,
-        vector_storage=selected_vector,
-    )
-    db_config, signature = _read_only_vector_signature(vector_storage=selected_vector)
+    active_storages = _active_lightrag_storages(lightrag)
+    db_config, signature = _read_only_vector_signature()
     db = await _acquire_read_only_db(
         db_config=db_config,
         signature=signature,

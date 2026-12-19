@@ -2,7 +2,7 @@
 
 [project]
 name = "dlightrag"
-version = "5.0.1"
+version = "5.1.0"
 description = "An agent that runs long, reads deep, and remembers — frontier RAG and durable memory, with the harness that keeps both running"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -11,12 +11,12 @@ license-files = ["LICENSE", "NOTICE"]
 maintainers = [{ name = "HanlianLyu" }, { name = "hllyu" }]
 dependencies = [
     # Standalone workspace packages
-    "dlightrag-memory==5.0.1",
-    "dlightrag-observability==5.0.1",
+    "dlightrag-memory==5.1.0",
+    "dlightrag-observability==5.1.0",
     # Built-in model providers (batteries included)
-    "openai>=3.73.0",
-    "anthropic>=2.22.0",
-    "google-genai>=3.11.1",
+    "openai>=3.74.1",
+    "anthropic>=2.23.0",
+    "google-genai>=3.12.0",
     "json-repair>=0.64.10",
     # Built-in RAG and source capabilities
     "lightrag-hku>=1.5.8",
@@ -40,17 +40,17 @@ dependencies = [
     # LightRAG paragraph_semantic chunker fallback
     "langchain-text-splitters",
     # MCP server
-    "mcp>=2.3.0",
+    "mcp>=2.4.0",
     # REST API server
     "PyJWT>=2.15.1",
     "fastapi>=0.168.3",
     "uvicorn[standard]>=0.58.0",
-    "python-multipart>=0.0.36",
+    "python-multipart>=0.0.37",
     # Web frontend
     "markdown-it-py[plugins]>=4.4.0",
     # Bare-URL autolinking for answer and Artifact Markdown; markdown-it-py's
     # own linkify rule is inert without it (ADR 0026).
-    "linkify-it-py>=2.2.1",
+    "linkify-it-py>=2.2.3",
     "nh3>=0.3.8",
     "pygments>=2.21.0",
     # Observability
@@ -76,7 +76,7 @@ dependencies = [
     "openpyxl>=3.1.5",
     "cryptography>=51.0.1",
     "jsonschema>=4.26.0",
-    "httpx2>=2.18.0",
+    "httpx2>=2.18.1",
     # The Agent Browser's Playwright client (ADR 0032). The pool image pins the same
     # version; scripts/verify_release_contract.py holds every pin together.
     "playwright==1.66.1",
@@ -98,11 +98,6 @@ dependencies = [
     "pywebpush>=2.5.0",
 ]
 
-[project.optional-dependencies]
-# LightRAG's Milvus module attempts a runtime install when this client is
-# absent. DlightRAG preflights instead; deployments opt in deterministically.
-milvus = ["pymilvus>=2.6.2"]
-
 [dependency-groups]
 dev = [
     "bandit>=1.9.4",
@@ -119,7 +114,7 @@ dev = [
     "pytest-playwright>=0.10.0",
     "questionary>=2.1.1",
     "rich>=15.0.0",
-    "pyyaml>=6.0.4",
+    "pyyaml>=6.0.5",
     "ruff>=0.17.8",
     "shellcheck-py>=0.12.0.1",
     # Tokenizes a Skill hub in its unit test. The budget is published in tokens, and a word
@@ -155,7 +150,7 @@ build-backend = "uv_build"
 [tool.uv]
 # LightRAG caps google-genai below 3 for its own Gemini binding, which DlightRAG never imports; our provider is
 # engine/ai/providers/gemini_native.py.
-override-dependencies = ["google-genai>=3.11.1"]
+override-dependencies = ["google-genai>=3.12.0"]
 
 [tool.uv.workspace]
 members = ["packages/memory", "packages/mineru", "packages/observability"]

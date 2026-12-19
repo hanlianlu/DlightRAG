@@ -19,9 +19,9 @@ A document becomes visible on DlightRAG's direct document surfaces only when
 markers fail closed. Semantic and graph-referenced chunks, BM25, direct visual
 results, metadata search/schema/counts, processed-file listing, source download,
 and full/thumbnail visual reads enforce that marker. PostgreSQL pushes the
-predicate into bounded reads; non-pushdown storage over-fetches a bounded
-candidate window and post-filters, preferring temporary recall loss to leaking
-unfinished documents. Normal queries otherwise follow LightRAG's
+predicate into bounded reads; an unscoped ANN or BM25 search ranks a bounded
+over-fetch window and correlates it to the predicate, preferring temporary recall
+loss to leaking unfinished documents. Normal queries otherwise follow LightRAG's
 eventual-consistency contract during mutation; DlightRAG does not add a
 cross-Pod read/write snapshot gate around the upstream graph.
 

@@ -2,7 +2,6 @@
 """PostgreSQL composition adapter for one LightRAG corpus backend."""
 
 import asyncio
-import importlib
 import logging
 import os
 import random
@@ -11,7 +10,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import asyncpg
-from lightrag.constants import DEFAULT_COSINE_THRESHOLD
+from lightrag import LightRAG
 
 from dlightrag.adapters.postgres.core._connection import pg_connection_kwargs
 from dlightrag.adapters.postgres.core._errors import is_postgres_unavailable
@@ -36,6 +35,13 @@ from dlightrag.adapters.postgres.corpus.lightrag_contract import PGLightRAGContr
 from dlightrag.adapters.postgres.corpus.lightrag_environment import apply_lightrag_environment
 from dlightrag.adapters.postgres.corpus.lightrag_readonly import (
     attach_lightrag_storages_read_only,
+)
+from dlightrag.adapters.postgres.corpus.lightrag_storage import (
+    DOC_STATUS_STORAGE,
+    GRAPH_STORAGE,
+    KV_STORAGE,
+    VECTOR_STORAGE,
+    verify_lightrag_storage_implementations,
 )
 from dlightrag.adapters.postgres.corpus.partition_foundation import (
     PartitionedTableSpec,
@@ -88,42 +94,6 @@ _VECTOR_REQUIRED_COLUMNS = (
     "content_vector",
     "file_path",
 )
-_STORAGE_SELECTIONS = (
-    ("KV_STORAGE", "kv_storage"),
-    ("VECTOR_STORAGE", "vector_storage"),
-    ("GRAPH_STORAGE", "graph_storage"),
-    ("DOC_STATUS_STORAGE", "doc_status_storage"),
-)
-
-
-def verify_lightrag_storage_configuration(config: DlightragConfig) -> None:
-    """Validate all four deployment-static names through LightRAG's public contract."""
-    from lightrag.kg import verify_storage_implementation
-
-    selected = config.storage.lightrag
-    for storage_type, field_name in _STORAGE_SELECTIONS:
-        verify_storage_implementation(storage_type, str(getattr(selected, field_name)))
-
-    if selected.vector_storage != "MilvusVectorDBStorage":
-        return
-    if config.is_reader:
-        raise ValueError(
-            "service_role='reader' cannot use MilvusVectorDBStorage because LightRAG "
-            "does not expose a nonmutating external-vector reader attach lifecycle"
-        )
-    _verify_milvus_dependency()
-
-
-def _verify_milvus_dependency() -> None:
-    """Fail before LightRAG's Milvus module can attempt runtime installation."""
-    try:
-        importlib.import_module("grpc")
-        importlib.import_module("pymilvus")
-    except (ImportError, ModuleNotFoundError) as exc:
-        raise RuntimeError(
-            "MilvusVectorDBStorage requires the optional Milvus client; "
-            "install DlightRAG with the 'milvus' extra"
-        ) from exc
 
 
 def lightrag_retrieval_table_specs(
@@ -505,16 +475,8 @@ class PGCorpusRuntimeBinder:
     def create(self, *, models: CorpusRuntimeModels, settings: RagSettings) -> Any:
         """Construct LightRAG after validating its four public storage contracts."""
         config = self._config
-        verify_lightrag_storage_configuration(config)
+        verify_lightrag_storage_implementations()
 
-        # Import only after the Milvus preflight. LightRAG's Milvus module may
-        # otherwise invoke its package installer during import.
-        from lightrag import LightRAG
-
-        vector_kwargs: dict[str, Any] = {
-            "cosine_better_than_threshold": DEFAULT_COSINE_THRESHOLD,
-            **config.storage.lightrag.vector_db_kwargs,
-        }
         return LightRAG(
             working_dir=str(config.working_dir_path),
             llm_model_func=models.default_llm_func,
@@ -526,11 +488,11 @@ class PGCorpusRuntimeBinder:
             llm_model_max_async=settings.rag_pipeline_max_async,
             embedding_func_max_async=settings.embedding_func_max_async,
             embedding_batch_num=settings.embedding_batch_num,
-            vector_storage=config.storage.lightrag.vector_storage,
-            graph_storage=config.storage.lightrag.graph_storage,
-            kv_storage=config.storage.lightrag.kv_storage,
-            doc_status_storage=config.storage.lightrag.doc_status_storage,
-            vector_db_storage_cls_kwargs=vector_kwargs,
+            vector_storage=VECTOR_STORAGE,
+            graph_storage=GRAPH_STORAGE,
+            kv_storage=KV_STORAGE,
+            doc_status_storage=DOC_STATUS_STORAGE,
+            cosine_better_than_threshold=config.corpus.retrieval.vector_cosine_threshold,
             role_llm_configs=models.role_llm_configs,
             kg_chunk_pick_method=settings.kg_chunk_pick_method,
             entity_extraction_use_json=settings.entity_extraction_use_json,
@@ -548,10 +510,7 @@ class PGCorpusRuntimeBinder:
             await attach_lightrag_storages_read_only(lightrag, config=config)
         else:
             await lightrag.initialize_storages()
-        if config.storage.lightrag.vector_storage == "PGVectorStorage":
-            await guard.verify_all()
-        else:
-            await guard.verify_all(vector_storage=config.storage.lightrag.vector_storage)
+        await guard.verify_all()
         foundation = PGPartitionFoundation()
         if config.is_reader:
             # Readers never issue DDL: validate the complete partitioned
@@ -586,7 +545,7 @@ class PGCorpusRuntimeBinder:
             await chunks.ensure_document_scope_index()
             await foundation.verify_tables(specs=lightrag_retrieval_table_specs(lightrag))
         chunk_vectors = chunk_vector_store(lightrag, config)
-        if chunk_vectors is not None and not config.is_reader:
+        if not config.is_reader:
             await chunk_vectors.ensure_document_scope_index()
 
         profiles = (
@@ -613,14 +572,8 @@ class PGCorpusRuntimeBinder:
         )
 
 
-def chunk_vector_store(lightrag: Any, config: DlightragConfig) -> PGChunkVectorStore | None:
-    """The chunk vector operations DlightRAG runs beside LightRAG's, if its storage has them.
-
-    PGVectorStorage has them all. MilvusVectorDBStorage has none: metadata scopes
-    filter its results afterwards, and it holds no fused visual vectors.
-    """
-    if lightrag.chunks_vdb is None or config.storage.lightrag.vector_storage != "PGVectorStorage":
-        return None
+def chunk_vector_store(lightrag: Any, config: DlightragConfig) -> PGChunkVectorStore:
+    """The chunk vector operations DlightRAG runs beside LightRAG's PGVectorStorage."""
     return PGChunkVectorStore(
         lightrag.chunks_vdb,
         exact_threshold=config.corpus.retrieval.metadata_filter_exact_vector_threshold,
@@ -645,10 +598,7 @@ def build_pg_corpus_backend(config: DlightragConfig) -> WorkspaceCorpusBackend:
             connection_kwargs=connection_kwargs,
             workspace=config.deployment.workspace,
             reader=config.is_reader,
-            require_halfvec=(
-                config.storage.lightrag.vector_storage == "PGVectorStorage"
-                and config.storage.lightrag.vector_index_type == "HNSW_HALFVEC"
-            ),
+            require_halfvec=config.storage.lightrag.vector_index_type == "HNSW_HALFVEC",
             required_extensions=required_extensions,
             lightrag_pool_max_size=config.storage.postgres.lightrag_pool_max_size,
             domain_pool_max_size=config.storage.postgres.pool_max_size,
@@ -667,7 +617,7 @@ def _build_promotion_worker(config: DlightragConfig) -> PGPromotionWorker | None
     expired leases and finishes reconciliations, but nothing enqueues new
     jobs in that configuration.
     """
-    if config.is_reader or config.storage.lightrag.vector_storage != "PGVectorStorage":
+    if config.is_reader:
         return None
     promotion = config.corpus.promotion
     return PGPromotionWorker(
@@ -707,5 +657,4 @@ __all__ = [
     "PGCorpusMaintenanceStore",
     "PGCorpusRuntimeBinder",
     "PGReadinessProbe",
-    "verify_lightrag_storage_configuration",
 ]

@@ -97,6 +97,10 @@ async def test_runner_uses_dlightrag_embedding_and_config(
     assert "embedder_built" not in calls
     assert calls["global_config"]["working_dir"] == str(Path("/tmp/dlightrag").resolve())
     assert calls["global_config"]["embedding_func"] is fake_embedding
+    # What a search drops is the configured threshold, as the service's own storages read it.
+    assert calls["global_config"]["vector_db_storage_cls_kwargs"] == {
+        "cosine_better_than_threshold": 0.35
+    }
 
 
 async def test_chunks_rebuild_restores_sidecar_image_vectors(
@@ -613,19 +617,11 @@ def _fake_config():
     return DlightragConfig.model_validate(
         {
             "deployment": {"workspace": "research", "working_dir": "/tmp/dlightrag"},
-            "storage": {
-                "lightrag": {
-                    "vector_storage": "PGVectorStorage",
-                    "graph_storage": "PGTableGraphStorage",
-                    "kv_storage": "PGKVStorage",
-                    "doc_status_storage": "PGDocStatusStorage",
-                    "vector_db_kwargs": {},
-                }
-            },
             "models": {"max_concurrency": 3},
             "corpus": {
                 "retrieval": {
                     "metadata_filter_exact_vector_threshold": 8192,
+                    "vector_cosine_threshold": 0.35,
                     "bm25_enabled": False,
                 },
                 "sidecars": {"vlm": {"min_image_pixel": 64}},

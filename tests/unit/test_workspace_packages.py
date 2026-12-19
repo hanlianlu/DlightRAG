@@ -163,7 +163,7 @@ def _write_workspace_artifacts(
     root_include_report_examples: bool = True,
     root_sdist_without: tuple[str, ...] = (),
     root_include_frontend: bool = True,
-    root_extras: tuple[str, ...] = ("milvus",),
+    root_extras: tuple[str, ...] = (),
     memory_source: str = "",
     memory_sdist_source: str | None = None,
     memory_version: str = _VERSION,
@@ -540,4 +540,4 @@ def test_workspace_wheel_verifier_rejects_unexpected_root_extras(tmp_path: Path)
     completed = _verify_wheels(tmp_path)
 
     assert completed.returncode == 1
-    assert "expected extras" in completed.stderr
+    assert "expected no extras" in completed.stderr

@@ -305,7 +305,25 @@ The order of an upgrade:
    ([these](postgresql.md#the-pgvector-and-pg_textsearch-releases-of-the-image) steps). The writer updates `pgvector`
    and `pg_textsearch` at its next start; to see the versions in `pg_extension` before any process starts, or on an
    endpoint whose role does not own the extensions, run the two `ALTER EXTENSION … UPDATE` statements there yourself.
-6. Start this release, a writer before readers, with `docker compose up -d --build`. The application image carries the
+6. Remove what this release no longer reads, from `config.yaml`, `.env` and the service environment. A process that still
+   has one refuses to start and names it.
+   - Keys under `storage.lightrag`: `vector_storage`, `graph_storage`, `kv_storage`, `doc_status_storage`, `milvus_uri`,
+     `milvus_token`, `milvus_db_name` and `vector_db_kwargs`.
+   - Variables: `DLIGHTRAG_STORAGE__LIGHTRAG__VECTOR_STORAGE`, `DLIGHTRAG_STORAGE__LIGHTRAG__GRAPH_STORAGE`,
+     `DLIGHTRAG_STORAGE__LIGHTRAG__KV_STORAGE`, `DLIGHTRAG_STORAGE__LIGHTRAG__DOC_STATUS_STORAGE`,
+     `DLIGHTRAG_STORAGE__LIGHTRAG__MILVUS_URI`, `DLIGHTRAG_STORAGE__LIGHTRAG__MILVUS_TOKEN`,
+     `DLIGHTRAG_STORAGE__LIGHTRAG__MILVUS_DB_NAME` and `DLIGHTRAG_STORAGE__LIGHTRAG__VECTOR_DB_KWARGS` (with its nested
+     forms, such as `…__VECTOR_DB_KWARGS__COSINE_BETTER_THAN_THRESHOLD`).
+   - The `milvus` extra: install without it.
+
+   `vector_db_kwargs` held, under PostgreSQL, one option that did anything: `cosine_better_than_threshold`. A deployment that
+   set it sets `corpus.retrieval.vector_cosine_threshold` (`DLIGHTRAG_CORPUS__RETRIEVAL__VECTOR_COSINE_THRESHOLD`, a number
+   from 0 up to but not including 1, `0.2` by default) to the same value; any other key in it was ignored. The threshold is
+   read when LightRAG is built, so a change takes a restart.
+
+   A deployment on PostgreSQL vectors changes nothing else. One that kept its vectors in Milvus or Zilliz moves them
+   ([below](#vectors-that-were-kept-in-milvus)).
+7. Start this release, a writer before readers, with `docker compose up -d --build`. The application image carries the
    Playwright client and the pool's image its server, and the release holds the two at one version
    ([Agent Browser Pool](#agent-browser-pool)), so both are rebuilt and the pool's members recreated in the same `up`.
 
@@ -396,6 +414,29 @@ What the drain does not settle meets this release this way:
   refused at start now: a headless lease never takes a headed member, so a pool needs one member that is headless. Leave one
   of `endpoints` out of `headed_endpoints`
   ([The headed member](#agent-browser-pool)).
+- `GET /health` has no `storage` object any more: it named the four LightRAG storage classes, which are fixed now. A client
+  that reads it must follow.
+- A retrieval's `trace` (in a retrieval Run's result, and in an Answer Run's `trace.knowledge_base_retrievals[]`) no longer
+  carries `visibility_strategy` and `visibility_dropped`: the first only repeated what `metadata_execution_strategy` says of
+  each leg, and the second counted what a post-filtered vector storage (Milvus) dropped. `visibility_shortfall` stays. A Run
+  stored by the previous release keeps what it recorded. The trace export (schema 6) carries neither field, so its version
+  does not change.
+
+### Vectors That Were Kept In Milvus
+
+The product depends on PostgreSQL alone. The vectors of a deployment that selected `MilvusVectorDBStorage` are no longer
+read from Milvus, and PostgreSQL holds none of them, only the chunks, graph and document status they were made from. Between
+steps 6 and 7 of the order above:
+
+1. Start one writer with the new configuration and stop it again. It creates the PostgreSQL vector tables, empty, and makes
+   them workspace-partitioned, which it does only to empty tables.
+2. For each workspace, with every writer stopped, run `dlightrag-rebuild-vdb --target all --yes`
+   ([Offline Vector Storage Rebuild](#offline-vector-storage-rebuild)). It embeds every chunk, entity and relationship again
+   from the rows PostgreSQL holds, with the embedding of the published Model Bindings, and records that embedding as the
+   corpus's baseline.
+3. Start the services. Retrieval finds nothing through the vectors until the rebuild of its workspace is done.
+
+DlightRAG never created or dropped anything in Milvus; the collections stay until you remove them.
 
 ## RunRuntime And Durable Query And Corpus Mutation Runs
 

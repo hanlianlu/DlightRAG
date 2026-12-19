@@ -1,7 +1,6 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Tests for strict metadata in-filtering context."""
 
-from collections.abc import Sequence
 from unittest.mock import AsyncMock
 
 from dlightrag.adapters.postgres.corpus.corpus_vectors import PGChunkVectorStore
@@ -98,7 +97,6 @@ async def test_filtered_query_uses_query_embedding_context() -> None:
     wrapper = FilteredVectorStorage(
         original=storage,
         embedding_func=embedding_func,
-        visibility_lookup=AsyncMock(),
         chunk_vectors=chunk_vectors,
     )
 
@@ -106,6 +104,36 @@ async def test_filtered_query_uses_query_embedding_context() -> None:
         await wrapper.query("question", top_k=5)
 
     embedding_func.assert_awaited_once_with(["question"], context="query")
+
+
+async def test_filtered_query_searches_under_the_scope_and_reports_a_shortfall() -> None:
+    row = {"id": "c1", "full_doc_id": "doc-1"}
+    chunk_vectors = AsyncMock()
+    chunk_vectors.search.return_value = [row]
+    wrapper = FilteredVectorStorage(
+        original=object(), embedding_func=AsyncMock(), chunk_vectors=chunk_vectors
+    )
+    scope = _scope(candidate_count=3)
+
+    async with metadata_filter_scope(scope) as stats:
+        rows = await wrapper.query("question", top_k=5, query_embedding=[0.1])
+
+    assert rows == [row]
+    chunk_vectors.search.assert_awaited_once_with([0.1], scope=scope, top_k=5)
+    assert stats.visibility_shortfall == 4
+
+
+async def test_filtered_query_under_an_empty_scope_searches_nothing() -> None:
+    chunk_vectors = AsyncMock()
+    wrapper = FilteredVectorStorage(
+        original=object(), embedding_func=AsyncMock(), chunk_vectors=chunk_vectors
+    )
+
+    async with metadata_filter_scope(_scope(candidate_count=0, doc_exists=False)):
+        rows = await wrapper.query("question", top_k=5, query_embedding=[0.1])
+
+    assert rows == []
+    chunk_vectors.search.assert_not_awaited()
 
 
 async def test_large_candidate_pg_search_places_distance_filter_outside_cte() -> None:
@@ -160,26 +188,6 @@ class _FakeScopedReader:
         return [self._rows.get(chunk_id) for chunk_id in chunk_ids]
 
 
-class _VisibleLookup:
-    def __init__(self, visible: set[str], *, scoped_visible: set[str] | None = None) -> None:
-        self.visible = visible
-        self.scoped_visible = visible if scoped_visible is None else scoped_visible
-        self.calls: list[tuple[list[str], MetadataScope | None]] = []
-
-    async def is_visible(self, doc_id: str) -> bool:
-        return doc_id in self.visible
-
-    async def visible_subset(
-        self,
-        doc_ids: Sequence[str],
-        *,
-        scope: MetadataScope | None = None,
-    ) -> frozenset[str]:
-        self.calls.append((list(doc_ids), scope))
-        eligible = self.visible if scope is None else self.scoped_visible
-        return frozenset(eligible.intersection(doc_ids))
-
-
 def _chunk(chunk_id: str, doc_id: str | None) -> dict[str, object]:
     return {"id": chunk_id, "content": chunk_id, "full_doc_id": doc_id}
 
@@ -189,7 +197,6 @@ async def test_chunk_store_passes_through_outside_product_retrieval() -> None:
     reader = _FakeScopedReader({"c1": _chunk("c1", "doc-1")})
     store = FilteredChunkStore(
         original=kv,
-        visibility_lookup=_VisibleLookup({"doc-1"}),
         scoped_reader=reader,
     )
 
@@ -205,7 +212,6 @@ async def test_chunk_store_uses_visibility_reader_without_user_filter() -> None:
     reader = _FakeScopedReader({"c1": _chunk("c1", "doc-1")})
     store = FilteredChunkStore(
         original=kv,
-        visibility_lookup=_VisibleLookup({"doc-1"}),
         scoped_reader=reader,
     )
 
@@ -223,7 +229,6 @@ async def test_chunk_store_nulls_out_of_scope_rows() -> None:
     kv = _FakeChunkKV({"c1": _chunk("c1", "doc-1"), "c2": _chunk("c2", "doc-2")})
     store = FilteredChunkStore(
         original=kv,
-        visibility_lookup=_VisibleLookup({"doc-1"}),
         scoped_reader=reader,
     )
     scope = _scope(candidate_count=1)
@@ -244,7 +249,6 @@ async def test_chunk_store_drops_rows_without_document_attribution() -> None:
     reader = _FakeScopedReader({})
     store = FilteredChunkStore(
         original=kv,
-        visibility_lookup=_VisibleLookup(set()),
         scoped_reader=reader,
     )
 
@@ -260,7 +264,6 @@ async def test_chunk_store_still_requests_every_id() -> None:
     reader = _FakeScopedReader({"c1": _chunk("c1", "doc-1")})
     store = FilteredChunkStore(
         original=kv,
-        visibility_lookup=_VisibleLookup({"doc-1"}),
         scoped_reader=reader,
     )
 
@@ -272,82 +275,22 @@ async def test_chunk_store_still_requests_every_id() -> None:
     assert len(rows) == 2
 
 
-async def test_chunk_store_without_pushdown_postfilters_bounded_requested_ids() -> None:
-    kv = _FakeChunkKV(
-        {
-            "c1": _chunk("c1", "doc-1"),
-            "c2": _chunk("c2", "doc-2"),
-            "c3": _chunk("c3", None),
-        }
-    )
-    lookup = _VisibleLookup({"doc-1"})
-    store = FilteredChunkStore(original=kv, visibility_lookup=lookup)
-
-    async with metadata_filter_scope(None):
-        rows = await store.get_by_ids(["c1", "c2", "c3"])
-
-    assert rows == [_chunk("c1", "doc-1"), None, None]
-    assert lookup.calls == [(["doc-1", "doc-2"], None)]
-
-
-async def test_chunk_store_without_pushdown_applies_scope_and_preserves_positions() -> None:
-    kv = _FakeChunkKV(
-        {
-            "c-match": _chunk("c-match", "doc-match"),
-            "c-wrong": _chunk("c-wrong", "doc-wrong-metadata"),
-            "c-false": _chunk("c-false", "doc-false-marker"),
-            "c-missing": _chunk("c-missing", "doc-missing-marker"),
-        }
-    )
-    lookup = _VisibleLookup(
-        {"doc-match", "doc-wrong-metadata"},
-        scoped_visible={"doc-match"},
-    )
-    store = FilteredChunkStore(original=kv, visibility_lookup=lookup)
-    scope = _scope(candidate_count=1)
-    requested = ["missing-chunk", "c-wrong", "c-match", "c-false", "c-missing", "c-match"]
-
-    async with metadata_filter_scope(scope):
-        rows = await store.get_by_ids(requested)
-
-    assert rows == [
-        None,
-        None,
-        _chunk("c-match", "doc-match"),
-        None,
-        None,
-        _chunk("c-match", "doc-match"),
-    ]
-    assert kv.requested == [requested]
-    assert lookup.calls == [
-        (
-            [
-                "doc-wrong-metadata",
-                "doc-match",
-                "doc-false-marker",
-                "doc-missing-marker",
-            ],
-            scope,
-        )
-    ]
-
-
-async def test_chunk_store_empty_scope_skips_candidate_read_and_returns_aligned_none() -> None:
+async def test_chunk_store_empty_scope_skips_every_read_and_returns_aligned_none() -> None:
     kv = _FakeChunkKV({"c1": _chunk("c1", "doc-1")})
-    lookup = _VisibleLookup({"doc-1"})
-    store = FilteredChunkStore(original=kv, visibility_lookup=lookup)
+    reader = _FakeScopedReader({"c1": _chunk("c1", "doc-1")})
+    store = FilteredChunkStore(original=kv, scoped_reader=reader)
 
     async with metadata_filter_scope(_scope(candidate_count=0, doc_exists=False)):
         rows = await store.get_by_ids(["c1", "missing", "c1"])
 
     assert rows == [None, None, None]
     assert kv.requested == []
-    assert lookup.calls == []
+    assert reader.calls == []
 
 
 async def test_chunk_store_proxies_unknown_attributes() -> None:
     kv = _FakeChunkKV({})
-    store = FilteredChunkStore(original=kv, visibility_lookup=_VisibleLookup(set()))
+    store = FilteredChunkStore(original=kv, scoped_reader=_FakeScopedReader({}))
 
     assert store.workspace == "default"
 

@@ -121,11 +121,11 @@ class WorkspaceCorpusStores:
 
     metadata_index: MetadataIndexProtocol
     chunks: CorpusChunkStore
-    chunk_vectors: ChunkVectorStore | None
+    chunk_vectors: ChunkVectorStore
+    scoped_chunk_reader: ScopedChunkReader
     bm25: BM25Search | None
     doc_status_lookup: DocStatusLookup
     bm25_languages: tuple[str, ...] = ()
-    scoped_chunk_reader: ScopedChunkReader | None = None
 
 
 @dataclass(frozen=True, slots=True)

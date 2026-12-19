@@ -26,7 +26,6 @@ _SERVICE_URLS = [
             "corpus.sidecars.mineru.official_endpoint",
             "corpus.sidecars.mineru.local_endpoint",
             "corpus.sidecars.docling.endpoint",
-            "storage.lightrag.milvus_uri",
             "access.jwt_jwks_url",
             "access.jwt_issuer",
             "access.web_identity.issuer",
@@ -87,7 +86,6 @@ def test_every_userinfo_form_is_refused(url: str) -> None:
         "https://service.example/v1",
         "https://service.example/v1/@team?owner=a@b#c@d",
         "http://127.0.0.1:19530",
-        "./milvus_lite.db",
     ],
 )
 def test_an_at_sign_outside_the_authority_is_not_a_credential(url: str) -> None:

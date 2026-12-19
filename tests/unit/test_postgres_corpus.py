@@ -8,7 +8,7 @@ import os
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, call
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -23,13 +23,15 @@ from dlightrag.adapters.postgres.corpus.corpus import (
     PGCorpusMaintenanceStore,
     PGCorpusRuntimeBinder,
     build_pg_corpus_backend,
-    verify_lightrag_storage_configuration,
 )
 from dlightrag.adapters.postgres.corpus.lightrag_environment import (
     apply_lightrag_environment,
     lightrag_backend_env,
     lightrag_runtime_env,
     lightrag_sidecar_env,
+)
+from dlightrag.adapters.postgres.corpus.lightrag_storage import (
+    verify_lightrag_storage_implementations,
 )
 from dlightrag.application.config.sections import (
     DeploymentSettings,
@@ -38,6 +40,7 @@ from dlightrag.application.config.sections import (
     PostgresSettings,
     StorageSettings,
 )
+from dlightrag.application.settings.projections import rag_settings
 from dlightrag.engine.rag.retrieval.bm25 import BM25Profile
 from dlightrag.engine.rag.workspace.settings import (
     CorpusSettings,
@@ -143,32 +146,6 @@ def test_vector_and_pool_defaults_reach_the_lightrag_environment() -> None:
     assert environment["POSTGRES_WORKSPACE"] == ""
 
 
-def test_milvus_environment_overrides_only_resolved_bindings(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    environment = {
-        "MILVUS_URI": "inherited-uri",
-        "MILVUS_TOKEN": "inherited-token",
-        "MILVUS_DB_NAME": "inherited-db",
-    }
-    monkeypatch.setattr(os, "environ", environment)
-    config = DlightragConfig(
-        storage=StorageSettings(
-            lightrag=LightRAGStorageSettings(
-                vector_storage="MilvusVectorDBStorage",
-                milvus_uri="resolved-uri",
-                milvus_db_name="resolved-db",
-            )
-        )
-    )
-
-    apply_lightrag_environment(config)
-
-    assert environment["MILVUS_URI"] == "resolved-uri"
-    assert environment["MILVUS_DB_NAME"] == "resolved-db"
-    assert environment["MILVUS_TOKEN"] == "inherited-token"
-
-
 def test_postgres_session_settings_merge_hnsw_and_reader_policy() -> None:
     config = DlightragConfig(
         deployment=DeploymentSettings(service_role="reader"),
@@ -226,52 +203,33 @@ def test_mineru_backend_and_vlm_environment_are_canonical() -> None:
     assert lightrag_runtime_env(config)["LIGHTRAG_PARSER"] == "*:mineru-iteP"
 
 
-def test_all_four_default_storage_names_use_upstream_public_verification(
-    test_config: DlightragConfig,
-    monkeypatch: pytest.MonkeyPatch,
+def test_lightrag_is_built_on_the_four_postgres_storages_and_the_configured_threshold(
+    test_config: DlightragConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import lightrag.kg as kg
-
-    verify = MagicMock()
-    monkeypatch.setattr(kg, "verify_storage_implementation", verify)
-
-    verify_lightrag_storage_configuration(test_config)
-
-    assert verify.call_args_list == [
-        call("KV_STORAGE", "PGKVStorage"),
-        call("VECTOR_STORAGE", "PGVectorStorage"),
-        call("GRAPH_STORAGE", "PGTableGraphStorage"),
-        call("DOC_STATUS_STORAGE", "PGDocStatusStorage"),
-    ]
-
-
-def test_fake_milvus_contract_requires_client_without_connecting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import lightrag.kg as kg
-
-    config = DlightragConfig(
-        storage=StorageSettings(
-            lightrag=LightRAGStorageSettings(
-                vector_storage="MilvusVectorDBStorage",
-                milvus_uri="https://milvus.example",
-                milvus_db_name="default",
-            )
-        )
-    )
-    verify = MagicMock()
-    imports: list[str] = []
-    monkeypatch.setattr(kg, "verify_storage_implementation", verify)
-    monkeypatch.setattr(
-        corpus_module.importlib,
-        "import_module",
-        lambda name: imports.append(name) or object(),
+    config = clone_config(test_config)
+    mutate_config(config, "corpus.retrieval.vector_cosine_threshold", 0.35)
+    lightrag_class = MagicMock()
+    monkeypatch.setattr(corpus_module, "LightRAG", lightrag_class)
+    models = SimpleNamespace(
+        default_llm_func=object(), embedding_func=object(), role_llm_configs={}
     )
 
-    verify_lightrag_storage_configuration(config)
+    PGCorpusRuntimeBinder(config).create(models=models, settings=rag_settings(config))  # type: ignore[arg-type]
 
-    assert call("VECTOR_STORAGE", "MilvusVectorDBStorage") in verify.call_args_list
-    assert imports == ["grpc", "pymilvus"]
+    kwargs = lightrag_class.call_args.kwargs
+    assert (
+        kwargs["kv_storage"],
+        kwargs["vector_storage"],
+        kwargs["graph_storage"],
+        kwargs["doc_status_storage"],
+    ) == ("PGKVStorage", "PGVectorStorage", "PGTableGraphStorage", "PGDocStatusStorage")
+    assert kwargs["cosine_better_than_threshold"] == 0.35
+    assert "vector_db_storage_cls_kwargs" not in kwargs
+
+
+def test_the_four_storage_names_are_ones_the_installed_lightrag_offers() -> None:
+    """LightRAG's own public verification, unmocked: a rename upstream fails here."""
+    verify_lightrag_storage_implementations()
 
 
 def test_retrieval_partition_specs_cover_vector_filter_and_ann_contract() -> None:

@@ -259,7 +259,7 @@ already restricted network boundary.
 `GET /health` and `GET /ready` are unauthenticated by design. Health performs
 no database, corpus, parser, or model I/O. Readiness short-caches only the
 writable Operational State verdict; it does not probe corpus or provider state.
-Both surfaces expose only fixed component details, storage class names, and the
+Both surfaces expose only fixed component details, the
 sandbox runtime an Agent's processes run in (ADR 0122), and the state of the Model Bindings
 (with the head's revision; for a first-start seed that failed, at most ten places in fixed words and a
 count, and no reason, which names workspaces and Connections and goes to the log), never

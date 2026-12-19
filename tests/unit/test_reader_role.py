@@ -446,42 +446,6 @@ async def test_reader_serves_web_routes() -> None:
 
 
 class TestReadOnlyAdapter:
-    def test_external_vector_storages_are_never_bound_to_postgres(self) -> None:
-        import dlightrag.adapters.postgres.corpus.lightrag_readonly as readonly
-
-        vector = object()
-        kv = object()
-        lightrag = SimpleNamespace(
-            **{name: None for name in readonly.READ_ONLY_STORAGE_ATTRS},
-        )
-        lightrag.full_docs = kv
-        lightrag.chunks_vdb = vector
-        lightrag.entities_vdb = vector
-        lightrag.relationships_vdb = vector
-
-        active = readonly._active_lightrag_storages(
-            lightrag,
-            vector_storage="MilvusVectorDBStorage",
-        )
-
-        assert active == [kv]
-        assert vector not in active
-
-    def test_external_vector_reader_attach_is_rejected_explicitly(self) -> None:
-        import dlightrag.adapters.postgres.corpus.lightrag_readonly as readonly
-
-        config = _config(service_role="reader")
-        mutate = cast(Any, config.storage.lightrag)
-        object.__setattr__(mutate, "vector_storage", "MilvusVectorDBStorage")
-
-        with pytest.raises(ValueError, match="no public nonmutating|supports PGVectorStorage"):
-            asyncio.run(
-                readonly.attach_lightrag_storages_read_only(
-                    SimpleNamespace(),
-                    config=config,
-                )
-            )
-
     def test_overrides_initdb_without_ddl_bootstrap(self) -> None:
         from lightrag.kg.postgres_impl import PostgreSQLDB
 
@@ -618,7 +582,7 @@ class TestReadOnlyAdapter:
         assert client_manager._instances["ref_count"] == 4
         assert client_manager._instances["vector_signature"] == {
             "database": "db",
-            "vector_storage": _config(service_role="reader").storage.lightrag.vector_storage,
+            "vector_storage": "PGVectorStorage",
         }
         assert full_docs.db is db
         assert chunks_vdb.db is db

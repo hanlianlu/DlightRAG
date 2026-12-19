@@ -139,7 +139,6 @@ class ProfiledBM25Search:
         stats = current_filter_stats()
         if stats is not None:
             stats.bm25_strategy = True
-            stats.visibility_strategy = "pushdown" if scope is not None else "bounded_pushdown"
             if scope is not None and scope.candidate_count_exact:
                 shortfall = max(0, min(int(limit), scope.candidate_count) - len(result))
                 if shortfall:

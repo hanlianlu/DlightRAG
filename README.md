@@ -49,10 +49,8 @@ machine is not blocked on a patch it cannot install; CI and the image run 3.14.1
 and the MinerU sidecar venv uses 3.13, which
 MinerU supports) · PostgreSQL 19 ecosystem · Apache-2.0
 
-LightRAG's storage legs are PostgreSQL — KV, vector, graph and document status. The
-one optional exception is the vector leg: a writer deployment may replace it with
-Milvus (including Milvus-compatible Zilliz endpoints) by installing
-`dlightrag[milvus]` ([Configuration](docs/configuration.md#postgresql-and-process-role)).
+LightRAG's storage legs (KV, vector, graph and document status) are all PostgreSQL
+([Configuration](docs/configuration.md#postgresql-and-process-role)).
 
 ## Architecture
 

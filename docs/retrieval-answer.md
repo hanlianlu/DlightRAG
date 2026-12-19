@@ -103,9 +103,8 @@ is admitted only when its document metadata row exists and
 `_dlightrag_finalization_complete` is exactly true. Missing, NULL, false, and
 out-of-band LightRAG documents are unpublished. PostgreSQL applies `IS TRUE` in
 metadata, graph-chunk, BM25, and vector queries. Unscoped ANN/BM25 first rank a
-bounded over-fetch window and then correlate those candidates to metadata;
-non-pushdown vector stores similarly post-filter only bounded hit IDs. A short
-result is preferable to leakage.
+bounded over-fetch window and then correlate those candidates to metadata. A
+short result is preferable to leakage.
 
 Named filters map to typed columns: `filename`, `file_extension`, `title`,
 `author`, and creation-date bounds. Arbitrary keys use `filters.custom` against
@@ -138,10 +137,8 @@ corpus-level entity/relationship summaries, which may merge descriptions from
 multiple documents and have no separable per-document share. Trace
 `metadata_kg_chunks_dropped` counts graph-referenced chunk IDs that returned no
 row: unpublished, outside the user filter, or missing. Each workspace trace also
-reports `visibility_strategy` (`pushdown`, `bounded_pushdown`, or `postfilter`,
-from the last leg that ran), `visibility_shortfall` when a vector leg returns
-fewer rows than requested, and `visibility_dropped`, which only the post-filter
-path counts; these are not snapshot isolation claims.
+reports `visibility_shortfall` when the vector leg returns fewer rows than
+requested; neither count is a snapshot isolation claim.
 
 ### Multimodal Retrieval
 

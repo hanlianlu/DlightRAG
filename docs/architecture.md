@@ -570,10 +570,10 @@ surface and refuses corpus writes at acceptance
 
 | Component | Backend |
 |---|---|
-| Vectors | `PGVectorStorage` + pgvector (default), or explicit LightRAG `MilvusVectorDBStorage`; Zilliz uses the Milvus adapter |
-| Graph | `PGTableGraphStorage` (fixed) |
-| KV | `PGKVStorage` (fixed) |
-| Document status | `PGDocStatusStorage` (fixed) |
+| Vectors | `PGVectorStorage` + pgvector |
+| Graph | `PGTableGraphStorage` |
+| KV | `PGKVStorage` |
+| Document status | `PGDocStatusStorage` |
 | Lexical retrieval | pg_textsearch BM25 |
 | Product and runtime state | DlightRAG PostgreSQL tables |
 
@@ -597,9 +597,7 @@ absolute path: it holds corpus files, operator inputs, and the key ring the firs
 writer creates ([Secret handling](personal-mcp-connections.md#secret-handling-and-key-ring)).
 Every process executing an Answer Run also
 mounts one shared `answer.agent.workspace_root`, outside the working directory,
-and the global and per-owner Skills roots, which no sandbox mounts: a Run's Skills are copied into its Agentspace. Milvus or Zilliz changes only vector
-storage and is writer-only: PostgreSQL text chunks remain the BM25 and chunk
-metadata source, and readers use the PostgreSQL vector leg. See
+and the global and per-owner Skills roots, which no sandbox mounts: a Run's Skills are copied into its Agentspace. See
 [PostgreSQL](postgresql.md) for deployment details.
 
 Observability leaves every process over OTLP into ClickStack, and one ClickStack can serve

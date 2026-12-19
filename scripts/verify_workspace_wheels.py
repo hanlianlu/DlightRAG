@@ -44,12 +44,6 @@ _EXPECTED_DLIGHTRAG_DEPENDENCIES = {
 # module allowed to import it is named by an import contract in the root manifest, so
 # this set only says which members are checked for presence there.
 _EXPECTED_DEVELOPMENT_GROUP_MEMBERS = {"dlightrag-mineru"}
-_EXPECTED_EXTRAS = {
-    "dlightrag": {"milvus"},
-    "dlightrag-memory": set(),
-    "dlightrag-mineru": set(),
-    "dlightrag-observability": set(),
-}
 _REQUIRED_ROOT_DEPENDENCIES = frozenset(
     {
         "aiofiles",
@@ -842,11 +836,8 @@ def verify_dist(dist_dir: Path, *, config_path: Path) -> None:
                 f"{distribution}: expected DlightRAG dependencies {sorted(expected_dependencies)}, "
                 f"found {sorted(actual_dlightrag_dependencies)}"
             )
-        if set(facts.extras) != _EXPECTED_EXTRAS[distribution]:
-            raise ValueError(
-                f"{distribution}: expected extras {sorted(_EXPECTED_EXTRAS[distribution])}, "
-                f"found {sorted(facts.extras)}"
-            )
+        if facts.extras:
+            raise ValueError(f"{distribution}: expected no extras, found {sorted(facts.extras)}")
         if distribution == "dlightrag":
             missing = _REQUIRED_ROOT_DEPENDENCIES - set(facts.dependencies)
             if missing:
@@ -889,8 +880,8 @@ def verify_dist(dist_dir: Path, *, config_path: Path) -> None:
             _EXPECTED_PACKAGES[distribution]
         }:
             raise ValueError("sdist metadata or top-level packages do not match workspace wheels")
-        if set(facts.extras) != _EXPECTED_EXTRAS[distribution]:
-            raise ValueError(f"{distribution}: sdist extras do not match workspace wheel metadata")
+        if facts.extras:
+            raise ValueError(f"{distribution}: sdist declares extras {sorted(facts.extras)}")
         expected_dependencies = _EXPECTED_DLIGHTRAG_DEPENDENCIES[distribution]
         actual_dlightrag_dependencies = set(facts.dependencies) & _DLIGHTRAG_DISTRIBUTIONS
         if actual_dlightrag_dependencies != expected_dependencies:
