@@ -5,7 +5,6 @@ import hashlib
 import os
 import re
 import shlex
-import shutil
 from pathlib import Path
 from typing import Any
 
@@ -46,18 +45,12 @@ from dlightrag.engine.agent.tools.files import (
 )
 from tests.support.host_sandbox import HostEnvironment
 from tests.support.path_tools import path_tools
+from tests.support.search_tools import require_search_tools
 from tests.support.tool_helpers import recording_tool_runtime, tool_runtime
 
 
 def _env(tmp_path: Path) -> tuple[HostEnvironment, AccessScheduler]:
     return HostEnvironment(tmp_path), AccessScheduler()
-
-
-def _require(*names: str) -> None:
-    """Skip where a search tool the sandbox image ships is not installed on the test host."""
-    for name in names:
-        if shutil.which(name) is None:
-            pytest.skip(f"{name} not installed")
 
 
 @pytest.mark.asyncio
@@ -504,7 +497,7 @@ async def test_a_paged_read_states_how_much_of_the_file_this_page_showed(tmp_pat
 async def test_read_numbers_lines_as_grep_does_across_a_form_feed(tmp_path: Path) -> None:
     """A copy a Resource was materialized to is read, searched and read again by one line number:
     a form feed or U+2028 in converted text is no line break to `grep`, so it is none to `read`."""
-    _require("rg")
+    require_search_tools("rg")
     env, scheduler = _env(tmp_path)
     (tmp_path / "doc.txt").write_text("one\ntwo\x0cthree\u2028four\nfive\n", encoding="utf-8")
 
@@ -699,7 +692,7 @@ async def test_every_path_tool_reports_its_subject_before_it_works(tmp_path: Pat
     """The activity row names what a call acts on, and a rejected target is not one."""
     env, scheduler = _env(tmp_path)
     (tmp_path / "report.txt").write_text("quarterly revenue\n", encoding="utf-8")
-    _require("fd", "rg")
+    require_search_tools("fd", "rg")
     tools = {tool.name: tool for tool in path_tools(env, scheduler=scheduler)}
     cases: list[tuple[str, BaseModel, str]] = [
         ("read", ReadArgs(path="report.txt"), "report.txt"),
@@ -769,7 +762,7 @@ async def test_find_is_stable_hidden_ignore_aware_and_never_follows_symlinks(
     (tmp_path / "real" / "nested.py").write_text("nested", encoding="utf-8")
     (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
 
-    _require("fd")
+    require_search_tools("fd")
     result = await find_tool(env, scheduler).execute(
         FindArgs(pattern="*.py"), tool_runtime(tool_name="find")
     )
@@ -792,7 +785,7 @@ async def test_find_sorts_the_complete_match_set_before_applying_limit(tmp_path:
     env, scheduler = _env(tmp_path)
     for name in ("z.py", "b.py", "a.py", "m.py"):
         (tmp_path / name).write_text(name, encoding="utf-8")
-    _require("fd")
+    require_search_tools("fd")
 
     result = await find_tool(env, scheduler).execute(
         FindArgs(pattern="*.py", limit=2),
@@ -945,7 +938,7 @@ async def test_bash_quota_overflow_latches_all_path_tools(
 async def test_grep_limits_json_matches_for_single_and_multiple_files(
     tmp_path: Path,
 ) -> None:
-    _require("rg")
+    require_search_tools("rg")
     env, scheduler = _env(tmp_path)
     (tmp_path / "single.txt").write_text(
         "".join(f"hit {i}\n" for i in range(1, 12)), encoding="utf-8"
@@ -999,7 +992,7 @@ async def test_grep_uses_argv_not_a_shell(tmp_path: Path, monkeypatch: pytest.Mo
 async def test_grep_searches_hidden_ignored_and_limits_matching_lines(
     tmp_path: Path,
 ) -> None:
-    _require("rg")
+    require_search_tools("rg")
     env, scheduler = _env(tmp_path)
     (tmp_path / "visible.txt").write_text(
         "needle one\nplain\nneedle two\nneedle three\n", encoding="utf-8"
@@ -1024,7 +1017,7 @@ async def test_grep_searches_hidden_ignored_and_limits_matching_lines(
 async def test_grep_from_the_root_leaves_the_skills_copy_out_and_a_path_under_it_searches_it(
     tmp_path: Path,
 ) -> None:
-    _require("rg")
+    require_search_tools("rg")
     env, scheduler = _env(tmp_path)
     (tmp_path / "skills" / "x" / "references").mkdir(parents=True)
     (tmp_path / "skills" / "x" / "references" / "card.md").write_text("needle card\n")
@@ -1049,7 +1042,7 @@ async def test_grep_from_the_root_leaves_the_skills_copy_out_and_a_path_under_it
 async def test_a_glob_that_begins_at_skills_is_a_search_of_the_skills_and_a_root_search_says_what_it_left_out(
     tmp_path: Path,
 ) -> None:
-    _require("rg")
+    require_search_tools("rg")
     env, scheduler = _env(tmp_path)
     (tmp_path / "skills" / "x" / "references").mkdir(parents=True)
     (tmp_path / "skills" / "x" / "references" / "card.md").write_text("needle card\n")
@@ -1083,7 +1076,7 @@ async def test_a_glob_that_begins_at_skills_is_a_search_of_the_skills_and_a_root
 async def test_grep_literal_flag_disables_regex_and_relative_paths_are_posix(
     tmp_path: Path,
 ) -> None:
-    _require("rg")
+    require_search_tools("rg")
     env, scheduler = _env(tmp_path)
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "dots.txt").write_text("a.b literal\naxb\n", encoding="utf-8")

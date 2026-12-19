@@ -13,7 +13,11 @@ import pytest
 
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.corpus_admin.file_panel import FilePanelCursorCodec
-from tests.support.application_double import application_double, delegate
+from tests.support.application_double import (
+    application_double,
+    delegate,
+    require_every_parameter,
+)
 
 
 @pytest.fixture
@@ -119,3 +123,22 @@ def test_delegate_refuses_what_could_never_answer_a_call(application: Any) -> No
         delegate(application.corpora, assets, "file_panel_cursor_codec")
     with pytest.raises(TypeError, match="is sync"):
         delegate(application.retrieval, assets, "warm")
+
+
+class _VisualAssets:
+    """A fake of one method, each taking the parameters it names and no others."""
+
+    async def get_visual_asset(self, workspace_id: str, chunk_id: str) -> str:
+        return f"{workspace_id}/{chunk_id}"
+
+
+def test_a_fake_that_lacks_a_parameter_of_the_real_method_is_named_before_any_call(
+    application: Any,
+) -> None:
+    """`delegate` lets a fake take less; one behind a real transport is refused, by name."""
+    fake = _VisualAssets()
+    delegate(application.corpora, fake, "get_visual_asset")  # a call without `size` is answered
+
+    with pytest.raises(TypeError, match="does not take size"):
+        require_every_parameter(application.corpora, fake, "get_visual_asset")
+    require_every_parameter(application.corpora, _Assets(), "get_visual_asset")  # **kwargs takes it

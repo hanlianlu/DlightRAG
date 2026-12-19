@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 import pytest
 from playwright.sync_api import Page, Route, expect
 
+from tests.e2e.history_wire import history_wire
 from tests.support.reader_gate import reader_of
 
 pytestmark = pytest.mark.e2e
@@ -102,14 +103,7 @@ def _install_history(page: Page, presentation: dict[str, object]) -> None:
             route.fulfill(json={"items": [_CONVERSATION], "next_cursor": None})
             return
         if path == f"/web/api/conversations/{_CONVERSATION_ID}/history":
-            route.fulfill(
-                json={
-                    "conversation": _CONVERSATION,
-                    "turns": [_turn(presentation)],
-                    "commands": [],
-                    "next_cursor": None,
-                }
-            )
+            route.fulfill(json=history_wire(_CONVERSATION, [_turn(presentation)]))
             return
         route.continue_()
 

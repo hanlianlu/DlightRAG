@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import random
 import re
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -20,6 +21,7 @@ from dlightrag_memory import (
     MemoryProvenance,
     MemoryRecord,
 )
+from dlightrag_memory._storage.pg import _SEARCH_DENSE
 from dlightrag_memory._storage.pg_bm25 import index_name
 from dlightrag_memory.errors import MemoryWriteRejectedError
 from dlightrag_memory.mcp_server import _forget as mcp_forget
@@ -1458,6 +1460,54 @@ async def _dense_state(store: PostgresMemoryStore, memory_id: str | None) -> tup
         )
     assert row is not None
     return row["embedding_fingerprint"], row["embedding"]
+
+
+async def test_pg_the_dense_leg_fills_its_limit_for_an_owner_holding_a_minority_of_the_table(
+    dense_store: tuple[PostgresMemoryStore, _TopicEmbedder],
+) -> None:
+    """The dense query sets no scan mode, so it relies on pgvector's default: an iterative scan.
+
+    With the scan off the index hands back the nearest ``hnsw.ef_search`` rows it reaches and the
+    owner filter discards the rest, so an owner holding 2.5% of the table gets about one row of
+    ten. The planner is held to the index (a table this small is otherwise sorted), so the query
+    is the production one.
+    """
+    store, embedder = dense_store
+    rng = random.Random(7)
+    rows = [
+        (
+            owner,
+            uuid.uuid4(),
+            f"{owner} {number}",
+            embedder.fingerprint,
+            "[" + ",".join(f"{rng.gauss(0, 1):.4f}" for _ in range(embedder.dim)) + "]",
+        )
+        for owner, count in (("alpha", 40), ("beta", 1500))
+        for number in range(count)
+    ]
+    query = "[1.0,1.0,1.0]"
+
+    async def dense_rows(conn: Any, scan: str | None) -> list[Any]:
+        async with conn.transaction():
+            await conn.execute("SET LOCAL enable_sort = off")
+            await conn.execute("SET LOCAL hnsw.ef_search = 40")
+            if scan is not None:
+                await conn.execute(f"SET LOCAL hnsw.iterative_scan = '{scan}'")
+            return await conn.fetch(_SEARCH_DENSE, "alpha", embedder.fingerprint, query, 10, None)
+
+    async with store._pool.acquire() as conn:  # type: ignore[union-attr]
+        await conn.executemany(
+            "INSERT INTO dlightrag_memory_records (owner_id, memory_id, kind, body, "
+            "normalized_body, origin_kind, origin_id, status, embedding_fingerprint, embedding, "
+            "created_at, updated_at) VALUES ($1, $2, 'fact', $3, $3, 'answer_run', 'run-1', "
+            "'active', $4, $5::halfvec, now(), now())",
+            rows,
+        )
+        await conn.execute("ANALYZE dlightrag_memory_records")
+
+        assert len(await dense_rows(conn, None)) == 10
+        assert await conn.fetchval("SHOW hnsw.iterative_scan") == "strict_order"
+        assert len(await dense_rows(conn, "off")) < 10
 
 
 async def test_pg_dense_undo_of_forget_restores_the_forgotten_vector(

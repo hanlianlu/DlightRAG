@@ -10,7 +10,7 @@
 #
 # These two pipelines replace what would otherwise be three more containers. The shipped
 # `clickhouse/clickstack-otel-collector` compiles the `hostmetrics` and `docker_stats` receivers in
-# (contrib v0.155.0), so per-host CPU/memory/disk and per-container CPU/memory/network cost no
+# (contrib v0.165.0), so per-host CPU/memory/disk and per-container CPU/memory/network cost no
 # second agent. What it does not cover: cAdvisor's per-container filesystem and writable-layer
 # usage, and Postgres — `postgresqlreceiver` is not compiled in, so that one is scraped from a
 # `postgres-exporter` through the `prometheus` receiver `collector-standalone.yaml` defines.

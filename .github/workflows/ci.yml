@@ -49,6 +49,12 @@ jobs:
       - run: make frontend-browser-test
       - run: make workspace-wheels
       - run: make frontend-audit
+      # The path tools' tests run the image's ripgrep and fd, at the Dockerfile's pins; they fail,
+      # not skip, when either is missing.
+      - name: Install the Agent's search tools
+        run: |
+          scripts/install-search-tools.sh "$RUNNER_TEMP/search-tools"
+          echo "$RUNNER_TEMP/search-tools/bin" >> "$GITHUB_PATH"
       # The chart and report tests rasterize with the image's resvg and font set, at the
       # Dockerfile's pins; they fail, not skip, when either is missing.
       - name: Install the chart renderer's resvg and fonts

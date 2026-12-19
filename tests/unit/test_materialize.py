@@ -3,7 +3,6 @@
 
 import hashlib
 import re
-import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -46,6 +45,7 @@ from tests.support.dns import public_dns
 from tests.support.host_sandbox import HostEnvironment
 from tests.support.public_http import serve_public_http
 from tests.support.resources import call, tools
+from tests.support.search_tools import require_search_tools
 from tests.support.tool_helpers import recording_tool_runtime, tool_runtime
 
 # CRLF line ends and a quoted newline: what MarkItDown's text view of a CSV does not keep.
@@ -310,8 +310,7 @@ async def test_a_copy_read_and_read_resource_number_its_lines_alike(tmp_path: Pa
 
         found = await call(read_resource, resource_id=resource_id, find="NEEDLE")
         listed = [int(row.split(":", 1)[0]) for row in found.text_content.splitlines()[1:3]]
-        if shutil.which("rg") is None:  # pragma: no cover - the sandbox image ships ripgrep
-            pytest.skip("ripgrep is not installed")
+        require_search_tools("rg")
         grepped = await grep_tool(env, AccessScheduler()).execute(
             GrepArgs(pattern="needle", path="tmp/copy.md", ignore_case=True), tool_runtime()
         )

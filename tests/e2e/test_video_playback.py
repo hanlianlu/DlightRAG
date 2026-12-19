@@ -6,6 +6,8 @@ from urllib.parse import urlparse
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
+from tests.e2e.history_wire import history_wire
+
 pytestmark = pytest.mark.e2e
 
 _TIMESTAMP = "2026-08-20T12:00:00Z"
@@ -83,14 +85,7 @@ def _install_card(page: Page) -> list[str]:
             route.fulfill(json={"items": [_CONVERSATION], "next_cursor": None})
             return
         if path == f"/web/api/conversations/{_CONVERSATION_ID}/history":
-            route.fulfill(
-                json={
-                    "conversation": _CONVERSATION,
-                    "turns": [_turn(_presentation_wire())],
-                    "commands": [],
-                    "next_cursor": None,
-                }
-            )
+            route.fulfill(json=history_wire(_CONVERSATION, [_turn(_presentation_wire())]))
             return
         route.continue_()
 

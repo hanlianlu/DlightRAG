@@ -6,6 +6,8 @@ from urllib.parse import urlparse
 import pytest
 from playwright.sync_api import expect
 
+from tests.e2e.history_wire import history_wire
+
 
 def _open_ready_page(page) -> None:
     page.goto("/web/")
@@ -212,30 +214,22 @@ def test_public_source_link_opens_new_tab_from_source_panel(page):
             return
         if path == "/web/api/conversations/public-source-history/history":
             route.fulfill(
-                json={
-                    "conversation": conversation,
-                    "turns": [
+                json=history_wire(
+                    conversation,
+                    [
                         {
                             "turn_id": "source-turn",
                             "turn_number": 1,
                             "answer_run_id": "source-run",
                             "submission_id": "source-submission",
                             "status": "succeeded",
-                            "cancel_requested": False,
                             "user_text": "Show the source",
                             "assistant_text": "Cited answer.",
-                            "user_attachments": [],
-                            "steering_messages": [],
                             "presentation": presentation_wire,
-                            "usage": {},
-                            "error_kind": None,
-                            "error_message": None,
                             "created_at": timestamp,
                         }
                     ],
-                    "commands": [],
-                    "next_cursor": None,
-                }
+                )
             )
             return
         route.continue_()

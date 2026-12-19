@@ -72,9 +72,9 @@ a deployment whose volumes you want to keep.
 
 Rebuilding the PostgreSQL image does not change an existing data volume:
 `postgres/init.sql` creates the extensions only in a new one. After a rebuild
-changes the `pg_textsearch` pin, the writer updates the installed extension at its next
-start ([Updating An Installed Extension](#updating-an-installed-extension)); after one
-changes any other pinned extension version, run the Docker reset.
+changes the `pg_textsearch` or the `pgvector` pin, the writer updates the installed
+extension at its next start ([Updating An Installed Extension](#updating-an-installed-extension));
+after one changes the `pg_jieba` pin, run the Docker reset.
 
 This differs from `scripts/reset_workspace.py`, which resets authorized Corpus
 Workspaces through Reset Runs of an application it starts itself. Neither
@@ -301,7 +301,13 @@ The order of an upgrade:
    there; for the removal of the modes they are
    [these](postgresql.md#the-routing-row-and-the-schedule-hold-no-mode). A database that is not altered is refused at start
    by the writer and by the readers, which name what is missing or left over.
-5. Start this release, a writer before readers.
+5. Move the database's extensions to the release's image: rebuild it and recreate the database container
+   ([these](postgresql.md#the-pgvector-and-pg_textsearch-releases-of-the-image) steps). The writer updates `pgvector`
+   and `pg_textsearch` at its next start; to see the versions in `pg_extension` before any process starts, or on an
+   endpoint whose role does not own the extensions, run the two `ALTER EXTENSION … UPDATE` statements there yourself.
+6. Start this release, a writer before readers, with `docker compose up -d --build`. The application image carries the
+   Playwright client and the pool's image its server, and the release holds the two at one version
+   ([Agent Browser Pool](#agent-browser-pool)), so both are rebuilt and the pool's members recreated in the same `up`.
 
 What the drain does not settle meets this release this way:
 
@@ -458,7 +464,7 @@ source of truth, then run the gate that compares the copies.
 | Chart renderer npm | `chart-render/package.json` and its lock | the Dependabot pull request, or `npm --prefix chart-render install echarts@latest` | `make chart-render-test` |
 | Agent Browser | **one** Playwright version, in four literals a person edits: the client pin in `pyproject.toml`, `ARG PLAYWRIGHT_VERSION` in `agent-browser/browser/Dockerfile`, the server's `package.json`, and the `dlightrag-agent-browser:<version>` image tag in `docker-compose.yml`. `uv.lock` and `package-lock.json` are generated from those, the base image tag is interpolated from the ARG, and the Dockerfile asserts the installed npm copy against it | change the four together, then rebuild the pool image — the tag is what makes Compose build rather than reuse a stale 3.5 GB image | `make platform-check` refuses until they agree |
 | Agent sandbox service | **one** OpenSandbox release, in four literals a person edits: the `opensandbox==` client pin in `pyproject.toml` and the `opensandbox/server`, `opensandbox/execd` and `opensandbox/egress` image tags (`release-<version>`) in `docker-compose.yml`; `uv.lock` is generated from the pin | change the four together, run `uv lock --upgrade-package opensandbox`, then recreate the service with `docker compose up -d opensandbox` | `make platform-check` refuses until they agree |
-| Base images and toolchains | `Dockerfile` (`python:`, `node:`, `rust:`, `UV_VERSION`, `RESVG_VERSION`, `RIPGREP_VERSION`, `FD_VERSION` with their SHA-256 digests), `postgres/Dockerfile` (the `postgres:` base tag and the three extension package `ARG`s; a new major is [a data migration](#upgrading-postgresql)), the observability stack's image tags in `packages/observability/compose.yaml` | edit the tag or `ARG`, rebuild | `make ci-full` for PostgreSQL, `make hyperdx-up` for the stack |
+| Base images and toolchains | `Dockerfile` (`python:`, `node:`, `rust:`, `UV_VERSION`, `RESVG_VERSION`, `RIPGREP_VERSION`, `FD_VERSION` with their SHA-256 digests, one `ARG` per architecture), `postgres/Dockerfile` (the `postgres:` base tag and the three extension package `ARG`s; a new major is [a data migration](#upgrading-postgresql)), the observability stack's image tags in `packages/observability/compose.yaml` | edit the tag or `ARG`, rebuild; a moved `pgvector` or `pg_textsearch` is then [updated in each existing database](#updating-an-installed-extension) | `make ci-full` for PostgreSQL, `make hyperdx-up` for the stack |
 | MinerU sidecar | the pinned LightRAG client decides the range; `.env.mineru` overrides either end | `make mineru-install`, then `make mineru-service-start` | `curl http://127.0.0.1:8210/health` |
 
 Two rules make this safe. **A version moves in one place, and a gate compares the
@@ -472,12 +478,18 @@ together ([Release Distribution](#release-distribution)).
 
 ### Updating An Installed Extension
 
-A rebuilt `dlightrag-postgres` image replaces only the shared library. A database created
-under an older `pg_textsearch` keeps that release's SQL objects, and
-`CREATE EXTENSION IF NOT EXISTS` never updates them. So at startup the writer, under the lock
-that creates the extensions, compares the installed version with the one the server carries
-(`pg_available_extensions`) and runs `ALTER EXTENSION pg_textsearch UPDATE` when the installed
-one is lower. Profile Memory's setup does the same in its own database. A database already
+A rebuilt `dlightrag-postgres` image replaces only the shared libraries. A database created
+under an older `pg_textsearch` or `pgvector` keeps that release's SQL objects, and
+`CREATE EXTENSION IF NOT EXISTS` never updates them. The new library reads the old objects as
+they are, so the update can follow the restart on the new image. Neither update needs a `REINDEX`,
+and neither has a script that goes back: the way back is the backup taken before.
+
+So at startup the writer, under the lock that creates the extensions, compares the installed
+version of each with the one the server carries (`pg_available_extensions`) and runs
+`ALTER EXTENSION <name> UPDATE` when the installed one is lower. It does this for `pg_textsearch`
+and for `pgvector`, which it never creates (`postgres/init.sql` does). Profile Memory's setup does
+the same for `pg_textsearch` in its own database; a database that only Profile Memory's own stack
+uses takes the `pgvector` statement by hand. A database already
 at or above the server's release, without the extension, or on a version that is not a
 dotted number is left alone.
 
@@ -486,13 +498,14 @@ A release whose notes say the index format changed also needs `dlightrag-rebuild
 ([Workspace BM25 Rebuild](#workspace-bm25-rebuild)).
 
 A refused update (a managed role that does not own the extension) is logged once as
-`PostgreSQL extension pg_textsearch stays at X while the server carries Y` and startup goes
+`PostgreSQL extension <name> stays at X while the server carries Y` and startup goes
 on: the installed objects keep working under the newer library. Run it as the extension's
 owner in each database that has it:
 
 ```sql
-SELECT installed_version, default_version FROM pg_available_extensions WHERE name = 'pg_textsearch';
+SELECT name, installed_version, default_version FROM pg_available_extensions WHERE name IN ('pg_textsearch', 'vector');
 ALTER EXTENSION pg_textsearch UPDATE;
+ALTER EXTENSION vector UPDATE;
 ```
 
 ### Upgrading PostgreSQL
@@ -820,6 +833,12 @@ the Agent has no path or `bash` tools.
   only build step: the image carries `rg` and `fd` at the `Dockerfile`'s pins and the same
   interpreter, packages and chart commands the application has, and a rebuilt image is what each
   new Run's sandbox starts from. There is nothing separate to build or install for the search tools.
+  The unit tests of the `grep` and `find` tools run the same executables, so a source checkout needs
+  them on `PATH`: `scripts/install-search-tools.sh` installs both at the `Dockerfile`'s pins, from its
+  `RIPGREP_*` and `FD_*` `ARG` lines, on Linux (CI runs it before the unit tests), and a
+  development machine installs them from its package manager (`brew install ripgrep fd`). Those
+  tests skip without them on a development machine and fail under `CI`, so a gate cannot silently
+  not run. Raising a pin is one edit in the `Dockerfile`, a version and its digests together.
 - **Health.** `docker compose ps` shows the service healthy when it answers its own `/health`. The
   application does not probe it: `GET /health` reports `agent_sandbox` degraded while a Run is
   deferred on it and healthy again when a Run next gets a sandbox, and reports what the processes
@@ -1674,6 +1693,12 @@ but its collector does not accept OTLP yet.
 | `make hyperdx-status` | Show containers |
 | `make hyperdx-logs` | Follow the stack's logs |
 | `make hyperdx-reset` | Stop and delete the stack's volumes: all telemetry. DlightRAG's own data is a separate Compose project and is not touched |
+
+The stack's images are the ones of the upstream compose file it is vendored from, which the header of
+`packages/observability/compose.yaml` names, and a bump moves them together: the HyperDX app and the collector are one
+ClickStack release, and the ClickHouse server is the one that release's own compose file carries. `make hyperdx-up` pulls
+them. ClickHouse migrates its volume on the first start and cannot go back, so a rollback to older images keeps the
+telemetry only by restoring the volume; `make hyperdx-reset` empties it.
 
 The CLI behind them is `dlightrag-observability` (`up`, `down`, `status`,
 `logs`, `reset`, `bootstrap`, `alerts push`). It reads the stack from `stack_root()`:

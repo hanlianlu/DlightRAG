@@ -21,6 +21,7 @@ from dlightrag.adapters.postgres.core._version import (
     ensure_pgvector_halfvec,
     ensure_postgres_extensions,
     ensure_postgres_major,
+    update_extension_if_behind,
 )
 from dlightrag.adapters.postgres.corpus._corpus_schema import CHUNK_DOCUMENT_SCOPE_INDEX
 from dlightrag.adapters.postgres.corpus.corpus_bm25 import (
@@ -302,6 +303,7 @@ class PGCorpusCoordination:
             logger.info("Acquired PG advisory lock, initializing RAG pipelines...")
             try:
                 await ensure_postgres_extensions(conn, self._required_extensions)
+                await update_extension_if_behind(conn, "vector")
                 yield
                 logger.info("RAG pipelines initialized successfully")
             finally:

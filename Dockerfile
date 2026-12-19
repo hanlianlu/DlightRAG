@@ -9,22 +9,23 @@ RUN python -m pip install --no-cache-dir "uv==${UV_VERSION}"
 
 # The Agent's search tools. Agent processes run in a sandbox of this same image, so these are the
 # `rg` and `fd` they find on their PATH, and the one place their versions are decided (ADR 0122).
-# Each archive is checked against the SHA-256 GitHub publishes for it; raise a version and its two
-# digests together.
+# Each archive is checked against the SHA-256 GitHub publishes for it; raise a version and its
+# digests together. scripts/install-search-tools.sh reads these ARG lines, so CI tests the tools the
+# image ships; keep each digest on an ARG line of its own, named <TOOL>_SHA256_<X86_64|AARCH64>.
 FROM python:3.14.11-slim-trixie AS search-tools
 ARG TARGETARCH
 ARG RIPGREP_VERSION=16.0.0
+ARG RIPGREP_SHA256_X86_64=165451eaf35f977c0bd6cff1fb93e4fcce0ebd87e90a4b5e976507baf50f4a03
+ARG RIPGREP_SHA256_AARCH64=0b0bddcfaf42be1f3c56bf929d70defd1a2d96f2577aecbd7029a3734ddb4740
 ARG FD_VERSION=10.5.2
+ARG FD_SHA256_X86_64=985e24041e9ef6e9a38e9e088743405dde23d7220aa96740f091862167d9ff28
+ARG FD_SHA256_AARCH64=4b144f38bd7352cd4c95020b58e8e575476e60edcdf1dc5e0733e3d01efba6dd
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
-        amd64) arch=x86_64; \
-            rg_sha=165451eaf35f977c0bd6cff1fb93e4fcce0ebd87e90a4b5e976507baf50f4a03; \
-            fd_sha=985e24041e9ef6e9a38e9e088743405dde23d7220aa96740f091862167d9ff28 ;; \
-        arm64) arch=aarch64; \
-            rg_sha=0b0bddcfaf42be1f3c56bf929d70defd1a2d96f2577aecbd7029a3734ddb4740; \
-            fd_sha=4b144f38bd7352cd4c95020b58e8e575476e60edcdf1dc5e0733e3d01efba6dd ;; \
+        amd64) arch=x86_64; rg_sha="${RIPGREP_SHA256_X86_64}"; fd_sha="${FD_SHA256_X86_64}" ;; \
+        arm64) arch=aarch64; rg_sha="${RIPGREP_SHA256_AARCH64}"; fd_sha="${FD_SHA256_AARCH64}" ;; \
         *) echo "no pinned rg/fd for this architecture" >&2; exit 1 ;; \
     esac \
     && mkdir -p /search-tools /tmp/dl && cd /tmp/dl \

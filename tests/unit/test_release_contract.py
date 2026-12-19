@@ -52,35 +52,35 @@ def test_the_repository_as_committed_holds_one_playwright_version(repository: Pa
 @pytest.mark.parametrize(
     ("name", "old", "new", "complaint"),
     [
-        ("pyproject.toml", '"playwright==1.66.0"', '"playwright==1.66.1"', "uv.lock resolves"),
-        ("pyproject.toml", '"playwright==1.66.0"', '"playwright>=1.66.0"', "exactly once"),
+        ("pyproject.toml", '"playwright==1.66.1"', '"playwright==1.66.2"', "uv.lock resolves"),
+        ("pyproject.toml", '"playwright==1.66.1"', '"playwright>=1.66.1"', "exactly once"),
         (
             "uv.lock",
-            'name = "playwright"\nversion = "1.66.0"',
+            'name = "playwright"\nversion = "1.66.1"',
             'name = "playwright"\nversion = "1.62.0"',
             "uv.lock resolves",
         ),
         (
             "agent-browser/browser/Dockerfile",
-            "ARG PLAYWRIGHT_VERSION=1.66.0",
+            "ARG PLAYWRIGHT_VERSION=1.66.1",
             "ARG PLAYWRIGHT_VERSION=1.62.0",
             "Dockerfile",
         ),
         (
             "agent-browser/browser/package.json",
-            '"playwright":"1.66.0"',
+            '"playwright":"1.66.1"',
             '"playwright":"1.62.0"',
             "package.json",
         ),
         (
             "agent-browser/browser/package-lock.json",
-            '"node_modules/playwright": {\n      "version": "1.66.0"',
+            '"node_modules/playwright": {\n      "version": "1.66.1"',
             '"node_modules/playwright": {\n      "version": "1.62.0"',
             "package-lock.json",
         ),
         (
             "docker-compose.yml",
-            "image: dlightrag-agent-browser:1.66.0",
+            "image: dlightrag-agent-browser:1.66.1",
             "image: dlightrag-agent-browser:1.62.0",
             "Compose pool image",
         ),

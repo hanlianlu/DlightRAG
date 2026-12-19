@@ -281,3 +281,30 @@ def delegate(service: Any, behaviour: object, *methods: str, **renamed: str) -> 
                 f"{service_type.__name__}.{name} is sync; nothing would await an async fake"
             )
         getattr(service, name).side_effect = answer
+
+
+def require_every_parameter(service: Any, behaviour: object, *methods: str) -> None:
+    """Refuse a fake that has no place for a keyword-only parameter the real method takes.
+
+    ``delegate`` meets each call with the real signature first, so a fake may take less than the
+    real method when its tests never pass the rest. A fake behind a real transport takes everything
+    the transport passes, and one that does not fails each request it serves with a ``TypeError``
+    the browser can only show as an answer that never arrives; this names the parameter instead.
+    Keyword-only parameters are where a service grows, and the ones a fake must match by name.
+    """
+    service_type = service.__class__
+    for name in methods:
+        real = inspect.signature(inspect.getattr_static(service_type, name)).parameters
+        fake = inspect.signature(getattr(behaviour, name)).parameters
+        if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in fake.values()):
+            continue
+        dropped = [
+            parameter.name
+            for parameter in real.values()
+            if parameter.kind is inspect.Parameter.KEYWORD_ONLY and parameter.name not in fake
+        ]
+        if dropped:
+            raise TypeError(
+                f"{type(behaviour).__name__}.{name} does not take {', '.join(dropped)}, "
+                f"which {service_type.__name__}.{name} does"
+            )

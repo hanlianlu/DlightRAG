@@ -78,12 +78,17 @@ from dlightrag.application.web_conversations.models import (
     ConversationSummary as ApplicationConversationSummary,
 )
 from dlightrag.application.web_conversations.service import WebAnswerDelivery, WebAnswerSubmission
+from dlightrag.engine.agent.run.phases import GENERATING, PREPARING
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
 from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
 from dlightrag.engine.ai.media import MODEL_IMAGE_MAX_PIXELS
 from dlightrag.engine.ai.settings import MODEL_ROLE_NAMES
 from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION
-from tests.support.application_double import application_double, delegate
+from tests.support.application_double import (
+    application_double,
+    delegate,
+    require_every_parameter,
+)
 from tests.support.config_helpers import mutate_config
 from tests.support.plans import agent_run_plan
 from tests.support.resource_ids import attachment_ordinal
@@ -116,10 +121,14 @@ def _run_request(
     attachments: Any,
     idempotency_fingerprint: str,
     effort: AnswerEffort | None = None,
+    timezone: str | None = None,
+    independent: bool = False,
 ) -> dict[str, Any]:
     return AnswerRunInput(
         query=query,
         effort=effort,
+        timezone=timezone,
+        independent=independent,
         workspaces=tuple(workspaces),
         attachments=tuple(
             AttachmentReference(
@@ -377,6 +386,8 @@ class E2EConversationService:
         attachments: Any = (),
         requested_skill: str | None = None,
         effort: AnswerEffort | None = None,
+        timezone: str | None = None,
+        independent: bool = False,
         delivery: Literal["queue", "steer"] | None = None,
     ) -> WebAnswerSubmission | WebAnswerDelivery | None:
         with self._lock:
@@ -414,6 +425,8 @@ class E2EConversationService:
                 attachments=attachments,
                 idempotency_fingerprint=submission_id,
                 effort=effort,
+                timezone=timezone,
+                independent=independent,
             )
             turn = LinkedTurn(
                 turn_id=str(uuid4()),
@@ -657,8 +670,8 @@ def e2e_base_url(
 
         async def _iterate() -> Any:
             log: list[RunEvent] = [
-                _event(1, "progress", {"phase": "preparing"}),
-                _event(2, "progress", {"phase": "generating"}),
+                _event(1, "progress", {"phase": PREPARING}),
+                _event(2, "progress", {"phase": GENERATING}),
                 *(
                     _event(3 + index, "token", {"text": token})
                     for index, token in enumerate(_ANSWER_TOKENS)
@@ -824,9 +837,7 @@ def e2e_base_url(
     # and the browser draws no goal bar. An autospecced AsyncMock would answer a MagicMock instead,
     # which the goal route cannot project into ConversationGoalState.
     conversations.goal.return_value = None
-    delegate(
-        conversations,
-        e2e_conversation_service,
+    answered = (
         "create",
         "list",
         "history",
@@ -841,6 +852,10 @@ def e2e_base_url(
         "run_resource",
         "thumbnail",
     )
+    delegate(conversations, e2e_conversation_service, *answered)
+    # The server calls each with all it was given; a parameter the double lacks would otherwise
+    # surface as a request that fails inside the server and an answer the browser waits for.
+    require_every_parameter(conversations, e2e_conversation_service, *answered)
 
     port = _free_port()
     import uvicorn

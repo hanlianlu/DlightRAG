@@ -36,8 +36,8 @@ publication.
 
 The checked-in Docker Compose stack builds `dlightrag-postgres:pg19` from the
 local `postgres/` image definition: the official `postgres:19` image plus pinned
-apt packages, with nothing built from source. `pgvector` (0.8.7) and
-`pg_textsearch` (1.6.0) come from PGDG; `pg_jieba` (2.0.1) comes from Pigsty's
+apt packages, with nothing built from source. `pgvector` (1.0.0) and
+`pg_textsearch` (1.6.1) come from PGDG; `pg_jieba` (2.0.1) comes from Pigsty's
 repository, whose signing key is vendored in `postgres/apt/` and whose apt
 preference admits that one package and nothing else. The stack preloads
 `pg_textsearch,pg_jieba`, and `postgres/init.sql` creates the four extensions
@@ -212,6 +212,32 @@ Concurrency knobs affect different bottlenecks:
 | `runtime.query.max_nonterminal_runs` | Atomic deployment-wide Query-lane nonterminal admission limit | durable backlog growth |
 | `corpus.ingestion.pipeline.max_concurrency` | LightRAG pipeline LLM request concurrency | LLM endpoint limits |
 | `models.lightrag.embedding_concurrency` | embedding request concurrency per workspace runtime | embedding endpoint and vector writes |
+
+### Iterative index scans
+
+pgvector 1.0 turns on iterative index scans for HNSW by default (`hnsw.iterative_scan` is `strict_order`; it was `off`
+through 0.8) and makes IVFFlat's default `ivfflat.probes` `sqrt(lists)` (it was 1). With the scan off, an HNSW index hands
+back the `hnsw.ef_search` nearest rows it reaches and the query's other conditions then discard some of them, so a query
+that filters hard returns fewer rows than its `LIMIT`, or none. With it on, the scan goes on until the `LIMIT` is met or
+`hnsw.max_scan_tuples` (20,000) tuples have been visited. What sets the mode in each query that orders by vector distance:
+
+| Query | Mode |
+|---|---|
+| The corpus chunk search with a metadata scope or a visibility filter (`PGChunkVectorStore`) | `SET LOCAL hnsw.iterative_scan = 'relaxed_order'` and `hnsw.max_scan_tuples` set to the visibility window, in the query's own transaction; the distance condition sits outside a `MATERIALIZED` CTE |
+| LightRAG's own vector queries | `SET LOCAL hnsw.iterative_scan = strict_order` for an HNSW index, `ivfflat.iterative_scan = relaxed_order` for IVFFlat, and an `hnsw.ef_search` raised to the query's top-k |
+| Profile Memory's dense leg | nothing: it takes the server's default, so an owner who holds a minority of the table's rows gets the full top-K where `off` returned fewer |
+
+A deployment keeps the server's defaults: nothing in DlightRAG sets `hnsw.iterative_scan` or `ivfflat.probes` on a database
+or a role, and a deployment that sets `hnsw.iterative_scan = off` for its databases gives Profile Memory's dense leg back the
+short results. pgvector 1.0 warns that a distance condition in the `WHERE` of an indexed query
+(`WHERE embedding <-> q < r ORDER BY embedding <-> q LIMIT n`) can cost more with an iterative scan, because the Postgres
+executor keeps scanning past the condition. That is the shape of LightRAG's own chunk, entity and relationship queries, which
+already set `strict_order` themselves, so 1.0 changes nothing for them; DlightRAG's own queries put the condition outside a
+`MATERIALIZED` CTE, as pgvector advises. IVFFlat is an explicit `vector_index_type`, not the default, and its new default
+`probes` raises recall at the cost of scanning more lists.
+
+pgvector 1.0 also reads and writes its indexes through asynchronous I/O. `effective_io_concurrency` sets how far ahead it reads:
+the Compose profile sets it to 200 for SSD, and a deployment on other storage sets its own.
 
 ## Filtered BM25 Top-K
 
@@ -864,6 +890,64 @@ ALTER TABLE dlightrag_schedule_fires
                      'skipped_busy', 'skipped_limit', 'skipped_standing', 'missed', 'check_failed'));
 COMMIT;
 ```
+
+#### The pgvector and pg_textsearch releases of the image
+
+The image carries pgvector 1.0.0 and pg_textsearch 1.6.1 ([Required Version](#required-version)), and `postgres/init.sql`
+creates both at those releases in the first database of a new data volume. A database an earlier image created keeps the SQL
+objects of the releases it was created under (pgvector 0.8.7, pg_textsearch 1.6.0): a rebuilt image replaces only the shared
+libraries, and `CREATE EXTENSION IF NOT EXISTS` never updates an extension that exists. The new libraries read the old objects
+as they are, so the update can follow the restart. A writer updates both extensions itself at its next start
+([Updating An Installed Extension](operations.md#updating-an-installed-extension)), which is all a deployment whose role owns
+them needs. The steps below are for a deployment that wants the versions in place and checked before any process starts, an
+endpoint whose role does not own the extensions (the writer then logs `stays at X while the server carries Y` and starts), and
+a database only Profile Memory's own stack uses (its setup updates `pg_textsearch` but never `pgvector`). They run once per
+database, with every process of the application stopped, before the new revision starts:
+
+1. Rebuild the image and recreate the database container, which restarts PostgreSQL on the new libraries. Every stack that uses
+   the `dlightrag-postgres:pg19` image is recreated the same way: Profile Memory's own stack
+   (`packages/memory/compose.yaml`) takes `-f packages/memory/compose.yaml` on both commands.
+
+   ```bash
+   docker compose build postgres
+   docker compose up -d --no-deps postgres
+   ```
+
+2. List the databases of the cluster, and check which of them hold the extensions (`\dx` in each):
+
+   ```bash
+   docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d postgres -Atc "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate"'
+   ```
+
+3. In each database that has them, run the two updates. The database `POSTGRES_DB` names is the application's; a database of
+   another name takes `-d <name>`. A database that lacks one of the extensions has nothing to update for it, and the statement
+   for it fails with `extension "…" does not exist`:
+
+   ```bash
+   docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1' <<'SQL'
+   ALTER EXTENSION vector UPDATE;
+   ALTER EXTENSION pg_textsearch UPDATE;
+   SELECT extname, extversion FROM pg_extension WHERE extname IN ('vector', 'pg_textsearch', 'pg_jieba', 'pg_trgm') ORDER BY extname;
+   SQL
+   ```
+
+   The result reads `pg_textsearch | 1.6.1` and `vector | 1.0.0`, with `pg_jieba` and `pg_trgm` as they were. `ALTER EXTENSION
+   pg_textsearch UPDATE` refuses to run unless the library is in `shared_preload_libraries`. The two statements are independent
+   and either may run first.
+
+Neither update needs a `REINDEX`. pg_textsearch 1.6.1 says so, pgvector's 1.0 notes name none, and the update scripts only add a
+function each (`vector_dims(sparsevec)`, `bm25_get_current_score(internal)`): an HNSW index built under 0.8.7 and a BM25 index
+built under 1.6.0 answer under the new libraries as they stand, with the same rows and scores. pg_textsearch 1.6.1 corrects the
+ranking of an ordered scan that reuses a BM25 score under a correlated filter or row-level security, the scoring of a scan
+that runs while `VACUUM` reclaims segment pages, and parallel builds of partial expression indexes. An index damaged under
+an earlier release by the bugs 1.6.0 fixed (a parallel build on a table with HOT updates, an interrupted `VACUUM`) is not
+repaired by an update: `REINDEX` it.
+
+pgvector's new defaults ([Iterative index scans](#iterative-index-scans)) take effect when the new library starts, in step 1,
+not at the `ALTER EXTENSION`. Neither extension has a script that goes back to an earlier release: once step 3 has run, or a
+writer has started on the new image, the way back is the backup taken before the upgrade
+([Backup](operations.md#backup-and-moving-to-another-machine)); before either, the previous image on the same volume reads the
+database as it was.
 
 ## Durable Run State
 

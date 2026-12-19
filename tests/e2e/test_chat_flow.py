@@ -7,6 +7,12 @@ from urllib.parse import urlparse
 import pytest
 from playwright.sync_api import Page, Route, expect
 
+from dlightrag.adapters.http.browser.answer_events import render_done_event
+from dlightrag.adapters.http.browser.events import AnswerProgressEvent
+from dlightrag.adapters.http.streaming.answer_stream import sse_frame
+from dlightrag.engine.agent.run.phases import PREPARING
+from tests.support.reader_gate import reader_of
+
 
 @pytest.mark.e2e
 def test_chat_streams_each_answer_and_appends_each_turn(page):
@@ -152,26 +158,37 @@ def test_a_replayed_submission_never_creates_a_second_turn(page, e2e_base_url):
     assert replay["turnCount"] == 1
 
 
-def _frame(sequence: int, event_type: str, data: str) -> str:
-    return f"id: {sequence}\nevent: {event_type}\ndata: {data}\n\n"
+def _progress(sequence: int) -> str:
+    """One ``progress`` frame, made by the models and the encoder the server's stream uses."""
+    return sse_frame(
+        sequence=sequence, event_type="progress", payload=AnswerProgressEvent(phase=PREPARING)
+    )
 
 
-_PROGRESS = _frame(1, "progress", '{"phase": "preparing"}')
-_TOKENS = [
-    _frame(2, "token", '"DlightRAG is a "'),
-    _frame(3, "token", '"agent."'),
-]
-_DONE = _frame(
-    4,
-    "done",
-    '{"status":"succeeded","presentation":{'
-    '"answer_text":"DlightRAG is a durable agent.",'
-    '"parts":[{"type":"markdown","text":"DlightRAG is a durable agent.",'
-    '"html":"<p>DlightRAG is a durable agent.</p>","artifact":null,'
-    '"evidence_image":null,"inline":false}],"sources":[],"evidence_images":[],'
-    '"artifacts":[],"artifact_outcome":{"status":"complete","issues":[]}}}',
+def _token(sequence: int, text: str) -> str:
+    return sse_frame(sequence=sequence, event_type="token", payload=text)
+
+
+_PROGRESS = _progress(1)
+_TOKENS = [_token(2, "DlightRAG is a "), _token(3, "agent.")]
+_DONE = sse_frame(
+    sequence=4,
+    event_type="done",
+    payload=render_done_event(
+        {
+            "result": {
+                "answer": "DlightRAG is a durable agent.",
+                "sources": [],
+                "evidence_images": [],
+                "artifacts": [],
+                "artifact_outcome": {"status": "complete", "issues": []},
+            }
+        },
+        downloadable_workspaces=None,
+        visual_workspaces=None,
+        reader=reader_of(),
+    ).model_dump(mode="json"),
 )
-_DONE_RENDERED = _DONE
 
 
 def _install_event_transport(
@@ -228,7 +245,7 @@ def test_navigating_away_from_a_pending_run_detaches_instead_of_blocking(page: P
     # followed for the whole test instead of exhausting the reconnect budget.
     transport = _install_event_transport(
         page,
-        [[_frame(index + 1, "progress", '{"phase": "preparing"}')] for index in range(200)],
+        [[_progress(index + 1)] for index in range(200)],
     )
 
     _submit(page, "What is DlightRAG?")
@@ -260,7 +277,7 @@ def test_a_send_while_a_run_is_live_is_queued_behind_it(page: Page) -> None:
     page.wait_for_selector(".composer-input", timeout=10000)
     _install_event_transport(
         page,
-        [[_frame(index + 1, "progress", '{"phase":"preparing"}')] for index in range(200)],
+        [[_progress(index + 1)] for index in range(200)],
     )
 
     _submit(page, "Start research")
@@ -330,7 +347,7 @@ def test_a_second_failed_reconnect_replaces_the_offer_instead_of_stacking_it(
     # Six barren attempts exhaust the budget, so the first twelve strand the run
     # twice; the thirteenth delivers the run's terminal event.
     transport = _install_event_transport(
-        page, [*([[]] * 12), [_PROGRESS, _DONE_RENDERED]], e2e_conversation_service
+        page, [*([[]] * 12), [_PROGRESS, _DONE]], e2e_conversation_service
     )
 
     _submit(page, "What is DlightRAG?")
@@ -376,7 +393,7 @@ def test_the_chosen_agent_effort_reaches_the_run(
     page.wait_for_selector(".composer-input", timeout=10000)
     _install_event_transport(
         page,
-        [[_frame(index + 1, "progress", '{"phase": "preparing"}')] for index in range(200)],
+        [[_progress(index + 1)] for index in range(200)],
     )
 
     page.click("#composer-effort")

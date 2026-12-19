@@ -48,7 +48,7 @@ x-agent-browser-bindings: &agent-browser-bindings
 
 x-agent-browser: &agent-browser
   restart: unless-stopped
-  image: dlightrag-agent-browser:1.66.0
+  image: dlightrag-agent-browser:1.66.1
   build:
     context: agent-browser/browser
   init: true

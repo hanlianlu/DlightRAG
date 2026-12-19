@@ -9,7 +9,9 @@ logger = logging.getLogger(__name__)
 _BOOTSTRAPPABLE_EXTENSIONS = frozenset({"pg_textsearch", "pg_jieba", "pg_trgm"})
 # Extensions whose shared library moves with the image while the SQL objects stay at the version
 # CREATE EXTENSION IF NOT EXISTS installed: it never updates an extension that already exists.
-_UPDATED_ON_STARTUP = frozenset({"pg_textsearch"})
+# pgvector is among them though it is not bootstrappable: postgres/init.sql creates it, and the
+# writer only brings an installed one up to the image's release.
+_UPDATED_ON_STARTUP = frozenset({"pg_textsearch", "vector"})
 _EXTENSION_VERSIONS_SQL = (
     "SELECT installed_version, default_version FROM pg_available_extensions WHERE name = $1"
 )
@@ -104,14 +106,14 @@ async def update_extension_if_behind(conn: Any, extension: str) -> None:
     """Run ``ALTER EXTENSION ... UPDATE`` when the server carries a newer release than the one installed.
 
     The server's own control file names the release it carries, so an image that moved
-    pg_textsearch forward brings every database up to it at the writer's next start, under the
-    startup lock. A database already at or above that release is left alone, and so is one
+    pg_textsearch or pgvector forward brings every database up to it at the writer's next start,
+    under the startup lock. A database already at or above that release is left alone, and so is one
     whose extension is not installed. A refusal (a managed endpoint whose role does not own the
     extension) is logged, not raised: the installed SQL objects keep working under the newer
     library, and the operator runs the statement as the extension's owner
     (docs/operations.md, "Updating an installed extension").
     """
-    if extension not in _BOOTSTRAPPABLE_EXTENSIONS:
+    if extension not in _UPDATED_ON_STARTUP:
         raise ValueError(f"unsupported PostgreSQL extension update: {extension!r}")
     row = await conn.fetchrow(_EXTENSION_VERSIONS_SQL, extension)
     if row is None or row["installed_version"] is None or row["default_version"] is None:

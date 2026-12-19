@@ -12,6 +12,7 @@ from uuid import uuid4
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
+from tests.e2e.history_wire import history_wire
 from tests.e2e.test_source_panel import _open_ready_page, _send_answer_with_sources
 
 
@@ -191,9 +192,7 @@ def _install_conversation_routes(page: Page) -> ConversationRouteState:
             route.fulfill(status=404, json={"detail": "Conversation not found"})
             return
         if path.endswith("/history") and method == "GET":
-            route.fulfill(
-                json={"conversation": item, "turns": [], "commands": [], "next_cursor": None}
-            )
+            route.fulfill(json=history_wire(item))
             return
         if method == "PATCH":
             item["title"] = str((request.post_data_json or {})["title"])

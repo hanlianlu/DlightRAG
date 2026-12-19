@@ -52,7 +52,7 @@ def test_validate_pgvector_halfvec_rejects_old_pgvector() -> None:
 
 
 class _FakeConn:
-    """A connection whose server has pg_textsearch installed at ``installed``, carrying ``available``."""
+    """A connection whose server has an extension installed at ``installed``, carrying ``available``."""
 
     def __init__(
         self,
@@ -70,7 +70,7 @@ class _FakeConn:
         self.executed.append(statement)
 
     async def fetchrow(self, query: str, name: str) -> dict[str, str | None] | None:
-        assert "pg_available_extensions" in query and name == "pg_textsearch"
+        assert "pg_available_extensions" in query and name in ("pg_textsearch", "vector")
         return self._versions
 
 
@@ -165,6 +165,45 @@ async def test_a_refused_update_is_logged_and_the_start_goes_on(
     (record,) = caplog.records
     assert "stays at 1.4.0 while the server carries 1.5.1" in record.getMessage()
     assert "ALTER EXTENSION pg_textsearch UPDATE" in record.getMessage()
+
+
+@pytest.mark.parametrize(
+    ("installed", "available", "statements"),
+    [
+        ("0.8.7", "1.0.0", ["ALTER EXTENSION vector UPDATE"]),
+        ("1.0.0", "1.0.0", []),  # current
+        ("1.0.0", "0.8.7", []),  # an older image started over a newer database: never downgraded
+        (None, "1.0.0", []),  # not installed: the writer never creates pgvector
+        ("0.8.7", None, []),  # the server carries no control file for it
+    ],
+)
+async def test_an_installed_pgvector_behind_the_server_is_updated_and_never_created(
+    installed: str | None, available: str | None, statements: list[str]
+) -> None:
+    conn = _FakeConn(installed=installed, available=available)
+
+    await update_extension_if_behind(conn, "vector")
+
+    assert conn.executed == statements
+
+
+async def test_a_refused_pgvector_update_is_logged_and_the_start_goes_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    conn = _FakeConn(installed="0.8.7", available="1.0.0", refusal=RuntimeError("must be owner"))
+
+    with caplog.at_level(logging.WARNING):
+        await update_extension_if_behind(conn, "vector")
+
+    (record,) = caplog.records
+    assert "stays at 0.8.7 while the server carries 1.0.0" in record.getMessage()
+    assert "ALTER EXTENSION vector UPDATE" in record.getMessage()
+
+
+async def test_pgvector_is_not_bootstrappable() -> None:
+    """``init.sql`` creates pgvector; the writer's ``CREATE EXTENSION`` list never names it."""
+    with pytest.raises(ValueError, match="unsupported PostgreSQL extension"):
+        await ensure_postgres_extensions(_FakeConn(), ("vector",))
 
 
 async def test_updating_names_only_a_known_extension() -> None:

@@ -13,8 +13,8 @@ FROM postgres:19.0-trixie
 
 # Each extension is pinned to its latest stable upstream release; the trailing * takes the
 # repository's current packaging of it, so a rebuild of the same release still installs.
-ARG PGVECTOR_VERSION=0.8.7-*
-ARG PG_TEXTSEARCH_VERSION=1.6.0*
+ARG PGVECTOR_VERSION=1.0.0-*
+ARG PG_TEXTSEARCH_VERSION=1.6.1*
 ARG PG_JIEBA_VERSION=2.0.1-*
 
 COPY apt/pigsty.asc /etc/apt/keyrings/pigsty.asc

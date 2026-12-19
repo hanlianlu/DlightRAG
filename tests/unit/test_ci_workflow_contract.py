@@ -105,6 +105,21 @@ def test_the_chart_tests_run_where_resvg_and_the_font_are_installed() -> None:
     assert "make chart-render-install" in browser[:tests]
 
 
+def test_the_path_tool_tests_run_where_rg_and_fd_are_installed() -> None:
+    """Tests of the grep and find tools run the real `rg` and `fd`; a runner has neither.
+
+    Every job that runs the unit tests installs the image's pair, at the Dockerfile's pins, before
+    the step that runs them.
+    """
+    unit_tests = {"fast": "make test-unit"}
+    for name, gate in unit_tests.items():
+        runs = [step.get("run", "") for step in _job(name)["steps"]]
+        install = next(i for i, run in enumerate(runs) if "scripts/install-search-tools.sh" in run)
+
+        assert "GITHUB_PATH" in runs[install], name
+        assert install < runs.index(gate), name
+
+
 def test_every_postgresql_suite_runs_in_ci_or_says_why_not() -> None:
     command = _named_step(_job("integration"), _PG_TESTS)["run"]
     selected = set(re.findall(r"tests/integration/test_\w+\.py", command))
