@@ -18,7 +18,7 @@ import math
 import os
 import re
 import warnings
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
@@ -80,48 +80,6 @@ _AUXILIARY_ENV_NAMES = frozenset(
 
 def _is_auxiliary_env_name(name: str) -> bool:
     return name.upper() in _AUXILIARY_ENV_NAMES
-
-
-#: The variables ADR 0127 retired: which endpoint, key and model each role calls, and the Web search
-#: keys and chain orders, are Model Connections and Model Bindings in PostgreSQL now. Their section
-#: is still a setting, so the generic gates would only say that `models.chat` is not permitted.
-RETIRED_ENV_ROOTS = tuple(
-    f"DLIGHTRAG_{path}"
-    for path in (
-        "MODELS__CHAT",
-        "MODELS__EMBEDDING",
-        "MODELS__RERANK",
-        "MODELS__CATALOGUE",
-        "ANSWER__WEB_SOURCES",
-    )
-)
-
-
-def retired_variable_names(names: Iterable[str]) -> list[str]:
-    """The names among ``names`` that are a retired root or one of its nested variables, upper-cased
-    and sorted: ``DLIGHTRAG_MODELS__CHAT`` itself (a JSON value) as well as
-    ``DLIGHTRAG_MODELS__CHAT__DEFAULT__API_KEY``, and nothing that merely starts with the same letters."""
-    return sorted(
-        {
-            name.upper()
-            for name in names
-            if any(
-                name.upper() == root or name.upper().startswith(f"{root}__")
-                for root in RETIRED_ENV_ROOTS
-            )
-        }
-    )
-
-
-def _refuse_retired_names(names: Iterable[str]) -> None:
-    """Refuse a variable ADR 0127 retired, naming it and where its value goes now."""
-    if retired := retired_variable_names(names):
-        raise ValueError(
-            f"Retired DlightRAG environment variables: {retired}. Model and Web search "
-            "endpoints, keys and roles are Model Connections and Model Bindings in the database "
-            "now: write them in one `dlightrag-models apply` document and remove these "
-            "(docs/operations.md, Moving to Model Connections)"
-        )
 
 
 def _drop_auxiliary_dotenv_names(source: DotEnvSettingsSource) -> None:
@@ -466,7 +424,7 @@ class AgentBrowserLiveConfig(BaseModel):
 
 
 class AgentBrowserConfig(BaseModel):
-    """The Agent Browser pool (ADR 0032): Research renders and drives pages in a browser it leases.
+    """The Agent Browser pool (ADR 0032): the agent renders and drives pages in a browser it leases.
 
     No endpoint means no Agent Browser. The endpoints and the proxy are Compose Service
     names, so ``docker-compose.yml`` binds them (ADR 0006) and ``config.yaml`` leaves
@@ -494,7 +452,9 @@ class AgentBrowserConfig(BaseModel):
         description=(
             "The pool members that run a headed browser with a display server, as their own "
             "Playwright run-server WebSocket URLs. Empty leases headless browsers alone, and "
-            "a Run may then ask for no headed one. Every URL here must also be in endpoints."
+            "a Run may then ask for no headed one. Every URL here must also be in endpoints, and "
+            "one member of endpoints at least must stay headless: a headless lease never takes "
+            "a headed member."
         ),
     )
     chromium_sandbox: bool = Field(
@@ -619,6 +579,11 @@ class AgentBrowserConfig(BaseModel):
             raise ValueError(
                 "answer.agent.browser.headed_endpoints must also be in endpoints: "
                 + ", ".join(headed)
+            )
+        if self.headed_endpoints and len(self.headed_endpoints) == len(self.endpoints):
+            raise ValueError(
+                "answer.agent.browser.headed_endpoints must leave a member of endpoints for "
+                "headless leases: a headless lease never takes a headed member"
             )
         return self
 
@@ -751,27 +716,6 @@ class SandboxStorageConfig(BaseModel):
         pattern=_VOLUME_NAME,
         description="The volume mounted at answer.agent.workspace_root (volume backend).",
     )
-    owner_skills_volume: _VolumeName = Field(
-        default="dlightrag-owner-skills",
-        pattern=_VOLUME_NAME,
-        description="The volume mounted at answer.agent.owner_skills_root (volume backend).",
-    )
-    global_skills_host_path: str | None = Field(
-        default=None,
-        description=(
-            "The Docker host's path of answer.agent.skills_root, which Compose bind-mounts "
-            "from the host rather than a volume (volume backend). Unset, the operator-global "
-            "Skills are not mounted into a sandbox. The server's storage.allowed_host_paths "
-            "must allow it."
-        ),
-    )
-
-    @field_validator("global_skills_host_path")
-    @classmethod
-    def _absolute_host_path(cls, value: str | None) -> str | None:
-        if value is not None and not value.startswith("/"):
-            raise ValueError("global_skills_host_path must be an absolute path")
-        return value or None
 
 
 class AgentSandboxConfig(BaseModel):
@@ -1115,6 +1059,40 @@ class SchedulesSettings(FrozenSettings):
         ge=1,
         description="The closest two slots of a recurrence may be; a spend guard, not a technical limit.",
     )
+    min_check_interval_minutes: int = Field(
+        default=5,
+        ge=1,
+        description=(
+            "The closest two slots of a Schedule that carries a check command may be. A check "
+            "spends no model tokens, so it may come more often than a Run may start "
+            "(`min_interval_minutes`, which still spaces the Runs a check starts)."
+        ),
+    )
+    check_timeout_seconds: int = Field(
+        default=120,
+        ge=1,
+        le=3600,
+        description="How long one check command may run before it is ended and counted as failed.",
+    )
+    max_check_minutes_per_day: int = Field(
+        default=60,
+        ge=1,
+        le=1440,
+        description=(
+            "How many minutes of sandbox time the check commands of one Schedule may use in a "
+            "day (its own day, on its own clock); once they have, its checks are skipped until "
+            "the next, and its owner is told once."
+        ),
+    )
+    external_triggers_per_hour: int = Field(
+        default=12,
+        ge=1,
+        le=100,
+        description=(
+            "How many times an authenticated call from outside the product may trigger one "
+            "Schedule in an hour; the next is refused until the oldest of them is an hour old."
+        ),
+    )
     max_active_per_owner: int = Field(
         default=20, ge=1, description="Active Schedules one owner may hold."
     )
@@ -1123,14 +1101,6 @@ class SchedulesSettings(FrozenSettings):
         ge=1,
         le=2**63 - 1,
         description="The rolling 24-hour token ceiling a new Schedule starts with.",
-    )
-    principal_max_age_days: int = Field(
-        default=30,
-        ge=1,
-        description=(
-            "How long a signed-in Schedule's stored identity is trusted without its owner "
-            "creating, editing or resuming it again."
-        ),
     )
     failure_streak: int = Field(
         default=3,
@@ -1156,11 +1126,12 @@ DEFAULT_PUSH_ENDPOINT_HOSTS: tuple[str, ...] = (
 class NoticesPushConfig(FrozenSettings):
     """Web Push security boundary (ADR 0131 Decisions 12 & 13)."""
 
-    endpoint_hosts: tuple[str, ...] = Field(
+    endpoint_hosts: Annotated[tuple[str, ...], NoDecode] = Field(
         default=DEFAULT_PUSH_ENDPOINT_HOSTS,
         description=(
             "Allowed push service hostnames; an endpoint is accepted only on https default port "
-            "whose host equals or is a subdomain of one of these."
+            "whose host equals or is a subdomain of one of these. In the environment, a "
+            "comma-separated list or a JSON array."
         ),
     )
 
@@ -1168,8 +1139,17 @@ class NoticesPushConfig(FrozenSettings):
     @classmethod
     def _normalize_endpoint_hosts(cls, value: Any) -> tuple[str, ...]:
         if isinstance(value, str):
-            raw_items = [item.strip() for item in value.split(",") if item.strip()]
-        elif isinstance(value, (list, tuple)):
+            text = value.strip()
+            if text.startswith("["):
+                try:
+                    value = json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        "notices.push.endpoint_hosts must be a comma-separated list or a JSON array"
+                    ) from exc
+            else:
+                value = [item for item in text.split(",") if item.strip()]
+        if isinstance(value, (list, tuple)):
             raw_items = [str(item).strip() for item in value]
         else:
             raise ValueError("notices.push.endpoint_hosts must be a list of hostnames")
@@ -1400,7 +1380,7 @@ class TelemetryErasureSettings(FrozenSettings):
     their TTL needs credentials of its own (ADR 0049).
     """
 
-    url: str | None = Field(
+    url: ServiceUrl | None = Field(
         default=None,
         description=(
             "ClickHouse HTTP endpoint of the deployment's own telemetry store, such as "
@@ -1439,7 +1419,7 @@ class ObservabilitySettings(FrozenSettings):
     timeout: int | None = Field(default=None, ge=1, le=300)
     # The browser channel (RUM, errors, session replay). It exists only where both are set,
     # because a page can send nowhere without a destination and nothing without a key.
-    browser_otlp_url: str | None = None
+    browser_otlp_url: ServiceUrl | None = None
     browser_api_key: str | None = Field(default=None, repr=False)
     # Replay is the one signal whose volume grows with a session rather than with the
     # work in it, so it is the one signal a deployment may sample. Errors and RUM are
@@ -1449,7 +1429,7 @@ class ObservabilitySettings(FrozenSettings):
 
 
 class DlightragConfig(BaseSettings):
-    """The ten-section immutable DlightRAG configuration."""
+    """The immutable DlightRAG configuration: one nested section per concern."""
 
     model_config = SettingsConfigDict(
         env_prefix="DLIGHTRAG_",
@@ -1465,7 +1445,6 @@ class DlightragConfig(BaseSettings):
     )
 
     def __init__(self, **values: Any) -> None:
-        _refuse_retired_names(os.environ)
         allowed = {name.upper() for name in self.__class__.model_fields}
         # Settings read the environment case-insensitively, so the gate does too.
         unknown = sorted(
@@ -1504,7 +1483,6 @@ class DlightragConfig(BaseSettings):
     ):
         if isinstance(dotenv_settings, DotEnvSettingsSource):
             _drop_auxiliary_dotenv_names(dotenv_settings)
-            _refuse_retired_names(dotenv_settings.env_vars)
         sources = [init_settings, env_settings, dotenv_settings]
         if (yaml_path := _find_yaml_config()) is not None:
             sources.append(Yaml12ConfigSettingsSource(settings_cls, yaml_file=yaml_path))

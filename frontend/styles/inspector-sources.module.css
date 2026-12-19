@@ -70,9 +70,11 @@
     font-weight: 500;
 }
 
+.source-doc-access {
+    flex-shrink: 0;
+}
+
 .source-doc-count {
-    font-size: var(--font-size-caption);
-    color: var(--color-text-muted);
     flex-shrink: 0;
 }
 
@@ -109,11 +111,6 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-}
-
-.source-chunk-page {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
 }
 
 .source-chunk-image {

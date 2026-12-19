@@ -57,11 +57,10 @@
     line-height: var(--line-height-control);
   }
 
-  /* A quiet line's type and ink are the design system's `.dl-note`; this only takes the paragraph's
-     own margin away and lets a long sentence wrap. */
+  /* A quiet line's type, ink and wrapping are the design system's `.dl-note`; this only takes the paragraph's
+     own margin away. */
   .note {
     margin: 0;
-    overflow-wrap: anywhere;
   }
 
   /* ── The composition bar and its legend ── */
@@ -350,12 +349,6 @@
     gap: 0;
   }
 
-  .deliveryCount dt {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
-  }
-
   .deliveryCount dd {
     color: var(--color-text-primary);
     font-size: var(--font-size-body);
@@ -429,12 +422,9 @@
   }
 
   .buckets {
-    color: var(--color-text-muted);
     display: flex;
     flex-wrap: wrap;
-    font-size: var(--font-size-caption);
     gap: var(--space-inline) var(--space-tight);
-    line-height: var(--line-height-control);
     margin: 0;
   }
 
@@ -613,12 +603,9 @@
 
   .metrics {
     align-items: baseline;
-    color: var(--color-text-muted);
     display: flex;
     flex-wrap: wrap;
-    font-size: var(--font-size-caption);
     gap: 0 var(--space-inline);
-    line-height: var(--line-height-control);
     min-inline-size: 0;
   }
 

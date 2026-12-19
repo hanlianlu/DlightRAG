@@ -227,7 +227,7 @@ it('opens the reasons on a thumb down and stores nothing until one is chosen', a
   expect(note(element).getAttribute('aria-label')).to.equal('Add a note (optional)');
   expect(note(element).maxLength).to.equal(2000);
   // Nothing is typed yet, so the reasons are the only controls: words alone would bring Send of their own.
-  expect(group.querySelectorAll('button')).to.have.length(5);
+  expect(group.querySelectorAll('button').length).to.equal(5);
 
   // Closing them again, by the thumb that opened them or by Escape, stores nothing either.
   await press(element, thumb(element, 'down'));
@@ -406,7 +406,7 @@ it('waits for the server: while a request is out the controls hold still and not
   await element.updateComplete;
   expect(requests).to.have.length(1);
   expect(editor(element)).to.equal(null);
-  expect(document.activeElement).to.equal(thumb(element, 'up'));
+  expect(document.activeElement === thumb(element, 'up')).to.equal(true);
   expect(toasts).to.deep.equal([]);
 
   answer(Response.json({
@@ -447,7 +447,7 @@ it('stops offering the thumbs when the server says feedback is off for the reade
   const element = mount();
   await element.updateComplete;
   await press(element, thumb(element, 'up'));
-  expect(element.querySelector('button')).not.to.equal(null);
+  expect(element.querySelector('button') !== null).to.equal(true);
   expect(refusals).to.equal(0);
   expect(toasts.at(-1)).to.equal('Your feedback could not be saved.');
 
@@ -457,7 +457,7 @@ it('stops offering the thumbs when the server says feedback is off for the reade
   ));
   await press(element, thumb(element, 'up'));
   // A request the origin guard refused is a matter of reloading the page and not of feedback being off.
-  expect(element.querySelector('button')).not.to.equal(null);
+  expect(element.querySelector('button') !== null).to.equal(true);
   expect(refusals).to.equal(0);
   expect(toasts.at(-1)).to.contain('origin could not be verified');
 
@@ -470,10 +470,10 @@ it('stops offering the thumbs when the server says feedback is off for the reade
 
   expect(toasts.at(-1)).to.equal('Feedback is turned off for you.');
   expect(refusals).to.equal(1);
-  expect(element.querySelector('button')).to.equal(null);
+  expect(element.querySelector('button') === null).to.equal(true);
   expect(element.enabled).to.equal(false);
   // The thumb the reader was on is gone, and they are on the button before it in the row, not on the page.
-  expect(document.activeElement).to.equal(element.previousElementSibling);
+  expect(document.activeElement === element.previousElementSibling).to.equal(true);
 });
 
 it('shows Send where the note typed is not the one the judgement holds, and never where nothing would be left to say', async () => {
@@ -850,7 +850,7 @@ it('draws nothing for a reader who is not offered feedback', async () => {
   const element = mount();
   element.enabled = false;
   await element.updateComplete;
-  expect(element.querySelector('button')).to.equal(null);
+  expect(element.querySelector('button') === null).to.equal(true);
   expect(element.textContent?.trim()).to.equal('');
 });
 

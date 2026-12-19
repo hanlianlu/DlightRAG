@@ -12,11 +12,15 @@
 #   manifest.txt                           SHA-256 and size of each file; restore checks them first
 #
 # The secrets file .env is not copied: move it to the new machine by hand, through a secure channel.
+# The key ring connection-keyring.json is in the working-directory tarball unless BACKUP_EXCLUDE_KEYRING=1
+# leaves it out, for a backup that goes to storage the owner does not control (an external disk that is
+# carried about); the database then restores with its Connections sealed until the keys are entered again.
 # `scripts/restore.sh` (make restore BACKUP=<folder>) puts a backup back into a fresh checkout's
 # volumes. docs/operations.md (Backup And Moving To Another Machine) is the procedure.
 #
 # Overrides: COMPOSE_PROJECT_NAME (default: the checkout's directory name, as Compose derives it),
-# BACKUP_ROOT, BACKUP_KEEP (keep the newest N backups and delete older ones; default 0 keeps all).
+# BACKUP_ROOT, BACKUP_KEEP (keep the newest N backups and delete older ones; default 0 keeps all),
+# BACKUP_EXCLUDE_KEYRING (1 leaves the key ring out of the working-directory tarball; default 0).
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -40,6 +44,11 @@ volume_name() { # volume_name KEY
 backup_root="${BACKUP_ROOT:-${HOME}/dlightrag-backups}"
 keep="${BACKUP_KEEP:-0}"
 case "${keep}" in '' | *[!0-9]*) fail "BACKUP_KEEP must be a whole number (got '${keep}')" ;; esac
+exclude_keyring="${BACKUP_EXCLUDE_KEYRING:-0}"
+case "${exclude_keyring}" in 0 | 1) ;; *) fail "BACKUP_EXCLUDE_KEYRING must be 0 or 1 (got '${exclude_keyring}')" ;; esac
+# The key ring (src/dlightrag/engine/credential_cipher.py KEYRING_FILE) sits at the root of the
+# working directory, with the temporary file its writer names after it and any copy kept beside it.
+keyring_file=connection-keyring.json
 
 command -v docker >/dev/null 2>&1 || fail "docker is not on PATH"
 docker info >/dev/null 2>&1 || fail "the Docker daemon is not reachable; start Docker Desktop first"
@@ -88,14 +97,15 @@ check_tar() { # check_tar WHAT DOCKER_STATUS GZIP_STATUS
     esac
 }
 
-archive_volume() { # archive_volume KEY: tar one application volume from the API container
+archive_volume() { # archive_volume KEY [TAR_OPTION...]: tar one application volume from the API container
     local key="$1" volume path
+    shift
     volume="$(volume_name "${key}")"
     path="$(mount_of "${api}" "${volume}")"
     [ -n "${path}" ] || fail "the API container does not mount ${volume}"
     say "archiving ${volume} (${path})"
     set +e
-    docker exec "${api}" tar -cf - -C "${path}" . | gzip -6 >"${work}/${key}.tar.gz"
+    docker exec "${api}" tar -cf - "$@" -C "${path}" . | gzip -6 >"${work}/${key}.tar.gz"
     local status=("${PIPESTATUS[@]}")
     set -e
     check_tar "${volume}" "${status[0]}" "${status[1]}"
@@ -112,7 +122,12 @@ docker exec "${pg}" sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --
 
 # -- application volumes ------------------------------------------------------------------------
 for key in dlightrag_data dlightrag_agent_workspaces dlightrag_owner_skills; do
-    archive_volume "${key}"
+    if [ "${key}" = dlightrag_data ] && [ "${exclude_keyring}" = 1 ]; then
+        say "leaving the key ring ${keyring_file} out of the working-directory tarball"
+        archive_volume "${key}" "--exclude=./${keyring_file}*" "--exclude=./.${keyring_file}.*"
+    else
+        archive_volume "${key}"
+    fi
 done
 
 
@@ -123,6 +138,11 @@ say "writing the manifest"
     printf '# Compose project: %s; code: %s\n' "${project}" "$(git rev-parse HEAD 2>/dev/null || echo unknown)"
     printf '# NOT included: the secrets file .env. Move it to the new machine by hand, through a secure\n'
     printf '# channel; never put it next to this folder in shared storage.\n'
+    if [ "${exclude_keyring}" = 1 ]; then
+        printf '# NOT included: the key ring %s (BACKUP_EXCLUDE_KEYRING=1). A database restored from this\n' "${keyring_file}"
+        printf '# folder keeps its Connections but cannot open them until an administrator enters the keys\n'
+        printf '# again, or the ring file is put back into the working directory.\n'
+    fi
     printf '# Restore into a fresh checkout: make restore BACKUP=<this folder> (docs/operations.md).\n'
     printf '# sha256 bytes file\n'
     for file in "${work}"/*; do
@@ -138,6 +158,7 @@ grep -v '^#' "${dest}/manifest.txt" | while read -r _ bytes file; do
     say "  $(printf '%12s' "${bytes}") bytes  ${file}"
 done
 say "the secrets file .env is not in the backup; move it by hand"
+[ "${exclude_keyring}" -eq 0 ] || say "the key ring ${keyring_file} is not in the backup either (BACKUP_EXCLUDE_KEYRING=1)"
 
 # -- retention ----------------------------------------------------------------------------------
 if [ "${keep}" -gt 0 ]; then

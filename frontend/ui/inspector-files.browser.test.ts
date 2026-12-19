@@ -58,7 +58,7 @@ it('renders typed file data as escaped Lit text without an HTML fragment sink', 
   await waitFor(() => panel.loading === false);
 
   expect(panel.querySelector('.file-name')?.textContent).to.equal('<img src=x>');
-  expect(panel.querySelector('.file-name img')).to.equal(null);
+  expect(panel.querySelector('.file-name img') === null).to.equal(true);
   expect(panel.querySelector<HTMLButtonElement>('[data-file-delete]')?.ariaLabel).to.equal(
     'Delete <img src=x>',
   );
@@ -86,9 +86,9 @@ it('offers only the corpus changes the caller may make, and refuses a dropped up
   await waitFor(() => panel.loading === false);
 
   expect(panel.querySelector('.file-name')?.textContent).to.equal('report.pdf');
-  expect(panel.querySelector('#upload-zone')).to.equal(null);
-  expect(panel.querySelector('[data-file-delete]')).to.equal(null);
-  expect(panel.querySelector('.workspace-actions')).to.equal(null);
+  expect(panel.querySelector('#upload-zone') === null).to.equal(true);
+  expect(panel.querySelector('[data-file-delete]') === null).to.equal(true);
+  expect(panel.querySelector('.workspace-actions') === null).to.equal(true);
 
   const sent = requests.length;
   await panel.upload([new File(['x'], 'notes.txt')]);
@@ -171,9 +171,9 @@ it('appends older files with coalescing, overlap dedup, and accessible exhaustio
   expect([...panel.querySelectorAll('.file-name')].map((item) => item.textContent)).to.deep.equal([
     'Newest', 'Overlap', 'Oldest',
   ]);
-  expect(panel.querySelectorAll('[role="listitem"]')).to.have.length(3);
-  expect(panel.querySelector('[data-load-older="files"]')).to.equal(null);
-  expect(document.activeElement).to.equal(panel.querySelector('#file-list'));
+  expect(panel.querySelectorAll('[role="listitem"]').length).to.equal(3);
+  expect(panel.querySelector('[data-load-older="files"]') === null).to.equal(true);
+  expect(document.activeElement === panel.querySelector('#file-list')).to.equal(true);
   expect(panel.querySelector('[data-load-older-status="files"]')?.textContent).to.contain(
     'Loaded 1 older file.',
   );
@@ -202,7 +202,7 @@ it('keeps loaded rows and cursor retryable after an older-page failure', async (
 
   await panel.loadOlderFiles();
   await panel.updateComplete;
-  expect(panel.querySelectorAll('[data-file-item]')).to.have.length(1);
+  expect(panel.querySelectorAll('[data-file-item]').length).to.equal(1);
   expect(panel.querySelector('[data-load-older="files"]')?.textContent).to.contain(
     'Retry loading older files',
   );
@@ -210,8 +210,8 @@ it('keeps loaded rows and cursor retryable after an older-page failure', async (
 
   await panel.loadOlderFiles();
   await panel.updateComplete;
-  expect(panel.querySelectorAll('[data-file-item]')).to.have.length(2);
-  expect(panel.querySelector('[data-load-older="files"]')).to.equal(null);
+  expect(panel.querySelectorAll('[data-file-item]').length).to.equal(2);
+  expect(panel.querySelector('[data-load-older="files"]') === null).to.equal(true);
 });
 
 it('rejects a late older page after pause invalidates its generation', async () => {
@@ -316,7 +316,7 @@ it('deletion reloads the first page after its durable Run succeeds', async () =>
 
   expect(panel.snapshot?.files.map((item) => item.filePath)).to.deep.equal(['/replacement']);
   expect(panel.snapshot?.nextCursor).to.equal('replacement-older');
-  expect(panel.querySelector('[data-load-older="files"]')).not.to.equal(null);
+  expect(panel.querySelector('[data-load-older="files"]') !== null).to.equal(true);
 });
 
 /** A Files panel whose one deletion's Run status answers `status` for as long as it is read. */
@@ -394,7 +394,7 @@ it('stops polling a deletion whose status the Corpus Run API refuses', async () 
     expect(toasts.at(-1)).to.equal('Corpus update status is no longer available.');
     await waitFor(() => reads.failed > checked);
     await panel.updateComplete;
-    expect(panel.querySelector('#ingest-progress')).to.equal(null);
+    expect(panel.querySelector('#ingest-progress') === null).to.equal(true);
   });
 });
 
@@ -612,7 +612,7 @@ it('cancelling the delete dialog keeps the file and restores trigger focus', asy
   expect(dialog.open).to.equal(false);
   expect(panel.mutationRun).to.equal(null);
   expect(panel.querySelector('.file-name')?.textContent).to.equal('Keep me');
-  expect(document.activeElement).to.equal(deleteButton);
+  expect(document.activeElement === deleteButton).to.equal(true);
 });
 
 it('clears prior-workspace rows when the selected workspace reload fails', async () => {
@@ -646,7 +646,7 @@ it('clears prior-workspace rows when the selected workspace reload fails', async
   panel.active = true;
   document.body.appendChild(panel);
   await waitFor(() => panel.loading === false);
-  expect(panel.querySelector('[data-file-delete]')).not.to.equal(null);
+  expect(panel.querySelector('[data-file-delete]') !== null).to.equal(true);
 
   // Leave a prior-Workspace request unresolved. The transport deliberately
   // ignores AbortSignal so request generation, rather than fetch cooperation,
@@ -670,9 +670,9 @@ it('clears prior-workspace rows when the selected workspace reload fails', async
 
   expect(panel.snapshot).to.equal(null);
   expect(panel.acceptedFiles).to.equal(0);
-  expect(panel.querySelector('.file-name')).to.equal(null);
-  expect(panel.querySelector('[data-file-delete]')).to.equal(null);
-  expect(panel.querySelector('[data-load-older="files"]')).to.equal(null);
+  expect(panel.querySelector('.file-name') === null).to.equal(true);
+  expect(panel.querySelector('[data-file-delete]') === null).to.equal(true);
+  expect(panel.querySelector('[data-load-older="files"]') === null).to.equal(true);
 });
 
 it('delete Run settlement invalidates an older-page flight without latching loading state', async () => {
@@ -832,7 +832,7 @@ it('failed upload settles loading after superseding a pending visible reload', a
   expect(panel.uploading).to.equal(false);
   expect(panel.error).to.deep.equal({source: 'Upload rejected.', id: null});
   expect(panel.querySelector('.file-error')?.textContent).to.contain('Upload rejected.');
-  expect(panel.querySelector('.file-status--loading')).to.equal(null);
+  expect(panel.querySelector('.file-status--loading') === null).to.equal(true);
   expect(panel.snapshot?.files.map((item) => item.filePath)).to.deep.equal(['/original']);
 
   staleReload.resolve(new Response(JSON.stringify(snapshot([
@@ -883,7 +883,7 @@ it('failed deletion settles loading after superseding a pending visible reload',
   expect(panel.loading).to.equal(false);
   expect(panel.error).to.deep.equal({source: 'Deletion rejected.', id: null});
   expect(panel.querySelector('.file-error')?.textContent).to.contain('Deletion rejected.');
-  expect(panel.querySelector('.file-status--loading')).to.equal(null);
+  expect(panel.querySelector('.file-status--loading') === null).to.equal(true);
   expect(panel.snapshot?.files.map((item) => item.filePath)).to.deep.equal(['/original']);
 
   staleReload.resolve(new Response(JSON.stringify(snapshot([
@@ -1030,8 +1030,8 @@ it('shows a case-insensitive filename filter when at least 8 files are loaded', 
   await waitFor(() => panel.loading === false);
 
   const filter = panel.querySelector<HTMLInputElement>('[data-file-filter]')!;
-  expect(filter).not.to.equal(null);
-  expect(panel.querySelectorAll('[data-file-item]')).to.have.length(8);
+  expect(filter !== null).to.equal(true);
+  expect(panel.querySelectorAll('[data-file-item]').length).to.equal(8);
 
   filter.value = 'quarterly';
   filter.dispatchEvent(new Event('input', {bubbles: true}));
@@ -1039,12 +1039,12 @@ it('shows a case-insensitive filename filter when at least 8 files are loaded', 
   expect([...panel.querySelectorAll('.file-name')].map((el) => el.textContent)).to.deep.equal([
     'Quarterly_Report.pdf',
   ]);
-  expect(panel.querySelector('[data-file-filter-empty]')).to.equal(null);
+  expect(panel.querySelector('[data-file-filter-empty]') === null).to.equal(true);
 
   filter.value = 'does-not-exist';
   filter.dispatchEvent(new Event('input', {bubbles: true}));
   await panel.updateComplete;
-  expect(panel.querySelectorAll('[data-file-item]')).to.have.length(0);
+  expect(panel.querySelectorAll('[data-file-item]').length).to.equal(0);
   expect(panel.querySelector('[data-file-filter-empty]')?.textContent?.trim()).to.equal(
     'No matching files.',
   );
@@ -1085,20 +1085,20 @@ it('supports multi-select bulk delete in one atomic Corpus Run and exits select 
   await waitFor(() => panel.loading === false);
 
   // Filter is hidden for < 8 files, while Select is shown for > 1 files.
-  expect(panel.querySelector('[data-file-filter]')).to.equal(null);
+  expect(panel.querySelector('[data-file-filter]') === null).to.equal(true);
   const selectToggle = panel.querySelector<HTMLButtonElement>('[data-select-files]')!;
   expect(selectToggle.textContent?.trim()).to.equal('Select');
   selectToggle.click();
   await panel.updateComplete;
 
   expect(selectToggle.textContent?.trim()).to.equal('Cancel');
-  expect(panel.querySelector('[data-file-delete]')).to.equal(null);
+  expect(panel.querySelector('[data-file-delete]') === null).to.equal(true);
   const checkboxes = [...panel.querySelectorAll<HTMLInputElement>('input[type="checkbox"].dl-checkbox')];
-  expect(checkboxes).to.have.length(3);
+  expect(checkboxes.length).to.equal(3);
   for (const box of checkboxes) {
     const label = box.closest('label');
-    expect(label).not.to.equal(null);
-    expect(label?.querySelector('button')).to.equal(null);
+    expect(label !== null).to.equal(true);
+    expect(label?.querySelector('button') === null).to.equal(true);
   }
   const bulkDelete = panel.querySelector<HTMLButtonElement>('[data-delete-selected-files]')!;
   expect(bulkDelete.disabled).to.equal(true);
@@ -1136,7 +1136,7 @@ it('supports multi-select bulk delete in one atomic Corpus Run and exits select 
   expect(deleteUrls).to.deep.equal([
     '/web/api/files?workspace=default&file_path=%2Fdocs%2Fa.pdf&file_path=%2Fdocs%2Fb.pdf',
   ]);
-  expect(panel.querySelector('.dl-bulk-bar')).to.equal(null);
-  expect(panel.querySelector('[data-select-files]')).to.equal(null);
+  expect(panel.querySelector('.dl-bulk-bar') === null).to.equal(true);
+  expect(panel.querySelector('[data-select-files]') === null).to.equal(true);
   expect(toasts).to.include('Deletion of 2 files accepted.');
 });

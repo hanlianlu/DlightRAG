@@ -51,6 +51,8 @@ from dlightrag.engine.agent.environment.sandbox import (
 
 logger = logging.getLogger(__name__)
 
+#: How long the adapter waits for the service to answer a create and for the sandbox to be ready: fixed here and not a
+#: setting (ADR 0122), and a create that outlasts it is the Run's dependency outage.
 _REQUEST_TIMEOUT = timedelta(seconds=60)
 _READY_TIMEOUT = timedelta(seconds=60)
 _STREAM_INCOMPLETE = "COMMAND_STREAM_INCOMPLETE"
@@ -63,6 +65,8 @@ _EXECD_GRACE_ENV = {"EXECD_API_GRACE_SHUTDOWN": "10ms"}
 #: A sandbox is renewed once this share of its TTL is spent, and again this share after a renewal
 #: that failed: a retry half a TTL later would be the moment the sandbox expires.
 _RENEW_AFTER = 1 / 2
+#: The metadata key that says what holds a sandbox, for the sweeper to read.
+HOLDER_METADATA = "holder"
 _RETRY_AFTER = 1 / 8
 _GONE = (
     "The execution environment was restarted, so processes started earlier are gone; the files "
@@ -117,6 +121,7 @@ def sandbox_metadata(binding: SandboxBinding, settings: OpenSandboxSettings) -> 
         **settings.role_metadata,
         "run_id": binding.run_id,
         "fencing_epoch": str(binding.fencing_epoch),
+        HOLDER_METADATA: binding.holder,
     }
 
 
@@ -175,22 +180,30 @@ class RunSandbox:
             returncode=1 if execution.exit_code is None else execution.exit_code
         )
 
-    async def aclose(self) -> None:
-        """Kill the sandbox, if one was created; the TTL and the sweeper are the backstop."""
+    async def aclose(self) -> bool:
+        """Kill the sandbox, if one was created; the TTL and the sweeper are the backstop.
+
+        Whether it is known gone: none was created, the service killed it, or the service says it
+        is not there. A kill the service did not confirm leaves the sandbox to its TTL, and says so.
+        """
         async with self._lock:
             self._closed = True
             lease, self._lease = self._lease, None
         self._provider.release(self)
         if lease is None:
-            return
+            return True
         keeper = self._stop_keeping(lease)
         if keeper is not None:
             # Waits for the cancelled task, without taking this call's own cancellation for it.
             await asyncio.gather(keeper, return_exceptions=True)
         try:
             await lease.sandbox.destroy()
-        except SandboxException:
+        except SandboxException as exc:
+            if is_missing(exc):
+                return True
             logger.warning("Could not kill the Run's sandbox %s", lease.sandbox.id, exc_info=True)
+            return False
+        return True
 
     async def _leased(self) -> _Lease:
         """The Run's sandbox, created on first need and renewed once it is half spent."""
@@ -421,6 +434,7 @@ class OpenSandboxProvider:
 
 
 __all__ = [
+    "HOLDER_METADATA",
     "Clock",
     "OpenSandboxProvider",
     "RunSandbox",

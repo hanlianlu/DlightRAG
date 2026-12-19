@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A Research Run records, in each step it writes, the call that made it (ADR 0043).
+"""An Answer Run records, in each step it writes, the call that made it (ADR 0043).
 
 Real ``ToolModel`` wrappers sit over a scripted provider, under the real orchestrator and
 ``AgentSessionRuntime``; what the provider was sent is compared with what the Session stored.
@@ -16,9 +16,9 @@ from typing import Any
 import pytest
 
 from dlightrag.agent_modules.profile_memory.module import MemoryAccess, ProfileMemoryModule
-from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.application.answer.context import ContextAssembler
 from dlightrag.engine.agent.run.contract import RunFacts
-from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, ResearchRuntimeEffects
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, RunRuntimeEffects
 from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
 from dlightrag.engine.agent.session.entries import AssistantMessageEntry, CompactionEntry
 from dlightrag.engine.agent.session.ids import LaneId, SessionId
@@ -42,9 +42,9 @@ from tests.support.model_provider import (
     tool_model_over,
     untimed,
 )
-from tests.support.modules import RESEARCH_ACCEPTED, corpus_hosts, registry_of
+from tests.support.modules import ACCEPTED, corpus_hosts, registry_of
 from tests.support.tool_shapes import ToolShape
-from tests.unit.test_research_runtime_migration import _one_fact, _Session
+from tests.unit.test_agent_runtime_effects import _one_fact, _Session
 
 #: A verified reasoning profile: `high` is the strongest level it offers, and `off` is one it has.
 _PROFILE = ModelProfile(
@@ -113,12 +113,12 @@ class Driven:
         return [entry for entry in await self.entries() if isinstance(entry, AssistantMessageEntry)]
 
 
-def _research(
+def _agent_run(
     model: ToolModel, *, memory: bool = False, question: str = _QUESTION
 ) -> tuple[RunOrchestrator, Any, AgentRunPlan]:
     orchestrator = RunOrchestrator(
         modules=registry_of(ToolShape(memory=memory), Path()),
-        accepted=RESEARCH_ACCEPTED,
+        accepted=ACCEPTED,
         hosts=corpus_hosts(_one_fact),
         context_factory=ContextAssembler,
         model_func=model,
@@ -143,7 +143,7 @@ def _runtime(
 ) -> AgentSessionRuntime[EffectHostUpdate]:
     return AgentSessionRuntime(
         repository=repository,
-        effects=ResearchRuntimeEffects(
+        effects=RunRuntimeEffects(
             telemetry=NOOP_TELEMETRY,
             orchestrator=orchestrator,
             prepared=prepared,
@@ -170,7 +170,7 @@ async def _drive(
 ) -> Driven:
     """Drive one Run to its end, on ``model`` when the test shares one between Runs."""
     model = model or tool_model_over(monkeypatch, provider, settings or _settings())
-    orchestrator, prepared, plan = _research(model, memory=memory, question=question)
+    orchestrator, prepared, plan = _agent_run(model, memory=memory, question=question)
     repository = MemoryAgentSessionRepository[EffectHostUpdate]()
     session_id = SessionId.new()
     runtime = _runtime(repository, orchestrator, prepared, plan, session_id)
@@ -194,7 +194,7 @@ def _expected(
     )
 
 
-async def test_every_research_turn_states_the_call_its_provider_was_sent(
+async def test_every_agent_turn_states_the_call_its_provider_was_sent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Each request takes 50 ms of the provider's, so each step must say it took that long.
@@ -284,7 +284,7 @@ async def test_a_temperature_changed_after_acceptance_is_what_a_reclaimed_turn_r
     repository = MemoryAgentSessionRepository[EffectHostUpdate]()
     before = _settings(temperature=0.2)
     model = tool_model_over(monkeypatch, RecordingProvider(reply=first_worker), before)
-    orchestrator, prepared, plan = _research(model)
+    orchestrator, prepared, plan = _agent_run(model)
     session_id = SessionId.new()
     runtime = _runtime(repository, orchestrator, prepared, plan, session_id)
     accepted = await runtime.accept(
@@ -301,7 +301,7 @@ async def test_a_temperature_changed_after_acceptance_is_what_a_reclaimed_turn_r
     after = _settings(temperature=0.9)
     resumed_provider = RecordingProvider(reply=_search_then_answer)
     resumed = tool_model_over(monkeypatch, resumed_provider, after)
-    orchestrator, prepared, _ = _research(resumed)
+    orchestrator, prepared, _ = _agent_run(resumed)
     runtime = _runtime(repository, orchestrator, prepared, plan, session_id)
     final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
     assert isinstance(final.state, OperationCompleted)

@@ -8,20 +8,24 @@ durable records back and *derives* the answer. Nothing here trusts a field a mod
 own, and nothing here makes a Skill load: the record is a consequence of what the Run did, not a
 claim about what it should have done.
 
-Three records are read, and no one of them is trusted alone:
+Four records are read, and no one of them is trusted alone:
 
 * the Run's durable tool events -- ``tool_start`` names a call, ``tool_progress`` carries the
   Tool's own subject (the Skill a ``load_skill`` call named, the command line a ``bash`` call
-  ran) and, for a ``load_skill`` call, the *read fact*: the document it answered and the window of
-  characters it returned (``engine/agent/skill_reads.py``), and ``tool_end`` carries its outcome.
-  The Tool publishes its subject and its fact from its *validated* input and its own result, which
-  is why they are evidence about a call rather than a description of one.
+  ran), and ``tool_end`` carries its outcome and, for a ``read`` call, the *read fact* (the file it
+  answered, the lines it returned and the file's digest) and, for a ``load_skill`` call, the
+  *activation fact* (what the Skill was activated with: ``engine/agent/skill_reads.py``). The Tool
+  publishes its subject and its fact from its *validated* input and its own result, which is why
+  they are evidence about a call rather than a description of one.
 * the Session transcript's Assistant entries, which hold the full arguments the model asked each
   call to run with. That text is the model's own, so it becomes evidence only where the event log
   independently shows the same call was admitted: the two records are joined by ``call_id``, and an
   entry with no matching event -- the transcript also holds calls the runtime refused -- is never
   read. A subject is one bounded line (``TOOL_SUBJECT_MAX_CHARS``), so a command naming the
   verifier after that bound is invisible in the event log; the transcript holds the whole command.
+* the durable tool events of the Session's earlier Runs, for the reads only: a required read counts
+  in the Session, so a card an earlier Run read at the digest this Run's activation recorded is read
+  (``read_session_record``); the verifier is judged by this Run's own events alone.
 * the Skill catalog's own declarations, read through the same factory a Run's catalog is
   discovered through, so a Skill that declares ``attestation: scripts/case_validate.py`` is
   known to have a contract and one that declares nothing is known not to; the documents a Skill
@@ -35,7 +39,7 @@ the exit code is then the pipeline's last command's. A Run may also load a Skill
 instruction in it. What the derivation removes is the *silent* case -- an Artifact published with
 no Skill and no verifier behind it, presented as though the gates applied -- not every false case.
 The same holds for the documents a Skill says a Run must read (``required_reads``, ADR 0057): a
-recorded window shows the text was put in front of the model, not that the model attended to it.
+recorded read shows the text was put in front of the model, not that the model attended to it.
 It removes the case where a Skill says "read this" and the Run never opened it.
 Where the records cannot settle the question (an event log trimmed by retention, a Skill load
 whose name was never recorded, a Skill deleted since the Run ran) the verdict is ``unknown`` with
@@ -58,12 +62,15 @@ here could only be recomputed or guessed, and a guessed count is precisely what 
 to prevent.
 
 **Required reads sit beside the verdict and never inside it.** ``required_reads_missing`` lists the
-documents a loaded Skill declares and the Run did not read to the end, and it changes neither the
+documents a loaded Skill declares and the Session did not read to the end, and it changes neither the
 status nor the reason: an Artifact built without a reading its Skill asked for is not thereby
 unattested, and a missing read never changes delivery. ``None`` says the records
 cannot settle it -- they are incomplete, a load cannot be named, a loaded Skill has left the
-catalog, or no loaded Skill declares a read -- and an empty tuple says
-every declared read was read to the end; the two are never the same answer.
+catalog, a load states no activation (the Run is older than the activation fact, and what its Skill
+was activated with is not known), or no loaded Skill declares a read -- and an empty tuple says
+every declared read was read to the end; the two are never the same answer. There is no reading of
+the older records beside it: a Run that cannot be judged is drawn as unjudged, never as one that
+read nothing.
 
 The derivation is deliberately not stored with the Answer: it is a property of the Run's records
 read at the moment a reader asks, so it cannot be edited by the Run that is being judged, and a
@@ -91,10 +98,14 @@ from dlightrag.application.runs import RunEvent, RunToolCall
 from dlightrag.application.skills import skills_bundle_factory
 from dlightrag.engine.agent.skill_delivery import EXECUTION_TOOLS, executes_verifier
 from dlightrag.engine.agent.skill_reads import (
+    FACT_CHILD_SESSION,
     LOAD_SKILL_TOOL,
+    READ_TOOL,
+    Activation,
     RequiredRead,
     SkillRead,
-    documents_read_to_end,
+    SkillRecord,
+    activation_from_facts,
     fact_values,
     missing_required_reads,
     skill_read,
@@ -180,7 +191,7 @@ ATTESTATION_REASON_TEXT: Mapping[AttestationReason, str] = {
 
 
 class MissingReadResponse(ClientContractModel):
-    """One declared read the Run did not make, as the wire carries it.
+    """One declared read the Session did not make, as the wire carries it.
 
     ``paths`` are the Skill-relative files that would have satisfied the entry -- one for a
     ``path`` declaration, several for ``any_of`` -- and ``when`` is the Skill author's own words
@@ -213,7 +224,7 @@ class ArtifactAttestationResponse(ClientContractModel):
     the docstring's honesty travels with the record instead of staying in the module.
     """
     required_reads_missing: list[MissingReadResponse] | None = None
-    """The documents a loaded Skill says a Run must read that this Run did not read to the end.
+    """The documents a loaded Skill says must be read that the Run's Session did not read to the end.
 
     Evidence beside the verdict, never part of it. ``None`` means the records cannot settle it
     (see ``ArtifactAttestation.required_reads_missing``), an empty list means every declared read
@@ -232,9 +243,11 @@ class RecordedToolCall:
     log published, and ``subject_cut`` is ``False``; a transcript the store cannot read leaves the
     bounded line and ``subject_cut`` says whether it is the runtime's own truncation.
 
-    ``read`` is the fact a ``load_skill`` call recorded about the document it answered, and is
-    ``None`` for every other call and for a ``load_skill`` call whose record carries none: a call
-    that failed, or one recorded before the fact existed.
+    ``read`` is the fact a ``read`` call recorded about the Skill document it answered, and is
+    ``None`` for every other call and for a ``read`` call that read no Skill document, failed, was cut
+    to the model's residual capacity, or was recorded before the fact existed. ``activation`` is what
+    a ``load_skill`` call recorded of the Skill it activated, and is ``None`` for every other call and
+    for a load recorded before the activation existed. ``child`` is a call a Child Session made.
     """
 
     tool_name: str
@@ -242,6 +255,8 @@ class RecordedToolCall:
     subject: str | None = None
     outcome: str | None = None
     read: SkillRead | None = None
+    activation: Activation | None = None
+    child: bool = False
     subject_cut: bool | None = None
     """Whether ``subject`` is the runtime's bounded line rather than the whole value.
 
@@ -270,7 +285,7 @@ class SkillContract:
 
 @dataclass(frozen=True, slots=True)
 class MissingRead:
-    """One declared read the Run did not make: the Skill, the files that would satisfy it, and when."""
+    """One declared read the Session did not make: the Skill, the files that would satisfy it, and when."""
 
     skill: str
     paths: tuple[str, ...]
@@ -302,12 +317,12 @@ class ArtifactAttestation:
     verifier: str | None = None
     reason: AttestationReason | None = None
     required_reads_missing: tuple[MissingRead, ...] | None = None
-    """The documents a loaded Skill declares and the Run did not read to the end.
+    """The documents a loaded Skill declares and the Session did not read to the end.
 
     Evidence beside the verdict, never a gate: it changes neither ``status`` nor ``reason``, and it
     changes no Artifact's delivery. ``None`` is "the records cannot
-    settle it" -- incomplete, an unnameable load, a loaded Skill gone from the catalog, or no loaded
-    Skill declaring a read -- and is a different answer from
+    settle it" -- incomplete, an unnameable load, a loaded Skill gone from the catalog, a load that
+    states no activation, or no loaded Skill declaring a read -- and is a different answer from
     ``()``, which says every declared read was read to the end.
     """
 
@@ -357,7 +372,7 @@ class ArtifactAttestation:
         """Whether a projection publishes a record beside an Artifact for this verdict.
 
         A verdict that says nothing about a verifier publishes none, as before. It is published
-        when it makes a verifier claim, and also when it carries a declared read the Run did not
+        when it makes a verifier claim, and also when it carries a declared read the Session did not
         make, because that is the one thing a Skill with no verifier can still be found short of.
         """
         return not self.no_verifier_declared() or bool(self.required_reads_missing)
@@ -382,16 +397,21 @@ class RunEventReader(Protocol):
 
 
 class RunRecordReader(RunEventReader, Protocol):
-    """The two durable records an attestation verdict reads: the Run's events and its transcript.
+    """The durable records an attestation verdict reads: the Run's events, its transcript and its Session.
 
     The event log settles what the Run executed; the transcript carries the arguments each call
     was made with. A reader with only the former can see that a command ran but not what it said,
-    which is exactly the gap that reported a real verifier as unknown.
+    which is exactly the gap that reported a real verifier as unknown. The Session's earlier Runs
+    say what was already read, since a required read counts in the Session.
     """
 
     async def load_tool_call_arguments(
         self, *, owner_id: str, run_id: str
     ) -> tuple[RunToolCall, ...]: ...
+
+    async def session_skill_records(
+        self, *, owner_id: str, run_id: str
+    ) -> tuple[tuple[tuple[str, Mapping[str, Any]], ...], ...]: ...
 
 
 def tool_calls_from_events(
@@ -403,10 +423,10 @@ def tool_calls_from_events(
     a call whose arguments are not in the record, which ``derive_run_attestation`` reads as an
     unknown rather than as an empty command line.
 
-    The same pass keeps a ``load_skill`` call's read fact -- the keys its progress event carries --
-    so the one scan over the events answers both what ran and what was read. The first event to
-    carry a key supplies it, which is the rule ``skill_reads_from_events`` applies to the same
-    records for the callers that have no use for the rest of the tool calls.
+    The same pass keeps a ``read`` call's read fact and a ``load_skill`` call's activation -- the keys
+    their settlements carry -- so the one scan over the events answers what ran, what was activated and
+    what was read. The first event to carry a key supplies it, the rule ``SkillRecord.record_run``
+    applies to the same records for the callers that have no use for the rest of the tool calls.
     """
     order: dict[str, int] = {}
     names: dict[str, str] = {}
@@ -438,10 +458,16 @@ def tool_calls_from_events(
             subject=subjects.get(call_id),
             outcome=outcomes.get(call_id),
             read=(
-                skill_read(subjects.get(call_id, ""), facts.get(call_id, {}))
-                if names.get(call_id) == LOAD_SKILL_TOOL
+                skill_read(facts.get(call_id, {}))
+                if names.get(call_id) == READ_TOOL and outcomes.get(call_id) != "failed"
                 else None
             ),
+            activation=(
+                activation_from_facts(facts.get(call_id, {}))
+                if names.get(call_id) == LOAD_SKILL_TOOL and outcomes.get(call_id) != "failed"
+                else None
+            ),
+            child=bool(facts.get(call_id, {}).get(FACT_CHILD_SESSION)),
         )
         for call_id in sorted(order, key=lambda value: order[value])
     )
@@ -452,6 +478,7 @@ def derive_run_attestation(
     contracts: Mapping[str, SkillContract],
     calls: Sequence[RecordedToolCall],
     records_complete: bool = True,
+    earlier: SkillRecord | None = None,
 ) -> RunAttestation:
     """Derive one Run's provenance from its records and the catalog's declarations.
 
@@ -466,6 +493,10 @@ def derive_run_attestation(
     log settles nothing, so it can only ever produce ``unknown`` -- unless a Skill with a
     declaration was seen both loaded and verified in what survives, which is a positive finding
     about the Run regardless of what was dropped.
+
+    ``earlier`` is what the Session's Runs before this one recorded of activations and reads
+    (:func:`read_session_record`): a required read counts in the Session, so a card an earlier Run
+    read at the digest this Run's activation records is read. A caller with none passes ``None``.
     """
     loaded: list[str] = []
     unnameable = 0
@@ -528,6 +559,7 @@ def derive_run_attestation(
             contracts=contracts,
             calls=calls,
             records_complete=records_complete,
+            earlier=earlier,
         ),
     )
     return RunAttestation(
@@ -609,8 +641,9 @@ def _required_reads_missing(
     contracts: Mapping[str, SkillContract],
     calls: Sequence[RecordedToolCall],
     records_complete: bool,
+    earlier: SkillRecord | None,
 ) -> tuple[MissingRead, ...] | None:
-    """The reads the loaded Skills declare and the Run did not make, or ``None`` if unsettled.
+    """The reads the loaded Skills declare and the Session did not make, or ``None`` if unsettled.
 
     ``None`` whenever the records cannot answer, each case being one where an empty answer would
     be a claim and a non-empty one an accusation:
@@ -618,24 +651,39 @@ def _required_reads_missing(
     * the log is not the whole Run, so the read may be in the part that is gone;
     * a load cannot be named, so the Skill whose reads it made is unknown;
     * a loaded Skill has left the catalog, so what it declares cannot be read;
+    * a loaded Skill that declares a read has a load in this Run that states no activation (the Run
+      ran before activations were recorded): what the Skill was activated with is not known, so a
+      read cannot be compared with it, and a Run that cannot be judged is not one that read nothing;
     * no loaded Skill declares a read, so there is nothing to have missed. That is a statement
       about the Skills and not about the Run, and an empty list would say the opposite.
 
     Otherwise the entries of the loaded Skills that were not satisfied by a document read to its
-    end, possibly none.
+    end in the Session (this Run and the earlier ones) at the digest the Skill was activated with,
+    possibly none.
     """
     if unnameable or not records_complete:
         return None
     if any(skill not in contracts for skill in loaded):
         return None
-    loads = [call for call in calls if call.tool_name == LOAD_SKILL_TOOL]
     declared = {skill: contracts[skill].required_reads for skill in loaded}
     if not any(declared.values()):
         return None
-    read = documents_read_to_end(call.read for call in loads if call.read is not None)
+    activated = {
+        call.activation.skill
+        for call in calls
+        if call.activation is not None and call.tool_name == LOAD_SKILL_TOOL
+    }
+    if any(entries and skill not in activated for skill, entries in declared.items()):
+        return None
+    record = SkillRecord() if earlier is None else earlier.copy()
+    for call in calls:
+        if call.activation is not None:
+            record.activate(call.activation, child=call.child)
+        if call.read is not None:
+            record.add_read(call.read)
     return tuple(
         MissingRead(skill=skill, paths=entry.paths, when=entry.when)
-        for skill, entry in missing_required_reads(declared, loaded, read)
+        for skill, entry in missing_required_reads(declared, loaded, record.read_to_end())
     )
 
 
@@ -688,6 +736,18 @@ async def read_run_tool_calls(
             await close()
     recorded = await runs.load_tool_call_arguments(owner_id=owner_id, run_id=run_id)
     return _with_full_arguments(tool_calls_from_events(seen), recorded), complete
+
+
+async def read_session_record(runs: RunRecordReader, *, owner_id: str, run_id: str) -> SkillRecord:
+    """What the Runs before this Run in its Session recorded of activations and reads, as one record.
+
+    A required read counts in the Session (ADR 0057), so a Run's verdict is judged against the reads
+    its Session had made by the time it settled, and not against the ones a later Run makes.
+    """
+    record = SkillRecord()
+    for events in await runs.session_skill_records(owner_id=owner_id, run_id=run_id):
+        record.record_run(events)
+    return record
 
 
 def _with_full_arguments(
@@ -758,6 +818,7 @@ async def run_verdict(
         contracts=skill_contracts(config, owner_id=owner_id),
         calls=calls,
         records_complete=complete and not records_pruned,
+        earlier=await read_session_record(runs, owner_id=owner_id, run_id=run_id),
     ).verdict
 
 
@@ -899,6 +960,7 @@ __all__ = [
     "attest_projected_artifacts",
     "derive_run_attestation",
     "read_run_tool_calls",
+    "read_session_record",
     "run_attestation",
     "skill_contracts",
     "stamp_projected_artifacts",

@@ -9,8 +9,30 @@ all of them, so a rejection the Run layer raises keeps the public kind and messa
 
 from __future__ import annotations
 
-ANSWER_INPUT_OVERFLOW = "ANSWER_INPUT_OVERFLOW"
+ANSWER_INPUT_OVERFLOW = "answer_input_overflow"
+#: The provider refused a request as over the model's context window, and no earlier part of the
+#: conversation is left to summarize to make it fit.
+ANSWER_CONTEXT_OVERFLOW = "answer_context_overflow"
+#: Every attempt to summarize the earlier part of a conversation that had grown too long failed.
+ANSWER_COMPACTION_FAILED = "answer_compaction_failed"
+#: The model ended a turn at its output limit before it wrote any answer or called any tool, and
+#: nothing in the conversation could be summarized to leave it more room.
+ANSWER_OUTPUT_TRUNCATED = "answer_output_truncated"
 INVALID_TOOL_CONFIGURATION = "invalid_tool_configuration"
+
+#: What a reader is told for each: static, so the Web localizes it as it stands.
+ANSWER_CONTEXT_OVERFLOW_MESSAGE = (
+    "This conversation no longer fits the context window of the model, and none of its earlier "
+    "part can be summarized to make room. Start a new conversation, or send a shorter message."
+)
+ANSWER_COMPACTION_FAILED_MESSAGE = (
+    "This conversation grew past what the model can read, and summarizing its earlier part "
+    "failed. Try again; if it fails again, start a new conversation."
+)
+ANSWER_OUTPUT_TRUNCATED_MESSAGE = (
+    "The model reached its output limit before it wrote any answer. Try again, or ask again at "
+    "a lower effort."
+)
 
 
 class RunInputError(ValueError):
@@ -67,7 +89,13 @@ def reasoning_control_rejection_message(exc: BaseException) -> str | None:
 
 
 __all__ = [
+    "ANSWER_COMPACTION_FAILED",
+    "ANSWER_COMPACTION_FAILED_MESSAGE",
+    "ANSWER_CONTEXT_OVERFLOW",
+    "ANSWER_CONTEXT_OVERFLOW_MESSAGE",
     "ANSWER_INPUT_OVERFLOW",
+    "ANSWER_OUTPUT_TRUNCATED",
+    "ANSWER_OUTPUT_TRUNCATED_MESSAGE",
     "INVALID_TOOL_CONFIGURATION",
     "REASONING_CONTROL_REJECTED_MESSAGE",
     "InvalidToolConfigurationError",

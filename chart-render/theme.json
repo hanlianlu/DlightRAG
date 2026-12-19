@@ -157,6 +157,22 @@
       "textBorderWidth": 0
     }
   },
+  "scatter": {
+    "label": {
+      "color": "@text",
+      "fontSize": 12,
+      "textBorderColor": "transparent",
+      "textBorderWidth": 0
+    }
+  },
+  "markLine": {
+    "label": {
+      "color": "@text",
+      "fontSize": 11,
+      "textBorderColor": "transparent",
+      "textBorderWidth": 0
+    }
+  },
   "pie": {
     "radius": [
       "42%",

@@ -11,6 +11,7 @@ from dlightrag.application.corpus_admin.service import (
     ingest_kwargs_from_spec,
     ingest_spec_from_payload,
 )
+from tests.support.reader_gate import reader_of
 
 # Load scripts/cli.py as a module (it's a script, not a package)
 _cli_path = Path(__file__).resolve().parents[2] / "scripts" / "cli.py"
@@ -213,6 +214,7 @@ def test_terminal_keeps_whole_source_and_lists_each_resource_once(status: str) -
             "artifacts": [{"resource_id": "artifact-report", "label": "Report", "status": status}],
         },
         run_id="run-1",
+        reader=reader_of(),
     )
 
     rendered = _cli._render_answer_for_terminal(_cli.AnswerResult.from_payload(projected))

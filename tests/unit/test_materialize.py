@@ -2,6 +2,8 @@
 """materialize: a Resource's admitted bytes become a workspace file, and nothing else happens."""
 
 import hashlib
+import re
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -26,17 +28,25 @@ from dlightrag.engine.agent.tools.contracts import (
     AgentspaceInventoryFacts,
     AgentspacePathFact,
     AgentTool,
+    SourceReachFact,
     ToolEffects,
     ToolResult,
     ToolRuntime,
 )
-from dlightrag.engine.agent.tools.files import materialize_tool
+from dlightrag.engine.agent.tools.files import (
+    GrepArgs,
+    ReadArgs,
+    grep_tool,
+    materialize_tool,
+    read_tool,
+)
+from dlightrag.engine.public_http import PublicHttpPolicyError
 from tests.support.agent_browser import RecordingRenderer
 from tests.support.dns import public_dns
 from tests.support.host_sandbox import HostEnvironment
 from tests.support.public_http import serve_public_http
 from tests.support.resources import call, tools
-from tests.support.tool_helpers import recording_tool_runtime
+from tests.support.tool_helpers import recording_tool_runtime, tool_runtime
 
 # CRLF line ends and a quoted newline: what MarkItDown's text view of a CSV does not keep.
 CSV = b'"Month", "1958"\r\n"JAN", 340\r\n"NOTE", "two\r\nlines"\r\n'
@@ -139,12 +149,21 @@ async def copy(
 
 
 @pytest.mark.parametrize(
-    ("admit", "settles_again"),
-    [(Run.download, False), (Run.upload, False), (Run.fetched, True), (Run.restored, False)],
+    ("admit", "settles_again", "has_address"),
+    [
+        (Run.download, False, True),
+        (Run.upload, False, False),
+        (Run.fetched, True, True),
+        (Run.restored, False, True),
+    ],
     ids=["download", "upload", "fetched", "restored"],
 )
 async def test_a_resource_copies_byte_for_byte_and_is_accounted_like_write(
-    tmp_path: Path, web: list[httpx.Request], admit: Any, settles_again: bool
+    tmp_path: Path,
+    web: list[httpx.Request],
+    admit: Any,
+    settles_again: bool,
+    has_address: bool,
 ) -> None:
     async with Run() as run:
         resource_id = await admit(run)
@@ -168,7 +187,9 @@ async def test_a_resource_copies_byte_for_byte_and_is_accounted_like_write(
                         DESTINATION, "file", len(CSV), mode, hashlib.sha256(CSV).hexdigest()
                     ),
                 )
-            )
+            ),
+            # A Resource with a public address is one the copy reached; an upload has none.
+            reached=(SourceReachFact(resource_id, URL, "copied"),) if has_address else (),
         )
         assert updates[0].subject == DESTINATION
         # Copying never sends a request. Web bytes a Run holds settle again with the copying
@@ -207,30 +228,133 @@ async def test_an_upload_loads_once_however_often_it_is_copied_and_read(tmp_path
         assert (tmp_path / "tmp/again.csv").read_bytes() == CSV
 
 
-async def test_it_never_fetches_or_renders(tmp_path: Path, web: list[httpx.Request]) -> None:
-    renderer = RecordingRenderer({URL: "<html><body>rendered</body></html>"})
-    async with ResourceRegistry(page_renderer=renderer) as registry:
-        tool = copying(workspace(tmp_path), registry)
-        link = registry.register_discovered_link(URL)
+async def test_unread_search_link_copies_without_putting_content_in_context(
+    tmp_path: Path, web: list[httpx.Request]
+) -> None:
+    async with Run() as run:
+        link = run.registry.register_discovered_link(URL)
         assert link is not None
+        result = await copy(copying(workspace(tmp_path), run.registry), link)
+        assert not result.is_error, result.text_content
+        assert link in result.text_content and "JAN" not in result.text_content
+        assert not result.effects.evidence_sources
+        assert (tmp_path / DESTINATION).read_bytes() == CSV
+        assert len(web) == 1 and run.stored[0][0].content == CSV
 
-        unread = await copy(tool, link)
 
-        assert unread.is_error is True
-        assert f"read_resource(resource_id={link!r})" in unread.text_content
-        assert unread.effects == ToolEffects()
+async def test_materialize_url_reuses_the_readers_text_without_admitting_evidence(
+    tmp_path: Path, web: list[httpx.Request]
+) -> None:
+    async with Run() as run:
+        tool = copying(workspace(tmp_path), run.registry)
+        result = await call(tool, url=URL, path="tmp/source.md", format="markdown")
+        assert not result.is_error, result.text_content
+        assert not result.effects.evidence_sources
+        assert "text/markdown" in result.text_content and "JAN" not in result.text_content
+        text = (tmp_path / "tmp/source.md").read_text()
+        assert "JAN" in text and "340" in text
+        read = await run.registry.read(run.stored[0][0].resource_id, max_window_tokens=500)
+        assert read.content == text
+        assert len(web) == 1
 
-        # A Rendered Read gives the page a rendering and no bytes of its own.
-        await registry.read(link, rendered=True, max_window_tokens=2000)
-        rendering = await copy(tool, link)
 
-        assert rendering.is_error is True
-        assert 'browser(action="capture")' in rendering.text_content
-        assert rendering.effects == ToolEffects()
+# What a converted document can hold besides a line feed: a form feed, U+2028 and NEL, which stay
+# inside a line (ripgrep does not count them), and a lone carriage return and a CRLF pair, which
+# are line breaks.
+_LINES = (
+    "# Heading\n",
+    "alpha\x0cstill alpha\n",
+    "beta\u2028still beta\n",
+    "gamma\x85still gamma\n",
+    "delta\rstill delta\n",
+    "needle on the seventh line\r\n",
+    "\n",
+    "needle again, on the ninth\n",
+    "last, with no line feed",
+)
 
-    assert web == []
-    assert renderer.calls == [URL], "only the explicit Rendered Read rendered"
-    assert (tmp_path / DESTINATION).read_bytes() == b"old"
+
+async def test_a_copy_read_and_read_resource_number_its_lines_alike(tmp_path: Path) -> None:
+    """``materialize(format='markdown')`` writes the text a read pages, with every line break a line
+    feed: line N of the copy is ``read_resource(offset=N, limit=1)``, ``read``'s line N and the
+    line ``grep`` prints, whichever way the document broke its lines."""
+    text = "".join(_LINES)
+    async with Run() as run:
+        resource_id = run.registry.register(
+            ResourceInput(filename="notes.md", content=text.encode(), declared_mime="text/markdown")
+        )
+        env = workspace(tmp_path)
+        copied = await call(
+            copying(env, run.registry),
+            resource_id=resource_id,
+            path="tmp/copy.md",
+            format="markdown",
+        )
+        assert not copied.is_error, copied.text_content
+        copy = (tmp_path / "tmp/copy.md").read_bytes().decode()
+        assert "\r" not in copy
+        file_lines = copy.split("\n")
+        read_resource, _ = tools(run.registry)
+
+        for number in range(1, len(file_lines) + 1):
+            page = await call(read_resource, resource_id=resource_id, offset=number, limit=1)
+            assert not page.is_error, page.text_content
+            assert f"lines {number}-{number}" in page.text_content
+            body = page.text_content.split("\n", 1)[1].removesuffix(page.protected_text)
+            assert body.strip("\n") == file_lines[number - 1].strip("\n"), number
+            shown = await read_tool(env, AccessScheduler()).execute(
+                ReadArgs(path="tmp/copy.md", offset=number, limit=1), tool_runtime()
+            )
+            line = re.sub(r"\n?\[\d+ more lines; [^\]]*\]$", "", shown.text_content)
+            assert line.rstrip("\n") == file_lines[number - 1], number
+
+        found = await call(read_resource, resource_id=resource_id, find="NEEDLE")
+        listed = [int(row.split(":", 1)[0]) for row in found.text_content.splitlines()[1:3]]
+        if shutil.which("rg") is None:  # pragma: no cover - the sandbox image ships ripgrep
+            pytest.skip("ripgrep is not installed")
+        grepped = await grep_tool(env, AccessScheduler()).execute(
+            GrepArgs(pattern="needle", path="tmp/copy.md", ignore_case=True), tool_runtime()
+        )
+        printed = [int(row.split(":")[1]) for row in grepped.text_content.splitlines()]
+        assert listed == printed == [7, 9]
+
+
+async def test_a_bare_handle_restores_held_bytes_and_never_acquires_a_link(
+    web: list[httpx.Request],
+) -> None:
+    async with Run() as run:
+        link = run.registry.register_discovered_link(URL)
+        assert link is not None
+        reader = make_admitted_bytes_reader(run.registry)
+
+        refused = await reader(link, recording_tool_runtime([]))
+
+        assert isinstance(refused, ToolResult) and refused.is_error
+        assert "holds no original bytes" in refused.text_content
+        assert web == []
+
+
+async def test_a_private_url_is_refused_as_read_resource_refuses_it_and_sends_nothing(
+    tmp_path: Path, web: list[httpx.Request]
+) -> None:
+    async with Run() as run:
+        tool = copying(workspace(tmp_path), run.registry)
+        with pytest.raises(PublicHttpPolicyError, match="requires a public host"):
+            await call(tool, url="http://127.0.0.1/data.csv", path=DESTINATION)
+
+    assert web == [] and (tmp_path / DESTINATION).read_bytes() == b"old"
+
+
+async def test_a_failed_fetch_reports_its_status_and_not_the_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    serve_public_http(monkeypatch, lambda request: httpx.Response(404))
+    async with Run() as run:
+        result = await call(copying(workspace(tmp_path), run.registry), url=URL, path=DESTINATION)
+
+    assert result.is_error and "HTTP 404" in result.text_content
+    assert "example.com" not in result.text_content
 
 
 async def test_a_page_with_a_snapshot_and_a_rendering_copies_the_snapshot(

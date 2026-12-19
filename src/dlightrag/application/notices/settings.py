@@ -27,25 +27,45 @@ class NoticesSettings(BaseModel):
 
     push: bool = Field(
         default=True,
-        description="Whether the page offers Web Push and the delivery look sends anything: the kill switch.",
+        title="Web Push",
+        json_schema_extra={
+            "title_zh": "网页推送",
+            "description_zh": "开：页面提供推送并向设备发送；关：不向任何设备发送。",
+        },
+        description="On: the page offers push and devices are sent it. Off: no device is sent anything.",
     )
     push_coalesce_seconds: int = Field(
         default=120,
         ge=0,
         le=3_600,
-        description="How long `action` openings wait to go as one message.",
+        title="Coalescing wait (seconds)",
+        json_schema_extra={
+            "title_zh": "合并等待（秒）",
+            "description_zh": "需要处理的通知等待多少秒，合并成一条推送发出。",
+        },
+        description="Seconds that `action` Notices wait to go as one message.",
     )
     push_hourly_cap: int = Field(
         default=6,
         ge=1,
         le=60,
-        description="Messages one device receives in an hour.",
+        title="Pushes per device per hour",
+        json_schema_extra={
+            "title_zh": "每台设备每小时推送数",
+            "description_zh": "一台设备每小时最多收到的推送数。",
+        },
+        description="Pushes one device receives in an hour.",
     )
     retention_days: int = Field(
         default=90,
         ge=7,
         le=3_650,
-        description="How long a resolved Notice is kept before the sweep deletes it.",
+        title="Resolved Notices kept (days)",
+        json_schema_extra={
+            "title_zh": "已解决通知的保留天数",
+            "description_zh": "已解决的通知保留多少天后由清理删除。",
+        },
+        description="Days a resolved Notice is kept before the sweep deletes it.",
     )
 
 

@@ -7,14 +7,17 @@ import time
 from functools import lru_cache
 from pathlib import Path
 
+from dlightrag.application.access.control import AccessAction, AccessControl, AccessDeniedError
+from dlightrag.application.access.principal import Principal
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.settings.projections import (
     agent_skills_root,
     disabled_builtin_skills,
     owner_skills_root,
 )
-from dlightrag.engine.agent.environment.layers import DeclaredLayer
-from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
+from dlightrag.engine.agent.run.agentspace_check import OutputProtection
+from dlightrag.engine.agent.skill_protection import ProtectedTextIndex, ReaderView
+from dlightrag.engine.agent.skill_withholding import SkillWithholding
 from dlightrag.engine.agent.skills import (
     SkillCatalog,
     SkillsBundleFactory,
@@ -23,33 +26,12 @@ from dlightrag.engine.agent.skills import (
 )
 
 
-def skill_read_layers(config: DlightragConfig, *, owner_id: str) -> tuple[DeclaredLayer, ...]:
-    """Return the Skill roots this owner's Agent processes read.
-
-    A Skill may point at an executable asset, so the roots are mounted read-only into the Run's
-    sandbox; the declaration lives here, beside the capability that needs it, rather than in a
-    list the execution environment owns (ADR 0024). The owner's own shard is the unit, never the
-    shared parent: one owner's skills are that owner's, and an Agent must not be able to read a
-    sibling owner's.
-
-    The packaged built-ins are absent on purpose: the serving process loads them through its own
-    ``load_skill`` tool, and their assets are reachable where the install puts them, in the
-    sandbox image, which is the application's own image (ADR 0122).
-    """
-    return (
-        DeclaredLayer(path=agent_skills_root(config), capability="skills (operator-global)"),
-        DeclaredLayer(
-            path=owner_skills_directory(config, owner_id=owner_id),
-            capability="skills (this owner)",
-        ),
-    )
-
-
 def owner_skills_directory(config: DlightragConfig, *, owner_id: str) -> Path:
     """Return the directory of one owner's own Skills, which their management acts on.
 
-    It is the shard the owner's Agent processes read (``skill_read_layers``), so the Skills a
-    Settings page lists and changes are the ones the Agent finds.
+    It is the shard the owner's Runs discover Skills from, so the Skills a Settings page lists and
+    changes are the ones the Agent finds. One owner's skills are that owner's: never the shared
+    parent, so a Run cannot reach a sibling owner's.
     """
     return owner_skill_root(owner_skills_root(config), owner_id)
 
@@ -138,29 +120,7 @@ class SkillProtection:
         self._signature: tuple[tuple[str, int, int], ...] | None = None
         self._built_at = 0.0
         self._stale = False
-        self._documents: frozenset[tuple[str, str]] | None = None
-        self._documents_at = 0.0
         self._mask_cached = lru_cache(maxsize=_MASK_CACHE_ENTRIES)(self._mask_uncached)
-
-    def documents(self) -> frozenset[tuple[str, str]]:
-        """The ``(name, path)`` of every document a Run may load but not hand over.
-
-        Reader surfaces ask this on every page read to decide which ``load_skill`` result is a
-        protected document. Discovery walks both protected roots, so the answer is kept for the
-        same window as the text index (:data:`_REVALIDATE_SECONDS`) rather than re-derived per
-        request: a protected document added to an operator root stays visible within that window,
-        exactly as the text index's revalidation promises.
-        """
-        now = time.monotonic()
-        if self._documents is not None and now - self._documents_at < self._revalidate_seconds:
-            return self._documents
-        with self._lock:
-            now = time.monotonic()
-            if self._documents is not None and now - self._documents_at < self._revalidate_seconds:
-                return self._documents
-            self._documents = self._factory.protected_documents()
-            self._documents_at = now
-            return self._documents
 
     def mask(self, text: str) -> str:
         """Replace every verified protected passage in ``text`` with ``[...]``.
@@ -178,6 +138,16 @@ class SkillProtection:
 
     def _mask_uncached(self, text: str) -> str:
         return self.index.mask(text)
+
+    def reader(self, *, administrator: bool) -> ReaderView:
+        """What a reader is shown of a protected Skill's text: the placeholders, or all of it.
+
+        An administrator is shown the record as it stands (ADR 0061): the same on every surface a
+        reader reads, so a deployment never shows the text on one and a placeholder on another.
+        """
+        if administrator:
+            return ReaderView.administrator()
+        return ReaderView(mask=self.mask, index=self.index)
 
     @property
     def index(self) -> ProtectedTextIndex:
@@ -222,9 +192,6 @@ class SkillProtection:
             self._built_at = now
             self._stale = False
             self._mask_cached.cache_clear()
-            # The pair set is derived from the same roots: a rebuild is the one moment it can
-            # have moved, so it goes with the index rather than ageing on its own clock.
-            self._documents = None
             return self._index
 
     @property
@@ -303,11 +270,69 @@ def identity_protection() -> SkillProtection:
     return SkillProtection(SkillsBundleFactory())
 
 
+async def reader_view(
+    protection: SkillProtection, access: AccessControl, subject: Principal | None
+) -> ReaderView:
+    """What this caller is shown of a protected Skill's text, by the access rules as they stand.
+
+    An administrator (the caller who holds ``protected_skill_text.read``: the ``admin`` preset, or
+    the one operator of a deployment with no rules) reads the record as it is. Everyone else reads
+    the placeholders, and so does a caller whose access check cannot be made: a check that fails is
+    never read as a grant.
+    """
+    try:
+        await access.check(subject, AccessAction.PROTECTED_SKILL_TEXT_READ)
+    except AccessDeniedError:
+        return protection.reader(administrator=False)
+    except Exception:  # noqa: BLE001 - an access store that is down must not unmask a reader
+        logger.warning(
+            "The %s access check failed; the reader is shown the placeholders",
+            AccessAction.PROTECTED_SKILL_TEXT_READ,
+            exc_info=True,
+        )
+        return protection.reader(administrator=False)
+    return protection.reader(administrator=True)
+
+
+class SkillOutputProtection:
+    """What a ``bash`` result is held to, asked of text a command printed outside a Run (ADR 0046, ADR 0061).
+
+    A Schedule's check prints into a message a reader reads, so its output is held to the two
+    questions a ``bash`` result is: whether the command or what it printed names a protected Skill's
+    file (then it is withheld as a whole), and whether it reproduces a protected passage (then the
+    passage is replaced). The path rules are the catalog's as it stands for the owner, now, not a
+    copy made at start.
+    """
+
+    def __init__(self, factory: SkillsBundleFactory, protection: SkillProtection) -> None:
+        self._factory = factory
+        self._protection = protection
+
+    def for_owner(self, owner_id: str) -> OutputProtection:
+        """The protection for one owner's check: their catalog's path rules, and the shared index."""
+        return _OwnersOutput(self._factory(owner_id).withholding(), self._protection)
+
+
+class _OwnersOutput:
+    def __init__(self, withholding: SkillWithholding, protection: SkillProtection) -> None:
+        self._withholding = withholding
+        self._protection = protection
+
+    def withholds(self, command: str, text: str, root: str) -> bool:
+        return self._withholding.command(command, root=root) or self._withholding.output(
+            text, root=root
+        )
+
+    def mask(self, text: str) -> str:
+        return self._protection.mask(text)
+
+
 __all__ = [
+    "SkillOutputProtection",
     "SkillProtection",
     "identity_protection",
+    "reader_view",
     "owner_skills_directory",
-    "skill_read_layers",
     "skill_roots",
     "skills_bundle_factory",
 ]

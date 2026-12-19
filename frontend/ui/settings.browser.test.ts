@@ -30,7 +30,7 @@ afterEach(() => {
 const PAGES = [
   {
     section: 'connections', name: 'Connections', status: '1/2', detail: 'MCP · 1 of 2 enabled',
-    description: 'External MCP servers that Research runs can call. Turning the first one on asks you to confirm once.',
+    description: 'External MCP servers that the agent can call. Turning the first one on asks you to confirm once.',
   },
   {
     section: 'agent-accounts', name: 'Agent Accounts', status: '3', detail: '3 websites',
@@ -103,8 +103,8 @@ it('opens a modal named Settings on Connections, with three labelled groups of p
   expect([...current].map(nameOf)).to.deep.equal(['Connections']);
   const region = settings.querySelector('[role="region"]')!;
   expect(document.getElementById(region.getAttribute('aria-labelledby')!)!.textContent).to.equal('Connections');
-  expect(region.textContent).to.contain('External MCP servers that Research runs can call.');
-  expect(document.activeElement).to.equal(current[0]);
+  expect(region.textContent).to.contain('External MCP servers that the agent can call.');
+  expect(document.activeElement === current[0]).to.equal(true);
   expect(document.body.classList.contains('settings-open')).to.equal(true);
 });
 
@@ -127,7 +127,7 @@ it('shows one page at a time while every page stays mounted, and keeps focus on 
     const region = settings.querySelector('[role="region"]')!;
     expect(document.getElementById(region.getAttribute('aria-labelledby')!)!.textContent).to.equal(name);
     expect(region.querySelector('p')!.textContent).to.equal(description);
-    expect(document.activeElement).to.equal(target);
+    expect(document.activeElement === target).to.equal(true);
   }
 });
 
@@ -167,7 +167,7 @@ it('opens on the page it is asked for, and on Connections otherwise', async () =
   const {settings} = mountSettings();
   await openSettings(settings, 'memory');
   expect([...settings.querySelectorAll('nav [aria-current="page"]')].map(nameOf)).to.deep.equal(['Profile Memory']);
-  expect(document.activeElement).to.equal(row(settings, 'memory'));
+  expect(document.activeElement === row(settings, 'memory')).to.equal(true);
   settings.querySelector<HTMLDialogElement>('#settings-dialog')!.close();
   await waitFor(() => !document.body.classList.contains('settings-open'));
 
@@ -222,8 +222,8 @@ it('opens at once, whatever any page is still waiting for', async () => {
   expect(settings.textContent).to.contain('Loading memory settings');
   expect(settings.textContent).to.contain('Loading skills');
   expect(settings.textContent).to.contain('Loading privacy settings');
-  expect(settings.querySelector('#memory-enabled-toggle')).to.equal(null);
-  expect(settings.querySelector('#privacy-contribute')).to.equal(null);
+  expect(settings.querySelector('#memory-enabled-toggle') === null).to.equal(true);
+  expect(settings.querySelector('#privacy-contribute') === null).to.equal(true);
 });
 
 it('tears every page but Memory down on close, drops what they reported, and gives focus back', async () => {
@@ -245,14 +245,14 @@ it('tears every page but Memory down on close, drops what they reported, and giv
 
   expect(connections.isConnected).to.equal(false);
   for (const {section} of PAGES.filter(({section}) => section !== 'memory')) {
-    expect(settings.querySelector(`dl-settings-${section}`), section).to.equal(null);
+    expect(settings.querySelector(`dl-settings-${section}`) === null, section).to.equal(true);
   }
   // Memory stays, because a live Memory change arrives whenever Chat says so; it holds nothing read.
-  expect(settings.querySelector('dl-settings-memory')).not.to.equal(null);
+  expect(settings.querySelector('dl-settings-memory') !== null).to.equal(true);
   expect(rows(settings).map((item) => item.querySelector('.dl-nav-item-status')!.textContent!.trim()))
     .to.deep.equal(PAGES.map(() => ''));
   expect(rows(settings).some((item) => item.hasAttribute('aria-current'))).to.equal(false);
-  expect(document.activeElement).to.equal(trigger);
+  expect(document.activeElement === trigger).to.equal(true);
 });
 
 it('closes from the Close button, from Escape, and from the scrim, but not from a click inside', async () => {
@@ -391,7 +391,7 @@ it('shows a page\'s notice in its own region while open, and hands it to the she
   const own = settings.querySelector('dl-toast-region')!;
   await own.updateComplete;
   expect(own.textContent).to.contain('Inside the dialog');
-  expect(own.closest('dialog')).to.equal(dialog);
+  expect(own.closest('dialog') === dialog).to.equal(true);
   expect(toast.textContent?.trim() ?? '').to.equal('');
 
   dialog.close();
@@ -427,5 +427,5 @@ it('lets a notice that still offers Undo outlive the dialog, and gives focus bac
   expect(toast.textContent).to.contain('Forgot: one');
   expect(toast.querySelector('button')?.textContent?.trim()).to.equal('Undo');
   // The reader never reached that Undo: focus is back on what opened Settings.
-  expect(document.activeElement).to.equal(trigger);
+  expect(document.activeElement === trigger).to.equal(true);
 });

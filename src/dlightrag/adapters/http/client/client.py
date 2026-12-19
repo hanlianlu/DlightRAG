@@ -158,7 +158,6 @@ class EvidenceImage:
     url: str
     thumbnail_url: str
     label: str
-    answer_image_sent: bool
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> EvidenceImage:
@@ -169,7 +168,6 @@ class EvidenceImage:
             url=str(payload.get("url") or ""),
             thumbnail_url=str(payload.get("thumbnail_url") or ""),
             label=str(payload.get("label") or ""),
-            answer_image_sent=payload.get("answer_image_sent") is not False,
         )
 
 

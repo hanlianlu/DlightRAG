@@ -7,21 +7,27 @@ or MCP types may leak into these models, so every adapter projects them into
 its own surface instead of diverging.
 
 Independent requests re-send any caller-managed conversation history they need.
-An accepted Answer run pins its bounded history for recovery and server-owned
-continuation. The message ceiling bounds request size (~50 prior turns); the
-planner independently truncates to the configured token budget before prompting
-the model.
+The message ceiling bounds request size (~50 prior turns). Acceptance then cuts the
+history to what every model call the run can reach takes: the agent's first request, and
+the planning call of a knowledge-base search. The newest complete pairs that all of them
+accept are kept, older ones become a bounded summary, and a request whose fixed part
+cannot fit is refused. The accepted run pins what remains for recovery and server-owned
+continuation.
 """
 
+import logging
 from collections.abc import Sequence
-from typing import Any, Literal, cast
+from functools import cache
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
+from zoneinfo import available_timezones
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
-from dlightrag.application.answer.mode import AnswerMode
 from dlightrag.application.answer.resources.images import MAX_QUERY_IMAGES
 from dlightrag.engine.ai.capacity import ModelProfile
+
+logger = logging.getLogger(__name__)
 
 #: The agent efforts a caller may choose, ordered from least to most.
 AnswerEffort = Literal["low", "high", "max"]
@@ -63,6 +69,72 @@ def normalize_answer_effort(value: Any) -> AnswerEffort | None:
         raise ValueError("effort is not a supported level")
     return cast(AnswerEffort, text)
 
+
+@cache
+def _known_zones() -> frozenset[str]:
+    return frozenset(available_timezones())
+
+
+def normalize_answer_timezone(value: Any) -> str | None:
+    """Return one IANA time zone name, None where none is given, or raise for text that names none.
+
+    The zone is where the person asking is: the one fact the Run's clock line needs to state the
+    owner's local time beside UTC. Names are the database's own, case and all (``Asia/Shanghai``),
+    which is what a browser reports (``Intl.DateTimeFormat().resolvedOptions().timeZone``) and what
+    ``zoneinfo`` reads on every platform; an offset, an abbreviation, or a name this server's
+    database does not know is refused, never guessed at. Nothing, an empty text and a blank one are
+    the same: no zone given. This is what a caller writes by hand (REST, MCP), where a name this
+    server does not know is the caller's mistake.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("timezone is not an IANA time zone name")
+    text = value.strip()
+    if not text:
+        return None
+    if text not in _known_zones():
+        raise ValueError("timezone is not an IANA time zone name, such as Asia/Shanghai")
+    return text
+
+
+def normalize_reported_timezone(value: Any) -> str | None:
+    """Return the zone a browser reported, or None where this server's database does not know it.
+
+    A browser states its own zone with every submission, in the names of its own copy of the
+    database: one newer or older than this server's, or the ``Etc/Unknown`` a browser reports when
+    it cannot tell, names a zone this server cannot read. The person cannot correct that and did
+    not write it, so refusing it would refuse every message they send; it is left out, and the Run
+    states UTC alone, as it does for a person whose browser says nothing. Only a name is dropped: a
+    value that is no text is still a malformed request.
+    """
+    if isinstance(value, str) and value.strip() and value.strip() not in _known_zones():
+        logger.info("a browser reported a time zone this server does not know: %.64r", value)
+        return None
+    return normalize_answer_timezone(value)
+
+
+#: A request's time zone, validated where the request is read (REST and MCP). A name this server
+#: does not know is refused; none, empty and blank are the same, and mean UTC alone.
+AnswerTimezone = Annotated[
+    Annotated[str, Field(max_length=64)] | None,
+    BeforeValidator(normalize_answer_timezone),
+    Field(
+        description="IANA time zone name of the person asking, such as Asia/Shanghai. When given, "
+        "the date and time the Run states are the local time there and UTC; omitted, UTC only.",
+    ),
+]
+
+#: The time zone a browser reports with a Web submission or command: as above, except that a name
+#: this server does not know is dropped and not refused (:func:`normalize_reported_timezone`).
+ReportedTimezone = Annotated[
+    Annotated[str, Field(max_length=64)] | None,
+    BeforeValidator(normalize_reported_timezone),
+    Field(
+        description="IANA time zone name of the browser, such as Asia/Shanghai. A name this server "
+        "does not know is left out, and the Run states UTC alone.",
+    ),
+]
 
 MAX_HISTORY_MESSAGES = 100
 MAX_HISTORY_CONTENT_CHARS = 16000
@@ -159,9 +231,21 @@ class AnswerRequestContract(QueryRequestContract):
 
     attachments: list[AnswerAttachmentLink] | None = None
     semantic_highlights: bool = False
-    history: list[ConversationMessage] | None = Field(default=None, max_length=MAX_HISTORY_MESSAGES)
-    mode: AnswerMode | None = None
+    history: list[ConversationMessage] | None = Field(
+        default=None,
+        max_length=MAX_HISTORY_MESSAGES,
+        description="Prior conversation turns supplied by the caller. Stateless: the client owns "
+        "persistence and re-sends the turns it wants each request; DlightRAG keeps what an accepted "
+        "run was given only for that run and its continuations.",
+    )
     effort: AnswerEffort | None = None
+    timezone: AnswerTimezone = None
+    independent: bool = Field(
+        default=False,
+        description="Run with no way to read, copy from or message the owner's other "
+        "conversations, and without the messages other conversations sent this one. Memory is "
+        "not affected. A follow-up or fork of the run stays independent.",
+    )
 
 
 def model_dump_json_safe(value: Any) -> Any:
@@ -182,6 +266,10 @@ __all__ = [
     "offered_answer_efforts",
     "AnswerEffort",
     "normalize_answer_effort",
+    "AnswerTimezone",
+    "ReportedTimezone",
+    "normalize_answer_timezone",
+    "normalize_reported_timezone",
     "ClientContractModel",
     "ConversationMessage",
     "AnswerAttachmentLink",

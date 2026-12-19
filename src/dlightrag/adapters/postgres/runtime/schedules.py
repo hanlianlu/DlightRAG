@@ -29,20 +29,35 @@ from dlightrag.adapters.postgres.core._migrations import (
 from dlightrag.adapters.postgres.core._operations import ConnectionPool, PostgresOperationRunner
 from dlightrag.application.access.principal import UserContext
 from dlightrag.application.schedules.cadence import Cadence, CadenceError
-from dlightrag.application.schedules.errors import ScheduleLimitError
+from dlightrag.application.schedules.errors import (
+    ScheduleLimitError,
+    ScheduleTriggerLimitError,
+)
 from dlightrag.application.schedules.model import (
     STREAK_STATES,
     ChangedBy,
+    CheckLog,
+    CheckResult,
+    ConfirmedIdentity,
     DuePlan,
     Fire,
+    FireOrigin,
+    FirePlan,
     FireState,
+    PlanKind,
     Schedule,
-    ScheduleMode,
     ScheduleState,
     Target,
     failure_streak_reached,
 )
-from dlightrag.application.schedules.store import Claim, DueFire
+from dlightrag.application.schedules.store import (
+    OWNER_IDENTITY_FRESH_FOR,
+    CheckEntry,
+    CheckRecorded,
+    Claim,
+    DueFire,
+    TriggerRate,
+)
 from dlightrag.engine.ai.providers.base import (
     provider_input_tokens,
     provider_output_tokens,
@@ -59,7 +74,6 @@ CREATE TABLE IF NOT EXISTS dlightrag_schedules (
     schedule_id         UUID        NOT NULL,
     name                TEXT        NOT NULL,
     prompt              TEXT        NOT NULL,
-    mode                TEXT        NOT NULL,
     workspaces          TEXT[]      NOT NULL,
     target              TEXT        NOT NULL,
     conversation_id     UUID,
@@ -79,8 +93,25 @@ CREATE TABLE IF NOT EXISTS dlightrag_schedules (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     changed_by          TEXT        NOT NULL DEFAULT 'owner',
+    change_reason       TEXT,
+    check_command       TEXT,
+    check_failures      INTEGER     NOT NULL DEFAULT 0,
+    check_at            TIMESTAMPTZ,
+    check_result        TEXT,
+    check_note          TEXT,
+    check_day           DATE,
+    check_count         INTEGER     NOT NULL DEFAULT 0,
+    check_held          TEXT,
+    check_held_at       TIMESTAMPTZ,
+    check_lease_until   TIMESTAMPTZ,
+    check_seconds       INTEGER     NOT NULL DEFAULT 0,
+    check_capped_day    DATE,
+    check_paused        BOOLEAN     NOT NULL DEFAULT FALSE,
+    external_triggers   TIMESTAMPTZ[] NOT NULL DEFAULT '{}',
+    -- Fixed when the Schedule is made: every Run it starts is accepted independent of its owner's
+    -- other conversations. No statement changes it.
+    independent         BOOLEAN     NOT NULL DEFAULT FALSE,
     PRIMARY KEY (owner_id, schedule_id),
-    CONSTRAINT dlightrag_schedules_mode_check CHECK (mode IN ('research', 'fast')),
     CONSTRAINT dlightrag_schedules_target_check
         CHECK (target IN ('new_conversation', 'same_conversation')),
     CONSTRAINT dlightrag_schedules_state_check
@@ -92,13 +123,30 @@ CREATE TABLE IF NOT EXISTS dlightrag_schedules (
         CHECK (COALESCE(array_length(workspaces, 1), 0) >= 1),
     CONSTRAINT dlightrag_schedules_ceiling_check CHECK (daily_ceiling >= 1),
     CONSTRAINT dlightrag_schedules_goal_check
-        CHECK (goal_max_rounds IS NULL OR (goal_max_rounds >= 1 AND mode = 'research')),
+        CHECK (goal_max_rounds IS NULL OR goal_max_rounds >= 1),
     CONSTRAINT dlightrag_schedules_waiting_check
         CHECK ((state <> 'active' OR next_fire_at IS NOT NULL OR run_at IS NOT NULL)
                AND (state <> 'completed' OR next_fire_at IS NULL)),
     CONSTRAINT dlightrag_schedules_pause_check
         CHECK ((state = 'paused') OR pause_reason IS NULL),
-    CONSTRAINT dlightrag_schedules_changed_by_check CHECK (changed_by IN ('owner', 'agent', 'system'))
+    CONSTRAINT dlightrag_schedules_changed_by_check CHECK (changed_by IN ('owner', 'agent', 'system')),
+    CONSTRAINT dlightrag_schedules_change_reason_check
+        CHECK (change_reason IS NULL OR char_length(change_reason) BETWEEN 1 AND 200),
+    CONSTRAINT dlightrag_schedules_check_command_check
+        CHECK (check_command IS NULL
+               OR (char_length(check_command) BETWEEN 1 AND 2000
+                   AND target = 'same_conversation'
+                   AND cron IS NOT NULL AND goal_max_rounds IS NULL)),
+    CONSTRAINT dlightrag_schedules_check_log_check
+        CHECK (check_failures >= 0 AND check_count >= 0 AND check_seconds >= 0
+               AND (check_result IS NULL
+                    OR check_result IN ('quiet', 'started', 'held', 'failed', 'skipped'))
+               AND (check_note IS NULL OR char_length(check_note) <= 2000)
+               AND (check_held IS NULL OR char_length(check_held) <= 16000)),
+    CONSTRAINT dlightrag_schedules_pause_reason_check
+        CHECK (pause_reason IS NULL OR char_length(pause_reason) <= 500),
+    CONSTRAINT dlightrag_schedules_triggers_check
+        CHECK (cardinality(external_triggers) <= 100)
 )
 """
 
@@ -114,8 +162,13 @@ CREATE TABLE IF NOT EXISTS dlightrag_schedule_fires (
     conversation_id UUID,
     missed_count    INTEGER,
     last_slot       TIMESTAMPTZ,
-    manual          BOOLEAN     NOT NULL DEFAULT FALSE,
+    origin          TEXT        NOT NULL DEFAULT 'clock',
+    input_text      TEXT,
     last_error      TEXT,
+    flag_message    TEXT,
+    plan_kind       TEXT,
+    plan_at         TIMESTAMPTZ,
+    plan_reason     TEXT,
     claimed_at      TIMESTAMPTZ NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -125,11 +178,23 @@ CREATE TABLE IF NOT EXISTS dlightrag_schedule_fires (
         REFERENCES dlightrag_schedules (owner_id, schedule_id) ON DELETE CASCADE,
     CONSTRAINT dlightrag_schedule_fires_state_check
         CHECK (state IN ('pending', 'started', 'succeeded', 'failed', 'cancelled', 'refused',
-                         'skipped_busy', 'skipped_limit', 'missed')),
+                         'skipped_busy', 'skipped_limit', 'skipped_standing', 'missed',
+                         'check_failed')),
+    CONSTRAINT dlightrag_schedule_fires_origin_check
+        CHECK (origin IN ('clock', 'manual', 'external', 'check')),
+    CONSTRAINT dlightrag_schedule_fires_input_check
+        CHECK (input_text IS NULL OR char_length(input_text) BETWEEN 1 AND 16000),
     CONSTRAINT dlightrag_schedule_fires_run_check
         CHECK (state NOT IN ('started', 'succeeded') OR run_id IS NOT NULL),
     CONSTRAINT dlightrag_schedule_fires_missed_check
-        CHECK (missed_count IS NULL OR (state = 'missed' AND missed_count >= 1))
+        CHECK (missed_count IS NULL OR (state = 'missed' AND missed_count >= 1)),
+    CONSTRAINT dlightrag_schedule_fires_flag_check
+        CHECK (flag_message IS NULL OR char_length(flag_message) BETWEEN 1 AND 200),
+    CONSTRAINT dlightrag_schedule_fires_plan_check
+        CHECK ((plan_kind IS NULL) = (plan_reason IS NULL)
+               AND (plan_kind IS NULL
+                    OR plan_kind IN ('next', 'recurrence', 'paused', 'ended', 'check', 'watch'))
+               AND (plan_reason IS NULL OR char_length(plan_reason) BETWEEN 1 AND 200))
 )
 """
 
@@ -177,7 +242,6 @@ SCHEDULES_SCHEMA_TABLES = (
             "schedule_id",
             "name",
             "prompt",
-            "mode",
             "workspaces",
             "target",
             "conversation_id",
@@ -197,10 +261,25 @@ SCHEDULES_SCHEMA_TABLES = (
             "created_at",
             "updated_at",
             "changed_by",
+            "change_reason",
+            "check_command",
+            "check_failures",
+            "check_at",
+            "check_result",
+            "check_note",
+            "check_day",
+            "check_count",
+            "check_held",
+            "check_held_at",
+            "check_lease_until",
+            "check_seconds",
+            "check_capped_day",
+            "check_paused",
+            "external_triggers",
+            "independent",
         ),
         primary_key=("owner_id", "schedule_id"),
         checks=(
-            "dlightrag_schedules_mode_check",
             "dlightrag_schedules_target_check",
             "dlightrag_schedules_state_check",
             "dlightrag_schedules_cadence_check",
@@ -212,6 +291,11 @@ SCHEDULES_SCHEMA_TABLES = (
             "dlightrag_schedules_waiting_check",
             "dlightrag_schedules_pause_check",
             "dlightrag_schedules_changed_by_check",
+            "dlightrag_schedules_change_reason_check",
+            "dlightrag_schedules_check_command_check",
+            "dlightrag_schedules_check_log_check",
+            "dlightrag_schedules_pause_reason_check",
+            "dlightrag_schedules_triggers_check",
         ),
     ),
     TableRequirement(
@@ -227,8 +311,13 @@ SCHEDULES_SCHEMA_TABLES = (
             "conversation_id",
             "missed_count",
             "last_slot",
-            "manual",
+            "origin",
+            "input_text",
             "last_error",
+            "flag_message",
+            "plan_kind",
+            "plan_at",
+            "plan_reason",
             "claimed_at",
             "created_at",
             "updated_at",
@@ -242,8 +331,12 @@ SCHEDULES_SCHEMA_TABLES = (
         ),
         checks=(
             "dlightrag_schedule_fires_state_check",
+            "dlightrag_schedule_fires_origin_check",
+            "dlightrag_schedule_fires_input_check",
             "dlightrag_schedule_fires_run_check",
             "dlightrag_schedule_fires_missed_check",
+            "dlightrag_schedule_fires_flag_check",
+            "dlightrag_schedule_fires_plan_check",
         ),
     ),
     TableRequirement(
@@ -263,26 +356,27 @@ SELECT count(*) FROM dlightrag_schedules WHERE owner_id = $1 AND state = 'active
 
 _INSERT_SCHEDULE = """
 INSERT INTO dlightrag_schedules (
-    owner_id, schedule_id, name, prompt, mode, workspaces, target, conversation_id,
+    owner_id, schedule_id, name, prompt, workspaces, target, conversation_id,
     zone, cron, run_at, daily_ceiling, goal_max_rounds, state, pause_reason, next_fire_at,
     principal_user_id, principal_auth_mode, principal_claims, principal_stamped_at,
-    created_at, updated_at, changed_by
+    created_at, updated_at, changed_by, check_command, independent
 ) VALUES (
-    $1, $2::uuid, $3, $4, $5, $6, $7, $8::uuid,
-    $9, $10, $11, $12, $13, $14, $15, $16,
-    $17, $18, $19::jsonb, $20, $21, $21, $22
+    $1, $2::uuid, $3, $4, $5, $6, $7::uuid,
+    $8, $9, $10, $11, $12, $13, $14, $15,
+    $16, $17, $18::jsonb, $19, $20, $20, $21, $22, $23
 )
 RETURNING *
 """
 
 _SELECT_ONE = "SELECT * FROM dlightrag_schedules WHERE owner_id = $1 AND schedule_id = $2::uuid"
 
-#: Keeping an identity also drops every other owner's record older than a day, which nothing reads
-#: any more (``_SELECT_PRINCIPAL``): the table holds the day's latest turns and no more.
+#: Keeping an identity also drops every other owner's record older than ``OWNER_IDENTITY_FRESH_FOR`` ($5),
+#: which nothing reads any more (``_SELECT_PRINCIPAL``): the table holds the latest turns of the day and no more.
+#: ``updated_at`` is when a human turn last presented the identity, which is when it was confirmed.
 _UPSERT_PRINCIPAL = """
 WITH expired AS (
     DELETE FROM dlightrag_owner_principals
-    WHERE owner_id <> $1 AND updated_at <= NOW() - INTERVAL '1 day'
+    WHERE owner_id <> $1 AND updated_at <= NOW() - $5::interval
 )
 INSERT INTO dlightrag_owner_principals (owner_id, user_id, auth_mode, claims)
 VALUES ($1, $2, $3, $4::jsonb)
@@ -291,11 +385,11 @@ SET user_id = EXCLUDED.user_id, auth_mode = EXCLUDED.auth_mode, claims = EXCLUDE
     updated_at = NOW()
 """
 
-#: A record older than a day is not the identity of a turn someone just sent, so the Agent acts
-#: under none: a person's latest turn is what the Agent's Schedules are made on behalf of.
+#: A record older than ``OWNER_IDENTITY_FRESH_FOR`` ($2) is not the identity of a turn someone just sent, so
+#: the Agent acts under none: a person's latest turn is what the Agent's Schedules are made on behalf of.
 _SELECT_PRINCIPAL = """
-SELECT user_id, auth_mode, claims FROM dlightrag_owner_principals
-WHERE owner_id = $1 AND updated_at > NOW() - INTERVAL '1 day'
+SELECT user_id, auth_mode, claims, updated_at FROM dlightrag_owner_principals
+WHERE owner_id = $1 AND updated_at > NOW() - $2::interval
 """
 
 _LIST = """
@@ -309,27 +403,66 @@ WHERE state = 'paused' AND pause_reason IS NOT NULL ORDER BY owner_id, schedule_
 
 _EDIT = """
 UPDATE dlightrag_schedules
-SET name = $3, prompt = $4, mode = $5, workspaces = $6, daily_ceiling = $7,
-    principal_user_id = $8, principal_auth_mode = $9, principal_claims = $10::jsonb,
-    zone = $11, cron = $12, run_at = $13, goal_max_rounds = $14,
-    next_fire_at = CASE WHEN $15 THEN $16 ELSE next_fire_at END,
-    updated_at = $17, principal_stamped_at = $18, changed_by = $19
+SET name = $3, prompt = $4, workspaces = $5, daily_ceiling = $6,
+    principal_user_id = $7, principal_auth_mode = $8, principal_claims = $9::jsonb,
+    zone = $10, cron = $11, run_at = $12, goal_max_rounds = $13,
+    next_fire_at = CASE WHEN $14 THEN $15 ELSE next_fire_at END,
+    updated_at = $16, principal_stamped_at = $17, changed_by = $18, change_reason = $19,
+    check_command = $20,
+    check_failures = CASE WHEN $21 THEN 0 ELSE check_failures END,
+    check_at = CASE WHEN $21 THEN NULL ELSE check_at END,
+    check_result = CASE WHEN $21 THEN NULL ELSE check_result END,
+    check_note = CASE WHEN $21 THEN NULL ELSE check_note END,
+    check_day = CASE WHEN $21 THEN NULL ELSE check_day END,
+    check_count = CASE WHEN $21 THEN 0 ELSE check_count END,
+    check_held = CASE WHEN $21 THEN NULL ELSE check_held END,
+    check_held_at = CASE WHEN $21 THEN NULL ELSE check_held_at END
 WHERE owner_id = $1 AND schedule_id = $2::uuid AND state <> 'completed'
 RETURNING *
 """
 
 _PAUSE = """
 UPDATE dlightrag_schedules
-SET state = 'paused', pause_reason = $3, updated_at = NOW()
+SET state = 'paused', pause_reason = left($3, 500), change_reason = NULL, updated_at = NOW(),
+    check_paused = FALSE
 WHERE owner_id = $1 AND schedule_id = $2::uuid AND state = 'active'
+RETURNING *
+"""
+
+#: The same, for a Schedule whose checks failed one after another: its Notice says so.
+_PAUSE_BY_CHECKS = """
+UPDATE dlightrag_schedules
+SET state = 'paused', pause_reason = left($3, 500), change_reason = NULL, updated_at = NOW(),
+    check_paused = TRUE
+WHERE owner_id = $1 AND schedule_id = $2::uuid AND state = 'active'
+RETURNING *
+"""
+
+# A Schedule paused by its own Run: the owner's to resume, with no platform reason, which would raise
+# the paused Notice, and the line the Run gave.
+_PAUSE_BY_RUN = """
+UPDATE dlightrag_schedules
+SET state = 'paused', pause_reason = NULL, change_reason = $3, changed_by = 'agent',
+    updated_at = NOW()
+WHERE owner_id = $1 AND schedule_id = $2::uuid AND state = 'active'
+RETURNING *
+"""
+
+_END = """
+UPDATE dlightrag_schedules
+SET state = 'completed', pause_reason = NULL, next_fire_at = NULL, change_reason = $3,
+    changed_by = 'agent', updated_at = NOW()
+WHERE owner_id = $1 AND schedule_id = $2::uuid AND state IN ('active', 'paused')
 RETURNING *
 """
 
 _RESUME = """
 UPDATE dlightrag_schedules
-SET state = 'active', pause_reason = NULL,
+SET state = 'active', pause_reason = NULL, change_reason = NULL,
     principal_user_id = $3, principal_auth_mode = $4, principal_claims = $5::jsonb,
-    principal_stamped_at = NOW(), resumed_at = NOW(), updated_at = NOW(), changed_by = $6
+    principal_stamped_at = COALESCE($7::timestamptz, NOW()), resumed_at = NOW(), updated_at = NOW(),
+    changed_by = $6,
+    check_failures = 0, check_paused = FALSE
 WHERE owner_id = $1 AND schedule_id = $2::uuid AND state = 'paused'
 RETURNING *
 """
@@ -345,17 +478,42 @@ _NOW = "SELECT clock_timestamp()"
 
 _CLAIM_DUE = """
 SELECT * FROM dlightrag_schedules
-WHERE state = 'active' AND next_fire_at <= $1
+WHERE state = 'active' AND next_fire_at <= $1 AND check_command IS NULL
 ORDER BY next_fire_at
 LIMIT $2
 FOR UPDATE SKIP LOCKED
 """
 
+#: The Schedules that carry a check command and are due, as many as the process has room to check at
+#: once, and none that a check still holds.
+_CLAIM_DUE_CHECKS = """
+SELECT * FROM dlightrag_schedules
+WHERE state = 'active' AND next_fire_at <= $1 AND check_command IS NOT NULL
+  AND (check_lease_until IS NULL OR check_lease_until <= $1)
+ORDER BY next_fire_at
+LIMIT $2
+FOR UPDATE SKIP LOCKED
+"""
+
+#: One Schedule's external triggers of the last hour, under the row's lock: what a limit on how often
+#: it may be triggered from outside counts. It is kept on the Schedule and not read off its Fires,
+#: which are trimmed to the number kept and could drop a trigger from the count.
+_LOCK_TRIGGERS = """
+SELECT external_triggers FROM dlightrag_schedules
+WHERE owner_id = $1 AND schedule_id = $2::uuid
+FOR UPDATE
+"""
+
+_KEEP_TRIGGERS = """
+UPDATE dlightrag_schedules SET external_triggers = $3::timestamptz[]
+WHERE owner_id = $1 AND schedule_id = $2::uuid
+"""
+
 _INSERT_FIRE = """
 INSERT INTO dlightrag_schedule_fires (
     owner_id, schedule_id, fire_id, slot, state, reason, missed_count, last_slot,
-    claimed_at, created_at, updated_at, manual
-) VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $9, $9, $10)
+    claimed_at, created_at, updated_at, origin, input_text
+) VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $9, $9, $10, $11)
 ON CONFLICT (schedule_id, slot) DO NOTHING
 RETURNING *
 """
@@ -365,6 +523,58 @@ UPDATE dlightrag_schedules
 SET next_fire_at = $3::timestamptz, updated_at = $4
 WHERE owner_id = $1 AND schedule_id = $2::uuid
 RETURNING *
+"""
+
+#: The same, for a Schedule claimed for a check: it also holds the Schedule for the check's lease, so
+#: no other look takes the next slot while this check is still running.
+_ADVANCE_FOR_CHECK = """
+UPDATE dlightrag_schedules
+SET next_fire_at = $3::timestamptz, updated_at = $4, check_lease_until = $5
+WHERE owner_id = $1 AND schedule_id = $2::uuid
+RETURNING *
+"""
+
+#: What a check did, kept with its Schedule, and the lease it held let go. The Schedule keeps the
+#: record of the command that ran: one the owner replaced meanwhile finds no row, and its result is
+#: dropped with it.
+_RECORD_CHECK = """
+UPDATE dlightrag_schedules
+SET check_at = $4,
+    check_result = $5,
+    check_note = $6,
+    check_failures = CASE WHEN $5 = 'failed' THEN check_failures + 1
+                          WHEN $5 = 'skipped' THEN check_failures ELSE 0 END,
+    check_day = CASE WHEN $7 THEN $8::date ELSE check_day END,
+    check_count = CASE WHEN NOT $7 THEN check_count
+                       WHEN check_day = $8::date THEN check_count + 1 ELSE 1 END,
+    check_seconds = CASE WHEN NOT $7 THEN check_seconds
+                         WHEN check_day = $8::date THEN check_seconds + $10 ELSE $10 END,
+    -- What waits for a Run is changed by the checks that hold more of it or hand it on, and by no
+    -- other: one that was skipped, failed or void leaves it for the next that may start a Run.
+    check_held = CASE WHEN $5 = 'held' THEN $9::text WHEN $5 = 'started' THEN NULL
+                      ELSE check_held END,
+    check_held_at = CASE WHEN $5 = 'held' THEN COALESCE(check_held_at, $4)
+                         WHEN $5 = 'started' THEN NULL ELSE check_held_at END,
+    check_capped_day = CASE WHEN $11 THEN $8::date ELSE check_capped_day END,
+    check_lease_until = NULL
+WHERE owner_id = $1 AND schedule_id = $2::uuid AND check_command = $3
+RETURNING *
+"""
+
+#: The lease a claim took, taken again by the check that was handed it, so that a claim another
+#: process took in the meantime (the lease ran out) is not worked on twice.
+_RENEW_LEASE = """
+UPDATE dlightrag_schedules SET check_lease_until = $4
+WHERE owner_id = $1 AND schedule_id = $2::uuid AND check_command IS NOT NULL
+  AND check_lease_until = $3
+"""
+
+_HOLD_EVENT = """
+UPDATE dlightrag_schedules
+SET check_held = CASE WHEN check_held IS NULL THEN $3
+                      ELSE left(check_held || E'\n\n' || $3, 16000) END,
+    check_held_at = COALESCE(check_held_at, $4), check_result = 'held'
+WHERE owner_id = $1 AND schedule_id = $2::uuid AND check_command IS NOT NULL
 """
 
 #: The newest ``$3`` Fires stay. Older ones are the history this Schedule no longer keeps.
@@ -471,6 +681,20 @@ _FIRE_FOR_RUN = """
 SELECT * FROM dlightrag_schedule_fires WHERE owner_id = $1 AND run_id = $2::uuid
 """
 
+_RECORD_PLAN = """
+UPDATE dlightrag_schedule_fires SET plan_kind = $3, plan_at = $4, plan_reason = $5
+WHERE owner_id = $1 AND fire_id = $2::uuid
+"""
+
+_RECORD_FLAG = """
+UPDATE dlightrag_schedule_fires SET flag_message = $3
+WHERE owner_id = $1 AND fire_id = $2::uuid
+"""
+
+_GET_FIRE = """
+SELECT * FROM dlightrag_schedule_fires WHERE owner_id = $1 AND fire_id = $2::uuid
+"""
+
 _PREVIOUS_FIRE = """
 SELECT * FROM dlightrag_schedule_fires
 WHERE owner_id = $1 AND schedule_id = $2::uuid AND run_id IS NOT NULL AND slot < $3
@@ -487,7 +711,7 @@ LIMIT $2
 
 _LIST_FIRES = """
 SELECT fire.* FROM dlightrag_schedule_fires AS fire
-WHERE fire.owner_id = $1 AND fire.schedule_id = $2::uuid
+WHERE fire.owner_id = $1 AND fire.schedule_id = $2::uuid AND ($4::timestamptz IS NULL OR fire.slot < $4)
 ORDER BY fire.slot DESC
 LIMIT $3
 """
@@ -571,7 +795,6 @@ def _schedule_from_row(row: Any) -> Schedule:
         owner_id=str(row["owner_id"]),
         name=str(row["name"]),
         prompt=str(row["prompt"]),
-        mode=_mode(str(row["mode"])),
         workspaces=tuple(str(item) for item in row["workspaces"]),
         target=Target(str(row["target"])),
         conversation_id=None if row["conversation_id"] is None else str(row["conversation_id"]),
@@ -587,15 +810,44 @@ def _schedule_from_row(row: Any) -> Schedule:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         changed_by=_changed_by(str(row["changed_by"])),
+        change_reason=None if row["change_reason"] is None else str(row["change_reason"]),
+        check=None if row["check_command"] is None else str(row["check_command"]),
+        log=CheckLog(
+            failures=int(row["check_failures"]),
+            last_at=row["check_at"],
+            last_result=None if row["check_result"] is None else CheckResult(row["check_result"]),
+            last_note=None if row["check_note"] is None else str(row["check_note"]),
+            day=row["check_day"],
+            count=int(row["check_count"]),
+            seconds=int(row["check_seconds"]),
+            held=None if row["check_held"] is None else str(row["check_held"]),
+            held_at=row["check_held_at"],
+            capped_day=row["check_capped_day"],
+            paused=bool(row["check_paused"]),
+            lease_until=row["check_lease_until"],
+        ),
+        independent=bool(row["independent"]),
+    )
+
+
+def _plan_kind(value: str) -> PlanKind:
+    return (
+        "recurrence"
+        if value == "recurrence"
+        else "paused"
+        if value == "paused"
+        else "ended"
+        if value == "ended"
+        else "check"
+        if value == "check"
+        else "watch"
+        if value == "watch"
+        else "next"
     )
 
 
 def _changed_by(value: str) -> ChangedBy:
     return "agent" if value == "agent" else "system" if value == "system" else "owner"
-
-
-def _mode(value: str) -> ScheduleMode:
-    return "fast" if value == "fast" else "research"
 
 
 def _fire_from_row(row: Any) -> Fire:
@@ -612,8 +864,19 @@ def _fire_from_row(row: Any) -> Fire:
         last_slot=row["last_slot"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
-        manual=bool(row["manual"]),
+        origin=FireOrigin(str(row["origin"])),
+        input_text=None if row["input_text"] is None else str(row["input_text"]),
         last_error=None if row["last_error"] is None else str(row["last_error"]),
+        flag_message=None if row["flag_message"] is None else str(row["flag_message"]),
+        plan=(
+            None
+            if row["plan_kind"] is None
+            else FirePlan(
+                kind=_plan_kind(str(row["plan_kind"])),
+                at=row["plan_at"],
+                reason=str(row["plan_reason"]),
+            )
+        ),
     )
 
 
@@ -645,7 +908,6 @@ class PGScheduleStore(PostgresOperationRunner):
                     schedule.schedule_id,
                     schedule.name,
                     schedule.prompt,
-                    schedule.mode,
                     list(schedule.workspaces),
                     str(schedule.target),
                     schedule.conversation_id,
@@ -663,6 +925,8 @@ class PGScheduleStore(PostgresOperationRunner):
                     schedule.principal_stamped_at,
                     schedule.created_at,
                     schedule.changed_by,
+                    schedule.check,
+                    schedule.independent,
                 )
                 return _schedule_from_row(row)
 
@@ -676,14 +940,19 @@ class PGScheduleStore(PostgresOperationRunner):
                 principal.user_id,
                 principal.auth_mode,
                 _claims_json(principal),
+                OWNER_IDENTITY_FRESH_FOR,
             )
 
         await self._run(operation)
 
-    async def principal_of(self, owner_id: str) -> UserContext | None:
-        async def operation(conn: Any) -> UserContext | None:
-            row = await conn.fetchrow(_SELECT_PRINCIPAL, owner_id)
-            return None if row is None else _principal_from_row(row, "claims")
+    async def principal_of(self, owner_id: str) -> ConfirmedIdentity | None:
+        async def operation(conn: Any) -> ConfirmedIdentity | None:
+            row = await conn.fetchrow(_SELECT_PRINCIPAL, owner_id, OWNER_IDENTITY_FRESH_FOR)
+            if row is None:
+                return None
+            return ConfirmedIdentity(
+                user=_principal_from_row(row, "claims"), confirmed_at=row["updated_at"]
+            )
 
         return await self._run(operation)
 
@@ -708,13 +977,15 @@ class PGScheduleStore(PostgresOperationRunner):
 
     async def edit(self, schedule: Schedule, *, reschedule: bool) -> Schedule | None:
         async def operation(conn: Any) -> Schedule | None:
+            # The record of the checks is the command's: a different command starts it again.
+            current = await conn.fetchrow(_SELECT_ONE, schedule.owner_id, schedule.schedule_id)
+            changes_check = current is not None and current["check_command"] != schedule.check
             row = await conn.fetchrow(
                 _EDIT,
                 schedule.owner_id,
                 schedule.schedule_id,
                 schedule.name,
                 schedule.prompt,
-                schedule.mode,
                 list(schedule.workspaces),
                 schedule.max_tokens_per_day,
                 schedule.principal.user_id,
@@ -729,16 +1000,29 @@ class PGScheduleStore(PostgresOperationRunner):
                 schedule.updated_at,
                 schedule.principal_stamped_at,
                 schedule.changed_by,
+                schedule.change_reason,
+                schedule.check,
+                changes_check,
             )
             return None if row is None else _schedule_from_row(row)
 
         return await self._run_once(operation)
 
     async def pause(
-        self, owner_id: str, schedule_id: str, *, reason: str | None
+        self, owner_id: str, schedule_id: str, *, reason: str | None, note: str | None = None
     ) -> Schedule | None:
         async def operation(conn: Any) -> Schedule | None:
-            row = await conn.fetchrow(_PAUSE, owner_id, schedule_id, reason)
+            if note is None:
+                row = await conn.fetchrow(_PAUSE, owner_id, schedule_id, reason)
+            else:
+                row = await conn.fetchrow(_PAUSE_BY_RUN, owner_id, schedule_id, note)
+            return None if row is None else _schedule_from_row(row)
+
+        return await self._run_once(operation)
+
+    async def end(self, owner_id: str, schedule_id: str, *, note: str) -> Schedule | None:
+        async def operation(conn: Any) -> Schedule | None:
+            row = await conn.fetchrow(_END, owner_id, schedule_id, note)
             return None if row is None else _schedule_from_row(row)
 
         return await self._run_once(operation)
@@ -751,6 +1035,7 @@ class PGScheduleStore(PostgresOperationRunner):
         principal: UserContext,
         max_active: int,
         changed_by: ChangedBy = "owner",
+        confirmed_at: datetime | None = None,
     ) -> Schedule | None:
         async def operation(conn: Any) -> Schedule | None:
             async with conn.transaction():
@@ -765,6 +1050,7 @@ class PGScheduleStore(PostgresOperationRunner):
                     principal.auth_mode,
                     _claims_json(principal),
                     changed_by,
+                    confirmed_at,
                 )
                 return None if row is None else _schedule_from_row(row)
 
@@ -781,13 +1067,23 @@ class PGScheduleStore(PostgresOperationRunner):
         now: datetime,
         *,
         limit: int,
+        check_slots: int,
         fires_kept: int,
+        check_lease: timedelta,
         plan: Callable[[Schedule], DuePlan],
     ) -> Claim:
         async def operation(conn: Any) -> Claim:
             due: list[DueFire] = []
+            checks: list[Schedule] = []
             async with conn.transaction():
-                rows = await conn.fetch(_CLAIM_DUE, now, limit)
+                rows = [
+                    *await conn.fetch(_CLAIM_DUE, now, limit),
+                    *(
+                        await conn.fetch(_CLAIM_DUE_CHECKS, now, check_slots)
+                        if check_slots > 0
+                        else ()
+                    ),
+                ]
                 for row in rows:
                     try:
                         schedule = _schedule_from_row(row)
@@ -826,17 +1122,28 @@ class PGScheduleStore(PostgresOperationRunner):
                             draft.missed_count,
                             draft.last_slot,
                             now,
-                            False,
+                            str(FireOrigin.CLOCK),
+                            None,
                         )
                         if fire_row is not None and draft.state is FireState.PENDING:
                             pending.append(_fire_from_row(fire_row))
-                    advanced = await conn.fetchrow(
-                        _ADVANCE,
-                        schedule.owner_id,
-                        schedule.schedule_id,
-                        decision.next_fire_at,
-                        now,
-                    )
+                    if schedule.check is None:
+                        advanced = await conn.fetchrow(
+                            _ADVANCE,
+                            schedule.owner_id,
+                            schedule.schedule_id,
+                            decision.next_fire_at,
+                            now,
+                        )
+                    else:
+                        advanced = await conn.fetchrow(
+                            _ADVANCE_FOR_CHECK,
+                            schedule.owner_id,
+                            schedule.schedule_id,
+                            decision.next_fire_at,
+                            now,
+                            now + check_lease,
+                        )
                     await conn.execute(_TRIM_FIRES, schedule.schedule_id, fires_kept)
                     if decision.next_fire_at is None and not pending:
                         # A single time that started nothing waits for its owner to name another.
@@ -848,7 +1155,9 @@ class PGScheduleStore(PostgresOperationRunner):
                         )
                     moved = _schedule_from_row(advanced)
                     due.extend(DueFire(moved, fire) for fire in pending)
-            return Claim(len(rows), tuple(due))
+                    if schedule.check is not None:
+                        checks.append(moved)
+            return Claim(len(rows), tuple(due), tuple(checks))
 
         return await self._run_once(operation)
 
@@ -883,11 +1192,36 @@ class PGScheduleStore(PostgresOperationRunner):
 
         return await self._run_once(operation)
 
-    async def insert_manual_fire(
-        self, schedule: Schedule, slot: datetime, *, fires_kept: int
+    async def insert_fire(
+        self,
+        schedule: Schedule,
+        slot: datetime,
+        *,
+        origin: FireOrigin,
+        input_text: str | None,
+        fires_kept: int,
+        rate: TriggerRate | None = None,
     ) -> DueFire | None:
         async def operation(conn: Any) -> DueFire | None:
             async with conn.transaction():
+                if rate is not None:
+                    # The Schedule's row is locked for the count and the write, so two calls cannot
+                    # both take the last place, and the count does not depend on how many Fires are kept.
+                    locked = await conn.fetchrow(
+                        _LOCK_TRIGGERS, schedule.owner_id, schedule.schedule_id
+                    )
+                    if locked is None:
+                        return None
+                    recent = sorted(
+                        instant
+                        for instant in locked["external_triggers"]
+                        if instant > slot - rate.window
+                    )
+                    if len(recent) >= rate.limit:
+                        raise ScheduleTriggerLimitError(rate.limit, recent[0] + rate.window - slot)
+                    await conn.execute(
+                        _KEEP_TRIGGERS, schedule.owner_id, schedule.schedule_id, [*recent, slot]
+                    )
                 row = await conn.fetchrow(
                     _INSERT_FIRE,
                     schedule.owner_id,
@@ -899,7 +1233,8 @@ class PGScheduleStore(PostgresOperationRunner):
                     None,
                     None,
                     slot,
-                    True,
+                    str(origin),
+                    input_text,
                 )
                 if row is None:
                     return None
@@ -907,6 +1242,109 @@ class PGScheduleStore(PostgresOperationRunner):
                 return DueFire(schedule, _fire_from_row(row))
 
         return await self._run_once(operation)
+
+    async def record_check(
+        self,
+        owner_id: str,
+        schedule_id: str,
+        entry: CheckEntry,
+        *,
+        fires_kept: int,
+        failure_streak: int,
+    ) -> CheckRecorded | None:
+        async def operation(conn: Any) -> CheckRecorded | None:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    _RECORD_CHECK,
+                    owner_id,
+                    schedule_id,
+                    entry.command,
+                    entry.at,
+                    str(entry.result),
+                    entry.note,
+                    entry.counted,
+                    entry.day,
+                    entry.held,
+                    entry.seconds,
+                    entry.capped,
+                )
+                if row is None:
+                    return None
+                schedule = _schedule_from_row(row)
+                fire: Fire | None = None
+                if entry.event is not None:
+                    fire = await self._write_check_fire(
+                        conn, schedule, entry, state=FireState.PENDING, text=entry.event
+                    )
+                paused = False
+                if entry.result is CheckResult.FAILED:
+                    fire = await self._write_check_fire(
+                        conn, schedule, entry, state=FireState.CHECK_FAILED, text=None
+                    )
+                    if (
+                        schedule.state is ScheduleState.ACTIVE
+                        and schedule.log.failures >= failure_streak
+                    ):
+                        paused_row = await conn.fetchrow(
+                            _PAUSE_BY_CHECKS,
+                            owner_id,
+                            schedule_id,
+                            f"its check command failed {schedule.log.failures} times in a row; "
+                            f"the latest: {entry.note}",
+                        )
+                        if paused_row is not None:
+                            schedule, paused = _schedule_from_row(paused_row), True
+                if fire is not None:
+                    await conn.execute(_TRIM_FIRES, schedule_id, fires_kept)
+                return CheckRecorded(schedule, fire, paused)
+
+        return await self._run_once(operation)
+
+    async def _write_check_fire(
+        self,
+        conn: Any,
+        schedule: Schedule,
+        entry: CheckEntry,
+        *,
+        state: FireState,
+        text: str | None,
+    ) -> Fire | None:
+        """Write a check's Fire at its instant, a microsecond later if that slot is taken."""
+        for step in range(5):
+            slot = entry.at + timedelta(microseconds=step)
+            row = await conn.fetchrow(
+                _INSERT_FIRE,
+                schedule.owner_id,
+                schedule.schedule_id,
+                str(uuid.uuid4()),
+                slot,
+                str(state),
+                entry.note if state is FireState.CHECK_FAILED else None,
+                None,
+                None,
+                entry.at,
+                str(FireOrigin.CHECK),
+                text,
+            )
+            if row is not None:
+                return _fire_from_row(row)
+        return None
+
+    async def renew_check_lease(
+        self, owner_id: str, schedule_id: str, held: datetime, until: datetime
+    ) -> bool:
+        async def operation(conn: Any) -> bool:
+            return (
+                await conn.execute(_RENEW_LEASE, owner_id, schedule_id, held, until)
+            ) == "UPDATE 1"
+
+        return await self._run_once(operation)
+
+    async def hold_event(self, owner_id: str, schedule_id: str, text: str, *, at: datetime) -> None:
+        async def operation(conn: Any) -> None:
+            await conn.execute(_HOLD_EVENT, owner_id, schedule_id, text, at)
+
+        await self._run_once(operation)
 
     async def has_open_fire(self, owner_id: str, schedule_id: str) -> bool:
         async def operation(conn: Any) -> bool:
@@ -1039,6 +1477,25 @@ class PGScheduleStore(PostgresOperationRunner):
 
         return await self._run(operation)
 
+    async def get_fire(self, owner_id: str, fire_id: str) -> Fire | None:
+        async def operation(conn: Any) -> Fire | None:
+            row = await conn.fetchrow(_GET_FIRE, owner_id, fire_id)
+            return None if row is None else _fire_from_row(row)
+
+        return await self._run(operation)
+
+    async def record_flag(self, owner_id: str, fire_id: str, message: str) -> None:
+        async def operation(conn: Any) -> None:
+            await conn.execute(_RECORD_FLAG, owner_id, fire_id, message)
+
+        await self._run(operation)
+
+    async def record_plan(self, owner_id: str, fire_id: str, plan: FirePlan) -> None:
+        async def operation(conn: Any) -> None:
+            await conn.execute(_RECORD_PLAN, owner_id, fire_id, plan.kind, plan.at, plan.reason)
+
+        await self._run(operation)
+
     async def previous_fire(self, owner_id: str, schedule_id: str, before: datetime) -> Fire | None:
         async def operation(conn: Any) -> Fire | None:
             row = await conn.fetchrow(_PREVIOUS_FIRE, owner_id, schedule_id, before)
@@ -1054,12 +1511,12 @@ class PGScheduleStore(PostgresOperationRunner):
         return await self._run(operation)
 
     async def list_fires(
-        self, owner_id: str, schedule_id: str, *, limit: int
+        self, owner_id: str, schedule_id: str, *, limit: int, before: datetime | None = None
     ) -> tuple[Fire, ...] | None:
         async def operation(conn: Any) -> tuple[Fire, ...] | None:
             if await conn.fetchrow(_SELECT_ONE, owner_id, schedule_id) is None:
                 return None
-            rows = await conn.fetch(_LIST_FIRES, owner_id, schedule_id, limit)
+            rows = await conn.fetch(_LIST_FIRES, owner_id, schedule_id, limit, before)
             return tuple(_fire_from_row(row) for row in rows)
 
         return await self._run(operation)
@@ -1082,6 +1539,40 @@ class PGScheduleStore(PostgresOperationRunner):
         return await self._run(operation)
 
 
+#: The Run working in a Session, if one is, and the files a lane has committed: what a check reads of a
+#: conversation before it runs a command in its workspace, and again before it keeps anything.
+_SESSION_ACTIVE_RUN = """
+SELECT active_run_id::text FROM dlightrag_session_work_heads
+WHERE owner_id = $1 AND session_id = $2::uuid
+"""
+
+_LANE_HEAD = """
+SELECT head_run_id::text, manifest_digest FROM dlightrag_session_workspace_heads
+WHERE owner_id = $1 AND session_id = $2::uuid AND lane_id = $3
+"""
+
+
+class PGSessionWork(PostgresOperationRunner):
+    """What a Schedule's check reads of a Session: the Run working in it and a lane's head."""
+
+    def __init__(self, *, pool: ConnectionPool | None = None) -> None:
+        super().__init__(pool=pool)
+
+    async def active_run(self, owner_id: str, session_id: str) -> str | None:
+        async def operation(conn: Any) -> str | None:
+            value = await conn.fetchval(_SESSION_ACTIVE_RUN, owner_id, session_id)
+            return None if value is None else str(value)
+
+        return await self._run(operation)
+
+    async def head(self, owner_id: str, session_id: str, lane_id: str) -> tuple[str, str] | None:
+        async def operation(conn: Any) -> tuple[str, str] | None:
+            row = await conn.fetchrow(_LANE_HEAD, owner_id, session_id, lane_id)
+            return None if row is None else (str(row["head_run_id"]), str(row["manifest_digest"]))
+
+        return await self._run(operation)
+
+
 def _ended_badly(fire: Fire) -> bool:
     """Whether this ending counts against the Schedule: a failure, a refusal, or an error that ran out the time."""
     return fire.state in (FireState.FAILED, FireState.REFUSED) or (
@@ -1094,4 +1585,5 @@ __all__ = [
     "SCHEDULES_SCHEMA_TABLES",
     "SCHEDULE_INDEXES",
     "PGScheduleStore",
+    "PGSessionWork",
 ]

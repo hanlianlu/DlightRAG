@@ -18,17 +18,27 @@ const win = window;
 // The build sets `lang` from the fragment's own text, so the controls speak the report's language.
 const isChinese = () => (root.getAttribute('lang') || '').toLowerCase().startsWith('zh');
 const STRINGS = {
-  zh: {all: '全部', reset: '重置', filters: '筛选', empty: '没有符合当前筛选的数据', insight: '洞察', caution: '注意', risk: '风险', note: '说明'},
-  en: {all: 'All', reset: 'Reset', filters: 'Filters', empty: 'No data matches the current filters', insight: 'Insight', caution: 'Caution', risk: 'Risk', note: 'Note'},
+  zh: {all: '全部', reset: '重置', filters: '筛选', empty: '没有符合当前筛选的数据', insight: '洞察', caution: '注意', risk: '风险', note: '说明', onPage: '本页小节', source: '出处', address: '地址', published: '发布', retrieved: '取得', passage: '原文片段', close: '关闭'},
+  en: {all: 'All', reset: 'Reset', filters: 'Filters', empty: 'No data matches the current filters', insight: 'Insight', caution: 'Caution', risk: 'Risk', note: 'Note', onPage: 'On this page', source: 'Source', address: 'Address', published: 'Published', retrieved: 'Retrieved', passage: 'Passage', close: 'Close'},
 };
 let text = STRINGS.en;
 
 // ---- state ------------------------------------------------------------------------------------
 
+// The section index is a rail down the side of a page where the screen leaves the column as wide as it is without one
+// (the column, the rail, the gap and the gutters, in rem), and a strip under the tabs where it does not.
+const RAIL_QUERY = '(min-width: 83rem)';
+// A page holds an index from this many second-level headings; two are not worth a list.
+const INDEX_MIN = 3;
+// A table is a wide table, and a row of it a card on a phone, from this many columns.
+const WIDE_COLUMNS = 3;
+// Below this width a source opens as a sheet along the bottom of the screen, not beside its figure.
+const NARROW_QUERY = '(max-width: 719px)';
+
 const state = {}; // slicer id -> value
 const slicers = new Map(); // id -> {def, el, sync()}
 const charts = new Map(); // id -> record
-const pages = []; // {id, title, el, tab}
+const pages = []; // {id, title, el, tab, index}
 const waiting = [];
 let hydrated = false;
 let themes = null;
@@ -37,6 +47,8 @@ let mode = 'light';
 const colorQuery = win.matchMedia ? win.matchMedia('(prefers-color-scheme: dark)') : null;
 const motionQuery = win.matchMedia ? win.matchMedia('(prefers-reduced-motion: reduce)') : null;
 const printQuery = win.matchMedia ? win.matchMedia('print') : null;
+const railQuery = win.matchMedia ? win.matchMedia(RAIL_QUERY) : null;
+const narrowQuery = win.matchMedia ? win.matchMedia(NARROW_QUERY) : null;
 
 const systemMode = () => (colorQuery && colorQuery.matches ? 'dark' : 'light');
 
@@ -528,6 +540,7 @@ function showPage(id, options = {}) {
   updateRelevance();
   for (const record of charts.values()) if (page.el.contains(record.figure)) scheduleRender(record);
   if (options.scroll && page.el.getBoundingClientRect().top < 0) page.el.scrollIntoView({block: 'start'});
+  trackIndex();
 }
 
 function setupPages() {
@@ -557,6 +570,7 @@ function setupPages() {
     showPage(pages[target].id, {focus: true});
   });
   sections[0].before(list);
+  for (const page of pages) buildIndex(page);
   const wanted = (win.location.hash || '').slice(1);
   showPage(pages.some((p) => p.id === wanted) ? wanted : pages[0].id, {hash: false});
   win.addEventListener('hashchange', () => {
@@ -574,27 +588,382 @@ function updateRelevance() {
   for (const bar of doc.querySelectorAll('.slicer-bar')) bar.hidden = [...bar.children].every((n) => n.hidden);
 }
 
-/** Sticky bars stack: each sits under the ones before it. */
-function stackStickyBars() {
-  const bars = [...doc.querySelectorAll('.slicer-bar, .tabs')];
-  const place = () => {
-    let offset = 0;
-    bars.forEach((bar, index) => {
-      bar.style.top = `${offset}px`;
-      bar.style.zIndex = String(30 - index);
-      offset += bar.offsetHeight;
-    });
-  };
-  place();
-  if (win.ResizeObserver) {
-    const observer = new win.ResizeObserver(place);
-    for (const bar of bars) observer.observe(bar);
-  } else {
-    win.addEventListener('resize', place);
+// ---- the section index ------------------------------------------------------------------------
+
+const reducedMotion = () => !!(motionQuery && motionQuery.matches);
+
+/** The index of the page in view: the heading under the sticky bars, or the last heading when the page ends. */
+function currentEntry(page) {
+  const {entries} = page.index;
+  const line = stackHeight + 24;
+  const atEnd = win.innerHeight + win.scrollY >= root.scrollHeight - 2;
+  if (atEnd) return entries[entries.length - 1];
+  let current = entries[0];
+  for (const entry of entries) {
+    if (entry.heading.getBoundingClientRect().top <= line) current = entry;
+    else break;
+  }
+  return current;
+}
+
+function markCurrent(page, entry) {
+  const {index} = page;
+  if (index.current === entry) return;
+  index.current = entry;
+  for (const item of index.entries) {
+    if (item === entry) item.link.setAttribute('aria-current', 'location');
+    else item.link.removeAttribute('aria-current');
+  }
+  // A strip scrolls to keep the heading in view in sight; a rail shows every one.
+  const list = index.list;
+  if (index.nav.getAttribute('data-form') === 'strip' && list.scrollWidth > list.clientWidth) {
+    const link = entry.link;
+    list.scrollTo({left: link.offsetLeft - (list.clientWidth - link.offsetWidth) / 2, behavior: reducedMotion() ? 'auto' : 'smooth'});
   }
 }
 
+let indexFrame = 0;
+/** Mark the heading in view in the index of the page that shows; at most once a frame. */
+function trackIndex() {
+  if (indexFrame) return;
+  indexFrame = win.requestAnimationFrame(() => {
+    indexFrame = 0;
+    for (const page of pages) if (page.index && !page.el.hidden) markCurrent(page, currentEntry(page));
+  });
+}
+
+/** The index of a page that asks for one (`[data-index]` on it or on what holds it): a link to each of its sections. */
+function buildIndex(page) {
+  if (!page.el.closest('[data-index]')) return;
+  const headings = [...page.el.querySelectorAll('h2')].filter((h) => !h.closest('details') && h.textContent.trim());
+  if (headings.length < INDEX_MIN) return;
+  const body = el('div', {class: 'page-body'});
+  body.append(...page.el.childNodes);
+  const list = el('ol');
+  const entries = headings.map((heading, at) => {
+    if (!heading.id) heading.id = `section-${page.id}-${at + 1}`;
+    const title = heading.textContent.trim();
+    const link = el('a', {href: `#${heading.id}`, 'data-label': title, text: title});
+    link.addEventListener('click', (event) => {
+      event.preventDefault();
+      heading.setAttribute('tabindex', '-1');
+      heading.scrollIntoView({block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth'});
+      heading.focus({preventScroll: true});
+      markCurrent(page, entries[at]);
+    });
+    list.append(el('li', {}, [link]));
+    return {heading, link};
+  });
+  const nav = el('nav', {class: 'page-index', 'aria-label': text.onPage}, [list]);
+  page.el.append(nav, body);
+  page.el.classList.add('has-index');
+  watchOverflow(list);
+  page.index = {nav, list, entries, current: null};
+}
+
+/** The index is a rail on a wide screen and a strip under the tabs on a narrower one; the report says which. */
+function setIndexForm() {
+  const rail = !!(railQuery && railQuery.matches);
+  const report = doc.querySelector('.report');
+  const indexed = pages.some((page) => page.index);
+  if (report) {
+    if (indexed) report.setAttribute('data-indexed', rail ? 'rail' : 'strip');
+    else report.removeAttribute('data-indexed');
+  }
+  for (const page of pages) if (page.index) page.index.nav.setAttribute('data-form', rail ? 'rail' : 'strip');
+}
+
+// ---- sticky bars ------------------------------------------------------------------------------
+
+let stackHeight = 0;
+
+/** Sticky bars stack: each sits under the ones before it, and `--stack` is how tall they are together. */
+function placeBars() {
+  let offset = 0;
+  const bars = [...doc.querySelectorAll('.slicer-bar, .tabs, .page-index[data-form="strip"]')];
+  bars.forEach((bar, index) => {
+    bar.style.setProperty('--bar-top', `${offset}px`);
+    bar.style.zIndex = String(30 - index);
+    offset += bar.offsetHeight;
+  });
+  stackHeight = offset;
+  root.style.setProperty('--stack', `${offset}px`);
+  trackIndex();
+}
+
+function stackStickyBars() {
+  if (win.ResizeObserver) {
+    // A bar that shows or hides (a page's strip, a slicer bar a page does not need) changes the size of what it holds.
+    const observer = new win.ResizeObserver(placeBars);
+    for (const bar of doc.querySelectorAll('.slicer-bar, .tabs, .page-index')) observer.observe(bar);
+  } else {
+    win.addEventListener('resize', placeBars);
+  }
+  placeBars();
+  win.addEventListener('scroll', trackIndex, {passive: true});
+  if (railQuery && railQuery.addEventListener) {
+    railQuery.addEventListener('change', () => {
+      setIndexForm();
+      placeBars();
+    });
+  }
+}
+
+// ---- sources ----------------------------------------------------------------------------------
+
+/**
+ * A figure that carries its source opens it. The fragment marks the figure `<span class="src" data-src="s1">` and holds
+ * the entries in one JSON block, a script of type application/json whose id is `sources`: `{s1: {text, documents: [{url,
+ * published, retrieved}], quote}}`. The runtime makes the figure a button and opens the entry in one popover: the
+ * source's words, each document's address and days, and the passage. Every word of an entry is set as text, never
+ * as markup. An address is text, since the sandbox a report runs in follows no link; where the report runs on its own
+ * (not framed) an http(s) address is also a link that opens in a new page and tells it nothing of this one.
+ */
+let sourceEntries = {};
+let popover = null;
+let popoverOwner = null;
+let popoverClosed = null; // {owner, at}: the figure the popover closed on, and when
+
+const isEntry = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const framed = () => {
+  try {
+    return win.parent !== win;
+  } catch (error) {
+    return true;
+  }
+};
+
+/** An address as the reader gets it: a link where one can be followed, the text of it everywhere. */
+function addressNode(url) {
+  let target = null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') target = parsed.href;
+  } catch (error) {
+    target = null;
+  }
+  if (target === null || framed()) return el('code', {class: 'source-url', text: url});
+  return el('a', {class: 'source-url', href: target, target: '_blank', rel: 'noopener noreferrer', text: url});
+}
+
+function sourceBody(entry) {
+  const nodes = [];
+  if (typeof entry.text === 'string' && entry.text) nodes.push(el('p', {class: 'source-text', text: entry.text}));
+  for (const document of Array.isArray(entry.documents) ? entry.documents : []) {
+    if (!isEntry(document) || typeof document.url !== 'string') continue;
+    const days = [
+      document.published ? `${text.published} ${document.published}` : '',
+      document.retrieved ? `${text.retrieved} ${document.retrieved}` : '',
+    ].filter(Boolean);
+    nodes.push(
+      el('p', {class: 'source-document'}, [
+        el('span', {class: 'source-label', text: text.address}),
+        addressNode(document.url),
+        ...(days.length ? [el('span', {class: 'source-days', text: days.join(' · ')})] : []),
+      ]),
+    );
+  }
+  if (typeof entry.quote === 'string' && entry.quote) {
+    nodes.push(
+      el('p', {class: 'source-label', text: text.passage}),
+      el('blockquote', {class: 'source-quote', text: entry.quote}),
+    );
+  }
+  return nodes;
+}
+
+function placePopover(owner) {
+  const sheet = !!(narrowQuery && narrowQuery.matches);
+  popover.setAttribute('data-sheet', sheet ? 'true' : 'false');
+  popover.style.top = '';
+  popover.style.left = '';
+  if (sheet) return;
+  const box = owner.getBoundingClientRect();
+  const room = {width: root.clientWidth, height: root.clientHeight};
+  const width = popover.offsetWidth;
+  const height = popover.offsetHeight;
+  const below = box.bottom + 6;
+  const top = below + height <= room.height || box.top - height - 6 < 0 ? below : box.top - height - 6;
+  const left = Math.max(8, Math.min(box.left, room.width - width - 8));
+  popover.style.top = `${Math.max(8, Math.round(top))}px`;
+  popover.style.left = `${Math.round(left)}px`;
+}
+
+function ensurePopover() {
+  if (popover) return popover;
+  popover = el('div', {class: 'source-pop', role: 'dialog', tabindex: '-1', popover: 'auto', 'aria-label': text.source});
+  // `beforetoggle` runs as the popover closes, whichever way it closes (its button, Escape, a click elsewhere), so the
+  // figure's state is settled there; `toggle` runs after, when focus has nowhere to be and goes back to the figure.
+  popover.addEventListener('beforetoggle', (event) => {
+    if (event.newState !== 'closed' || !popoverOwner) return;
+    popoverOwner.setAttribute('aria-expanded', 'false');
+    popoverClosed = {owner: popoverOwner, at: win.performance.now()};
+    popoverOwner = null;
+  });
+  popover.addEventListener('toggle', (event) => {
+    if (event.newState !== 'closed' || popover.matches(':popover-open') || !popoverClosed) return;
+    if (doc.activeElement === doc.body) popoverClosed.owner.focus({preventScroll: true});
+  });
+  return popover;
+}
+
+function openSource(button, entry) {
+  const shown = ensurePopover();
+  // The figure that opened it, pressed again, closes it.
+  if (popoverOwner === button) return shown.hidePopover();
+  // A click on the figure that a click elsewhere has just closed is the reader closing it: its light dismiss came first.
+  if (popoverClosed && popoverClosed.owner === button && win.performance.now() - popoverClosed.at < 250) return undefined;
+  if (shown.matches(':popover-open')) shown.hidePopover();
+  const close = el('button', {type: 'button', class: 'source-close', 'aria-label': text.close, text: '×'});
+  close.addEventListener('click', () => shown.hidePopover());
+  shown.replaceChildren(
+    el('div', {class: 'source-head'}, [el('b', {class: 'source-title', text: text.source}), close]),
+    ...sourceBody(entry),
+  );
+  popoverOwner = button;
+  button.setAttribute('aria-expanded', 'true');
+  // Next to its figure in the order of the page, so the Tab key goes on from where the reader was.
+  button.closest('.src').append(shown);
+  shown.showPopover();
+  placePopover(button);
+  shown.focus({preventScroll: true});
+  return undefined;
+}
+
+/**
+ * The Escape that closes the popover is the popover's. It is handled here, so `preventDefault` tells whatever frames the
+ * report that this press was taken (the product's frame does not read it as the reader leaving), and it is closed here
+ * rather than left to the browser, which would close it on the press a handler has cancelled.
+ */
+function closeSourceOnEscape(event) {
+  if (event.key !== 'Escape' || !popover || !popover.matches(':popover-open')) return;
+  event.preventDefault();
+  popover.hidePopover();
+}
+
+function hydrateSources() {
+  const block = doc.getElementById('sources');
+  sourceEntries = block ? parseJson(block.textContent, {}) : {};
+  if (!isEntry(sourceEntries) || !HTMLElement.prototype.showPopover) return;
+  for (const mark of doc.querySelectorAll('.src[data-src]')) {
+    const entry = sourceEntries[mark.getAttribute('data-src')];
+    // A mark that names no entry stays the plain figure it is.
+    if (!isEntry(entry)) continue;
+    const button = el('button', {type: 'button', class: 'src-open', 'aria-haspopup': 'dialog', 'aria-expanded': 'false'});
+    button.dataset.src = mark.getAttribute('data-src');
+    button.append(...mark.childNodes);
+    button.setAttribute('aria-label', `${button.textContent}, ${text.source}`);
+    button.addEventListener('click', () => openSource(button, entry));
+    mark.append(button);
+  }
+  doc.addEventListener('keydown', closeSourceOnEscape);
+  win.addEventListener('resize', () => {
+    if (popover && popover.matches(':popover-open') && popoverOwner) placePopover(popoverOwner);
+  });
+}
+
+// ---- what if: a slider over values the author sealed ------------------------------------------
+
+let whatIfs = 0;
+
+/**
+ * A table marked `data-whatif` is a grid of values someone worked out beforehand, one row for each position of one input:
+ * its first column names the position and the others what the input being there comes to. The runtime puts a slider before
+ * it that moves from row to row and reads that row out, in the words of the table; nothing is computed here. `data-label`
+ * names the input, `data-base` is the row it stands in before anyone moves it, `data-base-label` marks that row. The table
+ * stays, for a reader who cannot slide, and the row the slider is at is marked in it (`data-current`).
+ */
+function buildWhatIf(table) {
+  const body = table.tBodies[0];
+  const head = table.tHead && table.tHead.rows[0];
+  const rows = body ? [...body.rows] : [];
+  if (!head || rows.length < 2 || head.cells.length < 2) return;
+  const names = [...head.cells].map((cell) => cell.textContent.trim());
+  const stops = rows.map((row) => [...row.cells].map((cell) => cell.textContent.trim()));
+  const last = stops.length - 1;
+  const base = Math.min(last, Math.max(0, Number.parseInt(table.getAttribute('data-base') || '0', 10) || 0));
+  whatIfs += 1;
+  const labelId = `whatif-${whatIfs}-label`;
+  const node = el('div', {class: 'slicer slicer-ready whatif', 'data-type': 'slider'});
+  const label = el('span', {class: 'slicer-label', id: labelId, text: table.getAttribute('data-label') || ''});
+  const reset = el('button', {type: 'button', class: 'slicer-reset', text: text.reset});
+  const shown = el('span', {class: 'slicer-value', 'aria-hidden': 'true'});
+  const input = el('input', {type: 'range', class: 'slicer-range', 'aria-labelledby': labelId, min: '0', max: String(last), step: '1'});
+  const baseMark = el('span', {class: 'whatif-base', text: table.getAttribute('data-base-label') || ''});
+  baseMark.style.setProperty('--at', String(base / last));
+  // A tick under the track for each stop the grid has, so the slider reads as the steps it moves in; the base's is longer.
+  const ticks = stops.map((stop, index) => {
+    const tick = el('i', {class: index === base ? 'whatif-tick whatif-tick-base' : 'whatif-tick'});
+    tick.style.setProperty('--at', String(index / last));
+    return tick;
+  });
+  const ends = el('span', {class: 'slicer-ends', 'aria-hidden': 'true'}, [
+    ...ticks,
+    el('span', {text: stops[0][0]}),
+    baseMark,
+    el('span', {text: stops[last][0]}),
+  ]);
+  // The figures at the stop, set as the report's other readings are: the figure large, its name above it.
+  const readout = el('div', {class: 'kpis whatif-readout', 'data-size': 'wide'});
+  const values = names.slice(1).map((name) => {
+    const value = el('b');
+    readout.append(el('div', {class: 'kpi'}, [value, el('span', {text: name})]));
+    return value;
+  });
+  const sync = () => {
+    const at = Number(input.value);
+    const stop = stops[at];
+    input.style.setProperty('--ratio', String(at / last));
+    shown.textContent = stop[0];
+    values.forEach((value, index) => {
+      value.textContent = stop[index + 1] ?? '';
+    });
+    input.setAttribute('aria-valuetext', [stop[0], ...names.slice(1).map((name, index) => `${name} ${stop[index + 1] ?? ''}`)].join(', '));
+    reset.classList.toggle('on', at !== base);
+    rows.forEach((row, index) => {
+      if (index === at) row.setAttribute('data-current', 'true');
+      else row.removeAttribute('data-current');
+    });
+  };
+  input.value = String(base);
+  input.addEventListener('input', sync);
+  reset.addEventListener('click', () => {
+    input.value = String(base);
+    sync();
+  });
+  node.append(el('div', {class: 'slicer-head'}, [label, reset, shown]), input, ends, readout);
+  (table.closest('details') || table.closest('.table-wrap') || table).before(node);
+  sync();
+}
+
 // ---- the rest of the document ------------------------------------------------------------------
+
+/**
+ * A wide table (WIDE_COLUMNS columns or more) names its columns in each cell, so the stylesheet can set each row out as
+ * a card on a phone with every cell under the name of its column. A cell that holds a mark of its own (a bold, a tag, a
+ * link) keeps its text and marks together in one box, so the card lays them out as one value. The roles say what the
+ * table is, since a table whose rows are laid out as cards is no longer one to a screen reader that goes by the layout.
+ * A table with a merged cell has no one column to name it, and stays a table.
+ */
+function markWide(table, wrap) {
+  const head = table.tHead && table.tHead.rows[0];
+  if (!head || head.cells.length < WIDE_COLUMNS || table.querySelector('[colspan], [rowspan]')) return;
+  const names = [...head.cells].map((cell) => cell.textContent.trim());
+  wrap.setAttribute('data-rows', '');
+  table.setAttribute('role', 'table');
+  for (const group of [table.tHead, ...table.tBodies]) group.setAttribute('role', 'rowgroup');
+  for (const cell of head.cells) cell.setAttribute('role', 'columnheader');
+  for (const body of table.tBodies) {
+    for (const row of body.rows) {
+      row.setAttribute('role', 'row');
+      [...row.cells].forEach((cell, at) => {
+        cell.setAttribute('role', 'cell');
+        cell.setAttribute('data-label', names[at] ?? '');
+        if (cell.firstElementChild) cell.replaceChildren(el('div', {class: 'cell-value'}, [...cell.childNodes]));
+      });
+    }
+  }
+}
 
 function wrapTables() {
   for (const table of doc.querySelectorAll('table')) {
@@ -602,6 +971,7 @@ function wrapTables() {
     const wrap = el('div', {class: 'table-wrap'});
     table.before(wrap);
     wrap.append(table);
+    markWide(table, wrap);
   }
 }
 
@@ -684,10 +1054,13 @@ function hydrate() {
   if (!framed) root.setAttribute('data-color-mode', chosenMode());
   buildThemes();
   wrapTables();
+  hydrateSources();
   readCharts();
   readSlicers();
   labelCallouts();
+  for (const table of doc.querySelectorAll('table[data-whatif]')) buildWhatIf(table);
   setupPages();
+  setIndexForm();
   updateRelevance();
   stackStickyBars();
   observeSizes();

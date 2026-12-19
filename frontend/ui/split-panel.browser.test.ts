@@ -160,7 +160,7 @@ function setAxisWidth(width: number): void {
   conversation.style.width = `${width}px`;
 }
 
-// ADR 0067: a panel's default width is a share of the split it lives in, not a fixed token. It is
+// ADR 0068: a panel's default width is a share of the split it lives in, not a fixed token. It is
 // asked for on first open and on a grain change, and held to the split's own room; a reader's drag
 // is what stays in pixels.
 describe('proportional panel defaults', () => {

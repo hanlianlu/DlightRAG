@@ -13,7 +13,7 @@ import {
   type MenuFocus,
 } from '../design-system/index.ts';
 import type {AgentEffort} from '../api/agent-effort.ts';
-import type {AnswerDelivery, AnswerMode} from '../api/answer-request.ts';
+import type {AnswerDelivery} from '../api/answer-request.ts';
 import {listSkills, type SkillSummary} from '../api/skills.ts';
 import {raise} from '../lib/dom.ts';
 import {formatFileSize} from '../lib/file-size.ts';
@@ -46,14 +46,10 @@ import {
 import {detectDropItems, type RelativeFile} from './folder-upload.ts';
 import {readStored, writeStored} from '../lib/storage.ts';
 
-const STORAGE_KEY = 'dlightrag.answerMode';
 /** Where an unsent message waits: a reload, a provider return, or a crash must not lose it. */
 const DRAFT_STORAGE_KEY = 'dlightrag.composerDraft';
 /** How long typing settles before the draft is written; a page going away writes at once. */
 const DRAFT_WRITE_MILLISECONDS = 400;
-const MODES = ['auto', 'fast', 'research'] as const satisfies readonly AnswerMode[];
-
-type Picker = 'mode' | 'effort';
 
 /** One glyph per level: the lucide dial with its needle at that level's stop.
 
@@ -64,12 +60,6 @@ const EFFORT_ICONS: Record<AgentEffort, IconName> = {
   low: 'effort-low',
   high: 'effort-high',
   max: 'effort-max',
-};
-
-const MODE_LABELS: Record<AnswerMode, string> = {
-  auto: 'Auto',
-  fast: 'Fast',
-  research: 'Research',
 };
 
 /** The id of a skill's option in the menu: the box points at the active one with it. A skill name is
@@ -90,7 +80,6 @@ type SlashMenuItem =
  *  now cancels it, and the composer keeps the words in its box. */
 export interface ComposerSubmitDetail {
   query: string;
-  mode: AnswerMode | null;
   requestedSkill: string | null;
   /** The caller's own agent effort; null asks for the deployment default. */
   effort: AgentEffort | null;
@@ -103,12 +92,7 @@ export interface ComposerWorkspaceDropDetail {
   folderName: string | null;
 }
 
-function storedMode(): AnswerMode | null {
-  const value = readStored(STORAGE_KEY);
-  return MODES.includes(value as AnswerMode) ? value as AnswerMode : null;
-}
-
-/** Lit-owned draft, attachment admission, answer mode and effort, and keyboard interaction. */
+/** Lit-owned draft, attachment admission, agent effort, and keyboard interaction. */
 export class DlChatComposer extends LightElement {
   static properties = {
     handles: {attribute: false},
@@ -120,9 +104,8 @@ export class DlChatComposer extends LightElement {
     attachmentAccept: {type: String},
     agentEffortOffer: {attribute: false},
     draft: {state: true},
-    mode: {state: true},
     effort: {state: true},
-    picker: {state: true},
+    effortMenuOpen: {state: true},
     multiline: {state: true},
     dragActive: {state: true},
     skills: {state: true},
@@ -141,10 +124,8 @@ export class DlChatComposer extends LightElement {
   declare attachmentAccept: string;
   declare agentEffortOffer: AgentEffortOffer;
   declare draft: string;
-  declare mode: AnswerMode;
   declare effort: AgentEffort | null;
-  /** The one menu of the two beside the box that is open, if any. */
-  declare picker: Picker | null;
+  declare effortMenuOpen: boolean;
   declare multiline: boolean;
   declare dragActive: boolean;
   declare skills: readonly SkillSummary[];
@@ -156,12 +137,9 @@ export class DlChatComposer extends LightElement {
   #allowNextLineBreak = false;
   #draftWrite: ReturnType<typeof setTimeout> | null = null;
   #draftRestored = false;
-  #requestMode: AnswerMode | null;
   #requestEffort: AgentEffort | null = null;
   #delivery: AnswerDelivery = 'queue';
   #effortInitialized = false;
-  readonly #modeButton = this.#buttonFor('mode');
-  readonly #effortButton = this.#buttonFor('effort');
 
   constructor() {
     super();
@@ -172,10 +150,8 @@ export class DlChatComposer extends LightElement {
     this.attachmentPolicy = null;
     this.attachmentAccept = '';
     this.draft = '';
-    this.#requestMode = storedMode();
-    this.mode = this.#requestMode ?? 'auto';
     this.effort = null;
-    this.picker = null;
+    this.effortMenuOpen = false;
     this.agentEffortOffer = EMPTY_AGENT_EFFORT_OFFER;
     this.multiline = false;
     this.dragActive = false;
@@ -275,7 +251,6 @@ export class DlChatComposer extends LightElement {
 
   restoreSubmission(
     query: string,
-    requestMode: AnswerMode | null,
     requestedSkill: string | null = null,
     requestEffort: AgentEffort | null = null,
   ): void {
@@ -285,14 +260,11 @@ export class DlChatComposer extends LightElement {
     const typed = this.draft;
     this.draft = typed.trim() === '' || typed.trim() === restored.trim() ? restored : `${restored}\n\n${typed}`;
     this.#flushDraft();
-    this.#requestMode = requestMode;
-    this.mode = requestMode ?? 'auto';
-    this.picker = null;
+    this.effortMenuOpen = false;
     this.#effortInitialized = true;
     this.#requestEffort = requestEffort;
     this.effort = requestEffort ?? this.agentEffortOffer.default;
     storeAgentEffort(requestEffort);
-    writeStored(STORAGE_KEY, requestMode);
     void this.updateComplete.then(() => {
       this.#resize();
       this.#input()?.focus();
@@ -334,7 +306,7 @@ export class DlChatComposer extends LightElement {
                       @click=${() => this.#applySkill(skill.name)}
                       @mousemove=${() => { this.skillActive = index; }}>
                 <span class="skill-menu-name">${skill.name}</span>
-                <span class="skill-menu-desc">${skill.description}</span>
+                <span class="dl-note skill-menu-desc">${skill.description}</span>
                 <span class="skill-menu-source ${skill.source}">${skill.source === 'owner'
                   ? msg('Mine', {id: 'chatComposer.skillSource.owner'})
                   : skill.source === 'global'
@@ -352,7 +324,7 @@ export class DlChatComposer extends LightElement {
                         @click=${() => this.#applyCommand(command)}
                         @mousemove=${() => { this.skillActive = itemIndex; }}>
                   <span class="command-menu-name">/${command.name}</span>
-                  <span class="command-menu-desc">${localizedText(command.description)}</span>
+                  <span class="dl-note command-menu-desc">${localizedText(command.description)}</span>
                   <span class="command-menu-hint">${localizedText(command.inputHint)}</span>
                 </button>`;
             })}
@@ -384,24 +356,6 @@ export class DlChatComposer extends LightElement {
                         @keydown=${this.#inputKeydown}
                         @beforeinput=${this.#beforeInput}
                         @keyup=${this.#inputKeyup}></textarea>
-            </div>
-            <div class="composer-mode">
-              <button type="button" class="composer-mode-trigger" id="composer-mode"
-                      aria-haspopup="menu" aria-controls="composer-mode-menu"
-                      aria-expanded=${String(this.picker === 'mode')}
-                      aria-label=${msg(str`Answer mode: ${MODE_LABELS[this.mode]}`, {id: `chatComposer.modeAria.${this.mode}`})}
-                      @click=${this.#modeButton.toggle} @keydown=${this.#modeButton.keydown}>
-                ${msg(MODE_LABELS[this.mode], {id: `chatComposer.mode.${this.mode}`})}
-              </button>
-              <dl-menu class="composer-mode-menu dl-anchored dl-anchored--above dl-anchored--end"
-                   id="composer-mode-menu" role="menu" aria-label=${msg('Answer mode', {id: 'chatComposer.modeMenuAria'})}
-                   ?hidden=${this.picker !== 'mode'} @dl-menu-dismiss=${this.#modeButton.dismissed}>
-                ${MODES.map((mode) => html`
-                  <button type="button" role="menuitemradio" data-mode=${mode}
-                          aria-checked=${String(this.mode === mode)} tabindex="-1"
-                          @click=${() => this.#selectMode(mode)}>${msg(MODE_LABELS[mode], {id: `chatComposer.mode.${mode}`})}</button>
-                `)}
-              </dl-menu>
             </div>
             ${this.#deliveryControl(delivery)}
             ${this.#effortControl()}
@@ -451,7 +405,7 @@ export class DlChatComposer extends LightElement {
       <span class=${chatStyles.documentChip} data-document-attachment="true">
         <span class=${chatStyles.documentChipInfo}>
           <span class=${chatStyles.documentChipName}>${item.file.name}</span>
-          <span class=${chatStyles.documentChipMeta}>${formatFileSize(item.file.size)}</span>
+          <span class="dl-note">${formatFileSize(item.file.size)}</span>
         </span>
         <button type="button" class=${chatStyles.documentChipRemove}
                 aria-label=${msg(str`Remove ${item.file.name}`, {id: 'chatComposer.removeAttachment'})}
@@ -470,7 +424,7 @@ export class DlChatComposer extends LightElement {
     this.skillNotice = false;
     const skillMenuOpen = skillDirectiveState(this.draft) !== null;
     const menuOpening = skillMenuOpen && !this.skillMenuOpen;
-    if (skillMenuOpen) this.picker = null;
+    if (skillMenuOpen) this.effortMenuOpen = false;
     this.skillMenuOpen = skillMenuOpen;
     this.skillActive = -1;
     // A Skill published or deleted since the menu last opened shows up when it opens again.
@@ -600,10 +554,8 @@ export class DlChatComposer extends LightElement {
     const taken = this.dispatchEvent(new CustomEvent<ComposerSubmitDetail>('dl-composer-submit', {
       detail: {
         query: submitQuery,
-        mode: this.#requestMode,
         requestedSkill,
-        // Fast answers run no agent turns, so they never carry an effort.
-        effort: this.mode === 'fast' ? null : this.#requestEffort,
+        effort: this.#requestEffort,
         ...(delivery ? {delivery} : {}),
       },
       bubbles: true,
@@ -735,7 +687,6 @@ export class DlChatComposer extends LightElement {
     this.handles.attachments.add(file, kind);
   }
 
-  /** Fast answers run no agent turns, so the control never appears there. */
   /** The reader's one switch while a Run is live and they are writing: hold the words for the next
    *  turn, or steer now. One quiet button states the current delivery and a press switches it, so an
    *  empty composer stays calm: before this, two chips sat in the row for the whole Run, before the
@@ -762,17 +713,17 @@ export class DlChatComposer extends LightElement {
 
   #effortControl(): TemplateResult | typeof nothing {
     const levels = offeredLevels(this.agentEffortOffer);
-    if (levels.length === 0 || this.mode === 'fast') return nothing;
+    if (levels.length === 0) return nothing;
     const displayed = this.#displayedEffort(levels);
     return html`
       <div class="composer-effort">
         <button type="button" class="composer-effort-trigger" id="composer-effort"
                 aria-haspopup="menu" aria-controls="composer-effort-menu"
-                aria-expanded=${String(this.picker === 'effort')}
+                aria-expanded=${String(this.effortMenuOpen)}
                 aria-label=${displayed
                   ? msg(str`Agent effort: ${EFFORT_LABELS[displayed]}`, {id: `chatComposer.effortAria.${displayed}`})
                   : msg('Agent effort', {id: 'chatComposer.effortAria'})}
-                @click=${this.#effortButton.toggle} @keydown=${this.#effortButton.keydown}>
+                @click=${this.#toggleEffortMenu} @keydown=${this.#effortTriggerKeydown}>
           ${icon(displayed ? EFFORT_ICONS[displayed] : 'effort', {size: 'sm', className: 'composer-effort-icon'})}
           <span class="composer-effort-label">${displayed
             ? msg(EFFORT_LABELS[displayed], {id: `chatComposer.effort.${displayed}`})
@@ -781,7 +732,7 @@ export class DlChatComposer extends LightElement {
         <dl-menu class="composer-effort-menu dl-anchored dl-anchored--above dl-anchored--end"
              id="composer-effort-menu" role="menu"
              aria-label=${msg('Agent effort', {id: 'chatComposer.effortMenuAria'})}
-             ?hidden=${this.picker !== 'effort'} @dl-menu-dismiss=${this.#effortButton.dismissed}>
+             ?hidden=${!this.effortMenuOpen} @dl-menu-dismiss=${this.#effortMenuDismissed}>
           ${levels.map((level) => html`
             <button type="button" role="menuitemradio" data-effort=${level}
                     aria-checked=${String(displayed === level)} tabindex="-1"
@@ -789,7 +740,7 @@ export class DlChatComposer extends LightElement {
               ${icon(EFFORT_ICONS[level], {size: 'sm', className: 'composer-effort-icon'})}
               <span>${msg(EFFORT_LABELS[level], {id: `chatComposer.effort.${level}`})}</span>
               ${this.agentEffortOffer.default === level
-                ? html`<span class="composer-effort-default">${msg('Default', {id: 'chatComposer.effortDefault'})}</span>`
+                ? html`<span class="dl-note composer-effort-default">${msg('Default', {id: 'chatComposer.effortDefault'})}</span>`
                 : nothing}
             </button>
           `)}
@@ -807,59 +758,45 @@ export class DlChatComposer extends LightElement {
     this.#effortInitialized = true;
     this.#requestEffort = level;
     this.effort = level;
-    this.picker = null;
+    this.effortMenuOpen = false;
     storeAgentEffort(level);
     this.focusInput();
   }
 
-  /** The three answers a menu button's owner gives, the same for each of the two pickers. */
-  #buttonFor(picker: Picker) {
-    return {
-      toggle: (event: Event): void => {
-        event.stopPropagation();
-        if (this.picker === picker) this.#closePickers();
-        else this.#openPicker(picker, 'first');
-      },
-      keydown: (event: KeyboardEvent): void => {
-        const focus = menuButtonFocus(event);
-        if (!focus) return;
-        event.preventDefault();
-        this.#openPicker(picker, focus);
-      },
-      dismissed: (event: CustomEvent<MenuDismissDetail>): void => {
-        if (this.picker === picker) this.picker = null;
-        if (event.detail.restoreFocus) this.querySelector<HTMLButtonElement>(`.composer-${picker}-trigger`)?.focus();
-      },
-    };
-  }
+  /** The effort button opens the menu on its first row, or closes it. */
+  #toggleEffortMenu = (event: Event): void => {
+    event.stopPropagation();
+    if (this.effortMenuOpen) this.#closeMenus();
+    else this.#openEffortMenu('first');
+  };
 
-  /** Open one picker menu, closing every other popup, with focus where its button asked. */
-  #openPicker(picker: Picker, focus: MenuFocus): void {
-    this.picker = picker;
+  #effortTriggerKeydown = (event: KeyboardEvent): void => {
+    const focus = menuButtonFocus(event);
+    if (!focus) return;
+    event.preventDefault();
+    this.#openEffortMenu(focus);
+  };
+
+  #effortMenuDismissed = (event: CustomEvent<MenuDismissDetail>): void => {
+    this.effortMenuOpen = false;
+    if (event.detail.restoreFocus) this.querySelector<HTMLButtonElement>('#composer-effort')?.focus();
+  };
+
+  /** Open the effort menu, closing the skill menu, with focus where its button asked. */
+  #openEffortMenu(focus: MenuFocus): void {
+    this.effortMenuOpen = true;
     this.skillMenuOpen = false;
     this.skillActive = -1;
     void this.updateComplete.then(() => {
-      this.querySelector<DlMenu>(`#composer-${picker}-menu`)?.focusItem(focus);
+      this.querySelector<DlMenu>('#composer-effort-menu')?.focusItem(focus);
     });
   }
 
   /** One composer popup at a time: a click elsewhere settles them all. */
-  #closePickers(): void {
-    this.picker = null;
+  #closeMenus = (): void => {
+    this.effortMenuOpen = false;
     this.skillMenuOpen = false;
     this.skillActive = -1;
-  }
-
-  #selectMode(mode: AnswerMode): void {
-    this.mode = mode;
-    this.#requestMode = mode;
-    this.picker = null;
-    writeStored(STORAGE_KEY, mode);
-    this.focusInput();
-  }
-
-  #closeMenus = (): void => {
-    this.#closePickers();
   };
 
   #dragEnter = (event: DragEvent): void => {

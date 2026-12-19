@@ -36,10 +36,16 @@ from dlightrag.application.retrieval.service import (
     retrieval_response_payload,
 )
 from dlightrag.application.runs import RunEvent, RunView
-from dlightrag.engine.agent.skill_protection import ProtectedTextIndex, mask_reader_strings
+from dlightrag.engine.agent.skill_protection import ReaderView, mask_reader_strings
 from dlightrag.engine.evidence.citations.sources import SourceDownloadLinkBuilder
 
-from .deps import authorized_workspaces, enforce_access, get_access_gate, get_application
+from .deps import (
+    authorized_workspaces,
+    enforce_access,
+    get_access_gate,
+    get_application,
+    request_reader,
+)
 
 router = APIRouter()
 
@@ -93,7 +99,7 @@ async def run_status_payload(
                 visual_workspaces=visual,
                 run_id=record.run_id,
                 artifact_url_prefix="/answer",
-                mask_reader_text=application.skill_protection.mask,
+                reader=await request_reader(request, user),
             )
         else:
             result = dict(record.result)
@@ -219,6 +225,7 @@ async def stream_run_events(
     events = application.runs.subscribe(
         owner_id=owner_id, run_id=run_id, after_sequence=resume_cursor(request)
     )
+    reader = await request_reader(request, user)
     return StreamingResponse(
         follow_frames(
             events,
@@ -227,8 +234,7 @@ async def stream_run_events(
                 visual_workspaces=visual,
                 run_id=run_id,
                 run_kind=record.run_kind,
-                mask_reader_text=application.skill_protection.mask,
-                protected_index=application.skill_protection.index,
+                reader=reader,
                 retrieval_projector=(
                     application.retrieval.project_stored if record.run_kind == "retrieval" else None
                 ),
@@ -271,8 +277,7 @@ def run_event_renderer(
     visual_workspaces: set[str] | None,
     run_id: str,
     run_kind: str,
-    mask_reader_text: Callable[[str], str] | None = None,
-    protected_index: ProtectedTextIndex | None = None,
+    reader: ReaderView,
     retrieval_projector: Callable[[Mapping[str, Any], RetrieveProjection], RetrieveResponse]
     | None = None,
 ) -> Callable[[RunEvent], str]:
@@ -292,11 +297,9 @@ def run_event_renderer(
         visual_workspaces=visual_workspaces,
         run_id=run_id,
         run_kind=run_kind,
-        mask_reader_text=mask_reader_text,
-        masker=(TokenFrameMasker(protected_index) if protected_index is not None else None),
-        reasoning_masker=(
-            TokenFrameMasker(protected_index) if protected_index is not None else None
-        ),
+        reader=reader,
+        masker=TokenFrameMasker(reader.index),
+        reasoning_masker=TokenFrameMasker(reader.index),
         retrieval_projector=retrieval_projector,
     )
 
@@ -308,46 +311,29 @@ def run_frame(
     visual_workspaces: set[str] | None,
     run_id: str,
     run_kind: str,
-    mask_reader_text: Callable[[str], str] | None = None,
-    masker: TokenFrameMasker | None = None,
-    reasoning_masker: TokenFrameMasker | None = None,
+    reader: ReaderView,
+    masker: TokenFrameMasker,
+    reasoning_masker: TokenFrameMasker,
     retrieval_projector: Callable[[Mapping[str, Any], RetrieveProjection], RetrieveResponse]
     | None = None,
 ) -> str:
     payload = dict(event.payload)
     if event.event_type.startswith("tool_") and payload.get("facts") is not None:
-        if mask_reader_text is not None:
-            payload["facts"] = mask_reader_strings(payload["facts"], mask_reader_text)
-        else:
-            # A canonical frame never ships the facts to a reader it could not mask.
-            payload.pop("facts", None)
+        payload["facts"] = mask_reader_strings(payload["facts"], reader)
     if event.event_type == "token":
-        text = str(payload.get("text") or "")
-        if masker is not None:
-            payload["text"] = masker.release(text)
-        elif mask_reader_text is not None:
-            # A caller rendering one frame alone has no subscription carry to find a run
-            # that crosses batches with; the stateless gate is what it can apply. A route
-            # always passes a masker, which holds a crossing run until its end is proven.
-            payload["text"] = mask_reader_text(text)
+        payload["text"] = masker.release(str(payload.get("text") or ""))
     elif event.event_type == "reasoning":
-        text = str(payload.get("text") or "")
-        if reasoning_masker is not None:
-            payload["text"] = reasoning_masker.release(text)
-        elif mask_reader_text is not None:
-            payload["text"] = mask_reader_text(text)
+        payload["text"] = reasoning_masker.release(str(payload.get("text") or ""))
     elif event.event_type in FORGET_EVENT_TYPES:
-        if masker is not None:
-            masker.reset()
-        if reasoning_masker is not None:
-            reasoning_masker.reset()
-    elif event.event_type == "memory_operation_settled" and mask_reader_text is not None:
+        masker.reset()
+        reasoning_masker.reset()
+    elif event.event_type == "memory_operation_settled":
         body = payload.get("body")
         if isinstance(body, str):
             # The settled body is operator free text; a client reading the canonical event
             # stream is as much a reader as the browser pane that shows the same event.
-            payload["body"] = mask_reader_text(body)
-    if event.event_type in TOOL_EVENT_TYPES and reasoning_masker is not None:
+            payload["body"] = reader(body)
+    if event.event_type in TOOL_EVENT_TYPES:
         # A Tool call proves the thinking block ended: discard its carry rather than
         # releasing the withheld tail into the block the next reasoning delta starts.
         reasoning_masker.reset()
@@ -379,7 +365,7 @@ def run_frame(
             visual_workspaces=visual_workspaces,
             run_id=run_id,
             artifact_url_prefix="/answer",
-            mask_reader_text=mask_reader_text,
+            reader=reader,
         )
     return sse_frame(sequence=event.sequence, event_type=event.event_type, payload=payload)
 

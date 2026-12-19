@@ -89,8 +89,7 @@ def session_notes_message(records: Sequence[SessionNoteRecord]) -> str:
 
     The text is a function of the note set alone: no clock, no Run id, and no per-turn
     remainder. Empty input is empty output, so a Run that bound no notes says nothing
-    about memory. Naming a call to read implies a tool that can make it, so an inert
-    Fast workspace composes nothing. The statement follows the transcript, after the
+    about memory. The statement follows the transcript, after the
     Run's own writes, so it dates its sizes to the start of the Run instead of
     presenting them as current.
     """
@@ -141,7 +140,7 @@ def session_note_handle(record: InventoryPathRecord) -> str:
     call.
 
     The moment is named as well as the call. A handle that only states the capability
-    leaves the reader to decide when a re-read is worth it, and a live Research Run
+    leaves the reader to decide when a re-read is worth it, and a live Run
     measured that decision: two compactions named the note and the Run re-derived the
     values with fresh searches instead of reading them. Naming the moment the read is
     for costs one clause and points at exactly the step where a value the summary does

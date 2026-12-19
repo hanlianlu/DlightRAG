@@ -29,7 +29,7 @@ from dlightrag.application.retrieval.service import (
     RetrievalService,
     RetrievalSettings,
 )
-from dlightrag.engine.ai.bindings import Bindings, pinned_bindings
+from dlightrag.engine.ai.bindings import Bindings
 from dlightrag.engine.ai.capacity import ModelProfile
 from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.settings import EmbeddingSettings
@@ -180,7 +180,6 @@ async def test_a_publication_in_flight_moves_new_work_and_none_under_way(
         settings=AnswerModelRuntimeSettings(query_image_limit=3),
         scheduler=ModelScheduler(max_concurrency=4),
         telemetry=NOOP_TELEMETRY,
-        answer_image_policy=lambda _profile: Mock(),
         vlm_image_policy=lambda _profile: Mock(),
         vlm_profile=lambda _bindings: ModelProfile(context_window_tokens=10_000),
     )
@@ -257,8 +256,8 @@ async def test_a_publication_in_flight_moves_new_work_and_none_under_way(
 
     # Three kinds of work, each accepted on the first revision and each between two calls.
     work = [
-        asyncio.create_task(answer(await pinned_bindings(registry, first.revision))),
-        asyncio.create_task(search(await pinned_bindings(registry, first.revision))),
+        asyncio.create_task(answer(await registry.at(first.revision))),
+        asyncio.create_task(search(await registry.at(first.revision))),
         asyncio.create_task(executor.execute(cast(Any, _Session(first.revision)))),
     ]
     await asyncio.gather(*(event.wait() for event in under_way.values()))
@@ -290,11 +289,12 @@ async def test_a_publication_in_flight_moves_new_work_and_none_under_way(
     ingested.clear()
     assert isinstance(await executor.execute(cast(Any, _Session(first.revision))), Succeeded)
     assert ingested == ["chat-model|sk-chat-2"] * 2
-    late = await search(await pinned_bindings(registry, first.revision))
+    late = await search(await registry.at(first.revision))
     assert late == ("chat-model|sk-chat-2", "sk-voyage-2")
 
     # What is accepted since takes the new head, in all three.
-    head = await pinned_bindings(registry, None)
+    head = registry.head()
+    assert head is not None
     assert head.revision == second.revision
     assert await answers.live_tool_model(head, "query")(messages=[]) == "chat-model-2|sk-chat-2"
     assert (await search(head))[0] == "chat-model-2|sk-chat-2"

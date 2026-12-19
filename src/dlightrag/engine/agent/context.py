@@ -10,9 +10,9 @@ type ContextAuthority = Literal[
     "working",
     "workspace",
     "user",
-    "evidence",
     "profile",
     "reference",
+    "environment",
     "visual",
 ]
 
@@ -29,9 +29,11 @@ _AUTHORITY_ORDER: dict[ContextAuthority, int] = {
     # Resources and pixels.
     "workspace": 30,
     "user": 40,
-    "evidence": 50,
     "profile": 60,
     "reference": 70,
+    # What the Run knows of the moment it stands in: byte-stable for the Run, so it follows the
+    # rest of the Run's own tail and precedes what re-renders every request.
+    "environment": 75,
     # The run-local visual lane re-renders every request, so it trails the
     # byte-stable per-Run tail instead of preceding it (ADR 0015).
     "visual": 80,

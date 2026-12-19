@@ -15,6 +15,7 @@ from dlightrag.engine.agent.run.agentspace import (
     AgentspaceUnavailable,
     archive_carried_agentspace,
     carried_manifest_digest,
+    owner_shard,
     owner_tag,
     prune_session_head_trees,
     reclaim_owner_session_heads,
@@ -43,12 +44,17 @@ def _workspace(tmp_path: Path) -> Path:
     return workspace
 
 
-def test_a_commit_carries_everything_but_scratch_and_notes(tmp_path: Path) -> None:
+def test_a_commit_carries_everything_but_scratch_notes_and_the_skills_copy(
+    tmp_path: Path,
+) -> None:
     workspace = _workspace(tmp_path)
     _write(workspace, "model.py", b"model")
     _write(workspace, "artifacts/report.html", b"<html></html>")
     _write(workspace, "tmp/scratch.txt", b"scratch")
     _write(workspace, "notes/plan.md", b"note")
+    # The runtime lays the Skills down again in every Run: no snapshot, and so no listing of the
+    # Session's files, carries them.
+    _write(workspace, "skills/card/references/gate.md", b"| Gate 3 | ROIC above 12% |")
 
     staged = stage_session_head(workspace=workspace, heads_root=tmp_path / "heads", run_id="run-1")
 
@@ -81,7 +87,7 @@ def test_a_seed_copies_the_committed_tree_and_checks_its_digest(tmp_path: Path) 
             workspace=staged.workspace,
         ),
         destination,
-    )
+    ).inventory
 
     assert _files(destination) == ["artifacts/report.html", "model.py"]
     assert {item.relative_path for item in inventory} == {"artifacts/report.html", "model.py"}
@@ -98,6 +104,31 @@ def test_a_seed_copies_the_committed_tree_and_checks_its_digest(tmp_path: Path) 
             ),
             tmp_path / "other-epoch",
         )
+
+
+def test_a_head_staged_when_skills_was_carried_still_seeds_without_it(tmp_path: Path) -> None:
+    import hashlib
+
+    from dlightrag.engine.agent.run.agentspace import _manifest_digest
+
+    head = tmp_path / "old-head"
+    held = {"model.py": b"model", "skills/card/gate.md": b"| Gate 3 |"}
+    for relative, data in held.items():
+        _write(head, relative, data)
+    # What the head's digest was made over: everything it held, the Skills copy too.
+    digest = _manifest_digest(
+        {name: ("file", len(data), hashlib.sha256(data).hexdigest()) for name, data in held.items()}
+    )
+    destination = tmp_path / "new-epoch"
+    destination.mkdir()
+
+    inventory = seed_epoch_from_head(
+        AgentspaceSeed(head_run_id="run-old", manifest_digest=digest, workspace=head), destination
+    ).inventory
+
+    assert _files(destination) == ["model.py"]
+    assert [item.relative_path for item in inventory] == ["model.py"]
+    assert not (destination / "skills").exists()
 
 
 def test_a_missing_head_is_an_integrity_refusal(tmp_path: Path) -> None:
@@ -179,10 +210,74 @@ def test_reclaiming_one_session_leaves_other_sessions_and_owners_alone(
     assert second.is_dir()
     assert other_owner.is_dir()
 
-    reclaim_owner_session_heads(root, "owner-a")
+    assert reclaim_owner_session_heads(root, "owner-a") == 1
     assert not second.exists()
     assert other_owner.is_dir()
     assert owner_tag("owner-a") != owner_tag("owner-b")
+
+
+def test_reclaiming_a_session_that_has_no_trees_is_success(tmp_path: Path) -> None:
+    reclaim_session_heads(tmp_path, "owner-a", "session-never-written")
+    assert reclaim_owner_session_heads(tmp_path, "owner-a") == 0
+
+
+def test_reclaiming_an_owner_removes_the_owner_directory_and_leaves_the_shard_to_its_runs(
+    tmp_path: Path,
+) -> None:
+    """The owner tag is this owner's alone and goes with the heads; the shard is shared."""
+    heads = session_heads_root(tmp_path, "owner-a", "session-1")
+    (heads / "run-1" / "workspace").mkdir(parents=True)
+    run_tree = tmp_path / owner_shard("owner-a") / "a-run-of-another-owner"
+    run_tree.mkdir()
+
+    assert reclaim_owner_session_heads(tmp_path, "owner-a") == 1
+
+    assert not heads.parent.parent.exists()  # <shard>/<owner tag>
+    assert run_tree.is_dir()
+
+
+@pytest.mark.parametrize("session_id", ["", ".", "..", "../owner-b", "a/b", "a\\b", "x\0y"])
+def test_a_session_id_that_is_not_one_path_component_is_refused(
+    tmp_path: Path, session_id: str
+) -> None:
+    """A path is built from identifiers and checked, never resolved into some other tree."""
+    survivor = session_heads_root(tmp_path, "owner-a", "session-1")
+    (survivor / "run-1" / "workspace").mkdir(parents=True)
+
+    with pytest.raises(AgentspaceIntegrityError):
+        reclaim_session_heads(tmp_path, "owner-a", session_id)
+
+    assert (survivor / "run-1" / "workspace").is_dir()
+
+
+def test_a_symlinked_way_to_the_heads_is_refused_and_nothing_behind_it_is_removed(
+    tmp_path: Path,
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "session-1" / "run-1").mkdir(parents=True)
+    owner_directory = tmp_path / "root" / owner_shard("owner-a") / owner_tag("owner-a")
+    owner_directory.mkdir(parents=True)
+    (owner_directory / "_session-heads").symlink_to(elsewhere)
+
+    with pytest.raises(AgentspaceIntegrityError):
+        reclaim_session_heads(tmp_path / "root", "owner-a", "session-1")
+
+    assert (elsewhere / "session-1" / "run-1").is_dir()
+
+
+def test_a_removal_that_fails_raises_so_the_caller_can_say_which_session_stayed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = session_heads_root(tmp_path, "owner-a", "session-1")
+    (tree / "run-1" / "workspace").mkdir(parents=True)
+
+    def fail(path: object, *args: object, **kwargs: object) -> None:
+        raise PermissionError("simulated undeletable tree")
+
+    monkeypatch.setattr("dlightrag.engine.agent.run.agentspace.shutil.rmtree", fail)
+    with pytest.raises(PermissionError):
+        reclaim_session_heads(tmp_path, "owner-a", "session-1")
+    assert tree.is_dir()
 
 
 def test_a_seeded_claim_requires_room_for_the_head_beside_its_epoch(
@@ -249,6 +344,7 @@ def test_a_completed_goal_archives_its_carried_workspace_reproducibly(tmp_path: 
     _write(workspace, "artifacts/report.html", b"<html></html>")
     _write(workspace, "tmp/scratch.txt", b"scratch")
     _write(workspace, "notes/plan.md", b"note")
+    _write(workspace, "skills/card/SKILL.md", b"the card")
 
     archive = archive_carried_agentspace(workspace)
 

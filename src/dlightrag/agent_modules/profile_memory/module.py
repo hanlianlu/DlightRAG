@@ -22,7 +22,7 @@ from dlightrag.agent_modules.profile_memory.tools import (
     undo_declaration,
     undo_tool,
 )
-from dlightrag.engine.agent.run.bindings import ResearchToolClaim
+from dlightrag.engine.agent.run.bindings import RunToolClaim
 from dlightrag.engine.agent.run.contract import (
     Accepted,
     Admission,
@@ -92,7 +92,7 @@ class ProfileMemoryModule:
             {ENABLED_PIN: enabled, EPOCH_PIN: epoch},
         )
 
-    async def resolve(self, accepted: Accepted, claim: ResearchToolClaim) -> MemoryAccess:
+    async def resolve(self, accepted: Accepted, claim: RunToolClaim) -> MemoryAccess:
         """The owner's memory may be used while the Run was accepted with it on and its epoch is
         still the owner's current one. A deployment that composes no settings store leaves it on."""
         allowed = memory_enabled(accepted.prepared)

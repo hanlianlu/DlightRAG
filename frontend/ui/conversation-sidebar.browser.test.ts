@@ -121,7 +121,7 @@ it('shows Select only when more than one conversation exists and exits select mo
   document.body.appendChild(sidebar);
   await sidebar.updateComplete;
 
-  expect(sidebar.querySelector('[data-select-conversations]')).to.equal(null);
+  expect(sidebar.querySelector('[data-select-conversations]') === null).to.equal(true);
 
   handles.conversations.upsertSummary(makeSummary('c-2', 'Second chat', '2026-01-01T00:00:00Z'));
   await sidebar.updateComplete;
@@ -131,21 +131,21 @@ it('shows Select only when more than one conversation exists and exits select mo
   selectButton.click();
   await sidebar.updateComplete;
 
-  expect(sidebar.querySelector('.dl-bulk-bar')).not.to.equal(null);
-  expect(sidebar.querySelector('[data-select-conversations]')).to.equal(null);
+  expect(sidebar.querySelector('.dl-bulk-bar') !== null).to.equal(true);
+  expect(sidebar.querySelector('[data-select-conversations]') === null).to.equal(true);
   expect(sidebar.querySelector<HTMLButtonElement>('[data-delete-selected-conversations]')?.disabled).to.equal(true);
   expect(sidebar.querySelector('[data-selected-conversation-count]')?.textContent?.trim()).to.equal('0 selected');
 
   sidebar.querySelector<HTMLButtonElement>('[data-cancel-select-conversations]')!.click();
   await sidebar.updateComplete;
-  expect(sidebar.querySelector('.dl-bulk-bar')).to.equal(null);
-  expect(sidebar.querySelector('[data-select-conversations]')).not.to.equal(null);
+  expect(sidebar.querySelector('.dl-bulk-bar') === null).to.equal(true);
+  expect(sidebar.querySelector('[data-select-conversations]') !== null).to.equal(true);
 
   sidebar.querySelector<HTMLButtonElement>('[data-select-conversations]')!.click();
   await sidebar.updateComplete;
   document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
   await sidebar.updateComplete;
-  expect(sidebar.querySelector('.dl-bulk-bar')).to.equal(null);
+  expect(sidebar.querySelector('.dl-bulk-bar') === null).to.equal(true);
 });
 
 it('confirms once with draft notice, deletes selected conversations including active, navigates to fallback, and toasts', async () => {
@@ -172,6 +172,8 @@ it('confirms once with draft notice, deletes selected conversations including ac
         },
         turns: [],
         commands: [],
+        messages: [],
+        independent: false,
         next_cursor: null,
       });
     }
@@ -203,7 +205,7 @@ it('confirms once with draft notice, deletes selected conversations including ac
   await sidebar.updateComplete;
 
   const boxes = [...sidebar.querySelectorAll<HTMLInputElement>('input[type="checkbox"].dl-checkbox')];
-  expect(boxes).to.have.length(3);
+  expect(boxes.length).to.equal(3);
   boxes[0]!.click(); // c-1 (active)
   boxes[1]!.click(); // c-2
   await sidebar.updateComplete;
@@ -219,11 +221,13 @@ it('confirms once with draft notice, deletes selected conversations including ac
 
   dialog.close('delete');
   await waitFor(() => deletedIds.length === 2 && webRouter.current.kind === 'conversation' && webRouter.current.conversationId === 'c-3');
+  // The flow ends with leaving selection and the toast, a step after the navigation that the router reports.
+  await waitFor(() => toasts.at(-1)?.message === 'Deleted 2 conversations.');
   await sidebar.updateComplete;
 
   expect(deletedIds).to.deep.equal(['c-1', 'c-2']);
   expect(chat.cleared).to.equal(1);
-  expect(sidebar.querySelector('.dl-bulk-bar')).to.equal(null);
+  expect(sidebar.querySelector('.dl-bulk-bar') === null).to.equal(true);
   expect(toasts.at(-1)?.message).to.equal('Deleted 2 conversations.');
 });
 
@@ -247,6 +251,8 @@ it('selects all, deletes all selected conversations, and navigates to new chat w
         },
         turns: [],
         commands: [],
+        messages: [],
+        independent: false,
         next_cursor: null,
       });
     }
@@ -286,6 +292,6 @@ it('selects all, deletes all selected conversations, and navigates to new chat w
 
   await waitFor(() => deletedIds.length === 2 && webRouter.current.kind === 'new');
   await sidebar.updateComplete;
-  expect(sidebar.querySelector('.dl-bulk-bar')).to.equal(null);
-  expect(sidebar.querySelectorAll('[role="listitem"]')).to.have.length(0);
+  expect(sidebar.querySelector('.dl-bulk-bar') === null).to.equal(true);
+  expect(sidebar.querySelectorAll('[role="listitem"]').length).to.equal(0);
 });

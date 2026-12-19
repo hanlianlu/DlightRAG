@@ -41,7 +41,7 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -145,6 +145,7 @@ CREATE TABLE IF NOT EXISTS dlightrag_memory_records (
     updated_at           TIMESTAMPTZ      NOT NULL DEFAULT NOW(),
     last_change_id       UUID,
     quote                TEXT,
+    scope                TEXT,
     PRIMARY KEY (owner_id, memory_id),
     CONSTRAINT dlightrag_memory_records_kind_check
         CHECK (kind IN ({_KIND_VALUES})),
@@ -201,7 +202,7 @@ _RECORD_INDEXES = (
 
 _RECORD_COLUMNS = """
 owner_id, memory_id, kind, body, normalized_body, origin_kind, origin_id, run_id,
-session_id, status, supersedes_id, embedding_fingerprint, created_at, updated_at, quote
+session_id, status, supersedes_id, embedding_fingerprint, created_at, updated_at, quote, scope
 """
 
 _OPERATION_INDEXES = (
@@ -214,6 +215,18 @@ _OPERATION_INDEXES = (
 
 def _vector_text(vector: Vector) -> str:
     return "[" + ",".join(f"{float(value):g}" for value in vector) + "]"
+
+
+def _in_scope(param: int) -> str:
+    """The predicate that keeps a record with no scope, or one in the scopes bound at ``$param``.
+
+    The parameter is a text array, or NULL for every scope: see ``_scope_param``.
+    """
+    return f"(${param}::text[] IS NULL OR scope IS NULL OR scope = ANY(${param}::text[]))"
+
+
+def _scope_param(scopes: Collection[str] | None) -> list[str] | None:
+    return None if scopes is None else sorted(set(scopes))
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,6 +410,7 @@ class PostgresMemoryStore:
                     "bm25_language",
                     "last_change_id",
                     "quote",
+                    "scope",
                 },
                 "dlightrag_memory_operations": {
                     "change_id",
@@ -592,6 +606,7 @@ class PostgresMemoryStore:
             )
 
         before: tuple[MemoryRecord, ...] = ()
+        scope = operation.scope
         if supersedes_id:
             old_row = await conn.fetchrow(
                 _SELECT_ONE_FOR_UPDATE,
@@ -605,6 +620,8 @@ class PostgresMemoryStore:
                 )
             old = _row(old_row)
             before = (old,)
+            # A correction is the same statement in better words, so it holds where it held.
+            scope = old.scope
             await conn.execute(
                 _MARK_SUPERSEDED,
                 operation.owner_id,
@@ -623,6 +640,7 @@ class PostgresMemoryStore:
             created_at=now,
             updated_at=now,
             quote=operation.quote,
+            scope=scope,
         )
         await _insert_record(self, conn, record=record, embedding=embedding, change_id=change_id)
         return (
@@ -950,6 +968,10 @@ class PostgresMemoryStore:
             raise MemoryWriteRejectedError(
                 "A fuse of records of different kinds must say which kind the result is."
             )
+        scopes = {source.scope for source in active_sources}
+        if len(scopes) != 1:
+            # Merging records that hold in different work would widen one of them.
+            raise MemoryWriteRejectedError("Fuse needs records of one scope.")
         duplicate = await conn.fetchrow(
             _SELECT_ACTIVE_NORMALIZED_FOR_UPDATE,
             operation.owner_id,
@@ -978,6 +1000,7 @@ class PostgresMemoryStore:
             created_at=now,
             updated_at=now,
             quote=operation.quote,
+            scope=next(iter(scopes)),
         )
         await _insert_record(self, conn, record=record, embedding=embedding, change_id=change_id)
         return (
@@ -1177,13 +1200,14 @@ class PostgresMemoryStore:
         return await self._write(operation)
 
     async def list_standing(
-        self, *, owner_id: str, limit: int
+        self, *, owner_id: str, limit: int, scopes: Collection[str] | None = None
     ) -> tuple[tuple[MemoryRecord, ...], int]:
-        """The newest active preferences and experiences, and how many there are."""
+        """The newest active preferences and experiences in ``scopes``, and how many there are."""
         cap = max(1, min(int(limit), 100))
+        in_scope = _scope_param(scopes)
 
         async def operation(conn: PGConnection) -> tuple[tuple[MemoryRecord, ...], int]:
-            rows = await conn.fetch(_SELECT_STANDING, owner_id, list(STANDING_KINDS), cap)
+            rows = await conn.fetch(_SELECT_STANDING, owner_id, list(STANDING_KINDS), cap, in_scope)
             if rows:
                 return tuple(_row(row) for row in rows), int(rows[0]["standing_total"])
             return (), 0
@@ -1224,8 +1248,13 @@ class PostgresMemoryStore:
 
         return await self._read(operation)
 
-    async def search(self, *, owner_id: str, query: str, limit: int) -> tuple[SearchCandidate, ...]:
+    async def search(
+        self, *, owner_id: str, query: str, limit: int, scopes: Collection[str] | None = None
+    ) -> tuple[SearchCandidate, ...]:
         """Return the records of every kind each leg has evidence for, in per-leg rank order.
+
+        Only records in ``scopes`` are candidates: every leg filters before its limit, so a
+        record out of scope can neither be returned nor crowd one in scope out.
 
         Exact matches restate the query. Sparse keeps records sharing a content
         word with it (BM25 score above zero). Dense keeps records at or above the
@@ -1236,11 +1265,12 @@ class PostgresMemoryStore:
         key = normalized_body(query)
         floor = self._embedder.relevance_floor if self._dense else None
         queried = None if floor is None else await self._bounded_query_embedding(query)
+        in_scope = _scope_param(scopes)
 
         async def operation(conn: PGConnection) -> tuple[SearchCandidate, ...]:
             candidates = [
                 SearchCandidate(record=_row(row), leg="exact", score=2.0)
-                for row in await conn.fetch(_SEARCH_EXACT, owner_id, key, cap)
+                for row in await conn.fetch(_SEARCH_EXACT, owner_id, key, cap, in_scope)
             ]
             # Each language the owner writes in, under its own analyzer: a
             # Chinese question naming Python still meets an English fact.
@@ -1251,7 +1281,7 @@ class PostgresMemoryStore:
                 if language not in self._bm25_languages:
                     continue
                 for hit in await conn.fetch(
-                    build_bm25_sql(language=language, limit=cap), text, owner_id
+                    build_bm25_sql(language=language, limit=cap), text, owner_id, in_scope
                 ):
                     score = float(hit["score"])
                     if score <= 0:
@@ -1265,6 +1295,7 @@ class PostgresMemoryStore:
                     queried.space,
                     _vector_text(queried.vector),
                     cap,
+                    in_scope,
                 )
                 candidates.extend(
                     SearchCandidate(record=_row(row), leg="dense", score=float(row["score"]))
@@ -1432,6 +1463,7 @@ def _record_json(record: MemoryRecord) -> dict[str, Any]:
         "owner_id": record.owner_id,
         "provenance": _provenance_json(record.provenance),
         "quote": record.quote,
+        "scope": record.scope,
         "status": record.status,
         "supersedes_id": record.supersedes_id,
         "updated_at": None if record.updated_at is None else record.updated_at.isoformat(),
@@ -1454,6 +1486,8 @@ def _records_json(value: Any) -> tuple[MemoryRecord, ...]:
             created_at=_datetime_value(row.get("created_at")),
             updated_at=_datetime_value(row.get("updated_at")),
             quote=str(row["quote"]) if row.get("quote") is not None else None,
+            # A snapshot journaled before scopes existed has no key: its record held everywhere.
+            scope=str(row["scope"]) if row.get("scope") is not None else None,
         )
         for row in rows
     )
@@ -1523,6 +1557,7 @@ def _insert_params(
         store._languages.language_of(record.body),  # noqa: SLF001
         _uuid(change_id, label="change_id"),
         record.quote,
+        record.scope,
     )
 
 
@@ -1540,6 +1575,7 @@ def _restore_batch_json(
                 "normalized_body": normalized_body(record.body),
                 "quote": record.quote,
                 "run_id": record.provenance.run_id,
+                "scope": record.scope,
                 "session_id": record.provenance.session_id,
                 "source_id": source_id,
                 "supersedes_id": record.supersedes_id,
@@ -1620,9 +1656,9 @@ _INSERT = """
 INSERT INTO dlightrag_memory_records (
     owner_id, memory_id, kind, body, normalized_body, origin_kind, origin_id, run_id,
     session_id, status, supersedes_id, embedding_fingerprint, created_at, updated_at,
-    bm25_language, last_change_id, quote
+    bm25_language, last_change_id, quote, scope
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 ON CONFLICT (owner_id, memory_id) DO NOTHING
 RETURNING memory_id
 """
@@ -1631,9 +1667,10 @@ _INSERT_WITH_EMBEDDING = """
 INSERT INTO dlightrag_memory_records (
     owner_id, memory_id, kind, body, normalized_body, origin_kind, origin_id, run_id,
     session_id, status, supersedes_id, embedding_fingerprint, embedding, created_at, updated_at,
-    bm25_language, last_change_id, quote
+    bm25_language, last_change_id, quote, scope
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $18::halfvec, $13, $14, $15, $16, $17)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $19::halfvec, $13, $14, $15, $16, $17,
+        $18)
 ON CONFLICT (owner_id, memory_id) DO NOTHING
 RETURNING memory_id
 """
@@ -1712,7 +1749,7 @@ _INSERT_RESTORED_BATCH = """
 INSERT INTO dlightrag_memory_records (
     owner_id, memory_id, kind, body, normalized_body, origin_kind, origin_id, run_id,
     session_id, status, supersedes_id, embedding_fingerprint, created_at, updated_at,
-    bm25_language, last_change_id, quote
+    bm25_language, last_change_id, quote, scope
 )
 SELECT
     $1,
@@ -1731,7 +1768,8 @@ SELECT
     $4,
     record->>'bm25_language',
     $6::uuid,
-    record->>'quote'
+    record->>'quote',
+    record->>'scope'
 FROM jsonb_array_elements($5::jsonb) AS record
 ON CONFLICT (owner_id, memory_id) DO NOTHING
 RETURNING memory_id
@@ -1744,7 +1782,7 @@ _INSERT_RESTORED_BATCH_WITH_EMBEDDING = """
 INSERT INTO dlightrag_memory_records (
     owner_id, memory_id, kind, body, normalized_body, origin_kind, origin_id, run_id,
     session_id, status, supersedes_id, embedding_fingerprint, embedding, created_at, updated_at,
-    bm25_language, last_change_id, quote
+    bm25_language, last_change_id, quote, scope
 )
 SELECT
     $1,
@@ -1764,7 +1802,8 @@ SELECT
     $4,
     record->>'bm25_language',
     $6::uuid,
-    record->>'quote'
+    record->>'quote',
+    record->>'scope'
 FROM jsonb_array_elements($5::jsonb) AS record
 LEFT JOIN dlightrag_memory_records AS source
     ON source.owner_id = $1 AND source.memory_id = (record->>'source_id')::uuid
@@ -1859,6 +1898,7 @@ _SELECT_STANDING = f"""
 SELECT {_RECORD_COLUMNS}, COUNT(*) OVER () AS standing_total
 FROM dlightrag_memory_records
 WHERE owner_id = $1 AND status = 'active' AND kind = ANY($2::text[])
+  AND {_in_scope(4)}
 ORDER BY updated_at DESC, memory_id DESC
 LIMIT $3
 """  # noqa: S608 - interpolates only the trusted _RECORD_COLUMNS constant
@@ -1872,7 +1912,7 @@ _RUN_CHANGES_LIMIT = 100
 _SELECT_RUN_CHANGES = """
 SELECT record.owner_id, record.memory_id, record.kind, record.body, record.origin_kind,
        record.origin_id, record.run_id, record.session_id, record.status, record.supersedes_id,
-       record.created_at, record.updated_at, record.quote,
+       record.created_at, record.updated_at, record.quote, record.scope,
        record.last_change_id AS change_id, change.operation AS change_operation
 FROM dlightrag_memory_records AS record
 JOIN dlightrag_memory_operations AS change
@@ -1895,6 +1935,7 @@ _SEARCH_EXACT = f"""
 SELECT {_RECORD_COLUMNS}
 FROM dlightrag_memory_records
 WHERE owner_id = $1 AND status = 'active' AND normalized_body = $2
+  AND {_in_scope(4)}
 LIMIT $3
 """  # noqa: S608 - interpolates only the trusted _RECORD_COLUMNS constant
 
@@ -1904,6 +1945,7 @@ FROM dlightrag_memory_records
 WHERE owner_id = $1 AND status = 'active'
   AND embedding_fingerprint = $2
   AND embedding IS NOT NULL
+  AND {_in_scope(5)}
 ORDER BY embedding <=> $3::halfvec
 LIMIT $4
 """  # noqa: S608 - interpolates only the trusted _RECORD_COLUMNS constant
@@ -1933,6 +1975,7 @@ def _row(row: Any) -> MemoryRecord:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         quote=str(row["quote"]) if row["quote"] is not None else None,
+        scope=str(row["scope"]) if row["scope"] is not None else None,
     )
 
 

@@ -77,7 +77,7 @@ function declaredFamilies(): RegExp[] {
   return families;
 }
 
-/** The keys of one source-file map literal, e.g. `const MODE_LABELS = {...}`. */
+/** The keys of one source-file map literal, e.g. `const REASON_LABELS = {...}`. */
 function mapKeys(relative: string, name: string, keyPattern = /^\s*([A-Za-z][\w]*):/gm): string[] {
   const source = readFileSync(join(FRONTEND_DIR, relative), 'utf8');
   const block = source.match(new RegExp(`${name}[^{]*\\{([\\s\\S]*?)\\n\\}`))?.[1];
@@ -179,11 +179,7 @@ test('every offered agent effort has a zh label and aria entry', () => {
   assertClosedFamily('chatComposer.effortAria.', levels);
 });
 
-test('mode, phase, and reconnect families hold exactly their mapped members', () => {
-  const modes = mapKeys('ui/chat-composer.ts', 'const MODE_LABELS');
-  assert.deepEqual(modes, ['auto', 'fast', 'research']);
-  assertClosedFamily('chatComposer.mode.', modes);
-  assertClosedFamily('chatComposer.modeAria.', modes);
+test('phase and reconnect families hold exactly their mapped members', () => {
   assertClosedFamily('chatFeature.phase.', mapKeys('lib/turn-projection.ts', 'ANSWER_PHASE_LABELS'));
   const states = mapKeys('ui/chat-message-list.ts', 'ANSWER_RECONNECT_COPY', /^ {2}(\w+): \{/gm);
   assert.deepEqual(states, ['running', 'stopping']);

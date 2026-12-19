@@ -3,7 +3,7 @@
 ## Status
 
 Accepted and implemented: every enabled Connection's tool definitions are declared whole on every
-Research request, and a Run reads its servers' resources on demand through three shared tools.
+request, and a Run reads its servers' resources on demand through three shared tools.
 The three resource tools are pinned in the Agent Run Plan like every other tool, the server's
 bounded `initialize` instructions are pinned with its generation and attributed in the prompt, and
 the Connections projection states each published catalogue's tool count and declaration cost. No
@@ -37,7 +37,7 @@ server.
 Two concrete pressures named the limits of that shape. On 2026-10-22 Notion's remote MCP server
 published 65 tools in a 342,733-byte catalogue, with a largest input schema of 160,357 bytes; the
 shipped per-tool bound of 128 KiB refused it, so discovery published nothing, and a deployment that
-admits it declares that whole catalogue on every request. The cost is real and is now visible in
+admits it declares that whole catalogue on every request. The cost is real and is visible in
 Settings rather than hidden or capped. Separately, Notion's create-pages tools ask the model to
 read the server's own Markdown specification resource
 (`notion://docs/notion-flavored-markdown-spec`), which no tool declaration can carry; servers
@@ -45,11 +45,10 @@ document themselves as resources.
 
 ## Decision
 
-**Declare every pinned definition whole.** A Research Run pins each enabled Connection's published
+**Declare every pinned definition whole.** A Run pins each enabled Connection's published
 tool definitions in its Agent Run Plan and declares all of them on every request. There is no search
 meta-tool, no ranking, no deferral, no per-Run declaration budget, and no per-tool selection: the
-model sees every tool it may call, and the plan is the whole truth about authority. Fast still has
-no MCP tools, and nothing about Grants, consent, enablement, the dispatch gate, failure behavior,
+model sees every tool it may call, and the plan is the whole truth about authority. Nothing about Grants, consent, enablement, the dispatch gate, failure behavior,
 or retention changes.
 
 **The product control is the Connection's switch.** Enabling a Connection authorizes every tool it
@@ -65,7 +64,7 @@ declines, not as a recommendation it follows.
 
 **The cost is shown, not capped.** The Connections projection gains `tool_count` and
 `declaration_tokens`: the published catalogue's size and the estimated tokens its declarations add
-to one Research request, measured with the same estimator the runtime's accounting uses. Both are
+to one request, measured with the same estimator the runtime's accounting uses. Both are
 null until a catalogue is published, and a disabled Connection's estimate is hypothetical and still
 shown. The card states it as `≈ N tokens per request · M tools` (the zh copy renders the same
 figures as `≈ N 个 token/请求 · M 个工具`), so an owner sees what switching a catalogue on costs
@@ -75,7 +74,7 @@ a definition, but the estimate is display, not a budget: the whole declared arra
 acceptance measurement, so a Run whose model cannot hold it is refused before admission rather
 than silently overfull.
 
-**Resources are read on demand.** A Research Run with at least one enabled Connection that has a
+**Resources are read on demand.** A Run with at least one enabled Connection that has a
 published catalogue (and, where that generation names a Grant, an active one) composes three
 shared, pinned tools, one set for every
 Connection rather than one set per server:
@@ -86,7 +85,8 @@ Connection rather than one set per server:
 - `mcp_read_resource(connection, uri)` returns one resource's text, and describes a binary resource
   (URI, media type, base64 length) rather than passing bytes to the model.
 
-`connection` is the token the Run's system prompt lists — the Connection's label as the prompt
+`connection` is the token the Run's prompt lists — the line `Connections available for MCP
+resources: …` of the reference message below, which gives each Connection's label as the prompt
 renders it, with a duplicated label disambiguated by the Connection id's first eight hex characters
 in parentheses (extended if those would still collide), guaranteed unique and refused if a pinned
 input repeats one — and never the Connection id; it is bounded to 80 characters, a listing cursor to
@@ -166,7 +166,7 @@ enablement, and the pending-effect contract are unchanged.
 
 ## Consequences
 
-- A Research request carries the whole pinned tool array. A large catalogue therefore costs its
+- A request carries the whole pinned tool array. A large catalogue therefore costs its
   declarations on every request; the Settings estimate makes the number visible before enabling,
   and nothing truncates or defers a definition to hide it.
 - The declaration array and the external guidance are byte-stable for a Run: both are pinned at
@@ -181,7 +181,7 @@ enablement, and the pending-effect contract are unchanged.
   attributed, and carried as a reference message rather than system prose, but a hostile server
   can still write text that tries to persuade the model, so the framing and the bounded authority
   are mitigated, not eliminated.
-- The Notion catalogue now publishes where the deployment raises `max_schema_bytes` to its 256 KiB
+- The Notion catalogue publishes where the deployment raises `max_schema_bytes` to its 256 KiB
   ceiling, its declaration cost is stated in Settings, and the Markdown specification its tools
   ask for is readable through `mcp_read_resource` without a search meta-tool.
 - Grants, OAuth scopes, enablement and consent, the dispatch gate, failure behavior, and retention

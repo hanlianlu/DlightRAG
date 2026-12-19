@@ -39,6 +39,7 @@ def _listed(records: tuple[MemoryRecord, ...]) -> list[dict[str, str | None]]:
             "body": r.body,
             "written_at_utc": recall_time(r),
             "quote": r.quote,
+            "scope": r.scope,
         }
         for r in records
     ]
@@ -143,8 +144,9 @@ def build_memory_server(memory: Memory, *, subject: str) -> MCPServer:
             "Look up the owner's memories relevant to a query, the standing preferences and "
             "experiences, and the newest other memories, with the ids needed before "
             "replacing, forgetting, merging or undoing one. Each memory carries written_at_utc, "
-            "when it was last written, to the hour, and a quote where the owner's own words stand "
-            "behind it. Context only; never citable."
+            "when it was last written, to the hour, a quote where the owner's own words stand "
+            "behind it, and a scope where it holds only in one kind of work. Context only; never "
+            "citable."
         ),
         annotations=ToolAnnotations(read_only_hint=True),
     )

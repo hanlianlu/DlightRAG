@@ -1,8 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Browser presentation for Application-owned Web Conversation records."""
 
-import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 from dlightrag.adapters.http.browser.conversation_models import (
@@ -11,6 +10,7 @@ from dlightrag.adapters.http.browser.conversation_models import (
     ConversationCommand,
     ConversationGoalState,
     ConversationHistory,
+    ConversationMessage,
     ConversationSchedule,
     ConversationSummary,
     ConversationTurn,
@@ -50,6 +50,8 @@ from dlightrag.application.web_conversations.models import (
 from dlightrag.application.web_conversations.service import (
     WebAnswerDelivery as ApplicationAnswerDelivery,
 )
+from dlightrag.application.web_conversations.transcript import reader_visible_query
+from dlightrag.engine.agent.skill_protection import ReaderView
 from dlightrag.engine.evidence.citations.sources import SourceDownloadLinkBuilder
 
 WEB_SOURCE_DOWNLOAD_BASE = "/web/api/files/raw"
@@ -61,9 +63,7 @@ def _is_image_mime(mime_type: str | None) -> bool:
 
 
 def project_answer_delivery(
-    delivery: ApplicationAnswerDelivery,
-    *,
-    mask_reader_text: Callable[[str], str] | None = None,
+    delivery: ApplicationAnswerDelivery, *, reader: ReaderView
 ) -> AnswerDeliveryReceipt:
     """Project a send the server delivered to the live Run instead of a new turn."""
     return AnswerDeliveryReceipt(
@@ -71,7 +71,7 @@ def project_answer_delivery(
         message=(
             None
             if delivery.queued is None
-            else project_queued_message(delivery.queued, mask_reader_text=mask_reader_text)
+            else project_queued_message(delivery.queued, reader=reader)
         ),
         run_id=delivery.steered_run_id,
         control_sequence=delivery.control_sequence,
@@ -79,43 +79,34 @@ def project_answer_delivery(
 
 
 def project_queued_message(
-    message: ApplicationQueuedMessage,
-    *,
-    mask_reader_text: Callable[[str], str] | None = None,
+    message: ApplicationQueuedMessage, *, reader: ReaderView
 ) -> QueuedMessage:
     """Project one queued message into the browser model.
 
     ``content`` is the caller's own words; it passes the same protected-text gate a
     command's input does, because a reader may have pasted Skill text into it.
     """
-    content = message.content
-    if mask_reader_text is not None:
-        content = mask_reader_text(content)
     return QueuedMessage(
         message_id=message.message_id,
-        content=content,
+        content=reader(message.content),
         position=message.position,
         created_at=message.created_at,
     )
 
 
 def project_conversation_goal(
-    goal: ConversationGoal,
-    *,
-    mask_reader_text: Callable[[str], str] | None = None,
+    goal: ConversationGoal, *, reader: ReaderView
 ) -> ConversationGoalState:
     """Project an Application goal into its browser model.
 
-    ``mask_reader_text`` is the reader's content gate: a goal's objective is human prose and
-    its blocked reason is the model's own sentence about why it stopped, so both are
-    reader-facing text like an answer and pass the same gate (ADR 0061).
+    ``reader`` is the reader's view: a goal's objective is human prose and its blocked reason
+    is the model's own sentence about why it stopped, so both are reader-facing text like an
+    answer and pass the same gate (ADR 0061).
     """
-    objective = goal.objective
+    objective = reader(goal.objective)
     blocked_reason = goal.blocked_reason
-    if mask_reader_text is not None:
-        objective = mask_reader_text(objective)
-        if blocked_reason is not None:
-            blocked_reason = mask_reader_text(blocked_reason)
+    if blocked_reason is not None:
+        blocked_reason = reader(blocked_reason)
     return ConversationGoalState(
         conversation_id=goal.conversation_id,
         goal_id=goal.goal_id,
@@ -151,25 +142,6 @@ def project_conversation_summary(
     )
 
 
-_GOAL_ROUND_PROMPT = re.compile(
-    r'^<goal_round>\s*Objective: "(?P<objective>.*?)"\s*Round: (?P<round>\d+)/(?P<rounds>\d+)',
-    re.DOTALL,
-)
-
-
-def reader_visible_query(query: str) -> str:
-    """The words a linked turn shows the reader, which are not always the words its Run read.
-
-    A goal round's prompt carries the objective and the round inside the harness wrapper the model
-    needs; the transcript names the same facts without showing that markup.
-    """
-    match = _GOAL_ROUND_PROMPT.match(query)
-    if match is None:
-        return query
-    objective = " ".join(match.group("objective").split())
-    return f"Goal round {match.group('round')}/{match.group('rounds')}: {objective}"
-
-
 def project_conversation_history(
     page: ConversationHistoryPage,
     *,
@@ -178,7 +150,7 @@ def project_conversation_history(
     visual_workspaces: set[str] | None = None,
     image_rewrites: Mapping[str, Mapping[str, str]] | None = None,
     attestations: Mapping[str, ArtifactAttestation] | None = None,
-    mask_reader_text: Callable[[str], str] | None = None,
+    reader: ReaderView,
 ) -> ConversationHistory:
     """Project one bounded durable page into browser presentation models.
 
@@ -186,14 +158,14 @@ def project_conversation_history(
     each external image the run stored bytes for; a run absent from it renders
     exactly what its answer wrote. ``attestations`` carries the derived Artifact record per run id,
     for the same reason and with the same rule: a run absent from it renders exactly what its answer
-    wrote, which is what every run did before the record existed. ``mask_reader_text`` is the
-    reader's content gate, applied to every answer, context and source passage on the page
-    (ADR 0061).
+    wrote, which is what every run did before the record existed. ``reader`` is the reader's
+    view, applied to every answer, context and source passage on the page (ADR 0061).
     """
     rewrites = image_rewrites or {}
     records = attestations or {}
     return ConversationHistory(
         conversation=_head_summary(page.conversation),
+        independent=page.conversation.independent,
         turns=[
             project_conversation_turn(
                 turn,
@@ -201,22 +173,32 @@ def project_conversation_history(
                 visual_workspaces=visual_workspaces,
                 image_rewrites=rewrites.get(turn.run.run_id),
                 attestation=records.get(turn.run.run_id),
-                mask_reader_text=mask_reader_text,
+                reader=reader,
             )
             for turn in page.turns
         ],
         commands=[
-            project_conversation_command(command, mask_reader_text=mask_reader_text)
-            for command in getattr(page, "commands", ())
+            project_conversation_command(command, reader=reader) for command in page.commands
+        ],
+        messages=[
+            ConversationMessage(
+                message_id=message.message_id,
+                sequence=message.sequence,
+                direction=message.direction,
+                other_conversation_id=message.other_conversation_id,
+                other_title=None if message.other_title is None else reader(message.other_title),
+                text=reader(message.text),
+                wake=message.wake,
+                created_at=message.created_at,
+            )
+            for message in page.messages
         ],
         next_cursor=next_cursor,
     )
 
 
 def project_conversation_command(
-    command: ApplicationConversationCommand,
-    *,
-    mask_reader_text: Callable[[str], str] | None = None,
+    command: ApplicationConversationCommand, *, reader: ReaderView
 ) -> ConversationCommand:
     """Project one persisted command event into its browser model.
 
@@ -227,22 +209,17 @@ def project_conversation_command(
     protected text, so every string value except the fixed enum fields passes the same
     gate. The browser can then draw the localized result without reopening a leak.
     """
-    command_input = command.input
-    result = command.result
-    if mask_reader_text is not None:
-        command_input = mask_reader_text(command_input)
-        result = mask_reader_text(result)
     result_data = (
         None
         if command.result_data is None
-        else _mask_command_result_data(command.result_data, mask_reader_text)
+        else _mask_command_result_data(command.result_data, reader)
     )
     return ConversationCommand(
         command_id=command.command_id,
         sequence=command.sequence,
         name=command.name,
-        input=command_input,
-        result=result,
+        input=reader(command.input),
+        result=reader(command.result),
         tone=command.tone,
         created_at=command.created_at,
         result_data=result_data,
@@ -254,15 +231,12 @@ def project_conversation_command(
 _RESULT_DATA_ENUM_KEYS = frozenset({"kind", "phase", "code", "reason"})
 
 
-def _mask_command_result_data(
-    value: Mapping[str, Any],
-    mask_reader_text: Callable[[str], str] | None,
-) -> dict[str, Any]:
-    """Apply the reader content gate to the prose inside a structured command result."""
+def _mask_command_result_data(value: Mapping[str, Any], reader: ReaderView) -> dict[str, Any]:
+    """Apply the reader's view to the prose inside a structured command result."""
 
     def _mask(item: Any, *, key: str | None = None) -> Any:
-        if mask_reader_text is not None and isinstance(item, str):
-            return item if key in _RESULT_DATA_ENUM_KEYS else mask_reader_text(item)
+        if isinstance(item, str):
+            return item if key in _RESULT_DATA_ENUM_KEYS else reader(item)
         if isinstance(item, Mapping):
             return {
                 str(child_key): _mask(child, key=str(child_key))
@@ -282,7 +256,7 @@ def project_conversation_turn(
     visual_workspaces: set[str] | None = None,
     image_rewrites: Mapping[str, str] | None = None,
     attestation: ArtifactAttestation | None = None,
-    mask_reader_text: Callable[[str], str] | None = None,
+    reader: ReaderView,
 ) -> ConversationTurn:
     """Render one linked turn from the authoritative state of its run.
 
@@ -295,7 +269,7 @@ def project_conversation_turn(
     ``attestation`` is the record the caller derived for this turn's Run -- the same record the live
     Answer published, stamped here by the same helper, so a reader who reopens a conversation sees
     what the reader who watched it saw. The derivation is asynchronous and this projection is not,
-    which is why it arrives as an argument. ``mask_reader_text`` is the reader's content gate: the
+    which is why it arrives as an argument. ``reader`` is the reader's view: the
     answer, the contexts and the source evidence this turn hands a reader pass it, and nothing
     else does (ADR 0061). A turn draws no retrieval contexts (only the answer, its parts and its
     sources), so the projection skips them instead of paying the gate for text no reader sees.
@@ -315,7 +289,7 @@ def project_conversation_turn(
             run_id=run.run_id,
             artifact_url_prefix="/web/api/answer",
             run_resource_prefix=RUN_RESOURCE_URL_BASE,
-            mask_reader_text=mask_reader_text,
+            reader=reader,
             include_contexts=False,
         )
         projected = stamp_when_publishing(projected, attestation=attestation)
@@ -348,11 +322,11 @@ def project_conversation_turn(
         usage=dict((run.result or {}).get("usage") or {}),
         error_kind=run.error_kind,
         error_message=run.error_message,
-        child_count=turn.child_count,
         answer_sequence=turn.answer_sequence,
         feedback=(
             None if turn.feedback is None else TurnFeedback.model_validate(turn.feedback.payload())
         ),
+        quiet=turn.quiet,
         created_at=turn.created_at,
     )
 
@@ -374,6 +348,7 @@ def project_run_activity(activity: ApplicationWebRunActivity) -> WebRunActivity:
         started_at=activity.started_at,
         finished_at=activity.finished_at,
         goal_round=activity.goal_round,
+        quiet=activity.quiet,
     )
 
 

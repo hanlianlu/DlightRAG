@@ -20,6 +20,8 @@ from dlightrag.application.corpus_admin.service import (
     workspace_id_for_name,
     workspace_ids_for_names,
 )
+from dlightrag.application.skills import reader_view
+from dlightrag.engine.agent.skill_protection import ReaderView
 
 
 def idempotency_key(request: Request) -> str | None:
@@ -36,6 +38,16 @@ def resolve_workspace(ws: str | None, request: Request) -> str:
 
 def get_access_gate(request: Request, subject: AccessSubject) -> AccessGate:
     return AccessGate(get_application(request).access_control, subject)
+
+
+async def request_reader(request: Request, user: AccessSubject) -> ReaderView:
+    """What the caller is shown of a protected Skill's text (ADR 0046, ADR 0061).
+
+    The one place a REST surface asks: an administrator is shown the record as it stands, anyone
+    else the placeholders.
+    """
+    application = get_application(request)
+    return await reader_view(application.skill_protection, application.access_control, user)
 
 
 async def enforce_access(

@@ -40,8 +40,8 @@ points into the deep reference that stays lookup-only.
 _Avoid_: checklist, summary, cheat sheet
 
 **required read**:
-A declared, whole-document read by `load_skill`; only coverage from the first character to the last
-satisfies it, and a `write_to` copy never does.
+A declared document that the Run's `read` calls covered from its first line to its last, at one digest;
+a `cat` in a shell, or a copy of the file, never satisfies it.
 _Avoid_: required reading, mandatory document
 
 **goal**:

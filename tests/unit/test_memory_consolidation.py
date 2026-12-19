@@ -2,6 +2,7 @@
 """The host-neutral half of a Session Memory Pass: prompt, verdict and plan."""
 
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -9,6 +10,7 @@ from dlightrag_memory import MemoryProvenance, MemoryRecord
 from dlightrag_memory.consolidation import (
     CONTEXT_ASSISTANT_CHARS,
     CONTEXT_ROUNDS,
+    GENERAL_SCOPE,
     PASS_MUTATION_LIMIT,
     ConsolidationVerdict,
     ConversationTurn,
@@ -17,9 +19,16 @@ from dlightrag_memory.consolidation import (
     consolidation_request,
     plan_consolidation,
     planned_operation,
+    resolved_scope,
     verified_quote,
 )
-from dlightrag_memory.policy import MEMORY_QUOTE_LIMIT, evaluate_memory_operation
+from dlightrag_memory.memory import recall_label, recall_record_cost
+from dlightrag_memory.policy import (
+    MEMORY_QUOTE_LIMIT,
+    RECALL_LINE_OVERHEAD,
+    RECALL_SCOPE_OVERHEAD,
+    evaluate_memory_operation,
+)
 
 _CONTEXT = (
     "Earlier in this conversation (context only — remember nothing from it unless the "
@@ -55,9 +64,14 @@ def _plan(
     handles: Mapping[int, str],
     record_limit: int = 5,
     owner_words: tuple[str, ...] = (),
+    scopes: tuple[str, ...] = (),
 ) -> tuple[PlannedWrite, ...]:
     return plan_consolidation(
-        verdict, handles=handles, record_limit=record_limit, owner_words=owner_words
+        verdict,
+        handles=handles,
+        record_limit=record_limit,
+        owner_words=owner_words,
+        scopes=scopes,
     )
 
 
@@ -291,7 +305,9 @@ def test_a_listed_memory_carries_when_it_was_last_written_to_the_hour_in_utc() -
 
 
 def _shown(
-    turns: tuple[ConversationTurn, ...], context_turns: tuple[ConversationTurn, ...] = ()
+    turns: tuple[ConversationTurn, ...],
+    context_turns: tuple[ConversationTurn, ...] = (),
+    scopes: tuple[str, ...] = (),
 ) -> list[str]:
     """The turns part of a request's user message: everything before the memories."""
     request = consolidation_request(
@@ -300,6 +316,7 @@ def _shown(
         candidates=(),
         session_records=(),
         record_limit=5,
+        scopes=scopes,
     )
     return request.messages[1]["content"].split("\n\nExisting memories")[0].splitlines()
 
@@ -558,6 +575,31 @@ def test_the_prompt_asks_for_the_owners_words_and_the_shape_shows_where_they_go(
     assert "{quote_limit}" not in prompt
 
 
+def test_the_prompt_keeps_what_a_tool_or_a_site_refused_out_of_experience() -> None:
+    prompt = " ".join(
+        consolidation_request(
+            turns=(ConversationTurn("user", "one"),),
+            candidates=(),
+            session_records=(),
+            record_limit=5,
+        )
+        .messages[0]["content"]
+        .split()
+    )
+
+    assert (
+        "A refusal, an error or a limit that a tool, a skill, the deployment or a site's status "
+        "code caused (a 403, a blocked domain, a missing tool) is the state of that one run's "
+        "environment, not knowledge of the world or of a source, so it is no experience: an "
+        "experience says what a source provides and how to read it."
+    ) in prompt
+    # The example that shows it: an Agent's report of a blocked site writes nothing.
+    assert (
+        'sec.gov 这次返回了 403，这个域名被拒绝，读不到申报原文。" '
+        'Existing: (none) Answer: {"writes": []}'
+    ) in prompt
+
+
 def test_a_listed_memory_shows_the_owners_words_behind_it_under_it() -> None:
     def memory(memory_id: str, body: str, quote: str | None) -> MemoryRecord:
         return MemoryRecord(
@@ -589,3 +631,164 @@ def test_a_listed_memory_shows_the_owners_words_behind_it_under_it() -> None:
     third = lines.index("[3] (preference) Tables first.")
     assert lines[third + 1] == '  owner said: "表格放在最前面"'
     assert request.handles == {1: "a", 2: "b", 3: "c"}
+
+
+# ------------------------------------------------------------------------------------ scopes
+
+_SCOPES = ("report-writing", "source-research")
+
+
+@pytest.mark.parametrize(
+    ("kind", "stated", "scopes", "expected"),
+    [
+        # A preference or a fact takes no scope, whatever the verdict stated or the work listed.
+        ("preference", "source-research", _SCOPES, None),
+        ("fact", None, _SCOPES, None),
+        # An experience in a conversation that loaded nothing is general.
+        ("experience", "source-research", (), None),
+        # "*" is the model saying, in so many words, that it holds in any work.
+        ("experience", GENERAL_SCOPE, _SCOPES, None),
+        # A listed name is taken as it stands, not only the one loaded last.
+        ("experience", "report-writing", _SCOPES, "report-writing"),
+        # Saying nothing, or naming what was not listed, is read as the narrow answer.
+        ("experience", None, _SCOPES, "source-research"),
+        ("experience", "something-else", _SCOPES, "source-research"),
+    ],
+)
+def test_the_scope_of_a_new_record_is_settled_in_one_place(
+    kind: str, stated: str | None, scopes: tuple[str, ...], expected: str | None
+) -> None:
+    assert resolved_scope(kind, stated, scopes) == expected  # type: ignore[arg-type]
+
+
+def test_the_request_lists_the_scopes_the_conversation_worked_in_after_the_newest_part() -> None:
+    turns = (ConversationTurn("user", "hi"),)
+
+    assert _shown(turns, scopes=_SCOPES) == [
+        _NEWEST,
+        "[user] hi",
+        "",
+        "Scopes this conversation worked in (the named procedures the Agent loaded, latest last):",
+        "- report-writing",
+        "- source-research",
+    ]
+    # With none the section is omitted entirely, and the request is what it was.
+    assert _shown(turns) == [_NEWEST, "[user] hi"]
+    request = consolidation_request(
+        turns=turns, candidates=(), session_records=(), record_limit=5, scopes=_SCOPES
+    )
+    assert request.scopes == _SCOPES
+
+
+def test_the_prompt_asks_an_experience_where_it_holds_and_keeps_the_rest_of_the_rules() -> None:
+    prompt = " ".join(
+        consolidation_request(
+            turns=(ConversationTurn("user", "one"),),
+            candidates=(),
+            session_records=(),
+            record_limit=5,
+        )
+        .messages[0]["content"]
+        .split()
+    )
+
+    assert 'give every experience a "scope"' in prompt
+    assert 'Answer "*" only for an experience that would hold in any work' in prompt
+    assert "a procedure's own rule or check imposed belongs to that scope, never to" in prompt
+    assert (
+        '- scope, on an experience and only when scopes are listed: one listed name, or "*".'
+        in (prompt)
+    )
+
+
+def test_an_add_carries_the_scope_it_resolves_to_and_a_correction_or_merge_carries_none() -> None:
+    def write(action: str, kind: str, scope: str | None, *targets: int) -> VerdictWrite:
+        return VerdictWrite(
+            action=action,  # type: ignore[arg-type]
+            kind=kind,  # type: ignore[arg-type]
+            body=f"{action} {kind} {scope}",
+            targets=list(targets),
+            scope=scope,
+        )
+
+    planned = _plan(
+        _verdict(
+            write("add", "experience", "report-writing"),
+            write("add", "experience", GENERAL_SCOPE),
+            write("add", "experience", None),
+            write("add", "preference", "report-writing"),
+            write("update", "experience", "report-writing", 1),
+            write("fuse", "experience", "report-writing", 2, 3),
+        ),
+        handles={1: "a", 2: "b", 3: "c"},
+        scopes=_SCOPES,
+    )
+
+    assert [write.scope for write in planned] == [
+        "report-writing",
+        None,
+        "source-research",
+        None,
+        None,
+        None,
+    ]
+    # The same verdict in a conversation that loaded nothing scopes nothing.
+    unscoped = _plan(_verdict(write("add", "experience", "report-writing")), handles={}, scopes=())
+    assert [write.scope for write in unscoped] == [None]
+
+
+def test_a_scope_goes_into_the_stored_plan_and_only_an_add_puts_it_in_its_operation() -> None:
+    add = PlannedWrite(
+        action="add", kind="experience", body="Needs a header.", scope="report-writing"
+    )
+    provenance = MemoryProvenance(origin_kind="session_pass", origin_id="s:1-9", session_id="s")
+
+    assert PlannedWrite.from_json(add.to_json()) == add
+    assert add.to_json()["scope"] == "report-writing"
+    operation = planned_operation(
+        add, index=0, owner_id="o", provenance=provenance, pass_key="pass:s:1-9"
+    )
+    evaluate_memory_operation(operation)
+    assert operation.scope == "report-writing"
+    # A plan stored before scopes existed has no key and loads as general.
+    stored = add.to_json()
+    del stored["scope"]
+    assert PlannedWrite.from_json(stored) == replace(add, scope=None)
+    # A correction and a merge are never given one: the policy would refuse it, and the store
+    # gives them the scope of the records they replace.
+    for write in (
+        PlannedWrite(action="update", kind="experience", body="x", target_ids=("m",), scope="s"),
+        PlannedWrite(action="fuse", kind="experience", body="x", target_ids=("a", "b"), scope="s"),
+    ):
+        planned = planned_operation(
+            write, index=1, owner_id="o", provenance=provenance, pass_key="pass:s:1-9"
+        )
+        assert planned.scope is None
+        evaluate_memory_operation(planned)
+
+
+def test_a_scoped_record_is_labelled_and_charged_for_the_scope_it_carries() -> None:
+    plain = replace(_record("m-1", "Needs a header."), kind="experience")
+    scoped = replace(plain, scope="report-writing")
+
+    assert recall_label(plain) == "(experience)"
+    assert recall_label(scoped) == "(experience for report-writing)"
+    assert recall_label(replace(scoped, updated_at=datetime(2026, 12, 13, 19, 30, tzinfo=UTC))) == (
+        "(experience for report-writing, 2026-12-13 19:00)"
+    )
+    assert recall_record_cost(plain) == len(plain.body) + RECALL_LINE_OVERHEAD
+    assert recall_record_cost(scoped) == recall_record_cost(plain) + len("report-writing") + 5
+    assert RECALL_SCOPE_OVERHEAD == len(" for ") == 5
+
+
+def test_the_numbered_lists_the_pass_shows_name_the_scope_of_a_record() -> None:
+    scoped = replace(_record("a", "Needs a header."), kind="experience", scope="report-writing")
+    request = consolidation_request(
+        turns=(ConversationTurn("user", "hi"),),
+        candidates=(scoped,),
+        session_records=(),
+        record_limit=5,
+        scopes=_SCOPES,
+    )
+
+    assert "[1] (experience for report-writing) Needs a header." in request.messages[1]["content"]

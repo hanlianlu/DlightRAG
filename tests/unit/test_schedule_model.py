@@ -44,7 +44,6 @@ def _schedule(cadence: Cadence | None = None) -> Schedule:
         principal=USER,
         name="Weekly review",
         prompt="Summarize the week.",
-        mode="research",
         workspaces=["alpha"],
         target=Target.NEW_CONVERSATION,
         cadence=cadence or _cadence("0 * * * *"),
@@ -207,11 +206,9 @@ def test_a_new_schedule_waits_for_the_first_slot_after_now() -> None:
         {"name": "x" * 121},
         {"prompt": " "},
         {"prompt": "x" * 20_001},
-        {"mode": "auto"},
         {"workspaces": []},
         {"max_tokens_per_day": 0},
         {"goal_max_rounds": 0},
-        {"goal_max_rounds": 2, "mode": "fast"},
         {"goal_max_rounds": 2, "prompt": "x" * 2_001},
     ],
 )
@@ -221,7 +218,6 @@ def test_a_schedule_with_a_bad_part_is_refused(changes: dict[str, Any]) -> None:
         "principal": USER,
         "name": "Weekly review",
         "prompt": "Summarize.",
-        "mode": "research",
         "workspaces": ["alpha"],
         "target": Target.NEW_CONVERSATION,
         "cadence": _cadence("0 * * * *"),
@@ -259,7 +255,6 @@ def _goal_schedule(rounds: int = 4) -> Schedule:
         principal=USER,
         name="Goal review",
         prompt="Finish the review.",
-        mode="research",
         workspaces=["alpha"],
         target=Target.SAME_CONVERSATION,
         cadence=_cadence("0 * * * *"),
@@ -278,8 +273,6 @@ def test_a_goal_schedule_keeps_its_cap_and_edits_it_under_the_goals_own_rules() 
     assert goal.edit(principal=USER, now=NOW, name="Other").goal_max_rounds == 4
     with pytest.raises(ScheduleInputError, match="positive integer"):
         goal.edit(principal=USER, now=NOW, goal_max_rounds=0)
-    with pytest.raises(ScheduleInputError, match="research mode"):
-        goal.edit(principal=USER, now=NOW, mode="fast")
     with pytest.raises(ScheduleInputError, match="at most 2000 characters"):
         goal.edit(principal=USER, now=NOW, prompt="x" * 2_001)
 
@@ -315,7 +308,6 @@ def test_a_schedule_a_database_cannot_hold_is_refused_before_it_is_stored(
         "principal": USER,
         "name": "Weekly review",
         "prompt": "Summarize.",
-        "mode": "research",
         "workspaces": ["alpha"],
         "target": Target.NEW_CONVERSATION,
         "cadence": _cadence("0 * * * *"),

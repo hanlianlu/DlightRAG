@@ -32,6 +32,8 @@ import type {AnswerSourceOpenDetail} from './answer-presentation.ts';
 import type {ComposerWorkspaceDropDetail} from './chat-composer.ts';
 import type {
   ChatContentChangeDetail,
+  ChatIndependence,
+  ChatIndependenceChangeDetail,
   ChatRunActivityDetail,
   ChatRunningChangeDetail,
   DlChatFeature,
@@ -83,6 +85,7 @@ const EMPTY_BOOTSTRAP: WebBootstrap = {
   agentEffort: {levels: [], default: null},
   answerFeedbackEnabled: false,
   canManageModels: false,
+  canManageRuntimePolicies: false,
   pushEnabled: false,
   pushVapidPublicKey: null,
   observability: null,
@@ -109,6 +112,7 @@ export class DlApp extends LightElement {
     bootState: {state: true},
     signedOut: {state: true},
     hasMessages: {state: true},
+    independence: {state: true},
     conversationExpanded: {state: true},
     conversationCompact: {state: true},
     inspectorOpen: {state: true},
@@ -128,6 +132,9 @@ export class DlApp extends LightElement {
   /** The server no longer accepts this page's sign-in; nothing else renders. */
   declare signedOut: boolean;
   declare hasMessages: boolean;
+  /** What the open conversation says of its independence from the owner's others, which the Chat states and
+   *  this bar draws beside the Agentspace button. */
+  declare independence: ChatIndependence;
   declare conversationExpanded: boolean;
   declare conversationCompact: boolean;
   declare inspectorOpen: boolean;
@@ -188,6 +195,7 @@ export class DlApp extends LightElement {
     this.bootState = 'loading';
     this.signedOut = false;
     this.hasMessages = false;
+    this.independence = {kind: 'hidden'};
     this.conversationExpanded = false;
     this.conversationCompact = false;
     this.inspectorOpen = false;
@@ -421,13 +429,14 @@ export class DlApp extends LightElement {
                   <dl-workspace-scope class="workspace-selector" id="workspace-selector"
                     .handles=${this.handles} ?inert=${shellModal}></dl-workspace-scope>
                   <div class="topbar-spacer" ?inert=${shellModal}></div>
-                  <button class="topbar-btn" id="agentspace-btn" type="button"
+                  ${this.#independenceControl(shellModal)}
+                  <button class="dl-btn dl-btn-quiet" id="agentspace-btn" type="button"
                           aria-label=${msg('Agentspace', {id: 'app.agentspace'})}
                           ?inert=${shellModal} @click=${this.#openAgentspace}>
                     ${icon('agentspace', {size: 'sm', className: 'files-button-icon'})}
                     <span class="files-button-label">${msg('Agentspace', {id: 'app.agentspace'})}</span>
                   </button>
-                  <button class="topbar-btn" id="files-btn" type="button"
+                  <button class="dl-btn dl-btn-quiet" id="files-btn" type="button"
                           aria-label=${msg('Files', {id: 'app.files'})}
                           ?inert=${shellModal} @click=${this.#openFiles}>
                     ${icon('files', {size: 'sm', className: 'files-button-icon'})}
@@ -444,6 +453,7 @@ export class DlApp extends LightElement {
                   .interactionLocked=${panelInteractionLocked}
                   ?inert=${blockingShellModal || this.canvasWide}
                   @dl-chat-content-change=${this.#chatContentChanged}
+                  @dl-chat-independence-change=${this.#chatIndependenceChanged}
                   @dl-chat-background-click=${this.#chatBackgroundClick}
                   @dl-chat-run-action=${this.#chatRunAction}
                   @dl-run-activity=${this.#runActivity}></dl-chat-feature>
@@ -478,6 +488,7 @@ export class DlApp extends LightElement {
         <dl-settings-dialog
           .handles=${this.handles}
           .canManageModels=${bootstrap.canManageModels}
+          .canManagePolicies=${bootstrap.canManageRuntimePolicies}
           .deleteAllConversations=${this.#requestDeleteAllConversations}
         ></dl-settings-dialog>
         ${this.#dialogs()}
@@ -689,6 +700,52 @@ export class DlApp extends LightElement {
 
   #chatContentChanged(event: CustomEvent<ChatContentChangeDetail>): void {
     this.hasMessages = event.detail.hasMessages;
+  }
+
+  #chatIndependenceChanged(event: CustomEvent<ChatIndependenceChangeDetail>): void {
+    this.independence = event.detail.independence;
+  }
+
+  /** The conversation's independence from the owner's others, as the bar says it: a toggle while the
+   *  conversation has no turn (read-only while the page's first message waits for Retry, showing what that
+   *  message asked), a quiet mark where one began independent, nothing otherwise. The words are the same in
+   *  each, and the name of the toggle does not change with its state. What each says beyond its name is a
+   *  description the assistive technology reads, not only a tooltip. */
+  #independenceControl(shellModal: boolean): TemplateResult | typeof nothing {
+    const name = msg('Independent run', {id: 'app.independent'});
+    const hint = msg('Reads and contacts none of my other conversations', {id: 'app.independentHint'});
+    const independence = this.independence;
+    if (independence.kind === 'choice') {
+      const locked = msg('Fixed by the message waiting to be sent again; edit that message to change it', {
+        id: 'app.independentLocked',
+      });
+      return html`
+        <button class="dl-btn dl-btn-quiet" id="independent-btn" type="button"
+                aria-label=${name} aria-pressed=${String(independence.chosen)}
+                aria-describedby=${independence.locked ? 'independent-hint independent-locked' : 'independent-hint'}
+                title=${independence.locked ? locked : hint}
+                ?disabled=${independence.locked}
+                ?inert=${shellModal} @click=${this.#toggleIndependent}>
+          ${icon('independent', {size: 'sm', className: 'files-button-icon'})}
+          <span class="files-button-label">${name}</span>
+        </button>
+        <span class="dl-sr-only" id="independent-hint">${hint}</span>
+        ${independence.locked ? html`<span class="dl-sr-only" id="independent-locked">${locked}</span>` : nothing}`;
+    }
+    if (independence.kind === 'mark') {
+      return html`
+        <span class="dl-tag topbar-independent-mark" id="independent-mark" data-independent-mark
+              role="img" aria-label=${name} aria-describedby="independent-mark-hint" title=${hint}>
+          ${icon('independent', {size: 'sm', className: 'files-button-icon'})}
+          <span class="files-button-label" aria-hidden="true">${name}</span>
+        </span>
+        <span class="dl-sr-only" id="independent-mark-hint">${hint}</span>`;
+    }
+    return nothing;
+  }
+
+  #toggleIndependent(): void {
+    this.querySelector<DlChatFeature>('dl-chat-feature')?.toggleIndependent();
   }
 
   /** The policy the bootstrap states, built once for it: the Shell draws again for every change of the

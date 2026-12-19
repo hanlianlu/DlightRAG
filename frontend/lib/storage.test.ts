@@ -28,24 +28,24 @@ test('preferences round-trip, and null removes one', () => {
   const storage = memoryStorage();
   useStorage(() => storage);
 
-  assert.equal(readStored('dlightrag.mode'), null);
-  writeStored('dlightrag.mode', 'research');
-  assert.equal(readStored('dlightrag.mode'), 'research');
-  writeStored('dlightrag.mode', null);
-  assert.equal(readStored('dlightrag.mode'), null);
+  assert.equal(readStored('dlightrag.preference'), null);
+  writeStored('dlightrag.preference', 'compact');
+  assert.equal(readStored('dlightrag.preference'), 'compact');
+  writeStored('dlightrag.preference', null);
+  assert.equal(readStored('dlightrag.preference'), null);
 });
 
 test('blocked storage reads as unset and drops writes without throwing', () => {
   useStorage(() => { throw new DOMException('denied', 'SecurityError'); });
-  assert.equal(readStored('dlightrag.mode'), null);
-  assert.doesNotThrow(() => { writeStored('dlightrag.mode', 'fast'); });
+  assert.equal(readStored('dlightrag.preference'), null);
+  assert.doesNotThrow(() => { writeStored('dlightrag.preference', 'wide'); });
 
   const failing = memoryStorage();
   failing.setItem = () => { throw new DOMException('full', 'QuotaExceededError'); };
   failing.getItem = () => { throw new DOMException('denied', 'SecurityError'); };
   useStorage(() => failing);
-  assert.equal(readStored('dlightrag.mode'), null);
-  assert.doesNotThrow(() => { writeStored('dlightrag.mode', 'fast'); });
+  assert.equal(readStored('dlightrag.preference'), null);
+  assert.doesNotThrow(() => { writeStored('dlightrag.preference', 'wide'); });
 });
 
 test('only a change to localStorage on this origin counts as a preference change', () => {

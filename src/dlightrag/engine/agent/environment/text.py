@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Strict text decoding and line-ending preservation for path tools."""
+"""Strict text decoding, line-ending preservation and the one way a text is split into lines."""
 
 from __future__ import annotations
 
@@ -55,16 +55,48 @@ def _from_decoded(text: str, encoding: str, *, bom: bytes = b"") -> DecodedText:
     mixed = sum(1 for count in (crlf, cr, lf) if count > 0) > 1
     if crlf and not cr and not lf:
         newline = "\r\n"
-        presented = text.replace("\r\n", "\n")
     elif cr and not crlf and not lf:
         newline = "\r"
-        presented = text.replace("\r", "\n")
     else:
         newline = "\n"
-        presented = text.replace("\r\n", "\n").replace("\r", "\n")
     return DecodedText(
-        text=presented, encoding=encoding, newline=newline, mixed_newlines=mixed, bom=bom
+        text=lf_text(text), encoding=encoding, newline=newline, mixed_newlines=mixed, bom=bom
     )
 
 
-__all__ = ["DecodedText", "decode_agentspace_text", "encode_agentspace_text"]
+def lf_text(text: str) -> str:
+    """*text* with every line break a line feed: a carriage return, alone or before one, is one.
+
+    A workspace ``read`` shows a file this way, and a Resource's text is made this way, so the three
+    readers (``read``, ``grep`` on a ``materialize(format='markdown')`` copy, ``read_resource``)
+    count the same lines.
+    """
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def split_lines(text: str) -> list[str]:
+    """*text* as its lines, each keeping its line feed; the last has none when the text has no final one.
+
+    Only a line feed ends a line. ``str.splitlines`` also ends one at a form feed, U+2028 and a few
+    more, which a converted document can hold and ripgrep does not count.
+    """
+    lines = [line + "\n" for line in text.split("\n")]
+    lines[-1] = lines[-1][:-1]
+    if not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def line_count(text: str) -> int:
+    """How many lines *text* has, as :func:`split_lines` splits it."""
+    return text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+
+
+__all__ = [
+    "DecodedText",
+    "decode_agentspace_text",
+    "encode_agentspace_text",
+    "lf_text",
+    "line_count",
+    "split_lines",
+]

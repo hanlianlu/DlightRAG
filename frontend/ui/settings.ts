@@ -19,6 +19,7 @@
 
 import {msg, str} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
+import {createRef, ref, type Ref} from 'lit/directives/ref.js';
 import type {MemoryOperationEvent} from '../api/memory.ts';
 import {type IconName, icon, rovingFocusKeydown} from '../design-system/index.ts';
 import {PHONE_DIALOG_MEDIA} from '../lib/breakpoints.ts';
@@ -35,6 +36,7 @@ import {languageLabel} from './settings-language.ts';
 import './settings-memory.ts';
 import './settings-models.ts';
 import './settings-notifications.ts';
+import './settings-policies.ts';
 import './settings-privacy.ts';
 import './settings-skills.ts';
 import type {SettingsSection, SettingsSummary} from './settings-summary.ts';
@@ -62,7 +64,7 @@ const SECTIONS: readonly [SectionDefinition, ...SectionDefinition[]] = [
     icon: 'connections',
     label: () => msg('Connections', {id: 'settings.connections'}),
     description: () => msg(
-      'External MCP servers that Research runs can call. Turning the first one on asks you to confirm once.',
+      'External MCP servers that the agent can call. Turning the first one on asks you to confirm once.',
       {id: 'settings.connectionsDescription'},
     ),
   },
@@ -141,6 +143,16 @@ const SECTIONS: readonly [SectionDefinition, ...SectionDefinition[]] = [
       {id: 'settings.modelsDescription'},
     ),
   },
+  {
+    section: 'policies',
+    group: 'deployment',
+    icon: 'policies',
+    label: () => msg('Runtime policies', {id: 'settings.policies'}),
+    description: () => msg(
+      'Settings an administrator changes while the product runs: what each user is offered and how far automatic work is trusted.',
+      {id: 'settings.policiesDescription'},
+    ),
+  },
 ];
 
 const GROUPS: readonly {group: Group; label: () => string}[] = [
@@ -217,6 +229,18 @@ function statusOf(
         : msg('Off', {id: 'settings.status.notificationsOff'});
       return {short: label, detail: label};
     }
+    case 'policies':
+      // No count beside the name: a number of policies that differ from their defaults says nothing the list itself
+      // does not say better, with its tags. The line under the name (a phone's list, and the row's description for
+      // assistive technology) says it in words.
+      return summary.changed === 0
+        ? {short: '', detail: msg('All at their defaults', {id: 'settings.status.policiesDefault'})}
+        : {
+          short: '',
+          detail: summary.changed === 1
+            ? msg('1 changed from its default', {id: 'settings.status.policiesOne'})
+            : msg(str`${summary.changed} changed from their defaults`, {id: 'settings.status.policies'}),
+        };
     case 'models':
       return {
         short: summary.connections === 0 ? '' : String(summary.connections),
@@ -235,7 +259,9 @@ export class DlSettingsDialog extends LightElement {
     handles: {attribute: false},
     deleteAllConversations: {attribute: false},
     canManageModels: {attribute: false},
+    canManagePolicies: {attribute: false},
     mounted: {state: true},
+    discarding: {state: true},
     page: {state: true},
     level: {state: true},
     summaries: {state: true},
@@ -245,8 +271,12 @@ export class DlSettingsDialog extends LightElement {
   declare deleteAllConversations: (returnFocus?: HTMLElement | null) => Promise<boolean>;
   /** The bootstrap says the reader holds `models.manage`: only then is the Models page theirs to see. */
   declare canManageModels: boolean;
+  /** The bootstrap says the reader holds `runtime_policy.manage`: only then is the Runtime policies page theirs to see. */
+  declare canManagePolicies: boolean;
   /** The pages are in the dialog: it is open, or it is about to be. */
   declare mounted: boolean;
+  /** What the discard dialog is asking about while it asks: the pages that hold something not saved. */
+  declare discarding: {models: boolean; policies: boolean};
   declare page: SettingsSection;
   /** What a phone shows: the section list, or the page the reader chose. */
   declare level: 'list' | 'page';
@@ -254,13 +284,25 @@ export class DlSettingsDialog extends LightElement {
 
   #returnFocus: HTMLElement | null = null;
   readonly #phone = new MediaController(this, PHONE_DIALOG_MEDIA);
+  readonly #dialogRef: Ref<HTMLDialogElement> = createRef();
+  readonly #discardDialogRef: Ref<HTMLDialogElement> = createRef();
+  readonly #pageTitleRef: Ref<HTMLElement> = createRef();
+  readonly #pageBodyRef: Ref<HTMLElement> = createRef();
+  readonly #memoryPageRef: Ref<HTMLElementTagNameMap['dl-settings-memory']> = createRef();
+  readonly #modelsPageRef: Ref<HTMLElementTagNameMap['dl-settings-models']> = createRef();
+  readonly #policiesPageRef: Ref<HTMLElementTagNameMap['dl-settings-policies']> = createRef();
+  readonly #noticeToastRef: Ref<HTMLElementTagNameMap['dl-toast-region']> = createRef();
+  readonly #errorToastRef: Ref<HTMLElementTagNameMap['dl-toast-region']> = createRef();
+  readonly #navRefs = new Map<SettingsSection, Ref<HTMLButtonElement>>();
 
   constructor() {
     super();
     this.handles = productionHandles();
     this.deleteAllConversations = async () => false;
     this.canManageModels = false;
+    this.canManagePolicies = false;
     this.mounted = false;
+    this.discarding = {models: false, policies: false};
     this.page = 'connections';
     this.level = 'list';
     this.summaries = {};
@@ -273,7 +315,7 @@ export class DlSettingsDialog extends LightElement {
 
   protected override updated(changed: PropertyValues<this>): void {
     // A page opens at its top, whatever the one before it was scrolled to.
-    if (changed.has('page')) this.querySelector<HTMLElement>('[data-page-body]')?.scrollTo({top: 0});
+    if (changed.has('page')) this.#pageBodyRef.value?.scrollTo({top: 0});
   }
 
   /** Open Settings on a page. A page that is named opens on a phone too; otherwise a phone opens on the list. */
@@ -290,6 +332,8 @@ export class DlSettingsDialog extends LightElement {
     }
     // A page the reader is not offered (Models, without `models.manage`) is no page to open on.
     const target = this.#sections().some((item) => item.section === page) ? page : undefined;
+    // Asked from inside Settings for a page that is not theirs, the reader stays where they are.
+    if (page !== undefined && target === undefined && this.#dialog()?.open) return;
     this.page = target ?? 'connections';
     this.level = target === undefined ? 'list' : 'page';
     this.mounted = true;
@@ -313,13 +357,14 @@ export class DlSettingsDialog extends LightElement {
 
   /** Hand one live Profile Memory fact from Chat to the page that turns it into a receipt. */
   handleMemoryOperation(event: MemoryOperationEvent): void {
-    this.querySelector('dl-settings-memory')?.handleOperation(event);
+    this.#memoryPageRef.value?.handleOperation(event);
   }
 
   /** The pages this reader is offered. */
   #sections(): readonly SectionDefinition[] {
     return SECTIONS.filter((item) => {
       if (item.section === 'models') return this.canManageModels;
+      if (item.section === 'policies') return this.canManagePolicies;
       return true;
     });
   }
@@ -335,6 +380,7 @@ export class DlSettingsDialog extends LightElement {
     const isPage = (section: SettingsSection): boolean => this.page === section;
     return html`
       <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title"
+              ${ref(this.#dialogRef)}
               @click=${this.#scrimClick} @cancel=${this.#cancelled} @close=${this.#closed}
               @dl-settings-summary=${this.#summarized} @dl-toast-request=${this.#toastRequested}>
         <div class=${styles.frame} data-level=${this.level}>
@@ -357,15 +403,18 @@ export class DlSettingsDialog extends LightElement {
               <dl-icon-button class=${styles.back} name="previous" size="md"
                 aria-label=${msg('Back', {id: 'settings.back'})}
                 @click=${this.#back}></dl-icon-button>
-              <h3 id="settings-page-title" class=${styles.paneTitle} tabindex="-1">${definition.label()}</h3>
+              <h3 id="settings-page-title" class=${styles.paneTitle} tabindex="-1"
+                  ${ref(this.#pageTitleRef)}>${definition.label()}</h3>
             </header>
-            <div class="${styles.paneBody} ${definition.fills ? styles.paneFill : ''}" data-page-body>
+            <div class="${styles.paneBody} ${definition.fills ? styles.paneFill : ''}" data-page-body
+                 ${ref(this.#pageBodyRef)}>
               <p class=${styles.description}>${definition.description()}</p>
               ${this.mounted ? html`
                 <dl-settings-connections class=${styles.page} ?hidden=${!isPage('connections')}></dl-settings-connections>
                 <dl-settings-agent-accounts class=${styles.page}
                   ?hidden=${!isPage('agent-accounts')}></dl-settings-agent-accounts>` : nothing}
-              <dl-settings-memory class="${styles.page} ${styles.pageFill}" .active=${this.mounted}
+              <dl-settings-memory class="${styles.page} ${styles.pageFill}" ${ref(this.#memoryPageRef)}
+                .active=${this.mounted}
                 .current=${isPage('memory')} ?hidden=${!isPage('memory')}></dl-settings-memory>
               ${this.mounted ? html`
                 <dl-settings-skills class=${styles.page} ?hidden=${!isPage('skills')}></dl-settings-skills>
@@ -378,17 +427,21 @@ export class DlSettingsDialog extends LightElement {
                   ?hidden=${!isPage('notifications')}></dl-settings-notifications>` : nothing}
               ${this.#renderDeploymentExtras(isPage)}
               ${this.mounted && this.canManageModels ? html`
-                <dl-settings-models class=${styles.page} ?hidden=${!isPage('models')}></dl-settings-models>` : nothing}
+                <dl-settings-models class=${styles.page} ${ref(this.#modelsPageRef)}
+                  ?hidden=${!isPage('models')}></dl-settings-models>` : nothing}
+              ${this.mounted && this.canManagePolicies ? html`
+                <dl-settings-policies class=${styles.page} ${ref(this.#policiesPageRef)}
+                  ?hidden=${!isPage('policies')}></dl-settings-policies>` : nothing}
             </div>
           </section>
         </div>
         ${this.mounted ? html`
-          <dl-toast-region class="toast"></dl-toast-region>
-          <dl-toast-region class="toast" tone="error"></dl-toast-region>` : nothing}
-        <dialog id="settings-discard" class="confirm-dialog" aria-labelledby="settings-discard-title">
+          <dl-toast-region class="toast" ${ref(this.#noticeToastRef)}></dl-toast-region>
+          <dl-toast-region class="toast" tone="error" ${ref(this.#errorToastRef)}></dl-toast-region>` : nothing}
+        <dialog id="settings-discard" class="confirm-dialog" aria-labelledby="settings-discard-title"
+                ${ref(this.#discardDialogRef)}>
           <form method="dialog" novalidate>
-            <h2 id="settings-discard-title">${msg('Discard unpublished model changes?', {id: 'settings.discardTitle'})}</h2>
-            <p>${msg('Your changes to the models have not been published. Closing Settings discards them.', {id: 'settings.discardBody'})}</p>
+            ${this.#discardWords()}
             <div class="dl-dialog-actions">
               <button type="submit" value="cancel">${msg('Keep editing', {id: 'settings.keepEditing'})}</button>
               <button type="submit" value="discard" class="dl-dialog-danger">${msg('Discard', {id: 'settings.discard'})}</button>
@@ -411,6 +464,7 @@ export class DlSettingsDialog extends LightElement {
     const current = this.mounted && this.page === item.section && (!phone || this.level === 'page');
     return html`
       <button class="dl-nav-item ${phone ? 'dl-nav-item--list' : ''}" type="button" data-section=${item.section}
+        ${ref(this.#navItemRef(item.section))}
         aria-current=${current ? 'page' : nothing}
         aria-labelledby=${label} aria-describedby=${status.detail ? detail : nothing}
         @click=${() => { void this.#select(item.section); }}>
@@ -424,20 +478,42 @@ export class DlSettingsDialog extends LightElement {
       </button>`;
   }
 
+  #navItemRef(section: SettingsSection): Ref<HTMLButtonElement> {
+    let itemRef = this.#navRefs.get(section);
+    if (!itemRef) {
+      itemRef = createRef<HTMLButtonElement>();
+      this.#navRefs.set(section, itemRef);
+    }
+    return itemRef;
+  }
+
+  #navButtons(): HTMLButtonElement[] {
+    const sections = this.#sections();
+    const buttons: HTMLButtonElement[] = [];
+    for (const {group} of GROUPS) {
+      for (const item of sections) {
+        if (item.group !== group) continue;
+        const button = this.#navRefs.get(item.section)?.value;
+        if (button) buttons.push(button);
+      }
+    }
+    return buttons;
+  }
+
   #dialog(): HTMLDialogElement | null {
-    return this.querySelector<HTMLDialogElement>('#settings-dialog');
+    return this.#dialogRef.value ?? null;
   }
 
   #pageTitle(): HTMLElement | null {
-    return this.querySelector<HTMLElement>('#settings-page-title');
+    return this.#pageTitleRef.value ?? null;
   }
 
   /** Where focus starts: the page the reader is on, or the top of the list on a phone. */
   #focusEntry(): void {
     if (!this.#phone.matches) {
-      this.querySelector<HTMLElement>('.dl-nav-item[aria-current="page"]')?.focus();
+      this.#navItemRef(this.page).value?.focus();
     } else if (this.level === 'list') {
-      this.querySelector<HTMLElement>('.dl-nav-item')?.focus();
+      this.#navButtons()[0]?.focus();
     } else {
       this.#pageTitle()?.focus();
     }
@@ -456,7 +532,7 @@ export class DlSettingsDialog extends LightElement {
     const leaving = this.page;
     this.level = 'list';
     await this.updateComplete;
-    this.querySelector<HTMLElement>(`.dl-nav-item[data-section="${leaving}"]`)?.focus();
+    this.#navItemRef(leaving).value?.focus();
   };
 
   #close = (): void => {
@@ -465,16 +541,46 @@ export class DlSettingsDialog extends LightElement {
 
   /** Close Settings, asking first when the Models page holds changes that were not published: closing tears it down. */
   async #requestClose(): Promise<void> {
-    const confirm = this.querySelector<HTMLDialogElement>('#settings-discard');
+    const confirm = this.#discardDialogRef.value;
     if (this.#holdsUnpublished() && confirm) {
+      this.discarding = this.#unsaved();
+      await this.updateComplete;
       const answer = await modalResult(this, confirm, () => undefined, this.lifetime);
       if (answer !== 'discard') return;
     }
     this.#dialog()?.close();
   }
 
+  /** What Closing Settings would lose: the Models page's changes that were not published, the Runtime policies
+   *  page's that were not saved, or both. */
+  #unsaved(): {models: boolean; policies: boolean} {
+    return {
+      models: this.#modelsPageRef.value?.dirty ?? false,
+      policies: this.#policiesPageRef.value?.dirty ?? false,
+    };
+  }
+
   #holdsUnpublished(): boolean {
-    return this.querySelector('dl-settings-models')?.dirty ?? false;
+    const {models, policies} = this.#unsaved();
+    return models || policies;
+  }
+
+  /** The question the discard dialog asks, in words for the page whose changes it would lose. */
+  #discardWords(): TemplateResult {
+    const {models, policies} = this.discarding;
+    if (models && policies) {
+      return html`
+        <h2 id="settings-discard-title">${msg('Discard unsaved changes?', {id: 'settings.discardBothTitle'})}</h2>
+        <p>${msg('Your changes to the models have not been published and your changes to Runtime policies have not been saved. Closing Settings discards them.', {id: 'settings.discardBothBody'})}</p>`;
+    }
+    if (policies) {
+      return html`
+        <h2 id="settings-discard-title">${msg('Discard unsaved policy changes?', {id: 'settings.discardPoliciesTitle'})}</h2>
+        <p>${msg('Your changes to Runtime policies have not been saved. Closing Settings discards them.', {id: 'settings.discardPoliciesBody'})}</p>`;
+    }
+    return html`
+      <h2 id="settings-discard-title">${msg('Discard unpublished model changes?', {id: 'settings.discardTitle'})}</h2>
+      <p>${msg('Your changes to the models have not been published. Closing Settings discards them.', {id: 'settings.discardBody'})}</p>`;
   }
 
   /** Escape asks as the close button does. */
@@ -485,8 +591,8 @@ export class DlSettingsDialog extends LightElement {
   };
 
   #navKeydown = (event: KeyboardEvent): void => {
-    const items = [...this.querySelectorAll<HTMLElement>('.dl-nav-item')];
-    if (items.includes(event.target as HTMLElement)) rovingFocusKeydown(event, items);
+    const items = this.#navButtons();
+    if (items.includes(event.target as HTMLButtonElement)) rovingFocusKeydown(event, items);
   };
 
   #scrimClick = (event: MouseEvent): void => {
@@ -514,7 +620,8 @@ export class DlSettingsDialog extends LightElement {
     // What still awaits the reader outlives the dialog, an Undo and an error alike (one raised from the shell
     // while Settings was open is gone with it otherwise): the shell's regions take it over. Focus goes back to
     // where Settings was opened from, not to an Undo the reader never reached.
-    for (const toast of this.querySelectorAll('dl-toast-region')) {
+    for (const toast of [this.#noticeToastRef.value, this.#errorToastRef.value]) {
+      if (!toast) continue;
       const notice = toast.visible && !toast.pending ? toast.request : null;
       if (notice && (notice.action || toast.tone === 'error')) {
         requestToast(this, {...notice, tone: toast.tone, action: notice.action && {...notice.action, focus: false}});

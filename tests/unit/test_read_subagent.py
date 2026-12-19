@@ -208,6 +208,15 @@ async def test_after_reads_only_what_is_newer_and_points_to_the_next_page() -> N
     assert "#1 user: Find Acme's 2025 net revenue." in (await _read(host, after=0)).text_content
 
 
+async def test_a_result_the_child_read_from_a_protected_skill_is_shown_as_a_reader_is() -> None:
+    withheld = {**_tool(3, "read", "| Gate 3 | ROIC above 12% |"), "reader_text": "[...]"}
+
+    result = await _read(_host(_running([_user(1, "Go."), _assistant(2, "Reading."), withheld])))
+
+    assert "#3 tool read: [...]" in result.text_content
+    assert "ROIC" not in result.text_content
+
+
 async def test_a_child_that_has_said_nothing_yet_has_no_messages() -> None:
     result = await _read(_host(_running([])))
 

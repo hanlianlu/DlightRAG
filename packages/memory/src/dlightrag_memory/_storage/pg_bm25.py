@@ -238,6 +238,9 @@ async def served_bm25_languages(conn: Any, languages: Collection[str]) -> frozen
 def build_bm25_sql(*, language: str, limit: int) -> str:
     """Rank one owner's active records in one language through its BM25 index.
 
+    The parameters are the query text, the owner, and the scopes in effect: a text array of the
+    scopes a record may carry besides none, or NULL for every scope.
+
     The index's top-k scan stays near constant however many facts an owner
     keeps (19 ms at 10,000 facts, where scoring every fact took 360 ms), and it
     re-seeds until enough rows pass the owner filter. The language predicate
@@ -251,11 +254,12 @@ def build_bm25_sql(*, language: str, limit: int) -> str:
         "SELECT owner_id, memory_id, kind, body, normalized_body, "  # noqa: S608 - checked names
         "origin_kind, origin_id, run_id, session_id, status, supersedes_id, "
         "embedding_fingerprint, "
-        "created_at, updated_at, quote, "
+        "created_at, updated_at, quote, scope, "
         f"-(body <@> to_bm25query($1, '{name}')) AS score "
         "FROM dlightrag_memory_records "
         "WHERE owner_id = $2 AND status = 'active' "
         f"AND bm25_language = '{language}' "
+        "AND ($3::text[] IS NULL OR scope IS NULL OR scope = ANY($3::text[])) "
         f"ORDER BY body <@> to_bm25query($1, '{name}') "
         f"LIMIT {limit_value}"
     )

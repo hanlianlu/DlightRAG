@@ -370,6 +370,9 @@ class RunRepository(Protocol):
     async def load_tool_call_arguments(
         self, *, owner_id: str, run_id: str
     ) -> tuple[RunToolCall, ...]: ...
+    async def session_skill_records(
+        self, *, owner_id: str, run_id: str, session_id: str
+    ) -> tuple[tuple[tuple[str, Mapping[str, Any]], ...], ...]: ...
 
 
 class RunScheduler(Protocol):
@@ -454,6 +457,24 @@ class RunService:
         rather than as a call that did not happen.
         """
         return await self._store.load_tool_call_arguments(owner_id=owner_id, run_id=run_id)
+
+    async def session_skill_records(
+        self, *, owner_id: str, run_id: str
+    ) -> tuple[tuple[tuple[str, Mapping[str, Any]], ...], ...]:
+        """What the Runs before this Run, on the branch of its Session it continues, recorded.
+
+        Owner-scoped and read-only: a required read counts in the Session (ADR 0057), so the
+        attestation of one Run reads the records of the Runs that came before it. The Session is the
+        one the Run was accepted for, which its request says. One tuple of ``(event_type, payload)``
+        pairs per Run, oldest first; empty for a Run with no Session or no Session records.
+        """
+        record = await self._store.get_run(owner_id=owner_id, run_id=run_id)
+        session_id = str(record.request_input().get("agent_session_id") or "") if record else ""
+        if not session_id:
+            return ()
+        return await self._store.session_skill_records(
+            owner_id=owner_id, run_id=run_id, session_id=session_id
+        )
 
     def subscribe(
         self, *, owner_id: str, run_id: str, after_sequence: int = 0

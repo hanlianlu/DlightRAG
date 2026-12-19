@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import re
 from pathlib import PurePosixPath
+from urllib.parse import urlsplit
 
 from dlightrag.application.answer.errors import UnsupportedAttachmentTypeError
-from dlightrag.application.answer.mode import resource_role
 from dlightrag.engine.agent.run.resources.models import ResourceDecodeError
 from dlightrag.engine.agent.run.resources.text import decode_text
 from dlightrag.engine.ai.media import verify_web_image_bytes
@@ -57,8 +57,16 @@ READABLE_DOCUMENT_EXTENSIONS: tuple[str, ...] = tuple(
     sorted(CONVERTED_EXTENSIONS | TEXT_EXTENSIONS)
 )
 
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
 _EXTENSION = re.compile(r"[a-z0-9]{1,16}")
 _MEDIA_TYPE = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}")
+
+
+def is_image_resource(*, filename: str | None, mime_type: str | None) -> bool:
+    """Whether a resource is an image, by its declared media type or its name's suffix."""
+    mime = (mime_type or "").lower()
+    name = urlsplit(filename or "").path.lower()
+    return mime.startswith("image/") or name.endswith(_IMAGE_SUFFIXES)
 
 
 def require_readable_attachment(
@@ -77,7 +85,7 @@ def require_readable_attachment(
     extension = PurePosixPath(filename or "").suffix.lower().removeprefix(".")
     media_type = (declared_mime or "").split(";", 1)[0].strip().lower()
     if (
-        resource_role(filename=filename, mime_type=declared_mime) == "image"
+        is_image_resource(filename=filename, mime_type=declared_mime)
         or conversion_format(filename, declared_mime) is not None
         or extension in TEXT_EXTENSIONS
         or media_type.startswith("text/")

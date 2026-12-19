@@ -18,6 +18,7 @@ from dlightrag.application.answer.views.child_roster import (
     public_child_status,
 )
 from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER, ProtectedTextIndex
+from tests.support.reader_gate import reader_of
 
 _SECRET = b"child-roster-test-secret" * 2
 _RUN_ID = UUID("0199a0a0-0000-7000-8000-000000000077")
@@ -118,9 +119,9 @@ def test_public_child_status_gates_the_childs_summary() -> None:
         "result_handles": [],
     }
 
-    assert public_child_status(row)["summary"] == _PROTECTED_PARAGRAPH
+    assert public_child_status(row, reader=reader_of())["summary"] == _PROTECTED_PARAGRAPH
 
-    masked = public_child_status(row, mask_reader_text=_protected_index().mask)
+    masked = public_child_status(row, reader=reader_of(_protected_index()))
     assert masked["summary"] == MASK_PLACEHOLDER
 
 
@@ -139,7 +140,7 @@ def test_child_result_lineage_gates_the_terminal_outcome_summary() -> None:
         },
     }
 
-    lineage = child_result_lineage(row, mask_reader_text=_protected_index().mask)
+    lineage = child_result_lineage(row, reader=reader_of(_protected_index()))
 
     assert lineage is not None
     assert lineage["summary"] == MASK_PLACEHOLDER

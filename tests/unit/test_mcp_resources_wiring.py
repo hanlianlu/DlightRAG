@@ -13,13 +13,13 @@ from dlightrag.agent_modules.connections.module import (
     ConnectionsPin,
     ConnectionsResolved,
 )
-from dlightrag.application.answer.execution.acceptance import research_history_input_measure
+from dlightrag.application.answer.context import ContextAssembler
+from dlightrag.application.answer.execution.acceptance import agent_history_input_measure
 from dlightrag.application.answer.prompts.agent import agent_control_prompt
-from dlightrag.application.answer.research.context import ContextAssembler
 from dlightrag.engine.agent.run.bindings import (
     ConnectionResourceOperations,
     ConnectionSurface,
-    ResearchToolClaim,
+    RunToolClaim,
 )
 from dlightrag.engine.agent.run.composer import bind, compose, restore_pins
 from dlightrag.engine.agent.run.contract import NO_FACTS, RunFacts
@@ -28,7 +28,7 @@ from dlightrag.engine.agent.session.plan import AgentToolPlan
 from dlightrag.engine.agent.tools.contracts import ToolDeclaration, ToolResult, declaration_tokens
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
 from dlightrag.engine.evidence.ledger import EvidenceLedger
-from tests.support.modules import PORTLESS_MODULES, RESEARCH_ACCEPTED, run_services
+from tests.support.modules import ACCEPTED, PORTLESS_MODULES, run_services
 from tests.support.tool_helpers import tool_runtime
 
 _RESOURCE_TOOLS = {"mcp_list_resources", "mcp_list_resource_templates", "mcp_read_resource"}
@@ -50,7 +50,7 @@ def _host(surface: tuple[ConnectionSurface, ...]) -> RunMcpResourceHost:
     return RunMcpResourceHost(
         surface=surface,
         operations=AsyncMock(spec=ConnectionResourceOperations),
-        claim=ResearchToolClaim("owner", "run", "worker", 1, AsyncMock()),
+        claim=RunToolClaim("owner", "run", "worker", 1, AsyncMock()),
     )
 
 
@@ -81,7 +81,7 @@ def test_resource_tools_are_pinned_only_for_a_run_with_connections() -> None:
     modules = PORTLESS_MODULES
     declared = compose(modules, _accepted(connections=True)).declarations
     run = _run(_surface())
-    pins = restore_pins(modules, RESEARCH_ACCEPTED, run)
+    pins = restore_pins(modules, ACCEPTED, run)
     composition = compose(modules, pins)
     bound = bind(modules, pins, composition, run)
 
@@ -96,8 +96,8 @@ def test_resource_tools_are_pinned_only_for_a_run_with_connections() -> None:
     none_run = _run(None)
     unbound = bind(
         modules,
-        restore_pins(modules, RESEARCH_ACCEPTED, none_run),
-        compose(modules, restore_pins(modules, RESEARCH_ACCEPTED, none_run)),
+        restore_pins(modules, ACCEPTED, none_run),
+        compose(modules, restore_pins(modules, ACCEPTED, none_run)),
         none_run,
     )
     assert not (_RESOURCE_TOOLS & {tool.name for tool in unbound})
@@ -117,9 +117,9 @@ def test_acceptance_measure_counts_the_pinned_connection_guidance() -> None:
         "tools": tools,
         "sections": composition.system_sections(),
     }
-    without = research_history_input_measure(**kwargs)
+    without = agent_history_input_measure(**kwargs)
     references = composition.reference_texts()
-    with_guidance = research_history_input_measure(**kwargs, references=references)
+    with_guidance = agent_history_input_measure(**kwargs, references=references)
 
     assert with_guidance([], "") > without([], "")
     resources, guidance = references
@@ -143,6 +143,41 @@ def test_acceptance_measure_counts_the_pinned_connection_guidance() -> None:
         evidence=EvidenceLedger(), working=WorkingContextProjection()
     )
     assert measured + declaration_tokens(tool.definition for tool in tools) == with_guidance([], "")
+
+
+async def test_what_the_model_is_told_of_the_connection_list_says_where_the_list_is() -> None:
+    """The Connections' names are in a line after the conversation, not in the system prompt: the
+    guidance and the refusal of a name that is not there both point at that line."""
+    surface = _surface()
+    composition = compose(PORTLESS_MODULES, _accepted(connections=True, surface=surface))
+    context = ContextAssembler(
+        model_profile=_QUERY_PROFILE,
+        context_policy=CONTEXT_POLICY,
+        query="Summarize the page",
+        history=PriorTurns([]),
+        query_images=None,
+        resource_manifest=(),
+        system_sections=composition.system_sections(),
+        references=composition.reference_texts(),
+    )
+    messages = (
+        await context.control_turn(evidence=EvidenceLedger(), working=WorkingContextProjection())
+    ).messages
+    line = "Connections available for MCP resources"
+    system, *rest = (str(message["content"]) for message in messages)
+    refusal = (
+        await _host(surface).read_resource(
+            connection="Elsewhere", uri="x", runtime=tool_runtime(tool_name="mcp_read_resource")
+        )
+    ).text_content
+
+    # The list is not in the system prompt, and is in the message after the conversation.
+    assert f"{line}: Notion." not in system
+    assert any(text == f"{line}: Notion." for text in rest[1:])
+    for what_is_told in (system, refusal):
+        assert f'"{line}"' in what_is_told
+        assert "after the conversation" in what_is_told
+    assert "system prompt" not in refusal and "named below" not in system
 
 
 class _SearchArguments(BaseModel):
@@ -174,7 +209,7 @@ def test_a_narrowed_child_is_not_told_about_resource_tools_it_lacks() -> None:
         "tools": without_tools,
         "sections": composition.system_sections(),
     }
-    measure = research_history_input_measure(**kwargs, references=composition.reference_texts())
+    measure = agent_history_input_measure(**kwargs, references=composition.reference_texts())
     context = ContextAssembler(
         model_profile=_QUERY_PROFILE,
         context_policy=CONTEXT_POLICY,
@@ -199,7 +234,7 @@ async def test_run_resource_host_reads_only_pinned_connections_and_hides_failure
     host = RunMcpResourceHost(
         surface=_surface(),
         operations=operations,
-        claim=ResearchToolClaim("owner", "run", "worker", 1, AsyncMock()),
+        claim=RunToolClaim("owner", "run", "worker", 1, AsyncMock()),
     )
     runtime = tool_runtime(tool_name="mcp_read_resource")
 

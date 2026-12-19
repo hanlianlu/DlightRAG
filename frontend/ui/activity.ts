@@ -609,14 +609,14 @@ export class DlActivity extends LightElement {
       const sender = senderText(step.sender);
       if (folded(step.text, this.terms.length > 0)) {
         return foldView({
-          label: html`${sender ? html`<span class=${styles.told}>${sender}</span> ` : nothing}${markedText(opening(step.text), this.terms)}`,
+          label: html`${sender ? html`<span class="dl-note">${sender}</span> ` : nothing}${markedText(opening(step.text), this.terms)}`,
           body: markedText(step.text, this.terms),
           wordless: true, prose: true, sequence, stepKind: 'instruction',
         });
       }
       return html`
         <li class=${styles.step} data-sequence=${sequence} data-step-kind="instruction">
-          ${sender ? html`<p class=${styles.told}>${sender}</p>` : nothing}
+          ${sender ? html`<p class="dl-note">${sender}</p>` : nothing}
           <p class=${styles.toldText}>${markedText(step.text, this.terms)}</p>
         </li>
       `;
@@ -631,8 +631,8 @@ export class DlActivity extends LightElement {
       <span class=${styles.verb}>${step.verb} ${duration === ''
         ? nothing
         : html`<span class=${styles.duration}>${duration}</span>`}</span>
-      ${step.subject ? html`<span class=${styles.subject}>${step.subject}</span>` : nothing}
-      ${step.excerpt ? html`<span class=${styles.excerpt}>${step.excerpt}</span>` : nothing}
+      ${step.subject ? html`<span class="dl-note ${styles.subject}">${step.subject}</span>` : nothing}
+      ${step.excerpt ? html`<span class="dl-note ${styles.excerpt}">${step.excerpt}</span>` : nothing}
     `;
     const tone = step.state === 'running' ? styles.stepRunning : step.state === 'failed' ? styles.stepFailed : '';
     // A call id names the Tool call; the key of a call whose id was lost carries its order instead.

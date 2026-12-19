@@ -405,6 +405,10 @@ def test_every_convention_key_the_exporter_writes_is_the_registry_s_own() -> Non
         otlp_module.GEN_AI_USAGE_CACHE_READ
         == gen_ai_attributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS
     )
+    # The cache write is the GenAI registry's `cache_write` (semantic-conventions-genai,
+    # model/gen-ai/registry.yaml, which no longer has `cache_creation`); the installed Python
+    # package of this date still names it `cache_creation`, so this one is pinned as written.
+    assert otlp_module.GEN_AI_USAGE_CACHE_WRITE == "gen_ai.usage.cache_write.input_tokens"
     assert otlp_module.ERROR_TYPE == error_attributes.ERROR_TYPE
 
     # The stable code names, and the deprecated ones are absent from what we emit.
@@ -490,7 +494,8 @@ _USAGE: list[Any] = [
         _BUCKETS,
         id="responses",
     ),
-    # Anthropic states the cache beside input_tokens and no total; its writes stay in input.
+    # Anthropic states the cache beside input_tokens and no total; its writes stay in input,
+    # and the span names them as the registry's cache-write subset of it.
     pytest.param(
         {
             "input_tokens": 100,
@@ -498,7 +503,7 @@ _USAGE: list[Any] = [
             "cache_read_input_tokens": 512,
             "output_tokens": 39,
         },
-        _BUCKETS,
+        {**_BUCKETS, "cache_write_input_tokens": 61},
         id="anthropic",
     ),
     pytest.param(
@@ -537,6 +542,7 @@ async def test_usage_puts_the_cache_inside_the_prompt_the_convention_expects(
         return
     cached = usage.get("cache_read_input_tokens", 0)
     assert cached <= usage["input"], "a cache read is a subset of the prompt, never more"
+    assert usage.get("cache_write_input_tokens", 0) <= usage["input"] - cached
     if cached:
         # The exclusive number is the product's own reading and stays derivable;
         # it is no longer a key the wire redefines.

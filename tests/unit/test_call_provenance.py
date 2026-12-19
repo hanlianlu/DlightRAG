@@ -192,7 +192,7 @@ def test_a_model_call_states_the_allowlist_and_nothing_a_reader_could_trace_to_a
         temperature=0.5,
         max_tokens=100,
         tool_choice="auto",
-        response_format={"type": "json_schema", "json_schema": {"name": "mode", "schema": {}}},
+        response_format={"type": "json_schema", "json_schema": {"name": "verdict", "schema": {}}},
         reasoning=resolved,
         model_kwargs={"top_p": 0.9, "extra_headers": {"Authorization": "Bearer SECRET-HEADER"}},
         queued_seconds=0.0126,
@@ -335,19 +335,19 @@ def test_a_call_payload_adds_what_only_the_committer_knows_and_no_token_count() 
     )
     prompt = prompt_digests([{"role": "system", "content": "S"}])
 
-    research = call_payload(call, role="query", prompt=prompt, plan_digest="b" * 64)
-    fast = call_payload(call, role="query", prompt=prompt)
+    planned = call_payload(call, role="query", prompt=prompt, plan_digest="b" * 64)
+    unplanned = call_payload(call, role="query", prompt=prompt)
 
-    assert research is not None and fast is not None
-    assert research["model"]["role"] == "query"
-    assert research["prompt"] == prompt.as_json()
+    assert planned is not None and unplanned is not None
+    assert planned["model"]["role"] == "query"
+    assert planned["prompt"] == prompt.as_json()
     # The wrapper's timings travel with its half, whoever commits the step.
-    assert (research["queued_ms"], research["duration_ms"]) == (0, 250)
-    assert (fast["queued_ms"], fast["duration_ms"]) == (0, 250)
-    assert research["plan_digest"] == "b" * 64 and "plan_digest" not in fast
+    assert (planned["queued_ms"], planned["duration_ms"]) == (0, 250)
+    assert (unplanned["queued_ms"], unplanned["duration_ms"]) == (0, 250)
+    assert planned["plan_digest"] == "b" * 64 and "plan_digest" not in unplanned
     # The shape is closed: what a step states is these keys, and a code version is not among them.
     shape = {"model", "params", "queued_ms", "duration_ms", "prompt"}
-    assert set(fast) == shape and set(research) == shape | {"plan_digest"}
+    assert set(unplanned) == shape and set(planned) == shape | {"plan_digest"}
     assert call_payload(None, role="query", prompt=prompt) is None
 
     def keys(value: Any) -> set[str]:
@@ -355,7 +355,7 @@ def test_a_call_payload_adds_what_only_the_committer_knows_and_no_token_count() 
             return {str(key) for key in value} | {k for item in value.values() for k in keys(item)}
         return set()
 
-    counted = {key for key in keys(research) if any(w in key for w in ("token", "usage", "cost"))}
+    counted = {key for key in keys(planned) if any(w in key for w in ("token", "usage", "cost"))}
     assert counted == {"max_tokens"}
 
 
@@ -426,28 +426,14 @@ def test_an_entry_without_a_call_stores_and_decodes_as_it_always_did() -> None:
 # ── the wrappers state the attempt that produced the result ──────────────────────────────
 
 _PLAIN_USAGE = {"usage_details": {"prompt_tokens": 7, "completion_tokens": 3}}
-_SUMMARY_PROFILE = ModelProfile(
-    context_window_tokens=100_000,
-    max_output_tokens=16_000,
-    reasoning=best_effort_reasoning_profile("openai"),
-)
-#: Agentic options first, ordinary ones when the agentic attempt says nothing.
-_AGENTIC = ModelSettings(
-    provider="openai",
-    model="query-model",
-    reasoning="low",
-    agentic_reasoning="high",
-    model_kwargs={"top_p": 0.5},
-    agentic_model_kwargs={"top_p": 0.9},
-)
 _COMPAT = ModelSettings(provider="openai", model="compat", base_url="https://openrouter.ai/api/v1")
 
 
-class _Mode(BaseModel):
-    mode: str
+class _Verdict(BaseModel):
+    label: str
 
 
-_MODE = StructuredOutput(name="mode", schema=_Mode)
+_VERDICT = StructuredOutput(name="verdict", schema=_Verdict)
 Delay = float | Callable[[ProviderRequest], float]
 Fallen = tuple[RecordingProvider, str, dict[str, Any]]
 
@@ -480,10 +466,6 @@ def _refuse_the_schema(request: ProviderRequest) -> Exception | None:
     return None
 
 
-def _agentic_says_nothing(request: ProviderRequest) -> str:
-    return " " if request.model_kwargs["top_p"] == 0.9 else "## Goal\nsummary"
-
-
 async def _the_schema_is_refused(
     monkeypatch: pytest.MonkeyPatch, delay: Delay = 0.0, usage: dict[str, Any] | None = None
 ) -> Fallen:
@@ -493,30 +475,10 @@ async def _the_schema_is_refused(
     holder: dict[str, Any] = {}
     text = await _streamed(
         model,
-        [{"role": "system", "content": "Pick a mode."}],
-        structured_output=_MODE,
+        [{"role": "system", "content": "Pick a label."}],
+        structured_output=_VERDICT,
         usage_holder=usage,
         call_holder=holder,
-    )
-    return provider, text, holder
-
-
-async def _the_agentic_attempt_says_nothing(
-    monkeypatch: pytest.MonkeyPatch, delay: Delay = 0.0
-) -> Fallen:
-    """A compaction whose agentic attempt writes nothing, so the ordinary one writes the text."""
-    provider = RecordingProvider(text=_agentic_says_nothing, delay=delay)
-    model = tool_model_over(monkeypatch, provider, _AGENTIC)
-    holder: dict[str, Any] = {}
-    text = "".join(
-        [
-            piece
-            async for piece in model.stream_text(
-                messages=[{"role": "user", "content": "summarize"}],
-                model_profile=_SUMMARY_PROFILE,
-                call_holder=holder,
-            )
-        ]
     )
     return provider, text, holder
 
@@ -563,22 +525,6 @@ async def test_a_tool_turn_states_what_its_provider_was_sent(
         duration_ms=0,
     )
     assert (sent.temperature, sent.max_tokens, sent.tool_choice) == (0.4, 321, "required")
-
-
-async def test_a_compaction_that_fell_back_states_the_attempt_that_wrote_the_text(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    provider, text, holder = await _the_agentic_attempt_says_nothing(monkeypatch)
-    agentic, ordinary = provider.requests
-
-    assert text.endswith("## Goal\nsummary")
-    assert agentic.model_kwargs == {"top_p": 0.9, "reasoning_effort": "high"}
-    assert ordinary.model_kwargs == {"top_p": 0.5, "reasoning_effort": "low"}
-    call = holder["call"]
-    assert call.reasoning == ("low", "low")
-    assert call.options_digest == sha256(canonical(ordinary.model_kwargs))
-    assert call.options_digest != sha256(canonical(agentic.model_kwargs))
-    assert call.served_model == "served-model-1"
 
 
 async def test_a_compaction_that_never_finished_states_nothing(
@@ -680,7 +626,7 @@ def _asker(
     """One way a step is asked for, as a function that asks once and returns the call it states.
 
     The three ways are the three paths of a wrapper that state a call: an Agent turn, the stream
-    of a compaction summary and the stream of a Fast answer. All run under a real scheduler of
+    of a compaction summary and the stream of a plain completion. All run under a real scheduler of
     ``slots`` slots, over the scripted provider.
     """
     settings = settings or ModelSettings(provider="openai", model="m")
@@ -760,12 +706,6 @@ def _slow_first_attempt() -> Callable[[ProviderRequest], float]:
             lambda request: (request.response_format or {}).get("type"),
             ["json_schema", "json_object"],
             id="refused-schema",
-        ),
-        pytest.param(
-            _the_agentic_attempt_says_nothing,
-            lambda request: request.model_kwargs["top_p"],
-            [0.9, 0.5],
-            id="silent-agentic-attempt",
         ),
     ],
 )

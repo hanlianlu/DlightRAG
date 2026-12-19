@@ -66,7 +66,7 @@ describe('on a phone', () => {
 
     expect(visible(settings.querySelector('nav')!)).to.equal(true);
     expect(visible(settings.querySelector('[role="region"]')!)).to.equal(false);
-    expect(document.activeElement).to.equal(rows(settings)[0]);
+    expect(document.activeElement === rows(settings)[0]).to.equal(true);
     // The list shows no page, so no row of it is "current".
     expect(rows(settings).some((item) => item.hasAttribute('aria-current'))).to.equal(false);
     expect(dialog.open).to.equal(true);
@@ -84,7 +84,7 @@ describe('on a phone', () => {
     expect(visible(settings.querySelector('nav')!)).to.equal(false);
     expect(visible(settings.querySelector('[role="region"]')!)).to.equal(true);
     expect(title.textContent).to.equal('Profile Memory');
-    expect(document.activeElement).to.equal(title);
+    expect(document.activeElement === title).to.equal(true);
     expect(memory.getAttribute('aria-current')).to.equal('page');
 
     const back = [...settings.querySelectorAll<HTMLElement>('dl-icon-button')]
@@ -95,7 +95,7 @@ describe('on a phone', () => {
 
     expect(visible(settings.querySelector('nav')!)).to.equal(true);
     expect(visible(settings.querySelector('[role="region"]')!)).to.equal(false);
-    expect(document.activeElement).to.equal(memory);
+    expect(document.activeElement === memory).to.equal(true);
     expect(memory.hasAttribute('aria-current')).to.equal(false);
   });
 
@@ -123,7 +123,7 @@ describe('on a phone', () => {
 
     const accounts = pageElement(settings, 'dl-settings-agent-accounts');
     await waitFor(() => accounts.querySelectorAll('li').length === 3);
-    expect(accounts.querySelector('table')).to.equal(null);
+    expect(accounts.querySelector('table') === null).to.equal(true);
   });
 
   it('opens straight on a page it is asked for, with the list one Back away', async () => {
@@ -133,7 +133,7 @@ describe('on a phone', () => {
 
     expect(visible(settings.querySelector('nav')!)).to.equal(false);
     expect(visible(settings.querySelector('[role="region"]')!)).to.equal(true);
-    expect(document.activeElement).to.equal(settings.querySelector('#settings-page-title'));
+    expect(document.activeElement === settings.querySelector('#settings-page-title')).to.equal(true);
   });
 
   it('draws a memory as a short block, with the kind under the words and Forget at the row\'s end', async () => {

@@ -83,6 +83,70 @@ FOR UPDATE
 """
 
 
+#: The Runs a continuation names as its parent, followed back one link at a time from the Run it
+#: settles at. A Run's parent is recorded in its accepted input, and the bound only guards a
+#: malformed chain: a conversation's turns are far fewer.
+_ANCESTOR_WALK_LIMIT = 4096
+
+#: The snapshot of the workspace a Run settled at: its own when it committed one, otherwise the
+#: nearest one on its chain of parents, which is the workspace it started with (a Run that failed,
+#: was cancelled, or changed nothing moved no head). The chain stops at a Run whose row retention
+#: or a deletion has removed, and a snapshot the Session no longer keeps is not on it, so the walk
+#: finds the nearest snapshot the Session still keeps, which can be an older Run's than the one the
+#: Run started from. Nearest means smallest depth: the order is what makes it so.
+_SETTLED_LINEAGE = """
+lineage (run_id, depth) AS (
+    SELECT $2::text::uuid, 0
+    UNION ALL
+    SELECT (run.accepted_input_json ->> 'parent_run_id')::uuid, lineage.depth + 1
+    FROM lineage
+    JOIN dlightrag_runs AS run
+      ON run.owner_id = $1 AND run.run_id = lineage.run_id
+    WHERE run.accepted_input_json ->> 'parent_run_id'
+          ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      AND lineage.depth < $4
+),
+settled AS (
+    SELECT snapshot.session_id, snapshot.run_id, snapshot.parent_run_id, snapshot.manifest_digest
+    FROM lineage
+    JOIN dlightrag_session_workspace_snapshots AS snapshot
+      ON snapshot.owner_id = $1
+     AND snapshot.session_id = $3::text::uuid
+     AND snapshot.run_id = lineage.run_id
+    ORDER BY lineage.depth
+    LIMIT 1
+)
+"""
+
+_SELECT_SETTLED = """
+SELECT session_id::text AS session_id, run_id::text AS run_id,
+       parent_run_id::text AS parent_run_id, manifest_digest
+FROM settled
+"""
+
+_SETTLED_SNAPSHOT = f"WITH RECURSIVE {_SETTLED_LINEAGE} {_SELECT_SETTLED}"
+
+#: The same answer, and in the same statement the lane's head: a fork's first Run takes the
+#: snapshot its fork point settled at as its lane's head, when the lane has none. The head is what
+#: keeps that snapshot (a Session keeps its newest few and each lane's head) and what the lane's
+#: next Run seeds from without walking the parents again, which a deleted parent conversation
+#: would have cut. One statement, so the snapshot read is the snapshot the head names, and a head
+#: that already exists is left as it is.
+_ADOPT_FORK_POINT_SNAPSHOT = f"""
+WITH RECURSIVE {_SETTLED_LINEAGE},
+adopted AS (
+    INSERT INTO dlightrag_session_workspace_heads AS heads (
+        owner_id, session_id, lane_id, head_run_id, manifest_digest, revision, committed_at
+    )
+    SELECT $1::text, settled.session_id, $5::text, settled.run_id, settled.manifest_digest, 1, NOW()
+    FROM settled
+    ON CONFLICT (owner_id, session_id, lane_id) DO NOTHING
+    RETURNING 1
+)
+{_SELECT_SETTLED}
+"""  # noqa: S608 - the pieces are this module's own constants; every value is a bound parameter
+
+
 class PGAgentspaceStore:
     """Fenced workspace metadata for one claimed run."""
 
@@ -160,6 +224,18 @@ class PGAgentspaceStore:
             owner_id=self._owner_id, run_id=self._run_id, pool=self._pool
         )
 
+    async def agent_session_present(self, *, session_id: str) -> bool:
+        """Whether this owner's Session still has a row: a deleted one is not written to again."""
+        async with self._connection() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM dlightrag_agent_sessions"
+                    " WHERE owner_id = $1 AND session_id = $2::text::uuid)",
+                    self._owner_id,
+                    session_id,
+                )
+            )
+
     async def load_session_snapshot_run_ids(self, *, session_id: str) -> tuple[str, ...]:
         """Every Run whose workspace snapshot this Session still keeps."""
         async with self._connection() as conn:
@@ -197,25 +273,44 @@ class PGAgentspaceStore:
             committed_at=row["committed_at"],
         )
 
-    async def load_run_agentspace_snapshot(self, *, run_id: str) -> AgentspaceSnapshotRecord | None:
-        """One settled Run's snapshot, which a fork seeds its private epoch from."""
+    async def load_settled_agentspace_snapshot(
+        self, *, session_id: str, run_id: str
+    ) -> AgentspaceSnapshotRecord | None:
+        """The snapshot of the workspace a Run settled at, which a fork seeds its epoch from.
+
+        A Run that committed one is its own answer. One that did not (it failed, was cancelled, or
+        left the files as it found them) settled at the workspace it started with, so the answer is
+        the nearest snapshot on its chain of parents that the Session still keeps. None when no Run
+        on that chain left one.
+        """
         async with self._connection() as conn:
             row = await conn.fetchrow(
-                "SELECT session_id::text AS session_id, run_id::text AS run_id,"
-                "       parent_run_id::text AS parent_run_id, manifest_digest"
-                " FROM dlightrag_session_workspace_snapshots"
-                " WHERE owner_id = $1 AND run_id = $2::text::uuid",
+                _SETTLED_SNAPSHOT, self._owner_id, run_id, session_id, _ANCESTOR_WALK_LIMIT
+            )
+        return _snapshot_record(row)
+
+    async def adopt_fork_point_snapshot(
+        self, *, session_id: str, lane_id: str, run_id: str
+    ) -> AgentspaceSnapshotRecord | None:
+        """The snapshot a fork point settled at, taken as the head of the fork's lane.
+
+        The answer is `load_settled_agentspace_snapshot`'s. In the one statement that reads it, a
+        lane with no head gets that snapshot as its head, so the snapshot stays while the lane
+        needs it and the lane's next Run starts from its own head, not from a chain of parents the
+        source conversation's deletion can cut. A lane that already has a head keeps it: the write
+        is made once, by the first Run, and it does not move a head a Run committed. A fork point
+        with no snapshot on its chain writes nothing.
+        """
+        async with self._connection() as conn:
+            row = await conn.fetchrow(
+                _ADOPT_FORK_POINT_SNAPSHOT,
                 self._owner_id,
                 run_id,
+                session_id,
+                _ANCESTOR_WALK_LIMIT,
+                lane_id,
             )
-        if row is None:
-            return None
-        return AgentspaceSnapshotRecord(
-            session_id=str(row["session_id"]),
-            run_id=str(row["run_id"]),
-            parent_run_id=(str(row["parent_run_id"]) if row["parent_run_id"] is not None else None),
-            manifest_digest=str(row["manifest_digest"]),
-        )
+        return _snapshot_record(row)
 
     async def load_run_artifacts(self) -> tuple[RunArtifactRecord, ...]:
         """Read this Run's attached Artifact roots, ordered by path.
@@ -375,6 +470,17 @@ class PGAgentspaceStore:
             )
             for row in rows
         )
+
+
+def _snapshot_record(row: Any) -> AgentspaceSnapshotRecord | None:
+    if row is None:
+        return None
+    return AgentspaceSnapshotRecord(
+        session_id=str(row["session_id"]),
+        run_id=str(row["run_id"]),
+        parent_run_id=(str(row["parent_run_id"]) if row["parent_run_id"] is not None else None),
+        manifest_digest=str(row["manifest_digest"]),
+    )
 
 
 async def write_inventory(

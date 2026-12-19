@@ -187,16 +187,10 @@ class CompactionRequired:
 
 
 @dataclass(frozen=True, slots=True)
-class AssembledRequest[HostDeltaT]:
-    """One exact provider request, and what the Host settles in the transaction that persists it.
-
-    A Host whose assembly reads something the Run must not read twice (Fast's retrieval) says
-    what it read in ``host_delta``: it commits with the Request Snapshot or not at all, so a
-    request that exists is always the one its evidence belongs to.
-    """
+class AssembledRequest:
+    """One exact provider request, persisted before an attempt begins."""
 
     snapshot: RequestSnapshot
-    host_delta: HostDeltaSettlement[HostDeltaT] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,7 +202,9 @@ class CompactionResult:
     nothing left to summarize and no tail the policy could pick would change that.
     That is a property of the Session, not a failure of the Run, so the Runtime
     assembles the request against the projection it already has; a request that
-    genuinely cannot fit still fails on the hard input limit, by name.
+    genuinely cannot fit still fails on the hard input limit, by name. Where the provider
+    itself refused the request as over its window, that same request would be refused
+    again, so the Operation ends as ``provider_context_overflow``.
     """
 
     projection: ContextProjection | None = None
@@ -291,7 +287,7 @@ class AgentRuntimeEffects[HostDeltaT](Protocol):
 
     async def assemble_request(
         self, context: RuntimeContext, *, compaction_declined: bool = False
-    ) -> AssembledRequest[HostDeltaT] | CompactionRequired: ...
+    ) -> AssembledRequest | CompactionRequired: ...
 
     async def call_provider(
         self,
@@ -926,7 +922,7 @@ class AgentSessionRuntime[HostDeltaT]:
             provider_attempts=0,
             steers=getattr(view.state, "steers", ()),
         )
-        await self._write_state_and_request(view, state, request, assembled.host_delta)
+        await self._write_state_and_request(view, state, request)
 
     async def _call_provider(self, view: OperationView) -> None:
         state = view.state
@@ -970,6 +966,7 @@ class AgentSessionRuntime[HostDeltaT]:
                 attempt=1,
                 max_attempts=plan.compaction_attempt_limit,
                 steers=started.steers,
+                cause="provider_context_overflow",
             )
             await self._replace_state(
                 refreshed,
@@ -1048,7 +1045,6 @@ class AgentSessionRuntime[HostDeltaT]:
                 role=request.model_role,
                 prompt=request_prompt_digests(request),
                 plan_digest=request.plan_digest,
-                answer_shape=view.context.meta.answer_shape,
             )
             if assistant.call is not None
             else None,
@@ -1080,6 +1076,7 @@ class AgentSessionRuntime[HostDeltaT]:
                 attempt=1,
                 max_attempts=plan.compaction_attempt_limit,
                 steers=state.steers,
+                cause="empty_output",
             )
         else:
             next_state, warning, labels = await self._delivery_state(view, entry, state)
@@ -1228,7 +1225,7 @@ class AgentSessionRuntime[HostDeltaT]:
                 or resolved.input_schema_digest != pinned_tool.input_schema_digest
             ):
                 disposition = "contract_changed"
-                synthetic = f'Tool "{call.name}" contract changed; call was not executed.'
+                synthetic = _CONTRACT_CHANGED.format(name=call.name)
             elif call.argument_error:
                 disposition = "invalid_arguments"
                 synthetic = f'Arguments for Tool "{call.name}" are invalid: {call.argument_error}'
@@ -1675,6 +1672,10 @@ class AgentSessionRuntime[HostDeltaT]:
             commit=commit,
             data={
                 "entry_id": entry.entry_id.value,
+                # Where the result lies in the Session, which says whether a compaction has since
+                # summarized it: a boundary is a sequence, and the commit is the only place that
+                # knows the one this entry was given.
+                "entry_sequence": commit.appended_sequences[-1],
                 **_settlement_facts(item, result, duration_ms),
             },
         )
@@ -1749,6 +1750,31 @@ class AgentSessionRuntime[HostDeltaT]:
                 )
             return
         if result.entry is None:
+            if state.cause == "provider_context_overflow":
+                # The provider refused this request and nothing earlier is left to summarize:
+                # the Run proceeding against the projection it holds would send the same request
+                # again, to be refused again.
+                await self._fail(
+                    view,
+                    kind="provider_context_overflow",
+                    detail=(
+                        "the provider refused the request as over its context window and no "
+                        f"compaction can shorten it ({result.declined})"
+                    ),
+                )
+                return
+            if state.cause == "empty_output":
+                # The provider ended the turn at its output limit before any text or call, and
+                # no compaction can leave it more room: the same request would end the same way.
+                await self._fail(
+                    view,
+                    kind="output_truncated",
+                    detail=(
+                        "the provider ended the turn at its output limit with no text and no "
+                        f"call, and no compaction can leave it more room ({result.declined})"
+                    ),
+                )
+                return
             # Declined, not failed: the projection cannot advance, and the Run
             # proceeds against the one it holds.
             await self._replace_state(
@@ -1939,7 +1965,6 @@ class AgentSessionRuntime[HostDeltaT]:
         view: OperationView,
         state: RunOperationState,
         request: RequestSnapshot,
-        host_delta: HostDeltaSettlement[HostDeltaT] | None,
     ) -> None:
         state_record = _state_record(view.context.snapshot, view.context.operation_id)
         existing_request = _register(view.context.snapshot, request.ref)
@@ -1957,7 +1982,6 @@ class AgentSessionRuntime[HostDeltaT]:
                         existing_request.sequence if existing_request else None,
                     ),
                 ],
-                host_delta=host_delta,
             ),
         )
         await self._emit_commit(
@@ -2191,7 +2215,7 @@ def _contract_changed_result(item: ToolBatchItem) -> ToolResultEntry:
         tool_name=item.tool_name,
         call_id=item.call_id,
         outcome="tool_contract_changed",
-        text=f'Tool "{item.tool_name}" contract changed; call was not executed.',
+        text=_CONTRACT_CHANGED.format(name=item.tool_name),
     )
 
 
@@ -2261,6 +2285,12 @@ def _tool_failure_text(tool_name: str, exc: Exception) -> str:
     return f'Tool "{tool_name}" failed: {exc}'
 
 
+#: What a call is told when the Tool's contract is no longer the one the Run was accepted with: the
+#: Run holds the contract it began with, and a turn started afterwards has the new one.
+_CONTRACT_CHANGED = (
+    'Tool "{name}" contract changed; call was not executed. This Run is pinned to the earlier '
+    "contract, and the next turn starts with the new one."
+)
 _LOOP_GUARD_TOOLS = frozenset({"search_web", "bash"})
 _LOOP_GUARD_TURNS = 2
 #: How many repeated calls in a row, of any digest, the guard may refuse before the Run is stopped

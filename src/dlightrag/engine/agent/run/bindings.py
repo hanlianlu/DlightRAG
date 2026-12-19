@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Secret-free host contracts for durable Research definition binding.
+"""Secret-free host contracts for durable definition binding.
 
 Bindings pin local definitions, not remote code, account isolation or effects.
 The host obtains claims from trusted Run execution, never model arguments.
@@ -22,7 +22,7 @@ CONNECTION_TOOL_PREFIX = "mcp__"
 
 
 def is_connection_tool(name: str) -> bool:
-    """Whether a Research tool name is a Connection tool's."""
+    """Whether a tool name is a Connection tool's."""
     return name.startswith(CONNECTION_TOOL_PREFIX)
 
 
@@ -71,7 +71,7 @@ class StaleConnectionBindingError(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
-class ResearchToolClaim:
+class RunToolClaim:
     owner_id: str
     run_id: str
     worker_id: str
@@ -79,9 +79,9 @@ class ResearchToolClaim:
     check_cancelled: Callable[[], Awaitable[None]]
 
 
-class ResearchConnectionToolResolver(Protocol):
+class ConnectionToolResolver(Protocol):
     async def __call__(
-        self, *, bindings: tuple[RunConnectionBinding, ...], claim: ResearchToolClaim
+        self, *, bindings: tuple[RunConnectionBinding, ...], claim: RunToolClaim
     ) -> tuple[AgentTool, ...]: ...
 
 
@@ -161,7 +161,7 @@ class ConnectionResourceOperations(Protocol):
     async def list_resources(
         self,
         *,
-        claim: ResearchToolClaim,
+        claim: RunToolClaim,
         runtime: ToolRuntime,
         connection_id: str,
         cursor: str | None = None,
@@ -170,7 +170,7 @@ class ConnectionResourceOperations(Protocol):
     async def list_resource_templates(
         self,
         *,
-        claim: ResearchToolClaim,
+        claim: RunToolClaim,
         runtime: ToolRuntime,
         connection_id: str,
         cursor: str | None = None,
@@ -179,7 +179,7 @@ class ConnectionResourceOperations(Protocol):
     async def read_resource(
         self,
         *,
-        claim: ResearchToolClaim,
+        claim: RunToolClaim,
         runtime: ToolRuntime,
         connection_id: str,
         uri: str,

@@ -31,7 +31,8 @@ def accepted_input_envelope(prepared: Mapping[str, Any]) -> dict[str, Any]:
             dict(prepared["filters"]) if isinstance(prepared.get("filters"), Mapping) else None
         ),
         "semantic_highlights": bool(prepared.get("semantic_highlights")),
-        "mode": str(prepared["mode"]) if prepared.get("mode") else None,
+        # What the Run was asked to be, so a Run that continues it is accepted the same way.
+        "independent": bool(prepared.get("independent")),
         "links": [dict(item) for item in prepared.get("links") or ()],
         "attachments": [dict(item) for item in prepared.get("attachments") or ()],
         "history_attachments": [dict(item) for item in prepared.get("history_attachments") or ()],
@@ -41,6 +42,14 @@ def accepted_input_envelope(prepared: Mapping[str, Any]) -> dict[str, Any]:
             str(prepared["source_lane_id"]) if prepared.get("source_lane_id") else None
         ),
     }
+    # What the caller-named Runtime Policies said when the Run was accepted: a Run nobody submitted that
+    # continues this one is accepted under these, and not under the defaults a rule can only tighten.
+    if isinstance(prepared.get("policies"), Mapping):
+        envelope["policies"] = dict(prepared["policies"])
+    # The zone its person asked from, if they said: a Run nobody submitted that continues this one is
+    # started for the same person and states the date and time in the same zone.
+    if prepared.get("timezone"):
+        envelope["timezone"] = str(prepared["timezone"])
     if prepared.get("parent_run_id"):
         envelope["parent_run_id"] = str(prepared["parent_run_id"])
     continuation_kind = prepared.get("continuation_kind")

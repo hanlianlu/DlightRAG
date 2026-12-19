@@ -43,7 +43,7 @@ from dlightrag.application.provenance import (
     stamp_when_publishing,
 )
 from dlightrag.application.runs import RunEvent
-from dlightrag.engine.agent.skill_protection import ProtectedTextIndex, mask_reader_strings
+from dlightrag.engine.agent.skill_protection import ReaderView, mask_reader_strings
 from dlightrag.engine.evidence.citations.sources import SourceDownloadLinkBuilder
 
 #: Resolves the Artifact attestation one finished Run's Artifacts carry, exactly the value
@@ -68,7 +68,7 @@ def render_done_event(
     run_id: str | None = None,
     image_rewrites: Mapping[str, str] | None = None,
     attestation: ArtifactAttestation | None = None,
-    mask_reader_text: Callable[[str], str] | None = None,
+    reader: ReaderView,
 ) -> AnswerDoneEvent:
     """Derive the finished presentation from the run's canonical result.
 
@@ -76,9 +76,9 @@ def render_done_event(
     the same record reopening the conversation stamps through the same helper, so a reader who
     watches an Answer finish and a reader who reloads it later are told one thing.
 
-    ``mask_reader_text`` is the reader's content gate. A finished answer is shown whole by the
-    ``done`` presentation, so a live reader needs exactly the gate the conversation history
-    applies; without it the stream would reveal on completion what it withheld frame by frame.
+    ``reader`` is the reader's view. A finished answer is shown whole by the ``done``
+    presentation, so a live reader needs exactly the view the conversation history applies;
+    without it the stream would reveal on completion what it withheld frame by frame.
     """
     if str(payload.get("status")) == "cancelled":
         return AnswerDoneEvent(status="cancelled")
@@ -91,7 +91,7 @@ def render_done_event(
         run_id=run_id,
         artifact_url_prefix="/web/api/answer",
         run_resource_prefix=RUN_RESOURCE_URL_BASE,
-        mask_reader_text=mask_reader_text,
+        reader=reader,
     )
     projected = stamp_when_publishing(projected, attestation=attestation)
     answer = str(projected["answer"])
@@ -137,7 +137,7 @@ def _browser_payload(
     tool_labels: Mapping[str, str] | None = None,
     image_rewrites: Mapping[str, str] | None = None,
     attestation: ArtifactAttestation | None = None,
-    mask_reader_text: Callable[[str], str] | None = None,
+    reader: ReaderView,
 ) -> Any:
     payload = dict(event.payload)
     match event.event_type:
@@ -166,8 +166,8 @@ def _browser_payload(
             }
             projected = {key: value for key, value in payload.items() if key in allowed}
             facts = projected.get("facts")
-            if facts is not None and mask_reader_text is not None:
-                projected["facts"] = mask_reader_strings(facts, mask_reader_text)
+            if facts is not None:
+                projected["facts"] = mask_reader_strings(facts, reader)
             label = projected.get("object_label")
             if isinstance(label, str):
                 projected["object_label"] = label[:BROWSER_TOOL_SUBJECT_MAX_CHARS]
@@ -197,10 +197,10 @@ def _browser_payload(
             }
             safe = {key: value for key, value in payload.items() if key in allowed}
             body = safe.get("body")
-            if isinstance(body, str) and mask_reader_text is not None:
+            if isinstance(body, str):
                 # The settled body is free text an operator typed; a reader's pane is
                 # the wrong place for a passage that came out of a protected document.
-                safe["body"] = mask_reader_text(body)
+                safe["body"] = reader(body)
             safe["live"] = _is_live(event, live_after)
             return safe
         case "done":
@@ -211,7 +211,7 @@ def _browser_payload(
                 run_id=run_id,
                 image_rewrites=image_rewrites,
                 attestation=attestation,
-                mask_reader_text=mask_reader_text,
+                reader=reader,
             )
             if done.status == "cancelled":
                 return {"status": "cancelled"}
@@ -235,7 +235,7 @@ async def browser_frame(
     tool_labels: Mapping[str, str] | None = None,
     image_rewrites: Mapping[str, str] | None = None,
     attestation: AttestationResolver | None = None,
-    mask_reader_text: Callable[[str], str] | None = None,
+    reader: ReaderView,
 ) -> str:
     """Render one durable event as the frame this browser session reads.
 
@@ -257,7 +257,7 @@ async def browser_frame(
             tool_labels=tool_labels,
             image_rewrites=image_rewrites,
             attestation=resolved,
-            mask_reader_text=mask_reader_text,
+            reader=reader,
         ),
     )
 
@@ -277,7 +277,7 @@ class ReaderFrameRenderer:
     follower, so two readers cannot see each other's carry and reconnect replay starts from
     the cursor's text. ``reset`` discards the draft being held, and the terminal frames
     discard it too -- a terminal frame never carries a tail, and the browser's final view is
-    the ``done`` presentation projected through the same content gate.
+    the ``done`` presentation projected through the same reader view.
 
     ``reasoning`` frames carry a second text stream, so they read through a second masker:
     a protected passage crossing a reasoning batch boundary must be withheld just as one
@@ -291,8 +291,7 @@ class ReaderFrameRenderer:
 
     def __init__(
         self,
-        index: ProtectedTextIndex,
-        mask_reader_text: Callable[[str], str],
+        reader: ReaderView,
         *,
         downloadable_workspaces: set[str] | None = None,
         visual_workspaces: set[str] | None = None,
@@ -302,9 +301,9 @@ class ReaderFrameRenderer:
         image_rewrites: Mapping[str, str] | None = None,
         attestation: AttestationResolver | None = None,
     ) -> None:
-        self._masker = TokenFrameMasker(index)
-        self._reasoning_masker = TokenFrameMasker(index)
-        self._mask_reader_text = mask_reader_text
+        self._masker = TokenFrameMasker(reader.index)
+        self._reasoning_masker = TokenFrameMasker(reader.index)
+        self._reader = reader
         self._downloadable_workspaces = downloadable_workspaces
         self._visual_workspaces = visual_workspaces
         self._live_after = live_after
@@ -336,7 +335,7 @@ class ReaderFrameRenderer:
             tool_labels=self._tool_labels,
             image_rewrites=self._image_rewrites,
             attestation=self._attestation,
-            mask_reader_text=self._mask_reader_text,
+            reader=self._reader,
         )
 
 

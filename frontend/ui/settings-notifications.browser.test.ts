@@ -153,7 +153,7 @@ it('shows a quiet note and empty sidebar status when push is not offered on this
 
   expect(pushSwitch(settings)).to.equal(null);
   const note = page(settings).querySelector<HTMLElement>('[data-push-note]')!;
-  expect(note).not.to.equal(null);
+  expect(note !== null).to.equal(true);
   expect(note.classList.contains('dl-note')).to.equal(true);
   expect(note.textContent).to.equal('Push notifications are not offered on this deployment.');
   expect(sidebarStatus(settings)).to.deep.equal({short: '', detail: ''});

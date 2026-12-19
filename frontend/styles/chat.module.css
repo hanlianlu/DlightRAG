@@ -187,11 +187,6 @@
   display: none;
 }
 
-.runUsage {
-  color: var(--color-text-muted);
-  font-size: var(--font-size-caption);
-}
-
 .conversationLineage {
   color: var(--color-text-muted);
   font-size: var(--font-size-caption);
@@ -270,8 +265,6 @@
 
 .toolDuration {
   margin-left: auto;
-  font-size: var(--font-size-caption);
-  color: var(--color-text-muted);
   flex-shrink: 0;
 }
 
@@ -329,9 +322,7 @@
 }
 
 .processCalls {
-  color: var(--color-text-muted);
   flex: none;
-  font-size: var(--font-size-caption);
 }
 
 /* The clock redraws once a second; equal-width figures keep its line from moving. */
@@ -487,11 +478,6 @@
   white-space: nowrap;
 }
 
-.documentChipMeta {
-  font-size: var(--font-size-caption);
-  color: var(--color-text-muted);
-}
-
 .documentChipRemove {
   flex-shrink: 0;
   width: var(--size-icon-sm);
@@ -607,24 +593,15 @@
   color: var(--color-danger);
 }
 
+/* A `.dl-callout` (a refusal's tone while the connection is lost, the consequence's while a stop is under way) that
+   holds its words and the one button that acts on them. */
 .answerReconnect {
   align-items: center;
-  background: var(--color-danger-surface);
-  border: 1px solid var(--color-danger);
-  border-radius: var(--radius-control);
-  color: var(--color-text-secondary);
   display: flex;
   flex-wrap: wrap;
-  font-size: var(--font-size-detail);
   gap: var(--space-tight);
   justify-content: space-between;
   margin-top: var(--space-tight);
-  padding: var(--space-tight) var(--space-component);
-}
-
-.answerReconnect[data-reconnect-state='stopping'] {
-  background: var(--color-accent-ghost);
-  border-color: var(--color-accent-border);
 }
 
 .answerReconnectStatus {
@@ -754,8 +731,9 @@
   line-height: 1.5;
 }
 
-/* Rendered Mermaid diagram (replaces the .mermaid-source fallback). The inner
-   <img> is sized by the .markdownContent img rule below. */
+/* Rendered Mermaid diagram (replaces the .mermaid-source fallback). The inner <img> carries the diagram's own
+   size as its width and height attributes, and the .markdownContent img rule below fits it to the column: a
+   diagram narrower than the column is shown as drawn, a wider one is scaled down in proportion. */
 .markdownContent :global(.mermaid-figure) {
   margin: 1em 0;
   overflow-x: auto;
@@ -843,4 +821,61 @@
   background: transparent;
 }
 
+}
+
+/* A run of turns a Schedule's Fire made that told the reader nothing: one line that opens a list of
+ * one line each, and each line opens on the whole turn. All of it is design-system primitives
+ * (`.dl-text-action`, `.dl-list-card`, `.dl-note`); only the line's own layout is drawn here. */
+.quietRun {
+  display: grid;
+  gap: var(--space-tight);
+  justify-items: start;
+  margin-block: var(--space-tight);
+  min-width: 0;
+}
+
+.quietList {
+  inline-size: 100%;
+}
+
+.quietList[hidden] {
+  display: none;
+}
+
+.quietRow {
+  min-width: 0;
+  padding: var(--space-tight) var(--space-component);
+}
+
+.quietLine {
+  align-items: baseline;
+  display: grid;
+  gap: var(--space-component);
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  min-width: 0;
+}
+
+.quietRow:not(:has(.quietTime)) > .quietLine {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.quietTime {
+  white-space: nowrap;
+}
+
+.quietSentence {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-detail);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quietFull {
+  padding-block-start: var(--space-component);
+}
+
+.quietFull[hidden] {
+  display: none;
 }

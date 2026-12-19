@@ -23,6 +23,7 @@ _SHAPE = (
     "\"script-src 'unsafe-inline'\"",
     "document.currentScript.remove();",
     "sandbox=${this.active ? 'allow-scripts' : ''}",
+    "event.defaultPrevented&&!held",
     '<!doctype html><html data-color-mode="${colorMode}">',
     "dl-artifact-frame-color-mode",
     '\'<meta name="color-scheme" content="light dark"></head><body>\'',
@@ -83,8 +84,12 @@ def wrapper_document(report: str, token: str = "report-test", color_mode: str = 
         'const mode=event.data.mode==="light"?"light":"dark";'
         'document.documentElement.setAttribute("data-color-mode",mode);'
         "document.documentElement.style.colorScheme=mode;},true);"
+        'let held=false;window.addEventListener("pointerdown",()=>{held=false},true);'
         'window.addEventListener("keydown",event=>{'
-        f'if(event.key==="Escape")parent.postMessage({{type:"{message.group(1)}",token}},"*");'
+        'if(event.key!=="Escape"){held=false;return}'
+        "if(event.isComposing||event.keyCode===229)return;"
+        "setTimeout(()=>{if(event.defaultPrevented&&!held){held=true;return}held=false;"
+        f'parent.postMessage({{type:"{message.group(1)}",token}},"*")}},0)'
         "},true);})();</script>"
     )
     return (
@@ -155,6 +160,13 @@ class ReportPage:
             '<iframe id="artifact" title="report" sandbox="allow-scripts" '
             f'referrerpolicy="no-referrer" allow="{permissions()}"></iframe></body></html>'
         )
+        # What the product's frame does with the Escape it is handed: the host page counts it, as the frame would leave.
+        self.page.evaluate(
+            "(token) => { window.__escapes = 0; window.addEventListener('message', (event) => {"
+            " if (event.data && event.data.type === 'dl-artifact-frame-escape' && event.data.token === token)"
+            " window.__escapes += 1; }); }",
+            self.token,
+        )
         self.page.evaluate(
             "(html) => { document.getElementById('artifact').srcdoc = html; }",
             wrapper_document(
@@ -182,6 +194,11 @@ class ReportPage:
 
     def _failed(self, request: Request) -> None:
         self.observed.failed.append(f"{request.url[:80]} {request.failure}")
+
+    def escapes(self) -> int:
+        """How many Escapes the frame has handed the product so far: each one is a request to leave the enlarged view."""
+        self.page.wait_for_timeout(60)  # the frame sends it once the press has been dispatched
+        return int(self.page.evaluate("() => window.__escapes"))
 
     def violations(self) -> list[str]:
         return self.frame.evaluate("() => window.__violations || []")

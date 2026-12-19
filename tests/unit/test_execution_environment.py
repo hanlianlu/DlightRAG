@@ -142,8 +142,9 @@ class _RecordingSandbox:
         self.calls.append((tuple(argv), dict(env), cwd, timeout_seconds))
         return CompletedProcess(returncode=0)
 
-    async def aclose(self) -> None:
+    async def aclose(self) -> bool:
         self.closed += 1
+        return True
 
 
 async def test_a_process_runs_in_the_sandbox_from_the_root_with_the_layers_variables(
@@ -167,28 +168,21 @@ async def test_closing_the_environment_kills_its_sandbox(tmp_path: Path) -> None
     assert sandbox.closed == 1
 
 
-async def test_the_adapter_mounts_the_workspace_and_the_owners_layers_and_closes_them(
+async def test_the_adapter_mounts_the_workspace_and_the_declared_layers_and_closes_them(
     tmp_path: Path,
 ) -> None:
     from tests.support.host_sandbox import HostSandboxProvider
 
     provider = HostSandboxProvider()
     shared = DeclaredLayer(path=tmp_path / "shared", capability="shared", environment=(("S", "1"),))
-    owned = DeclaredLayer(path=tmp_path / "alice", capability="alice")
-    adapter = SandboxExecutionAdapter(
-        DeclaredLayers(
-            declared=(shared,),
-            per_owner=lambda owner: (owned,) if owner == "alice" else (),
-        ),
-        provider,
-    )
+    adapter = SandboxExecutionAdapter(DeclaredLayers(declared=(shared,)), provider)
     binding = SandboxBinding(run_id="r", owner_id="alice", fencing_epoch=2, egress="open")
 
     env = adapter.create(tmp_path / "workspace", binding)
 
     [spec] = provider.opened
     assert spec == SandboxSpec(
-        binding=binding, workspace=(tmp_path / "workspace").resolve(), layers=(shared, owned)
+        binding=binding, workspace=(tmp_path / "workspace").resolve(), layers=(shared,)
     )
     assert adapter.state == "opensandbox:docker"
     await adapter.aclose()

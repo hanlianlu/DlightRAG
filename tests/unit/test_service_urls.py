@@ -33,6 +33,8 @@ _SERVICE_URLS = [
             "access.web_identity.jwks_url",
             "interfaces.mcp.resource_server_url",
             "observability.otlp_endpoint",
+            "observability.browser_otlp_url",
+            "observability.telemetry_erasure.url",
             "answer.agent.connections.oauth_callback_url",
             "answer.agent.browser.egress_proxy",
         )
@@ -40,6 +42,10 @@ _SERVICE_URLS = [
     (
         "answer.agent.browser.endpoints.0",
         _nested("answer.agent.browser.endpoints", [_URL.replace("https", "ws")]),
+    ),
+    (
+        "answer.agent.browser.headed_endpoints.0",
+        _nested("answer.agent.browser.headed_endpoints", [_URL.replace("https", "ws")]),
     ),
 ]
 

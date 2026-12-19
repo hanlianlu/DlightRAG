@@ -28,7 +28,7 @@ width of the split the panel belongs to — not the viewport — and the shares 
 | Panel | fraction | min | max |
 | --- | --- | --- | --- |
 | Conversation list | 18% of its split | 240 | 360 |
-| Inspector (Files / Sources / live) | 38% of the panel split | 320 | 560 |
+| Inspector (Files / Sources / live / Agentspace) | 38% of the panel split | 320 | 560 |
 | Inspector (Run traces) | 50% of the panel split | 420 | 960 |
 | Artifact Canvas (side by side) | 42% of its split | 320 | 720 |
 
@@ -78,5 +78,5 @@ which is what keeps the composition from oversubscribing the window.
   squeeze.
 - Tests that want a width must state the room (the split's axis), not a window size: the same share
   means different pixels at different axes.
-- The stylesheet tokens are now fallbacks, not intended sizes; changing them no longer changes the
+- The stylesheet tokens are fallbacks, not intended sizes; changing them does not change the
   size a reader sees on a normal desktop.

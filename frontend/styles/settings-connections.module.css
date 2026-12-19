@@ -24,11 +24,6 @@
     text-transform: uppercase;
   }
 
-  .summaryMeta {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-  }
-
   /* ── Connection card ── */
 
   .cards {
@@ -99,12 +94,6 @@
   .rowLabel {
     color: var(--color-text-primary);
     font-size: var(--font-size-detail);
-    overflow-wrap: anywhere;
-  }
-
-  .rowMeta {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
     overflow-wrap: anywhere;
   }
 

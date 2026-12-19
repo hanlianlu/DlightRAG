@@ -28,6 +28,27 @@
   --color-green-400: #4ade80;
   --color-green-700: #15803d;
 
+  /* The categorical data colours behind `--color-chart-*`, one set for each page. The lead of both is the
+     product's gold; the other seven are the rest of `chart-render/palette.json`'s `categorical` set, the one
+     source the charts and the reports draw from, restated here for what the page draws itself (Mermaid
+     diagrams, which an isolated <img> cannot colour from CSS). `tokens/chart-colors.test.ts` keeps the two
+     equal, and the palette's own tests (tests/unit/test_chart_palette.py) hold its contrast and
+     colour-vision floors. */
+  --color-chart-dark-2: #5081d6;
+  --color-chart-dark-3: #09b4a9;
+  --color-chart-dark-4: #737b83;
+  --color-chart-dark-5: #c899f0;
+  --color-chart-dark-6: #b95a4a;
+  --color-chart-dark-7: #7dcae6;
+  --color-chart-dark-8: #e08098;
+  --color-chart-light-2: #003c7f;
+  --color-chart-light-3: #186964;
+  --color-chart-light-4: #2e3540;
+  --color-chart-light-5: #8951ac;
+  --color-chart-light-6: #972312;
+  --color-chart-light-7: #2e85a8;
+  --color-chart-light-8: #903964;
+
   /* The reading ladder, one family for both polarities: each name is the APCA
      level the step measures on its theme's page (--color-bg-base), which is the
      claim `frontend/tokens/ramp.test.ts` recomputes. Tailwind's stone steps are
@@ -118,6 +139,16 @@
   --color-upload-focus: rgb(210 182 97 / 48%);
   --color-progress-fill: var(--color-accent-action);
   --color-image-caption: var(--color-text-tertiary);
+
+  /* The data colours, in order: a chart's series, a pie's slices and a diagram's sections. */
+  --color-chart-1: var(--color-gold-200);
+  --color-chart-2: var(--color-chart-dark-2);
+  --color-chart-3: var(--color-chart-dark-3);
+  --color-chart-4: var(--color-chart-dark-4);
+  --color-chart-5: var(--color-chart-dark-5);
+  --color-chart-6: var(--color-chart-dark-6);
+  --color-chart-7: var(--color-chart-dark-7);
+  --color-chart-8: var(--color-chart-dark-8);
 }
 
 :root[data-color-mode='light'] {
@@ -194,4 +225,12 @@
   --color-upload-focus: rgb(126 108 55 / 40%);
   --color-progress-fill: var(--color-gold-400);
   --color-image-caption: var(--color-stone-100);
+  --color-chart-1: var(--color-gold-400);
+  --color-chart-2: var(--color-chart-light-2);
+  --color-chart-3: var(--color-chart-light-3);
+  --color-chart-4: var(--color-chart-light-4);
+  --color-chart-5: var(--color-chart-light-5);
+  --color-chart-6: var(--color-chart-light-6);
+  --color-chart-7: var(--color-chart-light-7);
+  --color-chart-8: var(--color-chart-light-8);
 }

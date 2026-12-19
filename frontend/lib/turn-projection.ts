@@ -10,13 +10,13 @@ import {runErrorText, SERVICE_ERROR_TEXT} from './run-errors.ts';
 import {MAX_PROCESS_ENTRIES, type ChatTurnView, type ProcessEntry} from './chat-views.ts';
 import {applyToolEvent, type ToolEventPayload, type ToolRow} from './tool-events.ts';
 
-type AnswerPhase = 'routing' | 'planning' | 'searching' | 'researching' | 'generating';
+/** The phases an Answer Run reports (`engine/agent/run/phases.py`): getting ready, the agent at its work,
+ *  and the answer's text being written. */
+type AnswerPhase = 'preparing' | 'working' | 'generating';
 
 export const ANSWER_PHASE_LABELS = {
-  routing: 'Routing answer...',
-  planning: 'Planning answer...',
-  searching: 'Searching knowledge base...',
-  researching: 'Researching sources...',
+  preparing: 'Preparing...',
+  working: 'Working...',
   generating: 'Generating answer...',
 } as const satisfies Record<AnswerPhase, string>;
 

@@ -22,22 +22,24 @@ from dlightrag.agent_modules.artifacts.publication import (
 )
 from dlightrag.application.answer.client_contracts import AnswerEffort
 from dlightrag.application.answer.execution.contracts import AnswerExecutorSettings
+from dlightrag.application.answer.execution.driver import (
+    AgentRunDriver,
+    ProducedAnswer,
+    RunContext,
+)
 from dlightrag.application.answer.execution.input import (
     AnswerRunInput,
     PinnedModelProfile,
 )
-from dlightrag.application.answer.execution.shape import RunContext
 from dlightrag.application.answer.highlights import enrich_semantic_highlights
 from dlightrag.application.answer.links.cards import collect_link_cards
 from dlightrag.application.answer.model_runtime import AnswerModelRuntime
 from dlightrag.application.answer.results import store_answer_result
-from dlightrag.engine.agent.run.execution.driver import ShapeDriver, ShapeResult
 from dlightrag.engine.agent.run.execution.restore import held_image_ids
 from dlightrag.engine.agent.run.published_artifacts import PublicationLimits
 from dlightrag.engine.agent.run.resource_settlement import attached_resource_update
 from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
-from dlightrag.engine.agent.session.plan import RunShape
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
 from dlightrag.engine.agent.skills import SkillsBundleFactory
 from dlightrag.engine.ai.capacity import ModelProfile
@@ -214,7 +216,6 @@ def answer_trace_output(
 def agent_effort_trace(
     effort: AnswerEffort | None,
     ceiling: AnswerEffort,
-    resolved_mode: RunShape,
     profile: ModelProfile | None,
     raw_reasoning_keys: tuple[str, ...] = (),
     configured: ReasoningLevel | None = None,
@@ -224,16 +225,13 @@ def agent_effort_trace(
     A chosen effort never fails a run: it is applied, clamped to the nearest level the
     model's ladder has, lowered to the ceiling, or ignored. Every ending is stated, because
     the stored effort alone misreports a clamped run and says nothing about a choice that
-    never applied — a Fast answer enters no agent loop, a role that owns reasoning through
-    raw model kwargs takes no typed level, and a model that names no level has nothing to
-    clamp to. A model that offers nothing at or below the ceiling runs at its lowest level,
+    never applied — a role that owns reasoning through raw model kwargs takes no typed level,
+    and a model that names no level has nothing to clamp to. A model that offers nothing at or below the ceiling runs at its lowest level,
     which ``above_ceiling`` says. A Run that chose nothing and has no ceiling says nothing.
     """
     if effort is None and ceiling == "max":
         return None
     stated: dict[str, str | bool | None] = {"requested": effort, "ceiling": ceiling}
-    if resolved_mode != "research":
-        return {**stated, "effective": None, "ignored": "fast"}
     if raw_reasoning_keys:
         return {**stated, "effective": None, "ignored": "raw_kwargs"}
     if profile is None:
@@ -271,7 +269,7 @@ def _pin_for(pins: tuple[PinnedModelProfile, ...], role: ChatModelSelector) -> P
 
 
 async def _finalized_and_planned(
-    produced: ShapeResult,
+    produced: ProducedAnswer,
     *,
     context: RunContext,
     settings: AnswerExecutorSettings,
@@ -314,8 +312,8 @@ async def _finalized_and_planned(
 async def finish_answer(
     *,
     context: RunContext,
-    driver: ShapeDriver,
-    produced: ShapeResult,
+    driver: AgentRunDriver,
+    produced: ProducedAnswer,
     generation_trace: Observation,
     run_trace: Observation,
     settings: AnswerExecutorSettings,
@@ -325,7 +323,7 @@ async def finish_answer(
     shell_confinement: str,
     query_reasoning_keys: tuple[str, ...],
 ) -> dict[str, Any]:
-    """Take what a shape produced to the result the Run stores: the citations settled, the
+    """Take what the agent produced to the result the Run stores: the citations settled, the
     publication planned (and, once, corrected by the answering agent), the highlights, the images,
     the trace, the products staged for the terminal write, and the canonical result."""
     session = context.session
@@ -366,16 +364,15 @@ async def finish_answer(
     trace["agent_effort"] = agent_effort_trace(
         request.effort,
         request.effort_ceiling,
-        context.mode,
         driver.model_profile,
         query_reasoning_keys,
         _pin_for(request.pinned_models, "query").agentic_reasoning,
     )
     trace["query_image_description_count"] = len(run.image_descriptions)
-    cited_images = evidence_images_from_sources(finalized.sources, evidence=evidence)
+    cited_images = evidence_images_from_sources(finalized.sources)
     images = [
         *cited_images,
-        # What the Agent looked at, on top of what retrieval selected. A Research Run on
+        # What the Agent looked at, on top of what retrieval selected. A Run on
         # an empty corpus still holds the screenshots and page images it read, and the
         # Answer can only place them if the projection carries them. Retrieval's own
         # ids are passed in so the two provenances cannot claim one id between them.
@@ -420,6 +417,7 @@ async def finish_answer(
         artifact_outcome=publication.outcome,
         artifact_bindings=publication.artifact_bindings,
         artifact_sources=artifact_sources,
+        source_access=produced.source_access,
     )
 
 

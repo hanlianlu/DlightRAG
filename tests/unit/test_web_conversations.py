@@ -3,6 +3,8 @@
 
 import datetime
 import json
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
 from uuid import UUID
@@ -13,16 +15,19 @@ from httpx import ASGITransport, AsyncClient
 
 from dlightrag.adapters.http.server import create_app
 from dlightrag.adapters.postgres.web import web_conversations as pg_web
+from dlightrag.adapters.postgres.web.conversation_messages import MESSAGES_PAGE
 from dlightrag.agent_modules.goals.goal import GOAL_NOT_FOUND, GoalError
+from dlightrag.application.answer.accepted_policies import AcceptedPolicies
 from dlightrag.application.answer.service.contracts import AgentControlReceipt
 from dlightrag.application.config.sections import DlightragConfig
-from dlightrag.application.errors import ApplicationInputError
+from dlightrag.application.errors import ApplicationInputError, WorkspaceAccessRevokedError
 from dlightrag.application.runs import RunView
 from dlightrag.application.web_conversations.models import (
     CommandTone,
     ConversationCommand,
     ConversationCursor,
     ConversationCursorCodec,
+    ConversationDeletion,
     ConversationGoal,
     ConversationHead,
     ConversationHistoryCursor,
@@ -39,13 +44,16 @@ from dlightrag.application.web_conversations.models import (
     QueuedMessage,
     SubmissionSeed,
     UnknownConversationCommand,
+    WaitingTurn,
     WebRunActivity,
 )
 from dlightrag.application.web_conversations.service import WebAnswerDelivery
+from dlightrag.engine.runtime.records import DeletedSession
 from tests.support.answers import answers_double
 from tests.support.application_double import application_double
 from tests.support.config_helpers import mutate_config
 from tests.support.pg_fakes import FakePool
+from tests.support.reader_gate import gate_ordinary_readers, protection_of, reader_of
 from tests.unit.conftest import answer_capabilities
 from tests.unit.web.answer_run_fixtures import fake_answers, web_answer_submission
 
@@ -607,6 +615,31 @@ async def test_the_answer_route_returns_a_steer_receipt(
     assert body["message"] is None
 
 
+async def test_the_answer_route_hands_the_browsers_zone_to_the_conversation(
+    conversation_client: AsyncClient,
+    conversation_service: Any,
+) -> None:
+    conversation_service.start_answer.return_value = None
+
+    await conversation_client.post(
+        "/web/api/answer", json={**_WEB_ANSWER_BODY, "timezone": "Asia/Shanghai"}
+    )
+    assert conversation_service.start_answer.await_args.kwargs["timezone"] == "Asia/Shanghai"
+
+    await conversation_client.post("/web/api/answer", json=_WEB_ANSWER_BODY)
+    assert conversation_service.start_answer.await_args.kwargs["timezone"] is None
+
+    # A name this server's database does not know, and a blank one, are the browser's to report and
+    # not the person's to correct: the answer is accepted and its Run states UTC alone.
+    for reported in ("Mars/Olympus", "Etc/Unknown", " "):
+        conversation_service.start_answer.reset_mock()
+        sent = await conversation_client.post(
+            "/web/api/answer", json={**_WEB_ANSWER_BODY, "timezone": reported}
+        )
+        assert sent.status_code != 422
+        assert conversation_service.start_answer.await_args.kwargs["timezone"] is None
+
+
 async def test_the_answer_route_rejects_an_unknown_delivery(
     conversation_client: AsyncClient,
     conversation_service: Any,
@@ -625,8 +658,16 @@ async def test_the_answer_route_rejects_an_unknown_delivery(
 # ---------------------------------------------------------------------------
 
 
+#: What the Runtime Policies said when the newest Run of a conversation in these tests was accepted.
+_RECORDED = AcceptedPolicies(effort_ceiling="low", active_run_limit=1, sandbox_egress="allowlist")
+
+
 def _submission_seed(
-    conversation_id: str = _CID, *, parent_run_id: str | None = None
+    conversation_id: str = _CID,
+    *,
+    parent_run_id: str | None = None,
+    policies: AcceptedPolicies | None = _RECORDED,
+    timezone: str | None = None,
 ) -> SubmissionSeed:
     now = datetime.datetime(2026, 7, 12, tzinfo=datetime.UTC)
     return SubmissionSeed(
@@ -641,6 +682,8 @@ def _submission_seed(
             agent_lane_id="main",
         ),
         parent_run_id=parent_run_id,
+        policies=policies,
+        timezone=timezone,
     )
 
 
@@ -661,18 +704,12 @@ class _HeadReclaimer:
 
     def __init__(self) -> None:
         self.sessions: list[tuple[str, str]] = []
-        self.owners: list[str] = []
         self.raises: Exception | None = None
 
     async def reclaim_session(self, *, owner_id: str, session_id: str) -> None:
         if self.raises is not None:
             raise self.raises
         self.sessions.append((owner_id, session_id))
-
-    async def reclaim_owner(self, *, owner_id: str) -> None:
-        if self.raises is not None:
-            raise self.raises
-        self.owners.append(owner_id)
 
 
 async def test_a_send_while_a_run_is_live_is_queued() -> None:
@@ -846,12 +883,93 @@ async def test_a_settled_run_delivers_the_queue_as_one_turn() -> None:
     assert request.query.index("first") < request.query.index("second")
     assert answers.runs.accept.await_args.kwargs["owner_id"] == "owner-1"
     assert answers.runs.accept.await_args.kwargs["caller"] is None
+    # Nobody submits it: it is accepted under the values the Run it follows was accepted under.
+    assert answers.runs.accept.await_args.kwargs["policies"] == _RECORDED
     from dlightrag.application.web_conversations.models import queued_delivery_digest
 
     guard = answers.runs.accept.await_args.kwargs["acceptor"].queue_guard
     assert guard is not None
     assert guard.message_ids == (_MID, "00000000-0000-0000-0000-000000000003")
     assert guard.digest == queued_delivery_digest(store.queue_messages.return_value)
+
+
+async def test_a_run_nobody_submits_is_not_started_where_the_run_it_continues_kept_no_policies() -> (
+    None
+):
+    from types import SimpleNamespace
+
+    store = AsyncMock()
+    store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
+    store.submission_seed.return_value = _submission_seed(parent_run_id="run-live", policies=None)
+    store.queue_messages.return_value = (_queued_message(message_id=_MID, content="first"),)
+    store.pending_goal_round.return_value = None
+    answers = answers_double()
+    service = _delivery_service(store, answers)
+
+    queued = await service.accept_queued_turn(
+        "owner-1", parent_run_id="run-live", workspaces=("default",)
+    )
+
+    # The reader's words stay where they are, and no Run takes the defaults in their place.
+    assert queued is False
+    answers.runs.accept.assert_not_awaited()
+    first = await service.accept_goal_round_now(
+        owner_id="owner-1", conversation_id=_CID, prompt="Round", goal_id="g", goal_revision=1,
+        goal_round=1,
+    )  # fmt: skip
+    assert first is False
+    answers.runs.accept.assert_not_awaited()
+
+
+async def test_the_limit_the_run_it_follows_was_accepted_under_keeps_a_delivery_waiting() -> None:
+    from types import SimpleNamespace
+
+    from dlightrag.application.answer.service.contracts import ActiveRunLimitError
+
+    store = AsyncMock()
+    store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
+    store.submission_seed.return_value = _submission_seed(parent_run_id="run-live")
+    store.queue_messages.return_value = (_queued_message(message_id=_MID, content="first"),)
+    answers = answers_double()
+    answers.runs.accept.side_effect = ActiveRunLimitError(1)
+    service = _delivery_service(store, answers)
+
+    delivered = await service.accept_queued_turn(
+        "owner-1", parent_run_id="run-live", workspaces=("default",)
+    )
+
+    assert delivered is False
+
+
+async def test_a_goal_round_a_person_starts_reads_the_policies_for_them_and_one_nobody_starts_inherits() -> (
+    None
+):
+    answers = answers_double()
+    answers.runs.accept.return_value = object()
+    store = AsyncMock()
+    store.submission_seed.return_value = _submission_seed(parent_run_id=None, policies=None)
+    service = _delivery_service(store, answers)
+    from dlightrag.application.access.principal import UserContext
+    from dlightrag.application.answer.service.contracts import StartedBy
+
+    person = UserContext(user_id="rita", auth_mode="jwt", claims={"group": "restricted"})
+
+    started = await service.accept_goal_round_now(
+        owner_id="owner-1", conversation_id=_CID, prompt="Round", goal_id="g", goal_revision=1,
+        goal_round=1, started_by=StartedBy(person),
+    )  # fmt: skip
+
+    assert started is True
+    accepted = answers.runs.accept.await_args.kwargs
+    assert accepted["caller"] is person and accepted["policies"] is None
+    # The recovery of a goal whose first round was lost has no one to read them for.
+    store.submission_seed.return_value = _submission_seed(parent_run_id="run-0")
+    await service.accept_goal_round_now(
+        owner_id="owner-1", conversation_id=_CID, prompt="Round again", goal_id="g",
+        goal_revision=1, goal_round=2,
+    )  # fmt: skip
+    accepted = answers.runs.accept.await_args.kwargs
+    assert accepted["caller"] is None and accepted["policies"] == _RECORDED
 
 
 async def test_a_retried_delivery_reuses_the_same_submission_id() -> None:
@@ -906,6 +1024,458 @@ async def test_a_refused_accept_delivers_nothing() -> None:
     )
 
     assert delivered is False
+
+
+# ---------------------------------------------------------------------------
+# Starting the turns an owner's limit held back
+# ---------------------------------------------------------------------------
+
+_OLDER = "00000000-0000-0000-0000-0000000000a1"
+_NEWER = "00000000-0000-0000-0000-0000000000a2"
+_THIRD = "00000000-0000-0000-0000-0000000000a3"
+
+
+def _waiting(conversation_id: str, *, held: bool = True, wake: bool = False) -> WaitingTurn:
+    return WaitingTurn(
+        conversation_id=conversation_id,
+        waiting_since=datetime.datetime(2026, 7, 12, tzinfo=datetime.UTC),
+        held=held,
+        wake=wake,
+    )
+
+
+def _waiting_world(*waiting: WaitingTurn, wakes: Any = None) -> tuple[Any, Any, Any]:
+    """A service whose owner has these conversations held back, each with one queued message and the
+    values its newest Run was accepted under."""
+    from dlightrag.application.web_conversations.service import WebConversationService
+
+    store = AsyncMock()
+    store.waiting_turns.return_value = waiting
+
+    async def seed(owner: str, conversation_id: str, **_: Any) -> SubmissionSeed:
+        del owner
+        return _submission_seed(conversation_id, parent_run_id="run-0")
+
+    async def queue(owner: str, conversation_id: str) -> tuple[QueuedMessage, ...]:
+        del owner
+        return (_queued_message(message_id=conversation_id, content=f"for {conversation_id[-2:]}"),)
+
+    store.submission_seed.side_effect = seed
+    store.queue_messages.side_effect = queue
+    store.newest_answer_workspaces.return_value = ("alpha",)
+    answers = answers_double()
+    answers.runs.accept.return_value = object()
+    service = WebConversationService(
+        store=store,
+        answers=answers,
+        max_attachments=6,
+        cursor_secret=b"unit-test-cursor-secret",
+        message_wakes=wakes,
+    )
+    return service, store, answers
+
+
+def _started(answers: Any) -> list[str]:
+    """The conversations a turn was accepted in, in order."""
+    return [call.kwargs["request"].agent_session_id for call in answers.runs.accept.await_args_list]
+
+
+async def test_one_free_place_starts_the_turn_that_waited_longest_and_no_other() -> None:
+    service, _store, answers = _waiting_world(_waiting(_OLDER), _waiting(_NEWER))
+
+    started = await service.start_waiting_turns("owner-1", at_most=1)
+
+    assert started == 1
+    assert _started(answers) == [_OLDER]
+    accepted = answers.runs.accept.await_args.kwargs
+    # Accepted as the settlement would have: nobody submits it, under the values of the Run it follows.
+    assert accepted["caller"] is None and accepted["policies"] == _RECORDED
+    assert accepted["request"].workspaces == ("alpha",)
+    assert accepted["request"].parent_run_id == "run-0"
+
+
+async def test_without_a_bound_every_turn_the_limit_lets_in_starts_oldest_first() -> None:
+    service, _store, answers = _waiting_world(_waiting(_OLDER), _waiting(_NEWER))
+
+    assert await service.start_waiting_turns("owner-1") == 2
+    assert _started(answers) == [_OLDER, _NEWER]
+
+
+async def test_the_first_turn_the_limit_refuses_ends_the_look_so_no_newer_turn_passes_it() -> None:
+    from dlightrag.application.answer.service.contracts import ActiveRunLimitError
+
+    service, _store, answers = _waiting_world(_waiting(_OLDER), _waiting(_NEWER))
+    answers.runs.accept.side_effect = ActiveRunLimitError(1)
+
+    assert await service.start_waiting_turns("owner-1") == 0
+    assert _started(answers) == [_OLDER], "the newer turn was not tried ahead of the older one"
+
+
+async def test_a_lane_at_the_deployments_limit_ends_the_look_as_the_owners_own_limit_does(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from dlightrag.application.runs import RunAdmissionLimitExceededError
+
+    service, _store, answers = _waiting_world(_waiting(_OLDER), _waiting(_NEWER))
+    answers.runs.accept.side_effect = RunAdmissionLimitExceededError()
+
+    with caplog.at_level("WARNING"):
+        assert await service.start_waiting_turns("owner-1") == 0
+
+    assert _started(answers) == [_OLDER], "the next would meet the same limit: it was not tried"
+    assert "Traceback" not in caplog.text and not caplog.records, "and nothing was logged for each"
+
+
+async def test_a_look_reads_the_next_page_when_nothing_on_this_one_started() -> None:
+    from dlightrag.application.web_conversations.models import WaitingCursor
+    from dlightrag.application.web_conversations.service import _WAITING_TURNS_READ
+
+    first_page = tuple(_waiting(f"{index:032x}") for index in range(_WAITING_TURNS_READ))
+    service, store, answers = _waiting_world()
+    store.waiting_turns.side_effect = [first_page, (_waiting(_NEWER),)]
+    answers.runs.accept.side_effect = [WorkspaceAccessRevokedError()] * _WAITING_TURNS_READ + [
+        object()
+    ]
+
+    assert await service.start_waiting_turns("owner-1") == 1
+
+    pages = [call.kwargs["after"] for call in store.waiting_turns.await_args_list]
+    assert pages == [
+        None,
+        WaitingCursor(
+            since=first_page[-1].waiting_since, conversation_id=first_page[-1].conversation_id
+        ),
+    ]
+    assert _started(answers)[-1] == _NEWER
+
+
+async def test_a_look_is_bounded_in_the_pages_it_reads() -> None:
+    from dlightrag.application.web_conversations.service import (
+        _WAITING_TURN_PAGES,
+        _WAITING_TURNS_READ,
+    )
+
+    page = tuple(_waiting(f"{index:032x}") for index in range(_WAITING_TURNS_READ))
+    service, store, answers = _waiting_world()
+    store.waiting_turns.return_value = page
+    answers.runs.accept.side_effect = WorkspaceAccessRevokedError()
+
+    assert await service.start_waiting_turns("owner-1") == 0
+
+    assert store.waiting_turns.await_count == _WAITING_TURN_PAGES
+
+
+async def test_a_turn_a_run_took_the_session_of_meanwhile_leaves_the_next_to_start() -> None:
+    from dlightrag.application.runs import SessionWorkBusyError
+
+    service, _store, answers = _waiting_world(_waiting(_OLDER), _waiting(_NEWER))
+    answers.runs.accept.side_effect = [SessionWorkBusyError("busy"), object()]
+
+    assert await service.start_waiting_turns("owner-1", at_most=1) == 1
+    assert _started(answers) == [_OLDER, _NEWER]
+
+
+async def test_a_conversation_that_fails_costs_its_own_turn_and_not_the_others() -> None:
+    service, _store, answers = _waiting_world(_waiting(_OLDER), _waiting(_NEWER))
+    answers.runs.accept.side_effect = [RuntimeError("storage unavailable"), object()]
+
+    assert await service.start_waiting_turns("owner-1") == 1
+    assert _started(answers) == [_OLDER, _NEWER]
+
+
+async def test_a_turn_the_acceptance_refuses_is_not_a_turn_started() -> None:
+    service, _store, answers = _waiting_world(_waiting(_OLDER), _waiting(_NEWER))
+    answers.runs.accept.side_effect = [None, object()]
+
+    assert await service.start_waiting_turns("owner-1", at_most=1) == 1
+    assert _started(answers) == [_OLDER, _NEWER]
+
+
+async def test_a_conversation_that_holds_words_and_a_wake_has_its_words_started_first() -> None:
+    wakes = AsyncMock()
+    wakes.pending_wakes.return_value = ("m1",)
+    wakes.pending_wake_senders.return_value = ()
+    service, _store, answers = _waiting_world(_waiting(_OLDER, held=True, wake=True), wakes=wakes)
+
+    assert await service.start_waiting_turns("owner-1") == 1
+
+    request = answers.runs.accept.await_args.kwargs["request"]
+    assert "for a1" in request.query, "the reader's queued words, not the wake's fixed question"
+    wakes.pending_wakes.assert_not_awaited()
+
+
+async def test_a_conversation_that_holds_only_a_wake_starts_the_turn_the_wake_asked_for() -> None:
+    wakes = AsyncMock()
+    wakes.pending_wakes.return_value = ("m1",)
+    wakes.pending_wake_senders.return_value = ()
+    service, _store, answers = _waiting_world(_waiting(_OLDER, held=False, wake=True), wakes=wakes)
+
+    assert await service.start_waiting_turns("owner-1") == 1
+
+    accepted = answers.runs.accept.await_args.kwargs
+    assert accepted["request"].continuation_kind == "message_wake"
+    assert accepted["caller"] is None and accepted["policies"] == _RECORDED
+
+
+async def test_a_wake_the_limit_refuses_ends_the_look_like_any_other_turn() -> None:
+    from dlightrag.application.answer.service.contracts import ActiveRunLimitError
+
+    wakes = AsyncMock()
+    wakes.pending_wakes.return_value = ("m1",)
+    wakes.pending_wake_senders.return_value = ()
+    service, _store, answers = _waiting_world(
+        _waiting(_OLDER, held=False, wake=True), _waiting(_NEWER), wakes=wakes
+    )
+    answers.runs.accept.side_effect = ActiveRunLimitError(1)
+
+    assert await service.start_waiting_turns("owner-1") == 0
+    assert _started(answers) == [_OLDER]
+    # The sender's own call is told the message is delivered, as before: nothing raises into a send.
+    assert await service.wake_for_messages("owner-1", _OLDER) == "delivered"
+
+
+async def test_a_wake_for_a_busy_session_is_not_a_turn_started_here() -> None:
+    from dlightrag.application.runs import SessionWorkBusyError
+
+    wakes = AsyncMock()
+    wakes.pending_wakes.return_value = ("m1",)
+    wakes.pending_wake_senders.return_value = ()
+    service, _store, answers = _waiting_world(
+        _waiting(_OLDER, held=False, wake=True), _waiting(_NEWER), wakes=wakes
+    )
+    answers.runs.accept.side_effect = [SessionWorkBusyError("busy"), object()]
+
+    assert await service.start_waiting_turns("owner-1", at_most=1) == 1
+    assert _started(answers) == [_OLDER, _NEWER]
+
+
+async def test_an_owner_with_nothing_waiting_starts_nothing() -> None:
+    service, _store, answers = _waiting_world()
+
+    assert await service.start_waiting_turns("owner-1", at_most=1) == 0
+    answers.runs.accept.assert_not_awaited()
+
+
+async def test_the_sweep_asks_the_store_which_owners_have_a_turn_waiting() -> None:
+    service, store, _answers = _waiting_world()
+    store.owners_with_waiting_turns.return_value = ("owner-1", "owner-2")
+
+    assert await service.owners_with_waiting_turns() == ("owner-1", "owner-2")
+
+
+# ---------------------------------------------------------------------------
+# A Run nobody submits that the access rules now refuse
+# ---------------------------------------------------------------------------
+
+
+def _refusing_world(
+    *, notices: Any = None, wakes: Any = None, refusal: Exception | None = None
+) -> tuple[Any, Any, Any]:
+    """A conversation with one queued message whose Run the access rules now refuse (by default
+    because its owner lost the workspaces; ``refusal`` says another cause)."""
+    from dlightrag.application.errors import WorkspaceAccessRevokedError
+    from dlightrag.application.web_conversations.service import WebConversationService
+
+    store = AsyncMock()
+    store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
+    store.submission_seed.return_value = _submission_seed(parent_run_id="run-live")
+    store.queue_messages.return_value = (_queued_message(message_id=_MID, content="first"),)
+    marked: set[tuple[str, str | None]] = set()
+
+    async def mark(owner: str, conversation_id: str, *, run_id: str | None, under: str) -> bool:
+        """What the row says: news only where nothing was kept of this conversation's newest Run."""
+        del owner, under
+        fresh = (conversation_id, run_id) not in marked
+        marked.add((conversation_id, run_id))
+        return fresh
+
+    store.mark_turn_refused.side_effect = mark
+    answers = answers_double()
+    answers.runs.rules_fingerprint.return_value = "rules-1"
+    answers.runs.accept.side_effect = refusal or WorkspaceAccessRevokedError()
+    service = WebConversationService(
+        store=store,
+        answers=answers,
+        max_attachments=6,
+        cursor_secret=b"unit-test-cursor-secret",
+        message_wakes=wakes,
+        notices=notices,
+    )
+    return service, store, answers
+
+
+async def test_queued_words_the_rules_refuse_are_not_started_and_the_owner_is_told_once() -> None:
+    notices = AsyncMock()
+    service, store, answers = _refusing_world(notices=notices)
+
+    for _ in range(3):  # every settlement and every sweep looks again
+        assert not await service.accept_queued_turn(
+            "owner-1", parent_run_id="run-live", workspaces=("default",)
+        )
+
+    assert answers.runs.accept.await_count == 3, (
+        "asked again each time: the rules may allow it later"
+    )
+    store.remove_queued_message.assert_not_awaited()  # the words stay queued
+    notices.raise_notice.assert_awaited_once()
+    draft = notices.raise_notice.await_args.args[0]
+    assert draft.type == "conversation.turn_refused"
+    assert draft.audience.owner_id == "owner-1"
+    assert draft.target.ref == _CID and draft.key.endswith(_CID)
+
+
+async def test_a_refusal_after_a_turn_that_started_is_told_again() -> None:
+    from dlightrag.application.errors import WorkspaceAccessRevokedError
+
+    notices = AsyncMock()
+    service, _store, answers = _refusing_world(notices=notices)
+    await service.accept_queued_turn("owner-1", parent_run_id="run-live", workspaces=("default",))
+
+    answers.runs.accept.side_effect = [object(), WorkspaceAccessRevokedError()]  # allowed, then not
+    assert await service.accept_queued_turn(
+        "owner-1", parent_run_id="run-live", workspaces=("default",)
+    )
+    # The turn that started is the conversation's newest Run now, and what is refused is news again.
+    _store.submission_seed.return_value = _submission_seed(parent_run_id="run-next")
+    assert not await service.accept_queued_turn(
+        "owner-1", parent_run_id="run-live", workspaces=("default",)
+    )
+
+    assert notices.raise_notice.await_count == 2
+
+
+async def test_a_wake_the_rules_refuse_is_delivered_and_not_woken_and_the_owner_is_told() -> None:
+    wakes = AsyncMock()
+    wakes.pending_wakes.return_value = ("m1",)
+    wakes.pending_wake_senders.return_value = ()
+    notices = AsyncMock()
+    service, _store, _answers = _refusing_world(notices=notices, wakes=wakes)
+
+    assert await service.wake_for_messages("owner-1", _CID) == "delivered"
+
+    notices.raise_notice.assert_awaited_once()
+
+
+async def test_the_refusal_is_logged_and_told_to_no_one_where_no_notices_are_kept(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, _store, _answers = _refusing_world()
+
+    with caplog.at_level("WARNING"):
+        await service.accept_queued_turn(
+            "owner-1", parent_run_id="run-live", workspaces=("default",)
+        )
+
+    assert "can no longer query any of the workspaces" in caplog.text
+
+
+async def test_queued_words_whose_person_has_not_confirmed_in_too_long_wait_and_the_owner_is_told_to_renew(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from dlightrag.application.errors import StandingExpiredError
+
+    notices = AsyncMock()
+    service, store, _answers = _refusing_world(notices=notices, refusal=StandingExpiredError(30))
+
+    with caplog.at_level("WARNING"):
+        for _ in range(2):
+            assert not await service.accept_queued_turn(
+                "owner-1", parent_run_id="run-live", workspaces=("default",)
+            )
+
+    store.remove_queued_message.assert_not_awaited()  # the words stay queued
+    notices.raise_notice.assert_awaited_once()  # and the owner is told once, as when the workspaces are lost
+    assert notices.raise_notice.await_args.args[0].type == "conversation.turn_refused"
+    assert "more than 30 days ago" in caplog.text and "renews it" in caplog.text
+
+
+async def test_a_wake_whose_person_has_not_confirmed_in_too_long_is_delivered_and_not_woken() -> (
+    None
+):
+    from dlightrag.application.errors import StandingExpiredError
+
+    wakes = AsyncMock()
+    wakes.pending_wakes.return_value = ("m1",)
+    wakes.pending_wake_senders.return_value = ()
+    notices = AsyncMock()
+    service, _store, _answers = _refusing_world(
+        notices=notices, wakes=wakes, refusal=StandingExpiredError(30)
+    )
+
+    assert await service.wake_for_messages("owner-1", _CID) == "delivered"
+
+    notices.raise_notice.assert_awaited_once()
+
+
+async def test_a_goal_round_whose_person_has_not_confirmed_in_too_long_blocks_its_goal_and_says_what_renews() -> (
+    None
+):
+    from dlightrag.agent_modules.goals.goal import GoalPhase
+    from dlightrag.application.errors import StandingExpiredError
+    from dlightrag.application.web_conversations.service import WebConversationService
+
+    store = AsyncMock()
+    store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
+    store.queue_messages.return_value = ()
+    store.pending_goal_round.return_value = _pending_goal_round()
+    store.submission_seed.return_value = _submission_seed(parent_run_id="run-parent")
+    store.clear_goal_round.return_value = True
+    store.submission_exists.return_value = False
+    answers = answers_double()
+    answers.runs.accept.side_effect = StandingExpiredError(30)
+    goal = SimpleNamespace(id="goal-1", phase=GoalPhase.ACTIVE, rounds_started=4, revision=4)
+    goals = SimpleNamespace(
+        get=AsyncMock(return_value=goal), release_round=AsyncMock(), block_access_lost=AsyncMock()
+    )
+    service = WebConversationService(
+        store=store, answers=answers, max_attachments=6, cursor_secret=b"unit-test-cursor-secret",
+        goals=cast(Any, goals),
+    )  # fmt: skip
+
+    assert not await service.accept_queued_turn(
+        "owner-1", parent_run_id="run-parent", workspaces=("default",)
+    )
+
+    goals.release_round.assert_awaited_once()
+    goals.block_access_lost.assert_awaited_once()
+    assert "more than 30 days" in goals.block_access_lost.await_args.kwargs["reason"]
+
+
+async def test_a_goal_round_the_rules_refuse_is_dropped_and_its_goal_waits_blocked_for_its_owner() -> (
+    None
+):
+    from types import SimpleNamespace
+
+    from dlightrag.agent_modules.goals.goal import GoalPhase
+    from dlightrag.application.errors import WorkspaceAccessRevokedError
+    from dlightrag.application.web_conversations.service import WebConversationService
+
+    store = AsyncMock()
+    store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
+    store.queue_messages.return_value = ()
+    store.pending_goal_round.return_value = _pending_goal_round()
+    store.submission_seed.return_value = _submission_seed(parent_run_id="run-parent")
+    store.clear_goal_round.return_value = True
+    store.submission_exists.return_value = False
+    answers = answers_double()
+    answers.runs.accept.side_effect = WorkspaceAccessRevokedError()
+    goal = SimpleNamespace(id="goal-1", phase=GoalPhase.ACTIVE, rounds_started=4, revision=4)
+    goals = SimpleNamespace(
+        get=AsyncMock(return_value=goal), release_round=AsyncMock(), block_access_lost=AsyncMock()
+    )
+    service = WebConversationService(
+        store=store, answers=answers, max_attachments=6, cursor_secret=b"unit-test-cursor-secret",
+        goals=cast(Any, goals),
+    )  # fmt: skip
+
+    assert not await service.accept_queued_turn(
+        "owner-1", parent_run_id="run-parent", workspaces=("default",)
+    )
+
+    store.clear_goal_round.assert_awaited_once()  # the round is dropped ...
+    goals.release_round.assert_awaited_once()  # ... and the admission it burned returned
+    goals.block_access_lost.assert_awaited_once()  # and the goal waits for its owner
+    assert goals.block_access_lost.await_args.kwargs["goal_id"] == "goal-1"
 
 
 async def test_a_run_with_no_conversation_delivers_nothing() -> None:
@@ -1050,7 +1620,11 @@ async def test_the_queue_service_trims_content_and_delegates_the_order() -> None
 
     assert created is not None
     store.append_queued_message.assert_awaited_once_with(
-        owner_id_from_user(None), _CID, content="hold this"
+        owner_id_from_user(None),
+        _CID,
+        content="hold this",
+        # The person is present: what they are under now is kept with it.
+        policies=await fake_answers().runs.read_policies(None),
     )
 
     with pytest.raises(ApplicationInputError):
@@ -1333,6 +1907,30 @@ async def test_posting_a_command_returns_the_persisted_event(
     assert call[1:] == (_CID, "goal", "cap 12")
 
 
+async def test_the_command_route_hands_the_browsers_zone_to_the_service(
+    conversation_client: AsyncClient,
+    conversation_service: Any,
+) -> None:
+    conversation_service.command.return_value = None
+    url = f"/web/api/conversations/{_CID}/commands"
+
+    await conversation_client.post(
+        url, json={"name": "goal", "input": "ship it", "timezone": "Asia/Shanghai"}
+    )
+    assert conversation_service.command.await_args.kwargs["timezone"] == "Asia/Shanghai"
+
+    await conversation_client.post(url, json={"name": "goal", "input": "ship it"})
+    assert conversation_service.command.await_args.kwargs["timezone"] is None
+
+    for reported in ("Mars/Olympus", "Etc/Unknown", " "):
+        conversation_service.command.reset_mock()
+        sent = await conversation_client.post(
+            url, json={"name": "goal", "input": "ship it", "timezone": reported}
+        )
+        assert sent.status_code != 422
+        assert conversation_service.command.await_args.kwargs["timezone"] is None
+
+
 async def test_a_command_for_an_unknown_conversation_is_404(
     conversation_client: AsyncClient,
     conversation_service: Any,
@@ -1391,11 +1989,7 @@ async def test_command_text_passes_the_reader_content_gate(
     conversation_service: Any,
     application: Any,
 ) -> None:
-    from types import SimpleNamespace
-
-    application.skill_protection = SimpleNamespace(
-        mask=lambda text: text.replace("SEALED-DOC", "[masked]")
-    )
+    gate_ordinary_readers(application, lambda text: text.replace("SEALED-DOC", "[masked]"))
     conversation_service.command.return_value = _persisted_command(
         input="edit SEALED-DOC",
         result="Ongoing goal\nObjective: SEALED-DOC\nRound: 0/8\n" + _COMMAND_HELP,
@@ -1441,7 +2035,11 @@ class _Transaction:
 
 
 class _HistoryConnection:
-    """Answers the head, the two stream pages, and the append statement in-process."""
+    """Answers the head, the three stream pages, and the append statement in-process.
+
+    It hands back what each stream holds before the cursor, newest first, up to the limit asked: how the
+    page merges the three is what is under test. What the statements select is PostgreSQL's, and the
+    integration tests hold it against the real ones."""
 
     def __init__(
         self,
@@ -1449,10 +2047,12 @@ class _HistoryConnection:
         turns: tuple[dict[str, Any], ...] = (),
         commands: tuple[dict[str, Any], ...] = (),
         appended: dict[str, Any] | None = None,
+        messages: tuple[dict[str, Any], ...] = (),
     ) -> None:
         self.turns = turns
         self.commands = commands
         self.appended = appended
+        self.messages = messages
         self.fetches: list[tuple[str, tuple[Any, ...]]] = []
         self.append_args: tuple[Any, ...] = ()
 
@@ -1479,6 +2079,8 @@ class _HistoryConnection:
             source, key = self.turns, "turn_number"
         elif query == pg_web._GET_COMMANDS_PAGE:  # pyright: ignore[reportPrivateUsage]
             source, key = self.commands, "sequence"
+        elif query == MESSAGES_PAGE:
+            source, key = self.messages, "sequence"
         else:
             raise AssertionError(f"unexpected history query: {query}")
         rows = [row for row in source if before is None or row[key] < before]
@@ -1580,12 +2182,13 @@ async def test_history_page_merges_turns_and_commands_by_their_shared_sequence(
     assert [query for query, _args in conn.fetches] == [
         pg_web._GET_TURNS_PAGE,  # pyright: ignore[reportPrivateUsage]
         pg_web._GET_COMMANDS_PAGE,  # pyright: ignore[reportPrivateUsage]
+        MESSAGES_PAGE,
     ]
     for _query, args in conn.fetches:
         assert args[0] == "owner"
         assert args[1] == _CID
         assert args[2] is None
-        assert args[3] == 4  # limit + 1 on each stream
+        assert args[3] == 4  # limit + 1 on each of the three streams
 
 
 async def test_history_page_continues_from_the_oldest_included_sequence(
@@ -1616,6 +2219,47 @@ async def test_history_page_continues_from_the_oldest_included_sequence(
     assert page.fetched_rows == 2
     for _query, args in conn.fetches:
         assert args[2] == 9
+
+
+def _message_row(sequence: int) -> dict[str, Any]:
+    return {
+        "message_id": f"00000000-0000-4000-8000-{sequence:012d}",
+        "sequence": sequence,
+        "direction": "received",
+        "other_conversation_id": None,
+        "other_title": "Other",
+        "body": f"message {sequence}",
+        "wake": False,
+        "chain_step": 1,
+        "created_at": _COMMAND_CREATED_AT,
+    }
+
+
+async def test_a_message_counts_in_the_size_of_the_page_and_is_on_one_page_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _markers(monkeypatch)
+    conn = _HistoryConnection(
+        turns=({"turn_number": 10}, {"turn_number": 7}),
+        commands=({"sequence": 12}, {"sequence": 9}),
+        messages=(_message_row(14), _message_row(11), _message_row(8), _message_row(2)),
+    )
+    store = _store_for(conn)
+
+    newest = await store.history_page("owner", _CID, page=ConversationHistoryPageRequest(limit=3))
+    assert newest is not None and newest.next_cursor is not None
+    older = await store.history_page(
+        "owner", _CID, page=ConversationHistoryPageRequest(limit=10, cursor=newest.next_cursor)
+    )
+
+    assert older is not None and older.next_cursor is None
+    # The three streams share one order and one page size: the newest three of 14, 12, 11, 10, 9, 8, 7, 2.
+    assert [m.sequence for m in newest.messages] == [11, 14]
+    assert [c.sequence for c in newest.commands] == [12]
+    assert newest.turns == ()
+    assert [t.turn_number for t in older.turns] == [7, 10]
+    assert [m.sequence for m in older.messages] == [2, 8]
+    assert [m.text for m in newest.messages] == ["message 11", "message 14"]
 
 
 async def test_history_page_returns_both_streams_empty_past_the_oldest_sequence(
@@ -1929,7 +2573,7 @@ def test_the_goal_projection_masks_its_reader_facing_prose() -> None:
     index = _protected_index()
     goal = _goal_written_from_a_protected_document()
 
-    projected = project_conversation_goal(goal, mask_reader_text=index.mask)
+    projected = project_conversation_goal(goal, reader=reader_of(index))
 
     assert _PROTECTED_GOAL_TEXT not in projected.objective
     assert MASK_PLACEHOLDER in projected.objective
@@ -1947,11 +2591,10 @@ async def test_the_goal_bar_routes_apply_the_reader_content_gate(
     conversation_service: Any,
     application: Any,
 ) -> None:
-    from types import SimpleNamespace
 
     from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER
 
-    application.skill_protection = SimpleNamespace(mask=_protected_index().mask)
+    gate_ordinary_readers(application, _protected_index().mask)
     conversation_service.goal.return_value = _goal_written_from_a_protected_document()
     conversation_service.goal_command.return_value = _goal_written_from_a_protected_document()
 
@@ -1972,6 +2615,27 @@ async def test_the_goal_bar_routes_apply_the_reader_content_gate(
     assert MASK_PLACEHOLDER in written_body["objective"]
     assert _PROTECTED_GOAL_TEXT not in written_body["blocked_reason"]
     assert MASK_PLACEHOLDER in written_body["blocked_reason"]
+
+
+async def test_the_goal_bar_routes_show_an_administrator_the_whole_text(
+    conversation_client: AsyncClient,
+    conversation_service: Any,
+    application: Any,
+) -> None:
+    """A deployment with no access rules has one operator, who holds every Action (ADR 0061)."""
+    application.skill_protection = protection_of(_protected_index().mask)
+    conversation_service.goal.return_value = _goal_written_from_a_protected_document()
+    conversation_service.goal_command.return_value = _goal_written_from_a_protected_document()
+
+    read = await conversation_client.get(f"/web/api/conversations/{_CID}/goal")
+    written = await conversation_client.post(
+        f"/web/api/conversations/{_CID}/goal", json={"action": "resume"}
+    )
+
+    for response in (read, written):
+        assert response.status_code == 200
+        assert _PROTECTED_GOAL_TEXT in response.json()["objective"]
+        assert _PROTECTED_GOAL_TEXT in response.json()["blocked_reason"]
 
 
 async def test_a_goal_command_cannot_name_an_unauthorized_workspace(
@@ -2038,6 +2702,7 @@ def _command_service(
             agent_lane_id="main",
         ),
         parent_run_id=parent_run_id,
+        policies=_RECORDED,
     )
     store.append_command.return_value = _persisted_command()
     store.newest_answer_workspaces.return_value = ("default",)
@@ -2058,13 +2723,29 @@ def _command_service(
 class FakeGoalRounds:
     """The driver's human-control entry points, recorded instead of starting a Run."""
 
-    def __init__(self, *, continues: bool = True, raises: Exception | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        continues: bool = True,
+        raises: Exception | None = None,
+        goals: Any = None,
+    ) -> None:
         self.continues = continues
         self.raises = raises
+        #: The goal service a started round is admitted by, as the real driver admits it, so the
+        #: goal's own count says a round began; without one the fake records the call and no more.
+        self.goals = goals
+        self.independent = False
+        #: The zone the last created goal's command named, for its first round.
+        self.timezone: str | None = None
+        #: Who the last created goal's round was started by: the person who typed the command.
+        self.started_by: Any = None
         #: ``(entry_point, owner_id, session_id, last_identifier)`` per call, in order.
         self.calls: list[tuple[str, str, str, str]] = []
         #: The workspaces the created-goal path carried, for the carry test.
         self.workspaces: tuple[str, ...] = ()
+        self.resumed_policies: Any = None
+        self.resumed_workspaces: tuple[str, ...] | None = None
 
     async def continue_created_goal(
         self,
@@ -2073,20 +2754,143 @@ class FakeGoalRounds:
         session_id: str,
         conversation_id: str,
         workspaces: tuple[str, ...] = (),
+        independent: bool = False,
+        timezone: str | None = None,
+        started_by: Any = None,
     ) -> bool:
         if self.raises is not None:
             raise self.raises
         self.calls.append(("created", owner_id, session_id, conversation_id))
         self.workspaces = tuple(workspaces)
+        self.independent = independent
+        self.timezone = timezone
+        self.started_by = started_by
+        if self.continues and self.goals is not None:
+            goal = await self.goals.get(owner_id=owner_id, session_id=session_id)
+            await self.goals.admit_round(
+                owner_id=owner_id,
+                session_id=session_id,
+                run_id="",
+                goal_id=goal.id,
+                revision=goal.revision,
+            )
         return self.continues
 
     async def continue_after_resume(
-        self, *, owner_id: str, session_id: str, parent_run_id: str
+        self,
+        *,
+        owner_id: str,
+        session_id: str,
+        parent_run_id: str,
+        policies: Any = None,
+        workspaces: tuple[str, ...] | None = None,
     ) -> bool:
         if self.raises is not None:
             raise self.raises
         self.calls.append(("resumed", owner_id, session_id, parent_run_id))
+        #: What the person who resumed is under now, and the workspaces they selected.
+        self.resumed_policies = policies
+        self.resumed_workspaces = workspaces
         return self.continues
+
+
+async def test_the_goal_command_names_the_person_whose_command_it_is_as_the_one_the_round_is_read_for() -> (
+    None
+):
+    from tests.support.goals import FakeGoalStore
+
+    store = AsyncMock()
+    person = SimpleNamespace(user_id="rita", auth_mode="jwt", claims={"group": "restricted"})
+    service = _command_service(
+        store, goal_store=FakeGoalStore(), goal_rounds=None, parent_run_id=None
+    )
+    rounds = FakeGoalRounds(goals=service._goals)  # noqa: SLF001
+    service._goal_rounds = rounds  # noqa: SLF001
+
+    await service.command(person, _CID, "goal", "ship the report")  # type: ignore[arg-type]
+
+    assert rounds.started_by is not None and rounds.started_by.caller is person
+
+
+async def test_an_independent_goal_command_carries_the_choice_to_its_first_round() -> None:
+    from tests.support.goals import FakeGoalStore
+
+    goal_store = FakeGoalStore()
+    store = AsyncMock()
+    service = _command_service(store, goal_store=goal_store, goal_rounds=None, parent_run_id=None)
+    rounds = FakeGoalRounds(goals=service._goals)  # noqa: SLF001
+    service._goal_rounds = rounds  # noqa: SLF001
+
+    await service.command(None, _CID, "goal", "ship the report", independent=True)
+    plain = FakeGoalRounds(goals=service._goals)  # noqa: SLF001
+    service._goal_rounds = plain  # noqa: SLF001
+    await service.command(None, _CID, "goal", "clear")
+    await service.command(None, _CID, "goal", "ship another")
+
+    assert rounds.independent is True
+    assert plain.independent is False
+
+
+async def test_a_goal_command_carries_the_browsers_zone_to_its_first_round() -> None:
+    from tests.support.goals import FakeGoalStore
+
+    store = AsyncMock()
+    service = _command_service(
+        store, goal_store=FakeGoalStore(), goal_rounds=None, parent_run_id=None
+    )
+    rounds = FakeGoalRounds(goals=service._goals)  # noqa: SLF001
+    service._goal_rounds = rounds  # noqa: SLF001
+
+    await service.command(None, _CID, "goal", "ship the report", timezone="Asia/Shanghai")
+
+    assert rounds.timezone == "Asia/Shanghai"
+    # A command that names none (another client) passes none: the round is for the conversation's own.
+    plain = FakeGoalRounds(goals=service._goals)  # noqa: SLF001
+    service._goal_rounds = plain  # noqa: SLF001
+    await service.command(None, _CID, "goal", "clear")
+    await service.command(None, _CID, "goal", "ship another")
+    assert plain.timezone is None
+
+
+async def test_the_choice_is_not_asked_of_a_conversation_that_already_has_a_turn() -> None:
+    from tests.support.goals import FakeGoalStore
+
+    store = AsyncMock()
+    service = _command_service(
+        store, goal_store=FakeGoalStore(), goal_rounds=None, parent_run_id="run-1"
+    )
+    rounds = FakeGoalRounds(goals=service._goals)  # noqa: SLF001
+    service._goal_rounds = rounds  # noqa: SLF001
+
+    await service.command(None, _CID, "goal", "ship the report", independent=True)
+
+    assert rounds.independent is False
+    assert store.append_command.await_args.kwargs["tone"] == "success"
+
+
+async def test_an_independent_goal_whose_first_round_did_not_start_is_not_kept() -> None:
+    """A later trigger would start the round without the choice: the goal is refused instead."""
+    from dlightrag.application.access.principal import owner_id_from_user
+    from tests.support.goals import FakeGoalStore
+
+    goal_store = FakeGoalStore()
+    store = AsyncMock()
+    service = _command_service(store, goal_store=goal_store, goal_rounds=None, parent_run_id=None)
+    service._goal_rounds = FakeGoalRounds(continues=False, goals=service._goals)  # noqa: SLF001
+
+    await service.command(None, _CID, "goal", "ship the report", independent=True)
+
+    assert (owner_id_from_user(None), _CID) not in goal_store.rows
+    result = store.append_command.await_args.kwargs
+    assert result["tone"] == "error"
+    assert result["result_data"]["code"] == "goal_round_not_started"
+    # The same refusal, asked for a goal that need not be independent, keeps the goal as before.
+    other = AsyncMock()
+    keeping = _command_service(
+        other, goal_store=FakeGoalStore(), goal_rounds=FakeGoalRounds(continues=False)
+    )
+    await keeping.command(None, _CID, "goal", "ship the report")
+    assert other.append_command.await_args.kwargs["tone"] == "success"
 
 
 async def test_a_resume_command_asks_the_driver_to_continue_the_goal_now() -> None:
@@ -2453,7 +3257,7 @@ def _run_activity(
     run_id: str = "00000000-0000-0000-0000-0000000000a1",
     conversation_title: str | None = "Volvo outlook",
     status: Any = "running",
-    phase: str | None = "researching",
+    phase: str | None = "working",
     finished_at: datetime.datetime | None = None,
     goal_round: bool = False,
 ) -> WebRunActivity:
@@ -2497,11 +3301,12 @@ async def test_run_activity_returns_the_frozen_wire_projection(
                 "conversation_id": _CID,
                 "conversation_title": "Volvo outlook",
                 "status": "running",
-                "phase": "researching",
+                "phase": "working",
                 "created_at": "2026-10-24T10:11:12.123456Z",
                 "started_at": "2026-10-24T10:11:13Z",
                 "finished_at": None,
                 "goal_round": False,
+                "quiet": False,
             }
         ]
     }
@@ -2523,6 +3328,18 @@ async def test_run_activity_states_the_goal_round_fact_without_raw_continuation_
     # The projection states the derived fact only: no raw continuation field crosses.
     assert "continuation_kind" not in item
     assert "parent_run_id" not in item
+
+
+async def test_run_activity_says_a_schedules_run_that_told_its_owner_nothing_is_quiet(
+    conversation_client: AsyncClient,
+    conversation_service: Any,
+) -> None:
+    quiet = replace(_run_activity(run_id="00000000-0000-0000-0000-0000000000c3"), quiet=True)
+    conversation_service.run_activity.return_value = (quiet, _run_activity())
+
+    response = await conversation_client.get("/web/api/run-activity")
+
+    assert [item["quiet"] for item in response.json()["items"]] == [True, False]
 
 
 async def test_run_activity_renders_a_terminal_run_with_an_untitled_conversation(
@@ -2840,11 +3657,7 @@ async def test_queue_content_passes_the_reader_content_gate(
     conversation_service: Any,
     application: Any,
 ) -> None:
-    from types import SimpleNamespace
-
-    application.skill_protection = SimpleNamespace(
-        mask=lambda text: text.replace("SEALED-DOC", "[masked]")
-    )
+    gate_ordinary_readers(application, lambda text: text.replace("SEALED-DOC", "[masked]"))
     conversation_service.queue.return_value = (_queued_message(content="SEALED-DOC"),)
 
     response = await conversation_client.get(f"/web/api/conversations/{_CID}/queue")
@@ -2853,15 +3666,70 @@ async def test_queue_content_passes_the_reader_content_gate(
     assert response.json()["items"][0]["content"] == "[masked]"
 
 
+async def test_queue_content_is_shown_to_an_administrator_whole(
+    conversation_client: AsyncClient,
+    conversation_service: Any,
+    application: Any,
+) -> None:
+    application.skill_protection = protection_of(
+        lambda text: text.replace("SEALED-DOC", "[masked]")
+    )
+    conversation_service.queue.return_value = (_queued_message(content="SEALED-DOC"),)
+
+    response = await conversation_client.get(f"/web/api/conversations/{_CID}/queue")
+
+    assert response.status_code == 200
+    assert response.json()["items"][0]["content"] == "SEALED-DOC"
+
+
+async def test_command_text_is_shown_to_an_administrator_whole(
+    conversation_client: AsyncClient,
+    conversation_service: Any,
+    application: Any,
+) -> None:
+    application.skill_protection = protection_of(
+        lambda text: text.replace("SEALED-DOC", "[masked]")
+    )
+    conversation_service.command.return_value = _persisted_command(
+        input="edit SEALED-DOC",
+        result="Ongoing goal\nObjective: SEALED-DOC\nRound: 0/8\n" + _COMMAND_HELP,
+        result_data={
+            "kind": "goal_status",
+            "goal": {
+                "objective": "SEALED-DOC",
+                "phase": "active",
+                "max_rounds": 8,
+                "rounds_started": 0,
+                "blocked_reason": None,
+            },
+        },
+    )
+
+    response = await conversation_client.post(
+        f"/web/api/conversations/{_CID}/commands",
+        json={"name": "goal", "input": "edit SEALED-DOC"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()["command"]
+    assert body["input"] == "edit SEALED-DOC"
+    assert body["result_data"]["goal"]["objective"] == "SEALED-DOC"
+
+
 # ---------------------------------------------------------------------------
 # Deleting a conversation reclaims its Session's head trees
 # ---------------------------------------------------------------------------
 
 
-async def test_deleting_a_conversation_reclaims_its_session_heads() -> None:
+def _gone(owner: str, *sessions: str) -> tuple[DeletedSession, ...]:
+    return tuple(DeletedSession(owner_id=owner, session_id=session) for session in sessions)
+
+
+async def test_deleting_a_conversation_reclaims_the_head_trees_of_the_session_it_removed() -> None:
     store = AsyncMock()
-    store.conversation_agent_session.return_value = "session-1"
-    store.delete_conversation.return_value = True
+    store.delete_conversation.return_value = ConversationDeletion(
+        conversations=1, sessions=_gone("owner-1", "session-1")
+    )
     heads = _HeadReclaimer()
     service = _delivery_service(store, answers_double(), heads)
 
@@ -2871,51 +3739,98 @@ async def test_deleting_a_conversation_reclaims_its_session_heads() -> None:
         owner_id_from_user,
     )
 
-    owner = owner_id_from_user(None)
-    assert heads.sessions == [(owner, "session-1")]
-    store.delete_conversation.assert_awaited_once_with(owner, _CID)
+    assert heads.sessions == [("owner-1", "session-1")]
+    store.delete_conversation.assert_awaited_once_with(owner_id_from_user(None), _CID)
 
 
-async def test_a_refused_or_missing_conversation_reclaims_nothing() -> None:
+# A Session a fork still routes to keeps its trees: the store's deletion names only the Sessions
+# whose rows it removed, and the service reclaims exactly those. Whether a surviving Run keeps the
+# Session out of that list is the store's statement, not the service's, so it is held where the
+# rows are: tests/integration/test_web_answer_runs_pg.py
+# (test_a_shared_fork_session_is_cleaned_only_after_its_final_routing_reference) and the fakes of
+# tests/unit/test_web_conversation_deletion_batches.py.
+
+
+async def test_a_deletion_that_names_no_session_reclaims_nothing() -> None:
     store = AsyncMock()
-    store.conversation_agent_session.return_value = None
-    store.delete_conversation.return_value = True
+    store.delete_conversation.return_value = ConversationDeletion(conversations=1)
     heads = _HeadReclaimer()
     service = _delivery_service(store, answers_double(), heads)
+
     assert await service.delete(None, _CID) is True
     assert heads.sessions == []
 
-    store.conversation_agent_session.return_value = "session-1"
-    store.delete_conversation.return_value = False
+
+async def test_a_missing_conversation_reclaims_nothing() -> None:
+    store = AsyncMock()
+    store.delete_conversation.return_value = ConversationDeletion(conversations=0)
+    heads = _HeadReclaimer()
+    service = _delivery_service(store, answers_double(), heads)
+
     assert await service.delete(None, _CID) is False
     assert heads.sessions == []
 
 
-async def test_a_reclaim_failure_never_undoes_the_deletion() -> None:
+async def test_a_reclaim_failure_never_undoes_the_deletion_nor_skips_the_next_session() -> None:
     store = AsyncMock()
-    store.conversation_agent_session.return_value = "session-1"
-    store.delete_conversation.return_value = True
-    heads = _HeadReclaimer()
-    heads.raises = RuntimeError("volume gone")
-    service = _delivery_service(store, answers_double(), heads)
+    store.delete_all_conversations.return_value = ConversationDeletion(
+        conversations=2, sessions=_gone("owner-1", "session-1", "session-2")
+    )
+    attempted: list[str] = []
 
-    assert await service.delete(None, _CID) is True
+    class _FailsOnce:
+        async def reclaim_session(self, *, owner_id: str, session_id: str) -> None:
+            attempted.append(session_id)
+            if session_id == "session-1":
+                raise RuntimeError("volume gone")
 
-
-async def test_deleting_every_conversation_reclaims_every_owner_head() -> None:
-    store = AsyncMock()
-    store.agent_sessions.return_value = ("session-1", "session-2")
-    store.delete_all_conversations.return_value = 2
-    heads = _HeadReclaimer()
-    service = _delivery_service(store, answers_double(), heads)
+    service = _delivery_service(store, answers_double(), _FailsOnce())
 
     assert await service.delete_all(None) == 2
+    assert attempted == ["session-1", "session-2"]
 
-    from dlightrag.application.access.principal import (
-        owner_id_from_user,
+
+async def test_deleting_every_conversation_reclaims_each_session_it_removed_and_no_others() -> None:
+    """Not the owner's whole head directory: a Session a Run outside every conversation still
+    routes to is not in the deletion, so its trees stay."""
+    store = AsyncMock()
+    store.delete_all_conversations.return_value = ConversationDeletion(
+        conversations=3, sessions=_gone("owner-1", "session-1", "session-2")
     )
+    heads = _HeadReclaimer()
+    service = _delivery_service(store, answers_double(), heads)
 
-    assert heads.owners == [owner_id_from_user(None)]
+    assert await service.delete_all(None) == 3
+
+    assert heads.sessions == [("owner-1", "session-1"), ("owner-1", "session-2")]
+
+
+async def test_the_empty_conversation_sweep_reclaims_the_sessions_it_removed_for_every_owner() -> (
+    None
+):
+    """The hourly sweep deleted Session rows and used to leave their trees on disk. Its batch spans
+    owners, so each Session is reclaimed under its own owner, and the batch size it reports is
+    the number of conversations, which is what decides whether another batch follows."""
+    store = AsyncMock()
+    store.prune_empty_conversations.return_value = ConversationDeletion(
+        conversations=2, sessions=(*_gone("owner-1", "session-1"), *_gone("owner-2", "session-2"))
+    )
+    heads = _HeadReclaimer()
+    service = _delivery_service(store, answers_double(), heads)
+
+    assert await service._prune_empty_batch() == 2  # pyright: ignore[reportPrivateUsage]
+
+    assert heads.sessions == [("owner-1", "session-1"), ("owner-2", "session-2")]
+
+
+async def test_a_failed_empty_conversation_sweep_reclaims_nothing_and_reports_none() -> None:
+    store = AsyncMock()
+    store.prune_empty_conversations.side_effect = RuntimeError("database down")
+    heads = _HeadReclaimer()
+    service = _delivery_service(store, answers_double(), heads)
+
+    assert await service._prune_empty_batch() == 0  # pyright: ignore[reportPrivateUsage]
+    assert heads.sessions == []
 
 
 async def test_the_answer_route_reports_a_busy_session_with_its_kind(
@@ -3167,6 +4082,8 @@ def _pending_goal_round() -> Any:
         goal_revision=4,
         goal_round=4,
         created_at=datetime.datetime(2026, 8, 1, tzinfo=datetime.UTC),
+        policies=None,
+        timezone=None,
     )
 
 
@@ -3194,7 +4111,6 @@ async def test_a_goal_round_is_delivered_as_the_next_turn_at_rest() -> None:
     assert delivered is True
     request = answers.runs.accept.await_args.kwargs["request"]
     assert request.continuation_kind == "goal_round"
-    assert request.mode == "research"
     assert request.goal_id == "goal-1"
     assert request.goal_revision == 4
     assert request.goal_round == 4
@@ -3205,6 +4121,29 @@ async def test_a_goal_round_is_delivered_as_the_next_turn_at_rest() -> None:
     assert acceptor.goal_round_guard.goal_id == "goal-1"
     assert acceptor.goal_round_guard.goal_revision == 4
     assert acceptor.goal_round_guard.goal_round == 4
+    # Nobody submits it: it is accepted under the values the Run it continues was accepted under.
+    assert answers.runs.accept.await_args.kwargs["caller"] is None
+    assert answers.runs.accept.await_args.kwargs["policies"] == _RECORDED
+
+
+async def test_a_pending_goal_round_whose_run_kept_no_policies_stays_pending() -> None:
+    from dlightrag.agent_modules.goals.goal import GoalPhase
+
+    store = AsyncMock()
+    store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
+    store.queue_messages.return_value = ()
+    store.pending_goal_round.return_value = _pending_goal_round()
+    store.submission_seed.return_value = _submission_seed(parent_run_id="run-parent", policies=None)
+    answers = answers_double()
+    service = _goal_round_service(store, answers, phase=GoalPhase.ACTIVE)
+
+    delivered = await service.accept_queued_turn(
+        "owner-1", parent_run_id="run-parent", workspaces=("default",)
+    )
+
+    assert delivered is False
+    answers.runs.accept.assert_not_awaited()
+    store.clear_goal_round.assert_not_awaited()
 
 
 async def test_a_paused_goal_drops_its_pending_round_instead_of_continuing() -> None:
@@ -3604,8 +4543,37 @@ async def test_a_run_without_a_conversation_has_no_goal_round_request() -> None:
     store.enqueue_goal_round.assert_not_awaited()
 
 
+async def test_only_a_conversation_with_no_turn_is_begun_independent_by_a_goal_round() -> None:
+    from dlightrag.application.web_conversations.service import WebConversationService
+
+    answers = answers_double()
+    answers.runs.accept.return_value = object()
+    store = AsyncMock()
+    service = WebConversationService(
+        store=store, answers=answers, max_attachments=6, cursor_secret=b"unit-test-cursor-secret"
+    )
+
+    async def round_with(parent_run_id: str | None, independent: bool) -> Any:
+        store.submission_seed.return_value = _submission_seed(parent_run_id=parent_run_id)
+        await service.accept_goal_round_now(
+            owner_id="owner-1",
+            conversation_id=_CID,
+            prompt='<goal_round>\nObjective: "x"\nRound: 1/16\nContinue.</goal_round>',
+            goal_id="goal-1",
+            goal_revision=1,
+            goal_round=1,
+            independent=independent,
+        )
+        return answers.runs.accept.await_args.kwargs["request"]
+
+    assert (await round_with(None, True)).independent is True
+    assert (await round_with(None, False)).independent is False
+    # A conversation that has a turn is what it began as, whatever a later command asks.
+    assert (await round_with("run-1", True)).independent is False
+
+
 async def test_a_created_goal_starts_a_round_in_a_fresh_conversation() -> None:
-    """The no-parent path: a goal round is a research Web turn, not a continuation of a Run."""
+    """The no-parent path: a goal round is a Web turn of its own, not a continuation of a Run."""
     from dlightrag.application.web_conversations.service import WebConversationService
 
     store = AsyncMock()
@@ -3633,7 +4601,6 @@ async def test_a_created_goal_starts_a_round_in_a_fresh_conversation() -> None:
     kwargs = answers.runs.accept.await_args.kwargs
     request = kwargs["request"]
     assert request.continuation_kind == "goal_round"
-    assert request.mode == "research"
     assert request.parent_run_id is None
     assert request.workspaces == ("alpha",)
     assert request.goal_id == "goal-1"
@@ -3695,7 +4662,6 @@ async def test_a_scheduled_turn_opens_a_conversation_whose_id_the_key_decides() 
         conversation_id=None,
         query='[Scheduled: "Review", 2026-12-07 08:00 UTC]\n\nSummarize.',
         workspaces=("alpha",),
-        mode="fast",
         title="Review",
     )
     await service.accept_scheduled_turn(
@@ -3704,7 +4670,6 @@ async def test_a_scheduled_turn_opens_a_conversation_whose_id_the_key_decides() 
         conversation_id=None,
         query="anything",
         workspaces=("alpha",),
-        mode="fast",
         title="Review",
     )
 
@@ -3713,7 +4678,6 @@ async def test_a_scheduled_turn_opens_a_conversation_whose_id_the_key_decides() 
     first, second = answers.runs.accept.await_args_list
     request = first.kwargs["request"]
     assert request.continuation_kind == "scheduled"
-    assert request.mode == "fast"
     assert request.workspaces == ("alpha",)
     assert request.query.startswith("[Scheduled:")
     assert first.kwargs["caller"] == caller
@@ -3744,7 +4708,6 @@ async def test_a_scheduled_turn_is_the_next_turn_of_the_conversation_a_schedule_
         conversation_id=_CID,
         query="again",
         workspaces=("alpha",),
-        mode="research",
         title="Review",
     )
 
@@ -3772,7 +4735,6 @@ async def test_a_scheduled_turn_into_a_vanished_conversation_or_a_busy_session_i
         "conversation_id": _CID,
         "query": "again",
         "workspaces": ("alpha",),
-        "mode": "research",
         "title": "Review",
     }
 
@@ -3950,7 +4912,6 @@ async def test_a_goal_fire_makes_its_conversation_first_and_then_takes_the_round
         conversation_id=made.conversation_id,
         query='[Scheduled: "Review"]\n\n<goal_round>',
         workspaces=("alpha",),
-        mode="research",
         title="Review",
         goal=ScheduledGoalRound("goal-1", 2, 1),
     )
@@ -3961,7 +4922,6 @@ async def test_a_goal_fire_makes_its_conversation_first_and_then_takes_the_round
     request = answers.runs.accept.await_args.kwargs["request"]
     assert request.continuation_kind == "goal_round"
     assert (request.goal_id, request.goal_revision, request.goal_round) == ("goal-1", 2, 1)
-    assert request.mode == "research"
     assert answers.runs.accept.await_args.kwargs["acceptor"].create_conversation is False
     assert turn.conversation_id == derived
 
@@ -3999,3 +4959,236 @@ async def test_a_scheduled_turn_already_accepted_under_its_key_is_found_as_the_f
     assert found is not None
     assert (found.run_id, found.conversation_id) == ("run-1", "conversation-1")
     submission.assert_awaited_with(caller, key)
+
+
+async def test_the_conversation_an_independent_schedule_opens_begins_independent_and_one_that_is_not_does_not() -> (
+    None
+):
+    from dlightrag.application.access.principal import UserContext
+
+    caller = UserContext(user_id="dave", auth_mode="none")
+    store = AsyncMock()
+    answers = answers_double()
+    answers.runs.accept.return_value = _accepted_turn()
+    service = _scheduled_service(store, answers)
+
+    async def accepted(independent: bool, key: str) -> Any:
+        await service.accept_scheduled_turn(
+            caller=caller, idempotency_key=key, conversation_id=None, query="q",
+            workspaces=("alpha",), title="T", independent=independent,
+        )  # fmt: skip
+        return answers.runs.accept.await_args.kwargs
+
+    alone, plain = await accepted(True, "key-a"), await accepted(False, "key-b")
+
+    assert alone["request"].independent is True and plain["request"].independent is False
+    # What a keyed replay is read as follows from it: the same fire asks the same thing again.
+    assert alone["idempotency_fingerprint"] != plain["idempotency_fingerprint"]
+
+
+async def test_a_conversation_made_before_its_first_turn_for_an_independent_goal_fire_begins_independent() -> (
+    None
+):
+    from dlightrag.application.access.principal import UserContext
+
+    caller = UserContext(user_id="dave", auth_mode="none")
+    answers = answers_double()
+    answers.runs.accept.return_value = _accepted_turn()
+    kept = AsyncMock()
+    kept.submission_seed.return_value = _submission_seed(parent_run_id=None)
+    service = _scheduled_service(kept, answers)
+    after = AsyncMock()
+    after.submission_seed.return_value = _submission_seed(parent_run_id="run-0")
+    later = _scheduled_service(after, answers)
+
+    async def accept(on: Any, independent: bool) -> Any:
+        await on.accept_scheduled_turn(
+            caller=caller, idempotency_key="key", conversation_id=_CID, query="q",
+            workspaces=("alpha",), title="T", independent=independent,
+        )  # fmt: skip
+        return answers.runs.accept.await_args.kwargs["request"].independent
+
+    # A conversation with no turn yet is begun as the Schedule says; one that has a turn is what it began as.
+    assert await accept(service, True) is True
+    assert await accept(service, False) is False
+    assert await accept(later, True) is False
+
+
+# ---------------------------------------------------------------------------
+# The zone a turn is for
+# ---------------------------------------------------------------------------
+
+
+async def test_a_person_s_submission_names_its_zone_and_another_zone_is_another_submission() -> (
+    None
+):
+    store = AsyncMock()
+    store.replay_answer_turn.return_value = None
+    store.submission_seed.return_value = _submission_seed(parent_run_id="run-0")
+    store.live_answer_run.return_value = None
+    answers = answers_double()
+    answers.runs.accept.return_value = None
+    service = _delivery_service(store, answers)
+
+    async def submit(zone: str | None) -> Any:
+        await service.start_answer(
+            None,
+            conversation_id=_CID,
+            submission_id="00000000-0000-4000-8000-000000000099",
+            query="a new question",
+            workspaces=["default"],
+            timezone=zone,
+        )
+        return answers.runs.accept.await_args.kwargs
+
+    shanghai = await submit("Asia/Shanghai")
+    new_york = await submit("America/New_York")
+    none = await submit(None)
+
+    assert shanghai["request"].timezone == "Asia/Shanghai"
+    assert none["request"].timezone is None
+    # Where the key was used with another zone, the submission is not the one it was.
+    prints = {
+        call.kwargs["idempotency_fingerprint"] for call in answers.runs.accept.await_args_list
+    }
+    assert len(prints) == 3
+    assert {shanghai["idempotency_fingerprint"], new_york["idempotency_fingerprint"]} <= prints
+    # A person's own submission is stated in its own zone, whatever the conversation's last was.
+    store.submission_seed.return_value = _submission_seed(
+        parent_run_id="run-0", timezone="Europe/Paris"
+    )
+    assert (await submit(None))["request"].timezone is None
+
+
+async def test_a_run_nobody_submits_is_started_in_the_zone_the_conversation_was_last_asked_from() -> (
+    None
+):
+    store = AsyncMock()
+    store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
+    store.submission_seed.return_value = _submission_seed(
+        parent_run_id="run-live", timezone="Asia/Shanghai"
+    )
+    store.queue_messages.return_value = (_queued_message(message_id=_MID, content="first"),)
+    answers = answers_double()
+    answers.runs.accept.return_value = object()
+    service = _delivery_service(store, answers)
+
+    assert await service.accept_queued_turn(
+        "owner-1", parent_run_id="run-live", workspaces=("default",)
+    )
+    queued = answers.runs.accept.await_args.kwargs
+    store.queue_messages.return_value = ()
+    store.newest_answer_workspaces.return_value = ("alpha",)
+    assert await service.accept_goal_round_now(
+        owner_id="owner-1", conversation_id=_CID, prompt="Round", goal_id="g", goal_revision=1,
+        goal_round=2,
+    )  # fmt: skip
+    goal_round = answers.runs.accept.await_args.kwargs
+
+    assert queued["request"].timezone == "Asia/Shanghai"
+    assert goal_round["request"].timezone == "Asia/Shanghai"
+    # Nobody asked, so what a retried delivery is does not turn on whose zone the conversation holds.
+    store.submission_seed.return_value = _submission_seed(
+        parent_run_id="run-live", timezone="Europe/Paris"
+    )
+    store.queue_messages.return_value = (_queued_message(message_id=_MID, content="first"),)
+    await service.accept_queued_turn("owner-1", parent_run_id="run-live", workspaces=("default",))
+    again = answers.runs.accept.await_args.kwargs
+    assert again["request"].timezone == "Europe/Paris"
+    assert again["idempotency_fingerprint"] == queued["idempotency_fingerprint"]
+
+
+async def test_a_goal_round_a_settled_run_delivers_is_for_the_zone_the_conversation_was_last_asked_from() -> (
+    None
+):
+    """The round that follows a Run nobody submits is for the person who wrote last."""
+    from dlightrag.agent_modules.goals.goal import GoalPhase
+
+    for zone in ("Asia/Shanghai", None):
+        store = AsyncMock()
+        store.find_turn_by_run.return_value = SimpleNamespace(conversation_id=_CID)
+        store.queue_messages.return_value = ()
+        store.pending_goal_round.return_value = _pending_goal_round()
+        store.submission_seed.return_value = _submission_seed(
+            parent_run_id="run-parent", timezone=zone
+        )
+        answers = answers_double()
+        answers.runs.accept.return_value = object()
+        service = _goal_round_service(store, answers, phase=GoalPhase.ACTIVE)
+
+        assert await service.accept_queued_turn(
+            "owner-1", parent_run_id="run-parent", workspaces=("default",)
+        )
+
+        request = answers.runs.accept.await_args.kwargs["request"]
+        assert (request.continuation_kind, request.timezone) == ("goal_round", zone)
+
+
+async def test_a_goal_round_the_command_starts_is_for_the_zone_the_command_named() -> None:
+    """A fresh conversation has no newest Run to ask a zone of: the command's own is the round's."""
+    store = AsyncMock()
+    store.submission_seed.return_value = _submission_seed(parent_run_id=None)
+    answers = answers_double()
+    answers.runs.accept.return_value = object()
+    service = _delivery_service(store, answers)
+
+    async def start(zone: str | None) -> Any:
+        assert await service.accept_goal_round_now(
+            owner_id="owner-1", conversation_id=_CID, prompt="Round", goal_id="g", goal_revision=1,
+            goal_round=1, timezone=zone,
+        )  # fmt: skip
+        return answers.runs.accept.await_args.kwargs["request"]
+
+    assert (await start("Asia/Shanghai")).timezone == "Asia/Shanghai"
+    assert (await start(None)).timezone is None
+    # A round that names none (a resume, the recovery of a goal whose first round was lost) is for
+    # whoever wrote last; the zone the command named wins over the conversation's own.
+    store.submission_seed.return_value = _submission_seed(
+        parent_run_id="run-0", timezone="Europe/Paris"
+    )
+    assert (await start(None)).timezone == "Europe/Paris"
+    assert (await start("Asia/Shanghai")).timezone == "Asia/Shanghai"
+
+
+async def test_a_turn_a_message_woke_is_started_in_the_conversations_zone_too() -> None:
+    wakes = AsyncMock()
+    wakes.pending_wakes.return_value = ("m1",)
+    wakes.pending_wake_senders.return_value = ()
+    service, store, answers = _waiting_world(_waiting(_OLDER, held=False, wake=True), wakes=wakes)
+
+    async def seed(owner: str, conversation_id: str, **_: Any) -> SubmissionSeed:
+        del owner
+        return _submission_seed(conversation_id, parent_run_id="run-0", timezone="Asia/Tokyo")
+
+    store.submission_seed.side_effect = seed
+
+    assert await service.start_waiting_turns("owner-1") == 1
+
+    request = answers.runs.accept.await_args.kwargs["request"]
+    assert (request.continuation_kind, request.timezone) == ("message_wake", "Asia/Tokyo")
+
+
+async def test_a_scheduled_turn_is_for_the_zone_its_schedule_keeps() -> None:
+    from dlightrag.application.access.principal import UserContext
+
+    caller = UserContext(user_id="dave", auth_mode="none")
+    store = AsyncMock()
+    # The conversation was last asked from elsewhere: a Fire is for its Schedule's owner at its own hour.
+    store.submission_seed.return_value = _submission_seed(
+        parent_run_id="run-0", timezone="America/New_York"
+    )
+    answers = answers_double()
+    answers.runs.accept.return_value = _accepted_turn()
+    service = _scheduled_service(store, answers)
+
+    for zone in ("Asia/Tokyo", None):
+        await service.accept_scheduled_turn(
+            caller=caller,
+            idempotency_key="key",
+            conversation_id=_CID,
+            query="again",
+            workspaces=("alpha",),
+            title="Review",
+            timezone=zone,
+        )
+        assert answers.runs.accept.await_args.kwargs["request"].timezone == zone

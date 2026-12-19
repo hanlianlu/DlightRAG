@@ -60,6 +60,7 @@ def _envelope(
         "action": action,
         "workspace": workspace,
         "track_id": f"dlightrag-corpus-{uuid.uuid4()}",
+        "model_bindings_revision": None if action == "reset" else "sha256:test",
         **(
             {"supersedes_run_id": supersedes_run_id}
             if action == "reset"

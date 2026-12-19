@@ -8,7 +8,7 @@ from dlightrag_memory import MemoryKind, MemoryProvenance
 from fastapi import APIRouter, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from dlightrag.adapters.http.browser.deps import get_application
+from dlightrag.adapters.http.browser.deps import get_application, request_reader
 from dlightrag.application.access.principal import (
     owner_id_from_user,
 )
@@ -70,14 +70,15 @@ async def list_memories(
         owner_id=owner_id_from_user(user),
         page=page_request,
     )
-    mask_reader_text = application.skill_protection.mask
+    reader = await request_reader(request)
     return {
         "memories": [
             {
                 "memory_id": row.memory_id,
                 "kind": row.kind,
-                "body": mask_reader_text(row.body),
+                "body": reader(row.body),
                 "origin_kind": row.provenance.origin_kind,
+                "scope": row.scope,
             }
             for row in page.records
         ],
@@ -95,7 +96,7 @@ async def run_memory_changes(run_id: str, request: Request) -> dict[str, Any]:
     application = get_application(request)
     user = _user(request)
     changes = await application.memory.run_changes(owner_id=owner_id_from_user(user), run_id=run_id)
-    return memory_run_changes_payload(changes, mask_reader_text=application.skill_protection.mask)
+    return memory_run_changes_payload(changes, reader=await request_reader(request))
 
 
 @router.get("/memory/settings")
@@ -130,7 +131,7 @@ async def remember_memory(
         provenance=MemoryProvenance(origin_kind="management", origin_id=idempotency_key),
         idempotency_key=f"web:{idempotency_key}",
     )
-    return memory_receipt_payload(receipt, mask_reader_text=application.skill_protection.mask)
+    return memory_receipt_payload(receipt, reader=await request_reader(request))
 
 
 @router.delete("/memory/{memory_id}")
@@ -145,7 +146,7 @@ async def forget_memory(
         provenance=MemoryProvenance(origin_kind="management", origin_id=idempotency_key),
         idempotency_key=f"web:{idempotency_key}",
     )
-    return memory_receipt_payload(receipt, mask_reader_text=application.skill_protection.mask)
+    return memory_receipt_payload(receipt, reader=await request_reader(request))
 
 
 @router.post("/memory/changes/{change_id}/undo")
@@ -160,7 +161,7 @@ async def undo_memory_change(
         provenance=MemoryProvenance(origin_kind="undo", origin_id=idempotency_key),
         idempotency_key=f"web:{idempotency_key}",
     )
-    return memory_receipt_payload(receipt, mask_reader_text=application.skill_protection.mask)
+    return memory_receipt_payload(receipt, reader=await request_reader(request))
 
 
 @router.post("/memory/clear", status_code=status.HTTP_204_NO_CONTENT)

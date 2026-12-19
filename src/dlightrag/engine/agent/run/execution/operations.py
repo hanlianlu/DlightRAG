@@ -7,18 +7,26 @@ used, and saying what an Operation that did not complete means for the Run.
 from __future__ import annotations
 
 import asyncio
-import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from dlightrag.engine.agent.run.children.persistence import (
+    AgentRunStore,
     ControlAcknowledger,
     ControlReader,
-    ResearchRunStore,
+)
+from dlightrag.engine.agent.run.errors import (
+    ANSWER_COMPACTION_FAILED,
+    ANSWER_COMPACTION_FAILED_MESSAGE,
+    ANSWER_CONTEXT_OVERFLOW,
+    ANSWER_CONTEXT_OVERFLOW_MESSAGE,
+    ANSWER_INPUT_OVERFLOW,
+    ANSWER_OUTPUT_TRUNCATED,
+    ANSWER_OUTPUT_TRUNCATED_MESSAGE,
 )
 from dlightrag.engine.agent.session.ids import LaneId, OperationId, SessionId
 from dlightrag.engine.agent.session.operation import OperationFailed
-from dlightrag.engine.agent.session.plan import RunShape
 from dlightrag.engine.agent.session.registers import (
     LaneState,
     OperationMetaRegister,
@@ -34,9 +42,11 @@ from dlightrag.engine.agent.session.runtime import (
     SessionLeaseLostError,
     SteerCommand,
 )
+from dlightrag.engine.agent.skill_reads import FACT_CHILD_SESSION, FACT_ENTRY_SEQUENCE
 from dlightrag.engine.agent.tools.contracts import TOOL_PROGRESS_FACT_KEYS
 from dlightrag.engine.ai.bindings import MODEL_CONNECTION_REVOKED
 from dlightrag.engine.ai.providers.base import usage_counters
+from dlightrag.engine.ai.telemetry import safe_log_text
 from dlightrag.engine.runtime.coordinator import (
     LeaseLostError,
     RunCancellationObserved,
@@ -45,46 +55,51 @@ from dlightrag.engine.runtime.coordinator import (
 from dlightrag.engine.runtime.errors import RunExecutionError
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
 
+logger = logging.getLogger(__name__)
+
 CONNECTION_REVOKED_MESSAGE = (
     "A Model Connection this Run needs was revoked. An administrator enters its key again in "
     "Settings; then start a new Run."
 )
 
 
-def incomplete_operation_error(
-    operation: Any, *, message: str, shape: RunShape = "research"
-) -> RunExecutionError:
+def incomplete_operation_error(operation: Any, *, message: str) -> RunExecutionError:
     """Classify a terminal Agent Operation failure into a public Run failure.
 
     A refused payload describes the *value*, not the stored Session, so it gets
     its own kind: the Run failed, but the conversation survives and can be used
-    again. Generic messages stay as they were for every other terminal state.
-
-    A Fast Answer fails with the public kind and message it always has: it ends its Operation
-    with them in its detail, and a compaction that could not fit its model says so in its own
-    words. Research keeps the one generic failure it has for every other cause.
+    again. A conversation that no longer fits the model says so in one of three kinds, by
+    where that was found: before the request was sent (the Host's own words), by the provider
+    with nothing earlier left to summarize, or because every attempt to summarize failed (the
+    operator's reasons are logged, the reader is told the same words every time). Generic messages
+    stay as they were for every other terminal state.
     """
-    if shape == "fast" and isinstance(operation.state, OperationFailed):
-        if operation.state.kind == "answer_failed":
-            failure = json.loads(operation.state.detail)
-            return RunExecutionError(failure["kind"], failure["message"])
-        if operation.state.kind == "compaction_failed":
-            return RunExecutionError(
-                "compaction_failed",
-                "Fast Answer could not compact the conversation within model capacity.",
-            )
-    if isinstance(operation.state, OperationFailed) and (
-        operation.state.kind == "payload_unrepresentable"
-    ):
+    state = operation.state
+    if not isinstance(state, OperationFailed):
+        return RunExecutionError("run_execution_failed", message)
+    if state.kind == "payload_unrepresentable":
         return RunExecutionError(
             "payload_unrepresentable",
-            f"The {'answer' if shape == 'fast' else 'research context'} could not be stored: it "
-            "contained a character the durable store cannot keep.",
+            "The context could not be stored: it contained a character the durable store "
+            "cannot keep.",
         )
-    if isinstance(operation.state, OperationFailed) and (
-        operation.state.kind == MODEL_CONNECTION_REVOKED
-    ):
+    if state.kind == MODEL_CONNECTION_REVOKED:
         return RunExecutionError(MODEL_CONNECTION_REVOKED, CONNECTION_REVOKED_MESSAGE)
+    if state.kind == "context_overflow":
+        return RunExecutionError(ANSWER_INPUT_OVERFLOW, state.detail)
+    if state.kind == "provider_context_overflow":
+        logger.warning("Operation %s: %s", state.operation_id.value, safe_log_text(state.detail))
+        return RunExecutionError(ANSWER_CONTEXT_OVERFLOW, ANSWER_CONTEXT_OVERFLOW_MESSAGE)
+    if state.kind == "output_truncated":
+        logger.warning("Operation %s: %s", state.operation_id.value, safe_log_text(state.detail))
+        return RunExecutionError(ANSWER_OUTPUT_TRUNCATED, ANSWER_OUTPUT_TRUNCATED_MESSAGE)
+    if state.kind == "compaction_failed":
+        logger.warning(
+            "Operation %s could not compact: %s",
+            state.operation_id.value,
+            safe_log_text(state.detail, max_length=700),
+        )
+        return RunExecutionError(ANSWER_COMPACTION_FAILED, ANSWER_COMPACTION_FAILED_MESSAGE)
     return RunExecutionError("run_execution_failed", message)
 
 
@@ -143,8 +158,15 @@ class RunRuntimeControls:
 
 
 def run_tool_event_sink(
-    session: RunSession,
+    session: RunSession, *, child_session_id: str | None = None
 ) -> Callable[[AgentSessionEvent], Awaitable[None]]:
+    """Publish a Session's Tool events under the Run's id.
+
+    A Child Session's events are the parent Run's, with the child's own call ids; ``child_session_id``
+    names the Child on each, so a reader of the record that must tell what the Run's own model saw
+    from what a Child saw can.
+    """
+
     async def publish(event: AgentSessionEvent) -> None:
         event_type = {
             "tool_start": "tool_start",
@@ -164,6 +186,8 @@ def run_tool_event_sink(
             "object_label",
             # Set on a settlement only where the Runtime cut the result to the model's residual.
             "observed_truncated",
+            # Set on a settlement: the Session entry the result was committed as.
+            FACT_ENTRY_SEQUENCE,
             *TOOL_PROGRESS_FACT_KEYS,
         }
         payload: dict[str, Any] = {
@@ -171,6 +195,8 @@ def run_tool_event_sink(
             for key, value in event.data.items()
             if key in allowed and isinstance(value, (str, int, float, bool))
         }
+        if child_session_id:
+            payload[FACT_CHILD_SESSION] = child_session_id
         # A result's facts are a bounded structure rather than a scalar, so they pass the
         # metadata filter whole; the Tool already normalized them where it reported them.
         reported_facts = event.data.get("facts")
@@ -244,14 +270,14 @@ def accepted_operation_keys(snapshot: AgentSessionSnapshot) -> set[str]:
 def usage_from_snapshot_entries(*, snapshot_entries: Any) -> dict[str, int] | None:
     total: dict[str, int] = {}
     for entry in snapshot_entries or ():
-        # An Entry records whichever usage shape its writer had; a Fast turn's record
-        # is unwrapped rather than dropped, so its tokens still count here.
+        # An Entry records whichever usage shape its writer had; the per-Run record an earlier
+        # Answer wrote is unwrapped rather than dropped, so its tokens still count here.
         for key, value in (usage_counters(getattr(entry, "usage", None)) or {}).items():
             total[key] = total.get(key, 0) + value
     return total or None
 
 
-def fenced_control_reader(store: ResearchRunStore, session: RunSession) -> ControlReader:
+def fenced_control_reader(store: AgentRunStore, session: RunSession) -> ControlReader:
     async def read(
         *,
         target_session_id: str | None = None,
@@ -274,7 +300,7 @@ def fenced_control_reader(store: ResearchRunStore, session: RunSession) -> Contr
     return read
 
 
-def fenced_control_ack(store: ResearchRunStore, session: RunSession) -> ControlAcknowledger:
+def fenced_control_ack(store: AgentRunStore, session: RunSession) -> ControlAcknowledger:
     async def acknowledge(
         sequences: tuple[int, ...],
         *,

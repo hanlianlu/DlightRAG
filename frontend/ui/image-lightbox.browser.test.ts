@@ -24,7 +24,7 @@ it('owns safe gallery navigation, Escape, ARIA, and focus restoration', async ()
   expect(lightbox.getAttribute('role')).to.equal('dialog');
   expect(lightbox.getAttribute('aria-modal')).to.equal('true');
   expect(lightbox.getAttribute('aria-hidden')).to.equal('false');
-  expect(document.activeElement).to.equal(lightbox);
+  expect(document.activeElement === lightbox).to.equal(true);
   expect(states).to.deep.equal([true]);
 
   const backward = new KeyboardEvent('keydown', {
@@ -32,9 +32,7 @@ it('owns safe gallery navigation, Escape, ARIA, and focus restoration', async ()
   });
   document.dispatchEvent(backward);
   expect(backward.defaultPrevented).to.equal(true);
-  expect(document.activeElement).to.equal(
-    lightbox.querySelector<HTMLButtonElement>('[aria-label="Next"]'),
-  );
+  expect(document.activeElement === lightbox.querySelector<HTMLButtonElement>('[aria-label="Next"]'),).to.equal(true);
 
   document.dispatchEvent(new KeyboardEvent('keydown', {
     key: 'ArrowLeft', bubbles: true, cancelable: true,
@@ -50,7 +48,7 @@ it('owns safe gallery navigation, Escape, ARIA, and focus restoration', async ()
   expect(lightbox.getAttribute('aria-hidden')).to.equal('true');
   expect(lightbox.inert).to.equal(true);
   expect(states).to.deep.equal([true, false]);
-  expect(document.activeElement).to.equal(trigger);
+  expect(document.activeElement === trigger).to.equal(true);
 });
 
 it('is named in the language the reader switches to while it stays mounted', async () => {

@@ -15,6 +15,7 @@ from dlightrag.engine.agent.environment.access import (
 from dlightrag.engine.agent.run.agent_browser.contracts import (
     browser_failure,
 )
+from dlightrag.engine.agent.run.contract import EvidenceBacking
 from dlightrag.engine.agent.run.resource_settlement import attached_resource_update
 from dlightrag.engine.agent.run.resources.models import (
     ResourceConversionRefusedError,
@@ -23,6 +24,7 @@ from dlightrag.engine.agent.run.resources.models import (
 )
 from dlightrag.engine.agent.run.resources.registry import HostedExtract, ResourceRegistry
 from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
+from dlightrag.engine.agent.run.wrappers import resource_evidence
 from dlightrag.engine.agent.tool_content import (
     decode_tool_content,
     encode_tool_content,
@@ -34,6 +36,7 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolResult,
 )
 from dlightrag.engine.agent.tools.files import (
+    ReadResourceArgs,
     RenderedReadResourceArgs,
     ViewArgs,
     read_declaration,
@@ -45,6 +48,7 @@ from dlightrag.engine.agent.tools.files import (
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY
 from dlightrag.engine.ai.tokens import estimate_tokens
 from dlightrag.engine.documents.converters import DocumentConversionError
+from dlightrag.engine.evidence.model import PassageItem
 from dlightrag.engine.public_http import PublicHttpFetch
 from dlightrag.engine.web_sources.contracts import (
     WebExtractResult,
@@ -71,7 +75,7 @@ from tests.unit.conftest import answer_model_profile
         {},
         {"path": "a", "url": "https://example.com"},
         {"path": "a", "locator": "1"},
-        {"resource_id": "res-a", "focus": "x"},
+        {"resource_id": "res-a", "offset": 3},
         {"url": "https://example.com", "cursor": "x"},
         {"resource_id": "res-a", "http": {}},
         {"resource_id": "res-a", "locator": "1", "cursor": "x"},
@@ -80,6 +84,122 @@ from tests.unit.conftest import answer_model_profile
 def test_view_rejects_ambiguous_or_legacy_arguments(args):
     with pytest.raises(ValidationError):
         ViewArgs.model_validate(args)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "named"),
+    [
+        ({"offset": 3, "find": "x"}, "offset/limit and find"),
+        ({"limit": 3, "find": "x"}, "offset/limit and find"),
+        ({"offset": 3, "cursor": "c"}, "offset/limit and cursor"),
+        ({"limit": 3, "cursor": "c"}, "offset/limit and cursor"),
+        ({"find": "x", "cursor": "c"}, "find and cursor"),
+        ({"offset": 3, "find": "x", "cursor": "c"}, "offset/limit and find and cursor"),
+    ],
+)
+def test_offset_limit_find_and_cursor_are_mutually_exclusive_and_the_error_says_so(
+    arguments, named
+) -> None:
+    with pytest.raises(ValidationError, match=f"{named} are mutually exclusive.*continues a read"):
+        ReadResourceArgs.model_validate({"resource_id": "res-a", **arguments})
+
+
+@pytest.mark.parametrize("arguments", [{"find": ""}, {"find": "a\nb"}, {"find": "x" * 257}])
+def test_find_is_one_short_line_of_text(arguments) -> None:
+    with pytest.raises(ValidationError):
+        ReadResourceArgs.model_validate({"resource_id": "res-a", **arguments})
+
+
+def test_offset_and_limit_are_the_arguments_a_workspace_file_takes_with_the_same_bounds() -> None:
+    path = read_declaration().definition.parameters["properties"]
+    resource = read_resource_declaration().definition.parameters["properties"]
+
+    for name in ("offset", "limit"):
+        for bound in ("minimum", "maximum"):
+            assert path[name]["anyOf"][0].get(bound) == resource[name]["anyOf"][0].get(bound)
+    assert resource["offset"]["anyOf"][0]["minimum"] == 1
+    assert resource["limit"]["anyOf"][0]["maximum"] == 100_000
+
+
+async def test_an_empty_text_resource_admits_no_evidence() -> None:
+    async with ResourceRegistry() as registry:
+        handle = registry.register(ResourceInput(filename="empty.txt", content=b""))
+        read, _ = tools(registry)
+        result = await call(read, resource_id=handle)
+
+        assert resource_evidence(EvidenceBacking("read"), result).items == ()
+
+
+_SITES = b"# North\nWater at the inlet.\n# South\nWater at the outlet.\n# West\nDry soil."
+
+
+async def test_a_read_from_a_line_admits_the_window_it_shows_without_its_cursor() -> None:
+    async with ResourceRegistry() as registry:
+        handle = registry.register(ResourceInput(filename="sites.txt", content=_SITES))
+        read, _ = tools(registry)
+        result = await call(read, resource_id=handle, offset=3, limit=2)
+
+        assert "lines 3-4" in result.text_content
+        assert result.protected_text.startswith("[more; cursor=")
+        assert result.text_content.endswith(result.protected_text)
+        admission = resource_evidence(EvidenceBacking("read"), result)
+        assert [item.text for item in admission.items if isinstance(item, PassageItem)] == [
+            "# South\nWater at the outlet.\n"
+        ]
+        assert all(
+            isinstance(item, PassageItem) and item.reference_id == handle
+            for item in admission.items
+        )
+
+
+async def test_an_offset_past_the_end_is_an_error_that_names_the_line_count_and_admits_nothing() -> (
+    None
+):
+    async with ResourceRegistry() as registry:
+        handle = registry.register(ResourceInput(filename="sites.txt", content=_SITES))
+        read, _ = tools(registry)
+        result = await call(read, resource_id=handle, offset=99)
+
+        assert result.is_error
+        assert (
+            "offset 99 is past the end" in result.text_content and "6 lines" in result.text_content
+        )
+        assert resource_evidence(EvidenceBacking("read"), result).items == ()
+
+
+async def test_find_lists_lines_and_admits_no_evidence() -> None:
+    async with ResourceRegistry() as registry:
+        handle = registry.register(ResourceInput(filename="sites.txt", content=_SITES))
+        read, _ = tools(registry)
+        result = await call(read, resource_id=handle, find="water")
+
+        assert not result.is_error
+        assert "2:Water at the inlet." in result.text_content
+        assert "4:Water at the outlet." in result.text_content
+        assert "2 matching lines of 6" in result.text_content
+        assert result.protected_text == ""
+        assert result.effects.evidence_sources == ()
+        assert resource_evidence(EvidenceBacking("read"), result).items == ()
+        nothing = await call(read, resource_id=handle, find="glacier")
+        assert not nothing.is_error and "no matching lines of 6" in nothing.text_content
+
+
+async def test_find_settles_the_conversion_a_read_would() -> None:
+    """A search converts the document as a read does, so recovery must be able to restore it."""
+    async with ResourceRegistry() as registry:
+        handle = registry.register(
+            ResourceInput(
+                filename="memo.docx",
+                content=docx_images(1),
+                declared_mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        )
+        read, _ = tools(registry)
+        found = await call(read, resource_id=handle, find="Revenue")
+        plain = await call(read, resource_id=handle)
+
+        assert "1:Revenue was 123." in found.text_content
+        assert found.effects.attached_resources == plain.effects.attached_resources != ()
 
 
 async def test_read_image_returns_guidance_only_and_view_attaches_located_pixels():
@@ -466,7 +586,16 @@ def test_read_and_read_resource_each_take_only_their_own_targets_arguments() -> 
     )
 
     assert path_properties == {"path", "offset", "limit", "cursor"}
-    assert resource_properties == {"resource_id", "url", "http", "focus", "cursor", "rendered"}
+    assert resource_properties == {
+        "resource_id",
+        "url",
+        "http",
+        "offset",
+        "limit",
+        "find",
+        "cursor",
+        "rendered",
+    }
     assert "read_resource" in read_declaration().description
     assert "Use read for workspace files" in read_resource_declaration().description
 
@@ -475,7 +604,7 @@ def test_read_and_read_resource_each_take_only_their_own_targets_arguments() -> 
     ("arguments", "complaint"),
     [
         ({"path": "notes.txt"}, "Extra inputs"),
-        ({"url": _APP, "limit": 300}, "Extra inputs"),
+        ({"url": _APP, "locator": "1"}, "Extra inputs"),
         ({"url": _APP, "rendered": True, "http": {"accept": "text/html"}}, "direct acquisition"),
         ({"url": _APP, "rendered": True, "cursor": "r.x"}, "returned resource_id"),
         ({"rendered": True}, "exactly one of"),
@@ -527,6 +656,52 @@ async def test_a_rendered_read_settles_its_rendering_its_view_and_where_it_came_
         assert row.resource.capabilities["resource_kind"] == "web_render"
         assert row.resource.capabilities["url"] == _APP
         assert row.resource.source_locator == resource_id.encode()
+
+
+async def test_a_rendered_find_locates_lines_of_the_rendering_and_admits_nothing(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    async with ResourceRegistry(page_renderer=RecordingRenderer({_APP: _APP_PAGE})) as registry:
+        read, _ = tools(registry, rendered=True)
+        resource_id = printed_handle(await call(read, url=_APP, rendered=True))
+
+        found = await call(read, resource_id=resource_id, rendered=True, find="EINSTEIN")
+
+        assert not found.is_error, found.text_content
+        assert f"[resource: {resource_id} | rendered | find 'EINSTEIN' | 1 matching line of 5" in (
+            found.text_content
+        )
+        assert "\n3:Albert Einstein\n" in found.text_content
+        assert "offset=<line>, limit=<lines>, rendered=True)" in found.text_content
+        assert found.effects.evidence_sources == ()
+        assert [row.resource_kind for row in found.effects.attached_resources] == [
+            "web_render",
+            "conversion_snapshot",
+        ]
+
+
+async def test_a_rendered_read_from_an_offset_pages_the_rendering_and_continues_it(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    async with ResourceRegistry(page_renderer=RecordingRenderer({_APP: _APP_PAGE})) as registry:
+        read, _ = tools(registry, rendered=True)
+        resource_id = printed_handle(await call(read, url=_APP, rendered=True))
+
+        page = await call(read, resource_id=resource_id, rendered=True, offset=3, limit=1)
+
+        assert not page.is_error, page.text_content
+        assert f"[resource: {resource_id} | rendered | lines 3-3 |" in page.text_content
+        assert "Albert Einstein" in page.text_content and "Rowling" not in page.text_content
+        (source,) = page.effects.evidence_sources
+        assert source.passages == ("Albert Einstein\n",)
+        assert dict(source.attributes)["acquisition"] == "browser_render"
+        # The cursor continues the rendering, from where the page stopped.
+        assert page.protected_text.startswith("[more; cursor=r.")
+        cursor = page.protected_text.removeprefix("[more; cursor=").removesuffix("]")
+        rest = await call(read, resource_id=resource_id, rendered=True, cursor=cursor)
+        assert "J.K. Rowling" in rest.text_content and "Einstein" not in rest.text_content
 
 
 async def test_a_render_the_browser_could_not_give_is_an_error_that_settles_nothing(

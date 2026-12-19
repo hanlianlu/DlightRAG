@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Golden records of whole Answers, driven at the executor layer (ADR 0124, step 0).
+"""Golden records of whole Answers, driven at the executor layer (ADR 0124).
 
 Each case drives real Runs through ``AnswerExecutor`` on a scripted provider and records every
 model request, the retrieval calls, what the client saw and the canonical Answer result. A fresh
@@ -49,11 +49,9 @@ from dlightrag.engine.web_sources.contracts import (
 from tests.support.answer_driver import (
     ANSWER_PROFILE,
     CONNECTION_TOOL,
-    ROOMY_PROFILE,
     WORKSPACE,
     Script,
     ScriptedRetrieval,
-    WorkerLost,
     answer_world,
     golden_document,
     remembered,
@@ -202,72 +200,11 @@ def says(text: str) -> AssistantTurn:
 type Case = Callable[[pytest.MonkeyPatch, Path], Awaitable[dict[str, Any]]]
 
 
-async def fast_with_evidence(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Fast, retrieval returning text chunks (one with an image), entities and relationships; the
-    answer cites two real markers and one no excerpt carries."""
+async def corpus_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+    """One knowledge-base search and then the answer."""
     world = answer_world(
         monkeypatch,
         tmp_path,
-        mode="fast",
-        retrieval=ScriptedRetrieval(harbor_retrieval()),
-        script=[
-            "The harbor logged 412 vessel calls in the first quarter [1-1], "
-            "peaking in March [1-2]. Dredging ended in February [9-9]."
-        ],
-        max_images=2,
-    )
-    await world.run(QUESTION, run_id="run-1")
-    return world.golden("fast_with_evidence", fast_with_evidence.__doc__ or "")
-
-
-async def fast_no_evidence(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Fast, retrieval returning nothing: the answer is general knowledge and carries the notice."""
-    world = answer_world(
-        monkeypatch,
-        tmp_path,
-        mode="fast",
-        retrieval=ScriptedRetrieval(RetrievalResult()),
-        script=["Dredging usually runs in winter, when traffic is lightest."],
-    )
-    await world.run("When does channel dredging usually happen?", run_id="run-1")
-    return world.golden("fast_no_evidence", fast_no_evidence.__doc__ or "")
-
-
-async def fast_with_compaction(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Fast, four earlier turns whose history no longer fits the window this Run is accepted
-    under, so it compacts before retrieval and answers from the summary and the retained tail.
-    The first attempt at compaction keeps too much to shorten anything and is retried with a
-    shorter tail. The earlier turns were accepted under a roomier model and are not recorded."""
-    notes = " ".join(
-        f"Note {n}: the harbor ledger entry for berth {n} was reconciled." for n in range(1, 170)
-    )
-    world = answer_world(
-        monkeypatch,
-        tmp_path,
-        mode="fast",
-        retrieval=ScriptedRetrieval(harbor_retrieval()),
-        script=[
-            *[notes] * 4,
-            "## Goal\nKeep the berth reconciliation notes.\n\n## Progress\nThe first note was read.",
-            "The ledger shows 412 vessel calls [1-1].",
-        ],
-        profile=ROOMY_PROFILE,
-    )
-    for turn in range(1, 5):
-        await world.run(
-            f"Read out the berth notes, part {turn}.", run_id=f"run-{turn}", record=False
-        )
-    world.profile = ANSWER_PROFILE
-    await world.run("How many vessel calls did the harbor log?", run_id="run-5")
-    return world.golden("fast_with_compaction", fast_with_compaction.__doc__ or "")
-
-
-async def research_corpus_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Research, one knowledge-base search and then the answer."""
-    world = answer_world(
-        monkeypatch,
-        tmp_path,
-        mode="research",
         retrieval=ScriptedRetrieval(harbor_retrieval()),
         script=[
             calls(ToolCall("call-1", "search_knowledge_base", {"query": "vessel calls Q1"})),
@@ -275,7 +212,7 @@ async def research_corpus_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
         ],
     )
     await world.run(QUESTION, run_id="run-1")
-    return world.golden("research_corpus_only", research_corpus_only.__doc__ or "")
+    return world.golden("corpus_only", corpus_only.__doc__ or "")
 
 
 class _TideSearch:
@@ -297,12 +234,11 @@ class _TideSearch:
         return None
 
 
-async def research_web(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Research, one web search against a stub provider and then the answer."""
+async def web(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+    """One web search against a stub provider and then the answer."""
     world = answer_world(
         monkeypatch,
         tmp_path,
-        mode="research",
         retrieval=ScriptedRetrieval(),
         web_search={"exa": lambda _key: _TideSearch()},
         script=[
@@ -311,11 +247,11 @@ async def research_web(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[
         ],
     )
     await world.run("How high are spring tides in the north channel?", run_id="run-1")
-    return world.golden("research_web", research_web.__doc__ or "")
+    return world.golden("web", web.__doc__ or "")
 
 
-async def research_resources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Research, an attachment read through ``read_resource`` by the handle the request printed."""
+async def resources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+    """An attachment read through ``read_resource`` by the handle the request printed."""
 
     def read_the_memo(request: ProviderRequest) -> AssistantTurn:
         (handle,) = set(re.findall(r"\[resource: (res-[0-9a-f]+)\]", json.dumps(request.messages)))
@@ -324,7 +260,6 @@ async def research_resources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     world = answer_world(
         monkeypatch,
         tmp_path,
-        mode="research",
         retrieval=ScriptedRetrieval(),
         script=[read_the_memo, says("The memo says berth 7 reopens on 3 April [1-1].")],
     )
@@ -334,11 +269,11 @@ async def research_resources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     await world.run(
         "What does the attached memo say about berth 7?", run_id="run-1", attachments=[memo]
     )
-    return world.golden("research_resources", research_resources.__doc__ or "")
+    return world.golden("resources", resources.__doc__ or "")
 
 
-async def research_child(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Research, one Child Session spawned to search the knowledge base, waited for, and its
+async def child(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+    """One Child Session spawned to search the knowledge base, waited for, and its
     evidence merged into the parent's answer. Requests are recorded per agent: the parent's and
     the Child's run concurrently, so only the order within each is fixed."""
 
@@ -365,7 +300,6 @@ async def research_child(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dic
     world = answer_world(
         monkeypatch,
         tmp_path,
-        mode="research",
         retrieval=ScriptedRetrieval(harbor_retrieval()),
         script=Script(
             {
@@ -385,15 +319,16 @@ async def research_child(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dic
         ),
     )
     await world.run(QUESTION, run_id="run-1")
-    return world.golden("research_child", research_child.__doc__ or "")
+    return world.golden("child", child.__doc__ or "")
 
 
-async def research_compaction(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Research under a window that puts the compaction trigger at 14,000 tokens: two searches
+async def compaction(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+    """A window that puts the compaction trigger at 14,000 tokens: two searches
     each return about 3,500 tokens of passages, so the Run compacts before its third request.
-    The retained tail is first asked to keep both exchanges, then fewer, so the summarizer is
-    called until the summary covers the first one; the answer rests on that summary and the
-    second exchange."""
+    The retained tail is first asked to keep both exchanges, then fewer: a tail that keeps the
+    whole history asks the summarizer for nothing, and the first that leaves the first exchange
+    outside it has the summary written; the answer rests on that summary and the second
+    exchange."""
 
     def ledger(month: str, first_berth: int) -> RetrievalResult:
         lines = (
@@ -407,18 +342,17 @@ async def research_compaction(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     world = answer_world(
         monkeypatch,
         tmp_path,
-        mode="research",
-        profile=replace(ANSWER_PROFILE, context_window_tokens=62_192),
+        profile=replace(ANSWER_PROFILE, context_window_tokens=29_192),
         retrieval=ScriptedRetrieval(ledger("January", 1), ledger("February", 331)),
         script=[
             calls(ToolCall("call-1", "search_knowledge_base", {"query": "January vessel calls"})),
             calls(ToolCall("call-2", "search_knowledge_base", {"query": "February vessel calls"})),
-            *[SUMMARY] * 3,
+            SUMMARY,
             says("The harbor logged 412 vessel calls in the first quarter [1-1]."),
         ],
     )
     await world.run(QUESTION, run_id="run-1")
-    return world.golden("research_compaction", research_compaction.__doc__ or "")
+    return world.golden("compaction", compaction.__doc__ or "")
 
 
 async def retrieve(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
@@ -462,34 +396,8 @@ async def retrieve(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str,
     )
 
 
-async def fast_crash_recovery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Fast, the worker lost right after retrieval returned and before the generation request,
-    so the turn it reserved stays reserved. The Run is claimed again at the next fencing epoch,
-    retrieves again and sends its one request."""
-
-    def lose_the_worker(call: int) -> None:
-        if call == 1:
-            world.lose_worker()
-            raise WorkerLost
-
-    world = answer_world(
-        monkeypatch,
-        tmp_path,
-        mode="fast",
-        retrieval=ScriptedRetrieval(harbor_retrieval(), after_call=lose_the_worker),
-        script=["The harbor logged 412 vessel calls in the first quarter [1-1]."],
-        max_images=2,
-    )
-    lost = await world.run(QUESTION, run_id="run-1", fails=True)
-    assert lost.requests == {}, "the worker was lost before its generation request"
-    await world.run(QUESTION, run_id="run-1", recovered=True)
-    return world.golden("fast_crash_recovery", fast_crash_recovery.__doc__ or "")
-
-
-async def research_child_restored(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> dict[str, Any]:
-    """Research, a Child Session that searches the knowledge base (one passage is a figure) and
+async def child_restored(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+    """A Child Session that searches the knowledge base (one passage is a figure) and
     whose evidence is merged into the parent's. The parent then searches again and the worker is
     lost while that retrieval returns. The Run is claimed again at the next fencing epoch and its
     Evidence ledger is restored from the last durable snapshot (the merged rows, whose pictures
@@ -523,7 +431,6 @@ async def research_child_restored(
     world = answer_world(
         monkeypatch,
         tmp_path,
-        mode="research",
         retrieval=ScriptedRetrieval(harbor_retrieval(), after_call=lose_the_worker),
         script=Script(
             {
@@ -550,11 +457,11 @@ async def research_child_restored(
     )
     await world.run(QUESTION, run_id="run-1", fails=True)
     await world.run(QUESTION, run_id="run-1", recovered=True)
-    return world.golden("research_child_restored", research_child_restored.__doc__ or "")
+    return world.golden("child_restored", child_restored.__doc__ or "")
 
 
-async def research_web_and_view(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Research, a web search and a ``view`` of an attached figure in one turn, then the answer
+async def web_and_view(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+    """A web search and a ``view`` of an attached figure in one turn, then the answer
     cites the page and the viewed picture."""
 
     def search_and_view(request: ProviderRequest) -> AssistantTurn:
@@ -567,7 +474,6 @@ async def research_web_and_view(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     world = answer_world(
         monkeypatch,
         tmp_path,
-        mode="research",
         retrieval=ScriptedRetrieval(),
         web_search={"exa": lambda _key: _TideSearch()},
         script=[
@@ -586,207 +492,11 @@ async def research_web_and_view(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
         run_id="run-1",
         attachments=[figure],
     )
-    return world.golden("research_web_and_view", research_web_and_view.__doc__ or "")
+    return world.golden("web_and_view", web_and_view.__doc__ or "")
 
 
-async def fast_with_memory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Fast, the owner's memory on and one fact recalled: the request carries the block last,
-    after the question, and the Session keeps the question and the answer alone."""
-    world = answer_world(
-        monkeypatch,
-        tmp_path,
-        mode="fast",
-        retrieval=ScriptedRetrieval(harbor_retrieval()),
-        script=["The harbor logged 412 vessel calls in the first quarter [1-1]."],
-        recalled=[remembered("The owner wants every figure stated in a short sentence.")],
-    )
-    await world.run(QUESTION, run_id="run-1", observe_session=True)
-    return world.golden("fast_with_memory", fast_with_memory.__doc__ or "")
-
-
-async def fast_with_current_image(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> dict[str, Any]:
-    """Fast, a picture attached to the question: it is budgeted with the retrieved figure, sent
-    ahead of the evidence, and retrieval is told one picture came with the question."""
-    world = answer_world(
-        monkeypatch,
-        tmp_path,
-        mode="fast",
-        retrieval=ScriptedRetrieval(harbor_retrieval()),
-        script=["The attached gauge matches the March peak [1-2]."],
-        profile=replace(ANSWER_PROFILE, supports_images=True),
-        max_images=2,
-    )
-    figure = world.attach("tide_gauge.png", "image/png", _png(64, 48))
-    await world.run(
-        "Does the attached gauge match the harbor ledger's March figure?",
-        run_id="run-1",
-        attachments=[figure],
-    )
-    return world.golden("fast_with_current_image", fast_with_current_image.__doc__ or "")
-
-
-async def fast_followup_history(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """A Research turn that searched and answered, then a Fast turn in the same Session: Fast's
-    request and its retrieval plan carry the conversation alone, the earlier search left out."""
-    world = answer_world(
-        monkeypatch,
-        tmp_path,
-        mode="research",
-        retrieval=ScriptedRetrieval(harbor_retrieval()),
-        script=[
-            calls(ToolCall("call-1", "search_knowledge_base", {"query": "vessel calls Q1"})),
-            says("The harbor logged 412 vessel calls in the first quarter [1-1]."),
-            "March was the peak month [1-2].",
-        ],
-    )
-    await world.run(QUESTION, run_id="run-1", record=False)
-    await world.run("Which month was the peak?", run_id="run-2", mode="fast")
-    return world.golden("fast_followup_history", fast_followup_history.__doc__ or "")
-
-
-def _provider_drops(_request: ProviderRequest) -> str:
-    raise RuntimeError("the provider connection dropped")
-
-
-async def fast_failed_turn_history(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> dict[str, Any]:
-    """Fast, the provider fails the first turn. The question stays on the Lane; the next turn
-    continues it, so it is in that turn's history, and the one after no longer carries it."""
-    world = answer_world(
-        monkeypatch,
-        tmp_path,
-        mode="fast",
-        retrieval=ScriptedRetrieval(harbor_retrieval()),
-        script=[
-            _provider_drops,
-            "The harbor logged 412 vessel calls in the first quarter [1-1].",
-            "March was the peak month [1-2].",
-        ],
-    )
-    await world.run(QUESTION, run_id="run-1", fails=True, observe_session=True)
-    await world.run(QUESTION, run_id="run-2")
-    await world.run("Which month was the peak?", run_id="run-3", observe_session=True)
-    return world.golden("fast_failed_turn_history", fast_failed_turn_history.__doc__ or "")
-
-
-async def fast_retrieval_raises(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Fast, retrieval raises on the first attempt: the Run fails with the public kind it fails
-    with, the Session is not faulted and its Lane is free, and the next Run answers."""
-
-    def backend_down(call: int) -> None:
-        if call == 1:
-            raise RuntimeError("the retrieval backend is down")
-
-    world = answer_world(
-        monkeypatch,
-        tmp_path,
-        mode="fast",
-        retrieval=ScriptedRetrieval(harbor_retrieval(), after_call=backend_down),
-        script=["The harbor logged 412 vessel calls in the first quarter [1-1]."],
-    )
-    await world.run(QUESTION, run_id="run-1", fails=True, observe_session=True)
-    await world.run(QUESTION, run_id="run-2", observe_session=True)
-    return world.golden("fast_retrieval_raises", fast_retrieval_raises.__doc__ or "")
-
-
-async def fast_crash_after_commit(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> dict[str, Any]:
-    """Fast, the worker lost while its model call was in flight, after its request was
-    committed. The Run is claimed again at the next fencing epoch: retrieval is not asked
-    again, the very same request is sent, and the answer is finalized against the evidence that
-    request was built from, the figure it was shown and its address included."""
-
-    def lose_the_worker(_request: ProviderRequest) -> str:
-        world.lose_worker()
-        raise WorkerLost
-
-    world = answer_world(
-        monkeypatch,
-        tmp_path,
-        mode="fast",
-        retrieval=ScriptedRetrieval(harbor_retrieval()),
-        script=[
-            lose_the_worker,
-            "The harbor logged 412 vessel calls in the first quarter [1-1], "
-            "peaking in March [1-2]. Dredging ended in February [9-9].",
-        ],
-        max_images=2,
-    )
-    lost = await world.run(QUESTION, run_id="run-1", fails=True)
-    resumed = await world.run(QUESTION, run_id="run-1", recovered=True)
-    assert lost.outcome == "lease_lost" and len(lost.retrieval_calls) == 1
-    assert resumed.retrieval_calls == [], "the request was committed: nothing is retrieved again"
-    assert resumed.requests == lost.requests, "the very request that was committed is sent again"
-    return world.golden("fast_crash_after_commit", fast_crash_after_commit.__doc__ or "")
-
-
-async def fast_compaction_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Fast, four earlier turns whose history no longer fits, and the model that would summarize
-    them drops every attempt. The Run fails with the compaction kind and nothing is retrieved or
-    answered; the Session is not faulted, no compaction was recorded, and its Lane is free."""
-    notes = " ".join(
-        f"Note {n}: the harbor ledger entry for berth {n} was reconciled." for n in range(1, 170)
-    )
-    world = answer_world(
-        monkeypatch,
-        tmp_path,
-        mode="fast",
-        retrieval=ScriptedRetrieval(harbor_retrieval()),
-        script=[*[notes] * 4, _provider_drops, _provider_drops],
-        profile=ROOMY_PROFILE,
-    )
-    for turn in range(1, 5):
-        await world.run(
-            f"Read out the berth notes, part {turn}.", run_id=f"run-{turn}", record=False
-        )
-    world.profile = ANSWER_PROFILE
-    await world.run(
-        "How many vessel calls did the harbor log?",
-        run_id="run-5",
-        fails=True,
-        observe_session=True,
-    )
-    return world.golden("fast_compaction_fails", fast_compaction_fails.__doc__ or "")
-
-
-def _provider_overflows(_request: ProviderRequest) -> str:
-    raise RuntimeError("prompt is too long: 250000 tokens > 200000 maximum")
-
-
-async def fast_overflow_compacts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Fast, the model refuses a request its own estimate said fit: the history is compacted
-    and the question is asked again. Nothing was retrieved before the refusal that is kept, so
-    retrieval runs again; the answer says it is general knowledge, and the client is told to
-    discard what it was shown of the refused attempt before it is shown the answer."""
-    notes = " ".join(
-        f"Note {n}: the harbor ledger entry for berth {n} was reconciled." for n in range(1, 170)
-    )
-    world = answer_world(
-        monkeypatch,
-        tmp_path,
-        mode="fast",
-        retrieval=ScriptedRetrieval(RetrievalResult()),
-        script=[
-            *[notes] * 3,
-            _provider_overflows,
-            "## Goal\nKeep the berth reconciliation notes.\n\n## Progress\nThe first note was read.",
-            "Dredging usually runs in winter, when traffic is lightest.",
-        ],
-    )
-    for turn in range(1, 4):
-        await world.run(
-            f"Read out the berth notes, part {turn}.", run_id=f"run-{turn}", record=False
-        )
-    await world.run("When does channel dredging usually happen?", run_id="run-4")
-    return world.golden("fast_overflow_compacts", fast_overflow_compacts.__doc__ or "")
-
-
-async def research_connections(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Research with one enabled Connection that offers resources. The parent's request carries
+async def connections(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+    """One enabled Connection that offers resources. The parent's request carries
     its tools and the Connection's reference message. Of three Children, spawned one after
     another, the one holding the Connection's tool and the one holding a resource tool inherit
     that message, and the one holding only the knowledge base is told nothing of Connections."""
@@ -813,7 +523,6 @@ async def research_connections(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     world = answer_world(
         monkeypatch,
         tmp_path,
-        mode="research",
         retrieval=ScriptedRetrieval(harbor_retrieval()),
         script=Script(
             {
@@ -835,32 +544,47 @@ async def research_connections(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
         connections=True,
     )
     await world.run(QUESTION, run_id="run-1")
-    return world.golden("research_connections", research_connections.__doc__ or "")
+    return world.golden("connections", connections.__doc__ or "")
+
+
+async def memory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+    """A Run whose owner's memory is on and holds a fact and an experience scoped to a Skill the
+    Session has already loaded. The request carries both after the question they were recalled
+    for, and before the date; the Session, shown as it stands when the Run ends, holds the
+    question and the answer and none of what was recalled."""
+    scoped = replace(
+        remembered("A report needs a header."),
+        memory_id="memory-2",
+        kind="experience",
+        scope="report-writing",
+    )
+    world = answer_world(
+        monkeypatch,
+        tmp_path,
+        retrieval=ScriptedRetrieval(harbor_retrieval()),
+        script=[
+            calls(ToolCall("call-1", "search_knowledge_base", {"query": "vessel calls"})),
+            says("The harbor logged 412 vessel calls in the first quarter [1-1]."),
+        ],
+        recalled=[remembered("The owner wants short sentences."), scoped],
+    )
+    world.store.loaded_skills = ("report-writing",)
+    await world.run(QUESTION, run_id="run-1", observe_session=True)
+    return world.golden("memory", memory.__doc__ or "")
 
 
 #: In the order the ADR lists them.
 CASES: dict[str, Case] = {
-    "fast_with_evidence": fast_with_evidence,
-    "fast_no_evidence": fast_no_evidence,
-    "fast_with_compaction": fast_with_compaction,
-    "research_corpus_only": research_corpus_only,
-    "research_web": research_web,
-    "research_resources": research_resources,
-    "research_child": research_child,
-    "research_compaction": research_compaction,
+    "corpus_only": corpus_only,
+    "web": web,
+    "resources": resources,
+    "child": child,
+    "compaction": compaction,
     "retrieve": retrieve,
-    "fast_crash_recovery": fast_crash_recovery,
-    "research_child_restored": research_child_restored,
-    "research_web_and_view": research_web_and_view,
-    "fast_with_memory": fast_with_memory,
-    "fast_with_current_image": fast_with_current_image,
-    "fast_followup_history": fast_followup_history,
-    "fast_failed_turn_history": fast_failed_turn_history,
-    "fast_retrieval_raises": fast_retrieval_raises,
-    "research_connections": research_connections,
-    "fast_crash_after_commit": fast_crash_after_commit,
-    "fast_compaction_fails": fast_compaction_fails,
-    "fast_overflow_compacts": fast_overflow_compacts,
+    "child_restored": child_restored,
+    "web_and_view": web_and_view,
+    "connections": connections,
+    "memory": memory,
 }
 
 

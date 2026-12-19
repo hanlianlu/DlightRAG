@@ -158,10 +158,9 @@ class _Resources:
         bindings: Any,
         models: RequestModelContext,
         confirm_image_context: Any,
-        holds_tools: bool,
         resource_identity: str | None = None,
     ) -> Any:
-        del bindings, confirm_image_context, holds_tools, resource_identity
+        del bindings, confirm_image_context, resource_identity
         return SimpleNamespace(
             models=models,
             registry=None,
@@ -220,7 +219,7 @@ class _CapabilityView:
 
 
 def _store_backed_application(
-    store: PGRunStore, config: DlightragConfig, *, bind_research: Any = None
+    store: PGRunStore, config: DlightragConfig, *, bind_run: Any = None
 ) -> Any:
     """The strict Application double over a real RunService and the Answer services on the store.
 
@@ -245,10 +244,9 @@ def _store_backed_application(
         bindings=static_source(),
         policies=policies,
         modules=door_modules(
-            policies=policies, agent_may_register=never_registers, bind_research=bind_research
+            policies=policies, agent_may_register=never_registers, bind_run=bind_run
         ),
         child_roster_cursor_secret=b"answer-run-api-child-roster-test",
-        protected_skill_documents=lambda: frozenset(),
     )
     return application
 
@@ -366,7 +364,7 @@ async def test_an_upload_no_run_can_read_is_refused_by_kind_and_stores_nothing(
     assert response.status_code == 422
     body = response.json()
     assert body["error_type"] == "validation"
-    assert body["error_kind"] == "UNSUPPORTED_ATTACHMENT_TYPE"
+    assert body["error_kind"] == "unsupported_attachment_type"
     assert body["detail"].startswith("Attachment type .odt cannot be read by an answer.")
     assert await pool.fetchval("SELECT count(*) FROM dlightrag_runs") == 0
 
@@ -443,7 +441,7 @@ async def test_reconnect_replays_the_durable_sequence_without_gaps(
     worker = str(claimed.run.lease_owner)
     epoch = int(claimed.run.fencing_epoch)
     await store.record_phase(
-        owner_id=owner, run_id=run_id, worker_id=worker, fencing_epoch=epoch, phase="planning"
+        owner_id=owner, run_id=run_id, worker_id=worker, fencing_epoch=epoch, phase="preparing"
     )
     await store.append_event(
         owner_id=owner,

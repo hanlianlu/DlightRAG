@@ -1,0 +1,144 @@
+# Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
+"""One accepted Run, executed by a real ``AnswerExecutor`` until its model is first called.
+
+``run_rig`` makes the collaborators an executor needs for a Run to reach its model, and the
+model records the tools it is offered and ends the Run, so what a test observes is what a provider
+would have been sent. An executor that composed other tools than the Run was accepted with is
+refused before the model is reached, as in production; ``failure`` says which way a Run ended.
+"""
+
+from __future__ import annotations
+
+import datetime
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from dlightrag.application.answer.capabilities import RequestModelContext
+from dlightrag.application.answer.execution.executor import AnswerExecutor
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
+from dlightrag.engine.ai.capacity import ModelProfile
+from dlightrag.engine.rag.retrieval.results import RetrievalResult
+from dlightrag.engine.runtime.coordinator import RunSession
+from dlightrag.engine.runtime.errors import RunExecutionError
+from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
+from tests.support.workspace_store import InMemoryWorkspaceStore
+
+
+class ModelCalled(Exception):
+    """Ends a driven Run at its first model call."""
+
+
+@dataclass
+class RunRig:
+    """What an executor is built from to run a Run to its first model call, and what that call
+    was offered."""
+
+    collaborators: dict[str, Any]
+    """Keyword arguments for the ``AnswerExecutor`` under test."""
+    offered: list[dict[str, Any]] = field(default_factory=list)
+    """The tool definitions each model call was offered, by name."""
+    failure: RunExecutionError | None = None
+    """The public failure the last driven Run ended with: the refusal of a Run whose contract
+    changed since it was accepted, or the stop at its first model call."""
+
+    async def run(self, executor: AnswerExecutor, prepared_input: Mapping[str, Any]) -> Any:
+        """Execute the Run accepted as ``prepared_input``, and return the session it ran under.
+
+        The session holds the claim ``owner-1``, ``trusted-run``, ``trusted-worker`` and epoch 7,
+        whatever ``prepared_input`` says.
+        """
+        session = MagicMock(
+            owner_id="owner-1",
+            run_id="trusted-run",
+            worker_id="trusted-worker",
+            fencing_epoch=7,
+            started_at=datetime.datetime(2026, 3, 14, 9, 26, tzinfo=datetime.UTC),
+            prepared_input=dict(prepared_input),
+            durable_progress_version=0,
+            workspace_epoch=None,
+            checkpoint=None,
+        )
+        for method in (
+            "check_cancelled",
+            "enter_phase",
+            "emit_token",
+            "flush_tokens",
+            "reset_output",
+        ):
+            setattr(session, method, AsyncMock())
+        session.execution.session_repository = MemoryAgentSessionRepository[Any](fencing_epoch=11)
+        session.execution.workspace_store = InMemoryWorkspaceStore()
+        session.execution.fencing_epoch = 11
+
+        with pytest.raises(RunExecutionError) as ended:
+            await executor.execute(cast(RunSession, session))
+        self.failure = ended.value
+        return session
+
+
+def run_rig(
+    *,
+    tmp_path: Path,
+    registry: ResourceRegistry | None = None,
+) -> RunRig:
+    """The collaborators for a Run, with ``registry`` for its Resources.
+
+    Its models answer with ``ModelSettings(model="test")`` for every role, which is what the
+    ``StaticBindings`` head a test accepts the Run on says.
+    """
+    (tmp_path / "corpus").mkdir()
+    profile = ModelProfile(context_window_tokens=1_000_000)
+    models = RequestModelContext(extract=profile, query=profile, vlm=profile)
+
+    store = MagicMock()
+    store.list_child_sessions = AsyncMock(return_value=[])
+    store.load_pending_agent_controls = AsyncMock(return_value=[])
+    store.list_fetched_resources = AsyncMock(return_value=[])
+    store.read_event_page = AsyncMock(return_value=[])
+    store.session_skill_records = AsyncMock(return_value=())
+    capabilities = MagicMock()
+    capabilities.request_model_context = MagicMock(return_value=models)
+    resources = MagicMock()
+    resources.resolve = AsyncMock(
+        return_value=SimpleNamespace(
+            models=models,
+            current_images=[],
+            web_sources=None,
+            registry=registry,
+            resource_manifest=(),
+            image_budget=None,
+            query_images=None,
+            current_image_count=0,
+        )
+    )
+    rig = RunRig({})
+
+    class _AgentModel:
+        async def __call__(self, **kwargs: Any) -> Any:
+            rig.offered.append({tool.name: tool for tool in kwargs["tools"]})
+            raise ModelCalled
+
+        async def stream_text(self, **_kwargs: Any) -> Any:
+            raise AssertionError("the first model call ends the Run")
+
+    runtime = MagicMock()
+    runtime.live_tool_model = MagicMock(return_value=_AgentModel())
+    rig.collaborators = {
+        "store": store,
+        "capabilities": capabilities,
+        "resources": resources,
+        "models": runtime,
+        "retrieve": AsyncMock(return_value=RetrievalResult()),
+        "workspace_root": str(tmp_path / "workspaces"),
+        "working_dir": str(tmp_path / "corpus"),
+    }
+    return rig
+
+
+__all__ = ["ModelCalled", "RunRig", "run_rig"]

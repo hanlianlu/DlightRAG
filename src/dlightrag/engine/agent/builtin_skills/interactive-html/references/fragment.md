@@ -14,10 +14,26 @@ The fragment is the body of the page. `html-report` adds the document, the Miner
 ## Layout
 
 - `header.report-head`: `h1`, `p.lede` (the conclusion), `p.meta` (period and source).
-- `section.kpis` holding `.kpi`: `<b>` the value, `<span>` the label, `<small>` the comparison, with `<span class="delta up|down|flat">` carrying the sign and the number.
+- `section.kpis` holding `.kpi`: `<b>` the value, `<span>` the label, `<small>` the comparison, with `<span class="delta up|down|flat">` carrying the sign and the number. `data-size="wide"` on the strip gives each card more room (three to a row on a desktop, one under another on a phone).
 - `main` holds free content, or `section[data-page="id"][data-title="Title"]` blocks: two or more become tabs (short ASCII ids). A page holds one focus: a few charts, the prose that reads them, maybe a table.
 - `.grid` puts charts side by side only where each gets about 360px of its own width; `figure.chart.wide` takes the whole row. A plain `<table>` is wrapped to scroll; `.num` right-aligns a numeric cell.
 - Prose parts: `.callout[data-kind="insight|caution|risk|note"]` (the label is added for you), `p.note`, `ol.timeline > li[data-tone] > time, b, p, span.tag`, `span.tag[data-tone="1".."6"]` (a plain `.tag` is neutral and the first choice; a tone is for a real category, always with its text).
+
+## Long reports: the measure, the index and wide tables
+
+Three behaviours for a report that is read, not glanced at. Each is opted into by an attribute on a container, so a short dashboard keeps its look; the page of a long report puts them on `<main>`.
+
+- `data-measure`: a line of prose (`p`, `ul`, `ol`, `dl`, `.callout`) in the container runs no wider than `--measure`, about forty Chinese characters (a line of the column's whole width holds about sixty-five). Tables, figures, cards and the KPI strip keep the whole column, and prose inside one of them (a cell, a caption, a timeline entry) is held by that piece's own width.
+- `data-index` (on `<main>` or on one `[data-page]`): each page with three or more `h2` outside a disclosure gets a pinned index of them, `nav.page-index`, named for a screen reader ("本页小节" / "On this page"). The heading in view is marked `aria-current="location"`; a link scrolls to its heading, moves focus there and leaves it clear of the sticky bars. It is a rail down the left of the page where the screen is wide enough to leave the column as wide as it is without one (83rem), and a strip of links under the tabs, scrolling sideways and fading at the edge with more behind it, where it is not. It is not printed.
+- A table of three columns or more is a wide table: on a screen narrower than 720px each of its rows is a card and every cell sits under the name of its column, numbers still tabular; the header row stays in the page for a screen reader. A table of two columns stays a table (its labels wrap), and so does one with a merged cell. Printing restores every table. No markup is needed: write a plain `<table>` with a `<thead>`.
+
+## A figure that opens its source
+
+Mark a figure `<span class="src" data-src="s1">79,600</span>` and name the entries in one JSON block, `<script type="application/json" id="sources">{"s1": {"text": "...", "documents": [{"url": "...", "published": "2026-02-13", "retrieved": "2026-10-23"}], "quote": "..."}}</script>`. The runtime makes the figure a button; it opens one popover, a sheet along the bottom on a phone, with the source's words, each document's address and days, and the passage. Every word is set as text, never as markup. The address is text to read and copy (the sandbox follows no link); a report that runs on its own, not in a frame, also makes an `http(s)` address a link that opens a new page and tells it nothing of this one (`rel="noopener noreferrer"`). The popover opens and closes by Enter, Space, Escape and a click elsewhere, and focus goes back to the figure. The Escape that closes it is handled by the page (`preventDefault`), so a frame around the report that leaves on Escape can tell that this press was taken. A mark that names no entry stays the plain figure. A table's numeric cells can each carry a mark.
+
+## A slider over values worked out beforehand
+
+`<table data-whatif data-label="Revenue level" data-base="4" data-base-label="base">`: its first column names a position of one input, its other columns what the input being there comes to, one row a position. The runtime puts a slider before the table (or before the `<details>` that holds it) that moves from row to row and reads that row out in the words of the table; nothing is computed, so the values must be there already. The slider is a range input with a tick for each row, the base's named, the ends named, and the readings below it in `.kpis`; the arrow keys move a row and Home and End go to the ends. `data-base` is the row it starts at and `data-base-label` marks it; the row the slider is at is marked in the table (`data-current`), and the table stays for a reader who cannot slide.
 
 ## A chart
 

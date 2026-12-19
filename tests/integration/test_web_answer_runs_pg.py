@@ -40,23 +40,25 @@ from dlightrag.application.schedules.model import Schedule, Target
 from dlightrag.application.web_conversations.models import (
     STEERING_MESSAGES_PER_TURN,
     ConversationCursor,
+    ConversationDeletion,
     ConversationHistoryPageRequest,
     ConversationPageRequest,
     ConversationSubmissionConflict,
     LinkedTurn,
 )
 from dlightrag.engine.runtime.records import (
+    DeletedSession,
     IdempotencyKeyConflict,
     PendingArtifact,
     PendingArtifactReference,
     PreparedRunEnvelope,
     RunAccessScope,
     RunDeletion,
+    SessionWorkBusyError,
     artifact_digest,
     run_request_fingerprint,
 )
 from tests.conftest import FingerprintingRunStore
-from tests.support.child_sessions import settle_child, spawn_child
 from tests.support.pg import (
     PG_CONN_KWARGS,
     delete_runs,
@@ -92,7 +94,6 @@ def _schedule(owner: str, principal: UserContext, name: str, now: datetime) -> S
         principal=principal,
         name=name,
         prompt="Summarize.",
-        mode="research",
         workspaces=["alpha"],
         target=Target.NEW_CONVERSATION,
         cadence=Cadence("UTC", CronExpression.parse("0 * * * *"), None),
@@ -1184,49 +1185,6 @@ async def test_a_turn_carries_only_the_newest_steering_up_to_the_cap(
     assert turn.steering_messages[-1] == f"steer {total}"
 
 
-async def test_a_turn_counts_the_child_sessions_its_run_spawned(
-    store: PGWebConversationStore, runs: FingerprintingRunStore, pool: Any
-) -> None:
-    conversation_id = await _conversation(store)
-    plain, two, one = [
-        await _submit(
-            store, conversation_id, request=_request(query), pool=pool, release_admission=True
-        )
-        for query in ("plain", "two", "one")
-    ]
-    assert plain is not None and two is not None and one is not None
-    # A turn just accepted has spawned nothing yet.
-    assert [created.turn.child_count for created in (plain, two, one)] == [0, 0, 0]
-
-    claims = {}
-    for _ in range(3):
-        claim = await runs.claim_next(worker_id="worker-1")
-        assert claim is not None
-        claims[claim.run.run_id] = claim
-    for creation, spawned in ((two, 2), (one, 1)):
-        run_id = creation.turn.answer_run_id
-        fenced = {
-            "owner_id": _OWNER,
-            "run_id": run_id,
-            "worker_id": "worker-1",
-            "fencing_epoch": claims[run_id].run.fencing_epoch,
-        }
-        children = [await spawn_child(runs, **fenced) for _ in range(spawned)]
-        # A settled Child still counts: the count says the turn had children, not that one runs.
-        await settle_child(runs, children[0], **fenced)
-
-    page = await store.history_page(
-        _OWNER, conversation_id, page=ConversationHistoryPageRequest(limit=_MAX_TURNS)
-    )
-    assert page is not None
-    assert [turn.child_count for turn in page.turns] == [0, 2, 1]
-    for creation, expected in ((plain, 0), (two, 2), (one, 1)):
-        found = await store.find_turn_by_run(_OWNER, creation.turn.answer_run_id)
-        assert found is not None and found.child_count == expected
-        replayed = await store.find_answer_turn_by_submission(_OWNER, creation.turn.submission_id)
-        assert replayed is not None and replayed.turn.child_count == expected
-
-
 async def test_a_turn_names_the_message_its_run_answered_with_and_the_owners_judgement_of_it(
     store: PGWebConversationStore, runs: FingerprintingRunStore, pool: Any
 ) -> None:
@@ -1384,7 +1342,7 @@ async def test_deleting_a_conversation_never_orphans_a_turn_committed_behind_it(
         await _link_turn(holder, runs, conversation_id)
         await transaction.commit()
 
-    assert await deletion is True
+    assert (await deletion).conversations == 1
     assert await _count(pool, "web_conversation_turns") == 0
     assert await _count(pool, "dlightrag_runs") == 0
 
@@ -1401,7 +1359,7 @@ async def test_deleting_every_conversation_never_orphans_a_turn_committed_behind
         await _link_turn(holder, runs, conversation_id)
         await transaction.commit()
 
-    assert await deletion == 1
+    assert (await deletion).conversations == 1
     assert await _count(pool, "web_conversation_turns") == 0
     assert await _count(pool, "dlightrag_runs") == 0
 
@@ -1420,7 +1378,7 @@ async def test_two_delete_all_callers_wait_for_a_concurrent_submission_without_d
         await transaction.commit()
 
     results = await asyncio.wait_for(asyncio.gather(first, second), timeout=10)
-    assert sorted(results) == [0, 1]
+    assert sorted(result.conversations for result in results) == [0, 1]
     assert await runs.get_run(owner_id=_OWNER, run_id=late_run_id) is None
     assert await _count(pool, "web_conversations") == 0
     assert await _count(pool, "web_conversation_turns") == 0
@@ -1452,11 +1410,11 @@ async def test_deleting_a_conversation_deletes_its_runs_and_frees_its_bytes(
     await _finish(pool, creation.turn.answer_run_id, status="succeeded")
 
     # Neither an unknown id nor another principal deletes anything.
-    assert await store.delete_conversation(_OWNER, str(uuid.uuid4())) is False
-    assert await store.delete_conversation(_OTHER_OWNER, conversation_id) is False
+    assert (await store.delete_conversation(_OWNER, str(uuid.uuid4()))).conversations == 0
+    assert (await store.delete_conversation(_OTHER_OWNER, conversation_id)).conversations == 0
     assert await _count(pool, "dlightrag_runs") == 1
 
-    assert await store.delete_conversation(_OWNER, conversation_id) is True
+    assert (await store.delete_conversation(_OWNER, conversation_id)).conversations == 1
 
     assert await _count(pool, "dlightrag_runs") == 0
     assert await _count(pool, "dlightrag_answer_run_artifacts") == 0
@@ -1498,7 +1456,7 @@ async def test_deleting_every_conversation_deletes_every_linked_run(
     await _submit(store, mine, owner=_OWNER)
     await _submit(store, theirs, owner=_OTHER_OWNER)
 
-    assert await store.delete_all_conversations(_OWNER) == 1
+    assert (await store.delete_all_conversations(_OWNER)).conversations == 1
 
     assert await _count(pool, "dlightrag_runs", owner_id=_OWNER) == 0
     assert await _count(pool, "dlightrag_runs", owner_id=_OTHER_OWNER) == 1
@@ -1537,14 +1495,16 @@ async def test_ten_thousand_linked_runs_delete_with_a_bounded_client_working_set
         )
     measured, measured_runs, metrics = _measured_store(pool)
 
-    assert await measured.delete_conversation(_OWNER, conversation_id) is True
+    assert (await measured.delete_conversation(_OWNER, conversation_id)).conversations == 1
 
     assert measured_runs.delete_calls == batch_count
     assert measured_runs.max_run_ids == batch_size
     assert metrics.max_fetched_rows == batch_size
     assert metrics.outer_transactions == 1
     assert metrics.savepoints == batch_count
-    assert metrics.queries == (5 * batch_count) + 5
+    # Five statements per run batch, then the conversation's own: its lock, its row, the Session
+    # settling (the run store's row lock and delete) and the release of the Session's work slot.
+    assert metrics.queries == (5 * batch_count) + 6
     assert await _count(pool, "web_conversations") == 0
     assert await _count(pool, "web_conversation_turns") == 0
     assert await _count(pool, "dlightrag_runs") == 0
@@ -1586,13 +1546,15 @@ async def test_ten_thousand_conversations_delete_in_bounded_locked_batches(
         )
     measured, measured_runs, metrics = _measured_store(pool)
 
-    assert await measured.delete_all_conversations(_OWNER) == total
+    assert (await measured.delete_all_conversations(_OWNER)).conversations == total
 
     assert measured_runs.delete_calls == 0
     assert metrics.max_fetched_rows == 128
     assert metrics.outer_transactions == 1
     assert metrics.savepoints == 0
-    assert metrics.queries == (4 * batch_count) + 1
+    # Per batch of conversations: the conversation lock, the linked-turn scan, the delete, the
+    # run store's lock on the candidate Sessions and its delete, and the work slots' release.
+    assert metrics.queries == (6 * batch_count) + 1
     assert await _count(pool, "web_conversations", principal_id=_OWNER) == 0
     assert await _count(pool, "web_conversations", principal_id=_OTHER_OWNER) == foreign_total
 
@@ -1646,11 +1608,10 @@ async def test_failure_after_multiple_batches_rolls_back_runs_blobs_sessions_and
         await conn.execute(
             """
             INSERT INTO dlightrag_answer_run_routing (
-                owner_id, run_id, requested_mode, valid_modes, resolved_mode,
-                context_policy_revision, agent_session_id, agent_lane_id
+                owner_id, run_id, context_policy_revision, agent_session_id, agent_lane_id
             )
-            SELECT $1, md5('run:' || series::text)::uuid, 'fast', ARRAY['fast'],
-                   'fast', 'test', md5('session:' || series::text)::uuid, 'main'
+            SELECT $1, md5('run:' || series::text)::uuid, 'test',
+                   md5('session:' || series::text)::uuid, 'main'
             FROM generate_series(1, $2) AS series
             """,
             _OWNER,
@@ -1712,13 +1673,152 @@ async def test_a_shared_fork_session_is_cleaned_only_after_its_final_routing_ref
     )
     assert fork_creation is not None
 
-    assert await store.delete_conversation(_OWNER, parent_conversation) is True
+    # The Session outlives the parent conversation, so the deletion names none: the files its
+    # heads carry are the fork's next Run's seed, and only the Session's removal reclaims them.
+    assert await store.delete_conversation(_OWNER, parent_conversation) == ConversationDeletion(1)
     assert await _count(pool, "dlightrag_agent_sessions") == 1
     assert await _count(pool, "dlightrag_answer_run_routing") == 1
 
-    assert await store.delete_conversation(_OWNER, fork_conversation) is True
+    assert await store.delete_conversation(_OWNER, fork_conversation) == ConversationDeletion(
+        1, sessions=(DeletedSession(_OWNER, parent_conversation),)
+    )
     assert await _count(pool, "dlightrag_agent_sessions") == 0
     assert await _count(pool, "dlightrag_answer_run_routing") == 0
+
+
+async def _fork_turn(
+    store: PGWebConversationStore, session_id: str, parent_run_id: str, *, lane: str | None = None
+) -> tuple[str, Any]:
+    """A fork's first turn in its own conversation, on the Session of the conversation it forked."""
+    fork_conversation = str(uuid.uuid4())
+    request = {
+        **_request("fork"),
+        "agent_session_id": session_id,
+        "agent_lane_id": lane or str(uuid.uuid4()),
+        "source_lane_id": "main",
+        "parent_run_id": parent_run_id,
+        "continuation_kind": "fork",
+    }
+    submission_id = str(uuid.uuid4())
+    creation = await store.create_answer_turn(
+        principal_id=_OWNER,
+        conversation_id=fork_conversation,
+        submission_id=submission_id,
+        envelope=_turn_envelope(
+            owner=_OWNER,
+            request=request,
+            submission_id=submission_id,
+            fingerprint=run_request_fingerprint(request),
+        ),
+        run_id=str(uuid.uuid7()),
+        title_hint="fork",
+        create_conversation=True,
+        forked_from_conversation_id=session_id,
+    )
+    assert creation is not None
+    return fork_conversation, creation
+
+
+async def _work_slot(pool: Any, session_id: str) -> str | None:
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT active_run_id::text FROM dlightrag_session_work_heads"
+            " WHERE owner_id = $1 AND session_id = $2::text::uuid",
+            _OWNER,
+            session_id,
+        )
+
+
+async def test_deleting_the_parent_conversation_leaves_the_work_slot_a_forks_live_run_holds(
+    store: PGWebConversationStore, pool: Any
+) -> None:
+    """The Session survives for the fork, and the slot names the fork's Run, which still exists:
+    releasing it would let the reset of the fork's workspace pass the busy check beneath a live
+    Run (and the Run's next commit insert a head the reset meant to remove)."""
+    parent = await _conversation(store)
+    first = await _submit(store, parent)
+    assert first is not None
+    await _finish(pool, first.turn.answer_run_id, status="succeeded")
+    fork_conversation, fork = await _fork_turn(store, parent, first.turn.answer_run_id)
+    assert await _work_slot(pool, parent) == fork.turn.answer_run_id
+
+    assert await store.delete_conversation(_OWNER, parent) == ConversationDeletion(1)
+
+    assert await _count(pool, "dlightrag_agent_sessions") == 1
+    assert await _work_slot(pool, parent) == fork.turn.answer_run_id
+    with pytest.raises(SessionWorkBusyError):
+        await store.reset_session_agentspace(_OWNER, fork_conversation)
+
+
+async def test_deleting_a_conversation_releases_the_slot_of_the_run_it_deleted_in_a_kept_session(
+    store: PGWebConversationStore, pool: Any
+) -> None:
+    """The conversation's own live Run goes with it, and the Session stays for a fork's earlier
+    Run: nothing could release the slot that Run held, so the row goes, and the fork is admitted."""
+    parent = await _conversation(store)
+    first = await _submit(store, parent)
+    assert first is not None
+    await _finish(pool, first.turn.answer_run_id, status="succeeded")
+    fork_conversation, fork = await _fork_turn(store, parent, first.turn.answer_run_id)
+    await _finish(pool, fork.turn.answer_run_id, status="succeeded")
+    live = await _submit(store, parent)
+    assert live is not None
+    assert await _work_slot(pool, parent) == live.turn.answer_run_id
+
+    assert await store.delete_conversation(_OWNER, parent) == ConversationDeletion(1)
+
+    assert await _count(pool, "dlightrag_agent_sessions") == 1
+    assert await _count(pool, "dlightrag_session_work_heads") == 0
+    # The slot is free, so the fork's workspace can be reset now.
+    assert await store.reset_session_agentspace(_OWNER, fork_conversation) == parent
+
+
+async def test_a_deleted_session_takes_its_work_slot_with_it(
+    store: PGWebConversationStore, pool: Any
+) -> None:
+    conversation = await _conversation(store)
+    live = await _submit(store, conversation)
+    assert live is not None
+    assert await _work_slot(pool, conversation) == live.turn.answer_run_id
+
+    deletion = await store.delete_conversation(_OWNER, conversation)
+
+    assert deletion == ConversationDeletion(1, sessions=(DeletedSession(_OWNER, conversation),))
+    assert await _count(pool, "dlightrag_session_work_heads") == 0
+
+
+async def test_every_path_that_deletes_a_session_row_names_it(
+    store: PGWebConversationStore, runs: FingerprintingRunStore, pool: Any
+) -> None:
+    """One statement deletes an Agent Session's row, and the paths that reach it (a conversation's
+    deletion, delete-all, the empty-conversation sweep and the run store's own deletion) all
+    return the Sessions it removed, for whichever owner, so none can leave files behind unsaid."""
+    one, two, three = [await _conversation(store) for _ in range(3)]
+    other = await _conversation(store, _OTHER_OWNER)
+
+    assert await store.delete_conversation(_OWNER, one) == ConversationDeletion(
+        1, sessions=(DeletedSession(_OWNER, one),)
+    )
+    async with pool.acquire() as conn, conn.transaction():
+        assert await runs.delete_unreferenced_sessions_in(conn, sessions=[(_OWNER, two)]) == (
+            DeletedSession(_OWNER, two),
+        )
+        # Asked again, or about a Session that never existed, it names nothing.
+        assert await runs.delete_unreferenced_sessions_in(conn, sessions=[(_OWNER, two)]) == ()
+        assert (
+            await runs.delete_unreferenced_sessions_in(conn, sessions=[(_OWNER, str(uuid.uuid4()))])
+            == ()
+        )
+
+    # `three` and the other owner's conversation hold no turns: the sweep deletes both and
+    # names each Session under its own owner.
+    swept = await store.prune_empty_conversations()
+    assert swept.conversations == 3
+    assert swept.sessions == (
+        DeletedSession(_OWNER, three),
+        DeletedSession(_OTHER_OWNER, other),
+    )
+    assert await _count(pool, "dlightrag_agent_sessions") == 0
 
 
 async def _session_with_entries(conn: Any, session_id: str, *, entries: int) -> None:
@@ -1771,7 +1871,13 @@ async def test_deleting_every_conversation_deletes_each_unreferenced_session(
         run_id=str(uuid.uuid7()),
     )
 
-    assert await store.delete_all_conversations(_OWNER) == 3
+    deletion = await store.delete_all_conversations(_OWNER)
+    assert deletion.conversations == 3
+    # The Session a Run outside every conversation routes through is not named: it stays, with
+    # the files its heads carry.
+    assert deletion.sessions == tuple(
+        DeletedSession(_OWNER, session_id) for session_id in sorted(deleted)
+    )
 
     async with pool.acquire() as conn:
         sessions = await conn.fetch("SELECT session_id::text FROM dlightrag_agent_sessions")
@@ -2066,7 +2172,7 @@ async def test_an_empty_conversation_is_reclaimed_after_its_turns_age_out(
     await _backdate_finish(pool, creation.turn.answer_run_id, days=370)
 
     assert (await runs.prune_expired_runs()).runs == 1
-    assert await store.prune_empty_conversations() == 1
+    assert (await store.prune_empty_conversations()).conversations == 1
 
     assert await _count(pool, "web_conversations") == 0
     assert await _count(pool, "web_conversation_turns") == 0
@@ -2078,7 +2184,7 @@ async def test_a_conversation_with_live_turns_is_never_reclaimed(
     conversation_id = await _conversation(store)
     await _submit(store, conversation_id)
 
-    assert await store.prune_empty_conversations() == 0
+    assert await store.prune_empty_conversations() == ConversationDeletion(0)
     assert await _count(pool, "web_conversations") == 1
 
 
@@ -2222,7 +2328,7 @@ async def test_conversation_deletion_takes_the_same_lock_order_as_run_retention(
         )
         await transaction.commit()
 
-        assert await asyncio.wait_for(deleting, timeout=10) is True
+        assert (await asyncio.wait_for(deleting, timeout=10)).conversations == 1
     finally:
         await blocker.close()
 

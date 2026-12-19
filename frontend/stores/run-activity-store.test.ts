@@ -12,10 +12,11 @@ import {
 function run(
   runId: string,
   status: RunStatus,
-  {conversationId = `c-${runId}`, title = `Title ${runId}`, goalRound = false}: {
+  {conversationId = `c-${runId}`, title = `Title ${runId}`, goalRound = false, quiet = false}: {
     conversationId?: string;
     title?: string | null;
     goalRound?: boolean;
+    quiet?: boolean;
   } = {},
 ): RunActivity {
   return {
@@ -23,13 +24,14 @@ function run(
     conversationId,
     conversationTitle: title,
     status,
-    phase: status === 'running' ? 'researching' : null,
+    phase: status === 'running' ? 'working' : null,
     createdAt: '2026-10-24T10:00:00Z',
     startedAt: status === 'queued' ? null : '2026-10-24T10:00:01Z',
     finishedAt: status === 'succeeded' || status === 'failed' || status === 'cancelled'
       ? '2026-10-24T10:05:00Z'
       : null,
     goalRound,
+    ...(quiet ? {quiet: true as const} : {}),
   };
 }
 
@@ -693,5 +695,19 @@ test('the page is read as often as it is asked, and the limit can be set', async
   store.start();
   await settle();
   assert.deepEqual(remote.asked.map(({limit}) => limit), [10]);
+  store.stop();
+});
+
+test('a Schedule\'s run that told its owner nothing leaves no unread mark, and one that did leaves its mark', async () => {
+  const remote = server([[
+    run('r-quiet', 'succeeded', {conversationId: 'c-watch', quiet: true}),
+    run('r-told', 'succeeded', {conversationId: 'c-watch-too'}),
+    run('r-person', 'succeeded', {conversationId: 'c-person'}),
+  ]]);
+  const {store} = watch(remote);
+  await settle();
+
+  assert.deepEqual([...store.unreadConversationIds].sort(), ['c-person', 'c-watch-too']);
+  assert.equal(store.unreadCount, 2);
   store.stop();
 });

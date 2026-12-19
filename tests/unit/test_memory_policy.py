@@ -2,6 +2,7 @@
 """Closed Profile Memory operation checklist and standing-block bounds."""
 
 import random
+from collections.abc import Collection
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, cast
@@ -18,11 +19,14 @@ from dlightrag_memory.memory import (
 )
 from dlightrag_memory.policy import (
     MEMORY_QUOTE_LIMIT,
+    MEMORY_SCOPE_LIMIT,
     RECALL_LINE_OVERHEAD,
     RECALL_QUOTE_OVERHEAD,
+    RECALL_SCOPE_OVERHEAD,
     RELEVANT_CHAR_BUDGET,
     STANDING_FETCH_LIMIT,
     is_storable_quote,
+    is_storable_scope,
 )
 from dlightrag_memory.ports import SearchCandidate
 
@@ -421,27 +425,53 @@ class _FakeStore:
         self._relevant = relevant
         self._standing = standing
 
-    async def search(self, *, owner_id: str, query: str, limit: int) -> tuple[SearchCandidate, ...]:
+    async def search(
+        self, *, owner_id: str, query: str, limit: int, scopes: Collection[str] | None = None
+    ) -> tuple[SearchCandidate, ...]:
         return tuple(
-            SearchCandidate(record=record, leg="exact", score=1.0) for record in self._relevant
+            SearchCandidate(record=record, leg="exact", score=1.0)
+            for record in _in_scope(self._relevant, scopes)
         )[:limit]
 
     async def list_standing(
-        self, *, owner_id: str, limit: int
+        self, *, owner_id: str, limit: int, scopes: Collection[str] | None = None
     ) -> tuple[tuple[MemoryRecord, ...], int]:
-        return self._standing[:limit], len(self._standing)
+        standing = _in_scope(self._standing, scopes)
+        return standing[:limit], len(standing)
+
+    async def list_active_page(
+        self, *, owner_id: str, after: object = None, limit: int = 50
+    ) -> tuple[tuple[MemoryRecord, ...], None]:
+        """Every record, whatever its scope: a browse is the owner's own list, not a recall."""
+        return (*self._relevant, *self._standing)[:limit], None
 
 
-def _pool(kind: str, count: int, body: str, quote: str | None) -> tuple[MemoryRecord, ...]:
-    return tuple(replace(record, quote=quote) for record in _records(kind, *[body] * count))
+def _in_scope(
+    records: tuple[MemoryRecord, ...], scopes: Collection[str] | None
+) -> tuple[MemoryRecord, ...]:
+    """What a store admits: every record for ``None``, else those with no scope or a named one."""
+    if scopes is None:
+        return records
+    return tuple(record for record in records if record.scope is None or record.scope in scopes)
 
 
-async def _recalled(body: str, quote: str | None) -> RecallResult:
-    store = _FakeStore(
-        _pool("fact", RECALL_TOP_K + 2, body, quote),
-        _pool("experience", STANDING_FETCH_LIMIT, body, quote),
+def _pool(
+    kind: str, count: int, body: str, quote: str | None, scope: str | None = None
+) -> tuple[MemoryRecord, ...]:
+    return tuple(
+        replace(record, quote=quote, scope=scope) for record in _records(kind, *[body] * count)
     )
-    return await Memory(cast(Any, store)).recall(owner_id="o", query="anything")
+
+
+async def _recalled(body: str, quote: str | None, scope: str | None = None) -> RecallResult:
+    store = _FakeStore(
+        _pool("fact", RECALL_TOP_K + 2, body, quote, scope),
+        _pool("experience", STANDING_FETCH_LIMIT, body, quote, scope),
+    )
+    # A scoped pool is recalled where its scope is in effect, which is what makes it a shape.
+    return await Memory(cast(Any, store)).recall(
+        owner_id="o", query="anything", scopes=None if scope is None else (scope,)
+    )
 
 
 def _rendered_record_chars(result: RecallResult) -> int:
@@ -535,3 +565,111 @@ async def test_acceptance_reserve_covers_mixes_of_quoted_and_plain_records_of_ev
         result = await Memory(cast(Any, store)).recall(owner_id="o", query="anything")
 
         assert estimate_tokens(render_auto_recall(result)) <= reserve
+
+
+# ------------------------------------------------------------------------------------ scopes
+
+
+def test_only_a_plain_remember_states_a_scope_and_only_one_that_can_stand() -> None:
+    evaluate_memory_operation(_operation(kind="experience", scope="report-writing"))
+    evaluate_memory_operation(_operation(scope="a" * MEMORY_SCOPE_LIMIT))
+    evaluate_memory_operation(_operation(scope="skill.v2:a_b-c"))
+    evaluate_memory_operation(_operation(scope=None))
+
+    refused = (
+        # A correction keeps the scope of what it replaces, a merge the scope its sources share.
+        _operation(supersedes_id="mem-1", scope="report-writing"),
+        _fuse(scope="report-writing"),
+        _operation(action="forget", kind=None, body="", memory_id="mem-1", scope="report-writing"),
+        _operation(
+            action="undo", kind=None, body="", target_change_id="change-1", scope="report-writing"
+        ),
+        _operation(scope=""),
+        _operation(scope="a" * (MEMORY_SCOPE_LIMIT + 1)),
+        _operation(scope="has space"),
+        _operation(scope="*"),
+        _operation(scope="line\nbreak"),
+    )
+    for operation in refused:
+        with pytest.raises(MemoryWriteRejectedError):
+            evaluate_memory_operation(operation)
+
+
+def test_a_scope_is_storable_when_it_is_a_short_token_of_name_characters() -> None:
+    assert is_storable_scope("report-writing")
+    assert is_storable_scope("v1.2:name_x")
+    assert not is_storable_scope("")
+    assert not is_storable_scope("with space")
+    assert not is_storable_scope("名字")
+    assert not is_storable_scope("trailing\n")
+
+
+def test_a_scope_joins_the_fingerprint_only_when_there_is_one() -> None:
+    from dlightrag_memory.store import operation_fingerprint
+
+    plain = _operation()
+    # Every fingerprint journaled before scopes existed still matches its own replay.
+    assert operation_fingerprint(plain) == operation_fingerprint(_operation(scope=None))
+    assert operation_fingerprint(plain) != operation_fingerprint(_operation(scope="report-writing"))
+
+
+def test_a_scoped_line_names_its_scope_in_the_framing_recall_charged_for_it() -> None:
+    scope = "s" * MEMORY_SCOPE_LIMIT
+    for moment in (_WRITTEN, None):
+        record = replace(_records("experience", "x")[0], updated_at=moment, scope=scope)
+        line = recall_sections(RecallResult(standing=(record,)))[1]
+        assert line.startswith(f"- (experience for {scope}")
+        framing = len(line) + len("\n") - len(record.body)
+        assert framing <= RECALL_LINE_OVERHEAD + len(scope) + RECALL_SCOPE_OVERHEAD
+    # With a time it is exactly what is charged: the scope and the " for " in front of it.
+    record = replace(_records("experience", "x")[0], scope=scope)
+    assert recall_cost((record,)) - recall_cost((replace(record, scope=None),)) == (
+        MEMORY_SCOPE_LIMIT + RECALL_SCOPE_OVERHEAD
+    )
+    assert recall_label(record) == f"(experience for {scope}, 2026-10-17 14:00)"
+
+
+async def test_recall_draws_only_from_records_with_no_scope_or_a_scope_in_effect() -> None:
+    general, scoped = _records("experience", "Holds everywhere.", "Holds in reports.")
+    scoped = replace(scoped, memory_id="scoped-experience", scope="report-writing")
+    fact, scoped_fact = _records("fact", "A general fact.", "A report fact.")
+    scoped_fact = replace(scoped_fact, memory_id="scoped-fact", scope="report-writing")
+    memory = Memory(cast(Any, _FakeStore((fact, scoped_fact), (general, scoped))))
+
+    def ids(result: RecallResult) -> set[str]:
+        return {record.memory_id for record in result.records}
+
+    where_none = await memory.recall(owner_id="o", query="anything")
+    where_loaded = await memory.recall(owner_id="o", query="anything", scopes=("report-writing",))
+    elsewhere = await memory.recall(owner_id="o", query="anything", scopes=("source-research",))
+    looked_up = await memory.lookup(owner_id="o", query="anything")
+
+    assert ids(where_none) == {general.memory_id, fact.memory_id} == ids(elsewhere)
+    # Both sections obey it: the relevant fact and the standing experience.
+    assert ids(where_loaded) == {
+        record.memory_id for record in (general, scoped, fact, scoped_fact)
+    }
+    # A lookup is the agent asking, and it reaches every scope.
+    assert ids(looked_up) == ids(where_loaded)
+    # The count of standing records not shown counts only those in effect.
+    assert where_none.standing_omitted == 0
+
+
+@pytest.mark.parametrize("script", ["记", "x"])
+@pytest.mark.parametrize("body_chars", [1, 100, MEMORY_BODY_LIMIT])
+@pytest.mark.parametrize("scope_chars", [1, MEMORY_SCOPE_LIMIT])
+async def test_acceptance_reserve_covers_blocks_whose_records_carry_a_scope(
+    script: str, body_chars: int, scope_chars: int
+) -> None:
+    """A scope spends budget on its label, which is ASCII and cheaper in tokens than the body.
+
+    The reserve fills the budget with the longest unscoped bodies, so a block whose records
+    each give some of it to a scope can only be thinner; this holds every shape to it.
+    """
+    result = await _recalled(script * body_chars, None, "s" * scope_chars)
+
+    assert result.records
+    assert recall_cost(result.records) <= RECALL_CHAR_BUDGET
+    assert estimate_tokens(render_auto_recall(result)) <= estimate_tokens(
+        reserved_auto_recall_text()
+    )

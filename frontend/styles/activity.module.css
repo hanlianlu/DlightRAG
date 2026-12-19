@@ -156,10 +156,7 @@
      and the result excerpt and truncates its own overflow, so a long subject cannot push either off
      the row. */
   .subject {
-    color: var(--color-text-muted);
     display: inline-block;
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
     margin-inline-start: var(--space-tight);
     max-width: 100%;
     overflow: hidden;
@@ -169,10 +166,7 @@
   }
 
   .excerpt {
-    color: var(--color-text-muted);
     display: block;
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -221,11 +215,6 @@
      same fold inside a say step or a conclusion keeps that spacing above the words it explains. */
   [data-step-kind='thinking'] > .thinking {
     margin-bottom: 0;
-  }
-
-  .told {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
   }
 
   .toldText {

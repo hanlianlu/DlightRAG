@@ -189,7 +189,7 @@ class RunRecord:
     handoff_started_at: datetime.datetime | None = None
     superseded_by_run_id: str | None = None
     agent_workspace_epoch: int | None = None
-    #: The bounded public envelope (query, workspaces, mode, attachment
+    #: The bounded public envelope (query, workspaces, attachment
     #: identities) that survives the terminal transition: prepared_input_json
     #: is cleared at finish, so post-terminal readers project from this.
     accepted_input: Mapping[str, Any] | None = None
@@ -430,12 +430,26 @@ class DeletedRun:
 
 
 @dataclass(frozen=True, slots=True)
+class DeletedSession:
+    """One Agent Session whose row a deletion or retention prune removed.
+
+    The row takes the Session's pointers and snapshots with it; the files its heads held on
+    disk are the caller's to reclaim, and this is what tells it which Sessions went.
+    """
+
+    owner_id: str
+    session_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class RunDeletion:
     """Rows and now-unreferenced blobs removed by deletion or retention."""
 
     runs: int
     artifacts: int
     deleted: tuple[DeletedRun, ...] = ()
+    #: The Agent Sessions no routed Run referenced any longer, so the same deletion removed them.
+    sessions: tuple[DeletedSession, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -543,6 +557,7 @@ __all__ = [
     "RunFetchedResource",
     "RunCreation",
     "DeletedRun",
+    "DeletedSession",
     "RunDeletion",
     "RunExecutionContext",
     "ShutdownOutcome",

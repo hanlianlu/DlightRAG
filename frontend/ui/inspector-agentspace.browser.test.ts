@@ -171,9 +171,9 @@ it('opens one copy in place, separates changed files from the ones it carried, a
   await waitFor(() => panel.textContent?.includes('artifacts/report.html') === true);
   expect(row.getAttribute('aria-expanded')).to.equal('true');
   expect(panel.textContent).to.contain('Changed in this Run');
-  expect(panel.querySelector('[data-change="added"]')).to.not.equal(null);
+  expect(panel.querySelector('[data-change="added"]') !== null).to.equal(true);
   // The carried files wait behind their own disclosure.
-  expect(panel.querySelector('details')).to.not.equal(null);
+  expect(panel.querySelector('details') !== null).to.equal(true);
   expect(panel.textContent).to.contain('1 unchanged file');
 
   buttonWith(panel, 'artifacts/report.html').click();
@@ -209,6 +209,9 @@ it('resets the agentspace after an explicit confirmation', async () => {
 
   buttonWith(panel, 'Reset Agentspace…').click();
   await waitFor(() => panel.textContent?.includes('This deletes every saved copy') === true);
+  // The reset is the Session's: forks share their parent's files, so the confirmation says they go too.
+  expect(panel.textContent).to.include('Conversations forked from it, and the one it was forked from');
+  expect(panel.textContent).to.include('share these files and are cleared with them');
   buttonWith(panel, 'Reset Agentspace').click();
 
   await waitFor(() => requests.some((request) => (

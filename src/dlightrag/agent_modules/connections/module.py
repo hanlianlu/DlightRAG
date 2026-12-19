@@ -18,9 +18,9 @@ from dlightrag.engine.agent.run.bindings import (
     CONNECTION_TOOL_PREFIX,
     ConnectionResourceOperations,
     ConnectionSurface,
-    ResearchConnectionToolResolver,
-    ResearchToolClaim,
+    ConnectionToolResolver,
     RunConnectionBinding,
+    RunToolClaim,
     decode_connection_bindings,
     decode_connection_surface,
     is_connection_tool,
@@ -53,10 +53,11 @@ always be called first.\
 """
 
 
-# External MCP documents are read on demand: the prompt lists which Connections publish
-# resources and how to read them, never their content.
+# External MCP documents are read on demand: the system prompt says how to read them, a line
+# after the conversation lists which Connections publish them, and neither holds their content.
 MCP_RESOURCE_GUIDANCE = """\
-The Connections named below also publish external documents as MCP resources. Call \
+The Connections named in the line "Connections available for MCP resources", in the message \
+after the conversation, also publish external documents as MCP resources. Call \
 `mcp_list_resources` with one of those Connection names to list its documents (pass a returned \
 cursor to continue), and `mcp_read_resource` with a document URI to read it. A document's text \
 is returned only when you read it; a binary document is described rather than returned. When a \
@@ -158,22 +159,19 @@ class ConnectionsModule:
 
     def __init__(
         self,
-        bind_research: Callable[..., Awaitable[BoundConnections]] | None = None,
-        restore_tools: ResearchConnectionToolResolver | None = None,
+        bind_run: Callable[..., Awaitable[BoundConnections]] | None = None,
+        restore_tools: ConnectionToolResolver | None = None,
         resources: ConnectionResourceOperations | None = None,
     ) -> None:
-        self._bind_research = bind_research
+        self._bind_run = bind_run
         self._restore_tools = restore_tools
         self._resources = resources
 
     async def admit(self, door: Door) -> Admission[ConnectionsPin]:
-        """Bind the owner's enabled Connections to the Run, recorded in the acceptance transaction.
-
-        A Run that asked for Fast alone is not given them, and neither is one that cannot research.
-        """
-        if self._bind_research is None or door.requested_mode == "fast" or not door.research:
+        """Bind the owner's enabled Connections to the Run, recorded in the acceptance transaction."""
+        if self._bind_run is None:
             return Admission()
-        bound = await self._bind_research(owner_id=door.owner_id)
+        bound = await self._bind_run(owner_id=door.owner_id)
         surface = tuple(
             ConnectionSurface(
                 connection_id=entry.connection_id,
@@ -192,31 +190,26 @@ class ConnectionsModule:
             connection_surface=surface,
         )
 
-    async def resolve(
-        self, accepted: Accepted, claim: ResearchToolClaim
-    ) -> ConnectionsResolved | None:
+    async def resolve(self, accepted: Accepted, claim: RunToolClaim) -> ConnectionsResolved | None:
         """Restore the Run's pinned Connection tools under the claim of the worker running it.
 
         The claim comes from the Run's session, never from prepared input a caller or model could
         shape. A Run whose bindings cannot be restored here is refused as incompatible, since its
-        accepted plan names tools no process could compose for it. A Run that did not resolve to
-        Research never restores them.
+        accepted plan names tools no process could compose for it.
         """
-        if not accepted.research:
-            return None
         bindings = decode_connection_bindings(accepted.prepared.get("run_connection_bindings", []))
         surface = decode_connection_surface(accepted.prepared.get("connection_surface", []))
         tools: tuple[AgentTool, ...] = ()
         host: RunMcpResourceHost | None = None
         if bindings:
             if self._restore_tools is None:
-                raise IncompatibleActiveRunError("Research Connection resolver unavailable")
+                raise IncompatibleActiveRunError("Connection resolver unavailable")
             if any(binding.owner_id != claim.owner_id for binding in bindings):
-                raise IncompatibleActiveRunError("Research Connection owner mismatch")
+                raise IncompatibleActiveRunError("Connection owner mismatch")
             tools = await self._restore_tools(bindings=bindings, claim=claim)
         if surface:
             if self._resources is None:
-                raise IncompatibleActiveRunError("Research Connection resource port unavailable")
+                raise IncompatibleActiveRunError("Connection resource port unavailable")
             host = RunMcpResourceHost(surface=surface, operations=self._resources, claim=claim)
         return ConnectionsResolved(tools, host, surface) if tools or host is not None else None
 

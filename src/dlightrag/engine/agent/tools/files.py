@@ -6,18 +6,18 @@ from __future__ import annotations
 import asyncio
 import base64
 import codecs
+import functools
 import glob
 import hashlib
 import json
 import os
 import re
-import shlex
 import stat
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -36,7 +36,18 @@ from dlightrag.engine.agent.environment.errors import (
 )
 from dlightrag.engine.agent.environment.execution import ExecutionEnvironment
 from dlightrag.engine.agent.environment.sandbox import ProcessChunk, process_environment
-from dlightrag.engine.agent.environment.text import decode_agentspace_text, encode_agentspace_text
+from dlightrag.engine.agent.environment.text import (
+    decode_agentspace_text,
+    encode_agentspace_text,
+    line_count,
+    split_lines,
+)
+from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER
+from dlightrag.engine.agent.skill_withholding import (
+    SKILLS_DIRECTORY,
+    SkillWithholding,
+    under_skills_directory,
+)
 from dlightrag.engine.agent.tool_content import (
     ToolResourceAttachmentPart,
     ToolTextPart,
@@ -50,6 +61,7 @@ from dlightrag.engine.agent.tools.contracts import (
     CommittedOutput,
     EvidenceSourceFact,
     ResourceAttachmentBytes,
+    ResourceCopy,
     ToolDeclaration,
     ToolEffects,
     ToolResult,
@@ -71,18 +83,21 @@ from dlightrag.engine.agent.tools.output import (
 )
 from dlightrag.engine.ai.media import ImagePayloadBudget, decode_image_base64, detect_image_mime
 
-type SpillWriter = Callable[[str], Awaitable[CommittedOutput]]
+#: Keeps an oversized output and answers its receipt. ``withheld=True``, which only the tools that read
+#: a protected Skill's text pass, marks the spill so the pages read back from it stay withheld.
+type SpillWriter = Callable[..., Awaitable[CommittedOutput]]
 type OutputStageFactory = Callable[[str], OutputStage]
 
 _PATH_MAX_CHARS = 4096
 PATH_MAX_CHARS = _PATH_MAX_CHARS
 """The longest workspace path any tool accepts.
 
-Public because a second tool that names a workspace-relative destination — the Skill loader's
-``write_to`` — must refuse what this module refuses, and two private copies of one bound are two
-bounds the day either of them moves.
+Public because a frontmatter that names a workspace-relative destination (a Skill's ``kit`` and
+its subject's ``record``) must refuse what this module refuses, and two private copies of one
+bound are two bounds the day either of them moves.
 """
 _CURSOR_MAX_CHARS = 8192
+_FIND_MAX_CHARS = 256
 _VIOLATION_PATH_PREVIEW_BYTES = 256
 
 
@@ -96,6 +111,16 @@ class PreparedImageAttachment:
 
 
 type ImagePreparer = Callable[[bytes, str], PreparedImageAttachment | None]
+
+
+def _line_offset(description: str) -> Any:
+    """``offset`` as ``read`` and ``read_resource`` both take it: a 1-based line."""
+    return Field(default=None, ge=1, description=description)
+
+
+def _line_limit(description: str) -> Any:
+    """``limit`` as ``read`` and ``read_resource`` both take it: from one to 100,000 lines."""
+    return Field(default=None, ge=1, le=100_000, description=description)
 
 
 class HttpReadOptions(BaseModel):
@@ -121,17 +146,8 @@ class ReadArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     path: str = Field(max_length=_PATH_MAX_CHARS, description="Workspace-relative path to read.")
-    offset: int | None = Field(
-        default=None,
-        ge=1,
-        description="1-based line offset in a file.",
-    )
-    limit: int | None = Field(
-        default=None,
-        ge=1,
-        le=100_000,
-        description="Maximum lines (file) or entries (directory) to return.",
-    )
+    offset: int | None = _line_offset("1-based line offset in a file.")
+    limit: int | None = _line_limit("Maximum lines (file) or entries (directory) to return.")
     cursor: str | None = Field(
         default=None,
         max_length=_CURSOR_MAX_CHARS,
@@ -153,10 +169,21 @@ class ReadResourceArgs(BaseModel):
     resource_id: str | None = Field(default=None, description="Opaque durable resource id.")
     url: str | None = Field(default=None, description="Anonymous public HTTP(S) URL to read.")
     http: HttpReadOptions | None = None
-    focus: str | None = Field(
+    offset: int | None = _line_offset("1-based line offset in the Resource's extracted text.")
+    limit: int | None = _line_limit(
+        "Maximum lines of the extracted text to return. From an offset without a limit, one page "
+        "of up to "
+        f"{TOOL_RESULT_MAX_LINES} lines or {TOOL_RESULT_MAX_BYTES // 1024} KiB, as read returns."
+    )
+    find: str | None = Field(
         default=None,
         min_length=1,
-        description="Optional relevance focus within the Resource.",
+        max_length=_FIND_MAX_CHARS,
+        description=(
+            "Literal text, in any case, to locate: returns the lines that hold it. A full-width "
+            "form matches its plain one (２０２４ is 2024), and any run of white space matches any "
+            "run, so a no-break space matches a space."
+        ),
     )
     cursor: str | None = Field(
         default=None,
@@ -172,6 +199,26 @@ class ReadResourceArgs(BaseModel):
             raise ValueError("continue a URL read with its returned resource_id")
         if self.url is None and self.http is not None:
             raise ValueError("read_resource http options are available only for url")
+        return self
+
+    @model_validator(mode="after")
+    def _one_place_to_read(self) -> ReadResourceArgs:
+        modes = [
+            name
+            for name, given in (
+                ("offset/limit", self.offset is not None or self.limit is not None),
+                ("find", self.find is not None),
+                ("cursor", self.cursor is not None),
+            )
+            if given
+        ]
+        if len(modes) > 1:
+            raise ValueError(
+                f"{' and '.join(modes)} are mutually exclusive: offset/limit reads from a line, "
+                "find lists the lines that hold a text, cursor continues a read"
+            )
+        if self.find is not None and ("\n" in self.find or "\r" in self.find):
+            raise ValueError("find matches within one line: give text without a line break")
         return self
 
 
@@ -199,8 +246,10 @@ class RenderedReadResourceArgs(ReadResourceArgs):
 class ResourceReadRequest:
     resource_id: str | None
     url: str | None
-    focus: str | None
-    cursor: str | None
+    offset: int | None = None
+    limit: int | None = None
+    find: str | None = None
+    cursor: str | None = None
     user_agent: str | None = None
     accept: str | None = None
     accept_language: str | None = None
@@ -309,22 +358,6 @@ class FindArgs(BaseModel):
     )
 
 
-class LsArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-    path: str = Field(
-        default=".",
-        max_length=_PATH_MAX_CHARS,
-        description="Workspace directory to list.",
-    )
-    limit: int = Field(default=500, ge=1, le=10_000, description="Maximum entries to return.")
-    cursor: str | None = Field(
-        default=None,
-        max_length=_CURSOR_MAX_CHARS,
-        description="Continuation cursor from a prior page.",
-    )
-
-
 class BashArgs(BaseModel):
     command: str = Field(description="Bash command to run.")
     timeout_seconds: float | None = Field(
@@ -382,13 +415,14 @@ def read_declaration() -> ToolDeclaration:
         description=(
             "Read bounded text from one workspace path (use view for image pixels, and "
             "read_resource for a url or resource_id). A file pages by line offset and limit; a "
-            "directory by the opaque cursor its page prints. Follow the printed continuation "
-            "instead of re-reading the whole file."
+            "directory lists its entries, which is the way to list one, paged by the opaque cursor "
+            "its page prints. Follow the printed continuation instead of re-reading the whole "
+            "file."
         ),
         input_model=ReadArgs,
         replay_policy="replayable",
         read_only=True,
-        contract_version=5,
+        contract_version=6,
     )
 
 
@@ -398,11 +432,15 @@ def read_resource_declaration(*, rendered: bool = False) -> ToolDeclaration:
     ``rendered`` offers the Agent Browser's rendering (ADR 0032).
     """
     description = (
-        "Read bounded text of one Resource: a resource_id registered in this run (a search "
-        "hit, an upload, a spilled tool output, a published product) or an anonymous public "
-        "HTTP(S) url, which registers the page as a Resource. Text comes in bounded windows "
-        "with no line offset or limit: continue with the resource_id and cursor the page "
-        "prints, and use focus to ask for the part that matters. Use read for workspace files."
+        "Open a resource_id (search hit, upload, tool output or product) or a public HTTP(S) "
+        "url, which registers the page as a Resource, and read its text in order, one bounded "
+        "window at a time; continue with its resource_id and cursor alone. find='text' lists the "
+        "lines that hold that text (literal, any case, full-width and plain forms alike, any white "
+        "space as one space) with their "
+        "line numbers and cites nothing: read what it found with offset (a line number) and "
+        "limit. For a regex, many "
+        "lookups or a very large text, copy it with materialize(format='markdown') and grep the "
+        "copy; the copy's line numbers are the same. Use read for workspace files."
     )
     if rendered:
         description = f"{description} {_RENDERED_READ_GUIDANCE}"
@@ -412,7 +450,7 @@ def read_resource_declaration(*, rendered: bool = False) -> ToolDeclaration:
         input_model=RenderedReadResourceArgs if rendered else ReadResourceArgs,
         replay_policy="replayable",
         read_only=True,
-        contract_version=1,
+        contract_version=4,
     )
 
 
@@ -421,8 +459,9 @@ def read_tool(
     scheduler: AccessScheduler,
     *,
     spill: SpillWriter | None = None,
+    withholding: SkillWithholding | None = None,
 ) -> AgentTool:
-    """Build ``read`` over the Run's workspace."""
+    """Build ``read`` over the Run's workspace; a file ``withholding`` names is withheld from readers."""
 
     async def execute(args: BaseModel, runtime: ToolRuntime) -> ToolResult:
         args = cast(ReadArgs, args)
@@ -451,7 +490,6 @@ def read_tool(
                     path=canonical_path,
                     cursor=args.cursor,
                     limit=args.limit or 500,
-                    tool="read",
                 )
             if kind == "missing":
                 return ToolResult.text(f"file not found: {_escape_path(args.path)}", is_error=True)
@@ -468,7 +506,7 @@ def read_tool(
                 decoded = decode_agentspace_text(raw)
             except ValueError as exc:
                 return ToolResult.text(str(exc), is_error=True)
-            body, continuation, remaining = _paginate_lines(
+            body, continuation, remaining = paginate_lines(
                 decoded.text,
                 path=canonical_path,
                 offset=args.offset,
@@ -479,18 +517,31 @@ def read_tool(
                     else ""
                 ),
             )
-            body, committed = await preview_or_spill(body, spill=spill, tool="read")
-            total_lines = len(decoded.text.splitlines())
+            withheld = bool(withholding and withholding.path(canonical_path))
+            body, committed = await preview_or_spill(
+                body,
+                spill=(functools.partial(spill, withheld=True) if withheld and spill else spill),
+                tool="read",
+            )
+            total_lines = line_count(decoded.text)
             first_line = max(0, (args.offset or 1) - 1)
+            lines_read = max(0, total_lines - remaining - first_line)
             return ToolResult.text(
                 body,
                 protected_text=continuation,
                 effects=ToolEffects(
                     committed_outputs=((committed,) if committed is not None else ())
                 ),
+                reader_text=MASK_PLACEHOLDER if withheld else None,
                 facts={
                     "path": canonical_path,
-                    "lines_read": max(0, total_lines - remaining - first_line),
+                    "lines_read": lines_read,
+                    # The lines the model holds, 1-based and inclusive, of the file as it stood
+                    # (its digest): a page that was spilled for its size leaves the model a
+                    # preview, so it states none.
+                    "line_start": first_line + 1,
+                    "line_end": first_line + (0 if committed is not None else lines_read),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
                     "total_lines": total_lines,
                     # Either the file continues past this page or the page itself had to be
                     # spilled for its size: both mean the text the model holds is a window.
@@ -521,7 +572,9 @@ def read_resource_tool(
                 ResourceReadRequest(
                     resource_id=args.resource_id,
                     url=args.url,
-                    focus=args.focus,
+                    offset=args.offset,
+                    limit=args.limit,
+                    find=args.find,
                     cursor=args.cursor,
                     user_agent=options.user_agent,
                     accept=options.accept,
@@ -656,6 +709,13 @@ async def replace_agentspace_file(
         return _inventory_facts(environment.root, path)
 
 
+_SKILLS_DIRECTORY_REFUSAL = ToolResult.text(
+    "skills/ is the read-only copy of the Agent Skills, laid down by the runtime and restored "
+    "when a Skill is activated: write your own files elsewhere in the workspace.",
+    is_error=True,
+)
+
+
 def write_declaration() -> ToolDeclaration:
     return ToolDeclaration(
         name="write",
@@ -677,6 +737,8 @@ def write_tool(environment: ExecutionEnvironment, scheduler: AccessScheduler) ->
         except PathRejected as exc:
             return ToolResult.text(str(exc), is_error=True)
         canonical = _agentspace_relative_path(environment.root, path)
+        if under_skills_directory(canonical):
+            return _SKILLS_DIRECTORY_REFUSAL
         await runtime.emit_update(ToolResult.text("", subject=_escape_path(canonical)))
         data = args.content.encode("utf-8")
         inventory = await replace_agentspace_file(environment, scheduler, path, data)
@@ -693,10 +755,16 @@ def write_tool(environment: ExecutionEnvironment, scheduler: AccessScheduler) ->
 class MaterializeArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    resource_id: str = Field(
+    resource_id: str | None = Field(
+        default=None,
         min_length=1,
         max_length=256,
-        description="The resource_id to copy, as read_resource and view take it.",
+        description="A resource_id as read_resource takes it, including an unread search hit.",
+    )
+    url: str | None = Field(default=None, min_length=1, description="Anonymous public HTTP(S) URL.")
+    format: Literal["original", "markdown"] = Field(
+        default="original",
+        description="original: the bytes as acquired. markdown: the extracted text a read sees.",
     )
     path: str = Field(
         min_length=1,
@@ -704,18 +772,25 @@ class MaterializeArgs(BaseModel):
         description="Workspace-relative destination path.",
     )
 
+    @model_validator(mode="after")
+    def _one_source(self) -> MaterializeArgs:
+        if (self.resource_id is None) == (self.url is None):
+            raise ValueError("materialize requires exactly one of resource_id or url")
+        return self
+
 
 def materialize_declaration() -> ToolDeclaration:
     return ToolDeclaration(
         name="materialize",
-        description="Copy the bytes one resource_id of this run holds into a workspace file, byte "
-        "for byte, when a process needs the file itself rather than read_resource's text. It replaces the "
-        "whole file at path; the success line reports the media type and byte size. It never "
-        "fetches or renders: a resource that holds no bytes yet is refused with the call to make "
-        "first.",
+        description="Copy a resource_id (including an unread search hit) or public url to path, "
+        "replacing the file. Use format='original' for bytes or 'markdown' for extracted text "
+        "to grep (a markdown copy has read_resource's line numbers; an original copy does not). "
+        "Fetches as needed. Returns a receipt only; "
+        "the copy is not read evidence, so to cite it, read those lines with "
+        "read_resource(offset=..., limit=...).",
         input_model=MaterializeArgs,
         replay_policy="never",
-        contract_version=1,
+        contract_version=2,
     )
 
 
@@ -742,18 +817,31 @@ def materialize_tool(
         if environment.stat_kind(path) == "directory":
             # The write refuses this too, but only once the bytes are loaded.
             return ToolResult.text("cannot overwrite a directory", is_error=True)
-        destination = _escape_path(_agentspace_relative_path(environment.root, path))
+        canonical = _agentspace_relative_path(environment.root, path)
+        if under_skills_directory(canonical):
+            return _SKILLS_DIRECTORY_REFUSAL
+        destination = _escape_path(canonical)
         await runtime.emit_update(ToolResult.text("", subject=destination))
-        admitted = await admitted_bytes_reader(args.resource_id, runtime)
+        admitted = await admitted_bytes_reader(
+            ResourceCopy(args.resource_id, args.url, args.format), runtime
+        )
         if isinstance(admitted, ToolResult):
             return admitted
         inventory = await replace_agentspace_file(environment, scheduler, path, admitted.content)
         if isinstance(inventory, ToolResult):
-            return inventory
+            return replace(
+                inventory,
+                effects=replace(inventory.effects, attached_resources=admitted.attachments),
+            )
         return ToolResult.text(
             f"materialized {admitted.resource_id} to {destination} "
             f"({admitted.media_type}, {len(admitted.content)} bytes)",
-            effects=ToolEffects(workspace_inventory=inventory),
+            effects=ToolEffects(
+                workspace_inventory=inventory,
+                attached_resources=admitted.attachments,
+                # The copy is in the workspace now: that is how the Run reached the Resource.
+                reached=(admitted.reach,) if admitted.reach is not None else (),
+            ),
         )
 
     return materialize_declaration().bind(execute)
@@ -790,6 +878,8 @@ def edit_tool(
         except PathRejected as exc:
             return ToolResult.text(str(exc), is_error=True)
         canonical = _agentspace_relative_path(environment.root, path)
+        if under_skills_directory(canonical):
+            return _SKILLS_DIRECTORY_REFUSAL
         await runtime.emit_update(ToolResult.text("", subject=_escape_path(canonical)))
         async with scheduler.hold(PathAccess(path=str(path), kind="readwrite")):
             if blocked := agentspace_integrity_refusal(environment):
@@ -832,6 +922,16 @@ def edit_tool(
     return edit_declaration().bind(execute)
 
 
+#: A glob that begins at ``skills/``: whoever wrote it means to search the Skills' copy.
+_SKILLS_GLOB = re.compile(rf"/?{SKILLS_DIRECTORY}(?:/|$)")
+
+_SKILLS_LEFT_OUT = (
+    f"\n[{SKILLS_DIRECTORY}/ was not searched: a search from the workspace root leaves the "
+    f"read-only copy of the activated Skills out. To search it, pass path={SKILLS_DIRECTORY} (or "
+    f"{SKILLS_DIRECTORY}/<name>) or a glob that begins {SKILLS_DIRECTORY}/]"
+)
+
+
 def grep_declaration() -> ToolDeclaration:
     return ToolDeclaration(
         name="grep",
@@ -840,7 +940,7 @@ def grep_declaration() -> ToolDeclaration:
         input_model=GrepArgs,
         replay_policy="replayable",
         read_only=True,
-        contract_version=3,
+        contract_version=5,
     )
 
 
@@ -849,6 +949,7 @@ def grep_tool(
     scheduler: AccessScheduler,
     *,
     output_stage_factory: OutputStageFactory | None = None,
+    withholding: SkillWithholding | None = None,
 ) -> AgentTool:
     async def execute(args: BaseModel, runtime: ToolRuntime) -> ToolResult:
         grep_args = cast(GrepArgs, args)
@@ -886,12 +987,21 @@ def grep_tool(
             argv.extend(["--context", str(grep_args.context)])
         if grep_args.glob:
             argv.extend(["--glob", grep_args.glob])
+        # The copy of the activated Skills is not the workspace's own files: it is megabytes of
+        # text that a search from the root would sort ahead of them and fill the limit with. A
+        # search that names a path under ``skills/``, or a glob that begins there, still searches it.
+        skills_left_out = target == "." and not (
+            grep_args.glob and _SKILLS_GLOB.match(grep_args.glob)
+        )
+        if skills_left_out:
+            argv.extend(["--glob", f"!/{SKILLS_DIRECTORY}"])
         argv.extend(["-e", grep_args.pattern, "--", target])
         output = _streaming_output("grep", output_stage_factory)
         collector = _GrepJsonCollector(
             output=output,
             workspace_root=environment.root,
             limit=grep_args.limit,
+            withholding=withholding,
         )
 
         async def capture(chunk: ProcessChunk) -> None:
@@ -910,8 +1020,13 @@ def grep_tool(
                     on_output=capture,
                 )
             collector.finish()
+            if collector.withheld:
+                output.withhold()
             if completed.returncode == 1 and collector.matches == 0:
                 output.append(ProcessChunk("stdout", b"(no matches)"))
+                if skills_left_out:
+                    # "No matches" would read as "nothing there" of a place that was never searched.
+                    output.append(ProcessChunk("stdout", _SKILLS_LEFT_OUT.encode()))
             if collector.truncated:
                 output.append(
                     ProcessChunk(
@@ -947,6 +1062,7 @@ def grep_tool(
             protected_text=result.protected_text,
             is_error=completed.returncode not in {0, 1} or collector.parse_errors > 0,
             effects=result.effects,
+            reader_text=MASK_PLACEHOLDER if collector.withheld else None,
         )
 
     return grep_declaration().bind(execute)
@@ -955,158 +1071,15 @@ def grep_tool(
 def bash_declaration() -> ToolDeclaration:
     return ToolDeclaration(
         name="bash",
-        description="Run a bash command in the workspace. Output streams live and stays "
-        "bounded; a timed-out or failing command still returns its partial output, as an "
-        "error. Never leave symlinks, FIFOs, sockets, device files, or quota overflow "
+        description="Run a bash command in the workspace. Every call is a new shell that starts "
+        "in the workspace root: a cd or a variable lasts only for that call. Output streams live "
+        "and stays bounded; a timed-out or failing command still returns its partial output, as "
+        "an error. Never leave symlinks, FIFOs, sockets, device files, or quota overflow "
         "behind: the workspace latches until external cleanup.",
         input_model=BashArgs,
         replay_policy="never",
-        contract_version=3,
+        contract_version=4,
     )
-
-
-_BASH_COMMAND_SEPARATORS = frozenset({";", ";;", "&&", "||", "|", "&", "(", ")", "\n"})
-#: Shell words after which the next word starts a command, not an operand.
-_BASH_COMMAND_INTRODUCERS = frozenset(
-    {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "time"}
-)
-#: Wrappers that run the word after their own options as the command (cd stays a builtin).
-_BASH_COMMAND_PREFIXES = frozenset({"command", "builtin"})
-#: Tokens that introduce a redirection; the word after them is not a command or cd target.
-_BASH_REDIRECTIONS = frozenset({"<", ">", ">>", "<<", "<<<", "<>", ">&", "<&", ">|", "&>", "&>>"})
-_BASH_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-
-
-def _bash_tokens(command: str) -> list[str]:
-    """Split a command into shell words and control punctuation, without executing it.
-
-    ``shlex`` in POSIX mode splits quoted words but treats ``;``/``&&`` as ordinary
-    characters unless punctuation is asked for. This lexer keeps quotes and escapes,
-    emits the operators, and turns an unquoted newline into a command separator so
-    ``cd ..`` followed by a newline can never be read as one longer word.
-    """
-    normalized: list[str] = []
-    quote: str | None = None
-    escaped = False
-    for character in command:
-        if escaped:
-            normalized.append(character)
-            escaped = False
-            continue
-        if character == "\\" and quote != "'":
-            normalized.append(character)
-            escaped = True
-            continue
-        if quote is not None:
-            normalized.append(character)
-            if character == quote:
-                quote = None
-            continue
-        if character in {"'", '"'}:
-            quote = character
-            normalized.append(character)
-            continue
-        if character == "\n":
-            normalized.append(" ; ")
-            continue
-        normalized.append(character)
-    lexer = shlex.shlex("".join(normalized), posix=True, punctuation_chars=";&|()<>")
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    try:
-        return list(lexer)
-    except ValueError:
-        # An unterminated quote or escape is a shell syntax error; it cannot run a cd.
-        return []
-
-
-def _bash_workspace_escape_refusal(environment: ExecutionEnvironment, command: str) -> str | None:
-    """Refuse a ``cd``/``pushd`` that would leave the Agent Workspace root.
-
-    This is a behavioural recovery, not a sandbox: it reads the command text only, and
-    interpreters/wrappers outside this small set are deliberately out of scope. A
-    command that stays in the workspace is untouched; a stale absolute path, a ``..``
-    climb or ``cd -`` is refused with the current root named, because the model can then
-    retry with a relative path that exists in this Run's workspace.
-    """
-    tokens = _bash_tokens(command)
-    if not tokens:
-        return None
-    root = Path(environment.root).resolve()
-    expects_command = True
-    index = 0
-    while index < len(tokens):
-        token = tokens[index]
-        if token in _BASH_COMMAND_SEPARATORS:
-            expects_command = True
-            index += 1
-            continue
-        if expects_command and token in _BASH_COMMAND_INTRODUCERS:
-            expects_command = True
-            index += 1
-            continue
-        if expects_command and token in _BASH_REDIRECTIONS:
-            # ``> file`` before a command: the redirection target is not the command.
-            index += 2
-            continue
-        if expects_command and _BASH_ASSIGNMENT.match(token):
-            index += 1
-            continue
-        if expects_command and token in _BASH_COMMAND_PREFIXES:
-            index += 1
-            # ``command -p cd``: its own options are skipped, the next word is the command.
-            while index < len(tokens) and tokens[index].startswith("-"):
-                index += 1
-            continue
-        if expects_command and token in ("cd", "pushd"):
-            cursor = index + 1
-            target: str | None = None
-            after_double_dash = False
-            while cursor < len(tokens) and tokens[cursor] not in _BASH_COMMAND_SEPARATORS:
-                candidate = tokens[cursor]
-                if candidate in _BASH_REDIRECTIONS:
-                    cursor += 2
-                    continue
-                if candidate == "--" and not after_double_dash:
-                    after_double_dash = True
-                    cursor += 1
-                    continue
-                if candidate.startswith("-") and not after_double_dash:
-                    # cd/pushd options (-L, -P, -e, or a lone '-' for OLDPWD).
-                    if candidate == "-":
-                        target = candidate
-                        break
-                    cursor += 1
-                    continue
-                target = candidate
-                break
-            if target == "-":
-                return (
-                    f"bash refused: `{token} -` returns to OLDPWD, which is not necessarily "
-                    f"inside the current Agent Workspace root {root}. Use a relative path "
-                    "inside the workspace and run `pwd` to confirm where you are."
-                )
-            if target not in (None, ""):
-                resolved: Path | None = None
-                if not target.startswith(("~", "$")):
-                    path = Path(target)
-                    resolved = (path if path.is_absolute() else root / path).resolve(strict=False)
-                if resolved is None or not resolved.is_relative_to(root):
-                    return (
-                        f"bash refused: `{token} {target}` leaves the current Agent "
-                        f"Workspace root {root}. Commands run in that root; use a relative "
-                        "path inside the workspace and run `pwd` to confirm where you are."
-                    )
-            expects_command = False
-            index += 1
-            continue
-        if token in ("fi", "done", "esac", "}"):
-            expects_command = False
-            index += 1
-            continue
-        expects_command = False
-        index += 1
-    return None
 
 
 def bash_tool(
@@ -1114,19 +1087,24 @@ def bash_tool(
     scheduler: AccessScheduler,
     *,
     output_stage_factory: OutputStageFactory | None = None,
+    withholding: SkillWithholding | None = None,
 ) -> AgentTool:
     async def execute(args: BaseModel, runtime: ToolRuntime) -> ToolResult:
         args = cast(BashArgs, args)
         if blocked := agentspace_integrity_refusal(environment):
             return blocked
-        if refused := _bash_workspace_escape_refusal(environment, args.command):
-            return ToolResult.text(refused, is_error=True)
         await runtime.emit_update(ToolResult.text("", subject=args.command))
         output = _streaming_output("bash", output_stage_factory)
         last_update = 0.0
+        # The command's text says what it reads, and what it prints says what it found: either
+        # one that names a protected Skill's file withholds the whole result.
+        root = str(environment.root)
+        printed = _PrintedPaths(withholding, root)
+        withheld = bool(withholding and withholding.command(args.command, root=root))
 
         async def capture(chunk: ProcessChunk) -> None:
             nonlocal last_update
+            printed.feed(chunk)
             snapshot = output.append(chunk)
             now = time.monotonic()
             if now - last_update >= 0.1:
@@ -1171,6 +1149,9 @@ def bash_tool(
                     f"{quota_violation}; the workspace is latched until external cleanup"
                 )
             reserve_bytes, reserve_lines = _process_notice_reserve(notices)
+            withheld = withheld or printed.withheld
+            if withheld:
+                output.withhold()
             final = await output.finish(
                 reserve_bytes=reserve_bytes,
                 reserve_lines=reserve_lines,
@@ -1201,9 +1182,32 @@ def bash_tool(
                 committed_outputs=streamed.effects.committed_outputs,
                 workspace_inventory=inventory,
             ),
+            reader_text=MASK_PLACEHOLDER if withheld else None,
         )
 
     return bash_declaration().bind(execute)
+
+
+class _PrintedPaths:
+    """Watches a command's output for the path of a protected Skill's file as it streams.
+
+    A path may straddle two chunks, so the end of the last one is read again with the next.
+    """
+
+    _CARRY_CHARS = 1024
+
+    def __init__(self, withholding: SkillWithholding | None, root: str) -> None:
+        self._withholding = withholding
+        self._root = root
+        self._carry = ""
+        self.withheld = False
+
+    def feed(self, chunk: ProcessChunk) -> None:
+        if self._withholding is None or self.withheld:
+            return
+        text = self._carry + chunk.data.decode("utf-8", errors="replace")
+        self.withheld = self._withholding.output(text, root=self._root)
+        self._carry = text[-self._CARRY_CHARS :]
 
 
 def _sniff_image_media_type(data: bytes) -> str | None:
@@ -1450,49 +1454,6 @@ def find_tool(
     return find_declaration().bind(execute)
 
 
-def ls_declaration() -> ToolDeclaration:
-    return ToolDeclaration(
-        name="ls",
-        description="List one workspace directory: one sorted level, kind/size/name per entry; "
-        "symlinks are listed, never followed. Continue large listings with the opaque cursor.",
-        input_model=LsArgs,
-        replay_policy="replayable",
-        read_only=True,
-        contract_version=2,
-    )
-
-
-def ls_tool(environment: ExecutionEnvironment, scheduler: AccessScheduler) -> AgentTool:
-    async def execute(args: BaseModel, runtime: ToolRuntime) -> ToolResult:
-        ls_args = cast(LsArgs, args)
-        if blocked := agentspace_integrity_refusal(environment):
-            return blocked
-        try:
-            root = environment.root if ls_args.path == "." else environment.resolve(ls_args.path)
-            if environment.stat_kind(root) != "directory":
-                return ToolResult.text(
-                    f"ls path is not a directory: {_escape_path(ls_args.path)}",
-                    is_error=True,
-                )
-            relative = _agentspace_relative_path(environment.root, root)
-            await runtime.emit_update(ToolResult.text("", subject=_escape_path(relative)))
-            async with scheduler.hold(PathAccess(path=str(root), kind="read")):
-                if blocked := agentspace_integrity_refusal(environment):
-                    return blocked
-                entries = environment.list_directory(root)
-        except (PathRejected, OSError) as exc:
-            return ToolResult.text(str(exc), is_error=True)
-        return _directory_page(
-            entries,
-            path=relative,
-            cursor=ls_args.cursor,
-            limit=ls_args.limit,
-            tool="ls",
-        )
-
-    return ls_declaration().bind(execute)
-
-
 class _GrepJsonCollector:
     """Incrementally normalize ripgrep's stable JSON-lines event protocol."""
 
@@ -1505,10 +1466,12 @@ class _GrepJsonCollector:
         workspace_root: Path,
         limit: int,
         max_line_chars: int = 2000,
+        withholding: SkillWithholding | None = None,
     ) -> None:
         self._output = output
         self._workspace_root = workspace_root
         self._limit = limit
+        self._withholding = withholding
         self._max_line_chars = max_line_chars
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
         self._buffer = ""
@@ -1516,6 +1479,8 @@ class _GrepJsonCollector:
         self.matches = 0
         self.parse_errors = 0
         self.truncated = False
+        self.withheld = False
+        """Whether a line this collector rendered is in a protected Skill's file."""
 
     def feed(self, chunk: ProcessChunk) -> None:
         if chunk.stream == "stderr":
@@ -1585,6 +1550,8 @@ class _GrepJsonCollector:
         except KeyError, TypeError, ValueError:
             self.parse_errors += 1
             return
+        if self._withholding is not None and self._withholding.path(path):
+            self.withheld = True
         separator = ":" if event_type == "match" else "-"
         for index, source_line in enumerate(source.splitlines() or [""]):
             clipped = source_line
@@ -1838,7 +1805,7 @@ def _scan_inventory(root: object) -> AgentspaceInventoryFacts:
     return AgentspaceInventoryFacts(upserts=tuple(upserts), replace_all=True)
 
 
-def _paginate_lines(
+def paginate_lines(
     text: str,
     *,
     path: str,
@@ -1846,8 +1813,11 @@ def _paginate_lines(
     limit: int | None,
     notice: str = "",
 ) -> tuple[str, str, int]:
-    """Return one page whose complete continuation participates in its bounds."""
-    lines = text.splitlines()
+    """Return one page whose complete continuation participates in its bounds.
+
+    Lines are the ones ``grep`` and ``read_resource`` count: a form feed or U+2028 does not end one.
+    """
+    lines = [line.removesuffix("\n") for line in split_lines(text)]
     start = (offset or 1) - 1
     if offset is not None and start >= len(lines):
         return (
@@ -1899,7 +1869,6 @@ __all__ = [
     "GrepArgs",
     "HttpReadOptions",
     "ImagePreparer",
-    "LsArgs",
     "MaterializeArgs",
     "PreparedImageAttachment",
     "ReadArgs",
@@ -1916,8 +1885,8 @@ __all__ = [
     "find_tool",
     "grep_tool",
     "head_excerpt",
-    "ls_tool",
     "materialize_tool",
+    "paginate_lines",
     "preview_or_spill",
     "read_resource_tool",
     "read_tool",

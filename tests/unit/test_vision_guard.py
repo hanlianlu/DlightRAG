@@ -37,7 +37,7 @@ class TestAnswerImageCapabilityGuard:
                 capability=_capability("unsupported"),
             )
         assert exc.value.error_kind == CURRENT_IMAGES_UNSUPPORTED
-        assert "[IMAGES_NOT_SUPPORTED_BY_MODEL]" in str(exc.value)
+        assert "[images_not_supported_by_model]" in str(exc.value)
 
     def test_passes_when_images_are_supported(self) -> None:
         check_answer_image_capability(

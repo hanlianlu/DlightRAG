@@ -310,8 +310,8 @@ it('keeps the quality disclosure in the section head, over a bounded scroll regi
 
   // Section chrome: the control is the head's trailing element, on the head's own line, not a stray
   // link under the calm sentence.
-  expect(toggle.parentElement, 'the toggle sits in the section head').to.equal(head);
-  expect(head.querySelector('#run-overview-quality')).to.not.equal(null);
+  expect(toggle.parentElement === head, 'the toggle sits in the section head').to.equal(true);
+  expect(head.querySelector('#run-overview-quality') !== null).to.equal(true);
   const headBox = head.getBoundingClientRect();
   const toggleBox = toggle.getBoundingClientRect();
   expect(toggleBox.top).to.be.at.least(headBox.top - 0.5);
@@ -357,7 +357,7 @@ it('keeps the quality disclosure in the section head, over a bounded scroll regi
   expect(open).to.be.greaterThan(collapsed);
 
   details.focus();
-  expect(document.activeElement, 'the region is focusable').to.equal(details);
+  expect(document.activeElement === details, 'the region is focusable').to.equal(true);
   details.scrollTop = 120;
   expect(details.scrollTop, 'the reader can scroll it from the keyboard').to.be.greaterThan(0);
   expect(await seriousViolations(element)).to.deep.equal([]);

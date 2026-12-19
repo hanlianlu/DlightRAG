@@ -7,20 +7,17 @@ import asyncio
 import datetime
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol, cast
+from typing import Any, Protocol
 
 from dlightrag.engine.ai.bindings import (
     MODEL_CONNECTION_REVOKED,
     Bindings,
     BindingsSource,
     ConnectionRevokedError,
-    ModelsChangedError,
-    pinned_bindings,
 )
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
 from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
 from dlightrag.engine.ai.reasoning import REASONING_LEVELS, ReasoningLevels, ReasoningProfile
-from dlightrag.engine.ai.settings import ChatModelSelector
 from dlightrag.engine.ai.telemetry import Observation, Telemetry
 from dlightrag.engine.dependencies import (
     DependencyComponent,
@@ -124,11 +121,10 @@ class RetrievalRunInput:
     query_images: tuple[Mapping[str, Any], ...]
     pinned_models: tuple[PinnedRetrievalModel, ...]
     context_policy_revision: str
+    #: The Model Bindings revision this Run was accepted with (ADR 0127), a name and never a key.
+    #: Every Run carries one: acceptance is refused where the deployment has none to pin.
+    model_bindings_revision: str
     idempotency_fingerprint: str
-    #: The Model Bindings revision this Run was accepted with (ADR 0127), a name and never a key;
-    #: ``None`` where the deployment had published none, and in a Run accepted before the pin
-    #: existed.
-    model_bindings_revision: str | None = None
 
     def as_request(self) -> dict[str, Any]:
         return {
@@ -177,7 +173,14 @@ class RetrievalRunInput:
             pins = tuple(PinnedRetrievalModel.from_json(item) for item in raw_pins)
             fingerprint = str(prepared.get("idempotency_fingerprint") or "")
             revision = str(prepared.get("context_policy_revision") or "")
-            if not pins or not fingerprint or not revision:
+            bindings_revision = prepared.get("model_bindings_revision")
+            if (
+                not pins
+                or not fingerprint
+                or not revision
+                or not isinstance(bindings_revision, str)
+                or not bindings_revision
+            ):
                 raise ValueError("required recovery facts are missing")
         except (KeyError, TypeError, ValueError) as exc:
             raise RunExecutionError(
@@ -199,12 +202,8 @@ class RetrievalRunInput:
             query_images=tuple(dict(image) for image in raw_images),
             pinned_models=pins,
             context_policy_revision=revision,
+            model_bindings_revision=bindings_revision,
             idempotency_fingerprint=fingerprint,
-            model_bindings_revision=(
-                str(prepared["model_bindings_revision"])
-                if prepared.get("model_bindings_revision")
-                else None
-            ),
         )
 
     def model_profile(self, role: str) -> ModelProfile | None:
@@ -328,21 +327,7 @@ class RetrievalExecutor:
         self._operation.warm(run_input.workspaces)
         try:
             async with asyncio.timeout(self._timeout_seconds):
-                try:
-                    bindings = await pinned_bindings(
-                        self._bindings,
-                        run_input.model_bindings_revision,
-                        accepted_with=(
-                            (cast(ChatModelSelector, model.role), model.fingerprint)
-                            for model in run_input.pinned_models
-                        ),
-                    )
-                except ModelsChangedError as exc:
-                    raise RunExecutionError(
-                        "retrieval_input_incompatible",
-                        "The models this Retrieval was accepted with are not the ones configured "
-                        "now. Start a new Retrieval.",
-                    ) from exc
+                bindings = await self._bindings.at(run_input.model_bindings_revision)
                 await session.enter_phase("planning")
                 images = tuple(dict(image) for image in run_input.query_images)
                 descriptions = (

@@ -7,12 +7,12 @@ from typing import Any, cast
 import pytest
 
 from dlightrag.agent_modules.resources.tools import make_resource_reader, make_resource_viewer
-from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.application.answer.context import ContextAssembler
 from dlightrag.engine.agent.run.attachment_replay import (
     admit_durable_attachment_messages,
     hydrate_attachment_messages,
 )
-from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, ResearchRuntimeEffects
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, RunRuntimeEffects
 from dlightrag.engine.agent.run.execution.restore import restore_registry_fetches
 from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
 from dlightrag.engine.agent.run.resources.models import ResourceInput
@@ -33,10 +33,10 @@ from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.runtime.records import RunFetchedResource
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
 from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
-from tests.support.modules import PORTLESS_MODULES, RESEARCH_ACCEPTED, corpus_hosts
+from tests.support.modules import ACCEPTED, PORTLESS_MODULES, corpus_hosts
 from tests.support.resources import call, docx_images, pdf_bytes, tools
 from tests.unit.conftest import answer_image_policy, answer_model_profile
-from tests.unit.test_research_runtime_migration import _Session
+from tests.unit.test_agent_runtime_effects import _Session
 
 
 class _SettledBlobs:
@@ -111,7 +111,7 @@ async def test_host_settlement_restores_conversion_and_derivative_without_repars
 
         orchestrator = RunOrchestrator(
             modules=PORTLESS_MODULES,
-            accepted=RESEARCH_ACCEPTED,
+            accepted=ACCEPTED,
             hosts=corpus_hosts(retrieve),
             context_factory=ContextAssembler,
             model_func=model,
@@ -131,7 +131,7 @@ async def test_host_settlement_restores_conversion_and_derivative_without_repars
         )
         runtime = AgentSessionRuntime(
             repository=repository,
-            effects=ResearchRuntimeEffects(
+            effects=RunRuntimeEffects(
                 telemetry=NOOP_TELEMETRY,
                 orchestrator=orchestrator,
                 prepared=prepared,

@@ -11,8 +11,8 @@ from typing import Any
 
 from dlightrag.engine.agent.run.bindings import (
     ConnectionSurface,
-    ResearchToolClaim,
     RunConnectionBinding,
+    RunToolClaim,
 )
 from dlightrag.engine.agent.run.contract import (
     Accepted,
@@ -31,6 +31,7 @@ from dlightrag.engine.agent.run.contract import (
     Shape,
 )
 from dlightrag.engine.agent.run.errors import InvalidToolConfigurationError
+from dlightrag.engine.agent.run.source_access import recording_source_access
 from dlightrag.engine.agent.run.wrappers import apply_traits
 from dlightrag.engine.agent.tools.contracts import AgentTool, ToolDeclaration
 from dlightrag.engine.agent.tools.registry import DuplicateToolError, ToolRegistry
@@ -98,16 +99,7 @@ def compose(
     shape = Shape(
         held=frozenset(pins), child=child, child_sentence=child_guidance_sentence(modules)
     )
-    declared: list[DeclaredTool] = []
-    sections: list[PromptSection] = []
-    references: list[ReferenceSection] = []
-    for module in modules:
-        if module.key not in pins:
-            continue
-        part = module.declare(pins[module.key], shape)
-        declared.extend(part.tools)
-        sections.extend(part.sections)
-        references.extend(part.references)
+    declared, sections, references = _declare(modules, pins, shape)
     try:
         registry = ToolRegistry(tool.declaration for tool in declared)
     except DuplicateToolError as exc:
@@ -121,12 +113,34 @@ def compose(
             names = tuple(dict.fromkeys((*names, _ASK_PARENT)))
     by_name = {tool.declaration.name: tool for tool in declared}
     chosen = registry.resolve(names, exclude=child_forbidden_tools(modules) if child else ())
+    if len(chosen) != len(declared):
+        # The tools a Session holds describe each other as it holds them, so once a caller or the
+        # Child rules narrowed them they are declared again; the names chosen above are the same.
+        shape = replace(shape, tools=frozenset(tool.name for tool in chosen))
+        declared, sections, references = _declare(modules, pins, shape)
+        by_name = {tool.declaration.name: tool for tool in declared}
     return Composition(
         tools=tuple(by_name[tool.name] for tool in chosen),
         sections=tuple(sections),
         shape=shape,
         references=tuple(references),
     )
+
+
+def _declare(
+    modules: Registry, pins: Pins, shape: Shape
+) -> tuple[list[DeclaredTool], list[PromptSection], list[ReferenceSection]]:
+    declared: list[DeclaredTool] = []
+    sections: list[PromptSection] = []
+    references: list[ReferenceSection] = []
+    for module in modules:
+        if module.key not in pins:
+            continue
+        part = module.declare(pins[module.key], shape)
+        declared.extend(part.tools)
+        sections.extend(part.sections)
+        references.extend(part.references)
+    return declared, sections, references
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,7 +204,7 @@ async def readmit(modules: Registry, door: Door, admitted: Admitted) -> Admitted
 
 
 async def resolve_all(
-    modules: Registry, accepted: Accepted, claim: ResearchToolClaim
+    modules: Registry, accepted: Accepted, claim: RunToolClaim
 ) -> dict[str, object]:
     """What the Modules that read the world before a Run composes made of it, each under its key.
 
@@ -223,7 +237,9 @@ def bind(
 
     Modules bind in registry order, so what an earlier one gives a later one (the preparations a
     Skill's subject names) is there when it binds. Binding acquires nothing, so a bind that
-    raises leaves nothing behind.
+    raises leaves nothing behind. Every tool is then noted for what it did to a source, which is
+    the substrate's and not a Module's: it is what keeps a Skill's record of the Session's reading
+    current (ADR 0107).
     """
     shape = composition.shape
     wanted = {tool.declaration.name for tool in composition.tools}
@@ -244,7 +260,16 @@ def bind(
     if missing := wanted - built.keys():
         raise ValueError(f"declared and not bound: {', '.join(sorted(missing))}")
     return [
-        apply_traits(built[tool.declaration.name], tool.traits, run) for tool in composition.tools
+        recording_source_access(
+            apply_traits(built[tool.declaration.name], tool.traits, run),
+            evidence=run.evidence,
+            ledger=run.delivery_ledger,
+            environment=run.environment,
+            scheduler=run.access,
+            # The Run's own Session keeps the file; a Child's reading reaches it through its outcome.
+            keeps_file=not run.child_session_id,
+        )
+        for tool in composition.tools
     ]
 
 

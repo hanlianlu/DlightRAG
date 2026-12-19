@@ -364,6 +364,5 @@ def test_evidence_image_helper_derives_cited_visuals() -> None:
             "url": "/images/default/fig-1?size=full",
             "thumbnail_url": "/images/default/fig-1?size=thumb",
             "label": "report.pdf",
-            "answer_image_sent": True,
         }
     ]

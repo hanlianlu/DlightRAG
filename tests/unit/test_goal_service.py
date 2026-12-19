@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The goal service is authority and compare-and-set over a narrow store (ADR 0060, 0077)."""
+"""The goal service is authority and compare-and-set over a narrow store (ADR 0077)."""
 
 from __future__ import annotations
 

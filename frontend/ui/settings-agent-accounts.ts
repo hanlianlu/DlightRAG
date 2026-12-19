@@ -219,7 +219,7 @@ class DlSettingsAgentAccounts extends LightElement {
               ? html`<span aria-hidden="true">—</span><span class="dl-sr-only">${
                 msg('Not recorded', {id: 'agentAccounts.noIdentity'})}</span>`
               : html`<span class=${styles.primary} title=${primary}>${primary}</span>`}
-            ${secondary === null ? nothing : html`<span class=${styles.secondary} title=${secondary}>${secondary}</span>`}
+            ${secondary === null ? nothing : html`<span class="dl-note ${styles.secondary}" title=${secondary}>${secondary}</span>`}
           </span>
         </td>
         <td class="${styles.cell} ${styles.date}">${shortDate(account.createdAt, now, locale)}</td>
@@ -266,8 +266,8 @@ class DlSettingsAgentAccounts extends LightElement {
               <span class=${styles.tile} aria-hidden="true">${account.site.charAt(0).toLocaleUpperCase()}</span>
               <span class=${styles.itemText}>
                 <span class=${styles.siteName} title=${account.site}>${account.site}</span>
-                ${primary === null ? nothing : html`<span class=${styles.secondary} title=${primary}>${primary}</span>`}
-                <span class=${styles.meta}>${when === null
+                ${primary === null ? nothing : html`<span class="dl-note ${styles.secondary}" title=${primary}>${primary}</span>`}
+                <span class="dl-note">${when === null
                   ? msg(str`Registered ${shortDate(account.createdAt, now, locale)}, not signed in since`, {
                     id: 'agentAccounts.registeredNever',
                   })
@@ -285,8 +285,8 @@ class DlSettingsAgentAccounts extends LightElement {
         <span class=${shared.emptyIcon}>${icon('agent-accounts', {size: 'md'})}</span>
         <h4 id="agent-accounts-empty-title" class=${shared.emptyTitle} tabindex="-1">${
           msg('No accounts yet', {id: 'agentAccounts.emptyTitle'})}</h4>
-        <span class=${shared.emptyBody}>${msg(
-          'When Research meets a website that needs a free account, the agent signs up under its own identity and the account appears here.',
+        <span class="dl-note ${shared.emptyBody}">${msg(
+          'When the agent meets a website that needs a free account, it signs up under its own identity and the account appears here.',
           {id: 'agentAccounts.emptyBody'},
         )}</span>
       </div>`;

@@ -32,7 +32,6 @@ function stored(status: ConversationTurn['status']): ConversationTurn {
     usage: {},
     errorKind: null,
     errorMessage: null,
-    childCount: 0,
     answerSequence: null,
     feedback: null,
     createdAt: '2026-01-01T00:00:00Z',
@@ -222,7 +221,7 @@ test('RunController preserves token-reset-token and progress/tool boundaries', a
       'id: 1\nevent: token\ndata: "before"\n\n',
       'id: 2\nevent: reset\ndata: {}\n\n',
       'id: 3\nevent: token\ndata: "after"\n\n',
-      'id: 4\nevent: progress\ndata: {"phase":"planning"}\n\n',
+      'id: 4\nevent: progress\ndata: {"phase":"preparing"}\n\n',
       'id: 5\nevent: token\ndata: " tail"\n\n',
       'id: 6\nevent: tool_start\ndata: {"tool_name":"spawn_agent"}\n\n',
       'id: 7\nevent: done\ndata: {"status":"cancelled","presentation":null}\n\n',
@@ -237,7 +236,7 @@ test('RunController preserves token-reset-token and progress/tool boundaries', a
     {kind: 'token', text: 'before'},
     {kind: 'reset'},
     {kind: 'token', text: 'after'},
-    {kind: 'progress', payload: {phase: 'planning'}},
+    {kind: 'progress', payload: {phase: 'preparing'}},
     {kind: 'token', text: ' tail'},
     {kind: 'tool', eventType: 'tool_start', payload: {tool_name: 'spawn_agent'}},
     {kind: 'done', payload: {status: 'cancelled', presentation: null}},
@@ -550,7 +549,7 @@ test('only a page fact states something: streamed words and reasoning do not', (
   assert.equal(
     statesSomething([
       {kind: 'reasoning', text: 'thought'},
-      {kind: 'progress', payload: {phase: 'planning'}},
+      {kind: 'progress', payload: {phase: 'preparing'}},
     ]),
     true,
   );

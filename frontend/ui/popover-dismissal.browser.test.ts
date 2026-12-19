@@ -54,7 +54,7 @@ const SUBJECTS: Record<string, (container: HTMLElement) => Promise<Subject>> = {
         trigger.click();
         await root.updateComplete;
         await nextTask();
-        expect(document.activeElement).to.equal(field());
+        expect(document.activeElement === field()).to.equal(true);
       },
       field,
     };
@@ -74,7 +74,7 @@ const SUBJECTS: Record<string, (container: HTMLElement) => Promise<Subject>> = {
       async open() {
         trigger.click();
         await nextTask();
-        expect(document.activeElement).to.equal(field());
+        expect(document.activeElement === field()).to.equal(true);
       },
       field,
     };
@@ -105,7 +105,7 @@ for (const [name, mount] of Object.entries(SUBJECTS)) {
       await subject.open();
       outside.click();
       expect(subject.isOpen()).to.equal(false);
-      expect(document.activeElement, 'focus is not taken back for a click').not.to.equal(subject.trigger);
+      expect(document.activeElement !== subject.trigger, 'focus is not taken back for a click').to.equal(true);
     });
 
     it('stays open for a click inside it', async () => {
@@ -119,7 +119,7 @@ for (const [name, mount] of Object.entries(SUBJECTS)) {
       await subject.open();
       outside.focus();
       expect(subject.isOpen()).to.equal(false);
-      expect(document.activeElement).to.equal(outside);
+      expect(document.activeElement === outside).to.equal(true);
     });
 
     it('stays open while focus moves within it, trigger included', async () => {

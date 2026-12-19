@@ -405,6 +405,53 @@ async def test_writer_migrations_satisfy_every_declared_schema_requirement(datab
         await reader_pool.close()
 
 
+async def test_the_columns_a_baseline_states_are_the_ones_the_catalog_reports(
+    database: str,
+) -> None:
+    """The unit tests' catalog double answers the earlier-revision guard from the baselines' own
+    ``CREATE TABLE`` statements (``tests/support/ddl_columns.py``). Held here to PostgreSQL: for
+    every table that declares its columns, the columns an insert must fill are the same set in the
+    DDL and in the catalog, and the table holds the columns it declares and no more, so the
+    guard finds nothing on a baseline created fresh."""
+    from dlightrag.adapters.postgres.core._migrations import (
+        _TABLE_OID,
+        _TABLE_REQUIRED_UNDECLARED_COLUMNS,
+        _names,
+    )
+    from tests.support.ddl_columns import required_columns, tables_of
+
+    declared = tables_of(
+        statement
+        for scope in _SCOPES
+        for migration in scope.migrations
+        for statement in migration.statements
+    )
+    config = _config(database, service_role="writer")
+    pool = await _pool(config, domain_pool_server_settings(config))
+    try:
+        async with pool.acquire() as conn:
+            await _migrate_every_scope(conn)
+            judged = 0
+            for scope in _SCOPES:
+                for table in scope.tables:
+                    if not table.columns:
+                        continue
+                    judged += 1
+                    oid = await conn.fetchval(_TABLE_OID, table.name)
+                    # Every column the table requires of an insert, by the catalog's own rule.
+                    real = set(await _names(conn, _TABLE_REQUIRED_UNDECLARED_COLUMNS, oid, []))
+                    assert real == required_columns(declared[table.name]), table.name
+                    # The declaration is the table's own columns, so none is undeclared and required.
+                    assert set(declared[table.name]) == set(table.columns), table.name
+                    undeclared = await _names(
+                        conn, _TABLE_REQUIRED_UNDECLARED_COLUMNS, oid, list(table.columns)
+                    )
+                    assert not undeclared, table.name
+            assert judged >= 40
+    finally:
+        await pool.close()
+
+
 @pytest.mark.parametrize(("scope_name", "damage", "expected"), _DAMAGE_CASES)
 async def test_reader_rejects_a_recorded_ledger_missing_a_required_object(
     database: str, scope_name: str, damage: str, expected: list[str]
@@ -468,5 +515,46 @@ async def test_reader_rejects_an_undeclared_migration_version(database: str) -> 
                     migrations=RUN_MIGRATIONS,
                     tables=RUN_SCHEMA_TABLES,
                 )
+    finally:
+        await pool.close()
+
+
+async def test_a_database_an_earlier_revision_created_is_refused_until_it_is_altered(
+    database: str,
+) -> None:
+    """A recorded version never re-runs, so a column a later baseline dropped stays in the
+    database an earlier revision created. One that no insert of this revision fills (NOT NULL,
+    no default) would fail every acceptance long after start: the writer and the readers refuse
+    it instead, naming the column, and a column that does not stand in an insert's way is left
+    alone. Altered as docs/postgresql.md says, the database is accepted again."""
+    config = _config(database, service_role="writer")
+    pool = await _pool(config, domain_pool_server_settings(config))
+    try:
+        async with pool.acquire() as conn:
+            await _migrate_every_scope(conn)
+            await conn.execute(
+                "ALTER TABLE dlightrag_schedules ADD COLUMN requested_mode TEXT NOT NULL"
+            )
+            # A nullable column and a defaulted one: neither makes an insert fail.
+            await conn.execute(
+                "ALTER TABLE dlightrag_answer_run_routing "
+                "ADD COLUMN resolved_mode TEXT, "
+                "ADD COLUMN valid_modes TEXT[] NOT NULL DEFAULT '{}'"
+            )
+
+            with pytest.raises(
+                RuntimeError, match=r"dlightrag_schedules\.requested_mode"
+            ) as writer:
+                await PGRunStore(pool=pool).initialize()
+            assert "docs/postgresql.md" in str(writer.value)
+            assert "valid_modes" not in str(writer.value) and "resolved_mode" not in str(
+                writer.value
+            )
+            with pytest.raises(RuntimeError, match=r"dlightrag_schedules\.requested_mode"):
+                await PGRunStore(pool=pool).initialize(validate_only=True)
+
+            await conn.execute("ALTER TABLE dlightrag_schedules DROP COLUMN requested_mode")
+            await PGRunStore(pool=pool).initialize()
+            await PGRunStore(pool=pool).initialize(validate_only=True)
     finally:
         await pool.close()

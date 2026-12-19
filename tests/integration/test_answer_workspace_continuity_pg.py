@@ -18,6 +18,7 @@ import asyncpg
 import pytest
 
 from dlightrag.adapters.postgres.answer.agentspace import PGAgentspaceStore
+from dlightrag.adapters.postgres.runtime.run_store import _WORKSPACE_SNAPSHOT_HISTORY
 from dlightrag.engine.agent.run.agentspace import (
     AgentspaceSeed,
     session_heads_root,
@@ -155,7 +156,7 @@ class _Runs:
             run_id=run_id,
             worker_id=_WORKER,
             fencing_epoch=self.claim_epoch,
-            error_kind="ANSWER_STREAM_FAILED",
+            error_kind="answer_stream_failed",
             error_message="phase failed",
         )
 
@@ -284,3 +285,53 @@ async def test_a_case_builds_across_four_bounded_runs_and_carries_its_files(
         "case.draft.json",
         "scripts/model.py",
     ]
+
+
+async def test_a_session_keeps_its_newest_snapshots_and_the_one_each_lane_head_names(
+    runs: FingerprintingRunStore, pool: Any
+) -> None:
+    session = uuid.UUID(_SESSION_ID)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO dlightrag_agent_sessions"
+            " (owner_id, session_id, lease_run_id, fencing_epoch) VALUES ($1, $2, $3, 1)",
+            _OWNER,
+            session,
+            uuid.uuid7(),
+        )
+
+    async def settle(run_id: str, *, lane: str, after: str | None) -> None:
+        async with pool.acquire() as conn:
+            await runs._commit_agentspace_head(
+                conn,
+                _OWNER,
+                AgentspaceHeadCommit(
+                    session_id=_SESSION_ID,
+                    head_run_id=run_id,
+                    manifest_digest="0" * 64,
+                    expected_head_run_id=after,
+                    parent_run_id=after,
+                    lane_id=lane,
+                    manifest=(),
+                ),
+            )
+
+    main = [str(uuid.uuid7()) for _ in range(_WORKSPACE_SNAPSHOT_HISTORY + 8)]
+    fork = str(uuid.uuid7())
+    await settle(main[0], lane="main", after=None)
+    await settle(fork, lane="fork", after=None)
+    for previous, run_id in zip(main, main[1:], strict=False):
+        await settle(run_id, lane="main", after=previous)
+
+    async with pool.acquire() as conn:
+        kept = {
+            str(row["run_id"])
+            for row in await conn.fetch(
+                "SELECT run_id FROM dlightrag_session_workspace_snapshots"
+                " WHERE owner_id = $1 AND session_id = $2",
+                _OWNER,
+                session,
+            )
+        }
+    # The newest snapshots up to the bound, and the fork lane's head, which is older than all of them.
+    assert kept == {*main[-_WORKSPACE_SNAPSHOT_HISTORY:], fork}

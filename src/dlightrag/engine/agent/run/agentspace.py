@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import gzip
 import hashlib
 import io
+import itertools
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -19,7 +22,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, NoReturn
 from uuid import uuid4
 
@@ -34,13 +37,22 @@ from dlightrag.engine.agent.environment.execution import (
     ExecutionMode,
 )
 from dlightrag.engine.agent.environment.sandbox import EgressProfile, SandboxBinding
+from dlightrag.engine.agent.path_component import is_path_component
+from dlightrag.engine.agent.run.check_state import (
+    CHECKS_DIRECTORY,
+    CheckOverlay,
+    CheckStateError,
+    discard_overlay,
+)
 from dlightrag.engine.agent.run.continuation_handles import (
     SESSION_NOTE_DIRECTORY,
     is_session_note,
 )
 from dlightrag.engine.agent.run.execution_settings import default_local_agentspace_root
+from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER
+from dlightrag.engine.agent.skill_withholding import SKILLS_DIRECTORY
 from dlightrag.engine.agent.tools.contracts import CommittedOutput, ToolResult
-from dlightrag.engine.agent.tools.output import OutputStage
+from dlightrag.engine.agent.tools.output import WITHHELD_SPILL_MARK, OutputStage
 from dlightrag.engine.dependencies import TransientDependencyError
 from dlightrag.engine.runtime.agentspace import (
     SESSION_NOTES_MATERIALIZE_FAILED,
@@ -54,9 +66,18 @@ from dlightrag.engine.runtime.agentspace import (
     note_digest,
 )
 from dlightrag.engine.runtime.coordinator import LeaseLostError
-from dlightrag.engine.runtime.records import DeletedRun, parse_run_id
+from dlightrag.engine.runtime.records import RunDeletion, parse_run_id
 from dlightrag.engine.runtime.settlements import InventoryPathRecord
-from dlightrag.engine.runtime.store import RunExistenceReader
+from dlightrag.engine.runtime.store import (
+    AgentSessionExistenceReader,
+    OrphanSweepReader,
+    RunSweepReader,
+)
+from dlightrag.engine.runtime.sweep_gate import (
+    TreeAudit,
+    database_matches_volume,
+    volume_mismatch,
+)
 
 
 class AgentspaceUnavailable(TransientDependencyError):
@@ -82,6 +103,8 @@ _SPILL_RECOVERY_PAGE_SIZE = 128
 _ORPHAN_SWEEP_PAGE_SIZE = 128
 _EPOCH_COPY_TEMP_NAME = re.compile(r"\.tmp-([1-9][0-9]*)-[0-9a-f]{32}")
 _SHARD_NAME = re.compile(r"^[0-9a-f]{2}$")
+_CANONICAL_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_OWNER_TAG_NAME = re.compile(r"^[0-9a-f]{16}$")
 
 #: The plane of a Run's workspace its processes are given as ``HOME`` and ``TMPDIR``,
 #: where they leave what they generate on the way — a script, a chart preview, a
@@ -111,6 +134,10 @@ class RunAgentspace:
     notes_degraded: str | None = None
     #: The Session head this fresh epoch was seeded from, when it was.
     seeded_head_run_id: str | None = None
+    #: The digest of the carried files this epoch was seeded with (the head's, and the check state
+    #: over it): what the Run's own changes are measured against, so a Run that undoes what a check
+    #: left commits the head it comes to rather than being taken for one that changed nothing.
+    seeded_manifest_digest: str | None = None
 
 
 #: Where a Session's committed workspace trees live, beside its Run trees: the head
@@ -118,9 +145,10 @@ class RunAgentspace:
 _SESSION_HEADS_DIRECTORY = "_session-heads"
 _HEAD_TREE_DIRECTORY = "workspace"
 
-#: What a head never carries. Scratch is not state, and notes are the memory plane's
-#: (ADR 0022): they are materialized from it, not copied through the workspace.
-_HEAD_EXCLUDED_TOP_LEVEL = frozenset({"tmp", "notes"})
+#: What a head never carries. Scratch is not state, notes are the memory plane's (ADR 0022), and
+#: ``skills/`` is a copy of the Skills the runtime lays down again in each Run: in no snapshot, no
+#: goal archive and no listing of what the Session holds.
+HEAD_EXCLUDED_TOP_LEVEL = frozenset({"tmp", "notes", SKILLS_DIRECTORY})
 
 #: Content-addressed snapshot bytes beside the heads. Every head tree links the bytes it
 #: carries, so an unchanged file is stored once across a Session's retained snapshots and the
@@ -136,11 +164,14 @@ class AgentspaceSeed:
     head_run_id: str
     manifest_digest: str
     workspace: Path
+    #: What checks changed over this head since a Run last committed it: laid over the copy, so the
+    #: Run starts from the files a check left (ADR 0103).
+    overlay: CheckOverlay | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class AgentspaceHeadTarget:
-    """Where a research attempt stages its head if it settles succeeded, and on what."""
+    """Where an attempt stages its head if it settles succeeded, and on what."""
 
     heads_root: Path
     session_id: str
@@ -173,7 +204,10 @@ def session_heads_root(workspace_root: Path, owner_id: str, session_id: str) -> 
     A Session id is globally unique, but head cleanup is owner-scoped (a reader
     deletes conversations, not the whole volume), so the owner must be a path
     component the cleanup can address without walking everyone else's sessions.
+    The Session id is the last component, so it must be one name.
     """
+    if not is_path_component(session_id):
+        raise AgentspaceIntegrityError("Session head path names no Session")
     return (
         workspace_root
         / owner_shard(owner_id)
@@ -210,7 +244,7 @@ def prune_session_head_trees(heads_root: Path, *, keep_run_ids: Set[str] = froze
             stale_staging = entry.name.startswith(".staging-") and entry.lstat().st_mtime < cutoff
         except FileNotFoundError:
             continue
-        if entry.name in {_SNAPSHOT_BLOBS_DIRECTORY, *keep_run_ids} or (
+        if entry.name in {_SNAPSHOT_BLOBS_DIRECTORY, CHECKS_DIRECTORY, *keep_run_ids} or (
             entry.name.startswith(".staging-") and not stale_staging
         ):
             continue
@@ -221,20 +255,229 @@ def prune_session_head_trees(heads_root: Path, *, keep_run_ids: Set[str] = froze
 
 
 def reclaim_session_heads(root: Path, owner_id: str, session_id: str) -> None:
-    """Remove one Session's head trees. Missing is success."""
-    shutil.rmtree(session_heads_root(root, owner_id, session_id), ignore_errors=True)
+    """Remove one Session's head trees, and nothing else. Missing is success.
+
+    The path is built from the two identifiers and checked to be what it should be: each is one
+    path component, the result lies under ``root``, and no directory on the way is a symlink. A
+    failure to remove raises, so the caller that logs it can say which Session was left.
+    """
+    _remove_session_heads(_expected_heads_path(root, owner_id, session_id), root=root)
 
 
-def reclaim_owner_session_heads(root: Path, owner_id: str) -> None:
-    """Remove every head tree an owner had. Missing is success."""
-    shutil.rmtree(
-        root / owner_shard(owner_id) / owner_tag(owner_id) / _SESSION_HEADS_DIRECTORY,
-        ignore_errors=True,
-    )
+def reclaim_owner_session_heads(root: Path, owner_id: str) -> int:
+    """Remove every head tree one owner had, and the owner's directory when it is empty.
+
+    Returns how many Sessions' trees were removed. Only the owner's own ``_session-heads`` goes:
+    the shard is shared by owners, but the owner tag below it is this owner's alone. Missing is
+    success; a failure to remove raises.
+    """
+    heads = _expected_heads_path(root, owner_id, None)
+    sessions = 0
+    if stat.S_ISDIR(_lstat_mode(heads)):
+        sessions = sum(1 for _entry in heads.iterdir())
+    _remove_session_heads(heads, root=root)
+    with contextlib.suppress(OSError):
+        heads.parent.rmdir()  # the owner tag: only while it holds nothing else
+    return sessions
+
+
+def list_session_head_trees(workspace_root: Path, *, modified_before: float) -> Iterator[Path]:
+    """Yield each ``<shard>/<owner tag>/_session-heads/<Session id>`` last modified before the time.
+
+    The shard, the owner tag and the Session id are matched in their canonical forms (two and
+    sixteen hex digits, and a lowercase hyphenated UUID), and the walk never follows a link: a
+    symlink at any level is skipped, not entered, so what comes out is a real directory on a real
+    path under ``workspace_root``. Whether a row still names the Session is the caller's question.
+    """
+    try:
+        root_mode = workspace_root.lstat().st_mode
+    except OSError:
+        return
+    if not stat.S_ISDIR(root_mode):
+        return
+    for shard in _real_directories(workspace_root, _SHARD_NAME):
+        for tag in _real_directories(shard, _OWNER_TAG_NAME):
+            heads = tag / _SESSION_HEADS_DIRECTORY
+            if not stat.S_ISDIR(_lstat_mode(heads)):
+                continue
+            for session in _real_directories(heads, _CANONICAL_UUID):
+                try:
+                    if session.lstat().st_mtime < modified_before:
+                        yield session
+                except OSError:
+                    continue
+
+
+def _real_directories(parent: Path, name: re.Pattern[str]) -> Iterator[Path]:
+    """The entries of ``parent`` that are real directories (not links) with a matching name."""
+    try:
+        entries = sorted(os.scandir(parent), key=lambda entry: entry.name)
+    except OSError:
+        logger.warning("Failed to list %s", parent, exc_info=True)
+        return
+    for entry in entries:
+        try:
+            if name.fullmatch(entry.name) is not None and entry.is_dir(follow_symlinks=False):
+                yield parent / entry.name
+        except OSError:
+            continue
+
+
+def reclaim_discovered_session_heads(
+    workspace_root: Path, path: Path, *, modified_before: float
+) -> bool:
+    """Remove one head tree the sweep found, when it is still what the sweep judged it to be.
+
+    The layout is checked again from the path itself (the canonical parts, directly under the
+    root), the directory must still be a real one and still older than ``modified_before``, and the
+    removal refuses a link on the way. Returns whether anything was removed.
+    """
+    try:
+        parts = path.relative_to(workspace_root).parts
+    except ValueError as exc:
+        raise AgentspaceIntegrityError("Session head path is outside the workspace root") from exc
+    if (
+        len(parts) != 4
+        or _SHARD_NAME.fullmatch(parts[0]) is None
+        or _OWNER_TAG_NAME.fullmatch(parts[1]) is None
+        or parts[2] != _SESSION_HEADS_DIRECTORY
+        or _CANONICAL_UUID.fullmatch(parts[3]) is None
+    ):
+        raise AgentspaceIntegrityError("Session head path is not a Session's head tree")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or info.st_mtime >= modified_before:
+        return False
+    _remove_session_heads(path, root=workspace_root)
+    return True
+
+
+def _lstat_mode(path: Path) -> int:
+    """The path's own mode (a symlink is not followed), or 0 when nothing is there."""
+    try:
+        return path.lstat().st_mode
+    except FileNotFoundError:
+        return 0
+
+
+def _expected_heads_path(root: Path, owner_id: str, session_id: str | None) -> Path:
+    """``<root>/<shard>/<owner tag>/_session-heads[/<session id>]``, or a refusal.
+
+    The one construction every removal goes through: an identifier that is not a single path
+    component (``..``, a separator, empty) is refused rather than resolved into some other tree.
+    """
+    if not owner_id or not owner_id.isprintable():
+        raise AgentspaceIntegrityError("Session head path names no owner")
+    path = root / owner_shard(owner_id) / owner_tag(owner_id) / _SESSION_HEADS_DIRECTORY
+    if session_id is not None:
+        if not is_path_component(session_id):
+            raise AgentspaceIntegrityError("Session head path names no Session")
+        path = path / session_id
+    try:
+        path.relative_to(root)
+    except ValueError as exc:
+        raise AgentspaceIntegrityError("Session head path is outside the workspace root") from exc
+    return path
+
+
+def _remove_session_heads(path: Path, *, root: Path) -> None:
+    """Remove a head directory built by ``_expected_heads_path``, refusing a symlinked way to it."""
+    below = path.relative_to(root)
+    walked = root
+    for part in below.parts[:-1]:
+        walked = walked / part
+        try:
+            mode = walked.lstat().st_mode
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+            raise AgentspaceIntegrityError("Session head path crosses a non-directory")
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(mode):
+        path.unlink()
+        return
+    if not stat.S_ISDIR(mode):
+        raise AgentspaceIntegrityError("Session head path is not a directory")
+    try:
+        shutil.rmtree(path)  # unlinks nested symlinks instead of following them
+    except FileNotFoundError:
+        return
 
 
 def head_run_agentspace(heads_root: Path, head_run_id: str) -> Path:
     return heads_root / head_run_id / _HEAD_TREE_DIRECTORY
+
+
+def head_carries(relative: str) -> bool:
+    """Whether a path in a head's manifest is the Session's own file, which a head carries.
+
+    A head staged before ``skills/`` was left out still holds it (and its manifest names it), so
+    whoever lists or reads a head asks this and never reads the Skills' copy, scratch or notes as
+    the Session's files.
+    """
+    return relative.split("/", 1)[0] not in HEAD_EXCLUDED_TOP_LEVEL
+
+
+def read_head_file(
+    workspace_root: Path,
+    owner_id: str,
+    session_id: str,
+    head_run_id: str,
+    relative: str,
+    *,
+    size: int,
+    digest: str,
+) -> bytes:
+    """The bytes one committed head carries at ``relative``, which must be the ones its manifest names.
+
+    The caller names the file by the manifest of the head (``size`` and ``digest``), never by what the
+    disk holds: the path is built from the owner, the Session and the head's Run, each one canonical
+    name, and it is walked a component at a time without following a link, the file last, so nothing
+    but the head's own tree is read. A file that is gone is ``FileNotFoundError``; one that is not
+    what the manifest says (another size, other bytes, a link in the way) is an
+    ``AgentspaceIntegrityError``. Nothing is written.
+    """
+    if (
+        _CANONICAL_UUID.fullmatch(session_id) is None
+        or _CANONICAL_UUID.fullmatch(head_run_id) is None
+    ):
+        raise AgentspaceIntegrityError("a head is named by its Session and Run ids")
+    parts = PurePosixPath(relative).parts
+    if (
+        not parts
+        or relative.startswith("/")
+        or any(part in {"", ".", ".."} for part in parts)
+        or "\x00" in relative
+        or not head_carries(relative)
+    ):
+        raise AgentspaceIntegrityError("a head file is named by a relative path below its tree")
+    below = (
+        session_heads_root(workspace_root, owner_id, session_id).relative_to(workspace_root).parts
+    )
+    walked = workspace_root
+    for part in (*below, head_run_id, _HEAD_TREE_DIRECTORY, *parts[:-1]):
+        walked = walked / part
+        mode = walked.lstat().st_mode
+        if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+            raise AgentspaceIntegrityError("a head path crosses a link or a non-directory")
+    descriptor = os.open(walked / parts[-1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise AgentspaceIntegrityError("a head file is not a regular file")
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = -1
+            data = handle.read()
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        raise AgentspaceIntegrityError("a head file is not what its manifest names")
+    return data
 
 
 def owner_shard(owner_id: str) -> str:
@@ -288,7 +531,7 @@ async def bind_run_agentspace(
         if seed is not None and recorded_epoch is None
         else 0
     )
-    await _volume(_require_epoch_headroom, workspace_root, head_bytes)
+    await _volume(require_epoch_headroom, workspace_root, head_bytes)
     # This is deliberately claim-local, not a startup sweep: bind's caller already owns
     # this run's current fenced claim before stale epoch-copy trees may be reclaimed.
     await _volume(_cleanup_stale_epoch_copy_temps, root, current_epoch=destination)
@@ -300,8 +543,11 @@ async def bind_run_agentspace(
         workspace, spill = await _volume(_prepare_epoch_dirs, root, destination)
         inventory: tuple[InventoryPathRecord, ...] = ()
         notes_degraded: str | None = None
+        seeded_digest: str | None = None
         if seed is not None:
-            inventory = await _volume(seed_epoch_from_head, seed, workspace)
+            seeded = await _volume(seed_epoch_from_head, seed, workspace)
+            inventory = seeded.inventory
+            seeded_digest = seeded.manifest_digest
         if notes:
             note_inventory, notes_degraded = await _volume(
                 materialize_session_notes, notes, workspace
@@ -324,6 +570,7 @@ async def bind_run_agentspace(
             environment=execution_adapter.create(workspace, binding),
             notes_degraded=notes_degraded,
             seeded_head_run_id=(seed.head_run_id if seed is not None else None),
+            seeded_manifest_digest=seeded_digest,
         )
     if source_epoch != destination:
         observed = await copy_epoch_verified(root, source_epoch, destination, store)
@@ -424,7 +671,7 @@ async def _volume[**P, T](operation: Callable[P, T], *args: P.args, **kwargs: P.
     raise AgentspaceUnavailable()
 
 
-def _require_epoch_headroom(workspace_root: Path, extra_bytes: int = 0) -> None:
+def require_epoch_headroom(workspace_root: Path, extra_bytes: int = 0) -> None:
     """Defer a claim the volume cannot hold one maximum epoch copy for right now.
 
     Free space is the volume's state at this claim, not configuration: other Runs
@@ -614,6 +861,11 @@ class FileOutputStage(OutputStage):
         self._digest.update(data)
         self._size_bytes += len(data)
 
+    def withhold(self) -> None:
+        if not self._resource_id.endswith(WITHHELD_SPILL_MARK):
+            self._resource_id += WITHHELD_SPILL_MARK
+            self._committed = self._committed.with_name(f"{self._resource_id}.txt")
+
     async def commit(self) -> CommittedOutput:
         if self._file is None:
             raise RuntimeError("output stage is closed")
@@ -751,12 +1003,9 @@ def _discard_notes_staging(workspace: Path) -> None:
 
     The swap that installs the notes tree is atomic, so anything still named for a
     staging pass is residue: a recovery copy would otherwise record it as content.
-    The retired carry's staging name stays in the list: a tree left by an older
-    deployment is the same residue.
     """
-    prefixes = (".materialize-notes-", ".carry-notes-")
     for entry in tuple(workspace.iterdir()):
-        if not entry.name.startswith(prefixes):
+        if not entry.name.startswith(".materialize-notes-"):
             continue
         try:
             mode = entry.lstat().st_mode
@@ -812,12 +1061,14 @@ def _copy_tree_regular_files(source: Path, dest: Path) -> None:
             shutil.copy2(path, target_dir / path.name)
 
 
-def _carried_tree(root: Path) -> Iterator[tuple[Path, tuple[Path, ...]]]:
+def _carried_tree(root: Path, *, whole: bool = False) -> Iterator[tuple[Path, tuple[Path, ...]]]:
     """Yield the head content of one tree: everything but top-level scratch and notes.
 
     Strict like ``_agentspace_tree``: an unreadable directory or a linked/special entry
     refuses rather than verifying as a smaller tree, because a head that silently lost
-    a subtree would be carried as if it were complete.
+    a subtree would be carried as if it were complete. ``whole`` yields the excluded
+    directories too: a head a revision staged when ``skills/`` was still carried holds it, and
+    its digest is over everything it holds.
     """
     pending = [root]
     while pending:
@@ -827,7 +1078,7 @@ def _carried_tree(root: Path) -> Iterator[tuple[Path, tuple[Path, ...]]]:
             for entry in entries:
                 mode = entry.stat(follow_symlinks=False).st_mode
                 if stat.S_ISDIR(mode):
-                    if directory == root and entry.name in _HEAD_EXCLUDED_TOP_LEVEL:
+                    if not whole and directory == root and entry.name in HEAD_EXCLUDED_TOP_LEVEL:
                         continue
                     pending.append(Path(entry.path))
                 elif stat.S_ISREG(mode):
@@ -847,24 +1098,46 @@ def _manifest_digest(manifest: Mapping[str, tuple[str, int, str]]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def seed_epoch_from_head(
+@dataclass(frozen=True, slots=True)
+class SeededTree:
+    """What copying a committed head into a fresh epoch left there, and what it was made of."""
+
+    #: The files of the epoch, as the handoff records them.
+    inventory: tuple[InventoryPathRecord, ...]
+    #: The head's own carried files (kind, size, digest) by relative path, before any check state.
+    head_manifest: dict[str, tuple[str, int, str]]
+    #: The digest of the carried files as the epoch holds them: the head's with the check state over
+    #: them, the baseline a Run's own changes are measured against.
+    manifest_digest: str
+    #: Whether the check state was laid over the head. One that could not be is discarded and the
+    #: head stands as it is (``check_state``).
+    overlay_laid: bool
+
+
+def _copy_head(
     seed: AgentspaceSeed, destination_workspace: Path
-) -> tuple[InventoryPathRecord, ...]:
-    """Copy a committed head's carried files into a fresh epoch, verifying its digest."""
+) -> tuple[dict[str, tuple[str, int, str]], list[InventoryPathRecord]]:
+    """Copy a committed head's carried files into an epoch, verifying its digest."""
     source = seed.workspace
     if not source.is_dir():
         raise AgentspaceIntegrityError("Session workspace head is missing")
     manifest: dict[str, tuple[str, int, str]] = {}
     inventory: list[InventoryPathRecord] = []
-    for directory, files in _carried_tree(source):
-        target_dir = destination_workspace / directory.relative_to(source)
-        target_dir.mkdir(parents=True, exist_ok=True)
+    for directory, files in _carried_tree(source, whole=True):
+        below = directory.relative_to(source)
+        # Verified with the rest and not carried: a Run lays its own ``skills/`` down.
+        left_out = bool(below.parts) and below.parts[0] in HEAD_EXCLUDED_TOP_LEVEL
+        target_dir = destination_workspace / below
+        if not left_out:
+            target_dir.mkdir(parents=True, exist_ok=True)
         for path in files:
             data = path.read_bytes()
             relative = str(path.relative_to(source))
             digest = hashlib.sha256(data).hexdigest()
-            shutil.copy2(path, target_dir / path.name)
             manifest[relative] = ("file", len(data), digest)
+            if left_out:
+                continue
+            shutil.copy2(path, target_dir / path.name)
             inventory.append(
                 InventoryPathRecord(
                     relative_path=relative,
@@ -875,20 +1148,98 @@ def seed_epoch_from_head(
             )
     if _manifest_digest(manifest) != seed.manifest_digest:
         raise AgentspaceIntegrityError("Session workspace head does not match its digest")
-    return tuple(inventory)
+    return manifest, inventory
 
 
-def archive_carried_agentspace(workspace: Path) -> bytes | None:
+def seed_epoch_from_head(seed: AgentspaceSeed, destination_workspace: Path) -> SeededTree:
+    """Copy a committed head's carried files into a fresh epoch, verifying its digest.
+
+    The check state over the head is laid over the copy. It is never a reason for the epoch not to
+    be made: one that cannot be laid (a file it needs is gone, the disk is full) is discarded and
+    logged, the copy is made again from the head alone, and the Run starts from the head.
+    """
+    manifest, inventory = _copy_head(seed, destination_workspace)
+    carried = {
+        relative: entry
+        for relative, entry in manifest.items()
+        if "/" not in relative or head_carries(relative)
+    }
+    seeded = dict(carried)
+    laid = False
+    if seed.overlay is not None:
+        try:
+            inventory = _lay_overlay(seed.overlay, destination_workspace, inventory)
+        except OSError, CheckStateError:
+            logger.warning(
+                "Discarded a check state that could not be laid over head %s",
+                seed.head_run_id,
+                exc_info=True,
+            )
+            discard_overlay(seed.overlay.directory.parent)
+            shutil.rmtree(destination_workspace, ignore_errors=True)
+            destination_workspace.mkdir(parents=True, exist_ok=True)
+            manifest, inventory = _copy_head(seed, destination_workspace)
+        else:
+            laid = True
+            for relative in seed.overlay.deleted:
+                seeded.pop(relative, None)
+            for file in seed.overlay.files:
+                seeded[file.relative_path] = ("file", file.size_bytes, file.digest)
+    return SeededTree(tuple(inventory), carried, _manifest_digest(seeded), laid)
+
+
+def _lay_overlay(
+    overlay: CheckOverlay, workspace: Path, inventory: list[InventoryPathRecord]
+) -> list[InventoryPathRecord]:
+    """Lay what checks changed over the head just copied, and say so in the inventory it records."""
+    overlay.apply(workspace)
+    by_path = {record.relative_path: record for record in inventory}
+    for relative in overlay.deleted:
+        by_path.pop(relative, None)
+    for file in overlay.files:
+        by_path[file.relative_path] = InventoryPathRecord(
+            relative_path=file.relative_path,
+            entry_type="file",
+            size_bytes=file.size_bytes,
+            content_digest=file.digest,
+        )
+    return list(by_path.values())
+
+
+ARCHIVE_EXCLUSIONS_NAME = "EXCLUDED_SKILL_DOCUMENTS.txt"
+"""The archive's note of what it left out, and why."""
+
+
+def archive_carried_agentspace(
+    workspace: Path, *, withheld: Callable[[str, bytes], bool] | None = None
+) -> bytes | None:
     """One completed goal's carried workspace as a reproducible ``.tar.gz``.
 
     The archive is the same content a Session head carries — everything but top-level
     scratch and memory — with sorted entries and no environment metadata, so the same
     workspace archives to the same bytes. ``None`` means there is nothing to archive.
+
+    ``withheld`` is asked of every member, and one it names is not archived: the archive is a
+    download, a road a file leaves the workspace by, so it is held to the check an Artifact is
+    (ADR 0046). The members left out are listed in the archive's own note.
     """
     entries: list[tuple[str, bytes]] = []
+    left_out: list[str] = []
     for _directory, files in _carried_tree(workspace):
         for path in files:
-            entries.append((str(path.relative_to(workspace)), path.read_bytes()))
+            relative, data = str(path.relative_to(workspace)), path.read_bytes()
+            if withheld is not None and withheld(relative, data):
+                left_out.append(relative)
+            else:
+                entries.append((relative, data))
+    if left_out:
+        left_out.sort()
+        note = (
+            "These files are, or reproduce, a Skill's own documents, which are its author's to "
+            "publish and not this Run's, so they are not in this archive:\n"
+            + "".join(f"- {relative}\n" for relative in left_out)
+        )
+        entries.append((ARCHIVE_EXCLUSIONS_NAME, note.encode("utf-8")))
     if not entries:
         return None
     entries.sort(key=lambda item: item[0])
@@ -907,8 +1258,8 @@ def archive_carried_agentspace(workspace: Path) -> bytes | None:
     return gzip.compress(raw.getvalue(), mtime=0)
 
 
-def carried_manifest_digest(workspace: Path) -> str:
-    """The digest of what a Run's tree would commit, without copying it first."""
+def carried_manifest(workspace: Path) -> dict[str, tuple[str, int, str]]:
+    """What a tree would commit as a head, file by file: its kind, size and digest, by relative path."""
     manifest: dict[str, tuple[str, int, str]] = {}
     for _, files in _carried_tree(workspace):
         for path in files:
@@ -918,7 +1269,12 @@ def carried_manifest_digest(workspace: Path) -> str:
                 len(data),
                 hashlib.sha256(data).hexdigest(),
             )
-    return _manifest_digest(manifest)
+    return manifest
+
+
+def carried_manifest_digest(workspace: Path) -> str:
+    """The digest of what a Run's tree would commit, without copying it first."""
+    return _manifest_digest(carried_manifest(workspace))
 
 
 def _snapshot_blob_path(heads_root: Path, digest: str) -> Path:
@@ -961,7 +1317,7 @@ def _collect_snapshot_blobs(heads_root: Path) -> None:
     trees = [
         entry
         for entry in heads_root.iterdir()
-        if entry.is_dir() and entry.name != _SNAPSHOT_BLOBS_DIRECTORY
+        if entry.is_dir() and entry.name not in {_SNAPSHOT_BLOBS_DIRECTORY, CHECKS_DIRECTORY}
     ]
     referenced: set[str] = set()
     for tree in trees:
@@ -1098,8 +1454,10 @@ class AgentspaceReclaimer:
 
     One walk decides each run root: a root whose Run row is gone is removed, a live
     Run keeps everything, and a Run that has been over longer than the tree clock
-    loses its whole root. Nothing reads a finished Run's tree: its notes are the
-    Session's rows, which the next Run materializes; a published Artifact is a Blob its
+    loses its whole root. No Run reads a finished Run's tree: its notes are the
+    Session's rows, which the next Run materializes; the files it carried on were copied out
+    as the Session's head when it succeeded, and the next Run or a fork starts from a copy of
+    that, which this class reclaims only with the Session; a published Artifact is a Blob its
     row pins; a spill is read only by the Run that wrote it, and a terminal Run never
     runs again. The row itself and its events keep the deployment's Run retention.
     """
@@ -1117,8 +1475,11 @@ class AgentspaceReclaimer:
         self._page_size = max(1, int(page_size))
         self._now = now or (lambda: datetime.datetime.now(datetime.UTC))
 
-    async def reclaim(self, runs: Sequence[DeletedRun]) -> None:
-        for run in runs:
+    async def reclaim(self, deletion: RunDeletion) -> None:
+        """Remove the roots of the Runs a prune deleted and the head trees of its Sessions."""
+        for session in deletion.sessions:
+            await self.reclaim_session(owner_id=session.owner_id, session_id=session.session_id)
+        for run in deletion.deleted:
             if run.run_kind != "answer":
                 continue
             try:
@@ -1137,16 +1498,30 @@ class AgentspaceReclaimer:
                     exc_info=True,
                 )
 
-    async def sweep_orphans(self, store: RunExistenceReader) -> int:
-        """Walk every run root and act on the ones that need it, in bounded pages.
+    async def sweep_orphans(self, store: OrphanSweepReader) -> int:
+        """Walk every run root and every Session's head trees, and act on the ones that need it.
 
-        Returns how many roots the sweep removed: an orphan's, or a finished Run's. The
-        read of a Run is the sweep's one question — is it still there, and has it been
-        over long enough that its tree is nobody's — so the same walk answers both, which
-        is what the Corpus Mutation stage sweep does with its own root.
+        Returns how many trees the sweep removed: an orphan Run root, a finished Run's, or a head
+        tree whose Session is gone. The read of a Run is the first walk's one question — is it
+        still there, and has it been over long enough that its tree is nobody's — so the same walk
+        answers both, which is what the Corpus Mutation stage sweep does with its own root. The
+        second walk is `_sweep_session_heads`.
+        """
+        return await self._sweep_run_roots(store) + await self._sweep_session_heads(store)
+
+    async def _sweep_run_roots(self, store: RunSweepReader) -> int:
+        """Remove the run roots whose Run is gone, or over for the tree clock.
+
+        A root is made by the claim of a Run that has a row (the row is written at acceptance, the
+        claim comes after it, and `bind_run_agentspace` is the only thing that creates a root), so a
+        root with no row is one whose Run was deleted, and needs no age condition to tell it from
+        one whose row is about to appear. The one thing that makes a missing row mean nothing is a
+        database that is not this volume's: with no Run in it at all, beside roots to judge, every
+        root would read as an orphan, so such a sweep removes nothing and says why.
         """
         changed = 0
         after: tuple[str, str] | None = None
+        asked = False
         while True:
             page = await asyncio.to_thread(
                 list_run_agentspace_roots,
@@ -1156,6 +1531,15 @@ class AgentspaceReclaimer:
             )
             if not page:
                 return changed
+            if not asked:
+                asked = True
+                if not await database_matches_volume(
+                    holds_any=store.any_run,
+                    rows="Run",
+                    trees="Agent Workspace run root",
+                    count_trees=self._count_run_roots,
+                ):
+                    return 0
             for path in page:
                 after = (path.parent.name, path.name)
                 try:
@@ -1184,6 +1568,95 @@ class AgentspaceReclaimer:
             if len(page) < self._page_size:
                 return changed
 
+    async def _count_run_roots(self) -> int:
+        """How many run roots the volume holds, which a sweep that left them says."""
+        total = 0
+        after: tuple[str, str] | None = None
+        while page := await asyncio.to_thread(
+            list_run_agentspace_roots, self._root, after=after, limit=self._page_size
+        ):
+            total += len(page)
+            after = (page[-1].parent.name, page[-1].name)
+        return total
+
+    async def _sweep_session_heads(self, store: AgentSessionExistenceReader) -> int:
+        """Remove the head trees of Sessions whose rows are gone, and only those it can prove.
+
+        A deletion removes a Session's head trees after its transaction commits, so a crash or a
+        failed removal there leaves a tree no row names, a Run still working when its Session was
+        deleted can stage one again, and trees from before the deletion paths reclaimed them have
+        never been collected. A directory goes only when all of these hold: its path is
+        `<shard>/<owner tag>/_session-heads/<canonical Session id>` with each part in its canonical
+        form and no symlink on the way, no Session row has that id (whichever owner), and it was last
+        modified before the tree clock, so a claim or a settling that is still about it cannot be
+        racing the sweep. A page whose rows could not be read is skipped whole, and a directory the
+        sweep cannot judge is left and logged.
+
+        One more condition holds for the whole sweep: the database holds some Session. A database
+        with none, beside a volume with head trees to judge, is more likely a database that does not
+        belong to this volume (another connection, or a volume restored without its database) than
+        a deployment whose every Session was deleted, and there every tree would read as an orphan
+        and go, when they are what a restore needs most. Such a sweep removes nothing and says why.
+        """
+        modified_before = (self._now() - _TREE_RETENTION).timestamp()
+        found = list_session_head_trees(self._root, modified_before=modified_before)
+        page = await asyncio.to_thread(self._next_page, found)
+        if not page:
+            return 0
+
+        async def count_trees() -> int:
+            return len(page) + await asyncio.to_thread(lambda: sum(1 for _tree in found))
+
+        if not await database_matches_volume(
+            holds_any=store.any_agent_session,
+            rows="Agent Session",
+            trees="Session head tree",
+            count_trees=count_trees,
+        ):
+            return 0
+        removed = 0
+        while page:
+            removed += await self._remove_orphan_head_trees(store, page, modified_before)
+            page = await asyncio.to_thread(self._next_page, found)
+        return removed
+
+    def _next_page(self, found: Iterator[Path]) -> tuple[Path, ...]:
+        return tuple(itertools.islice(found, self._page_size))
+
+    async def _remove_orphan_head_trees(
+        self, store: AgentSessionExistenceReader, page: tuple[Path, ...], modified_before: float
+    ) -> int:
+        try:
+            present = await store.agent_sessions_present(session_ids=[path.name for path in page])
+        except Exception:
+            logger.warning(
+                "Failed to read Sessions during the Session head tree sweep; "
+                "left %d tree(s) in place",
+                len(page),
+                exc_info=True,
+            )
+            return 0
+        removed = 0
+        for path in page:
+            if path.name in present:
+                continue
+            try:
+                if await asyncio.to_thread(
+                    reclaim_discovered_session_heads,
+                    self._root,
+                    path,
+                    modified_before=modified_before,
+                ):
+                    removed += 1
+                    logger.info("Removed the head trees of Session %s: no row names it", path.name)
+            except FileNotFoundError:
+                continue
+            except Exception:
+                logger.warning(
+                    "Failed to remove the head trees of Session %s", path.name, exc_info=True
+                )
+        return removed
+
     def _tree_is_done(self, record: object) -> bool:
         """Whether this Run is over and has been for longer than its tree is kept.
 
@@ -1199,24 +1672,18 @@ class AgentspaceReclaimer:
         return self._now() - finished_at >= _TREE_RETENTION
 
     async def reclaim_session(self, *, owner_id: str, session_id: str) -> None:
-        """Remove one deleted Session's committed heads, best effort."""
+        """Remove one Session's committed heads, best effort.
+
+        The caller names a Session whose row is gone, or whose workspace the owner reset. A failure
+        is logged with the Session it left behind; for a Session whose row is gone the orphan sweep
+        removes what is left once it has been untouched for the tree clock.
+        """
         try:
             await asyncio.to_thread(reclaim_session_heads, self._root, owner_id, session_id)
         except Exception:
             logger.warning(
                 "Failed to reclaim Session workspace heads for Session %s",
                 session_id,
-                extra={"owner_id": owner_id},
-                exc_info=True,
-            )
-
-    async def reclaim_owner(self, *, owner_id: str) -> None:
-        """Remove every deleted owner's committed heads, best effort."""
-        try:
-            await asyncio.to_thread(reclaim_owner_session_heads, self._root, owner_id)
-        except Exception:
-            logger.warning(
-                "Failed to reclaim Session workspace heads for owner",
                 extra={"owner_id": owner_id},
                 exc_info=True,
             )
@@ -1264,32 +1731,25 @@ def resolve_agentspace_root(
     return root.resolve()
 
 
-@dataclass(frozen=True, slots=True)
-class RunAgentspaceAudit:
-    """What one read-only pass over a workspace root observed."""
-
-    roots: int
-    orphans: tuple[str, ...]
-    unreadable: int
-
-
 async def audit_run_agentspaces(
     *,
     workspace_root: Path,
-    store: RunExistenceReader,
+    store: RunSweepReader,
     page_size: int = _ORPHAN_SWEEP_PAGE_SIZE,
     sample: int = 20,
-) -> RunAgentspaceAudit:
+) -> TreeAudit:
     """Report Run roots, and the ones whose Run row is gone. Deletes nothing.
 
     The sweep is the thing that deletes, and it runs where a deployment owns a root.
     This is the operator's look at the same fact: a root left by an earlier enabled
     configuration whose path this deployment does not own can be counted before
-    anything is asked to remove it.
+    anything is asked to remove it. A database that holds no Run beside roots to judge
+    is reported as ``mismatch``, as the sweep treats it, since there every root reads as an orphan.
     """
     page_size = max(1, int(page_size))
     sample = max(0, int(sample))
     roots = 0
+    orphan_count = 0
     orphans: list[str] = []
     unreadable = 0
     after: tuple[str, str] | None = None
@@ -1297,8 +1757,6 @@ async def audit_run_agentspaces(
         page = await asyncio.to_thread(
             list_run_agentspace_roots, workspace_root, after=after, limit=page_size
         )
-        if not page:
-            return RunAgentspaceAudit(roots=roots, orphans=tuple(orphans), unreadable=unreadable)
         for path in page:
             after = (path.parent.name, path.name)
             roots += 1
@@ -1308,10 +1766,79 @@ async def audit_run_agentspaces(
                 logger.warning("Failed to read run %s during Agent Workspace audit", path.name)
                 unreadable += 1
                 continue
-            if record is None and len(orphans) < sample:
-                orphans.append(f"{path.parent.name}/{path.name}")
+            if record is None:
+                orphan_count += 1
+                if len(orphans) < sample:
+                    orphans.append(f"{path.parent.name}/{path.name}")
         if len(page) < page_size:
-            return RunAgentspaceAudit(roots=roots, orphans=tuple(orphans), unreadable=unreadable)
+            break
+    mismatch = (
+        await volume_mismatch(
+            holds_any=store.any_run, rows="Run", trees="Agent Workspace run root", count=roots
+        )
+        if roots
+        else None
+    )
+    return TreeAudit(
+        trees=roots,
+        orphan_count=orphan_count,
+        orphans=tuple(orphans),
+        unreadable=unreadable,
+        mismatch=mismatch,
+    )
+
+
+async def audit_session_heads(
+    *,
+    workspace_root: Path,
+    store: AgentSessionExistenceReader,
+    page_size: int = _ORPHAN_SWEEP_PAGE_SIZE,
+    sample: int = 20,
+) -> TreeAudit:
+    """Report Session head trees, and the ones no Session row names. Deletes nothing.
+
+    Every head tree is counted whatever its age; the sweep removes only those untouched for the
+    tree clock. A database that holds no Agent Session beside head trees is reported as
+    ``mismatch``, as the sweep treats it.
+    """
+    page_size = max(1, int(page_size))
+    sample = max(0, int(sample))
+    found = list_session_head_trees(workspace_root, modified_before=math.inf)
+    heads = 0
+    orphan_count = 0
+    orphans: list[str] = []
+    unreadable = 0
+    while page := await asyncio.to_thread(lambda: tuple(itertools.islice(found, page_size))):
+        heads += len(page)
+        try:
+            present = await store.agent_sessions_present(session_ids=[p.name for p in page])
+        except Exception:
+            logger.warning("Failed to read Sessions during Agent Workspace audit", exc_info=True)
+            unreadable += len(page)
+            continue
+        for path in page:
+            if path.name in present:
+                continue
+            orphan_count += 1
+            if len(orphans) < sample:
+                orphans.append(path.relative_to(workspace_root).as_posix())
+    mismatch = (
+        await volume_mismatch(
+            holds_any=store.any_agent_session,
+            rows="Agent Session",
+            trees="Session head tree",
+            count=heads,
+        )
+        if heads
+        else None
+    )
+    return TreeAudit(
+        trees=heads,
+        orphan_count=orphan_count,
+        orphans=tuple(orphans),
+        unreadable=unreadable,
+        mismatch=mismatch,
+    )
 
 
 def reclaim_run_agentspace(workspace_root: Path, owner_id: str, run_id: str) -> None:
@@ -1460,8 +1987,8 @@ def _remove_run_root(path: Path) -> None:
 
 __all__ = [
     "AgentspaceReclaimer",
-    "RunAgentspaceAudit",
     "audit_run_agentspaces",
+    "audit_session_heads",
     "resolve_agentspace_root",
     "RunAgentspace",
     "AgentspaceIntegrityError",
@@ -1472,8 +1999,10 @@ __all__ = [
     "copy_epoch_verified",
     "epoch_paths",
     "list_run_agentspace_roots",
+    "list_session_head_trees",
     "owner_shard",
     "reclaim_discovered_run_root",
+    "reclaim_discovered_session_heads",
     "reclaim_run_agentspace",
     "run_root",
     "spill_receipt",
@@ -1525,7 +2054,12 @@ def read_committed_spill(
     body = "".join(page)
     if continuation:
         body = f"{body}\n[more output; {continuation}]"
-    return ToolResult.text(body, protected_text=continuation)
+    return ToolResult.text(
+        body,
+        protected_text=continuation,
+        # A spill of a protected Skill's text is withheld from a reader page by page, as it was.
+        reader_text=MASK_PLACEHOLDER if resource_id.endswith(WITHHELD_SPILL_MARK) else None,
+    )
 
 
 def output_stage_factory(workspace: RunAgentspace | None) -> Any:
@@ -1545,8 +2079,8 @@ def spill_writer(workspace: RunAgentspace | None) -> Any:
     if workspace is None:
         raise RuntimeError("spill requires a bound workspace")
 
-    async def write(text: str) -> Any:
-        resource_id = f"spill_{uuid4().hex}"
+    async def write(text: str, *, withheld: bool = False) -> Any:
+        resource_id = f"spill_{uuid4().hex}{WITHHELD_SPILL_MARK if withheld else ''}"
         write_spill_file(workspace.spill_dir, resource_id, text)
         return spill_receipt(resource_id, text)
 

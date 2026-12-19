@@ -29,12 +29,19 @@ from dlightrag.application.config.sections import (
     SchedulesSettings,
 )
 from dlightrag.application.schedules.errors import ScheduleStateError
-from dlightrag.application.schedules.model import FireState, ScheduleState
-from dlightrag.application.schedules.service import ScheduleService
+from dlightrag.application.schedules.model import (
+    CheckLog,
+    CheckResult,
+    FireOrigin,
+    FirePlan,
+    FireState,
+    ScheduleState,
+)
+from dlightrag.application.schedules.service import FIRES_PAGE_MAX, ScheduleService
 from dlightrag.application.schedules.store import DueFire
 from tests.support.application_double import application_double
 from tests.support.config_helpers import mutate_config
-from tests.support.schedules import Clock, FakeScheduleStore
+from tests.support.schedules import Clock, FakeScheduleStore, manual_fire
 
 #: A Monday, ten minutes past ten UTC.
 NOW = datetime(2026, 12, 7, 10, 0, 20, tzinfo=UTC)
@@ -56,9 +63,13 @@ class _Firer:
 
     refusal: ScheduleStateError | None = None
 
+    def __init__(self) -> None:
+        self.started: list[DueFire] = []
+
     async def start(self, due: DueFire) -> Any:
         if self.refusal is not None:
             raise self.refusal
+        self.started.append(due)
         return replace(
             due.fire, state=FireState.STARTED, run_id="run-1", conversation_id="conversation-1"
         )
@@ -150,7 +161,6 @@ async def test_an_owner_creates_lists_and_reads_a_schedule_with_the_deployments_
         "schedule_id": created["schedule_id"],
         "name": "Weekly review",
         "prompt": "Summarize the week.",
-        "mode": "research",
         "workspaces": ["alpha"],
         "target": "new_conversation",
         "conversation_id": None,
@@ -159,12 +169,15 @@ async def test_an_owner_creates_lists_and_reads_a_schedule_with_the_deployments_
         "at": None,
         "max_tokens_per_day": test_config.schedules.default_max_tokens_per_day,
         "goal_max_rounds": None,
+        "independent": False,
         "state": "active",
         "pause_reason": None,
         "next_fire_at": "2026-12-14T07:00:00.000000Z",
         "created_at": "2026-12-07T10:00:20.000000Z",
         "updated_at": "2026-12-07T10:00:20.000000Z",
         "changed_by": "owner",
+        "change_reason": None,
+        "check": None,
     }
     listed = (await rest.get("/schedules", headers=_as("alice"))).json()
     assert listed == {
@@ -177,7 +190,7 @@ async def test_an_owner_creates_lists_and_reads_a_schedule_with_the_deployments_
 
 
 async def test_a_single_time_and_a_goal_are_stored_as_named(rest: AsyncClient) -> None:
-    once = await _create(rest, cron=None, at=FAR, target="same_conversation", mode="fast")
+    once = await _create(rest, cron=None, at=FAR, target="same_conversation")
     goal = await _create(rest, goal_max_rounds=4, max_tokens_per_day=500)
 
     assert (once["cron"], once["at"], once["next_fire_at"]) == (
@@ -185,7 +198,7 @@ async def test_a_single_time_and_a_goal_are_stored_as_named(rest: AsyncClient) -
         "2099-06-01T06:00:00.000000Z",
         "2099-06-01T06:00:00.000000Z",
     )
-    assert (once["target"], once["mode"]) == ("same_conversation", "fast")
+    assert once["target"] == "same_conversation"
     assert (goal["goal_max_rounds"], goal["max_tokens_per_day"]) == (4, 500)
 
 
@@ -199,9 +212,7 @@ async def test_a_single_time_and_a_goal_are_stored_as_named(rest: AsyncClient) -
         ({"cron": None, "at": "2099-06-01T08:00:00"}, "body.at"),
         ({"zone": "Mars/Olympus"}, "not an IANA time zone"),
         ({"workspaces": []}, "body.workspaces"),
-        ({"mode": "slow"}, "body.mode"),
         ({"name": "   "}, "needs a name"),
-        ({"goal_max_rounds": 3, "mode": "fast"}, "research mode"),
         ({"max_tokens_per_day": 0}, "body.max_tokens_per_day"),
         ({"nickname": "x"}, "body.nickname"),
     ],
@@ -264,11 +275,9 @@ async def test_an_edit_changes_the_named_parts_and_a_new_cadence_recomputes_the_
     created = await _create(rest)
     path = f"/schedules/{created['schedule_id']}"
 
-    renamed = await rest.patch(
-        path, json={"name": "Monday review", "mode": "fast"}, headers=_as("alice")
-    )
+    renamed = await rest.patch(path, json={"name": "Monday review"}, headers=_as("alice"))
     assert renamed.status_code == 200
-    assert (renamed.json()["name"], renamed.json()["mode"]) == ("Monday review", "fast")
+    assert renamed.json()["name"] == "Monday review"
     assert renamed.json()["next_fire_at"] == created["next_fire_at"]
 
     moved = await rest.patch(
@@ -284,6 +293,28 @@ async def test_an_edit_changes_the_named_parts_and_a_new_cadence_recomputes_the_
     plain = await rest.patch(path, json={"goal_max_rounds": 3}, headers=_as("alice"))
     assert plain.status_code == 422
     assert "does not start a goal" in plain.json()["detail"]
+
+
+async def test_a_schedule_is_independent_as_it_was_made_and_no_request_changes_it(
+    rest: AsyncClient, web: AsyncClient
+) -> None:
+    for client, root in ((rest, "/schedules"), (web, "/web/api/schedules")):
+        headers = _as("alice") if client is rest else {}
+        made = await client.post(root, json={**BODY, "independent": True}, headers=headers)
+        plain = await client.post(root, json=BODY, headers=headers)
+        assert made.status_code == plain.status_code == 201
+        assert (made.json()["independent"], plain.json()["independent"]) == (True, False)
+        path = f"{root}/{made.json()['schedule_id']}"
+        for change in ({"independent": False}, {"independent": True, "name": "x"}):
+            refused = await client.patch(path, json=change, headers=headers)
+            assert refused.status_code == 422
+        # Every other change leaves it as it was made, and so do a pause and a resume.
+        assert (await client.patch(path, json={"name": "Renamed"}, headers=headers)).json()[
+            "independent"
+        ] is True
+        assert (await client.post(f"{path}/pause", headers=headers)).json()["independent"] is True
+        assert (await client.post(f"{path}/resume", headers=headers)).json()["independent"] is True
+        assert (await client.get(path, headers=headers)).json()["independent"] is True
 
 
 async def test_pausing_resuming_and_deleting_a_schedule(rest: AsyncClient) -> None:
@@ -337,8 +368,11 @@ async def test_running_now_answers_the_fire_and_a_refused_moment_is_a_409(
         "conversation_id": "conversation-1",
         "missed_count": None,
         "last_slot": None,
-        "manual": True,
+        "origin": "external",
+        "input_preview": None,
         "last_error": None,
+        "flag_message": None,
+        "plan": None,
         "created_at": "2026-12-07T10:00:20.000000Z",
         "updated_at": "2026-12-07T10:00:20.000000Z",
     }
@@ -355,7 +389,7 @@ async def test_fires_page_newest_first_by_a_cursor_that_names_the_last_slot(
     created = await _create(rest)
     schedule = parts.store.schedules[created["schedule_id"]]
     for day in range(5):
-        await parts.store.insert_manual_fire(schedule, NOW + timedelta(days=day), fires_kept=200)
+        await manual_fire(parts.store, schedule, NOW + timedelta(days=day), fires_kept=200)
     path = f"/schedules/{created['schedule_id']}/fires"
 
     first = (await rest.get(path, params={"limit": 2}, headers=_as("alice"))).json()
@@ -384,6 +418,59 @@ async def test_fires_page_newest_first_by_a_cursor_that_names_the_last_slot(
     assert refused.status_code == 422
     assert "query.cursor" in refused.json()["detail"]
     assert (await rest.get(path, params={"limit": 201}, headers=_as("alice"))).status_code == 422
+
+
+async def test_a_fire_states_what_its_run_told_its_owner_and_what_it_decided_about_the_schedule(
+    rest: AsyncClient, parts: _Parts
+) -> None:
+    created = await _create(rest)
+    schedule = parts.store.schedules[created["schedule_id"]]
+    due = await manual_fire(parts.store, schedule, NOW, fires_kept=200)
+    assert due is not None
+    look = NOW + timedelta(days=70)
+    await parts.store.record_flag(schedule.owner_id, due.fire.fire_id, "Results are due 15 Feb.")
+    await parts.store.record_plan(
+        schedule.owner_id,
+        due.fire.fire_id,
+        FirePlan("next", look, "Nothing moves before the results."),
+    )
+
+    (fire,) = (
+        await rest.get(f"/schedules/{created['schedule_id']}/fires", headers=_as("alice"))
+    ).json()["fires"]
+
+    assert fire["flag_message"] == "Results are due 15 Feb."
+    assert fire["plan"] == {
+        "kind": "next",
+        "at": "2027-02-15T10:00:20.000000Z",
+        "reason": "Nothing moves before the results.",
+    }
+    (listed,) = (await rest.get("/schedules", headers=_as("alice"))).json()["schedules"]
+    assert listed["change_reason"] is None
+
+
+async def test_fires_kept_beyond_one_page_are_all_reached_by_the_cursor(
+    rest: AsyncClient, parts: _Parts
+) -> None:
+    created = await _create(rest)
+    schedule = parts.store.schedules[created["schedule_id"]]
+    for minute in range(FIRES_PAGE_MAX + 5):
+        await manual_fire(
+            parts.store, schedule, NOW + timedelta(minutes=minute), fires_kept=FIRES_PAGE_MAX + 5
+        )
+    path = f"/schedules/{created['schedule_id']}/fires"
+
+    first = (await rest.get(path, params={"limit": FIRES_PAGE_MAX}, headers=_as("alice"))).json()
+    assert len(first["fires"]) == FIRES_PAGE_MAX and first["next_cursor"] is not None
+    rest_of_them = (
+        await rest.get(
+            path,
+            params={"limit": FIRES_PAGE_MAX, "cursor": first["next_cursor"]},
+            headers=_as("alice"),
+        )
+    ).json()
+
+    assert len(rest_of_them["fires"]) == 5 and rest_of_them["next_cursor"] is None
 
 
 async def test_a_preview_names_the_next_five_slots_in_utc_and_on_the_zones_clock(
@@ -433,6 +520,26 @@ async def test_a_preview_of_a_single_time_is_that_time_and_a_bad_cadence_is_the_
         )
         assert refused.status_code == 422, changes
         assert reason in refused.json()["detail"], changes
+
+
+async def test_a_preview_of_a_schedule_that_checks_is_held_to_the_check_interval_it_would_be_saved_under(
+    rest: AsyncClient,
+) -> None:
+    every_five = {"zone": "Europe/Stockholm", "cron": "*/5 * * * *"}
+
+    refused = await rest.post("/schedules/preview", json=every_five, headers=_as("alice"))
+    allowed = await rest.post(
+        "/schedules/preview", json={**every_five, "check": True}, headers=_as("alice")
+    )
+    too_close = await rest.post(
+        "/schedules/preview",
+        json={"zone": "Europe/Stockholm", "cron": "* * * * *", "check": True},
+        headers=_as("alice"),
+    )
+
+    assert refused.status_code == 422
+    assert allowed.status_code == 200 and len(allowed.json()["slots"]) == 5
+    assert too_close.status_code == 422 and "at least 5 minutes" in too_close.json()["detail"]
 
 
 async def test_the_workspaces_a_caller_names_must_clear_the_query_check_before_the_service_stores_them(
@@ -565,3 +672,253 @@ async def test_a_signed_in_owner_sees_only_their_schedules_and_writes_carry_the_
 
 def _without_csrf(headers: dict[str, str]) -> dict[str, str]:
     return {name: value for name, value in headers.items() if name != "X-CSRF-Token"}
+
+
+async def test_a_schedule_that_carries_a_check_command_shows_it_whole_with_what_its_checks_did(
+    rest: AsyncClient, parts: _Parts
+) -> None:
+    created = await _create(rest)
+    assert created["check"] is None
+    schedule = parts.store.schedules[created["schedule_id"]]
+    at = NOW - timedelta(minutes=3)
+    parts.store.schedules[schedule.schedule_id] = replace(
+        schedule,
+        check="python3 watch/check.py --since last_seen.json",
+        log=CheckLog(
+            failures=1,
+            last_at=at,
+            last_result=CheckResult.FAILED,
+            last_note="it did not end within 120 seconds: curl: timeout",
+            day=NOW.date(),
+            count=7,
+            seconds=340,
+            held="[checked 2026-12-07 09:55 UTC]\nnew filing",
+        ),
+    )
+
+    read = (await rest.get(f"/schedules/{created['schedule_id']}", headers=_as("alice"))).json()
+
+    assert read["check"] == {
+        "command": "python3 watch/check.py --since last_seen.json",
+        "last_at": "2026-12-07T09:57:20.000000Z",
+        "last_result": "failed",
+        "last_note": "it did not end within 120 seconds: curl: timeout",
+        "checks_today": 7,
+        "seconds_today": 340,
+        "limit_seconds": 3_600,
+        "failures": 1,
+        "held": True,
+    }
+
+
+async def test_a_fire_a_check_started_says_so_and_shows_the_first_line_of_what_it_printed(
+    rest: AsyncClient, parts: _Parts
+) -> None:
+    created = await _create(rest)
+    schedule = parts.store.schedules[created["schedule_id"]]
+    due = await parts.store.insert_fire(
+        schedule,
+        NOW,
+        origin=FireOrigin.CHECK,
+        input_text="\n\nnew annual report dated 2026-12-01\nsecond line " + "x" * 300,
+        fires_kept=200,
+    )
+    assert due is not None
+
+    (fire,) = (
+        await rest.get(f"/schedules/{created['schedule_id']}/fires", headers=_as("alice"))
+    ).json()["fires"]
+
+    assert fire["origin"] == "check"
+    assert fire["input_preview"] == "new annual report dated 2026-12-01"
+    assert "manual" not in fire
+
+
+async def test_the_line_shown_of_what_a_check_printed_has_no_character_that_bends_the_words(
+    rest: AsyncClient, parts: _Parts
+) -> None:
+    created = await _create(rest)
+    schedule = parts.store.schedules[created["schedule_id"]]
+    await parts.store.insert_fire(
+        schedule,
+        NOW,
+        origin=FireOrigin.CHECK,
+        input_text="filing \u202etxt.exe\u202c\u200b ready",
+        fires_kept=200,
+    )
+
+    (fire,) = (
+        await rest.get(f"/schedules/{created['schedule_id']}/fires", headers=_as("alice"))
+    ).json()["fires"]
+
+    assert fire["input_preview"] == "filing txt.exe ready"
+
+
+# ---------------------------------------------------------------------------
+# An external call that triggers a Schedule (ADR 0103 Decision 18)
+# ---------------------------------------------------------------------------
+
+
+def _finish_open_fires(parts: _Parts) -> None:
+    """The Runs the doubled firer started have ended, so the Schedule has no Fire working."""
+    for held in parts.store.held.values():
+        held.fire = replace(held.fire, state=FireState.SUCCEEDED, run_id="run-1")
+
+
+async def test_an_external_call_fires_the_schedule_now_marked_external_and_carrying_its_text(
+    rest: AsyncClient, parts: _Parts
+) -> None:
+    created = await _create(rest)
+    path = f"/schedules/{created['schedule_id']}/run"
+
+    called = await rest.post(
+        path, json={"text": "Build 4471 failed on main.\nSecond line."}, headers=_as("alice")
+    )
+
+    assert called.status_code == 200
+    fire = called.json()
+    assert fire["origin"] == "external"
+    assert fire["input_preview"] == "Build 4471 failed on main."
+    assert fire["state"] == "started"
+    (due,) = parts.firer.started
+    assert due.fire.origin is FireOrigin.EXTERNAL
+    assert due.fire.input_text == "Build 4471 failed on main.\nSecond line."
+    # It is a Fire the caller asked for, as Run now's is: its slot is this moment, and the caller is who it acts as.
+    assert due.fire.manual and due.fire.slot == NOW
+    assert due.schedule.principal.user_id == "alice"
+
+
+async def test_an_external_call_may_carry_no_text_and_is_still_marked_external(
+    rest: AsyncClient, parts: _Parts
+) -> None:
+    created = await _create(rest)
+    path = f"/schedules/{created['schedule_id']}/run"
+
+    bare = (await rest.post(path, headers=_as("alice"))).json()
+    _finish_open_fires(parts)
+    parts.clock.advance(seconds=1)
+    blank = (await rest.post(path, json={"text": "  \n "}, headers=_as("alice"))).json()
+
+    assert (bare["origin"], bare["input_preview"]) == ("external", None)
+    assert (blank["origin"], blank["input_preview"]) == ("external", None)
+    assert [due.fire.input_text for due in parts.firer.started] == [None, None]
+
+
+@pytest.mark.parametrize(
+    ("body", "fragment"),
+    [
+        ({"text": "x" * 8_001}, "text"),
+        ({"text": "a\u0000b"}, "NUL"),
+        ({"text": "ok", "origin": "check"}, "origin"),
+    ],
+)
+async def test_an_external_text_that_is_too_long_or_not_text_is_refused_not_cut(
+    rest: AsyncClient, parts: _Parts, body: dict[str, Any], fragment: str
+) -> None:
+    created = await _create(rest)
+
+    refused = await rest.post(
+        f"/schedules/{created['schedule_id']}/run", json=body, headers=_as("alice")
+    )
+
+    assert refused.status_code == 422
+    assert fragment in refused.json()["detail"]
+    assert parts.firer.started == [] and parts.store.fires == []
+
+
+@pytest.mark.parametrize("settings", [{"external_triggers_per_hour": 2}])
+async def test_a_schedule_takes_only_so_many_external_calls_an_hour_and_says_when_to_try_again(
+    test_config: DlightragConfig, settings: dict[str, Any]
+) -> None:
+    parts = _Parts(test_config, **settings)
+    async with AsyncClient(
+        transport=ASGITransport(app=_rest_app(parts.application)), base_url="http://test"
+    ) as rest:
+        created = await _create(rest)
+        path = f"/schedules/{created['schedule_id']}/run"
+        for minute in (0, 10):
+            parts.clock.now = NOW + timedelta(minutes=minute)
+            assert (await rest.post(path, headers=_as("alice"))).status_code == 200
+            _finish_open_fires(parts)
+
+        parts.clock.now = NOW + timedelta(minutes=20)
+        refused = await rest.post(path, json={"text": "again"}, headers=_as("alice"))
+
+        assert refused.status_code == 429
+        assert refused.json()["error_kind"] == "schedule_trigger_limit"
+        assert "2 times an hour" in refused.json()["detail"]
+        # The oldest of the two is an hour old at 11:00:20: forty minutes on.
+        assert refused.headers["Retry-After"] == str(40 * 60)
+        assert len(parts.store.fires) == 2
+
+        # The limit is the Schedule's own, and a place frees as the oldest call ages out.
+        other = await _create(rest, name="Another")
+        assert (
+            await rest.post(f"/schedules/{other['schedule_id']}/run", headers=_as("alice"))
+        ).status_code == 200
+        parts.clock.now = NOW + timedelta(minutes=61)
+        assert (await rest.post(path, headers=_as("alice"))).status_code == 200
+
+
+async def test_the_limit_counts_only_external_calls_not_the_owners_own_run_now(
+    test_config: DlightragConfig,
+) -> None:
+    parts = _Parts(test_config, external_triggers_per_hour=1)
+    alice = UserContext(user_id="alice", auth_mode="jwt", claims={"iss": ISSUER})
+    async with AsyncClient(
+        transport=ASGITransport(app=_rest_app(parts.application)), base_url="http://test"
+    ) as rest:
+        created = await _create(rest)
+        for _ in range(3):
+            # The owner's own Run now is not an external call and is not counted.
+            assert await parts.service.run_now(alice, created["schedule_id"]) is not None
+            _finish_open_fires(parts)
+            parts.clock.advance(seconds=1)
+        path = f"/schedules/{created['schedule_id']}/run"
+        assert (await rest.post(path, headers=_as("alice"))).status_code == 200
+        _finish_open_fires(parts)
+        parts.clock.advance(seconds=1)
+        assert (await rest.post(path, headers=_as("alice"))).status_code == 429
+
+    assert [fire.origin for fire in parts.store.fires].count(FireOrigin.MANUAL) == 3
+
+
+async def test_the_owners_run_now_in_the_web_is_manual_and_takes_no_text(
+    web: AsyncClient, parts: _Parts
+) -> None:
+    schedule = (await web.post("/web/api/schedules", json=BODY)).json()
+
+    started = await web.post(
+        f"/web/api/schedules/{schedule['schedule_id']}/run", json={"text": "ignored"}
+    )
+
+    assert started.status_code == 200
+    assert (started.json()["origin"], started.json()["input_preview"]) == ("manual", None)
+    assert parts.firer.started[0].fire.input_text is None
+
+
+async def test_a_call_that_does_not_name_a_caller_the_api_knows_triggers_nothing(
+    parts: _Parts, test_config: DlightragConfig
+) -> None:
+    mutate_config(test_config, "access.auth_mode", "simple")
+    mutate_config(test_config, "access.api_token", "secret-token")
+    app = create_app()
+    app.state.application = parts.application
+    schedule = await parts.service.create(
+        UserContext(user_id="alice", auth_mode="simple", claims={}),
+        name="Watch",
+        prompt="Look.",
+        workspaces=["alpha"],
+        zone="UTC",
+        cron="0 8 * * 1",
+    )
+    path = f"/schedules/{schedule.schedule_id}/run"
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        nobody = await client.post(path, json={"text": "go"})
+        wrong = await client.post(
+            path, json={"text": "go"}, headers={"Authorization": "Bearer another-token"}
+        )
+
+    assert nobody.status_code == wrong.status_code == 401
+    assert parts.firer.started == [] and parts.store.fires == []

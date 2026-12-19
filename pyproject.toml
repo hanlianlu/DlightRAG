@@ -2,7 +2,7 @@
 
 [project]
 name = "dlightrag"
-version = "4.0.5"
+version = "5.0.0"
 description = "An agent that runs long, reads deep, and remembers — frontier RAG and durable memory, with the harness that keeps both running"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -11,12 +11,12 @@ license-files = ["LICENSE", "NOTICE"]
 maintainers = [{ name = "HanlianLyu" }, { name = "hllyu" }]
 dependencies = [
     # Standalone workspace packages
-    "dlightrag-memory==4.0.5",
-    "dlightrag-observability==4.0.5",
+    "dlightrag-memory==5.0.0",
+    "dlightrag-observability==5.0.0",
     # Built-in model providers (batteries included)
-    "openai>=3.65.0",
-    "anthropic>=2.17.0",
-    "google-genai>=3.7.0",
+    "openai>=3.73.0",
+    "anthropic>=2.22.0",
+    "google-genai>=3.11.1",
     "json-repair>=0.64.10",
     # Built-in RAG and source capabilities
     "lightrag-hku>=1.5.8",
@@ -37,22 +37,20 @@ dependencies = [
     # Utils
     "httpx>=0.29.0",
     "pillow>=13.0.0",
-    # Request-local lexical retrieval for Web Composer documents.
-    "bm25s>=0.3.17",
     # LightRAG paragraph_semantic chunker fallback
     "langchain-text-splitters",
     # MCP server
     "mcp>=2.3.0",
     # REST API server
     "PyJWT>=2.15.1",
-    "fastapi>=0.165.2",
-    "uvicorn[standard]>=0.55.0",
-    "python-multipart>=0.0.34",
+    "fastapi>=0.168.3",
+    "uvicorn[standard]>=0.58.0",
+    "python-multipart>=0.0.36",
     # Web frontend
-    "markdown-it-py[plugins]>=4.3.0",
+    "markdown-it-py[plugins]>=4.4.0",
     # Bare-URL autolinking for answer and Artifact Markdown; markdown-it-py's
     # own linkify rule is inert without it (ADR 0026).
-    "linkify-it-py>=2.2.0",
+    "linkify-it-py>=2.2.1",
     "nh3>=0.3.8",
     "pygments>=2.21.0",
     # Observability
@@ -81,14 +79,20 @@ dependencies = [
     "httpx2>=2.18.0",
     # The Agent Browser's Playwright client (ADR 0032). The pool image pins the same
     # version; scripts/verify_release_contract.py holds every pin together.
-    "playwright==1.65.2",
+    "playwright==1.66.0",
     # The Agent's process sandbox client (ADR 0122). The server and execd images are tagged with the
     # same release in docker-compose.yml and its server configuration; scripts/verify_release_contract.py
     # holds every pin together.
-    "opensandbox==1.3.0",
+    "opensandbox==1.3.1",
     # The Public Suffix List behind an Agent Account's site (ADR 0034). Its snapshot ships in
     # the wheel and is never fetched or refreshed, so this pin is the list a deployment runs.
     "tldextract==5.4.0",
+    # The IANA time zone database zoneinfo falls back to when the system has none of a name. Browsers
+    # report legacy names (Asia/Calcutta, Asia/Saigon, Europe/Kiev) that Debian's tzdata no longer
+    # ships outside tzdata-legacy, which the image does not install; without this, an answer
+    # request from one of them would name a zone the server does not know. A floor and no ceiling:
+    # the database is data, and newer is more complete.
+    "tzdata>=2026.6",
     # Web Push encryption (RFC 8291 via http-ece) and VAPID signing (RFC 8292 via py-vapid)
     # for Notices (ADR 0131 Decision 12).
     "pywebpush>=2.5.0",
@@ -106,7 +110,7 @@ dev = [
     # runtime dependency -- the image has no launchd, systemd or uv, and MinerU
     # runs on the host.
     "dlightrag-mineru",
-    "import-linter>=2.17",
+    "import-linter>=2.18",
     "pre-commit>=4.7.0",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
@@ -116,8 +120,8 @@ dev = [
     "questionary>=2.1.1",
     "rich>=15.0.0",
     "pyyaml>=6.0.4",
-    "ruff>=0.17.6",
-    "shellcheck-py>=0.11.0.1",
+    "ruff>=0.17.8",
+    "shellcheck-py>=0.12.0.1",
     # Tokenizes a Skill hub in its unit test. The budget is published in tokens, and a word
     # count misreads a Chinese hub by several times, so the measurement has to be real.
     "tiktoken>=0.14.0",
@@ -151,7 +155,7 @@ build-backend = "uv_build"
 [tool.uv]
 # LightRAG caps google-genai below 3 for its own Gemini binding, which DlightRAG never imports; our provider is
 # engine/ai/providers/gemini_native.py.
-override-dependencies = ["google-genai>=3.7.0"]
+override-dependencies = ["google-genai>=3.11.1"]
 
 [tool.uv.workspace]
 members = ["packages/memory", "packages/mineru", "packages/observability"]
@@ -265,7 +269,7 @@ forbidden_modules = ["dlightrag_mineru"]
 # The one edge: the application resolves the title model's reasoning dialect from its
 # own catalogue and hands it to the package (ADR 0054). Every other import would break
 # the image, whose sync excludes the development group.
-ignore_imports = [
+ignored_imports = [
     "dlightrag.engine.rag.corpus.mineru_title_aided -> dlightrag_mineru.title_aided",
 ]
 
@@ -328,12 +332,14 @@ source_modules = [
     "dlightrag.engine.agent.builtin_skills",
     "dlightrag.engine.agent.context",
     "dlightrag.engine.agent.environment",
+    "dlightrag.engine.agent.path_component",
     "dlightrag.engine.agent.sealed_artifact",
     "dlightrag.engine.agent.session",
     "dlightrag.engine.agent.skill_delivery",
     "dlightrag.engine.agent.skill_protection",
     "dlightrag.engine.agent.skill_reads",
     "dlightrag.engine.agent.skill_subject",
+    "dlightrag.engine.agent.skill_withholding",
     "dlightrag.engine.agent.skills",
     "dlightrag.engine.agent.tool_content",
     "dlightrag.engine.agent.tools",
@@ -389,7 +395,7 @@ name = "Of the Modules, only the corpus Module imports RAG"
 type = "forbidden"
 source_modules = ["dlightrag.agent_modules"]
 forbidden_modules = ["dlightrag.engine.rag"]
-ignore_imports = ["dlightrag.agent_modules.corpus.** -> dlightrag.engine.rag.**"]
+ignored_imports = ["dlightrag.agent_modules.corpus.** -> dlightrag.engine.rag.**"]
 
 
 [[tool.importlinter.contracts]]
@@ -497,7 +503,7 @@ type = "forbidden"
 source_modules = ["dlightrag", "dlightrag_memory", "dlightrag_mineru"]
 forbidden_modules = ["asyncpg"]
 allow_indirect_imports = true
-ignore_imports = [
+ignored_imports = [
     "dlightrag.adapters.postgres.** -> asyncpg",
     "dlightrag_memory._storage.** -> asyncpg",
 ]
@@ -589,26 +595,28 @@ name = "The resource domain must not import the tool hosts"
 type = "forbidden"
 source_modules = ["dlightrag.engine.agent.run.resources", "dlightrag.application.answer.resources"]
 forbidden_modules = ["dlightrag.engine.agent.run.children", "dlightrag.agent_modules"]
-# The resolver assembles a Run's resource registry from the model runtime (its one model-facing parameter), and that
-# runtime's Fast composer reads the profile-memory Module; admission, images and links name neither.
-ignore_imports = ["dlightrag.application.answer.resources.resolver -> dlightrag.application.answer.model_runtime"]
 
 [[tool.importlinter.contracts]]
 id = "tools-below-agent"
 name = "Tools are composed per run, never by importing the orchestrator"
 type = "forbidden"
-# Every Module's `tools` module and the two Child tool files; `tests/unit/test_import_contracts.py` fails when a Module's
-# `tools` module is not named here (the wheel gate reads these names as written, so no wildcard).
+# The two Child tool files and every Module file that declares tools (a `tools` module, or any file that builds a
+# `ToolDeclaration`); `tests/unit/test_import_contracts.py` fails when such a file is not named here (the wheel gate reads
+# these names as written, so no wildcard).
 source_modules = [
     "dlightrag.engine.agent.run.children.activity",
     "dlightrag.engine.agent.run.children.subagents",
     "dlightrag.agent_modules.agent_browser.tools",
     "dlightrag.agent_modules.artifacts.tools",
     "dlightrag.agent_modules.connections.tools",
+    "dlightrag.agent_modules.conversations.messages",
+    "dlightrag.agent_modules.conversations.tools",
     "dlightrag.agent_modules.corpus.tools",
     "dlightrag.agent_modules.goals.tools",
     "dlightrag.agent_modules.profile_memory.tools",
     "dlightrag.agent_modules.resources.tools",
+    "dlightrag.agent_modules.schedules.flag",
+    "dlightrag.agent_modules.schedules.own",
     "dlightrag.agent_modules.schedules.tools",
     "dlightrag.agent_modules.web_search.tools",
 ]
@@ -630,7 +638,7 @@ source_modules = ["dlightrag.engine", "dlightrag.application", "dlightrag.adapte
 forbidden_modules = ["playwright"]
 # The transports reach composition through the package root, and composition is the one
 # place that names the adapter.
-ignore_imports = [
+ignored_imports = [
     "dlightrag._compose -> dlightrag.adapters.agent_browser.live",
     "dlightrag._compose -> dlightrag.adapters.agent_browser.pool",
 ]
@@ -642,4 +650,4 @@ type = "forbidden"
 source_modules = ["dlightrag.engine", "dlightrag.application", "dlightrag.adapters.http", "dlightrag.adapters.mcp", "dlightrag.adapters.postgres", "dlightrag.adapters.agent_browser"]
 forbidden_modules = ["opensandbox"]
 # Composition is the one place that names the adapter; the transports reach it through the package root.
-ignore_imports = ["dlightrag._compose -> dlightrag.adapters.opensandbox"]
+ignored_imports = ["dlightrag._compose -> dlightrag.adapters.opensandbox"]

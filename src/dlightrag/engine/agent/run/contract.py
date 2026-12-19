@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """What an Agent Module is to the Run that holds it (ADR 0124, decision 2).
 
-A Module is one capability a Research Run may hold. This is the shape of what it declares: its
+A Module is one capability a Run may hold. This is the shape of what it declares: its
 tools in the order it gives them, the system sections its tools switch on, and the sentence about
 what a Child may not hold that it takes part in. The registry's order is the tools' order, every
 Module's tools being contiguous, so nothing here ranks a tool.
@@ -9,8 +9,8 @@ Module's tools being contiguous, so nothing here ranks a tool.
 A Module is held when its key is among the Run's pins. ``declare`` is pure: it reads its own pin,
 whether the Run is a Child, and which other Modules are held, because declarations depend on one
 another in a cycle (``read_resource``'s schema on the browser, the browser's on the environment,
-``materialize`` on Resources, ``read_resource``'s text on Artifacts), so the held set is computed
-first. ``admit`` decides at the door whether the Run holds the Module, ``restore`` reads the pin
+``materialize`` on Resources, ``read_resource``'s text on Artifacts, the file tools' text on
+Skills), so the held set is computed first. ``admit`` decides at the door whether the Run holds the Module, ``restore`` reads the pin
 back at execution, and ``bind`` builds the tools. ``bind`` is pure and repeatable and acquires no
 resource, because a Run's tools are prepared more than once (the pin probe, validation, every
 Child spawn): whatever a Module must let go of when the Run ends is not something ``bind`` took
@@ -33,17 +33,18 @@ from typing import Any, Protocol, runtime_checkable
 
 from dlightrag.engine.agent.environment.access import AccessScheduler
 from dlightrag.engine.agent.environment.execution import ExecutionEnvironment
+from dlightrag.engine.agent.environment.sandbox import EgressProfile
 from dlightrag.engine.agent.run.agent_browser.run import RunBrowsing
 from dlightrag.engine.agent.run.bindings import (
     ConnectionSurface,
-    ResearchToolClaim,
     RunConnectionBinding,
+    RunToolClaim,
 )
 from dlightrag.engine.agent.run.children.subagents import SubagentHost
 from dlightrag.engine.agent.run.published_artifacts import PublicationLimits
 from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.sealed_artifact import SealedArtifact
-from dlightrag.engine.agent.session.plan import AgentRunPlan, RunShape
+from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.skill_delivery import DeliveryLedger
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
 from dlightrag.engine.agent.skill_subject import SubjectPreparer
@@ -65,6 +66,7 @@ RESOURCES = "resources"
 BROWSER = "browser"
 ENVIRONMENT = "environment"
 ARTIFACTS = "artifacts"
+SKILLS = "skills"
 
 
 def stating[T: ToolDeclaration](tool: T, fact: str) -> T:
@@ -84,14 +86,9 @@ NO_FACTS = NoFacts()
 class Accepted:
     """What a Run was accepted with, as the door pinned it."""
 
-    #: The Plan of the Answer the Run resolved to.
+    #: The Plan the Run was accepted with.
     plan: AgentRunPlan
     prepared: Mapping[str, Any] = field(default_factory=lambda: {})
-
-    @property
-    def research(self) -> bool:
-        """The Run resolved to Research, the only shape that holds Modules' tools."""
-        return self.plan.answer_shape == "research"
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,27 +98,32 @@ class Door:
     owner_id: str
     #: Whoever submits, as the Runtime Policies name them; ``None`` for a turn nobody submitted.
     caller: object | None
-    requested_mode: str
-    #: The modes the Run may still resolve to. Research composes a plan; Fast has no tools.
-    allowed_modes: frozenset[RunShape]
     #: A person started this turn, so it may keep what the owner has the Agent do again.
     person_started: bool
     #: The Run's Web chains can search.
     web_search: bool
     #: What a parent's ``spawn_agent`` states of the models the Run was accepted with.
     model_guidance: str
-
-    @property
-    def research(self) -> bool:
-        return "research" in self.allowed_modes
+    #: How far the sandbox's network reaches for this Run: the Runtime Policy for whoever submitted it, or
+    #: the value the Run it continues was accepted under when nobody did.
+    egress: EgressProfile
+    #: The Agent Session the Run continues and what the turn continues, for a Module that pins
+    #: something of the Session as the Run begins.
+    agent_session_id: str = ""
+    continuation_kind: str | None = None
+    #: The goal a goal round serves, so a Module can tell whose goal it is.
+    goal_id: str | None = None
+    #: The caller asked for a Run that reads nothing of the owner's other conversations, so a Module
+    #: that reaches them does not hold it.
+    independent: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class Admission[P]:
     """One Module's answer at the door.
 
-    ``stored`` is written under today's prepared-input keys whether or not the Module is held,
-    since a Run is executed by whichever process claims it and reads its pins there.
+    ``stored`` is written under the prepared-input keys the Module owns whether or not the Module is
+    held, since a Run is executed by whichever process claims it and reads its pins there.
     """
 
     pin: P | None = None
@@ -149,8 +151,8 @@ class ToolTraits:
     evidence: EvidenceBacking | None = None
     #: A long result is spilled to the workspace and continued by handle.
     spill_bounded: bool = False
-    #: The command line is reported to the delivery ledger.
-    records_execution: bool = False
+    #: What the call did is reported to the delivery ledger: a command line, the lines of a file read.
+    records_delivery: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +211,14 @@ class Shape:
     #: The sentence about what a Child may not hold that ``spawn_agent`` carries: the same for
     #: every Run of the process, whatever it holds.
     child_sentence: str = ""
+    #: The tools the Session finally holds, once a caller narrowed them; ``None`` while the Run's
+    #: whole set stands. A description that names another tool says so only of one the Session has.
+    tools: frozenset[str] | None = None
+
+    def has(self, tool: str, *, unnarrowed: bool) -> bool:
+        """Whether the Session holds *tool*: by name when its tools were narrowed, otherwise as the
+        Run's own set says (*unnarrowed*)."""
+        return unnarrowed if self.tools is None else tool in self.tools
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,8 +234,9 @@ class RunFacts:
 
     owner_id: str = ""
     run_id: str = ""
-    #: The Agent Session the Run continues.
+    #: The Agent Session the Run continues, and the lane of it that is this conversation.
     session_id: str = ""
+    lane_id: str = ""
     workspaces: tuple[str, ...] = ()
     #: What each ``ResolvingModule`` read asynchronously before the Run composed, under its key.
     resolved: Mapping[str, object] = field(default_factory=lambda: {})
@@ -379,7 +390,7 @@ class ResolvingModule(Protocol):
     incompatible, before it costs a model call.
     """
 
-    async def resolve(self, accepted: Accepted, claim: ResearchToolClaim) -> object | None: ...
+    async def resolve(self, accepted: Accepted, claim: RunToolClaim) -> object | None: ...
 
 
 @runtime_checkable

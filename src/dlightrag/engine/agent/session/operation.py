@@ -8,13 +8,13 @@ or nullable phase field is interpreted as state.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from dlightrag.engine.agent.session.effects import ReplayPolicy, canonical_json
 from dlightrag.engine.agent.session.ids import AttemptId, EntryId, IntentId, LaneId, OperationId
-from dlightrag.engine.agent.session.plan import AgentRunPlan
+
+type CompactionCause = Literal["trigger", "provider_context_overflow", "empty_output"]
 
 ToolCallDisposition = Literal[
     "executable",
@@ -30,17 +30,23 @@ TerminalFailureKind = Literal[
     "provider_invalid",
     "plan_unavailable",
     "model_connection_revoked",
+    #: The Host found the request over the model's input limit (or a resource over its budget)
+    #: before sending it: its detail is the public message the Host states of that.
     "context_overflow",
+    #: The provider refused a request as over its context window and no compaction can shorten
+    #: it: there is nothing earlier left to summarize, so asking again would ask the same thing.
+    "provider_context_overflow",
+    #: Every attempt to compact failed; the detail is each attempt's reason, for the operator.
     "compaction_failed",
     "runtime_fault",
     "payload_unrepresentable",
+    #: The provider ended a turn at its output limit with no text and no call, and no compaction
+    #: can make room: asking again would end the same way.
+    "output_truncated",
     "repeated_call_loop",
     #: A write named an identity the store already holds with other content. The transaction
     #: rolled back whole, so the Session is consistent and only this Operation ends.
     "evidence_conflict",
-    #: The Host ended the Answer with a public failure of its own: its detail is what the Host
-    #: states of it, and the Host that wrote it is the one that reads it back.
-    "answer_failed",
 ]
 
 
@@ -60,11 +66,6 @@ class OperationMeta:
             raise ValueError("Operation idempotency key cannot be empty")
         if len(self.acceptance_digest) != 64 or len(self.plan_digest) != 64:
             raise ValueError("Operation Meta digests must be SHA-256")
-
-    @property
-    def answer_shape(self) -> str:
-        """The shape the pinned Plan gives this Operation's Answer."""
-        return AgentRunPlan.from_payload(json.loads(self.plan_json)).answer_shape
 
     def canonical_payload(self) -> dict[str, Any]:
         return {
@@ -260,6 +261,12 @@ class CompactionPending:
     attempt: int
     max_attempts: int
     steers: tuple[AcceptedSteer, ...] = ()
+    #: Why this compaction is asked for. The trigger asks of a history that has grown; where it
+    #: cannot advance, the Run goes on as it is. The provider asks when it refused the request as
+    #: over its context window, and when it ended a turn at its output limit before any text or
+    #: call: there the same request would fail the same way, so a compaction that cannot advance
+    #: ends the Operation instead of sending it again.
+    cause: CompactionCause = "trigger"
     state_type: Literal["compaction_pending"] = "compaction_pending"
 
     def __post_init__(self) -> None:
@@ -399,6 +406,8 @@ def operation_state_payload(state: RunOperationState) -> dict[str, Any]:
             max_attempts=state.max_attempts,
             steers=[item.canonical_payload() for item in state.steers],
         )
+        if state.cause != "trigger":
+            payload["cause"] = state.cause
     elif isinstance(state, CompletionReady):
         payload.update(
             assistant_entry_id=state.assistant_entry_id.value,
@@ -459,6 +468,14 @@ def _batch(payload: dict[str, Any]) -> ToolBatchPlan:
     )
 
 
+def _compaction_cause(value: object) -> CompactionCause:
+    if value == "provider_context_overflow":
+        return "provider_context_overflow"
+    if value == "empty_output":
+        return "empty_output"
+    return "trigger"
+
+
 def decode_operation_state(payload: dict[str, Any]) -> RunOperationState:
     kind = str(payload["state_type"])
     operation_id = OperationId(str(payload["operation_id"]))
@@ -505,6 +522,7 @@ def decode_operation_state(payload: dict[str, Any]) -> RunOperationState:
             attempt=int(payload["attempt"]),
             max_attempts=int(payload["max_attempts"]),
             steers=_steers(payload),
+            cause=_compaction_cause(payload.get("cause")),
         )
     if kind == "completion_ready":
         return CompletionReady(

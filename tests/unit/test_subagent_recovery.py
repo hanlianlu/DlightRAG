@@ -21,7 +21,7 @@ from dlightrag.engine.agent.run.children.subagents import (
     ChildRequest,
     SubagentHost,
 )
-from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, ResearchRuntimeEffects
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, RunRuntimeEffects
 from dlightrag.engine.agent.session.ids import (
     AttemptId,
     EntryId,
@@ -281,7 +281,7 @@ async def test_concurrent_child_tool_cannot_overwrite_parent_dispatch_context():
         reached.set()
         await release.wait()
 
-    parent_effects = ResearchRuntimeEffects(
+    parent_effects = RunRuntimeEffects(
         telemetry=NOOP_TELEMETRY,
         orchestrator=orchestrator,
         prepared=parent_prepared,
@@ -290,7 +290,7 @@ async def test_concurrent_child_tool_cannot_overwrite_parent_dispatch_context():
         fetched_buffer=FetchedResourceBuffer(),
         persist_child_intent=sparse_precreate,
     )
-    child_effects = ResearchRuntimeEffects(
+    child_effects = RunRuntimeEffects(
         telemetry=NOOP_TELEMETRY,
         orchestrator=orchestrator,
         prepared=child_prepared,

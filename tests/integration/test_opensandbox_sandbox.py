@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A Run's processes in a real OpenSandbox server (ADR 0122, slice 1).
+"""A Run's processes in a real OpenSandbox server (ADR 0122).
 
 Skipped unless an OpenSandbox server is named. The server must run the ``docker`` runtime with
 ``dns+nft`` egress, and its ``[storage] allowed_host_paths`` must allow the directory named by

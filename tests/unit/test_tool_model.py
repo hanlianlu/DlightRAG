@@ -54,6 +54,33 @@ async def test_ai_tool_model_accepts_settings_and_owns_provider(monkeypatch) -> 
     provider.aclose.assert_awaited_once()
 
 
+@pytest.mark.parametrize("marks", [True, False])
+async def test_only_a_wire_that_caches_by_marker_is_told_where_the_stable_prefix_ends(
+    monkeypatch, marks: bool
+) -> None:
+    """A wire that caches by the bytes it is sent is sent nothing new: its request is what it was."""
+    provider = AsyncMock()
+    provider.marks_cache_prefix = marks
+    provider.complete_tool_turn.return_value = AssistantTurn(
+        text="done", tool_calls=(), stop_reason="stop"
+    )
+    monkeypatch.setattr(
+        "dlightrag.engine.ai.providers.get_provider",
+        lambda *_args, **_kwargs: provider,
+    )
+    model = ToolModel(
+        ModelSettings(provider="anthropic", model="query-model"),
+        scheduler=ModelScheduler(max_concurrency=1),
+        telemetry=NOOP_TELEMETRY,
+    )
+
+    await model(messages=[{"role": "user", "content": "q"}], tools=[], stable_prefix=1)
+
+    assert ("stable_prefix" in provider.complete_tool_turn.await_args.kwargs) is marks
+    if marks:
+        assert provider.complete_tool_turn.await_args.kwargs["stable_prefix"] == 1
+
+
 async def test_tool_model_routes_streaming_turns_through_the_provider(monkeypatch) -> None:
     provider = AsyncMock()
 
@@ -430,49 +457,7 @@ async def test_compactions_output_cap_reaches_each_wire_as_its_output_limit(
     assert sent == 4000
 
 
-async def test_query_tool_model_retries_empty_final_stream_with_ordinary_kwargs(
-    monkeypatch,
-) -> None:
-    provider = AsyncMock()
-    calls: list[dict[str, object]] = []
-
-    async def empty_tokens():
-        if False:
-            yield ""
-
-    async def answer_tokens():
-        yield "final answer"
-
-    def stream_tool_text(*_args, **kwargs):
-        calls.append(kwargs)
-        return empty_tokens() if len(calls) == 1 else answer_tokens()
-
-    provider.stream_tool_text = stream_tool_text
-    monkeypatch.setattr(
-        "dlightrag.engine.ai.providers.get_provider",
-        lambda *_args, **_kwargs: provider,
-    )
-    settings = _query_settings(
-        model_kwargs={"thinking": {"type": "disabled"}},
-        agentic_model_kwargs={"thinking": {"type": "enabled"}},
-    )
-    model = ToolModel(
-        settings, scheduler=ModelScheduler(max_concurrency=1), telemetry=NOOP_TELEMETRY
-    )
-
-    output = [
-        token
-        async for token in model.stream_text(messages=[{"role": "user", "content": "answer now"}])
-    ]
-
-    assert output == ["final answer"]
-    assert [call["model_kwargs"] for call in calls] == [
-        {"thinking": {"type": "enabled"}},
-        {"thinking": {"type": "disabled"}},
-    ]
-
-
-async def test_query_tool_model_rejects_repeated_empty_final_stream(monkeypatch) -> None:
+async def test_a_summary_that_comes_back_empty_is_an_error_after_one_call(monkeypatch) -> None:
     provider = AsyncMock()
     call_count = 0
 
@@ -494,7 +479,7 @@ async def test_query_tool_model_rejects_repeated_empty_final_stream(monkeypatch)
         _query_settings(), scheduler=ModelScheduler(max_concurrency=1), telemetry=NOOP_TELEMETRY
     )
 
-    with pytest.raises(RuntimeError, match="empty final answer"):
+    with pytest.raises(RuntimeError, match="empty compaction summary"):
         _ = [
             token
             async for token in model.stream_text(
@@ -502,7 +487,8 @@ async def test_query_tool_model_rejects_repeated_empty_final_stream(monkeypatch)
             )
         ]
 
-    assert call_count == 2
+    # The caller that asked for the summary counts the failure and may ask again; this call is one.
+    assert call_count == 1
 
 
 async def test_tool_model_stream_abandonment_closes_provider_iterator(monkeypatch) -> None:

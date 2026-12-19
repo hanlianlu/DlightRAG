@@ -112,7 +112,50 @@ it('hides Mark all read when all loaded open notices are read and summary report
   void dialogEl.open(null);
   await waitFor(() => dialogEl.querySelector<HTMLDialogElement>('#notices-dialog')?.open === true);
   await waitFor(() => dialogEl.querySelector('[data-notice-id="n-read"]') !== null);
-  expect(dialogEl.querySelector('[data-mark-all-read]')).to.equal(null);
+  expect(dialogEl.querySelector('[data-mark-all-read]') === null).to.equal(true);
+
+  dialogEl.close();
+});
+
+it('shows the line a run wrote as the characters it is: no Markdown, no markup, no link', async () => {
+  const line = 'See [this](https://evil.example/login) or https://evil.example/x **now** <b>bold</b> <img src=x onerror=alert(1)>';
+  window.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('/web/api/notices/summary')) {
+      return jsonResponse({unread: {action: 1, alert: 0, info: 0}});
+    }
+    if (url.startsWith('/web/api/notices')) {
+      return jsonResponse({
+        notices: [{
+          ...openNotice('n-run', 7, false),
+          type: 'schedule.flagged',
+          title: '“Watch” has something for you',
+          body: `The run says: “${line}”`,
+          target: {kind: 'conversation', ref: 'conversation-1'},
+          resolution: 'reader',
+        }],
+        next_cursor: null,
+      });
+    }
+    return jsonResponse({}, 200);
+  }) as typeof fetch;
+
+  const dialogEl = document.createElement('dl-notices-dialog') as DlNoticesDialog;
+  dialogEl.handles = createAppHandles();
+  document.body.append(dialogEl);
+  void dialogEl.open(null);
+  await waitFor(() => dialogEl.querySelector('[data-notice-id="n-run"]') !== null);
+
+  const row = dialogEl.querySelector<HTMLElement>('[data-notice-id="n-run"]')!;
+  const body = row.querySelector<HTMLElement>('[data-body]')!;
+  // The text is exactly what the run wrote, between the type's words.
+  expect(body.textContent).to.equal(`The run says: “${line}”`);
+  // Nothing in it became an element: no link, no image, no bold, no tag.
+  expect(body.children.length).to.equal(0);
+  expect(row.querySelector('[data-body] a, [data-body] img, [data-body] b, [data-body] strong') === null).to.equal(true);
+  // The only way out of the row is its own place to act, which is inside the application.
+  const actions = [...row.querySelectorAll<HTMLElement>('button, a')];
+  expect(actions.every((action) => action.tagName === 'BUTTON')).to.equal(true);
 
   dialogEl.close();
 });

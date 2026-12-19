@@ -9,7 +9,7 @@ the other without knowing which is which.
 
 import logging
 from collections import Counter
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 from urllib.parse import urlparse
 
@@ -17,7 +17,6 @@ from dlightrag.engine.evidence.citations.contracts import SourceReference
 from dlightrag.engine.evidence.citations.reference import markdown_references
 from dlightrag.engine.evidence.citations.sources import can_project_workspace_visual
 from dlightrag.engine.evidence.citations.utils import context_chunk_key
-from dlightrag.engine.evidence.model import EvidenceItem, PassageItem
 
 logger = logging.getLogger(__name__)
 
@@ -25,11 +24,9 @@ logger = logging.getLogger(__name__)
 def evidence_images_from_sources(
     sources: list[SourceReference],
     *,
-    evidence: Iterable[EvidenceItem] = (),
     visual_workspaces: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return cited visual assets in a transport-neutral shape."""
-    sent = _answer_image_sent_by_chunk(evidence)
     chunk_counts = Counter(
         chunk.chunk_id for source in sources for chunk in (source.chunks or []) if chunk.chunk_id
     )
@@ -63,7 +60,6 @@ def evidence_images_from_sources(
                     "url": url,
                     "thumbnail_url": thumbnail_url,
                     "label": label,
-                    "answer_image_sent": sent.get(image_id, sent.get(chunk_id, True)),
                 }
             )
             seen.add(image_id)
@@ -81,7 +77,7 @@ def held_evidence_images(
 
     A corpus chunk is evidence because retrieval chose it. A screenshot, or a picture the Agent
     viewed on a page it fetched, is evidence because the Agent looked at it -- and until recently
-    the second kind had no way into the Answer at all: a Research Run on an empty corpus could read
+    the second kind had no way into the Answer at all: a Run on an empty corpus could read
     a dozen photographs and place none of them, which left the Model describing pictures in prose
     because the product gave it nowhere to put them.
 
@@ -120,9 +116,6 @@ def held_evidence_images(
                 "workspace": "",
                 "chunk_id": "",
                 "source_ref": "",
-                # The Run prepared these pixels before attaching them, so there is nothing left for
-                # the Answer stage to compress and nothing to describe to a model.
-                "answer_image_sent": True,
             }
         )
     return images
@@ -136,14 +129,6 @@ def _placed_evidence_ids(answer: str) -> set[str]:
         if scheme.lower() == "evidence" and evidence_id:
             ids.add(evidence_id)
     return ids
-
-
-def _answer_image_sent_by_chunk(evidence: Iterable[EvidenceItem]) -> dict[str, bool]:
-    return {
-        item.key: item.visual is None or item.visual.sent is not False
-        for item in evidence
-        if isinstance(item, PassageItem) and item.chunk_id
-    }
 
 
 def _public_render_url(value: str | None) -> str | None:

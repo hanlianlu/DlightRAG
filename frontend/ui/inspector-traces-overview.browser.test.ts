@@ -117,11 +117,11 @@ it('draws the dossier: the bar, what was delivered, the agents and a calm Run qu
   const dock = await mount(sourceFor().source, 800);
   await waitFor(() => dossier(dock) !== null);
   const panel = dossier(dock)!;
-  expect(panel.querySelector('[data-bar]'), 'the Run\'s composition').to.not.equal(null);
-  expect(panel.querySelector('[data-delivery]'), 'what the Run delivered').to.not.equal(null);
-  expect(panel.querySelector('[data-ledger]'), 'its agents as a ledger').to.not.equal(null);
-  expect(panel.querySelector('[data-agent-row][data-agent="main"]')).to.not.equal(null);
-  expect(panel.querySelector('[data-agent-row][data-agent="a"]')).to.not.equal(null);
+  expect(panel.querySelector('[data-bar]') !== null, 'the Run\'s composition').to.equal(true);
+  expect(panel.querySelector('[data-delivery]') !== null, 'what the Run delivered').to.equal(true);
+  expect(panel.querySelector('[data-ledger]') !== null, 'its agents as a ledger').to.equal(true);
+  expect(panel.querySelector('[data-agent-row][data-agent="main"]') !== null).to.equal(true);
+  expect(panel.querySelector('[data-agent-row][data-agent="a"]') !== null).to.equal(true);
   const attention = panel.querySelector<HTMLElement>('[data-attention]')!;
   expect(attention.textContent).to.contain('Failed 1');
   expect(attention.textContent).to.contain('Repeated 1');
@@ -152,8 +152,7 @@ it('opens the agent a finding belongs to when that is not the agent on show', as
   dock.querySelector<HTMLElement>('[data-finding][data-agent="a"]')!.click();
   await waitFor(() => session(dock).childSessionId === 'a');
   await waitFor(() => (dock.textContent ?? '').includes('The child finished.'));
-  expect(dock.querySelector('dl-agent-session [data-focus="true"]'), 'the delivery step was not on the page')
-    .to.equal(null);
+  expect(dock.querySelector('dl-agent-session [data-focus="true"]') === null, 'the delivery step was not on the page').to.equal(true);
 });
 
 it('selects an agent from its ledger row, and clears the finding\'s ring', async () => {
@@ -166,7 +165,7 @@ it('selects an agent from its ledger row, and clears the finding\'s ring', async
 
   dock.querySelector<HTMLElement>('[data-agent-row][data-agent="a"]')!.click();
   await waitFor(() => session(dock).childSessionId === 'a');
-  expect(dock.querySelector('dl-agent-session [data-focus="true"]')).to.equal(null);
+  expect(dock.querySelector('dl-agent-session [data-focus="true"]') === null).to.equal(true);
 });
 
 it('marks the agent on show as current across the dossier, and moves the mark with the page', async () => {
@@ -225,7 +224,7 @@ it('says it is loading, and that the Run has no panel until it has a step', asyn
   expect(served.some((request) => request.path.endsWith('/overview'))).to.equal(true);
   release(Response.json(runOverview()));
   await waitFor(() => dossier(dock) !== null);
-  expect(dock.querySelector('[data-overview-loading]')).to.equal(null);
+  expect(dock.querySelector('[data-overview-loading]') === null).to.equal(true);
 
   // A Run that states no steps draws no Run panel at all: the agent page is the view.
   document.body.replaceChildren();
@@ -233,7 +232,7 @@ it('says it is loading, and that the Run has no panel until it has a step', asyn
   const empty = await mount(sourceFor().source, 800);
   await waitFor(() => shown(empty).includes('Main agent'));
   await settle(30);
-  expect(empty.querySelector('[data-overview]')).to.equal(null);
+  expect(empty.querySelector('[data-overview]') === null).to.equal(true);
   expect(rows(empty)).to.deep.equal([]);
 });
 

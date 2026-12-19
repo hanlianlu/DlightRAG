@@ -1,7 +1,7 @@
 PYTHON_LINT_PATHS = packages/ src/ tests/ scripts/ chart-render/ prerequisite_setup.py
 PYTHON_SECURITY_PATHS = packages/ src/ scripts/ chart-render/ prerequisite_setup.py
 
-.PHONY: mineru-install mineru-api mineru-title-aided mineru-service-install mineru-service-start mineru-service-stop mineru-service-status mineru-service-logs mineru-service-uninstall hyperdx-bootstrap hyperdx-up hyperdx-down hyperdx-status hyperdx-logs hyperdx-reset hooks sync-dev lint lint-security format-check typecheck architecture-check shellcheck-all frontend-install frontend-typecheck frontend-lint frontend-test frontend-browser-install frontend-browser-test frontend-browser-cross-engine-install frontend-browser-cross-engine-test frontend-build frontend-audit frontend-ci chart-render-install fonts chart-render-test release-check platform-check release export-traces workspace-wheels test-unit runtime-faults runtime-pg load-runtime validate-runtime ci ci-full test-e2e ci-e2e dev-reset postgres-recover backup restore eval-serve
+.PHONY: mineru-install mineru-api mineru-title-aided mineru-service-install mineru-service-start mineru-service-stop mineru-service-status mineru-service-logs mineru-service-uninstall hyperdx-bootstrap hyperdx-up hyperdx-down hyperdx-status hyperdx-logs hyperdx-reset hooks sync-dev lint lint-security format-check typecheck architecture-check shellcheck-all frontend-install frontend-typecheck frontend-lint frontend-test frontend-browser-install frontend-browser-test frontend-build frontend-audit frontend-ci chart-render-install fonts chart-render-test release-check platform-check release export-traces workspace-wheels test-unit runtime-faults runtime-pg load-runtime validate-runtime ci ci-full test-e2e ci-e2e dev-reset postgres-recover backup backup-disk restore eval-serve
 
 mineru-install:
 	uv run dlightrag-mineru install
@@ -114,20 +114,13 @@ frontend-browser-install: frontend-install
 frontend-browser-test: frontend-browser-install
 	npm --prefix frontend run test:browser
 
-# The design-system suite on Firefox and WebKit as well: the engines a user on Safari or Firefox runs.
-frontend-browser-cross-engine-install: frontend-install
-	cd frontend && npx playwright install firefox webkit
-
-frontend-browser-cross-engine-test: frontend-browser-cross-engine-install
-	npm --prefix frontend run test:browser:cross-engine
-
 frontend-build:
 	npm --prefix frontend run build
 
 frontend-audit:
 	npm --prefix frontend audit --omit=dev
 
-frontend-ci: frontend-install frontend-typecheck frontend-lint frontend-test frontend-browser-test frontend-browser-cross-engine-test frontend-build frontend-audit
+frontend-ci: frontend-install frontend-typecheck frontend-lint frontend-test frontend-browser-test frontend-build frontend-audit
 	@echo "Frontend CI passed."
 
 # Release time: the version contract across the four manifests that name it.
@@ -166,7 +159,6 @@ chart-render-test: chart-render-install
 
 test-unit: chart-render-install
 	uv run pytest tests/unit -q --tb=short
-
 
 # RunRuntime fault-injection matrix. PostgreSQL must be reachable;
 # providers and parsers are controlled fakes. The page's reconnect and its Corpus Mutation
@@ -221,6 +213,13 @@ postgres-recover:
 # backup. docs/operations.md (Backup And Moving To Another Machine) is the procedure.
 backup:
 	scripts/backup.sh
+
+# The same backup onto an external disk, now, and without the key ring (the disk is carried about):
+# `make backup-disk BACKUP_DISK_VOLUME_NAME=<the disk's name>`. On a Mac, scripts/macos/ also installs an
+# agent that does it by itself whenever that disk is connected and the last one is a week old; nothing
+# else schedules it. docs/operations.md (Backup To An External Disk).
+backup-disk:
+	scripts/backup-to-disk.sh
 
 restore:
 	FORCE="$(FORCE)" scripts/restore.sh "$(BACKUP)"

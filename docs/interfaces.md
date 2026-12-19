@@ -48,7 +48,9 @@ finally:
 | `artifact_bindings` | Validated parsed destination → resource id bindings for this document. Available and unavailable resources share this resolution path. Each Artifact descriptor carries its own document's bindings. |
 | `usage` | Root, child, and inclusive provider usage when available. |
 | `evidence` | Counts of admitted chunks, entities, relationships, and cited sources. |
-| `attestation` | Per-Artifact record derived from the Run's own durable records: the event log says which Tool calls ran, crossed with the Session transcript by `call_id` so only a call the log shows executed supplies its full arguments: `status` (`attested`, `unattested`, `unknown`), the `skill`, the declared `verifier`, a `reason` when not attested, the `basis` an attested record rests on, and `required_reads_missing` (evidence beside the verdict; `null` means the records cannot settle it). `attested` means a command recorded in this Run named the Skill's verifier; it is evidence the verifier ran, not proof it ran over this file. The REST and Web projections stamp it on each Artifact; MCP `get_run` does not stamp it today. The record never withholds an Artifact: a Run whose records name an unattested verifier is served with the record beside its files, and a verdict that names no verifier (no Skill, a Skill that declares none, an unreadable declaration, a log that cannot name the Skill) is served the same way. |
+| `link_cards` | At most three cards, each `{url, title, description, site, image}`, for links the answer's Markdown makes to a page that declares itself a video in its own metadata; any other link stays as written ([ADR 0026](adr/0026-a-video-artifact-plays-and-a-video-link-is-a-card.md)). |
+| `source_access` | The stored result's record of how far the Run reached each public source: one `{url, resource_id, access, given_urls?}` entry per source, `access` being the furthest reach (`read`, `copied` or `excerpt`; see [Sources](#sources)). Reader projections state it as `access` on the source instead of repeating the record. |
+| `attestation` | Per-Artifact record derived from the Run's own durable records: the event log says which Tool calls ran, crossed with the Session transcript by `call_id` so only a call the log shows executed supplies its full arguments: `status` (`attested`, `unattested`, `unknown`), the `skill`, the declared `verifier`, a `reason` when not attested, the `basis` an attested record rests on, and `required_reads_missing` (evidence beside the verdict: the documents a loaded Skill declares that the Session did not read to their last line, counted over the Runs of the conversation's branch the Run continues and not the Run alone; `null` means the records cannot settle it). `attested` means a command recorded in this Run named the Skill's verifier; it is evidence the verifier ran, not proof it ran over this file. The REST and Web projections stamp it on each Artifact; MCP `get_run` does not stamp it. The record never withholds an Artifact: a Run whose records name an unattested verifier is served with the record beside its files, and a verdict that names no verifier (no Skill, a Skill that declares none, an unreadable declaration, a log that cannot name the Skill) is served the same way. |
 | `parent_run_id`, `continuation_kind` | Follow-up/fork lineage. A continuation injects no history: it derives it from its Session branch point. |
 
 A Resource handle a later turn may name includes a Published Artifact of the same Agent
@@ -82,9 +84,11 @@ visual search.
 An upload is admitted only when an Answer Run can read it
 ([admission rule](resource-reading.md#registration-and-acquisition)). REST and
 the Web refuse any other upload at acceptance with HTTP 422 and
-`error_kind: UNSUPPORTED_ATTACHMENT_TYPE`, naming its type; nothing is stored. A
+`error_kind: unsupported_attachment_type`, naming its type; nothing is stored. A
 link is not an upload: it is admitted whatever its address names and read under
-the public Web acquisition contract. MCP accepts links only.
+the public Web acquisition contract, except that a link whose address or declared
+type names an image is fetched and verified when the request is accepted. MCP
+accepts links only.
 
 ## Ingestion
 
@@ -98,8 +102,8 @@ bounds: each file under `corpus.ingestion.max_upload_bytes`, the whole request
 under `interfaces.max_upload_size_mb`, and at most 100 files. A single upload may
 provide a 64-character hexadecimal
 `content_sha256`; mismatch rejects acceptance and deletes the Run-exclusive
-staging directory. Every REST mutation requires `Idempotency-Key` (422 without
-it).
+staging directory. Every Corpus Mutation route requires `Idempotency-Key` (422
+without it).
 
 ```bash
 curl -X POST http://localhost:8100/runs/corpus/ingest \
@@ -305,19 +309,20 @@ cursors return 422 before storage access.
 | Field | Endpoint | Default | Description |
 |---|---|---|---|
 | `query` | both | required | Query text |
-| `mode` | answer | `auto` | `auto`, `fast`, or `research` |
 | `workspace` | both | configured default | One workspace |
 | `workspaces` | both | unset | Explicit federated workspace list |
 | `all_workspaces` | both | `false` | Every workspace visible to the caller; exclusive with explicit selection |
 | `top_k` | both | config | KG entity/relationship breadth |
 | `chunk_top_k` | both | config | Text/visual candidate breadth |
-| `federated_rerank` | retrieve | `false` | Rerank the merged multi-workspace candidate pool when a reranker is configured |
+| `federated_rerank` | both | `false` | Rerank the merged multi-workspace candidate pool when a reranker is configured |
 | `bm25_query` | retrieve | query-derived | Optional lexical override; REST/MCP cap it at 1,024 characters |
 | `query_images` | retrieve | none | Up to three current images for visual search |
-| `attachments` | answer | none | Link descriptors or multipart files used only by this answer |
+| `attachments` | answer | none | Link descriptors `{url, filename?}` (HTTP or HTTPS, no embedded credentials) or multipart files used only by this answer. At most `answer.generation.max_attachments` in all; more is HTTP 413 |
 | `semantic_highlights` | answer | `false` | Add answer-aware source highlights when globally enabled |
-| `history` | answer | none | Up to 100 caller-supplied user/assistant messages. Independent `/answer` calls re-send whatever they need. A follow-up or fork injects none: the Agent Session fold at the branch point is the context. |
+| `history` | answer | none | Up to 100 caller-supplied user/assistant messages of 1–16,000 characters each. A call that is not a follow-up or fork re-sends whatever history it needs. A follow-up or fork injects none: the Agent Session fold at the branch point is the context. |
 | `effort` | answer | unset | Agent effort for this Run's answering agent: `low`, `high`, or `max` |
+| `timezone` | answer (REST, MCP and Web) | unset | IANA time zone name of the person asking, such as `Asia/Shanghai`: the Run states its start in that zone as well as UTC. None, empty and blank mean UTC only. A name this server's database does not know is refused over REST and MCP and left out over the Web |
+| `independent` | answer (REST, MCP and Web) | `false` | Run with no tool that reaches the owner's other conversations (`read_conversation`, `copy_from_conversation`, `send_to_conversation`) and without the messages other conversations sent its own; Profile Memory is unaffected. A REST or MCP Run is not independent unless it asks. In the Web it is a property of the conversation, asked by the first message or by the `/goal` command that starts the conversation's first round (`independent` in the command's body); a conversation that already has a turn is what it began as, and a later asking is ignored |
 | `filters` | both | none | Built-in and custom metadata filters |
 
 `all_workspaces` is authorization-relative. `None` and `[]` mean omission;
@@ -329,13 +334,46 @@ subagent keeps the level configured for its own role, and a Run that omits the
 field keeps the deployment default. The value is refused with a validation error
 when it is not one of the three. A level below what the answering model can express is
 clamped by the engine to the nearest supported one, preferring the higher neighbour, and
-a choice the deployment cannot apply at all — a Fast answer, a model that names no
+a choice the deployment cannot apply at all — a model that names no
 non-off level, or a role whose reasoning belongs to raw model kwargs — is accepted and
 ignored rather than failed; the Run trace's `agent_effort` states the requested level and
 what ran. The accepted Run records the choice in its prepared input, and the
 submission's idempotency fingerprint distinguishes it, so reusing a submission
 id with another effort is a conflict rather than a replay. [ADR 0014](adr/0014-caller-chosen-agent-effort.md)
 owns the decision.
+
+`timezone` is a fact of the request and no setting of its owner: no owner holds one, and nothing of it is written to
+Profile Memory. A Run that is given one has one line of clock at the end of its request, after the transcript: the
+owner's local time first (its weekday, date and time, the zone and its offset at that moment) and then the same moment in
+UTC; one that is given none states UTC alone. Names are the
+database's own, case and all, which is what a browser reports: the Web sends
+`Intl.DateTimeFormat().resolvedOptions().timeZone` with every submission, and the server's database holds the legacy
+names browsers still use (`Asia/Calcutta`, `Europe/Kiev`). An offset (`+08:00`), an abbreviation (`CST`) or any text
+that names no zone is a validation error over REST and MCP, where the caller wrote it. The Web does not write it: a browser's copy of
+the database is not this server's (a newer or older one, or the `Etc/Unknown` a browser reports when it cannot tell), so a
+name the server does not know is left out of the Web's submissions and commands, JSON and multipart alike, and the Run states UTC
+alone, as for a browser that says nothing; only a value that is no text is refused. An empty or blank `timezone` is no zone on
+every surface. The accepted Run keeps the zone in its prepared input and, where one was
+named, in the accepted input that outlives it, and the submission's idempotency fingerprint distinguishes it, so
+reusing a submission id with another zone is a conflict rather than a replay. A Run nobody submits is for the person
+who wrote last: a goal round, a queued message's turn and a turn a message woke take the zone of the conversation's
+newest Run, and a follow-up or fork over REST or MCP, which have no option for it, the zone of the Run they continue.
+A Schedule's Fire is for the Schedule's own zone (the one its cadence is read in), whatever the conversation it goes in
+was last asked from. The Web sends the browser's zone with every conversation command too (`timezone` in the command's body), and a `/goal` that creates a goal starts its first round in it, which is what a conversation with no turn yet has to go on; the rounds after it take it from the one before, and a command that names none (another client, a resume) starts its round in the conversation's newest.
+
+`independent` asks for a Run that does not depend on what came before in the owner's other conversations
+([ADR 0019](adr/0019-turn-accurate-forking-and-the-carry-point.md)). Acceptance pins it with the Run's other
+pins, so the Run's tools are what it was accepted with in whichever process claims it: none of the three conversation
+tools is declared, and the block of messages other conversations sent to its own conversation is not read (the messages
+stay in that conversation's record). It does not reach Profile Memory, which is the owner's across conversations and keeps
+its own switch. A follow-up or fork of an independent Run is independent, as it was accepted, and so is a goal round of one.
+On the Web the first turn of a new conversation chooses it: `POST /web/api/answer` takes `independent` (a JSON field, or
+`independent=true` in the form), the top bar offers it as a toggle button named "Independent run" (`#independent-btn`, `aria-pressed`) before the Agentspace button until the conversation has a turn,
+and a later turn is accepted as the conversation began whatever its request says. The conversation's history states it
+(`independent`, beside `conversation`), which is what draws the read-only mark in the top bar, where the toggle was. The
+idempotency fingerprint distinguishes it, so reusing a submission id with the option changed is a conflict. A
+[Schedule](#schedules) asks for it once, when it is made (`independent` on the Schedule), and every Run it starts is
+accepted as that Schedule asked.
 
 An administrator may also set a ceiling on how high a caller's Answers run (the
 `agent_effort_ceiling` [Runtime Policy](#runtime-policies)). The Run is pinned to the ceiling
@@ -345,7 +383,7 @@ role was configured with. A level above the ceiling is not refused: it runs at t
 the model offers at or below the ceiling, and a model that offers none runs at its lowest. The
 ceiling is no part of the idempotency fingerprint, so an edit between a submission and its retry
 leaves the retry a replay, and it never reaches a Run already accepted. The trace's
-`agent_effort` is `{requested, ceiling, effective}`, with `ignored` (`fast`, `raw_kwargs` or
+`agent_effort` is `{requested, ceiling, effective}`, with `ignored` (`raw_kwargs` or
 `no_level`) where the Run's agent could not be bounded and `above_ceiling: true` where the model's
 lowest level is above the ceiling. [ADR 0042](adr/0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md)
 owns the decision.
@@ -382,7 +420,7 @@ curl -X POST http://localhost:8100/answer \
 ```
 
 There is no public `/query` route, inline remote Retrieval result, or ephemeral
-Answer mode. `POST /retrieve` and `POST /answer` persist a Run and return HTTP
+answer. `POST /retrieve` and `POST /answer` persist a Run and return HTTP
 202. A Retrieval descriptor differs only in `run_kind: "retrieval"`:
 
 ```json
@@ -393,9 +431,29 @@ Answer mode. `POST /retrieve` and `POST /answer` persist a Run and return HTTP
   "status": "queued",
   "status_url": "/runs/019…",
   "events_url": "/runs/019…/events",
-  "cancel_url": "/runs/019…"
+  "cancel_url": "/runs/019…",
+  "session_id": "019…",
+  "parent_run_id": null,
+  "continuation_kind": null
 }
 ```
+
+`session_id` is the Agent Session an Answer Run belongs to (null for a Retrieval or a Corpus Mutation), and
+`parent_run_id` and `continuation_kind` name the Run a follow-up or fork continues. The MCP descriptor
+carries `run_id`, `run_kind`, `lane`, `status`, `cancel_requested`, `parent_run_id`, `continuation_kind` and
+`created_at`, and no URLs.
+
+Every Answer Run is the agent, and an Answer request has no mode: the one thing a caller chooses about how a
+Run runs is its [`effort`](#request-fields). A caller that wants only retrieval and does its own generation
+(its own model, its own prompt and citations) uses `/retrieve` and not `/answer`: no agent runs and no Answer
+is written. Over REST it is `POST /retrieve`, with
+a JSON body of `query` and, from the table above, the workspace selection (`workspaces` or `all_workspaces`), `top_k`,
+`chunk_top_k`, `federated_rerank`, `bm25_query`, `filters` and `query_images`, and an optional `Idempotency-Key` header. Over MCP it
+is the `retrieve` tool, which takes the same fields as arguments and `idempotency_key`. Each returns the Retrieval Run's
+descriptor at once: REST follows it with `GET /runs/{run_id}` or `GET /runs/{run_id}/events`, MCP polls `get_run`, and the
+terminal result is the canonical Retrieval result shown under
+[Run Lifecycle and Answer Endpoints](#run-lifecycle-and-answer-endpoints): `contexts`, every retrieved source, `trace` and
+`image_descriptions`.
 
 ### Run Lifecycle and Answer Endpoints
 
@@ -403,19 +461,19 @@ Answer mode. `POST /retrieve` and `POST /answer` persist a Run and return HTTP
 |---|---|
 | `POST /retrieve` | Accept a Retrieval Run and return its descriptor. Optional `Idempotency-Key` replays the same normalized request; conflicting reuse returns 409. |
 | `POST /answer` | Accept an Answer Run. Optional `Idempotency-Key` replays the same normalized request; conflicting reuse returns 409. |
-| `GET /runs` | List this owner's runs oldest-first; `after` + `limit` (1–100, default 50). |
-| `GET /runs/{run_id}` | Return common kind, lane, status, cancellation, phase, progress, error, and terminal result fields. |
+| `GET /runs` | List this owner's runs oldest-first; `after` (a run id) + `limit` (clamped to 1–100, default 50). `workspace` instead lists the Corpus Mutation Runs of that workspace that the caller may see, and needs the file-listing access on it. |
+| `GET /runs/{run_id}` | Return the descriptor plus `phase`, `durable_progress_version`, `cancel_requested`, `result`, `error_kind`, `error_message`, `repair_reason`, `repair_remedy`, `created_at`, `started_at` and `finished_at`. |
 | `GET /runs/{run_id}/events` | Reconnectable SSE; resume with `Last-Event-ID` or integer `after`. |
-| `DELETE /runs/{run_id}` | Idempotent cancellation; 200 if terminal, otherwise 202. |
+| `DELETE /runs/{run_id}` | Idempotent cancellation; 200 once the Run is cancelled or already terminal, 202 while its worker has yet to observe the request, 409 for a Corpus Mutation Run past its upstream handoff. |
 | `POST /runs/{run_id}/resume` | Requeue an authorized Corpus Mutation Run from `phase=waiting_for_repair`; 409 for every other lifecycle state. |
 | `GET /answer/{run_id}/artifacts` | List Answer Artifact descriptors/outcome; 409 before a result exists. |
 | `GET /answer/{run_id}/artifacts/{resource_id}` | Stream Answer Artifact bytes with Range support; `download=true` forces attachment. |
 | `GET /answer/{run_id}/artifacts/{resource_id}/presentation` | Project an available Markdown Artifact as typed `AnswerResponse`, including that Artifact's validated citation sources. |
-| `POST /answer/{run_id}/steer` | Queue an instruction for live Research. |
-| `POST /answer/{run_id}/follow-up` | Create a child run that appends to the selected terminal run's Lane. It injects no history; the fold at the tip is the context. |
-| `POST /answer/{run_id}/fork` | Create a sibling branch from the state that run settled at. It injects no history; the fold at the Fork Point is the context. |
-| `GET /answer/{run_id}/transcript` | Return bounded canonical ancestry. Each message carries its Session `sequence` and `at`, the moment its entry was written (UTC ISO 8601 with a `Z`), which is what a client times a step by: a Tool's own time is the gap between the message that called it and the result's. A message states what was said and done, never the model, parameters, prompt digests or timings of the call that made it: those stay in the Session ([ADR 0043](adr/0043-a-step-records-the-model-parameters-and-prompt-digests-it-ran-on.md)). |
-| `GET /answer/{run_id}/transcript/search` | Return the messages of **every agent of that Run** that hold **every word** of `q` (1–200 characters). The words are split on whitespace and punctuation, a quoted `"…"` stays whole, and a run of Han is read **as written**; only when those words match nothing does a second pass ask for **any** of their characters, and the answer's `match` says which pass answered (`all` or `any`). Every word is matched with `ILIKE`, the shape a `pg_trgm` index over the words stored beside each entry serves — a word of one or two characters cannot use it and is scanned, which is stated where the index is declared. Answers are ordered the Run's own agent first and oldest first within an agent, `limit` bounds what one agent contributes (100), and `total` states how many messages the Run holds before that bound, so a shortened list is never silent. Every hit carries the words in their neighbourhood as `snippet` (up to 800 characters, centred on the first word that appears, so a reader can read past the match in place), names its agent (`agent`, `main` for the Run's own) and that agent's task (`agent_label`), and the answer states the words it read as `terms` — which is what a client marks, so a mark always agrees with the match. There is no cursor: one Run is the scope. |
+| `POST /answer/{run_id}/steer` | Queue an instruction for the live Run: body `{content}` (1–20,000 characters); 202 with `{run_id, control_sequence, kind}`, 409 when the Run is not live. |
+| `POST /answer/{run_id}/follow-up` | Create a child run that appends to the selected terminal run's Lane: body `{content}` (the question, 1–20,000 characters), optional `Idempotency-Key`; 202 with the descriptor, 409 unless the Run is terminal and the caller's. It injects no history; the fold at the tip is the context. |
+| `POST /answer/{run_id}/fork` | Create a sibling branch from the state that run settled at: the same body, key and statuses as follow-up. It injects no history; the fold at the Fork Point is the context. |
+| `GET /answer/{run_id}/transcript` | Return the newest `limit` messages (1–100, default 20) of the conversation's lane as `{run_id, status, messages}`. Each message carries its Session `sequence` and `at`, the moment its entry was written (UTC ISO 8601 with a `Z`), which is what a client times a step by: a Tool's own time is the gap between the message that called it and the result's. A message states what was said and done, never the model, parameters, prompt digests or timings of the call that made it: those stay in the Session ([ADR 0043](adr/0043-a-step-records-the-model-parameters-and-prompt-digests-it-ran-on.md)). |
+| `GET /answer/{run_id}/transcript/search` | Web only, under `/web/api`. Return the messages of **every agent of that Run** that hold **every word** of `q` (1–200 characters). The words are split on whitespace and punctuation, a quoted `"…"` stays whole, and a run of Han is read **as written**; only when those words match nothing does a second pass ask for **any** of their characters, and the answer's `match` says which pass answered (`all` or `any`). Every word is matched with `ILIKE`, the shape a `pg_trgm` index over the words stored beside each entry serves — a word of one or two characters cannot use it and is scanned, which is stated where the index is declared. Answers are ordered the Run's own agent first and oldest first within an agent, `limit` bounds what one agent contributes (100), and `total` states how many messages the Run holds before that bound, so a shortened list is never silent. Every hit carries the words in their neighbourhood as `snippet` (up to 800 characters, centred on the first word that appears, so a reader can read past the match in place), names its agent (`agent`, `main` for the Run's own) and that agent's task (`agent_label`), and the answer states the words it read as `terms` — which is what a client marks, so a mark always agrees with the match. There is no cursor: one Run is the scope. |
 | `GET /answer/{run_id}/overview` | Web only, under `/web/api`. The Inspector's Run-level overview: whole-Run facts only, never a page of steps. `{run_id, totals: {steps, kinds: {thinking, tool, say, answer, instruction, delivery}, decisions, marks: {failed, degraded, repeated, redirect}, tool_time_ms}, agents: [{agent, label, order, steps, tool_calls, marks, tool_time_ms, first_at, last_at}], findings: [{agent, sequence, kind, at, name, subject, outcome, marks, excerpt}], findings_total, usage}`. `agents` are the roster's agents in roster order, the Run's own first (`main`); every count covers the whole Run, not a loaded page. `findings` are the steps the whole Run's mechanical marks name plus its `delivery` (checkpoint) steps, in merge order, capped at 40 with the uncapped `findings_total`: each carries its mark words and the first line of its already-masked content (at most 160 characters), and a thinking step is never a finding, so no reasoning travels. `usage` is the Run result's own `{usage_details, child_usage_details, inclusive_usage_details}` record when the record states one, else `null` — never zeros, and never recomputed. Agent labels and finding excerpts pass the reader content gate (ADR 0061). `Cache-Control: private, no-cache`; the `ETag` is derived from the Run version the read was built under and a matching `If-None-Match` answers `304`. 404 for an unknown or foreign Run. What the panel renders, and why the Run grain is an overview and not a step index, is [ADR 0085](adr/0085-the-run-panel-is-an-overview-and-steps-belong-to-the-agent-page.md). |
 | `GET /answer/{run_id}/steps/search` | Web only, under `/web/api`. The one step list the Run panel walks: the steps whose messages hold the search's words across **every agent of the Run** — the same match `/transcript/search` performs — paged newest page first. `q` is required (1–200 characters), `limit` is 1–200 (default 100), and `before` is the `next_before` the previous page stated. The answer is `{run_id, steps[], next_before, matched, terms, match}`: each step names its agent (`main` or a Child Session id), `agent_label`, `at`, `kind` (`tool`, `say`, `answer`, `instruction`, or `delivery` — a thinking step never appears, because a search row names the message's actionable step and the list states no reasoning), the Tool `name`/`subject`/`outcome`/`duration_ms` where it is one, its `sequence`, a bounded `excerpt`, and the mechanical `marks` the whole Run states about it; `matched` is how many matching steps the Run holds, and `terms`/`match` state the words the search read. The cursor names the step's kind as well as its agent and sequence, so a page boundary cannot split one message's thought from its words. `Cache-Control: private, no-store`. 404 for an unknown or foreign Run; 422 for a cursor this route did not state. |
 | `GET /answer/{run_id}/feedback` | Web only, under `/web/api`. Whether the owner is offered feedback, and the judgements they gave the messages of that Run: `{run_id, enabled, feedback: [{agent, sequence, value, reasons, note, updated_at}]}`. The Run's own agent comes first, then each Child, and within an agent the oldest message first. `enabled` is false where the `answer_feedback` [Runtime Policy](#runtime-policies) turns feedback off for the caller, and `feedback` is then empty without being read. |
@@ -425,10 +483,16 @@ Answer mode. `POST /retrieve` and `POST /answer` persist a Run and return HTTP
 | `GET /answer/{run_id}/children/{child_session_id}` | Bounded Child Session observation: public status (with the roster's `started_at`, `finished_at`, `pending_questions`, `result_sequence`, and `feedback`), transcript tail, queued/consumed controls, questions, and Evidence handles. `limit` 1–100, default 20. |
 | `POST /answer/{run_id}/children/{child_session_id}/control` | Steer, continue, or cancel one Child Session. Requires `Idempotency-Key`. Body `{action, content, reauthorize_user_cancelled}`. 202 for `queued` / `consumed` / `accepted` / `cancellation_requested`; 422 without `Idempotency-Key` or for invalid content or key; 409 with the explicit outcome (`terminal_child`, `run_terminal`, `reauthorization_required`, …); 404 if unknown. User-cancelled continuation requires `reauthorize_user_cancelled=true`. |
 | `POST /answer/{run_id}/child-guidance/{request_id}/reply` | Reply to one correlated `ask_parent` request. Requires `Idempotency-Key`. 202 for `replied`; 422 without `Idempotency-Key` or for invalid content or key; 404 if the request is unknown; 409 with the outcome otherwise. |
+| `GET /answer/{run_id}/goal` | The goal the Run's Session executes under, so a client that drives goal rounds can tell an interim round from a terminal Answer: `{session_id, goal: {goal_id, revision, phase, max_rounds, rounds_started, rounds_left, blocked_reason}, latest_run}`, where `latest_run` is the descriptor of the Session's newest Answer Run with its `phase`, `created_at` and `finished_at`. 404 for an unknown Run, a Run with no Session, or a Session with no goal. |
 
 Run status is `queued`, `running`, `succeeded`, `failed`, or `cancelled`. Phase is
-an executor-owned string. Retrieval uses `planning` and `searching`; Answer uses
-`routing`, `planning`, `searching`, `researching`, and `generating`. Unknown,
+an executor-owned string. A Retrieval Run reports `planning` while it describes its
+query images and then `searching`. An Answer Run reports `preparing` from its claim
+until its agent starts (its Session read, its models, tools and resources pinned),
+`working` while its agent does (model turns, tool calls, waits on children), and
+`generating` while the text of an answer is written to the client; a streamed draft
+that the agent then follows with tool calls returns the Run to `working`. A
+Corpus Mutation Run reports its own phases, among them `waiting_for_repair`. Unknown,
 pruned, and foreign-owner Runs all return 404. A retained Run whose event log was
 trimmed returns 410 from the event endpoint; status/result remains readable.
 Disconnecting a client never cancels a Run.
@@ -442,7 +506,12 @@ The common SSE terminal and progress events are:
 | `error` | Terminal `{kind, message}` failure |
 
 Answer may additionally emit `token`, `reset`, `reasoning`, `tool_start`, `tool_progress`,
-and `tool_end`. Retrieval emits only `progress` and one terminal event.
+`tool_end` and `memory_operation_settled`. Retrieval emits only `progress` and one terminal event.
+
+`memory_operation_settled` states that a Profile Memory write the Run's agent made has settled:
+`{operation, kind, outcome, memory_ids, change_id, intent_id, target_change_id, supersedes_id, session_id,
+body}`, with the `body` passed through the reader content gate. The browser adds `live`, false for a
+replayed event.
 
 A `reasoning` frame carries a batch of the Run's root agent's own reasoning text while its model
 is thinking. It is a reader-facing projection like `token`: the edge masks it with the same
@@ -518,8 +587,10 @@ Canonical successful Answer result:
   "sources": [],
   "evidence_images": [],
   "parts": [{"type": "markdown", "text": "The key findings are... [1-1]"}],
+  "link_cards": [],
   "artifacts": [],
   "artifact_outcome": {"status": "complete", "issues": []},
+  "artifact_bindings": {},
   "usage": {},
   "evidence": {},
   "trace": {},
@@ -530,23 +601,23 @@ Canonical successful Answer result:
 In the REST and Web projections, each Artifact a result lists carries the record the platform
 derives from the Run's own durable records
 ([ADR 0058](adr/0058-a-skill-declares-the-verifier-of-its-delivery.md)); the MCP `get_run` result does
-not stamp it today. A Skill declares its verifier in `SKILL.md` frontmatter, and the record says
+not stamp it. A Skill declares its verifier in `SKILL.md` frontmatter, and the record says
 whether that verifier was recorded running and which declared reads the Run skipped. The record never
 withholds the file: an unattested verdict is served beside the Artifacts it covers, and a verdict that
 names no verifier (no Skill, a Skill that declares none, an unreadable declaration, a log that cannot
 name the Skill) is served the same way. It never turns a succeeded run into a failed one.
 
 `trace.agent_shell_confinement` states what the answering Agent's processes ran in, in the
-same closed shape `/health` reports. A Research Run's `trace.agent_turns` counts its own model calls, and
-`trace.prompt_cache` aggregates their billed prompt and cache hits (`turns`,
-`prompt_tokens`, `cache_hit_tokens`, `cold_turns`); both count the attempt that finished
+same closed shape `/health` reports. An Answer Run's `trace.agent_turns` counts its own model calls, and
+`trace.prompt_cache` aggregates their billed prompt, cache hits and cache writes (`turns`,
+`prompt_tokens`, `cache_hit_tokens`, `cache_write_tokens`, `cold_turns`); both count the attempt that finished
 the Run, so a Run recovered after a crash reports only the calls made after its recovery.
 `trace.bm25_enabled` reports lexical-lane participation. If one retrieval lane
 fails and the other succeeds, the result continues with `bm25_error_type` or
 `lightrag_error_type`; `lightrag_mix_chunk_count` records the pre-fusion
 LightRAG count.
 
-A Research Run's `trace.tool_observations` is one row per root-agent tool call: `tool`, `call_id`,
+An Answer Run's `trace.tool_observations` is one row per root-agent tool call: `tool`, `call_id`,
 `outcome`, `cached`, `is_error`, `content_chars`, `capacity_tokens`, `ceiling_tokens`,
 `observed_truncated`, and `subject` — the first subject the Tool reports in a progress update (later
 updates, and a subject present only on the settled result, are ignored): a bounded, tool-reported line
@@ -558,14 +629,13 @@ carries call metadata and the subject only, while full tool arguments and model-
 results live in the Session transcript, and in the training export where that Session is exported with
 the owner's consent ([ADR 0044](adr/0044-the-training-dataset-is-a-full-re-export-of-whole-consented-sessions.md)).
 
-`trace.agent_operations` is one record per Agent Operation the Run ran, in order, for every
-Answer, Fast included: `operation_id`, `purpose`, `status` and `usage`. `purpose` is
-`research` (a Research Run's first), `fast` (the one of a Fast Run), `follow_up`,
+`trace.agent_operations` is one record per Agent Operation the Run ran, in order:
+`operation_id`, `purpose`, `status` and `usage`. `purpose` is
+`question` (the Run's first, which answers the question it was asked), `follow_up`,
 `child_result`, `resumed` (an Operation an earlier attempt of the Run had accepted) or
 `publication_correction`, which also carries the `publication_outcome` the corrected publication
-ended with. `trace.usage` of a Research Run is `{usage_details, child_usage_details,
-inclusive_usage_details}`: the tokens its own Operations used, its Children's, and both; a Fast
-Run's is the `{usage_details, cost_details}` its one call stated. The trace's
+ended with. `trace.usage` is `{usage_details, child_usage_details,
+inclusive_usage_details}`: the tokens the Run's own Operations used, its Children's, and both. The trace's
 `memory_recall_record_count` and `memory_recall_chars` say what Profile Memory recall added to the
 request, and `query_image_description_count` how many descriptions of the current images it
 carried.
@@ -607,6 +677,9 @@ async for event in application.answers.runs.answer_stream(
     print(event.event_type, event.payload)
 ```
 
+`AnswerRequest` takes concrete canonical `workspaces` (authorization happens before it exists) and the fields of
+the table above: `retrieval` (`top_k`, `chunk_top_k`, `federated_rerank`), `filters`, `semantic_highlights`,
+`history`, `resources`, `effort`, `timezone` and `independent`.
 `RetrievalService.retrieve()` is the create-and-wait convenience; cancelling that
 await only detaches and does not cancel its accepted Run. `RunService` exposes
 common status, listing, subscription, and cancellation.
@@ -628,38 +701,57 @@ reason, never echoed. A Run the caller may not see reads as not found. Other
 failures report only an internal tool failure. Protocol failures remain
 JSON-RPC errors.
 
-The 18 public tools form one fixed task interface. `answer(mode="research")`
-retains autonomous research, including its internal tools, child agents, and
+The 18 public tools form one fixed task interface. `answer` runs the agent
+with its internal tools, child agents, and
 Memory under the existing owner policy. Run-level steering, continuation,
 branching, transcript access, cancellation, and Artifact reads let the caller
 direct and receive the work without taking over individual child agents.
 
-Registered public tool names are:
+Registered public tools, with their arguments (a tool refuses an argument it does not
+declare, and `idempotency_key` is an optional replay key of at most 255 characters):
 
-- query/run: `retrieve`, `answer`, `get_run`, `cancel_run`, `list_runs`,
-  `steer_answer_run`, `follow_up_answer_run`, `fork_answer_run`,
-  `get_answer_transcript`, `list_answer_artifacts`, `read_answer_artifact`
-- corpus: `list_workspaces`, `get_capabilities`,
-  `create_workspace`, `ingest`, `retry_files`, `list_files`, `delete_files`
+| Tool | Arguments | Returns |
+|---|---|---|
+| `retrieve` | `query`; `top_k`, `chunk_top_k`, `federated_rerank`, `bm25_query` (at most 1,024 characters), `workspaces`, `all_workspaces`, `filters`, `query_images` (at most three), `idempotency_key` | The Retrieval Run's descriptor |
+| `answer` | `query`; `top_k`, `chunk_top_k`, `federated_rerank`, `workspaces`, `all_workspaces`, `filters`, `attachments` (links only), `semantic_highlights`, `history`, `effort` (`low`, `high` or `max`), `timezone`, `independent`, `idempotency_key` | The Answer Run's descriptor |
+| `get_run` | `run_id` | The descriptor with `phase`, `durable_progress_version`, `result`, `error_kind`, `error_message`, `repair_reason`, `repair_remedy` and `finished_at`, where `result` is the canonical result of the Run's kind |
+| `cancel_run` | `run_id` | The descriptor; a refusal once a Corpus Mutation is past its upstream handoff |
+| `list_runs` | `after` (a run id), `limit` (50 unless given) | `{runs}`, oldest first |
+| `steer_answer_run` | `run_id`, `instruction` (1–20,000 characters) | `{run_id, control_sequence, kind}`; a refusal when the Run is not live |
+| `follow_up_answer_run` | `run_id`, `query` (1–20,000 characters), `idempotency_key` | The continuation's descriptor; a refusal unless the Run is terminal and the caller's |
+| `fork_answer_run` | `run_id`, `query`, `idempotency_key` | As `follow_up_answer_run` |
+| `get_answer_transcript` | `run_id`, `limit` (1–100, default 20) | `{run_id, status, messages}` |
+| `list_answer_artifacts` | `run_id` | `{artifacts, artifact_outcome}`; a refusal until the Run has a stored result |
+| `read_answer_artifact` | `run_id`, `resource_id`, `offset`, `length` (at most 1 MiB) | `{data (base64), offset, next_offset, bytes}` |
+| `list_workspaces` | none | `{workspaces, records, has_more}` for the first 50 |
+| `get_capabilities` | none | `answer_image_capability` and `answer_agent_effort_levels` |
+| `create_workspace` | `workspace`, `display_name` | `{workspace, display_name, created}` |
+| `ingest` | the REST source fields, including `replace`; `idempotency_key` | The Corpus Mutation Run's descriptor |
+| `list_files` | `workspace`, `limit` (1–100, default 50), `cursor` | `{files, count, workspace, next_cursor, fetched_rows}` |
+| `retry_files` | exactly one of `document_ids` (at most 100) or `selector: "all_retryable"`; `workspace`, `idempotency_key` | The Corpus Mutation Run's descriptor |
+| `delete_files` | `filenames`, `file_paths` or `document_ids` (at most 100 each, at least one); `workspace`, `idempotency_key` | The Corpus Mutation Run's descriptor |
 
 `read_answer_artifact` serves only an available Published Artifact from the
 Run's stored result, the same rule as the REST and Web artifact routes; input
 uploads and fetched resources are not artifacts.
 
-Management operations are not MCP tools: Profile Memory, the model catalogue and
-Model Connections (REST, and the browser's routes for Settings), storage status,
-corpus reset and resume, and child supervision. MCP argument
+Management operations are not MCP tools: Profile Memory, Schedules, the model
+catalogue, Model Connections and Model Bindings (REST, and the Web's routes), storage
+status, corpus reset and resume, and child supervision. MCP argument
 objects are not REST payloads; owner identity, resource permissions, and required
 idempotency keys still apply. The standalone Memory package's separately bound
-MCP server keeps its own four-tool contract.
+MCP server keeps its own five-tool contract (`memory_lookup`, `memory_remember`, `memory_forget`,
+`memory_fuse` and `memory_undo`).
 
 ### Web
 
 Web routes under `/web/api/*` are browser contracts, not compatibility aliases
 for REST. `GET /web/api/bootstrap` (bootstrap contract version 7) returns
 authorized workspace state, Files target, attachment limits, image capability,
-the document types admitted by their extension (`answer_attachments.extensions`,
-the Engine's list above, which is what the composer offers),
+`active_html_preview_enabled` (whether the page may run a self-contained HTML Artifact in an opaque-origin
+preview, `answer.conversations.active_html_preview_enabled`), the document types admitted by their extension (`answer_attachments.extensions`,
+the list the [admission rule](resource-reading.md#registration-and-acquisition) applies, which is what the
+composer offers),
 `agent_effort: {levels, default}` — the efforts this deployment applies to this
 caller and, when it is one of them, the level their Answers run at when they
 choose none (the deployment's own, lowered to the caller's `agent_effort_ceiling`)
@@ -668,11 +760,13 @@ whether the `answer_feedback` [Runtime Policy](#runtime-policies) offers this
 caller the thumbs under an answer, and `can_manage_models`, whether the caller holds
 `models.manage`, which is what Settings offers its Models page by (every
 [Model Connections](#model-connections) and [Model Bindings](#model-bindings) route checks the action
-itself) — never bearer or edge tokens. Where the
+itself), and `can_manage_runtime_policies`, whether the caller holds `runtime_policy.manage`, which is what
+Settings offers its Runtime policies page by (every [Runtime Policies](#runtime-policies) route checks the
+action itself) — never bearer or edge tokens. Where the
 deployment configured both halves of the browser channel it also returns
-`observability: {url, apiKey, service}`, the ClickStack ingestion address, key,
-and service name the page's RUM and session replay report under; the object is
-absent otherwise, and the page starts no SDK. Every bootstrap
+`observability: {url, apiKey, service, replay_sample_rate}`, the ClickStack ingestion address, key,
+and service name the page's RUM and session replay report under, and the share of sessions whose replay is
+recorded; the object is absent otherwise, and the page starts no SDK. Every bootstrap
 reads the policies afresh, so a change holds on the next page load. A stored
 document that no longer validates never takes the page down: the feedback
 policy's leaves `answer_feedback_enabled` `false` and the rating routes answer
@@ -683,11 +777,18 @@ Each workspace it lists, like each one `/web/api/workspaces` pages and the one
 `/web/api/workspaces/create` returns, carries `changes`: the Corpus Mutations its
 caller may request there, of `ingest`, `replace`, `delete`, `retry`, `reset`, and
 `delete_workspace`. The default workspace never offers `delete_workspace`.
-`POST /web/api/answer` accepts the same optional `effort` as REST and MCP, on both its JSON and its
-multipart form.
 Route families cover:
 
-- `/conversations`, `/conversations/{id}/history`, and the one run-resource read
+- `/conversations` (`GET` pages them, `POST` creates one, `DELETE` removes every one of the owner's;
+  `PATCH` renames and `DELETE /conversations/{id}` removes one), `/conversations/{id}/history`,
+  `/conversations/{id}/goal` (`GET` reads the conversation's goal, `POST` takes one goal command: `{action:
+  create|edit|pause|resume|clear, objective?, max_goal_rounds?, workspaces?}`, a `create` starting the goal's first
+  round in the composer's workspaces), `/conversations/{id}/commands` (one server-owned command: `{name, input,
+  workspaces?, independent?, timezone?}`, recorded in the history's `commands`), `/conversations/{id}/queue`
+  (the messages the reader queued behind the conversation's live Run: `GET`, `POST {content}` answering 201,
+  `PUT .../queue/order`, and `PATCH` or `DELETE .../queue/{message_id}`) and `/conversations/{id}/workspace`
+  (the conversation's Agentspace: its branch heads and snapshots, `.../snapshots/{run_id}`, `.../files?path=`
+  and `POST .../reset`, which answers 409 while the Session has a live Run); the one run-resource read
   surface `/runs/{run_id}/resources/{resource_id}` (plus `/thumbnail`), which
   serves an accepted upload, a publication, and an image the run fetched,
   rendered, or adopted under the id its registry recorded;
@@ -750,7 +851,7 @@ Route families cover:
   `X-Live-Seat` and answers `{"control", "driver", "token": null}`; the credential is spent
   with the hand-back, and a hand-back that presents none is refused 409 as `taken_over` with
   the seat still held, because the credential *is* the authority to give the seat up. `input`
-  sends one mouse, wheel, key or navigation event, carrying that same `X-Live-Seat`
+  sends one mouse, wheel, key or navigation event (answering 204), carrying that same `X-Live-Seat`
   credential and the `Idempotency-Key` a retry resumes
   under, plus an optional `sequence` — the sender's own count of the events it has sent,
   which the session drops rather than runs when it is at or below one already run, so an
@@ -765,31 +866,39 @@ Route families cover:
   with `kind` one of `not_configured`, `unreachable`, `no_page`, `taken_over`,
   `action_failed`, `expired`; every answer of the three HTTP routes is
   `Cache-Control: private, no-store`;
-- `/answer`, submission reconciliation, status/resume/steer/children (whose
-  page also carries the Run's own row — `run_status`, `run_started_at`,
+- `/answer`, submission reconciliation, run status and cancel (`GET` and `DELETE /runs/{run_id}`), the
+  children roster (whose page also carries the Run's own row — `run_status`, `run_started_at`,
   `run_finished_at` — so a client sees whether Child commands still apply and
   draws the main agent from the same facts every child's row carries),
-  child observation/control/guidance reply, fork/cancel,
-  Artifacts/presentation, answer feedback, and events;
+  child observation/control/guidance reply, fork, transcript and its search, the Run overview and step
+  search, Artifacts/presentation, answer feedback, and events. The Web has no steer, resume or follow-up
+  route of its own: a send to a conversation whose Run is live is queued behind it, or steers it when the
+  request names `delivery: "steer"`, and a conversation continues through the composer;
 - `/run-activity`, the reader's recent conversation-linked Answer Runs: what is
   running and what finished where, across conversations. `GET
   /web/api/run-activity?limit=` answers `{"items": [{"run_id",
   "conversation_id", "conversation_title", "status", "phase", "created_at",
-  "started_at", "finished_at", "goal_round"}]}` for the authenticated owner, newest first,
+  "started_at", "finished_at", "goal_round", "quiet"}]}` for the authenticated owner, newest first,
   bounded to `limit` (1–100, 30 unless given). A row is a conversation-linked
   Answer Run only — a Run accepted through REST or MCP has no conversation and
   is absent — and `conversation_title` is null for an untitled conversation.
   `goal_round` is true when the Run is a goal's continuation round: the page keeps
-  it as activity but never announces it as a completion. The list is a read of the
+  it as activity but never announces it as a completion. `quiet` is true when the Run is a
+  Schedule's Fire's own Run that succeeded and told its owner nothing (it is on a Schedule that
+  keeps one conversation, and its Fire holds no line from `flag_for_owner`):
+  activity that is no news, so the page leaves no unread mark for it and announces nothing. The list is a read of the
   durable Runs and never a queue: it creates nothing, and a page derives running
   and unread from it, keeping unread in its own storage and watching only while a
   Run is live ([ADR 0069](adr/0069-the-web-reads-run-activity-from-the-runs-it-keeps.md));
 - Files/upload and same-origin `/corpus-runs/{run_id}`
   status/events/cancel/resume, workspaces, images, Memory, the owner's [Schedules](#schedules),
+  the owner's MCP Connections ([Personal MCP Connections](personal-mcp-connections.md)),
   the owner's Agent Accounts, the owner's Conversation Contribution, the Agent Skills the
-  viewer can load and the owner's own, model catalogue, the
-  [Runtime Policies](#runtime-policies), and `/client-errors`, which logs one uncaught browser
-  error.
+  viewer can load and the owner's own, model catalogue, [Model Connections](#model-connections) and
+  [Model Bindings](#model-bindings), the [Notices](#notices-web-inbox) inbox and Web Push, the
+  [Runtime Policies](#runtime-policies), `/video-playback` (`POST {url}` resolves a public video page to
+  `{embed_url, aspect_ratio}`, 422 where no supported player exists), and `/client-errors`, which logs one
+  uncaught browser error.
 
 `/agent-accounts` is an owner's Agent Accounts in Settings. It is Web-only, like Connections:
 owner Settings state has no REST counterpart. `GET /web/api/agent-accounts` answers
@@ -862,11 +971,13 @@ read-only transaction, in one of two modes that share one record builder and the
   the split, a fingerprint of the key, the SHA-256 of each file, how every time is measured, and the
   limits of the data.
 
-A record is one Run, an episode: `schema_version` (5), `split` (null in raw mode), `run`, `input`,
+A record is one Run, an episode: `schema_version` (6), `split` (null in raw mode), `run`, `input`,
 `routing`, `session`, `steps`, `children`, `evidence`, `session_notes`, `result` and `labels`.
 
 - `run` has the status, stop reason, error kind (never the error message), and `created_at`,
   `started_at`, `finished_at` and `duration_seconds`.
+- `routing` has the fingerprints of the models the Run was accepted with, its context policy revision, its
+  agent Lane and source Lane, and the entry a fork starts from; it is null for a Run with no routing record.
 - `steps` are the entries the Run itself wrote, in Session order, each with `sequence`, `entry_id`,
   `parent_entry_id`, `type`, `schema_version` (that of the entry's payload format), `timestamp`,
   `payload` as stored but for `provider_state`, and `tool`. An assistant message or a compaction
@@ -932,8 +1043,15 @@ redirects; the edge owns sign-in. The browser app reads any 401 as the end of
 its sign-in: it replaces the page with one prompt to sign in again that returns
 to the current URL.
 
-`POST /web/api/answer` accepts an optional conversation ID, query, attachments,
-and search workspaces. It returns HTTP 202 with canonical `{conversation, turn}`.
+`POST /web/api/answer` takes a JSON body, or a multipart form when it carries attachments (the form's
+`workspaces` is a JSON list; the file parts are `attachments`). The fields are the owner-scoped
+`submission_id` (required, a UUID), `query`, an optional `conversation_id`, `workspaces`, `requested_skill`
+(a Skill chosen by `/skill:` completion), the same optional `effort`, `timezone` and `independent` as REST
+and MCP, and `delivery`. It returns HTTP 202 with canonical `{kind: "accepted", conversation, turn}`. A send
+to a conversation whose Run is live creates no turn: `delivery` `queue` (the default) holds it behind that Run
+as the next turn, and `steer` injects it into the Run, falling back to the queue where the Run takes no more
+steers. The answer is then `{kind: "queue", message}` or `{kind: "steer", run_id, control_sequence}`, and a
+send that carries attachments is refused rather than delivered to a live Run.
 For a first submission, the server creates conversation, turn, blobs, and run in
 one transaction from the owner-scoped `submission_id`. On an ambiguous result,
 use `GET /web/api/answer-submissions/{submission_id}`; the browser must not
@@ -1018,25 +1136,25 @@ deleted with it. REST and MCP have no route to give, read, or take back a judgem
 Child's row, which REST shares with the Web, still carries the owner's judgement of its answer.
 
 The Web event stream follows the same durable sequence as REST but projects a
-typed `AnswerPresentation` (`answer_text`, `parts`, `sources`,
-`evidence_images`, `artifacts`, and `artifact_outcome`). Conversation history
+typed `AnswerPresentation` (`video_links`, `answer_text`, `parts`, `sources`,
+`evidence_images`, `link_cards`, `artifacts`, and `artifact_outcome`). Conversation history
 uses the same shape. Pending, failed, and cancelled turns remain visible;
 only succeeded turns become model history. A history turn also carries the
 `steering_messages` its Run received, oldest first and at most the newest 50:
 the owner's own steers of the parent Run, never a Child's targeted control or a
 message the parent wrote itself. The Web draws them under the question, above
-the Run's answer. Each turn also carries `child_count`, the
-number of Child Sessions its Run spawned (0 for none, and for a turn just
-accepted), so a settled turn can tell whether it has children to open. It carries
-the two facts the thumbs under its answer need as well: `answer_sequence`, the
-`sequence` of the message the Run answered with, and `feedback`, the owner's
-judgement of exactly that message as `{value, reasons, note}`. The message a Run
-answered with is the one its agent ended on: its last assistant message, when that
-carries no tool calls and says something. `answer_sequence` is null until there is
-one (and for a turn just accepted), `feedback` is null while the owner has given
-none, and a judgement of any other message of the Run is not shown. The same two
-facts come on a Child's row as `result_sequence` and `feedback`, in the Child's own
-Session.
+the Run's answer. Each turn carries the two facts the thumbs under its answer
+need: `answer_sequence`, the `sequence` of the message the Run answered with, and
+`feedback`, the owner's judgement of exactly that message as `{value, reasons, note}`.
+The message a Run answered with is the one its agent ended on: its last assistant
+message, when that carries no tool calls and says something. `answer_sequence` is
+null until there is one (and for a turn just accepted), `feedback` is null while the
+owner has given none, and a judgement of any other message of the Run is not shown.
+The same two facts come on a Child's row as `result_sequence` and `feedback`, in the
+Child's own Session. A turn also carries `quiet`, true for the turn a Schedule's Fire started that
+succeeded and told its owner nothing (the rule of run activity's `quiet`): the Web folds such a
+turn into one line, and a run of them into one that counts them
+([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md) Decision 16).
 
 History defaults to the newest 40 turns and accepts a sealed cursor plus a limit
 up to 100. Attachments are owner-scoped, content-addressed run blobs and are
@@ -1110,6 +1228,16 @@ A source groups one document's chunks in citation-index order:
 }
 ```
 
+`access` is present on an `answer` source whose Run recorded how far it reached it: `read` (it opened the
+original), `copied` (it copied it into its workspace) or `excerpt` (it saw only what a search returned of it).
+The Run's result records it as `source_access` (see [Common Answer Terms](#common-answer-terms)), one entry for each
+public source with the furthest reach it made, and a projection puts that reach on the source whose `source_uri`
+(or one of the entry's `given_urls`) the entry names. The key is absent for a source the record does not name,
+for a source with no public address, and for every source of a result settled before the record was kept;
+`retrieve` never states it. It is on the sources of REST and MCP results and of an Artifact's presentation, and
+the Web's presentation carries it on each source, which that projection addresses as `source_url`; the Web
+draws it beside the source's title as a read-only mark.
+
 `source_uri` is stable provenance. `download_url` is an authorized projection
 (`/files/raw/{document_id}` for REST,
 `/web/api/files/raw/{document_id}` for Web); MCP transport-neutral payloads
@@ -1173,13 +1301,14 @@ Use `query_images` only for visual retrieval against the knowledge base:
 Image support is a deployment capability. Discover it through REST
 `GET /health`, MCP `get_capabilities`, or
 `await application.answers.runs.capabilities()`. Unsupported/unknown image input
-fails closed with `CURRENT_IMAGES_UNSUPPORTED` or
-`ANSWER_IMAGE_CAPABILITY_UNKNOWN`.
+fails closed with `current_images_unsupported` or
+`answer_image_capability_unknown`.
 
 The agent efforts a deployment applies to a caller are the same kind of fact. MCP
 `get_capabilities` reports them as `answer_agent_effort_levels` and the Web bootstrap as
-`agent_effort.levels`, for the caller asking: the levels above that caller's
-`agent_effort_ceiling` are not in them. An `effort` outside that set is accepted and never a
+`agent_effort.levels`, for the caller asking: the levels the answering model cannot express and the levels above
+that caller's `agent_effort_ceiling` are not in them, and a deployment whose answering role owns its reasoning
+through raw model kwargs offers none. An `effort` that is one of the three levels but outside that set is accepted and never a
 validation failure: it runs at the nearest level that applies, or is ignored, and the Run trace's
 `agent_effort` records the level that ran. A ceiling policy that cannot be read offers none.
 
@@ -1251,17 +1380,19 @@ publication.
 | `GET /models/catalogue` | Effective runtime overlay with revision. |
 | `PUT /models/catalogue` | Upsert one complete endpoint profile under optimistic revision; requires `models.manage`. |
 | `DELETE /models/catalogue` | Remove one overlay entry under optimistic revision; requires `models.manage`. |
-| `GET /memory` | Newest-first active records with `limit` 1–100 and sealed cursor; each names its `kind` and `origin_kind`. |
+| `GET /memory` | Newest-first active records with `limit` 1–100 and sealed cursor; each names its `kind`, `origin_kind` and `scope` (the Skill whose work it holds in, or null). |
 | `POST /memory` | Remember one owner-scoped Profile Memory record of kind `preference`, `fact` or `experience`; 422 for a `supersedes_id` that is not an id. |
 | `POST /memory/fuse` | Replace 2–10 active records with one supplied sentence; `kind` is required when they differ; 422 for a `memory_ids` entry that is not an id. |
-| `GET /memory/runs/{run_id}/changes` | What one Run's writers left in the owner's Profile Memory that is still active, oldest first: `{changes: [{memory_id, kind, body, action, change_id, writer}]}`. `action` is `add`, `update` (a remember that named a predecessor) or `fuse`, read from the operation journal row behind the record; `writer` is `agent` for a record the Agent's own memory tool wrote in the Run and `conversation` for one the Session Memory Pass wrote after it. A record since forgotten, corrected or merged away is not listed, nor is one an undo restored (an undo of an undo is refused), nor one whose journal row has aged out of the retention window, since nothing could undo it. Owner-scoped: another owner's records under the same `run_id` are never listed. Empty, not refused, while the owner's Profile Memory is off. |
+| `GET /memory/runs/{run_id}/changes` | What one Run's writers left in the owner's Profile Memory that is still active, oldest first: `{changes: [{memory_id, kind, body, scope, action, change_id, writer}]}`. `action` is `add`, `update` (a remember that named a predecessor) or `fuse`, read from the operation journal row behind the record; `writer` is `agent` for a record the Agent's own memory tool wrote in the Run and `conversation` for one the Session Memory Pass wrote after it. A record since forgotten, corrected or merged away is not listed, nor is one an undo restored (an undo of an undo is refused), nor one whose journal row has aged out of the retention window, since nothing could undo it. Owner-scoped: another owner's records under the same `run_id` are never listed. Empty, not refused, while the owner's Profile Memory is off. |
 | `DELETE /memory/{memory_id}` | Forget a record. 422 for a `memory_id` that is not an id. |
 | `POST /memory/changes/{change_id}/undo` | Apply the compensating undo. 422 for a `change_id` that is not an id. |
 | `GET|PUT /memory/settings` | Read/change the owner capability switch. |
 | `POST /memory/clear` | Clear owner records; returns 204. |
 
-A memory or change id is a UUID, and one that is not is refused with the shared 422 before storage,
-on the Web routes as on the REST ones. A well-formed id no record has is not a 422 but a receipt
+`POST /memory`, `POST /memory/fuse`, `DELETE /memory/{memory_id}` and `POST /memory/changes/{change_id}/undo`
+require an `Idempotency-Key` header (1–255 characters, 422 without it), as the Web's routes of the same names
+do (the Web has no fuse route); `POST /memory/clear` and `PUT /memory/settings` (body `{enabled}`) do not. A memory or change id is a UUID, and one that is not is
+refused with the shared 422 before storage, on the Web routes as on the REST ones. A well-formed id no record has is not a 422 but a receipt
 whose `outcome` is `unchanged` (forget) or `conflict` (undo, fuse, remember with a `supersedes_id`).
 
 The Web adapter exposes the same paginated `GET /web/api/memory` contract for
@@ -1278,8 +1409,9 @@ provenance `run_id`, which is what lists it under that answer.
 A fuse names its sources and the sentence that replaces them; the store never
 words it. The receipt's `memory_ids` lists the new record first and the
 superseded sources after it, and its `supersedes_id` is null. A malformed
-request — fewer than two or more than ten ids, a repeated id, a body outside
-1–500 characters, or mixed kinds without `kind` — is refused with 409; a source
+request is refused: fewer than two or more than ten ids and a body outside
+1–500 characters by request validation (422), and a repeated id, mixed kinds without `kind`
+or sources of different scopes with 409. A source
 that is not the owner's or not active, or a body another active record holds,
 returns `outcome: "conflict"` and changes nothing.
 
@@ -1309,7 +1441,7 @@ English, German and the other profile languages), so function words never count.
 A question is searched in every language the owner's facts are in, so a Chinese
 question naming Python meets an English fact. Without pg_jieba Chinese facts are
 indexed under `simple`; without pg_textsearch there is no BM25 index, and facts
-need an exact restatement or embedding similarity. Only `voyage-multimodal-3.5` has a floor today,
+need an exact restatement or embedding similarity. Only `voyage-multimodal-3.5` has a floor:
 0.35, calibrated at 1,024 dimensions; with other models, and whenever the query
 embedding misses its two-second deadline, facts are recalled by their words.
 A record the Session Memory Pass wrote from the owner's own words carries them, a short
@@ -1323,10 +1455,21 @@ records fit. The Agent's `memory_lookup` tool and the
 dlightrag-memory MCP `memory_lookup` also list the ten newest other memories
 with their ids, so an agent can correct a record that recall did not find
 relevant; the Agent's lines carry the same time after the kind, and each MCP record
-is `{memory_id, kind, body, written_at_utc, quote}`, `written_at_utc` being that time (`YYYY-MM-DD HH:00`,
-null when the record has no timestamp) and `quote` the owner's words or null. Every section
+is `{memory_id, kind, body, written_at_utc, quote, scope}`, `written_at_utc` being that time (`YYYY-MM-DD HH:00`,
+null when the record has no timestamp), `quote` the owner's words or null and `scope` the Skill the
+record holds in or null. Every section
 lists oldest first. The quote is written by the pass alone: `memory_remember`, `POST /memory`,
 `POST /memory/fuse` and the MCP write tools take none.
+
+A record may also hold in one kind of work only, its `scope` ([ADR 0133](adr/0133-an-experience-carries-the-skill-it-was-learned-in-and-stands-only-where-that-skill-is-loaded.md)):
+the name of a Skill, which only the Session Memory Pass gives, once, to an experience it adds. A
+scoped record's label reads `(experience for <scope>, time)`, and it costs its scope and five
+characters more of the budget. Recall's two sections draw only from records with no scope and
+records whose scope is in effect, a scope being in effect for a Run once a Run of its Session has
+loaded that Skill, and the injected block is made again when a Run loads one; the Agent's
+`memory_lookup` and the MCP one reach every scope. A correction keeps the scope of the record it
+replaces, a fuse of records of different scopes is refused with 409, and none of `memory_remember`,
+`POST /memory`, `POST /memory/fuse` or the MCP write tools takes a scope.
 
 The Agent's memory tools are `memory_remember`, `memory_forget`, `memory_undo`
 and `memory_lookup`; a Child holds only `memory_lookup`. `memory_forget` of an id no
@@ -1359,7 +1502,7 @@ and rotating one without a `use` checks every use the bindings make of it. Crede
 | `POST /models/connections` | Create a Connection from `{name, base_url, keys: [..], headers: {..}}` and answer 201 with it. `base_url` is null for an SDK's own endpoint, and otherwise passes the deployment's `models.endpoint_policy`; it never changes. 422 for a refused endpoint, name, key or header. |
 | `GET /models/connections/{connection_id}` | One Connection; 404 for an id none has. |
 | `PATCH /models/connections/{connection_id}` | Rename it: `{name}`. |
-| `POST /models/connections/{connection_id}/rotate` | Replace its secret from `{keys, headers, use?}`, one version on, and answer `{connection, failures}`. With a `use` it is checked for that use, without one for every wire the published bindings call it over; it is saved even when a check fails, and `failures` lists each call that failed as `{where, error_class}` (`where` is the place of the document that makes the call, `null` for a `use` the bindings do not make; the client words both). With nothing to check `last_check` is null and `failures` is empty. A `use` the Connection cannot serve (a fixed-host Web adapter on another endpoint, a pool for a wire that takes one key, headers the wire cannot send) is a 422 and saves nothing. 409 when the Connection changed meanwhile or is not `active`. |
+| `POST /models/connections/{connection_id}/rotate` | Replace its secret, one version on, from `{keys, headers, use?}` (the whole replacement) or from `{key_slots, headers, keep_headers, use?}`, where each of the one to 16 slots is `{keep: <6-hex key_tag>}` or `{replace: <key>}` and `keep_headers: true` keeps the stored headers (exactly one of `keys` and `key_slots`; `keep_headers` needs `key_slots` and excludes `headers`); answer `{connection, failures}`. With a `use` it is checked for that use, without one for every wire the published bindings call it over; it is saved even when a check fails, and `failures` lists each call that failed as `{where, error_class}` (`where` is the place of the document that makes the call, `null` for a `use` the bindings do not make; the client words both). With nothing to check `last_check` is null and `failures` is empty. A `use` the Connection cannot serve (a fixed-host Web adapter on another endpoint, a pool for a wire that takes one key, headers the wire cannot send) is a 422 and saves nothing. 409 when the Connection changed meanwhile or is not `active`. |
 | `POST /models/connections/{connection_id}/check` | Make one real call over the wire `{use}` names and answer the Connection with its new `last_check`. A `use` is `{kind: chat, provider, model, api_family?, structured_output?}`, `{kind: embedding, provider, model, dim}`, `{kind: rerank, strategy, model}` or `{kind: web, adapter: exa\|tavily\|deepseek}`. |
 | `POST /models/connections/{connection_id}/retire` | Retire an `active` Connection; its secret stays until a later change erases it. |
 | `POST /models/connections/{connection_id}/revoke` | Erase its secret now and mark it `revoked`, which is final. |
@@ -1392,12 +1535,12 @@ Every route is scoped to the signed-in owner, plus deployment Notices when the c
 
 | Web route | Contract |
 |---|---|
-| `GET /web/api/notices?state=open\|resolved&locale=&cursor=&limit=` | `{notices: [Notice], next_cursor}` newest opening first, rendered server-side in `locale` (`en` or `zh`, defaulting to `en`). Each Notice carries `{notice_id, type, audience, severity, title, body, target, resolution, opened_seq, opened_at, last_raised_at, occurrences, resolved_at, read}`. |
+| `GET /web/api/notices?state=open\|resolved&locale=&cursor=&limit=` | `{notices: [Notice], next_cursor}` newest opening first, rendered server-side in `locale` (`en` or `zh`, defaulting to `en`); `limit` is 1–200 (50 unless given) and `cursor` the previous page's `next_cursor`. Each Notice carries `{notice_id, type, audience, severity, title, body, target, resolution, opened_seq, opened_at, last_raised_at, occurrences, resolved_at, read}`. |
 | `GET /web/api/notices/summary` | `{unread: {action, alert, info}}` for open Notices the reader sees; the sidebar badge counts `action + alert` (`info` is not counted). |
 | `POST /web/api/notices/{notice_id}/read` | Mark one Notice read for this reader (204); 404 if the reader cannot see it. |
-| `POST /web/api/notices/read` | Mark every open Notice opened at or before `{up_to_opened_seq}` (or `{opened_seq}`) read for this reader (204), leaving Notices opened after the listing unread. |
+| `POST /web/api/notices/read` | Mark every open Notice opened at or before `{up_to_opened_seq}` read for this reader (204), leaving Notices opened after the listing unread. |
 | `POST /web/api/notices/{notice_id}/done` | Resolve a `reader`-resolved Notice for its whole audience (204); 409 for a `producer`-resolved Notice; 404 if unseen. |
-| `PUT /web/api/push/subscription` | Register or renew the caller's Web Push subscription `{endpoint, keys: {p256dh, auth}, locale}` (CSRF-protected); refuses endpoints outside `notices.push.endpoint_hosts` (422) and returns 503 when Web Push is disabled. |
+| `PUT /web/api/push/subscription` | Register or renew the caller's Web Push subscription `{endpoint, keys: {p256dh, auth}, locale}` (CSRF-protected); answers `{subscription_id}`, refuses endpoints outside `notices.push.endpoint_hosts` (422) and returns 503 when Web Push is disabled. |
 | `DELETE /web/api/push/subscription` | Delete the caller's Web Push subscription `{endpoint}` (204, CSRF-protected). |
 | `GET /web/notices` | Page route: serves the Web application shell and opens the Notices dialog. |
 | `GET /web/notices/{notice_id}` | Page route: serves the Web application shell and opens the Notices dialog focused on `notice_id`. |
@@ -1412,18 +1555,48 @@ A Runtime Policy is a setting an administrator changes while the deployment runs
 in PostgreSQL and read on every request that depends on it, so a change holds on the next
 request of every API process, with no restart and no rebuild. It is not in `config.yaml`: a
 setting there is read when a process starts ([Configuration](configuration.md#configuration-ownership)).
-The Web is its only surface.
+The Web is its only surface: Settings, Runtime policies, for a caller who holds `runtime_policy.manage`.
 
 | Web route | Contract |
 |---|---|
-| `GET /web/api/runtime-policies/{key}` | A policy as it stands: `{key, policy, updated_at, updated_by}`. `updated_at` (UTC ISO 8601 with a `Z`) and `updated_by` are null while nobody has written the policy and it holds its code default. A policy lists the people it targets, so reading one needs `runtime_policy.manage`. |
-| `PUT /web/api/runtime-policies/{key}` | Replace the policy's whole document and answer what is kept, in the shape `GET` answers. Whoever writes last wins. Needs `runtime_policy.manage`; 404 for a key the application does not register, which is never stored; 422 for a document that does not fit the policy. |
+| `GET /web/api/runtime-policies?locale=en\|zh` | Every policy the application registers, in its order: `{policies: [policy, ...], access_note}`, each policy as below, with its words in the language asked for (English where the language is not one the Web speaks). `access_note` is a sentence, said once above them all, where the deployment has no access rules, so that every signed-in user holds `runtime_policy.manage` and may change these settings (the page is not hidden from anyone there); it is `null` where rules decide who may. Needs `runtime_policy.manage`. |
+| `GET /web/api/runtime-policies/{key}?locale=` | One policy, as the list gives it. |
+| `PUT /web/api/runtime-policies/{key}?locale=` | Replace the policy's whole document and answer the policy as it was stored, in the shape `GET` answers. Needs `runtime_policy.manage`; 404 for a key the application does not register, which is never stored; 422 for a document that does not fit the policy; 409 if it names a version that is no longer current. `If-Match: <version>` (quoted or not) names the `version` the writer read: the write is refused, and nothing is written, if the policy has been written since. Without it the write replaces whatever is there (for a script that reads nothing first). |
+| `DELETE /web/api/runtime-policies/{key}?locale=` | Return the policy to what the code says: the stored document is deleted, so the policy follows the code from then on (a default the code changes later reaches it; a stored copy of today's default would not), and the change is kept in the history with the document it replaced and none after it. Answers the policy as `GET` does, holding its default with `version` `"0"` and no writer. `If-Match` is taken as for a write (409 if the policy was written since). A policy that holds none is answered as it is and nothing is recorded. Needs `runtime_policy.manage`. |
+| `GET /web/api/runtime-policies/{key}/changes?limit=&before=` | A page of the policy's changes, newest first (`limit` 1 to 100, 20 by default): `{changes: [{change_id, changed_at, changed_by, previous, value}], next_before}`. `previous` is the document the change replaced: the stored one, or the code default where the policy held none (never written, or restored); `value` is the document it wrote, or `null` where it restored the default. `changed_at` is always present. `change_id` only grows, so it is the cursor: `next_before` is the `before` that asks for the next page, and is null when the page held the oldest change kept, so a reader walks the whole history and a write that lands between two pages shifts neither. |
+
+A policy as the list and the single routes answer it:
+`{key, title, description, consequence, targeted, shape, default, policy, version, updated_at, updated_by, unreadable}`.
+`title`, `description` and `consequence` are the policy's own words in the language asked for, and each says one
+thing: `description` what the policy is and governs, `consequence` what a change does to what is already there (null
+where it reaches only what comes after; what holds for every policy, that a change applies at once, is the page's to
+say once). `policy` is the document it holds now, `default` the document it holds until one is written, and
+`targeted` whether it is a default with rules. `version` is the token a write names in `If-Match`: the time of the
+last write to the microsecond, or `"0"` for a policy nobody has written. `updated_at` (UTC ISO 8601 with a `Z`) and
+`updated_by` are null while nobody has written it. `policy` is null, and `unreadable` says why (the position of the
+refusal and never the input), where the stored document no longer fits the policy: it is listed, never read as its
+default, and is replaced by writing a valid one.
+
+`shape` is how a form draws the document, derived from the model that validates it and never written beside it, so a
+policy the application registers is listed with a form and no other change. It is a closed vocabulary: `boolean`;
+`integer` and `number` (with `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum` where the model states
+them); `string` (`min_length`, `max_length`); `choice` (`options`); `nullable` (`of`, and `none_label`, the policy's own
+word for nothing, such as "no limit", where it has one); `list` (`item`, `max_items`); `object` (`fields`, each with
+`name`, `title`, `description`, `required`, `default` and its own `shape`; a field says what its value counts and no
+more); `targeted` (`value`, `max_rules`, `claim_max_length`, `match_max_length`); and `json`, for what no field
+draws, which a form edits as text. A client that meets a kind it does not know reads it as `json`.
 
 `runtime_policy.manage` is deployment-wide, and `common_user` does not hold it: `admin`
 over every workspace, or a rule that names the action over every workspace, does
-([Security](security.md#actions-and-presets)). The caller's user id is kept as `updated_by`.
-A stored document that no longer validates answers 503 on this `GET` and wherever its policy
-decides a request, until an administrator `PUT`s a valid one: the rating routes for
+([Security](security.md#actions-and-presets)). A deployment with no `access.control.rules` has no `admin` and no `common_user` to tell
+apart: every signed-in caller holds every action, `runtime_policy.manage` among them, so anyone signed in may read and change the
+policies. The list says so in `access_note`, in the server's words, and the Settings page shows it above the policies. The
+caller's user id is kept as `updated_by`, and every write is kept
+in the policy's history with the document it replaced (`dlightrag_runtime_policy_changes`, the newest 100 changes of a
+policy and none older than a year: [Retention](trust/retention.md)).
+A stored document that no longer validates answers 503 wherever its policy
+decides a request, until an administrator `PUT`s a valid one (the administrator's reads list it with no document
+and say why): the rating routes for
 `answer_feedback`, and a new Answer submission for the other two. A keyed replay of an Answer
 that was already accepted is answered without reading a policy. The bootstrap keeps the page
 loading, offering no thumbs and no effort.
@@ -1436,7 +1609,9 @@ These policies are registered:
 | `agent_effort_ceiling` | `"low"`, `"high"` or `"max"` | `"max"` (no ceiling) | The highest agent effort an Answer's agents may run at, for the callers the policy reaches (see [Request Fields](#request-fields)). |
 | `active_answer_runs` | a whole number of 1 or more, or `null` | `null` (no limit) | How many Answers one owner may have queued or running at once. |
 | `sandbox_egress` | `"open"` or `"allowlist"` | `"open"` | How far the Agent's processes may reach out from their sandbox: the public network, or only the operator's `answer.agent.sandbox.egress_allow` domains. The non-public ranges are denied either way. Read when an Answer is accepted and pinned into its Run. |
-| `notices` | an object, strict (a number is not read from a string; a field not listed is refused): `push` (`true` or `false`), `push_coalesce_seconds` (a whole number, 0 to 3600), `push_hourly_cap` (a whole number, 1 to 60) and `retention_days` (a whole number, 7 to 3650) | `{"push": true, "push_coalesce_seconds": 120, "push_hourly_cap": 6, "retention_days": 90}` | The deployment's [Notices](domain-language.md#notices) ([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)): how long a resolved Notice is kept before the sweep of a writer's upkeep deletes it (`retention_days`), and the settings of Web Push that a later release reads (`push`, `push_coalesce_seconds`, `push_hourly_cap`). A plain document, with no rules: it is the deployment's own, not a caller's, and a `PUT` replaces all of it (`runtime_policy.manage`). Read where it is used, never cached. A stored document that no longer fits is unreadable: the sweep deletes nothing until it is replaced. |
+| `notices` | an object, strict (a number is not read from a string; a field not listed is refused): `push` (`true` or `false`), `push_coalesce_seconds` (a whole number, 0 to 3600), `push_hourly_cap` (a whole number, 1 to 60) and `retention_days` (a whole number, 7 to 3650) | `{"push": true, "push_coalesce_seconds": 120, "push_hourly_cap": 6, "retention_days": 90}` | The deployment's [Notices](domain-language.md#notices) ([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)): how long a resolved Notice is kept before the sweep of a writer's upkeep deletes it (`retention_days`), and the settings of Web Push that the writer reads when it delivers (`push`, `push_coalesce_seconds`, `push_hourly_cap`). A plain document, with no rules: it is the deployment's own, not a caller's, and a `PUT` replaces all of it (`runtime_policy.manage`). Read where it is used, never cached. A stored document that no longer fits is unreadable: the sweep deletes nothing until it is replaced. |
+| `conversation_messages` | an object, strict (a number is not read from a string; a field not listed is refused): `wake_chain_limit` (a whole number, 1 to 1000), `wake_per_hour` (a whole number, 1 to 10000) and `wake_per_conversation_per_hour` (a whole number, 1 to 10000) | `{"wake_chain_limit": 20, "wake_per_hour": 60, "wake_per_conversation_per_hour": 12}` | The limits on the messages one of an owner's conversations sends another ([ADR 0019](adr/0019-turn-accurate-forking-and-the-carry-point.md)): how many messages of a chain wake one another before the next is only delivered (a turn a person or a Schedule starts begins a chain again at one), how many messages an hour may wake a conversation, for one owner, and how many of those may wake any one conversation, whoever sends them. A plain document, with no rules (`runtime_policy.manage`). Read when an Answer Run is accepted and pinned into it, as the other Answer policies are. |
+| `standing` | an object, strict (a number is not read from a string; a field not listed is refused; no `rules`: it is one value for the whole deployment): `max_age_days` (a whole number, 1 to 3650) | `{"max_age_days": 30}` | How many days an identity kept with no one present is trusted, counted from when its person last confirmed it: a Schedule's identity, what a conversation recorded of the person who last spoke in it (for the Runs nobody submits), and a Web Push subscription's principal. Read where each is judged, so a change holds for the next judgement; see [Security](security.md#source-of-truth-and-revocation). |
 
 A targeted policy's document is a default and ordered rules:
 
@@ -1460,9 +1635,35 @@ the default applies there. A document holds at most 100 rules, a `claim` of 1-64
 policy nobody has written holds its code default, `{"default": true, "rules": []}` for
 `answer_feedback`.
 
-The two Answer policies are read when an Answer is accepted, once, and the Run keeps what they
-said: a change reaches the next submission of every process and never a Run already accepted
+The three policies that name a caller (`agent_effort_ceiling`, `active_answer_runs` and `sandbox_egress`)
+are read when an Answer is accepted, once, and the Run keeps what they said (as `policies` in its
+accepted input): a change reaches the next submission of every process and never a Run already accepted
 ([ADR 0042](adr/0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md)).
+
+**A Run something triggers is accepted under the narrower of the conversation's values and the trigger's.**
+A message the reader queued behind a live Run, a goal's next round, a goal a person resumed and a turn a
+message woke have no caller to read the policies for the way a person's own message has, and read for no
+one they would give the defaults, the widest a rule can tighten. They take instead the narrower of the
+three values the conversation's newest Run was accepted under, as that Run kept them, and what the trigger
+holds: for queued words, what the reader was under when they queued them; for a resumed goal, what the
+policies say for the person who resumed it now (and the resume confirms their identity again); for a turn a
+message wakes, the values of the Run that sent it. Narrower is the lower effort ceiling, the smaller
+active-run limit (no limit is the widest) and an egress allowlist rather than open. They keep the result in
+turn, so the chain is never wider than the person's Run it continues. A goal's own next round and a turn that
+only comes due have no one to narrow them and follow the record. The values are fixed when that Run was
+accepted: a rule written afterwards changes the next person's turn, which is read anew, and none that
+continues an earlier one. The limit is enforced anew, so a limit of one that is reached when the queued
+words come due leaves them queued. A conversation whose newest Run kept no record of them (one accepted
+before they were kept) starts nothing a message wakes on its own until a person's turn records them; words a
+person queued and a round a person's command made are bound by that person's own values. A goal's first
+round, which a person's `/goal` command starts, is read for that person, and one the clock starts is read
+for the Schedule's identity, as its Fire is.
+
+The same record keeps what the access rules looked at of the person (`policies.standing`: the claims
+the rules name), and a Run nobody submits asks the rules as they stand now, with it, which workspaces
+it was started in the owner may still query ([Security](security.md#source-of-truth-and-revocation)):
+it takes those, and where none is left it is not started. A Schedule's Fire past the age an identity is
+trusted for is skipped (`skipped_standing`), not refused and not paused.
 
 **The active-run limit** counts the owner's Answer Runs in status `queued` or `running`, a Run
 deferred for a dependency included, under the lock that admits the Run. At the limit a new
@@ -1485,7 +1686,9 @@ owner creates, edits, pauses, resumes, runs and deletes it here. The Agent makes
 resumes and deletes them through its own tools on a turn a person started, under the same rules and
 never with a goal or a token ceiling. Every route is owner-scoped: a Schedule that is not the caller's is as unknown as one that
 does not exist (404), and creating, editing or resuming one makes the caller the identity its
-fires act as from then on.
+fires act as from then on, confirmed when they do it. The Agent and the deployment itself make
+Schedules on the identity of the owner's latest turn, and such a Schedule is confirmed when that
+turn presented the identity, not when the Agent or the deployment acted on it.
 
 | REST route | Contract |
 |---|---|
@@ -1496,47 +1699,86 @@ fires act as from then on.
 | `DELETE /schedules/{schedule_id}` | Delete the Schedule and its Fire history; 204. The conversations its Runs wrote stay. |
 | `POST /schedules/{schedule_id}/pause` | Stop it firing until the owner resumes it. Pausing a paused Schedule changes nothing. |
 | `POST /schedules/{schedule_id}/resume` | Let a paused Schedule fire again, as the caller. It replays no slot it slept through beyond the one late fire its grace window allows. |
-| `POST /schedules/{schedule_id}/run` | Fire once now, under every rule a clock fire meets. Answers the Fire this made, whose `state` says what became of it. |
+| `POST /schedules/{schedule_id}/run` | Fire once now, under every rule a clock fire meets, and answer the Fire this made, whose `state` says what became of it. It is a call from outside the product: the Fire's `origin` is `external`, the body may carry `{text}` that the Run is given as data, and a Schedule takes `schedules.external_triggers_per_hour` such calls an hour (429). See below. |
 | `GET /schedules/{schedule_id}/fires` | `{fires: [Fire], next_cursor}`, newest slot first, with `limit` 1-200 (50 unless given) and the `next_cursor` of the page before. |
-| `POST /schedules/preview` | `{zone, slots: [{at, local}]}`: the next five slots of a cadence, `at` in UTC and `local` on the zone's own clock with its offset. Nothing is stored. |
+| `POST /schedules/preview` | `{zone, slots: [{at, local}]}`: the next five slots of a cadence, `at` in UTC and `local` on the zone's own clock with its offset. The body is the cadence and, optionally, `check: true` when it is the cadence of a Schedule that carries a check command (which may recur as often as `schedules.min_check_interval_minutes`, where any other is held to `schedules.min_interval_minutes`). Nothing is stored. |
 
-A Schedule reads `{schedule_id, name, prompt, mode, workspaces, target, conversation_id, zone,
-cron, at, max_tokens_per_day, goal_max_rounds, state, pause_reason, next_fire_at, created_at,
-updated_at, changed_by}`. `mode` is `research` or `fast`; `target` is `new_conversation` or
+A Schedule reads `{schedule_id, name, prompt, workspaces, target, conversation_id, zone,
+cron, at, max_tokens_per_day, goal_max_rounds, independent, state, pause_reason, next_fire_at, created_at,
+updated_at, changed_by, change_reason, check}`. `target` is `new_conversation` or
 `same_conversation`, and `conversation_id` is the one conversation a `same_conversation`
 Schedule keeps once its first fire has opened it. The cadence is `cron`, five fields read on the
 wall clock of the IANA `zone`, or `at`, one UTC instant; the other is null. `state` is `active`,
-`paused` or `completed` (a single time that has fired); `pause_reason` says why the platform paused
-one, and is null when its owner did,
+`paused` or `completed` (a single time that has fired, or a Schedule its own Run ended); `pause_reason` says why the platform paused
+one, and is null when its owner did or its own Run did, and `change_reason` is the line that Run gave for moving its next look,
+pausing or ending it (null once anyone else changes it),
 and `next_fire_at` is null once nothing is left to fire. `goal_max_rounds` is null unless each
-fire starts a goal whose objective is the `prompt`. `changed_by` is `owner`, `agent` or `system`: who last
+fire starts a goal whose objective is the `prompt`. `independent` says whether every Run it starts is accepted independent of
+the owner's other conversations ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md)
+Decision 19, [ADR 0019](adr/0019-turn-accurate-forking-and-the-carry-point.md)); it is fixed when the Schedule is made. `changed_by` is `owner`, `agent` or `system`: who last
 made, edited or resumed it, so what the Agent wrote, and what the deployment started for its owner,
 can be told from what the owner did (pausing, deleting and running now leave it). Every time is UTC ISO 8601 with a `Z`. A Schedule never shows
 the identity it acts as.
 
+`POST /schedules/{schedule_id}/run` is how something outside the product triggers a Schedule
+([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md) Decision 18). It is one more call on
+this interface and answers to its authentication like any other (a caller it does not know gets 401, and a Schedule that is not
+the caller's is 404): there is no entry that skips it, and the Run acts as the caller. The body is optional: `{"text": "..."}`, at
+most 8,000 characters, no NUL; a longer text is refused with 422, not cut, and an empty one is none. The text is given to the Run
+after the Schedule's prompt as data, between two marker lines under a sentence that says an external call carried it and that it
+is not an instruction from the owner, so the prompt is where the Schedule says what to do with it. The call meets every rule
+Run now does, except that it does not run a Schedule that is paused or completed (409, naming the state: a pause or an end is
+the owner's, the platform's or the Schedule's own Run's, and a credential a script holds does not undo it; the owner's own Run now in the Web still does,
+and leaves it as it was); it is refused with 409 while the Schedule has
+a Fire starting or working, and the Run it starts is skipped or refused under the same rules a clock fire meets (the answer's
+`state` says which). A Schedule takes at most `schedules.external_triggers_per_hour` (12 by default) of these an hour; the next is
+a 429 with `error_kind` `schedule_trigger_limit` and a `Retry-After` of the seconds until a place frees. The Web's own
+`POST /web/api/schedules/{schedule_id}/run` is the owner's hand: its Fire is `manual`, it takes no text and is not counted.
+
+`check` is null unless the Schedule carries a check command, a line of shell the Agent wrote that each slot runs in the
+sandbox in place of a Run, starting the Run only when it prints something
+([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md) Decision 17). It reads
+`{command, last_at, last_result, last_note, checks_today, seconds_today, limit_seconds, failures, held}`: the command whole; when the latest check ran
+and how it went (`last_result` is `quiet`, `started`, `held`, `failed` or `skipped`, null before the first); `last_note`, the
+reason it failed or was not run, or the end of what the command said on its standard error; how many checks ran on the
+Schedule's own day so far with the seconds of sandbox time they used and the `limit_seconds` a day allows
+(`schedules.max_check_minutes_per_day`); how many failed one after another; and whether output waits for a Run to be allowed to start. The
+command is not settable on these routes: the Agent attaches it with `create_schedule` or `update_schedule`, and the owner stops
+it by pausing or deleting the Schedule. A Schedule that carries one recurs as often as `schedules.min_check_interval_minutes`
+allows, and the minimum interval an owner's `cron` is held to is that one while it does.
+
 `POST /schedules` takes `name`, `prompt`, `workspaces` (at least one), `zone`, and exactly one of
-`cron` or `at` (an instant that carries its offset); `mode` (default `research`), `target`
-(default `new_conversation`), `max_tokens_per_day` (default `default_max_tokens_per_day`) and
-`goal_max_rounds` are optional, and a goal Schedule runs in `research`. `PATCH` takes any of
-`name`, `prompt`, `mode`, `workspaces`, `zone`, `cron`, `at`, `max_tokens_per_day` and
+`cron` or `at` (an instant that carries its offset); `target`
+(default `new_conversation`), `max_tokens_per_day` (default `default_max_tokens_per_day`),
+`goal_max_rounds` and `independent` (default `false`) are optional. `PATCH` takes any of
+`name`, `prompt`, `workspaces`, `zone`, `cron`, `at`, `max_tokens_per_day` and
 `goal_max_rounds`. Naming `cron` or `at` replaces the cadence and naming only `zone` moves its
 recurrence to the new zone; any change of cadence recomputes `next_fire_at` from now. Whether a
-Schedule starts a goal, and its `target`, are fixed when it is made, and a completed Schedule
+Schedule starts a goal, its `target` and whether it is `independent` are fixed when it is made (an edit that
+names `independent` is refused), and a completed Schedule
 takes no edit. A field these routes do not name is refused.
 
 A Fire reads `{fire_id, schedule_id, slot, state, reason, run_id, conversation_id,
-missed_count, last_slot, manual, last_error, created_at, updated_at}`. `state` is `pending`, `started`, `succeeded`,
-`failed`, `cancelled`, `refused`, `skipped_busy`, `skipped_limit` or `missed`; `reason` says why
+missed_count, last_slot, origin, input_preview, last_error, flag_message, plan, created_at, updated_at}`. `state` is `pending`, `started`, `succeeded`,
+`failed`, `cancelled`, `refused`, `skipped_busy`, `skipped_limit`, `skipped_standing`, `missed` or `check_failed`; `reason` says why
 a Fire that started nothing did not, or what a failed Run said; `run_id` and `conversation_id`
 name what a started Fire began; and a `missed` Fire stands for `missed_count` slots from `slot`
-to `last_slot`. `manual` marks a Fire the owner asked for with Run now; `last_error` is what
-stopped the latest attempt to start a Fire that is still `pending`. A Schedule keeps its latest
+to `last_slot`. `origin` says what started it: `clock`, `manual` (the owner asked for it with Run now in the Web), `external` (a call to
+`POST /schedules/{schedule_id}/run`) or `check` (a check command printed something; a `check_failed` Fire is a check that failed and
+started nothing, with the reason). `input_preview` is the first line (at most 200 characters) of the text a check printed or an
+external call carried, which the Fire's Run was given beside the prompt, or null.
+`last_error` is what stopped the latest attempt to start a Fire that is still `pending`. `flag_message` is the one line
+its Run told its owner with `flag_for_owner`, or null; `plan` is what that Run decided about its own
+Schedule, `{kind, at, reason}` with `kind` one of `next`, `recurrence`, `paused`, `ended`, `check` (it set or removed the
+Schedule's check command) and `watch` (it set a check command and a recurrence in one call), `at` the next look (null for `paused`, `ended` and `check`) and `reason` the Run's line, or null when it decided nothing. The
+Schedules dialog gives each Fire an outcome from them: the line, or "Nothing to report" for a Run
+that succeeded without one, or the reason of a Fire that started nothing or failed, and the plan beside it. A Schedule keeps its latest
 `schedules.fires_kept` Fires (200 by default).
 
 The workspaces a caller names are authorized for `workspace.query` as they are for an Answer: a
 workspace the caller may not query is a 403 and nothing is stored, and access is read again at
 every fire. A refusal of what the owner must change (a cadence that does not parse, is closer than
-the minimum interval, or is not in the future; an unknown zone; a goal in `fast` mode; a field
+the minimum interval, or is not in the future; an unknown zone; a field
 outside its bounds) is a 422; a change the Schedule's state does not allow (editing, pausing or
 resuming a completed one, or asking to run one while its previous Fire is still under way) and the per-owner
 cap on active Schedules (`schedules.max_active_per_owner`, counted when a Schedule is created or
@@ -1554,13 +1796,18 @@ double-submit token like every other owner write.
 A [Notice](domain-language.md#notices) is a typed pointer at something that needs a person
 ([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)).
 The harness raises these, each after the change it tells of has committed, and each is resolved
-by the producer when the condition no longer holds:
+by the producer when the condition no longer holds, or by its reader where the Resolved column says so:
 
 | Type | Audience | Severity | Raised when | Resolved when | Points at |
 |---|---|---|---|---|---|
-| `schedule.paused` | owner | `action` | the platform pauses a Schedule (it has a `pause_reason`) | the owner resumes or deletes it | the Schedule |
+| `schedule.paused` | owner | `action` | the platform pauses a Schedule because its runs failed or were refused, or for another reason (it has a `pause_reason`) | the owner resumes or deletes it | the Schedule |
+| `schedule.check_paused` | owner | `action` | the platform pauses a Schedule because its check command failed several times in a row (counted apart from its runs) | the owner resumes or deletes it | the Schedule |
+| `schedule.check_set` | owner | `action` | a Run a Schedule's Fire started sets or replaces the Schedule's check command; the parameters hold the Schedule's name, the command (the only other text of a Run's a Notice carries, at most 2,000 characters, shown as text) and the recurrence and zone it runs on; one open per Schedule | the owner opens the Schedule or marks it Done (the next command a Run sets opens it again) | the Schedule |
+| `schedule.check_capped` | owner | `info` | a Schedule's checks used the day's sandbox time (`schedules.max_check_minutes_per_day`); at most one a day | the owner marks it Done | the Schedule |
 | `schedule.fire_failed` | owner | `info`; `action` for a one-time Schedule | a Fire ends `failed` or `refused` without pausing its Schedule; the parameters hold the Fire's `error_kind`, never its message | the owner marks it Done, a later Fire succeeds, or the Schedule is deleted or paused | the Schedule |
+| `schedule.flagged` | owner | `action` | a Run a Schedule's Fire started calls `flag_for_owner`, with one line of plain text of at most 200 characters; the parameters hold the Schedule's name, the Fire's slot and that line (the only text of a Run's a Notice carries), shown as text and never as a link; one open per Schedule | the owner opens it or marks it Done (the next Fire that flags opens it again) | the Run's conversation |
 | `goal.blocked` | owner | `action` | a write leaves a goal `blocked` | the goal is resumed, cleared or replaced | the goal's conversation |
+| `conversation.turn_refused` | owner | `action` | queued words, or a message that asked for a turn, were not started because the access rules no longer give their owner any workspace the conversation was started in, or because nobody has written in the conversation for longer than the `standing` policy; told once while it stays refused, no parameters; it asks them to send a message in the conversation | the owner opens it or marks it Done (a later refusal opens it again) | the conversation |
 | `connection.needs_authorization` | owner | `action` | an enabled Personal Connection's refresh records `needs-auth`; a disabled one raises none, since disabling is the owner's choice | a refresh finds it working, it is authorized again, disabled, revoked or deleted | Settings, Connections |
 | `models.unavailable` | deployment | `alert`; `action` while `unconfigured` | the Model Bindings head cannot serve (`/health` `models.state` of `unconfigured`, `unreadable` or `sealed_unreadable`), as every process reads it from the database | it can | Settings, Models |
 | `models.embedding_mismatch` | deployment | `alert` | a workspace build is refused because the embedding is not the one its corpus holds; one process's finding, per workspace | the workspace builds, or the administrator marks it Done | Settings, Models |
@@ -1579,7 +1826,7 @@ A caller reads the Notices that are theirs (their own owner's) and, holding
 `deployment_notices.read`, the deployment's. `Application.notices` serves them in process: `reader`
 (who the caller is, and whether they hold the Action), `list` (open or resolved, newest opening first,
 the words rendered in the caller's locale, paged by `before_seq`), `summary` (the unread open Notices
-by severity), `mark_read`, `mark_all_read` (what a listing showed, up to its newest `opened_seq`) and `done` (refused with a 409 for a Notice whose producer
+by severity), `mark_read`, `mark_all_read` (what a listing showed, up to its newest `opened_seq`; both also end a Notice of a type that is over once read, as `schedule.flagged`, `schedule.check_set` and `schedule.check_capped` are) and `done` (refused with a 409 for a Notice whose producer
 resolves it). Writers also deliver `action` and `alert` openings over Web Push (`Application.push`) on a 15-second loop.
 
 `dlightrag-notices post TITLE [--body TEXT] [--severity info|action|alert]` raises one `operator.note`
@@ -1638,28 +1885,60 @@ well-formed input keeps the status documented beside its route, such as the
 Corpus Mutation refusals above (400). REST and MCP Run acceptance
 answer a reused idempotency key with `Idempotency key was reused with a
 different request` (HTTP 409 on REST); browser commands use their own envelope
-below. Stable answer error kinds are:
+below. Stable answer error kinds are listed by where they are raised. A refusal at acceptance stores nothing:
+an input rejection answers HTTP 422 with its kind as `error_kind` on REST, `kind: "invalid_request"` with
+`error_kind` in the Web command envelope, and `Error [kind]: …` on MCP. A failure that ends an accepted Run is
+the Run's `error_kind` in `GET /runs/{run_id}` and MCP `get_run`, and the `kind` of its terminal `error` event.
 
-- `CURRENT_IMAGES_UNSUPPORTED`, `CURRENT_IMAGE_LIMIT_EXCEEDED`,
-  `ANSWER_IMAGE_CAPABILITY_UNKNOWN`, `ANSWER_INPUT_OVERFLOW`,
-  `unsupported_resource_capability`, `ANSWER_RESOURCE_INVALID`, and
-  `UNSUPPORTED_ATTACHMENT_TYPE`;
-- `invalid_tool_configuration`, `unsupported_answer_mode`, `routing_failed`,
-  `tool_contract_changed`, `run_abandoned`, `workspace_integrity_error`, and
-  `run_execution_failed`;
+A kind is a stable string that clients compare exactly, so its spelling is part of its name. Every kind is
+`lower_snake_case`, whatever raises it (the Answer's input rejections and failures, the Run's Runtime, its Session lane, a
+limit, a dependency, a connection, a fork point, a tool configuration), Retrieval's and the Corpus Mutation's included, and a
+new one is; the same spelling is `dlightrag.error.kind` in telemetry. A kind does not change once it has shipped: a caller
+that branches on one can trust it.
+
+- Input rejections: `current_images_unsupported`, `current_image_limit_exceeded`,
+  `answer_image_capability_unknown`, `answer_input_overflow`,
+  `unsupported_resource_capability`, `answer_resource_invalid`, and
+  `unsupported_attachment_type`. Each is raised at acceptance, and a refusal found while the Run prepares ends
+  the Run under the same kind. `answer_input_overflow` is also what ends a Run whose request is found over the
+  model's input limit before it is sent, with the figures;
+- `answer_output_truncated`, which ends a Run whose model reached its output limit before it wrote any answer or
+  called any tool, when no compaction can leave it more room (a turn that compaction can help is asked again once
+  the history is summarized). It tells the reader to try again or to ask at a lower effort;
+- `answer_context_overflow` and `answer_compaction_failed`, which end a Run whose conversation has grown past
+  what the model can read: the first when the provider refused a request as over its context window and no
+  earlier part of the conversation is left to summarize (a first turn, or a conversation already summarized as
+  far as it can be), the second when every attempt to summarize it failed. Each carries static words that tell
+  the reader to start a new conversation, and the Web localizes them; the operator's reasons, one per
+  attempt, are in the log and in the failed Operation's detail;
+- `invalid_tool_configuration` (two tools of one Run share a name, a server composition fault: HTTP 500 with
+  `error_type: "configuration"` where a request meets it, the Run's kind otherwise), `run_abandoned`, `workspace_integrity_error`,
+  `payload_unrepresentable` (the Run's context holds a character the durable store cannot keep: the conversation
+  survives) and `run_execution_failed`;
+- `incompatible_answer_run`, which ends an Answer Run whose accepted input this process cannot continue because
+  its schema, context policy or Evidence schema is another revision's, or one of its pinned tool contracts is
+  missing; the answer is to start a new Run. Such a Run does not stop a process from starting;
+- `session_busy`, which ends a Run that lost its Session's one agent lane to another Run before it began (nothing
+  of it ran; send again, which is queued while the other Run works). The Web answers a send that finds the
+  Session's slot held, and an Agentspace reset while a Run is live, with the same kind as HTTP 409
+  `submission_conflict`, so the composer can offer the queue;
+- `fork_point_missing`, `fork_point_stale` and `agent_session_conflict`, which end a fork or follow-up whose
+  recorded Fork Point or Agent Lane is no longer on its Session, each telling the caller to fork from a Run
+  whose head is still present;
 - `model_connection_revoked`, which ends an Answer or Retrieval Run whose Model
   Connection was revoked since it was accepted: an administrator enters the key
   again in Settings, and the question is asked again;
 - `no_model_configured`, a refusal at acceptance: the deployment has no Model
   Bindings it can read, and a submission that calls a model (an Answer, a
   Retrieval, an ingest, replace, retry or delete) answers HTTP 503 with `no
-  model is configured; an administrator sets one in Settings`, which the browser
+  model is configured; an administrator sets one in Settings` (REST states it in `detail`; the Web command
+  envelope adds `error_kind`), which the browser
   shows without Retry. A keyed retry of what was already accepted still replays,
   and `reset` and `delete_workspace`, which call no model, are accepted;
-- `ANSWER_STREAM_FAILED`; and
+- `answer_stream_failed`, the kind of an Answer failure no other kind names; and
 - `active_run_limit`, a refusal at acceptance, never the end of a Run: HTTP 429 on REST and the
-  Web, where the caller already has as many Answers in progress as the `active_answer_runs`
-  [Runtime Policy](#runtime-policies) lets them.
+  Web, and `Error [active_run_limit]: …` on MCP, where the caller already has as many Answers in progress as the
+  `active_answer_runs` [Runtime Policy](#runtime-policies) lets them.
 
 Stable top-level Retrieval terminal error kinds are `retrieval_timeout`,
 `retrieval_failed`, `retrieval_context_policy_changed`,

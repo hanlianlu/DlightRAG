@@ -16,7 +16,8 @@ from typing import Any, cast
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from dlightrag.agent_modules.schedules.module import SchedulesModule
+from dlightrag.agent_modules.schedules.flag import SCHEDULE_FLAG_PIN
+from dlightrag.agent_modules.schedules.module import SchedulePin, SchedulesModule
 from dlightrag.agent_modules.schedules.tools import (
     SCHEDULE_INVALID,
     SCHEDULE_LIMIT,
@@ -37,12 +38,12 @@ from dlightrag.agent_modules.schedules.tools import (
     schedule_tools,
     schedule_tools_offered,
 )
-from dlightrag.application.answer.research.driver import validate_pinned_agent_run_plan
+from dlightrag.application.answer.execution.driver import validate_pinned_agent_run_plan
 from dlightrag.engine.agent.run.composer import admit, child_forbidden_tools, compose
-from dlightrag.engine.agent.run.contract import NO_FACTS, Accepted, Door, RunFacts
+from dlightrag.engine.agent.run.contract import Accepted, Door, RunFacts, Shape
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.tools.contracts import AgentTool, ToolResult
-from tests.support.modules import RESEARCH_PLAN, composed_tools, registry_of, run_services
+from tests.support.modules import PLAN, composed_tools, registry_of, run_services
 from tests.support.tool_helpers import tool_runtime
 from tests.support.tool_shapes import ToolShape
 
@@ -70,7 +71,6 @@ class FakePort:
             schedule_id=schedule_id,
             name="Weekly review",
             prompt="Summarise the week.",
-            mode="research",
             target="new_conversation",
             workspaces=("alpha",),
             zone="Europe/Stockholm",
@@ -99,12 +99,20 @@ class FakePort:
         zone: str,
         cron: str | None,
         at: datetime | None,
-        mode: str,
         target: str,
+        check: str | None = None,
+        independent: bool = False,
     ) -> ScheduleRecord:
         self._check()
         self.created.append(
-            {"workspaces": tuple(workspaces), "zone": zone, "cron": cron, "at": at, "mode": mode}
+            {
+                "workspaces": tuple(workspaces),
+                "zone": zone,
+                "cron": cron,
+                "at": at,
+                "check": check,
+                "independent": independent,
+            }
         )
         return self.seed(
             owner_id,
@@ -115,8 +123,9 @@ class FakePort:
             zone=zone,
             cron=cron,
             at=at,
-            mode=mode,
             target=target,
+            check=check,
+            independent=independent,
         )
 
     async def update(
@@ -128,14 +137,16 @@ class FakePort:
         name: str | None,
         prompt: str | None,
         workspaces: Sequence[str] | None,
-        mode: str | None,
         zone: str | None,
         cron: str | None,
         at: datetime | None,
         paused: bool | None,
+        check: str | None = None,
     ) -> ScheduleRecord:
         self._check()
-        self.updated.append({"zone": zone, "cron": cron, "at": at, "paused": paused})
+        self.updated.append(
+            {"zone": zone, "cron": cron, "at": at, "paused": paused, "check": check}
+        )
         owner, record = self.records[schedule_id]
         assert owner == owner_id
         if paused is not None:
@@ -157,9 +168,11 @@ class FakePort:
 
 
 def _tools(
-    port: FakePort, *, workspaces: tuple[str, ...] = ("alpha", "beta")
+    port: FakePort, *, workspaces: tuple[str, ...] = ("alpha", "beta"), independent: bool = False
 ) -> dict[str, AgentTool]:
-    host = ScheduleHost(service=port, owner_id=_OWNER, run_id=_RUN, workspaces=workspaces)
+    host = ScheduleHost(
+        service=port, owner_id=_OWNER, run_id=_RUN, workspaces=workspaces, independent=independent
+    )
     return {tool.name: tool for tool in schedule_tools(host=host)}
 
 
@@ -221,7 +234,7 @@ async def test_create_says_what_was_saved_in_plain_words() -> None:
     assert "Weekday digest" in text
     assert "every weekday (Monday to Friday) at 09:00, Europe/Stockholm time" in text
     assert "Mon 2026-11-30 09:00 Europe/Stockholm (2026-11-30 08:00 UTC)" in text
-    assert "new conversation" in text and "research mode" in text
+    assert "new conversation" in text
     assert "Scheduled list" in text
     # The Run's own workspaces are the default; nothing the model passed named an owner.
     assert port.created[0]["workspaces"] == ("alpha", "beta")
@@ -448,7 +461,7 @@ def test_only_the_kinds_of_turn_a_person_starts_are_offered_the_tools() -> None:
         assert not schedule_tools_offered(kind), kind
 
 
-_ACCEPTED_WITH_THE_TOOLS = Accepted(plan=RESEARCH_PLAN, prepared={SCHEDULE_TOOLS_PIN: True})
+_ACCEPTED_WITH_THE_TOOLS = Accepted(plan=PLAN, prepared={SCHEDULE_TOOLS_PIN: True})
 
 
 def _compose(*, child: bool, narrow: tuple[str, ...] | None = None) -> list[AgentTool]:
@@ -477,11 +490,10 @@ def _door(*, person_started: bool) -> Door:
     return Door(
         owner_id=_OWNER,
         caller=None,
-        requested_mode="research",
-        allowed_modes=frozenset({"research"}),
         person_started=person_started,
         web_search=False,
         model_guidance="",
+        egress="allowlist",
     )
 
 
@@ -497,7 +509,7 @@ async def test_acceptance_offers_the_tools_to_a_turn_a_person_started_whatever_t
     assert held & set(SCHEDULE_TOOL_NAMES) == (
         set(SCHEDULE_TOOL_NAMES) if person_started else set()
     )
-    assert admitted.stored == {SCHEDULE_TOOLS_PIN: person_started}
+    assert admitted.stored == {SCHEDULE_TOOLS_PIN: person_started, SCHEDULE_FLAG_PIN: False}
 
 
 @pytest.mark.parametrize("accepted_with_tools", [True, False])
@@ -509,15 +521,15 @@ def test_a_run_is_composed_with_the_tools_it_was_accepted_with_in_any_process(
     pins = {SCHEDULE_TOOLS_PIN: accepted_with_tools}
     accepting = (SchedulesModule(FakePort()),)
     pinned = AgentRunPlan.from_tools(
-        compose(accepting, {"schedules": NO_FACTS} if accepted_with_tools else {}).declarations,
+        compose(
+            accepting, {"schedules": SchedulePin(manage=True)} if accepted_with_tools else {}
+        ).declarations,
         model_role="query",
         context_policy_revision="r",
     )
     modules = (SchedulesModule(FakePort() if executing_has_service else None),)
     run = run_services(facts=RunFacts(owner_id=_OWNER, run_id=_RUN, workspaces=("alpha",)))
-    tools = composed_tools(
-        run, registry=modules, accepted=Accepted(plan=RESEARCH_PLAN, prepared=pins)
-    )
+    tools = composed_tools(run, registry=modules, accepted=Accepted(plan=PLAN, prepared=pins))
 
     validate_pinned_agent_run_plan(
         cast(Any, SimpleNamespace(agent_run_plan=pinned, context_policy_revision="r")), tools
@@ -537,3 +549,154 @@ async def test_a_process_with_no_schedule_service_answers_the_pinned_tools_as_un
 
     assert result.is_error
     assert (result.details or {})["schedule_error"] == SCHEDULE_UNAVAILABLE
+
+
+# -- a check command ----------------------------------------------------------------------------------
+
+
+async def test_create_hands_the_check_command_to_the_service_and_says_it_in_the_result() -> None:
+    port = FakePort()
+
+    result = await _call(
+        _tools(port)["create_schedule"],
+        CreateScheduleArgs(
+            name="Watch",
+            prompt="Read what the check printed and say what it means.",
+            when=When(cron="*/10 * * * *", zone="Europe/Stockholm"),
+            target="same_conversation",
+            check="python3 watch/check.py",
+        ),
+    )
+
+    assert not result.is_error
+    assert port.created[0]["check"] == "python3 watch/check.py"
+    assert "the check `python3 watch/check.py`" in result.text_content
+
+
+async def test_update_names_a_check_command_alone_as_a_change_and_an_empty_one_removes_it() -> None:
+    port = FakePort()
+    port.seed(_OWNER, "mine", check="python3 old.py", target="same_conversation")
+    update = _tools(port)["update_schedule"]
+
+    replaced = await _call(
+        update, UpdateScheduleArgs(schedule_id="mine", check="python3 watch/check.py")
+    )
+    removed = await _call(update, UpdateScheduleArgs(schedule_id="mine", check=""))
+    nothing = await _call(update, UpdateScheduleArgs(schedule_id="mine"))
+
+    assert not replaced.is_error and not removed.is_error
+    assert [call["check"] for call in port.updated] == ["python3 watch/check.py", ""]
+    assert nothing.is_error and "check" in nothing.text_content
+
+
+async def test_the_schedules_a_listing_names_say_which_ones_carry_a_command() -> None:
+    port = FakePort()
+    port.seed(_OWNER, "mine", check="python3 watch/check.py")
+    port.seed(_OWNER, "plain")
+
+    listed = await _call(_tools(port)["list_schedules"], ListSchedulesArgs())
+
+    lines = listed.text_content.splitlines()
+    assert "check: 'python3 watch/check.py'" in next(line for line in lines if "mine" in line)
+    assert "check:" not in next(line for line in lines if "plain" in line)
+
+
+def test_the_two_places_a_command_is_set_tell_the_model_how_to_write_one() -> None:
+    schemas = {
+        "create": CreateScheduleArgs.model_json_schema(),
+        "update": UpdateScheduleArgs.model_json_schema(),
+    }
+    for schema in schemas.values():
+        text = schema["properties"]["check"]["description"]
+        # The advice a monitor script is given: print only what needs handling, print failures too
+        # so silence is not read as all fine, retry what is transient, keep state in files.
+        for advice in (
+            "only what needs handling",
+            "print failures too",
+            "transient",
+            "workspace files",
+        ):
+            assert advice in text
+        assert "same_conversation" in text and "no model call" in text
+    assert "empty string removes" in schemas["update"]["properties"]["check"]["description"]
+
+
+async def _made(port: FakePort, *, run_independent: bool, asked: bool | None) -> ToolResult:
+    arguments: dict[str, Any] = {"independent": asked} if asked is not None else {}
+    return await _call(
+        _tools(port, independent=run_independent)["create_schedule"],
+        CreateScheduleArgs(name="Digest", prompt="Summarise.", when=_WEEKDAYS_AT_NINE, **arguments),
+    )
+
+
+async def test_a_schedule_made_in_an_independent_run_is_independent_whatever_the_call_asks() -> (
+    None
+):
+    for asked in (None, False, True):
+        port = FakePort()
+
+        result = await _made(port, run_independent=True, asked=asked)
+
+        assert not result.is_error
+        assert port.created[0]["independent"] is True, asked
+        assert "each run is independent" in result.text_content
+
+
+async def test_a_run_that_is_not_independent_may_make_one_that_is_and_is_otherwise_not() -> None:
+    asked_for, plain, refused = FakePort(), FakePort(), FakePort()
+
+    made = await _made(asked_for, run_independent=False, asked=True)
+    await _made(plain, run_independent=False, asked=None)
+    await _made(refused, run_independent=False, asked=False)
+
+    assert (
+        asked_for.created[0]["independent"] is True
+        and "each run is independent" in made.text_content
+    )
+    assert plain.created[0]["independent"] is False
+    assert refused.created[0]["independent"] is False
+    assert (
+        "independent"
+        not in (await _call(_tools(plain)["list_schedules"], ListSchedulesArgs())).text_content
+    )
+
+
+def test_the_tools_offer_no_way_to_change_it_afterwards() -> None:
+    for model in (UpdateScheduleArgs, DeleteScheduleArgs):
+        assert "independent" not in model.model_json_schema()["properties"]
+    assert "independent" in CreateScheduleArgs.model_json_schema()["properties"]
+
+
+async def test_the_list_says_which_schedules_are_independent() -> None:
+    port = FakePort()
+    port.seed(_OWNER, "alone", independent=True)
+
+    listed = await _call(_tools(port)["list_schedules"], ListSchedulesArgs())
+
+    assert "; independent" in listed.text_content
+
+
+@pytest.mark.parametrize("independent", [True, False])
+async def test_a_run_makes_schedules_as_independent_as_it_was_accepted(independent: bool) -> None:
+    """Accepted by its door, restored from what the request said, and bound to the tool that makes one."""
+    port = FakePort()
+    module = SchedulesModule(port)
+    door = replace(_door(person_started=True), independent=independent)
+
+    admitted = await module.admit(door)
+    assert admitted.pin is not None and admitted.pin.independent is independent
+    prepared: dict[str, Any] = {**admitted.stored, "independent": independent}
+    run = run_services(
+        facts=RunFacts(owner_id=_OWNER, run_id=_RUN, workspaces=("alpha",)),
+    )
+    restored = module.restore(Accepted(plan=PLAN, prepared=prepared), run)
+    assert restored is not None and restored.independent is independent
+    bound = module.bind(restored, Shape(held=frozenset()), run)
+    make = bound.tools["create_schedule"]()
+    result = await _call(
+        make,
+        CreateScheduleArgs(name="Digest", prompt="Summarise.", when=_WEEKDAYS_AT_NINE),
+    )
+
+    assert not result.is_error
+    assert port.created[0]["independent"] is independent

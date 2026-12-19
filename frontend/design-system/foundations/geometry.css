@@ -22,6 +22,10 @@
   --radius-highlight: 0.125rem;
   --size-button: clamp(28px, 2.8vw, 34px);
 
+  /* The one hairline: the width of a border or a divider, and of the line a diagram's outlines and connectors
+     are stroked with (Mermaid cannot read a stylesheet from inside an <img>, so ui/mermaid-theme.ts passes it). */
+  --size-hairline: 1px;
+
   /* WCAG 2.2 Target Size (Minimum): the least a control may measure each way when it has no room around it. */
   --size-target-min: 1.5rem;
   --size-icon-sm: var(--space-xs);

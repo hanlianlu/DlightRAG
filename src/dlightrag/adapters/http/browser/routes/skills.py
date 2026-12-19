@@ -28,9 +28,12 @@ from dlightrag.application.access.principal import (
 )
 from dlightrag.application.answer.client_contracts import ClientContractModel
 from dlightrag.application.skills import owner_skills_directory, skills_bundle_factory
+from dlightrag.engine.agent.environment.execution import execution_offered
 from dlightrag.engine.agent.skills import (
     OWNER_MAX_SKILLS,
     OwnerSkill,
+    SkillCatalog,
+    SkillMetadata,
     delete_owner_skill,
     list_owner_skills,
     read_owner_skill,
@@ -52,11 +55,23 @@ def require_known_skill(application: Any, owner_id: str, name: str) -> str:
     """
     catalog = skills_bundle_factory(application.config)(owner_id).catalog()
     if catalog is not None:
-        if name in {skill.name for skill in catalog.metadata}:
+        if name in {skill.name for skill in _followable(application, catalog)}:
             return name
+        if name in {skill.name for skill in catalog.metadata}:
+            raise ValueError(
+                f"Agent Skill {name} needs a workspace to follow, and this deployment has no "
+                "execution environment."
+            )
         if name in catalog.disabled:
             raise ValueError(f"Agent Skill {name} is disabled. Turn it on in Settings to use it.")
     raise ValueError(f"Unknown Agent Skill: {name}")
+
+
+def _followable(application: Any, catalog: SkillCatalog) -> tuple[SkillMetadata, ...]:
+    """The Skills a Run of this deployment can follow: what the model is offered, and what is accepted."""
+    return catalog.followable(
+        workspace=execution_offered(application.config.answer.agent.execution_environment)
+    )
 
 
 @router.get("/skills")
@@ -77,7 +92,7 @@ async def list_skills(
                 "description": skill.description,
                 "source": skill.source,
             }
-            for skill in (() if catalog is None else catalog.metadata)
+            for skill in (() if catalog is None else _followable(application, catalog))
         ]
     }
 

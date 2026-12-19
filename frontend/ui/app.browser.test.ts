@@ -150,6 +150,7 @@ it('renders the application shell from the typed bootstrap before resolving read
     agentEffort: {levels: ['low', 'high', 'max'], default: 'high'},
     answerFeedbackEnabled: true,
     canManageModels: true,
+    canManageRuntimePolicies: false,
     pushEnabled: false,
     pushVapidPublicKey: null,
     // This deployment offers no browser channel, so the page starts no SDK.
@@ -162,18 +163,34 @@ it('renders the application shell from the typed bootstrap before resolving read
   expect(chat?.attachmentPolicy?.countLimit).to.equal(6);
   expect(chat?.attachmentPolicy?.documentMaxBytes).to.equal(2048);
   expect(chat?.attachmentAccept).to.equal('image/*,.md,.pdf');
-  expect(chat?.querySelector('dl-chat-message-list')).not.to.equal(null);
-  expect(chat?.querySelector('dl-chat-composer')).not.to.equal(null);
+  expect(chat?.querySelector('dl-chat-message-list') !== null).to.equal(true);
+  expect(chat?.querySelector('dl-chat-composer') !== null).to.equal(true);
   // Whether the reader is offered the thumbs reaches the chat and the Inspector, which hands it to the dock.
   expect(chat?.answerFeedbackEnabled).to.equal(true);
   expect(app.querySelector('dl-inspector')?.answerFeedbackEnabled).to.equal(true);
   // Whether the reader holds models.manage reaches Settings, which offers the Models page by it.
   expect(app.querySelector('dl-settings-dialog')?.canManageModels).to.equal(true);
+  // Whether it holds runtime_policy.manage does too, and the Runtime policies page is offered by it alone.
+  expect(app.querySelector('dl-settings-dialog')?.canManagePolicies).to.equal(false);
   // The offer reaches the composer, which is what draws the effort picker.
   expect(chat?.agentEffortOffer).to.deep.equal({levels: ['low', 'high', 'max'], default: 'high'});
   const composer = app.querySelector('dl-chat-composer');
   await composer?.updateComplete;
   expect(composer?.querySelector('.composer-effort-label')?.textContent).to.equal('High');
+});
+
+
+it('hands Settings the right to manage Runtime policies the bootstrap states, so the page is offered to a holder only', async () => {
+  window.fetch = async (input) => String(input) === '/web/api/bootstrap'
+    ? Response.json({...bootstrap, can_manage_runtime_policies: true})
+    : bootstrapResponse(input);
+  const app = document.createElement('dl-app') as DlApp;
+  document.body.appendChild(app);
+
+  const loaded = await app.ready;
+
+  expect(loaded.canManageRuntimePolicies).to.equal(true);
+  expect(app.querySelector('dl-settings-dialog')?.canManagePolicies).to.equal(true);
 });
 
 it('names the page for the conversation it shows, with one heading 1 that says the same', async () => {
@@ -196,7 +213,7 @@ it('names the page for the conversation it shows, with one heading 1 that says t
     }
     if (url === '/web/api/conversations/gone/history') return response({detail: 'Conversation not found'}, 404);
     const history = /^\/web\/api\/conversations\/(titled|untitled)\/history$/.exec(url);
-    if (history) return response({conversation: wire(history[1]!), turns: [], commands: [], next_cursor: null});
+    if (history) return response({conversation: wire(history[1]!), turns: [], commands: [], messages: [], independent: false, next_cursor: null});
     return bootstrapResponse(input);
   };
   document.title = 'Before the app';
@@ -285,7 +302,7 @@ it('forgets what its own bag kept when the reader signs out, and leaves another 
   const source = (): TracesSource => { built += 1; return appCountingSource({child: 0}); };
   bag.traces.sourceFor('run-9', source);
   bag.submissions.start({
-    submissionId: 'held', conversationId: null, query: 'Held', workspaces: [], mode: null,
+    submissionId: 'held', conversationId: null, query: 'Held', workspaces: [],
   }, bag.attachments.leaseAll(), {
     submit: () => new Promise(() => undefined),
     lookup: async () => null,
@@ -327,7 +344,7 @@ it('keeps the composed compact conversation modal interactive and inerts sibling
   const chat = app.querySelector<DlChatFeature>('dl-chat-feature')!;
   const topbar = app.querySelector<HTMLElement>('.topbar')!;
   expect(navigation.inert).to.equal(false);
-  expect(document.activeElement).to.equal(app.querySelector('#new-conversation-btn'));
+  expect(document.activeElement === app.querySelector('#new-conversation-btn')).to.equal(true);
   expect(topbar.inert).to.equal(false);
   expect(chat.inert).to.equal(true);
   expect(offer.inert).to.equal(true);
@@ -348,7 +365,7 @@ it('keeps the composed compact conversation modal interactive and inerts sibling
   expect(offer.inert).to.equal(false);
   expect(toast.inert).to.equal(false);
   expect(app.querySelector<HTMLElement>('dl-workspace-scope')?.inert).to.equal(false);
-  expect(document.activeElement).to.equal(open);
+  expect(document.activeElement === open).to.equal(true);
 });
 
 it('pauses an actionable receipt while the Image Lightbox makes the app inert', async () => {
@@ -386,7 +403,7 @@ it('pauses an actionable receipt while the Image Lightbox makes the app inert', 
   await toast.updateComplete;
   await new Promise((resolve) => requestAnimationFrame(resolve));
   expect(toast.inert).to.equal(false);
-  expect(document.activeElement).to.equal(returnFocus);
+  expect(document.activeElement === returnFocus).to.equal(true);
 
   await new Promise((resolve) => originalSetTimeout(resolve, 60));
   await toast.updateComplete;
@@ -569,6 +586,8 @@ it('closes conversation-scoped Inspector content when the page moves to another 
       },
       turns: [],
       commands: [],
+      messages: [],
+      independent: false,
       next_cursor: null,
     })
     : bootstrapResponse(input);
@@ -617,7 +636,7 @@ it('owns Shell message layout while preserving the welcome for an empty conversa
       turnId: 'turn-1', turnNumber: 1, answerRunId: 'run-1', submissionId: 'submission-1',
       status: 'succeeded', cancelRequested: false, userText: 'Question', assistantText: 'Stored answer.',
       userAttachments: [], steeringMessages: [], presentation: answer, usage: {}, errorKind: null,
-      errorMessage: null, childCount: 0, answerSequence: null, feedback: null, createdAt: '2026-01-01T00:00:00Z',
+      errorMessage: null, answerSequence: null, feedback: null, createdAt: '2026-01-01T00:00:00Z',
     }],
   };
   await chat.updateComplete;
@@ -627,7 +646,7 @@ it('owns Shell message layout while preserving the welcome for an empty conversa
   await chat.updateComplete;
   await chat.querySelector('dl-chat-message-list')?.updateComplete;
   expect(app.querySelector('.app')?.classList.contains('has-messages')).to.equal(false);
-  expect(chat.querySelector('.welcome')).not.to.equal(null);
+  expect(chat.querySelector('.welcome') !== null).to.equal(true);
 });
 
 function childRow(id: string): Record<string, unknown> {
@@ -645,6 +664,7 @@ const settledTurnWire = {
   status: 'succeeded', cancel_requested: false, user_text: 'Question', assistant_text: 'Answer.',
   user_attachments: [], steering_messages: [], usage: {}, error_kind: null, error_message: null,
   child_count: 2,
+  quiet: false,
   created_at: '2026-01-01T00:00:00Z',
   presentation: {
     answer_text: 'Answer.',
@@ -669,6 +689,8 @@ async function appWithChildren(roster: {requests: number}, media = desktopMedia)
         },
         turns: [settledTurnWire],
         commands: [],
+        messages: [],
+        independent: false,
         next_cursor: null,
       });
     }
@@ -747,6 +769,8 @@ it('stops offering the thumbs in the chat and the Inspector once the server refu
         },
         turns: [{...settledTurnWire, answer_sequence: 7, feedback: null}],
         commands: [],
+        messages: [],
+        independent: false,
         next_cursor: null,
       });
     }
@@ -783,7 +807,7 @@ it('stops offering the thumbs in the chat and the Inspector once the server refu
 
   expect(toast.textContent).to.contain('Feedback is turned off for you.');
   // The thumb the reader was on went with the rest, and they are on the child's title and not on the page.
-  expect(document.activeElement).to.equal(inspector.querySelector('dl-agent-session [data-title]'));
+  expect(document.activeElement === inspector.querySelector('dl-agent-session [data-title]')).to.equal(true);
   expect(chat.answerFeedbackEnabled).to.equal(false);
   expect(inspector.answerFeedbackEnabled).to.equal(false);
 });
@@ -900,11 +924,11 @@ it('opens Sources as the only compact modal when intent originates in Canvas', a
   expect(app.querySelector<HTMLElement>('#panel')?.inert).to.equal(false);
   expect(app.querySelector('#panel')?.getAttribute('aria-modal')).to.equal('true');
   expect(app.querySelector('.topbar')?.hasAttribute('inert')).to.equal(true);
-  expect(document.activeElement).to.equal(app.querySelector('#panel-close-btn'));
+  expect(document.activeElement === app.querySelector('#panel-close-btn')).to.equal(true);
 
   app.querySelector<HTMLButtonElement>('#panel-close-btn')?.click();
   await new Promise((resolve) => requestAnimationFrame(resolve));
-  expect(document.activeElement).to.equal(returnFocus);
+  expect(document.activeElement === returnFocus).to.equal(true);
 });
 
 it('preserves a wide desktop Canvas when Sources opens and restores its citation', async () => {
@@ -980,7 +1004,7 @@ it('preserves a wide desktop Canvas when Sources opens and restores its citation
 
   expect(app.querySelector('#panel')?.classList.contains('open')).to.equal(false);
   expect(canvas.classList.contains('open')).to.equal(true);
-  expect(document.activeElement).to.equal(canvasPresentation);
+  expect(document.activeElement === canvasPresentation).to.equal(true);
 });
 
 it('dismisses a lone desktop Artifact Canvas from the conversation area', async () => {
@@ -1040,7 +1064,7 @@ it('dismisses a lone desktop Artifact Canvas from the conversation area', async 
 
   expect(inspector.open).to.equal(false);
   expect(canvas.classList.contains('open')).to.equal(false);
-  expect(document.activeElement).to.equal(inspectorReturn);
+  expect(document.activeElement === inspectorReturn).to.equal(true);
 });
 
 it('wakes the Run activity store when a submission starts running, and only then', async () => {
@@ -1098,7 +1122,7 @@ it('fails closed and resolves the same ready promise after an explicit retry', a
 
   expect(app.querySelector<HTMLElement>('#app')?.inert).to.equal(true);
   const retry = app.querySelector<HTMLButtonElement>('.bootstrap-status button');
-  expect(retry).not.to.equal(null);
+  expect(retry !== null).to.equal(true);
   retry?.click();
 
   await app.ready;
@@ -1143,7 +1167,7 @@ it('answers an expired sign-in with the way back to this page, not a load failur
     const target = new URL(signIn!.href);
     expect(target.pathname).to.equal('/web/login');
     expect(target.searchParams.get('next')).to.equal(`${window.location.pathname}?view=files#latest`);
-    expect(app.querySelector('#app')).to.equal(null);
+    expect(app.querySelector('#app') === null).to.equal(true);
   } finally {
     window.history.replaceState(null, '', previous);
   }
@@ -1174,8 +1198,8 @@ it('signs out the whole page when a Feature request meets a 401, with no failure
     expect(app.querySelector('.bootstrap-status')?.textContent)
       .to.contain('Your session has ended. Sign in again to continue.');
     // The Features are gone, so the refused submission reports nothing of its own.
-    expect(app.querySelector('dl-chat-feature')).to.equal(null);
-    expect(app.querySelector('.submission-failure')).to.equal(null);
+    expect(app.querySelector('dl-chat-feature') === null).to.equal(true);
+    expect(app.querySelector('.submission-failure') === null).to.equal(true);
     expect(app.textContent).not.to.contain('could not be submitted');
     // The sign-out took the submission the refusal belonged to, so none waits for the next reader.
     expect(productionHandles().submissions.list()).to.have.length(0);
@@ -1242,7 +1266,7 @@ async function appCountingChildReads(
       return response({
         conversation: {conversation_id: 'with-children', title: 'Children',
           created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z'},
-        turns: [{...settledTurnWire, answer_run_id: runId}], commands: [], next_cursor: null,
+        turns: [{...settledTurnWire, answer_run_id: runId}], commands: [], messages: [], independent: false, next_cursor: null,
       });
     }
     if (url === `/web/api/answer/${runId}/children`) {

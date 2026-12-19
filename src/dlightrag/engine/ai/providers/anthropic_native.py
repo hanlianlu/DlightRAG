@@ -7,6 +7,7 @@ import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from typing import Any
+from urllib.parse import urlsplit
 
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 
@@ -48,52 +49,199 @@ def _extract_system(messages: list[dict[str, Any]]) -> tuple[str | None, list[di
     return ("\n\n".join(system_parts) if system_parts else None), filtered
 
 
-def _cache_marker() -> dict[str, str]:
-    """One Anthropic cache breakpoint. ``ephemeral`` is the only type the API takes, and its
-    five-minute life is refreshed by every hit."""
-    return {"type": "ephemeral"}
+#: The one-hour lifetime of a cache entry: ``ttl`` in ``cache_control``, a write at twice the base
+#: input price where the default five minutes costs 1.25 times. A hit refreshes either.
+_HOUR = "1h"
 
 
-def _with_prompt_cache(call_kwargs: dict[str, Any]) -> None:
+def _cache_marker(lifetime: str | None = None) -> dict[str, str]:
+    """One Anthropic cache breakpoint. ``ephemeral`` is the only type the API takes. Its life is
+    five minutes unless ``lifetime`` is ``"1h"``, and every hit refreshes it."""
+    return {"type": "ephemeral"} if lifetime is None else {"type": "ephemeral", "ttl": lifetime}
+
+
+def _takes_hour_lifetime(base_url: str | None) -> bool:
+    """Whether the endpoint is one Anthropic documents as keeping a prompt-cache entry for an
+    hour, on which a breakpoint may say so.
+
+    Prompt caching "1-hour duration is available on every platform that supports prompt caching"
+    (platform.claude.com, Prompt caching), and the platforms a Messages client reaches by base URL
+    are the Claude API (no base URL names it), Claude Platform on AWS
+    (``aws-external-anthropic.<region>.api.aws``), Amazon Bedrock's ``bedrock-mantle`` endpoint and
+    Microsoft Foundry (``<resource>.services.ai.azure.com``). Any other endpoint, a gateway or a
+    service that imitates the API, has no documented answer for a ``ttl`` it did not expect, and
+    gets the default lifetime rather than a request it may refuse.
+    """
+    if not base_url:
+        return True
+    host = (urlsplit(base_url).hostname or "").rstrip(".").lower()
+    return (
+        host == "api.anthropic.com"
+        or host.endswith(".services.ai.azure.com")
+        or (
+            host.endswith(".api.aws")
+            and host.startswith(("aws-external-anthropic.", "bedrock-mantle."))
+        )
+    )
+
+
+#: The content block types a breakpoint cannot sit on: Anthropic caches thinking blocks only
+#: alongside the content after them, never by marking them.
+_UNMARKABLE_BLOCKS = frozenset({"thinking", "redacted_thinking"})
+
+
+def _marked(message: dict[str, Any], lifetime: str | None = None) -> dict[str, Any] | None:
+    """``message`` with a breakpoint on its last content block, or None if it holds no block one
+    can sit on (no content, an empty text, only thinking)."""
+    content = message.get("content")
+    if isinstance(content, str):
+        if not content:
+            return None
+        return {
+            **message,
+            "content": [
+                {"type": "text", "text": content, "cache_control": _cache_marker(lifetime)}
+            ],
+        }
+    if not isinstance(content, list) or not content or not isinstance(content[-1], dict):
+        return None
+    last = content[-1]
+    if last.get("type") in _UNMARKABLE_BLOCKS or (
+        last.get("type") == "text" and not last.get("text")
+    ):
+        return None
+    return {
+        **message,
+        "content": [*content[:-1], {**last, "cache_control": _cache_marker(lifetime)}],
+    }
+
+
+def _markable_at_or_before(messages: list[Any], position: int) -> int | None:
+    """The index of the nearest message at or before ``position`` that holds a block a breakpoint
+    can sit on, or None."""
+    for index in range(min(position, len(messages) - 1), -1, -1):
+        message = messages[index]
+        if isinstance(message, dict) and _marked(message) is not None:
+            return index
+    return None
+
+
+def _transcript_breakpoints(messages: list[Any], stable: int) -> list[int]:
+    """The indices, among the converted ``messages``, of the two breakpoints the transcript carries,
+    for a prefix whose first ``stable`` messages every request of the Run repeats; none for a
+    prefix of no message.
+
+    The later one is at the end of that prefix, the nearest message that holds a block a marker can
+    sit on. The earlier one is at the end of the prefix the Run's previous request ended at: the
+    message before the last assistant turn the prefix holds, since that turn and what answers it are
+    all the request adds. The previous request wrote an entry there, so the lookback from this
+    breakpoint finds it however many blocks the turn added (twenty-some parallel calls and their
+    results pass the 20 positions the later breakpoint looks back over), where the later one would
+    find nothing and the whole prefix would be written again.
+    """
+    end = _markable_at_or_before(messages, stable - 1)
+    if end is None:
+        return []
+    turn = next(
+        (
+            index
+            for index in range(end, -1, -1)
+            if isinstance(messages[index], dict) and messages[index].get("role") == "assistant"
+        ),
+        None,
+    )
+    earlier = None if turn is None else _markable_at_or_before(messages, turn - 1)
+    return [end] if earlier is None else [earlier, end]
+
+
+def _with_prompt_cache(
+    call_kwargs: dict[str, Any], stable: int | None = None, *, lifetime: str | None = None
+) -> None:
     """Mark where Anthropic may cache this request's prefix, in place.
 
     Anthropic caches nothing by itself: an unmarked request is billed in full, every turn, however
     stable its prefix is. (DeepSeek's cache is automatic instead, which is why ADR 0015 is about
     composing a prefix worth storing rather than about asking for one.) Anthropic's prefix order is
     the Tools, then the system message, then the messages, and one breakpoint caches everything
-    before it, so three of the four a request may carry cover the shapes this adapter sends:
+    before it. A request may carry four, and this adapter sends them all:
 
     - the last Tool definition, which caches the whole Tool set;
-    - the system block, which covers the Tools too and outlives the transcript beneath it — a
+    - the system block, which covers the Tools too and outlives the transcript beneath it: a
       compaction, a fork, or a Run that never saw the earlier messages still reads it;
-    - the last content block of the last message, which is the growing transcript: the Run's next
-      turn extends exactly that.
+    - the last content block of the message that ends the stable prefix (``stable`` counts the
+      messages it holds): the growing transcript, which the Run's next request extends exactly;
+    - the last block before the last assistant turn that prefix holds: where the Run's previous
+      request ended, so that a turn which adds more blocks than the lookback covers still finds the
+      entry that request wrote (``_transcript_breakpoints``).
+
+    What a Run composes for one request alone stands after that prefix, and is never marked: the
+    breakpoint goes "on the last block that stays identical across requests", as Anthropic's
+    guidance for a prompt with a varying suffix puts it, so the next request reads the transcript
+    back instead of writing the suffix again. A request that names no prefix (a summarizer's, one
+    user message) is marked on its last message; one whose prefix holds no message (a system prompt
+    alone) is marked in no message.
+
+    From a breakpoint the system looks back at most 20 positions for an entry an earlier request
+    wrote, and every request writes at its own breakpoints. Anthropic counts a run of consecutive
+    ``tool_use`` blocks as one position, and so a run of ``tool_result`` blocks, on its own API
+    only. On Bedrock, Vertex AI, Foundry and the endpoints that imitate it, every block counts, and
+    a batch of twenty parallel calls and their results is forty positions: the earlier breakpoint
+    is what keeps the next request from writing the whole transcript again.
+
+    ``lifetime`` is what every breakpoint of the request asks its entry to live: ``"1h"``, or None
+    for the default five minutes, which every hit refreshes. The lifetime runs from the start of
+    the request that wrote or read the entry, so a Run whose requests are minutes apart (a long
+    Tool, a Child it waits for, a person reading an answer before the next question) finds the
+    prefix gone after five and written again at 1.25 times the input price, where an hour keeps it
+    and charges 2 times for each write. A request states one lifetime for all four breakpoints:
+    the API wants a longer one before a shorter one, and nothing here wants two.
 
     A prefix shorter than the model's own minimum (512 to 4,096 tokens, model by model) is served
-    uncached, with no error and nothing charged for the marker, so a short call loses nothing. The
-    marker is a block-level one rather than the request-level automatic breakpoint, which the legacy
-    Bedrock integration answers with a 400.
+    uncached, with no error and nothing charged for the marker. The marker is a block-level one
+    rather than the request-level automatic breakpoint, which the legacy Bedrock integration
+    answers with a 400.
     """
     system = call_kwargs.get("system")
     if isinstance(system, str) and system.strip():
-        call_kwargs["system"] = [{"type": "text", "text": system, "cache_control": _cache_marker()}]
+        call_kwargs["system"] = [
+            {"type": "text", "text": system, "cache_control": _cache_marker(lifetime)}
+        ]
     tools = call_kwargs.get("tools")
     if isinstance(tools, list) and tools and isinstance(tools[-1], dict):
-        call_kwargs["tools"] = [*tools[:-1], {**tools[-1], "cache_control": _cache_marker()}]
+        call_kwargs["tools"] = [
+            *tools[:-1],
+            {**tools[-1], "cache_control": _cache_marker(lifetime)},
+        ]
     messages = call_kwargs.get("messages")
     if not isinstance(messages, list) or not messages:
         return
-    last = messages[-1]
-    if not isinstance(last, dict):
-        return
-    content = last.get("content")
-    marked: list[Any] | None = None
-    if isinstance(content, str) and content:
-        marked = [{"type": "text", "text": content, "cache_control": _cache_marker()}]
-    elif isinstance(content, list) and content and isinstance(content[-1], dict):
-        marked = [*content[:-1], {**content[-1], "cache_control": _cache_marker()}]
-    if marked is not None:
-        call_kwargs["messages"] = [*messages[:-1], {**last, "content": marked}]
+    if stable is None:
+        last = len(messages) - 1
+        positions = [last] if _markable_at_or_before(messages, last) == last else []
+    else:
+        positions = _transcript_breakpoints(messages, min(stable, len(messages)))
+    for position in positions:
+        messages = [
+            _marked(message, lifetime) or message if index == position else message
+            for index, message in enumerate(messages)
+        ]
+    call_kwargs["messages"] = messages
+
+
+def _stable_messages(
+    messages: list[dict[str, Any]], stable_prefix: int | None, origins: list[int]
+) -> int | None:
+    """How many of the messages as Anthropic is sent them hold the first ``stable_prefix`` of
+    ``messages`` as the Run composed them (system messages included, which are not sent among the
+    messages); None when the request names no prefix.
+
+    ``origins`` is, for each message after the system ones were taken out, the index of the
+    converted message that holds it: two tool results become one message.
+    """
+    if stable_prefix is None:
+        return None
+    held = sum(1 for message in messages[:stable_prefix] if message.get("role") != "system")
+    return origins[held - 1] + 1 if held else 0
 
 
 def _convert_content(content: str | list[Any]) -> str | list[dict[str, Any]]:
@@ -138,7 +286,11 @@ def _attachment_image_block(data_url: str) -> dict[str, Any]:
     return {"type": "text", "text": "[unsupported attachment]"}
 
 
-def _anthropic_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _anthropic_tool_messages(
+    messages: list[dict[str, Any]], origins: list[int] | None = None
+) -> list[dict[str, Any]]:
+    """Convert OpenAI-format messages; ``origins``, when given, receives for each of them the index
+    of the converted message that holds it."""
     converted: list[dict[str, Any]] = []
     for message in messages:
         role = message.get("role")
@@ -175,6 +327,8 @@ def _anthropic_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, A
                     }
                 )
             converted.append({"role": "assistant", "content": blocks})
+            if origins is not None:
+                origins.append(len(converted) - 1)
             continue
         if role == "tool":
             block: dict[str, Any] = {
@@ -205,6 +359,8 @@ def _anthropic_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, A
                 converted[-1]["content"].append(block)
             else:
                 converted.append({"role": "user", "content": [block]})
+            if origins is not None:
+                origins.append(len(converted) - 1)
             continue
         converted.append(
             {
@@ -212,6 +368,8 @@ def _anthropic_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, A
                 "content": _convert_content(content_with_attachments(message)),
             }
         )
+        if origins is not None:
+            origins.append(len(converted) - 1)
     return converted
 
 
@@ -265,9 +423,16 @@ class AnthropicProvider(CompletionProvider):
     JSON schema response_format routed to ``output_config.format``.
     """
 
+    #: Caches by breakpoint: a tool turn is told where the stable prefix of its request ends.
+    marks_cache_prefix = True
+
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._client: Any = None
+        #: Whether the endpoint this provider talks to keeps an entry for an hour where a
+        #: breakpoint asks. A tool turn's breakpoints ask; the other requests are single-use.
+        self.caches_for_an_hour = _takes_hour_lifetime(self._base_url)
+        self._turn_lifetime = _HOUR if self.caches_for_an_hour else None
 
     async def aclose(self) -> None:
         if self._client is not None:
@@ -338,11 +503,13 @@ class AnthropicProvider(CompletionProvider):
         temperature: float | None = None,
         max_tokens: int | None = None,
         model_kwargs: dict[str, Any] | None = None,
+        stable_prefix: int | None = None,
     ) -> AssistantTurn:
         system, non_system = _extract_system(messages)
+        origins: list[int] = []
         call_kwargs: dict[str, Any] = {
             "model": model,
-            "messages": _anthropic_tool_messages(non_system),
+            "messages": _anthropic_tool_messages(non_system, origins),
             "max_tokens": max_tokens or 8192,
         }
         if system:
@@ -364,7 +531,11 @@ class AnthropicProvider(CompletionProvider):
         if temperature is not None:
             call_kwargs["temperature"] = temperature
         _apply_model_kwargs(call_kwargs, model_kwargs)
-        _with_prompt_cache(call_kwargs)
+        _with_prompt_cache(
+            call_kwargs,
+            _stable_messages(messages, stable_prefix, origins),
+            lifetime=self._turn_lifetime,
+        )
 
         response = await self._get_client().messages.create(**call_kwargs)
         content = response.content
@@ -430,11 +601,13 @@ class AnthropicProvider(CompletionProvider):
         temperature: float | None = None,
         max_tokens: int | None = None,
         model_kwargs: dict[str, Any] | None = None,
+        stable_prefix: int | None = None,
     ) -> AssistantTurn:
         system, non_system = _extract_system(messages)
+        origins: list[int] = []
         call_kwargs: dict[str, Any] = {
             "model": model,
-            "messages": _anthropic_tool_messages(non_system),
+            "messages": _anthropic_tool_messages(non_system, origins),
             "max_tokens": max_tokens or 8192,
             "stream": True,
         }
@@ -457,7 +630,11 @@ class AnthropicProvider(CompletionProvider):
         if temperature is not None:
             call_kwargs["temperature"] = temperature
         _apply_model_kwargs(call_kwargs, model_kwargs)
-        _with_prompt_cache(call_kwargs)
+        _with_prompt_cache(
+            call_kwargs,
+            _stable_messages(messages, stable_prefix, origins),
+            lifetime=self._turn_lifetime,
+        )
 
         response = await self._get_client().messages.create(**call_kwargs)
         text_parts: list[str] = []

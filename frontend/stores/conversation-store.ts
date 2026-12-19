@@ -7,6 +7,7 @@ import {
   listConversations,
   renameConversation,
   type ConversationCommand,
+  type ConversationMessage,
   type ConversationHistory,
   type ConversationPage,
   type ConversationSummary,
@@ -99,9 +100,15 @@ export class ConversationStore extends Store {
   /** The server-executed commands this store holds for the open conversation, oldest first: the loaded
    *  history's, or the ones posted into a conversation whose history is not read yet. */
   get commands(): readonly ConversationCommand[] {
-    if (this.#history !== null) return this.#history.commands ?? [];
+    if (this.#history !== null) return this.#history.commands;
     const active = this.#activeConversationId;
     return active === null ? [] : this.#unloadedCommands.get(active) ?? [];
+  }
+
+  /** The messages between this owner's conversations that the open conversation's record holds,
+   *  oldest first: the loaded history's. */
+  get messages(): readonly ConversationMessage[] {
+    return this.#history?.messages ?? [];
   }
 
   get listState(): ConversationListState {
@@ -207,7 +214,7 @@ export class ConversationStore extends Store {
       const pendingCommands = this.#unloadedCommands.get(conversationId) ?? [];
       this.#unloadedCommands.delete(conversationId);
       const commands = this.#mergeCommands(heldCommands, [
-        ...(recent.commands ?? []),
+        ...recent.commands,
         ...pendingCommands,
       ]);
       // A refresh that joins the loaded range keeps paging from its oldest
@@ -215,7 +222,14 @@ export class ConversationStore extends Store {
       const nextCursor = hadHistory && !replaceHistory
         ? this.#history?.nextCursor ?? null
         : recent.nextCursor ?? null;
-      this.#history = {...recent, turns, commands, nextCursor};
+      // Messages share the ordering space too and arrive on the same page, a window of it each.
+      const messages = this.#mergeMessages(
+        sameConversation && this.#history !== null && !replaceHistory
+          ? this.#history.messages
+          : [],
+        recent.messages,
+      );
+      this.#history = {...recent, turns, commands, messages, nextCursor};
       if (!hadHistory || replaceHistory) this.#olderMessages.reset(nextCursor);
       this.#activeConversationId = conversationId;
       this.#upsertHead(recent.conversation);
@@ -257,7 +271,8 @@ export class ConversationStore extends Store {
         ...this.#history,
         conversation: older.conversation,
         turns: this.#mergeTurns(this.#history.turns, older.turns, false),
-        commands: this.#mergeCommands(this.#history.commands ?? [], older.commands ?? []),
+        commands: this.#mergeCommands(this.#history.commands, older.commands),
+        messages: this.#mergeMessages(this.#history.messages, older.messages),
         nextCursor: older.nextCursor,
       };
       this.#upsertHead(older.conversation);
@@ -488,6 +503,16 @@ export class ConversationStore extends Store {
       }
       byId.set(command.commandId, command);
     }
+    return [...byId.values()].sort((left, right) => left.sequence - right.sequence);
+  }
+
+  /** The messages of two pages as one list in order, a message on both pages once. */
+  #mergeMessages(
+    existing: readonly ConversationMessage[],
+    incoming: readonly ConversationMessage[],
+  ): ConversationMessage[] {
+    const byId = new Map(existing.map((message) => [message.messageId, message]));
+    for (const message of incoming) byId.set(message.messageId, message);
     return [...byId.values()].sort((left, right) => left.sequence - right.sequence);
   }
 

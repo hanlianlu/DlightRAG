@@ -5,20 +5,7 @@ from dataclasses import replace
 from typing import Any
 
 from dlightrag.agent_modules.web_search.tools import web_evidence
-from dlightrag.engine.agent.run.contract import EvidenceBacking
-from dlightrag.engine.agent.run.wrappers import resource_evidence
-from dlightrag.engine.agent.tool_content import (
-    ToolResourceAttachmentPart,
-    ToolTextPart,
-    VisualSource,
-)
-from dlightrag.engine.agent.tools.contracts import (
-    EvidenceSourceFact,
-    ToolEffects,
-    ToolResult,
-)
 from dlightrag.engine.evidence.citations.indexer import CitationIndexer
-from dlightrag.engine.evidence.ledger import EvidenceLedger
 from dlightrag.engine.evidence.model import CORPUS, PassageItem, SourceRef, VisualRef
 from dlightrag.engine.evidence.render import (
     build_excerpt_lane_blocks,
@@ -33,7 +20,7 @@ from tests.support.evidence import passages
 def _heading_and_label(item: PassageItem) -> tuple[str, str]:
     indexer = CitationIndexer()
     indexer.build_index([item])
-    heading, passage = build_excerpt_lane_blocks([item], indexer=indexer, image_blocks_by_key={})
+    heading, passage = build_excerpt_lane_blocks([item], indexer=indexer)
     return heading["text"], passage["text"].split("\n", 1)[0]
 
 
@@ -91,38 +78,6 @@ def test_a_web_heading_names_the_page_by_its_whole_title_and_links_it() -> None:
         "(source uri: https://news.example/bonds, published date: 2026-09-28)",
         "[1-1] Bond weekly 2026/9/21-2026/9/27",
     )
-
-
-def test_a_viewed_page_is_headed_by_its_document_alone_after_a_child_merge() -> None:
-    """A viewed page's exact origin printed in the heading as a dict repr once a child's
-    evidence merged it into the parent. The heading names the document and nothing about how
-    its pixels were reached."""
-    source = VisualSource("res-1", "pdf_page", page=3)
-    result = ToolResult(
-        parts=(
-            ToolTextPart("[resource: res-1 | q3.pdf, physical page 3]"),
-            ToolResourceAttachmentPart(
-                resource_id="res-view-1",
-                safe_name="q3.pdf, physical page 3",
-                media_type="image/png",
-                content_digest="a" * 64,
-                size_bytes=3,
-                source=source,
-            ),
-        ),
-        effects=ToolEffects(
-            evidence_sources=(EvidenceSourceFact("res-1", "web_attachment", "res-1", "q3.pdf"),)
-        ),
-    )
-    child = EvidenceLedger()
-    child.add(resource_evidence(EvidenceBacking("view", visual=True), result), carried_by_tool=True)
-    parent = EvidenceLedger()
-    parent.merge_child_state(child.durable_state(), child_session_id="c", parent_call_id="p")
-
-    _labels, text = parent.take_admitted_text(budget_tokens=1_000_000)
-
-    assert "### Document [1]: q3.pdf" in text.splitlines()
-    assert "visual source" not in text and "content digest" not in text
 
 
 def test_only_an_address_an_answer_may_link_is_shown() -> None:

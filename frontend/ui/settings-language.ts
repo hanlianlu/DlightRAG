@@ -62,7 +62,7 @@ class DlSettingsLanguage extends LightElement {
                @change=${this.#choose}>
         <span class=${shared.rowText}>
           <span id="language-${value}-label" class=${shared.rowLabel}>${languageLabel(value)}</span>
-          ${caption ? html`<span id="language-${value}-caption" class=${shared.rowCaption}>${caption}</span>` : nothing}
+          ${caption ? html`<span id="language-${value}-caption" class="dl-note">${caption}</span>` : nothing}
         </span>
       </label>`;
   }

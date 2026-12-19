@@ -1,9 +1,9 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The corpus and the agent's files are two spaces, and each module names only its own.
 
-ADR 0075 separated the reader's words — Workspace is the corpus scope, Agentspace is the
-agent's files — and ADR 0076 renamed the agentspace language layer so a declaration alone tells
-a reader which space it belongs to. That layer includes the Execution Environment's own
+ADR 0075 separated the words — Workspace is the corpus scope, Agentspace is the agent's
+files — and named the agentspace language layer Agentspace, so a declaration alone tells a
+reader which space it belongs to. That layer includes the Execution Environment's own
 vocabulary (access, confinement, quota, text codec, inventory facts and rooted-file tools), whose
 classes and functions name the Agentspace while its `WORKSPACE_*` constants keep the
 configuration key's spelling. That split is easy to undo by accident: the next module that lands
@@ -26,7 +26,7 @@ from tests.support.source_tree import python_files, syntax_tree
 
 _SRC = Path(__file__).resolve().parents[2] / "src" / "dlightrag"
 
-#: Modules whose declarations name the agent's durable file space (ADR 0076 Decision 1). The
+#: Modules whose declarations name the agent's durable file space (ADR 0075 Decision 4). The
 #: Agent package is agent-side end to end — it may not import corpus code at all — so a
 #: `Workspace*` declaration there would be the agentspace spelled either way, whichever
 #: subpackage it landed in. Its configuration constants are `WORKSPACE_*`, not `Workspace*`,
@@ -41,7 +41,7 @@ _AGENTSPACE_PREFIXES = (
     "engine/runtime/agentspace.py",
 )
 
-#: Modules whose declarations name the corpus scope (ADR 0076 Decision 2).
+#: Modules whose declarations name the corpus scope (ADR 0075 Decision 4).
 _CORPUS_PREFIXES = (
     "application/access/",
     "application/corpus_admin/",
@@ -80,7 +80,7 @@ def _declared_names(tree: ast.Module) -> set[str]:
         )
         for target in targets:
             # A lower-cased module constant is a value, not a declaration; the type aliases
-            # ADR 0076 renames (``WorkspaceChange = Literal[...]``) start upper-cased.
+            # ADR 0075 renames (``WorkspaceChange = Literal[...]``) start upper-cased.
             if isinstance(target, ast.Name) and target.id[:1].isupper():
                 names.add(target.id)
     return names

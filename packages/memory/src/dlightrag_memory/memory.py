@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
@@ -23,6 +23,7 @@ from dlightrag_memory.policy import (
     RECALL_CHAR_BUDGET,
     RECALL_LINE_OVERHEAD,
     RECALL_QUOTE_OVERHEAD,
+    RECALL_SCOPE_OVERHEAD,
     RECALL_TIME_FORMAT,
     RECALL_TOP_K,
     RELEVANT_CHAR_BUDGET,
@@ -82,12 +83,15 @@ def recall_time(record: MemoryRecord) -> str | None:
 def recall_label(record: MemoryRecord) -> str:
     """``(kind, time)``: what every renderer tells a model about a record besides its body.
 
-    The time is ``recall_time``; a record with none carries its kind alone.
+    The time is ``recall_time``; a record with none carries its kind alone. A record with a scope
+    says whose work it was learned in, ``(experience for <scope>, time)``, so a model reading the
+    line sees which work it belongs to.
     """
+    kind = record.kind if record.scope is None else f"{record.kind} for {record.scope}"
     written = recall_time(record)
     if written is None:
-        return f"({record.kind})"
-    return f"({record.kind}, {written})"
+        return f"({kind})"
+    return f"({kind}, {written})"
 
 
 def recall_line(record: MemoryRecord, *, with_id: bool = False) -> str:
@@ -117,6 +121,8 @@ def recall_record_cost(record: MemoryRecord) -> int:
     cost = len(record.body) + RECALL_LINE_OVERHEAD
     if record.quote is not None:
         cost += len(record.quote) + RECALL_QUOTE_OVERHEAD
+    if record.scope is not None:
+        cost += len(record.scope) + RECALL_SCOPE_OVERHEAD
     return cost
 
 
@@ -150,6 +156,7 @@ class Memory:
         provenance: MemoryProvenance,
         idempotency_key: str,
         supersedes_id: str | None = None,
+        scope: str | None = None,
         mutation_scope: str | None = None,
         mutation_limit: int | None = None,
         guard: OperationGuard | None = None,
@@ -163,6 +170,7 @@ class Memory:
                 kind=kind,
                 body=body,
                 supersedes_id=supersedes_id,
+                scope=scope,
                 mutation_scope=mutation_scope,
                 mutation_limit=mutation_limit,
             ),
@@ -302,8 +310,14 @@ class Memory:
         """
         return await self._store.list_run_changes(owner_id=owner_id, run_id=run_id)
 
-    async def recall(self, *, owner_id: str, query: str) -> RecallResult:
+    async def recall(
+        self, *, owner_id: str, query: str, scopes: Collection[str] | None = ()
+    ) -> RecallResult:
         """Records relevant to ``query``, then the standing ones the rest of the budget holds.
+
+        Both sections draw only from records with no scope and records whose scope is in
+        ``scopes``, the work the caller says is in effect; the default is the general records
+        alone, and ``None`` admits every scope.
 
         The relevant section is filled first, from a search over every kind,
         under ``RECALL_TOP_K`` and ``RELEVANT_CHAR_BUDGET``: it is the one way
@@ -314,8 +328,8 @@ class Memory:
         relevance: it orders each section oldest first, so the latest reads last.
         """
         candidates, (standing_pool, standing_total) = await asyncio.gather(
-            self._store.search(owner_id=owner_id, query=query, limit=RECALL_TOP_K),
-            self._store.list_standing(owner_id=owner_id, limit=STANDING_FETCH_LIMIT),
+            self._store.search(owner_id=owner_id, query=query, limit=RECALL_TOP_K, scopes=scopes),
+            self._store.list_standing(owner_id=owner_id, limit=STANDING_FETCH_LIMIT, scopes=scopes),
         )
         relevant = _within(_fused(candidates)[:RECALL_TOP_K], RELEVANT_CHAR_BUDGET)
         shown = {record.memory_id for record in relevant}
@@ -336,9 +350,10 @@ class Memory:
         Recall needs evidence before it returns a record as relevant, so it can
         miss the very record a correction replaces ("I moved to Munich" shares
         nothing with "Lives in Berlin."). A lookup also lists the newest other
-        records, ids included.
+        records, ids included. It is the agent asking, and how a record is found to be
+        corrected or forgotten, so it reaches every scope; each line says its own.
         """
-        recalled = await self.recall(owner_id=owner_id, query=query)
+        recalled = await self.recall(owner_id=owner_id, query=query, scopes=None)
         shown = {record.memory_id for record in recalled.records}
         others: list[MemoryRecord] = []
         cursor: tuple[datetime, str] | None = None

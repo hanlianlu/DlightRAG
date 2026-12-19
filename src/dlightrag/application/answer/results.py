@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import quote
@@ -15,7 +15,8 @@ from dlightrag.application.answer.records.snapshots import (
     dump_answer_snapshot,
     load_answer_snapshot,
 )
-from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER
+from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER, ReaderView
+from dlightrag.engine.evidence.access import SourceAccess, access_by_address, access_record
 from dlightrag.engine.evidence.citations.contracts import (
     ChunkSnippet,
     SourceReference,
@@ -91,7 +92,6 @@ class EvidenceImage:
     url: str
     thumbnail_url: str
     label: str
-    answer_image_sent: bool = True
     #: Set only when this image is one of the Run's own held Resources rather than a corpus chunk.
     #: ``None`` is the corpus case, and which of the two is set is what tells a transport which
     #: route serves the bytes -- so an empty string would blur a real distinction.
@@ -141,8 +141,13 @@ def store_answer_result(
     artifact_sources: Mapping[str, Sequence[SourceReference]] | None = None,
     artifact_bindings: Mapping[str, str] | None = None,
     link_cards: Sequence[Mapping[str, Any]] = (),
+    source_access: Sequence[SourceAccess] = (),
 ) -> dict[str, Any]:
-    """Store one canonical Markdown Answer and transport-neutral identities."""
+    """Store one canonical Markdown Answer and transport-neutral identities.
+
+    ``source_access`` is how far the Run reached each public source of its evidence (it read the
+    original, copied it, or saw an excerpt of it); a result stored before the Run kept it has none.
+    """
     workspaces = _image_workspaces(sources)
     usage = trace.get("usage")
     stored = {
@@ -165,13 +170,14 @@ def store_answer_result(
             if source_values
         },
         "link_cards": [dict(card) for card in link_cards],
+        "source_access": access_record(source_access),
     }
     return stored
 
 
 def restore_answer_result(stored: Mapping[str, Any]) -> AnswerResult:
     """Rebuild the typed internal result without authorization-sensitive URLs."""
-    projected = project_answer_result(stored)
+    projected = project_answer_result(stored, reader=ReaderView.administrator())
     sources = load_answer_snapshot(
         {"sources": stored.get("sources") or []}, image_url_prefix=IMAGE_URL_PREFIX
     )
@@ -194,10 +200,7 @@ def restore_answer_result(stored: Mapping[str, Any]) -> AnswerResult:
     )
 
 
-def _mask_retrieval_contexts(
-    contexts: PublicContexts,
-    mask: Callable[[str], str] | None,
-) -> PublicContexts:
+def _mask_retrieval_contexts(contexts: PublicContexts, mask: ReaderView) -> PublicContexts:
     """The contexts a reader may read, with protected passages replaced.
 
     A retrieval row carries the passage text an answer cited; when a Run copied a protected
@@ -205,8 +208,6 @@ def _mask_retrieval_contexts(
     surface, ADR 0061). Only the text fields are touched: identities, scores and links are
     facts about the passage, not the passage.
     """
-    if mask is None:
-        return contexts
     masked: PublicContexts = {"chunks": [], "entities": [], "relationships": []}
     for collection in ("chunks", "entities", "relationships"):
         rows: list[dict[str, Any]] = []
@@ -227,8 +228,7 @@ def _mask_retrieval_contexts(
 
 
 def _mask_source_evidence(
-    payloads: Sequence[SourceReferencePayload],
-    mask: Callable[[str], str] | None,
+    payloads: Sequence[SourceReferencePayload], mask: ReaderView
 ) -> list[SourceReferencePayload]:
     """The sources a reader may read, with protected passage text replaced.
 
@@ -236,8 +236,6 @@ def _mask_source_evidence(
     citation -- the same passage the contexts carry, reached by a second route. Only the
     chunk text is touched: ids, titles and addresses name the document rather than quote it.
     """
-    if mask is None:
-        return list(payloads)
 
     def masked_chunk(chunk: ChunkSnippet) -> ChunkSnippet:
         update: dict[str, Any] = {"content": mask(chunk.content)}
@@ -266,12 +264,12 @@ def project_answer_result(
     run_id: str | None = None,
     artifact_url_prefix: str | None = None,
     run_resource_prefix: str | None = None,
-    mask_reader_text: Callable[[str], str] | None = None,
+    reader: ReaderView,
     include_contexts: bool = True,
 ) -> dict[str, Any]:
     """Project a stored result for one authenticated reader.
 
-    ``mask_reader_text`` is the reader's content gate: it replaces a passage that is a
+    ``reader`` is the reader's view: its gate replaces a passage that is a
     protected Skill document's own text with ``[...]`` (ADR 0061). It is applied to the
     answer, to every context the reader is handed, and to every source chunk's evidence
     text, and it never reaches the model's own transcript — the bytes stay whole in the
@@ -296,12 +294,11 @@ def project_answer_result(
             resolver=source_link_builder,
             downloadable_workspaces=downloadable_workspaces,
             visual_workspaces=visual_workspaces,
+            access=access_by_address(stored.get("source_access")),
         ),
-        mask_reader_text,
+        reader,
     )
-    answer = str(stored.get("answer") or "")
-    if mask_reader_text is not None:
-        answer = mask_markdown(answer, mask_reader_text, MASK_PLACEHOLDER)
+    answer = mask_markdown(str(stored.get("answer") or ""), reader, MASK_PLACEHOLDER)
     images = [
         _public_evidence_image(
             image,
@@ -345,7 +342,7 @@ def project_answer_result(
                     dict(stored.get("contexts") or {}),
                     visual_workspaces=visual_workspaces,
                 ),
-                mask_reader_text,
+                reader,
             )
             if include_contexts
             else {}
@@ -416,12 +413,12 @@ def project_artifact_sources(
     downloadable_workspaces: set[str] | None = None,
     visual_workspaces: set[str] | None = None,
     image_url_prefix: str = IMAGE_URL_PREFIX,
-    mask_reader_text: Callable[[str], str] | None = None,
+    reader: ReaderView,
 ) -> list[SourceReferencePayload]:
     """Project citation sources belonging to one Markdown Artifact.
 
-    ``mask_reader_text`` is the same reader's content gate the Answer projection applies:
-    the Artifact's citations carry their own copy of the evidence passages.
+    ``reader`` is the same reader's view the Answer projection applies: the Artifact's citations
+    carry their own copy of the evidence passages.
     """
     snapshots = stored.get("artifact_sources")
     source_values = snapshots.get(resource_id, []) if isinstance(snapshots, Mapping) else []
@@ -434,8 +431,9 @@ def project_artifact_sources(
             resolver=source_link_builder,
             downloadable_workspaces=downloadable_workspaces,
             visual_workspaces=visual_workspaces,
+            access=access_by_address(stored.get("source_access")),
         ),
-        mask_reader_text,
+        reader,
     )
 
 
@@ -535,7 +533,6 @@ def _store_evidence_image(
         "workspace": workspaces.get(image_id) or workspaces.get(chunk_id) or "",
         "source_ref": str(image.get("source_ref") or ""),
         "label": str(image.get("label") or ""),
-        "answer_image_sent": image.get("answer_image_sent") is not False,
     }
 
 
@@ -584,7 +581,6 @@ def _public_evidence_image(
         "url": url,
         "thumbnail_url": thumbnail_url,
         "label": str(image.get("label") or ""),
-        "answer_image_sent": image.get("answer_image_sent") is not False,
     }
 
 
@@ -633,7 +629,6 @@ def _evidence_model(value: Mapping[str, Any]) -> EvidenceImage:
         url=str(value["url"]),
         thumbnail_url=str(value["thumbnail_url"]),
         label=str(value["label"]),
-        answer_image_sent=value.get("answer_image_sent") is not False,
         resource_id=(str(value["resource_id"]) if value.get("resource_id") else None),
     )
 

@@ -10,6 +10,7 @@
 import {msg, str} from '@lit/localize';
 import {html, nothing, type TemplateResult} from 'lit';
 import {live} from 'lit/directives/live.js';
+import {createRef, ref, type Ref} from 'lit/directives/ref.js';
 import {repeat} from 'lit/directives/repeat.js';
 import type {Schedule} from '../api/schedules.ts';
 import {icon, rovingFocusKeydown} from '../design-system/index.ts';
@@ -79,6 +80,11 @@ export class DlScheduleList extends LightElement {
 
   /** The control that had focus at the last update was a row's, so a row that goes does not take focus with it. */
   #rowFocused = false;
+  readonly #newButtonRef: Ref<HTMLButtonElement> = createRef();
+  readonly #clearDoneButtonRef: Ref<HTMLButtonElement> = createRef();
+  readonly #bulkDeleteButtonRef: Ref<HTMLButtonElement> = createRef();
+  readonly #selectToggleButtonRef: Ref<HTMLButtonElement> = createRef();
+  readonly #selectCancelButtonRef: Ref<HTMLButtonElement> = createRef();
 
   constructor() {
     super();
@@ -137,6 +143,40 @@ export class DlScheduleList extends LightElement {
     this.checkedIds = new Set(ids);
   }
 
+  /** The button for one Schedule row, when that row is rendered in normal mode. */
+  rowButton(scheduleId: string | null): HTMLElement | null {
+    if (scheduleId === null) return null;
+    return this.querySelector<HTMLElement>(`[data-schedule-id="${CSS.escape(scheduleId)}"] button`);
+  }
+
+  /** One of the list's own action buttons, for callers returning focus after a dialog or form closes. */
+  actionControl(
+    action: 'new' | 'clear-done' | 'bulk-delete',
+    options?: {enabledOnly?: boolean},
+  ): HTMLElement | null {
+    const button = action === 'new'
+      ? this.#newButtonRef.value
+      : action === 'clear-done'
+        ? this.#clearDoneButtonRef.value
+        : this.#bulkDeleteButtonRef.value;
+    if (!button) return null;
+    if (options?.enabledOnly && button.disabled) return null;
+    return button;
+  }
+
+  /** Focus the list's initial entry control when the workspace opens; returns whether focus landed here. */
+  focusInitial(options?: {preferSelected?: boolean}): boolean {
+    const selected = options?.preferSelected
+      ? this.querySelector<HTMLElement>('.dl-nav-item[aria-current="page"]')
+      : null;
+    const target = selected
+      ?? this.querySelector<HTMLElement>('[data-schedule-id] button')
+      ?? this.actionControl('new', {enabledOnly: true});
+    if (!target) return false;
+    target.focus();
+    return true;
+  }
+
   /** Put focus on the chosen row, the first row, or New schedule when none is left. */
   async focusEntry(preferredId: string | null = null): Promise<void> {
     await this.updateComplete;
@@ -146,7 +186,7 @@ export class DlScheduleList extends LightElement {
       : this.querySelector<HTMLElement>(`[data-schedule-id="${CSS.escape(preferredId)}"] ${controlSelector}`);
     const target = preferred
       ?? this.querySelector<HTMLElement>(`[data-schedule-id] ${controlSelector}`)
-      ?? this.querySelector<HTMLElement>('[data-new]:not(:disabled)');
+      ?? this.actionControl('new', {enabledOnly: true});
     target?.focus();
   }
 
@@ -168,15 +208,15 @@ export class DlScheduleList extends LightElement {
     this.checkedIds = new Set();
     await this.updateComplete;
     (this.querySelector<HTMLElement>('[data-schedule-id] input[type="checkbox"]:not(:disabled)')
-      ?? this.querySelector<HTMLElement>('[data-select-cancel]'))?.focus();
+      ?? this.#selectCancelButtonRef.value)?.focus();
   };
 
   #cancelSelectMode = async (): Promise<void> => {
     this.selectMode = false;
     this.checkedIds = new Set();
     await this.updateComplete;
-    const toggle = this.querySelector<HTMLElement>('[data-select-toggle]:not(:disabled)');
-    if (toggle) toggle.focus();
+    const toggle = this.#selectToggleButtonRef.value;
+    if (toggle && !toggle.disabled) toggle.focus();
     else await this.focusEntry(this.selectedId);
   };
 
@@ -268,16 +308,16 @@ export class DlScheduleList extends LightElement {
             @click=${this.#toggleSelectAll}>${allSelected
               ? msg('Deselect all', {id: 'scheduleList.deselectAll'})
               : msg('Select all', {id: 'scheduleList.selectAll'})}</button>
-          <button type="button" class="dl-text-action" data-select-cancel ?disabled=${this.busy}
+          <button type="button" class="dl-text-action" data-select-cancel ${ref(this.#selectCancelButtonRef)} ?disabled=${this.busy}
             @click=${this.#cancelSelectMode}>${msg('Cancel', {id: 'schedules.cancel'})}</button>
         </div>`;
     }
     return html`
       <div class=${styles.listHeaderActions}>
         ${completedCount > 0 ? html`
-          <button type="button" class="dl-text-action" data-clear-done ?disabled=${this.busy}
+          <button type="button" class="dl-text-action" data-clear-done ${ref(this.#clearDoneButtonRef)} ?disabled=${this.busy}
             @click=${(event: Event) => { this.#ask('clear-done', null, event.currentTarget); }}>${msg('Clear done', {id: 'scheduleList.clearDone'})}</button>` : nothing}
-        <button type="button" class="dl-text-action" data-select-toggle ?disabled=${this.busy}
+        <button type="button" class="dl-text-action" data-select-toggle ${ref(this.#selectToggleButtonRef)} ?disabled=${this.busy}
           @click=${this.#enterSelectMode}>${msg('Select', {id: 'scheduleList.select'})}</button>
       </div>`;
   }
@@ -298,13 +338,13 @@ export class DlScheduleList extends LightElement {
             ${pausedIds.length > 0 ? html`
               <button type="button" class="dl-btn" data-bulk-resume ?disabled=${this.busy}
                 @click=${(event: Event) => { this.#askBulk('bulk-resume', pausedIds, event.currentTarget); }}>${msg('Resume', {id: 'scheduleSection.resume'})}</button>` : nothing}
-            <button type="button" class="dl-btn dl-btn-danger-text" data-bulk-delete ?disabled=${this.busy || selectedIds.length === 0}
+            <button type="button" class="dl-btn dl-btn-danger-text" data-bulk-delete ${ref(this.#bulkDeleteButtonRef)} ?disabled=${this.busy || selectedIds.length === 0}
               @click=${(event: Event) => { this.#askBulk('bulk-delete', selectedIds, event.currentTarget); }}>${msg('Delete', {id: 'scheduleSection.delete'})}</button>
           </div>
         </div>`;
     }
     return html`
-      <button type="button" class="dl-btn dl-btn-primary ${styles.newButton}" data-new ?disabled=${!ready || this.busy}
+      <button type="button" class="dl-btn dl-btn-primary ${styles.newButton}" data-new ${ref(this.#newButtonRef)} ?disabled=${!ready || this.busy}
         @click=${(event: Event) => { this.#ask('new', null, event.currentTarget); }}>
         ${icon('add', {size: 'xs'})}${msg('New schedule', {id: 'scheduleSection.new'})}
       </button>`;

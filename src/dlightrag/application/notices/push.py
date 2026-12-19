@@ -5,7 +5,9 @@ Web Push is the one out-of-band channel the product owns. This module holds:
 - the endpoint SSRF boundary (``https`` on default port under ``notices.push.endpoint_hosts``);
 - the pure delivery planner (alerts now, actions coalesced, hourly cap with summary at hour turn,
   ``info`` and resolved Notices skipped);
-- the payload builder (<= 2 KiB, localized, zero model text);
+- the payload builder (<= 2 KiB, localized; its words are the server's, and the only text a Run wrote
+  that it carries is ``schedule.flagged``'s one line and ``schedule.check_set``'s command, the body
+  cut to fit);
 - the ``PushService`` coordinating VAPID keys, sealed subscriptions, access checks at send time,
   and delivery with backoff and failure eviction.
 """
@@ -20,7 +22,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
@@ -32,6 +34,7 @@ from dlightrag.application.access.control import (
     AccessDeniedError,
 )
 from dlightrag.application.access.principal import UserContext, owner_id_from_user
+from dlightrag.application.access.standing import StandingAge, StandingAgeSource
 from dlightrag.application.notices.model import NoticeRecord, Severity
 from dlightrag.application.notices.registry import NoticeRegistry
 from dlightrag.application.notices.settings import NoticesSettings
@@ -48,7 +51,6 @@ SUBSCRIPTION_SEAL_LABEL = "web-push-subscription"
 
 #: Delivery loop cadence and age/failure constants (ADR 0131 Decisions 12 & 13).
 PUSH_DELIVERY_INTERVAL_SECONDS = 15.0
-PUSH_PRINCIPAL_MAX_AGE = timedelta(days=30)
 PUSH_SUBSCRIPTION_MAX_AGE = timedelta(days=90)
 PUSH_MAX_FAILURES = 5
 PUSH_TTL_SECONDS = 86_400
@@ -173,17 +175,6 @@ def topic_for_key(key: str) -> str:
 
 
 _ELLIPSIS = "…"
-_ELLIPSIS_BYTES = len(_ELLIPSIS.encode("utf-8"))
-
-
-def _truncate_utf8(text: str, max_bytes: int) -> str:
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    if max_bytes <= _ELLIPSIS_BYTES:
-        return ""
-    clipped = encoded[: max_bytes - _ELLIPSIS_BYTES].decode("utf-8", errors="ignore").rstrip()
-    return f"{clipped}{_ELLIPSIS}" if clipped else ""
 
 
 def _encoded_payload_len(payload: dict[str, Any]) -> int:
@@ -676,6 +667,7 @@ class PushService:
         transport: PushTransport,
         key_generator: VapidKeyGenerator,
         allowed_hosts: Sequence[str],
+        standing_age: StandingAgeSource,
     ) -> None:
         self._keys = keys
         self._subscriptions = subscriptions
@@ -686,6 +678,10 @@ class PushService:
         self._transport = transport
         self._key_generator = key_generator
         self._allowed_hosts = tuple(allowed_hosts)
+        #: How long the principal a subscription stored is trusted without a visit renewing it: the one rule
+        #: and the one Runtime Policy (``standing``) a Schedule's identity and a conversation's recorded
+        #: standing are held to as well, asked for when a subscription is judged and never held.
+        self._standing_age = standing_age
 
     @property
     def has_key_ring(self) -> bool:
@@ -839,6 +835,13 @@ class PushService:
         if not claimed.subscriptions:
             return 0
 
+        # How long a device is trusted without its person is one Runtime Policy read once for the whole look, and
+        # not once for each subscription each time: a document that cannot be read fails closed for the look.
+        try:
+            age: StandingAge | None = await self._standing_age()
+        except PolicyUnreadableError:
+            logger.warning("The standing policy is unreadable; no deployment notice is pushed")
+            age = None
         total_sent = 0
         for sub in claimed.subscriptions:
             total_sent += await self._deliver_subscription(
@@ -847,17 +850,14 @@ class PushService:
                 claimed_max_seq=claimed.max_seq,
                 policy=policy,
                 vapid_private_pem=vapid_private_pem,
+                standing_age=age,
             )
         return total_sent
 
-    async def _can_receive_deployment(self, sub: StoredPushSubscription, now: datetime) -> bool:
-        now_utc = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
-        renewed_utc = (
-            sub.renewed_at
-            if sub.renewed_at.tzinfo is not None
-            else sub.renewed_at.replace(tzinfo=UTC)
-        )
-        if now_utc - renewed_utc >= PUSH_PRINCIPAL_MAX_AGE:
+    async def _can_receive_deployment(
+        self, sub: StoredPushSubscription, now: datetime, standing_age: StandingAge | None
+    ) -> bool:
+        if standing_age is None or standing_age.expired(sub.renewed_at, now):
             return False
         try:
             await self._access.check(sub.principal, AccessAction.DEPLOYMENT_NOTICES_READ)
@@ -866,7 +866,8 @@ class PushService:
             return False
         except Exception:
             logger.warning(
-                "Access check failed during push delivery for subscription %s; omitting deployment notices",
+                "Access check or policy read failed during push delivery for subscription %s; "
+                "omitting deployment notices",
                 sub.subscription_id,
                 exc_info=True,
             )
@@ -887,6 +888,7 @@ class PushService:
         claimed_max_seq: int,
         policy: NoticesSettings,
         vapid_private_pem: str,
+        standing_age: StandingAge | None,
     ) -> int:
         if self._cipher is None:
             return 0
@@ -913,7 +915,7 @@ class PushService:
             await self._subscriptions.delete_by_id(sub.subscription_id)
             return 0
 
-        include_deployment = await self._can_receive_deployment(sub, now)
+        include_deployment = await self._can_receive_deployment(sub, now, standing_age)
         openings = await self._subscriptions.pending_openings(
             owner_id=sub.owner_id,
             include_deployment=include_deployment,
@@ -992,7 +994,6 @@ __all__ = [
     "PUSH_DELIVERY_INTERVAL_SECONDS",
     "PUSH_MAX_FAILURES",
     "PUSH_MAX_PAYLOAD_BYTES",
-    "PUSH_PRINCIPAL_MAX_AGE",
     "PUSH_SUBSCRIPTION_MAX_AGE",
     "PUSH_TTL_SECONDS",
     "SUBSCRIPTION_SEAL_LABEL",

@@ -21,10 +21,10 @@ it('gives focus back to the opener a frame after the surface closes', async () =
   other.focus();
 
   focus.restore(() => false);
-  expect(document.activeElement).to.equal(other);
+  expect(document.activeElement === other).to.equal(true);
   await nextFrame();
 
-  expect(document.activeElement).to.equal(opener);
+  expect(document.activeElement === opener).to.equal(true);
 });
 
 it('remembers what holds focus when no opener is named', async () => {
@@ -37,7 +37,7 @@ it('remembers what holds focus when no opener is named', async () => {
   focus.restore(() => false);
   await nextFrame();
 
-  expect(document.activeElement).to.equal(opener);
+  expect(document.activeElement === opener).to.equal(true);
 });
 
 it('does not restore stale focus when close is immediately followed by reopen', async () => {
@@ -51,7 +51,7 @@ it('does not restore stale focus when close is immediately followed by reopen', 
   second.focus();
   await nextFrame();
 
-  expect(document.activeElement).to.equal(second);
+  expect(document.activeElement === second).to.equal(true);
 });
 
 it('does not move focus for a surface that is open again by the frame, or one that was discarded', async () => {
@@ -62,12 +62,12 @@ it('does not move focus for a surface that is open again by the frame, or one th
   focus.remember(opener);
   focus.restore(() => true);
   await nextFrame();
-  expect(document.activeElement, 'open again by the frame').to.equal(other);
+  expect(document.activeElement === other, 'open again by the frame').to.equal(true);
 
   focus.remember(opener);
   focus.restore(() => false);
   focus.discard();
   await nextFrame();
-  expect(document.activeElement, 'discarded before the frame').to.equal(other);
-  expect(focus.target).to.equal(null);
+  expect(document.activeElement === other, 'discarded before the frame').to.equal(true);
+  expect(focus.target === null).to.equal(true);
 });

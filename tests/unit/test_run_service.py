@@ -118,3 +118,28 @@ async def test_reads_and_events_drop_runtime_worker_state() -> None:
     assert [(event.sequence, event.event_type, event.payload) for event in events] == [
         (3, "token", {"text": "hi"})
     ]
+
+
+async def test_a_run_reads_its_session_records_in_the_session_its_request_names() -> None:
+    """The Session is what the Run was accepted for, never one inferred from its entries."""
+    record = _runtime_record()
+    record.request_input.return_value = {"agent_session_id": "session-7"}
+    repository = AsyncMock()
+    repository.get_run.return_value = record
+    repository.session_skill_records.return_value = (("tool_end", {"call_id": "c1"}),)
+    service = RunService(store=repository, scheduler=Mock())
+
+    assert (
+        await service.session_skill_records(owner_id="owner", run_id="run")
+        == repository.session_skill_records.return_value
+    )
+    repository.session_skill_records.assert_awaited_once_with(
+        owner_id="owner", run_id="run", session_id="session-7"
+    )
+
+    repository.session_skill_records.reset_mock()
+    record.request_input.return_value = {"query": "no session"}
+    assert await service.session_skill_records(owner_id="owner", run_id="run") == ()
+    repository.get_run.return_value = None
+    assert await service.session_skill_records(owner_id="owner", run_id="run") == ()
+    repository.session_skill_records.assert_not_awaited()

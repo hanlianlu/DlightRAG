@@ -24,7 +24,7 @@ class AnswerControl:
     async def steer(
         self, *, owner_id: str, run_id: str, instruction: str
     ) -> AgentControlReceipt | None:
-        """Queue one ordered steering instruction for a live Research session."""
+        """Queue one ordered steering instruction for a live Run."""
         text = instruction.strip()
         if not text:
             raise AnswerRequestError("steer instruction cannot be empty")

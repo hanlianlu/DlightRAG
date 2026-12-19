@@ -10,7 +10,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, cast
+from typing import Any
 
 from dlightrag_memory import Memory, MemoryStore
 
@@ -23,10 +23,6 @@ from dlightrag.application.answer.errors import (
     SESSION_BUSY_MESSAGE,
     public_answer_failure,
 )
-from dlightrag.application.answer.execution.acceptance import (
-    RetrievalPlanning,
-    worst_case_recall_block,
-)
 from dlightrag.application.answer.execution.assembly import (
     OrchestratorRun,
     prepare_orchestrated_run,
@@ -38,17 +34,18 @@ from dlightrag.application.answer.execution.contracts import (
     RawRetrieval,
     WorkspaceWarmer,
 )
-from dlightrag.application.answer.execution.finish import finish_answer
+from dlightrag.application.answer.execution.driver import (
+    AgentRunDriver,
+    ProducedAnswer,
+    RunContext,
+)
+from dlightrag.application.answer.execution.finish import finish_answer, protected_digests
 from dlightrag.application.answer.execution.input import (
     AnswerRunInput,
     pinned_profiles,
     validate_active_answer_input,
 )
-from dlightrag.application.answer.execution.mode_resolution import ensure_resolved_mode
-from dlightrag.application.answer.execution.shape import RunContext
-from dlightrag.application.answer.fast.driver import FastDriver
 from dlightrag.application.answer.model_runtime import AnswerModelRuntime
-from dlightrag.application.answer.research.driver import ResearchDriver
 from dlightrag.application.answer.resources.resolver import (
     AnswerResourceResolver,
     answer_run_resources,
@@ -65,21 +62,17 @@ from dlightrag.engine.agent.run.agent_browser.contracts import (
 from dlightrag.engine.agent.run.agent_browser.run import RunBrowsing
 from dlightrag.engine.agent.run.agentspace import RunAgentspace
 from dlightrag.engine.agent.run.bindings import (
-    ResearchToolClaim,
+    RunToolClaim,
 )
 from dlightrag.engine.agent.run.composer import Registry, resolve_all
 from dlightrag.engine.agent.run.contract import Accepted, RunEnd, RunFacts
-from dlightrag.engine.agent.run.effects import (
-    FetchedResourceBuffer,
-    _buffered_fetched_bytes_sink,
-)
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer
 from dlightrag.engine.agent.run.execution.agentspace_claim import (
     ClaimedAgentspace,
     claim_run_agentspace,
     stage_run_session_head,
 )
 from dlightrag.engine.agent.run.execution.close import close_execution_resources
-from dlightrag.engine.agent.run.execution.driver import ShapeDriver, ShapeResult
 from dlightrag.engine.agent.run.execution.lineage import RunBlobReader
 from dlightrag.engine.agent.run.execution.operations import (
     CONNECTION_REVOKED_MESSAGE,
@@ -93,6 +86,7 @@ from dlightrag.engine.agent.run.lanes import (
     read_session_view,
     record_fork_point,
 )
+from dlightrag.engine.agent.run.phases import PREPARING
 from dlightrag.engine.agent.run.session_notes import (
     SESSION_NOTES_DEGRADED_KEY,
 )
@@ -116,8 +110,6 @@ from dlightrag.engine.ai.bindings import (
     Bindings,
     BindingsSource,
     ConnectionRevokedError,
-    ModelsChangedError,
-    pinned_bindings,
 )
 from dlightrag.engine.ai.capacity import ModelProfile
 from dlightrag.engine.ai.scheduler import model_call_scope
@@ -170,7 +162,7 @@ class _Attempt:
     """What one attempt of a Run holds that its exit reads: the driver, once there is one, and
     through it the view of the Session the attempt settled, which its Fork Point is taken from."""
 
-    driver: ShapeDriver | None = None
+    driver: AgentRunDriver | None = None
 
     @property
     def settled_snapshot(self) -> AgentSessionSnapshot | None:
@@ -187,7 +179,6 @@ class AnswerExecutor:
         blob_store: RunBlobReader,
         warm: WorkspaceWarmer,
         retrieve: RawRetrieval,
-        planning: RetrievalPlanning,
         models: AnswerModelRuntime,
         capabilities: AnswerCapabilityCoordinator,
         resources: AnswerResourceResolver,
@@ -214,7 +205,6 @@ class AnswerExecutor:
         self._blob_store = blob_store
         self._warm = warm
         self._retrieve_result = retrieve
-        self._planning = planning
         self._models = models
         self._capabilities = capabilities
         self._resources = resources
@@ -255,7 +245,7 @@ class AnswerExecutor:
                 await self._browser.provider.aclose()
 
     def validate_active_prepared_input(self, prepared: Mapping[str, Any]) -> None:
-        """Validate active durable Answer input: its shape and its context policy."""
+        """Validate active durable Answer input: its schema and its context policy."""
         validate_active_answer_input(prepared)
 
     async def execute(self, session: RunSession) -> RunExecutionOutcome:
@@ -404,20 +394,6 @@ class AnswerExecutor:
         if callback is not None:
             callback(component)
 
-    async def _pinned_bindings(self, request: AnswerRunInput) -> Bindings:
-        """The Model Bindings revision the Run was accepted with, or the refusal that it is gone."""
-        try:
-            return await pinned_bindings(
-                self._bindings,
-                request.model_bindings_revision,
-                accepted_with=(
-                    (cast(ChatModelSelector, pin.role), pin.fingerprint)
-                    for pin in request.pinned_models
-                ),
-            )
-        except ModelsChangedError as exc:
-            raise IncompatibleActiveRunError(str(exc)) from exc
-
     async def _run_facts(
         self,
         session: RunSession,
@@ -428,7 +404,7 @@ class AnswerExecutor:
         """What the Run's Modules read of the world before it composes: its Connections' tools
         under this worker's claim, whether the owner's memory may still be used, and the goal
         round this turn is."""
-        claim = ResearchToolClaim(
+        claim = RunToolClaim(
             owner_id=session.owner_id,
             run_id=session.run_id,
             worker_id=session.worker_id,
@@ -439,6 +415,7 @@ class AnswerExecutor:
             owner_id=session.owner_id,
             run_id=session.run_id,
             session_id=agent_session_id.value,
+            lane_id=request.agent_lane_id,
             workspaces=tuple(request.workspaces),
             resolved=await resolve_all(
                 self._modules,
@@ -465,7 +442,6 @@ class AnswerExecutor:
         return await prepare_orchestrated_run(
             retrieve_result=self._retrieve_result,
             warm=self._warm,
-            planning=self._planning,
             models_runtime=self._models,
             capabilities=self._capabilities,
             resource_resolver=self._resources,
@@ -474,17 +450,15 @@ class AnswerExecutor:
             protected_index=self._protected_index,
             modules=self._modules,
             bindings=bindings,
-            query=request.query,
             agent_effort=request.effort,
             effort_ceiling=request.effort_ceiling,
-            worst_case_memory=worst_case_recall_block(session.prepared_input),
             workspaces=list(request.workspaces),
             retrieval=request.retrieval,
             filters=MetadataFilter.model_validate(request.filters) if request.filters else None,
             resources=await answer_run_resources(
                 self._blob_store, request, owner_id=session.owner_id
             ),
-            fetched_bytes_sink=_buffered_fetched_bytes_sink(fetched_buffer),
+            fetched_bytes_sink=fetched_buffer.persist,
             resource_identity=request.resource_identity,
             pinned_image_descriptions=request.image_descriptions,
             projected_history=history,
@@ -492,6 +466,8 @@ class AnswerExecutor:
             pinned_models=request.pinned_models,
             facts=facts,
             accepted=accepted,
+            began=session.started_at,
+            timezone=request.timezone,
             lineage_loader=lineage_loader(
                 self._store,
                 self._blob_store,
@@ -511,7 +487,6 @@ class AnswerExecutor:
         self,
         session: RunSession,
         run_trace: Observation,
-        accepted: Accepted,
         agent_session_id: SessionId,
     ) -> ClaimedAgentspace:
         """Bind the Run's Agentspace epoch, and say on its trace if the Session's notes degraded."""
@@ -519,7 +494,6 @@ class AnswerExecutor:
             session=session,
             workspace_store=session.execution.workspace_store,
             session_id=agent_session_id.value,
-            research=accepted.research,
             execution_environment=self._execution_environment,
             workspace_root=self._workspace_root_setting,
             working_dir=self._working_dir,
@@ -540,13 +514,13 @@ class AnswerExecutor:
     async def _finish(
         self,
         context: RunContext,
-        driver: ShapeDriver,
-        produced: ShapeResult,
+        driver: AgentRunDriver,
+        produced: ProducedAnswer,
         generation_trace: Observation,
         run_trace: Observation,
         query_reasoning_keys: tuple[str, ...],
     ) -> dict[str, Any]:
-        """Take what the shape produced to the result the Run stores."""
+        """Take what the agent produced to the result the Run stores."""
         return await finish_answer(
             context=context,
             driver=driver,
@@ -566,25 +540,33 @@ class AnswerExecutor:
     async def _carry_workspace(
         self,
         session: RunSession,
+        request: AnswerRunInput,
         claimed: ClaimedAgentspace,
         bound: RunAgentspace,
         agent_session_id: SessionId,
     ) -> None:
         """Stage the Session head this attempt carries on, and archive a completed goal."""
         if claimed.head_target is not None:
-            await stage_run_session_head(session=session, bound=bound, target=claimed.head_target)
+            await stage_run_session_head(
+                session=session,
+                bound=bound,
+                target=claimed.head_target,
+                workspace_store=session.execution.workspace_store,
+            )
         await archive_completed_goal(
             session=session,
             bound=bound,
             session_id=agent_session_id.value,
             goal_service=self._goal_service,
+            protected_digests=protected_digests(self._skills_bundle_factory, session, request),
+            protected_index=self._protected_index,
         )
 
     async def _execute(
         self, session: RunSession, run_trace: Observation, attempt: _Attempt
     ) -> RunExecutionOutcome:
         request = AnswerRunInput.from_prepared_input(session.prepared_input)
-        bindings = await self._pinned_bindings(request)
+        bindings = await self._bindings.at(request.model_bindings_revision)
         # Said once, before anything is generated: what the trace reports of the answering role
         # is what this Run was prepared with, and reading it later opens nothing.
         query_reasoning_keys = bindings.options("query").raw_agentic_reasoning_keys
@@ -594,34 +576,22 @@ class AnswerExecutor:
         repository = session.execution.session_repository
         view = await read_session_view(self._store, session, request, repository)
         has_agent_history = bool(view.messages)
-        if has_agent_history:
-            routing_history = PriorTurns(view.messages)
-        else:
-            routing_history = PriorTurns(
+        await session.enter_phase(PREPARING)
+        # A Session's history is folded where it is sent: the agent folds its own, so only a
+        # Session with none is answered from the history the Run was accepted with.
+        projected_history = (
+            PriorTurns()
+            if has_agent_history
+            else PriorTurns(
                 [dict(message) for message in request.history],
                 episodic_summary=request.episodic_summary,
             )
-        await session.enter_phase("routing")
-        resolved_mode = await ensure_resolved_mode(
-            self._store,
-            self._models,
-            session,
-            request,
-            bindings,
-            history=routing_history.messages,
         )
-        await session.enter_phase("planning")
-        # A Session's history is folded where it is sent: Research folds its own, and
-        # Fast folds the one its model receives as its request is assembled, below.
-        projected_history = PriorTurns() if has_agent_history else routing_history
-        # The door checked every mode the Run may resolve to, so whichever it did has a Plan.
-        plan = request.plan_for(resolved_mode)
-        if plan is None:
-            raise IncompatibleActiveRunError(f"answer run has no accepted {resolved_mode} Plan")
+        plan = request.agent_run_plan
         accepted = Accepted(prepared=session.prepared_input or {}, plan=plan)
         fetched_buffer = FetchedResourceBuffer()
         facts = await self._run_facts(session, request, accepted, agent_session_id)
-        browsing = run_browsing(self._browser, session, accepted)
+        browsing = run_browsing(self._browser, session)
         agent_browser = None if browsing is None else browsing.browser
         try:
             run = await self._assemble(
@@ -657,17 +627,13 @@ class AnswerExecutor:
                 context = RunContext(
                     session=session,
                     request=request,
-                    mode=resolved_mode,
                     plan=plan,
                     bindings=bindings,
-                    model_profiles=model_profiles,
                     run=run,
                     repository=repository,
                     session_id=agent_session_id,
                     lane_id=agent_lane_id,
                     canonical_snapshot=view.canonical,
-                    history=projected_history,
-                    has_agent_history=has_agent_history,
                     attachments=attachments,
                     store=self._store,
                     blob_store=self._blob_store,
@@ -675,35 +641,31 @@ class AnswerExecutor:
                     memory=self._memory,
                     may_recall=recall_allowed(facts),
                 )
-                driver: ShapeDriver = (
-                    ResearchDriver(
-                        context, agent_browser=agent_browser, fetched_buffer=fetched_buffer
-                    )
-                    if accepted.research
-                    else FastDriver(context, models=self._models)
+                driver = AgentRunDriver(
+                    context, agent_browser=agent_browser, fetched_buffer=fetched_buffer
                 )
                 attempt.driver = driver
                 await open_lane(repository, session, request, view)
-                claimed = await self._claim_agentspace(
-                    session, run_trace, accepted, agent_session_id
-                )
+                claimed = await self._claim_agentspace(session, run_trace, agent_session_id)
                 bound = claimed.bound
-                await driver.begin(claimed)
                 async with self._telemetry.observe(
                     "generate-answer",
                     metadata={
-                        "resolved_mode": resolved_mode,
-                        "history_turns": len(run.history or []),
+                        "history_messages": len(view.messages)
+                        if has_agent_history
+                        else len(request.history),
                         "query_image_count": run.current_image_count,
                         "semantic_highlights": request.semantic_highlights,
                     },
                 ) as generation_trace:
-                    produced = await driver.drive(generation_trace)
+                    produced = await driver.run(claimed)
                     stored = await self._finish(
                         context, driver, produced, generation_trace, run_trace, query_reasoning_keys
                     )
-                    if driver.carries_workspace and bound is not None:
-                        await self._carry_workspace(session, claimed, bound, agent_session_id)
+                    if bound is not None:
+                        await self._carry_workspace(
+                            session, request, claimed, bound, agent_session_id
+                        )
                     return Succeeded(stored)
             except BaseException as exc:
                 lease_lost = isinstance(exc, LeaseLostError)
@@ -717,9 +679,7 @@ class AnswerExecutor:
             await close_execution_resources(
                 run.registry,
                 agent_browser,
-                None
-                if run.orchestrator is None
-                else partial(run.orchestrator.close_modules, RunEnd(lease_lost=lease_lost)),
+                partial(run.orchestrator.close_modules, RunEnd(lease_lost=lease_lost)),
                 None if bound is None else bound.environment,
             )
 

@@ -44,7 +44,6 @@ function presentationImageWire(image: PresentationImage): Record<string, unknown
     url: image.url,
     thumbnail_url: image.thumbnailUrl,
     label: image.label,
-    answer_image_sent: image.answerImageSent,
   };
 }
 
@@ -125,7 +124,7 @@ function turnWire(turn: ConversationTurn): Record<string, unknown> {
     usage: turn.usage,
     error_kind: turn.errorKind,
     error_message: turn.errorMessage,
-    child_count: turn.childCount,
+    quiet: turn.quiet === true,
     created_at: turn.createdAt,
   };
 }
@@ -185,7 +184,6 @@ it('offers Fork and Agent traces on every settled turn, and no per-turn Follow-U
         turnNumber: 2,
         answerRunId: 'run-2',
         submissionId: 'submission-2',
-        childCount: 2,
       },
     ],
   };
@@ -218,7 +216,7 @@ it('offers Fork and Agent traces on every settled turn, and no per-turn Follow-U
   ]);
   // A settled Run's way in is words alone: the live dot is the only glyph this
   // control ever draws, and only while the Run is still going.
-  expect(turn2('Agent traces')?.querySelectorAll('svg')).to.have.length(0);
+  expect(turn2('Agent traces')?.querySelectorAll('svg').length).to.equal(0);
 });
 
 it('offers the thumbs after Fork on a settled answer the server has named, when the reader is offered feedback', async () => {
@@ -258,7 +256,7 @@ it('offers the thumbs after Fork on a settled answer the server has named, when 
   expect([element.runId, element.agent, element.sequence, element.layout, element.judgement])
     .to.deep.equal(['run-1', 'main', 7, 'row', judged]);
   expect(element.querySelector('[data-thumb="down"]')?.getAttribute('aria-pressed')).to.equal('true');
-  const usage = feature.querySelector('[data-turn-id="turn-1"] [class*="runUsage"]')!;
+  const usage = feature.querySelector('[data-turn-id="turn-1"] [data-run-usage]')!;
   expect(element.compareDocumentPosition(usage) & Node.DOCUMENT_POSITION_FOLLOWING).to.be.greaterThan(0);
 
   // A reader the operator has switched feedback off for is offered no thumbs, however the page drew the turn.
@@ -290,7 +288,7 @@ it('redraws a settled turn\'s Run actions and token total in the language the re
 
   const turnText = (): string => feature.querySelector('[data-turn-id="turn-1"]')?.textContent ?? '';
   const usage = (): string => feature
-    .querySelector('[data-turn-id="turn-1"] .runUsage')?.textContent?.trim() ?? '';
+    .querySelector('[data-turn-id="turn-1"] [data-run-usage]')?.textContent?.trim() ?? '';
   const thumbs = (): (string | null)[] => Array.from(
     feature.querySelectorAll('[data-turn-id="turn-1"] [data-thumb]'),
   ).map((button) => button.getAttribute('aria-label'));
@@ -338,7 +336,7 @@ it('redraws a running turn\'s status line in the language the reader switches to
     presentation: null,
     usage: {},
     error: null,
-    activity: {kind: 'phase', phase: 'searching'},
+    activity: {kind: 'phase', phase: 'working'},
     cancelRequested: false,
     steeringMessages: [],
     answerSequence: null, feedback: null,
@@ -351,14 +349,14 @@ it('redraws a running turn\'s status line in the language the reader switches to
   const announced = (): string => list.querySelector(
     '[data-turn-id="turn-activity"] .dl-sr-only[role="status"]',
   )?.textContent ?? '';
-  expect(phase()).to.equal('Searching knowledge base...');
+  expect(phase()).to.equal('Working...');
   try {
     await setLanguagePreference('zh');
     await list.updateComplete;
     // The view holds the phase id and the component applies the words, so both the
     // drawn line and its announcement follow the switch without a new event.
-    expect(phase()).to.equal('正在搜索知识库…');
-    expect(announced()).to.equal('正在搜索知识库…');
+    expect(phase()).to.equal('正在处理…');
+    expect(announced()).to.equal('正在处理…');
   } finally {
     await setLanguagePreference('en');
   }
@@ -415,7 +413,7 @@ it('keeps the words of a streaming answer out of the live log, and lets the stat
   // A turn the server has not yet answered draws its dots without a tail, and they are quiet as well.
   list.turns = [{...streaming, state: 'pending', streamText: '', activity: null}];
   await list.updateComplete;
-  expect(list.querySelectorAll('.stream-tail')).to.have.length(0);
+  expect(list.querySelectorAll('.stream-tail').length).to.equal(0);
   expect(list.querySelector('[data-phase]')?.getAttribute('data-phase')).to.equal('Answer in progress...');
   expect(list.querySelector('[data-phase]')?.getAttribute('aria-live')).to.equal('off');
 });
@@ -464,10 +462,8 @@ it('renders cancelled history without a simultaneous stopping phase', async () =
 
 it('maps every server answer phase and tool name to qualitative deterministic copy', () => {
   expect(ANSWER_PHASE_LABELS).to.deep.equal({
-    routing: 'Routing answer...',
-    planning: 'Planning answer...',
-    searching: 'Searching knowledge base...',
-    researching: 'Researching sources...',
+    preparing: 'Preparing...',
+    working: 'Working...',
     generating: 'Generating answer...',
   });
   for (const [phase, label] of Object.entries(ANSWER_PHASE_LABELS)) {
@@ -538,6 +534,9 @@ it('maps and renders every reconnect state with one visible status and action', 
       .to.equal(ANSWER_RECONNECT_COPY[state].action);
     expect(notice.querySelector('button')?.getAttribute('aria-label'))
       .to.equal('Reconnect to this answer');
+    // It is a callout, and says in its tone what the reader is told: the connection is lost, or a stop is under way.
+    expect(notice.classList.contains('dl-callout')).to.equal(true);
+    expect(notice.getAttribute('data-tone')).to.equal(state === 'running' ? 'alert' : 'action');
   }
 });
 
@@ -671,7 +670,7 @@ it('shows cancel-aware reconnect state and preserves stopping when reconnecting'
   await waitFor(() => eventRequests === 1 && feature.turns.length === 1);
   feature.turns = feature.turns.map((turn) => ({
     ...turn,
-    activity: {kind: 'phase', phase: 'planning'},
+    activity: {kind: 'phase', phase: 'preparing'},
   }));
   finishFirstEvents(new Response('', {status: 410}));
 
@@ -679,8 +678,7 @@ it('shows cancel-aware reconnect state and preserves stopping when reconnecting'
     'Connection lost while this answer is stopping.',
   ) === true);
   expect(feature.turns[0].activity).to.equal(null);
-  expect(feature.querySelectorAll('[data-reconnect-state="stopping"] [role="status"]'))
-    .to.have.length(1);
+  expect(feature.querySelectorAll('[data-reconnect-state="stopping"] [role="status"]').length).to.equal(1);
   feature.querySelector<HTMLButtonElement>('[aria-label="Reconnect to this answer"]')?.click();
   await waitFor(() => eventRequests === 2);
 
@@ -718,7 +716,7 @@ it('frame-batches 2,000 streamed tokens into bounded Chat and Message List updat
   ).join('');
   const chunks: string[] = [];
   let sequence = 1;
-  chunks.push(`id: ${sequence}\nevent: progress\ndata: {"phase":"planning"}\n\n`);
+  chunks.push(`id: ${sequence}\nevent: progress\ndata: {"phase":"preparing"}\n\n`);
   sequence += 1;
   for (let index = 0; index < expected.length; index += 1) {
     chunks.push(
@@ -1026,7 +1024,7 @@ it('keeps the first answer of a new conversation when the history refresh after 
 
   expect(historyReads).to.equal(1);
   expect(feature.textContent).to.not.contain('Conversation history is unavailable.');
-  expect(feature.querySelector('[role="alert"]')).to.equal(null);
+  expect(feature.querySelector('[role="alert"]') === null).to.equal(true);
   expect(feature.querySelector('dl-answer-presentation')?.textContent).to.contain('A stored answer.');
   expect(conversationStore.canAnswer).to.equal(true);
   expect(conversationStore.answerConversationId).to.equal(conversationId);
@@ -1056,7 +1054,7 @@ it('hands an open dock every batch of its Run\'s events, and its end', async () 
     'id: 2\nevent: tool_start\ndata: {"tool_name":"spawn_agent","call_id":"child-1"}\n\n',
     'id: 3\nevent: token\ndata: "Deleg"\n\n',
     'id: 4\nevent: token\ndata: "ated"\n\n',
-    'id: 5\nevent: progress\ndata: {"phase":"searching"}\n\n',
+    'id: 5\nevent: progress\ndata: {"phase":"working"}\n\n',
     'id: 6\nevent: tool_start\ndata: {"tool_name":"search_corpus","call_id":"search-1"}\n\n',
     'id: 7\nevent: done\ndata: {"status":"cancelled","presentation":null}\n\n',
   ];
@@ -1205,7 +1203,7 @@ it('Chat Feature deduplicates terminal live turns by authoritative run identity'
 
   expect(feature.turns).to.have.length(1);
   expect(feature.turns[0]?.id).to.equal('turn-1');
-  expect(feature.querySelectorAll('[data-run-id="run-1"]')).to.have.length(1);
+  expect(feature.querySelectorAll('[data-run-id="run-1"]').length).to.equal(1);
 });
 
 it('Chat Feature lets an authoritative terminal stored turn replace local retryable state', async () => {
@@ -1234,7 +1232,7 @@ it('Chat Feature lets an authoritative terminal stored turn replace local retrya
   expect(feature.turns[0]?.state).to.equal('succeeded');
   expect(feature.turns[0]?.streamText).to.equal('');
   expect(feature.turns[0]?.presentation).to.deep.equal(presentation);
-  expect(feature.querySelectorAll('[data-run-id="run-1"]')).to.have.length(1);
+  expect(feature.querySelectorAll('[data-run-id="run-1"]').length).to.equal(1);
 });
 
 it('Chat Feature preserves a non-terminal live projection across history republish', async () => {
@@ -1481,6 +1479,8 @@ it('pages more than 40 turns through the wired store, the route view, and Load o
       },
       turns: (isOlder ? older : recent).map(turnWire),
       commands: [],
+      messages: [],
+      independent: false,
       next_cursor: isOlder ? null : 'before-41',
     }), {status: 200, headers: {'Content-Type': 'application/json'}});
   }) as typeof fetch;
@@ -1495,10 +1495,10 @@ it('pages more than 40 turns through the wired store, the route view, and Load o
   await waitFor(() => conversationStore.history?.turns.length === 80);
   await settle(feature);
 
-  expect(feature.querySelectorAll('[data-turn-slot]')).to.have.length(80);
-  expect(feature.querySelector('[data-turn-id="turn-1"]')).not.to.equal(null);
+  expect(feature.querySelectorAll('[data-turn-slot]').length).to.equal(80);
+  expect(feature.querySelector('[data-turn-id="turn-1"]') !== null).to.equal(true);
   expect(feature.textContent).to.contain('Question 80');
-  expect(feature.querySelector('[data-load-older="messages"]')).to.equal(null);
+  expect(feature.querySelector('[data-load-older="messages"]') === null).to.equal(true);
 });
 
 it('renders a named, timed tool trace and ticks only while a row is running', async () => {
@@ -1671,6 +1671,6 @@ it('says what a settled Run spent, and never repeats the source count', async ()
   await list.updateComplete;
   // The row says what the Run spent; References carries how many sources the
   // answer cites, so the count is not said twice.
-  expect(list.querySelector('.runUsage')!.textContent?.trim()).to.equal('1.5K tokens');
+  expect(list.querySelector('[data-run-usage]')!.textContent?.trim()).to.equal('1.5K tokens');
   expect(list.querySelector('[data-turn-id="turn-1"]')?.textContent).to.not.contain('sources');
 });

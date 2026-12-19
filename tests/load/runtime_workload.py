@@ -12,7 +12,6 @@ from typing import Literal
 class QuerySubmission:
     index: int
     kind: Literal["retrieval", "answer"]
-    mode: Literal["fast", "research"] | None
     workspace_count: int
 
 
@@ -26,7 +25,7 @@ def mutation_action(index: int) -> MutationAction:
 
 
 def query_submission(index: int) -> QuerySubmission:
-    """Return the exact repeating 10% Retrieval / 40% Fast / 50% Research mix."""
+    """Return the exact repeating 10% Retrieval / 40% one-workspace Answer / 50% ten-workspace Answer mix."""
     bucket = index % 10
     retrieval_ordinal = index // 10
     if bucket == 0:
@@ -34,12 +33,11 @@ def query_submission(index: int) -> QuerySubmission:
         return QuerySubmission(
             index=index,
             kind="retrieval",
-            mode=None,
             workspace_count=workspace_counts[retrieval_ordinal % len(workspace_counts)],
         )
     if bucket <= 4:
-        return QuerySubmission(index=index, kind="answer", mode="fast", workspace_count=1)
-    return QuerySubmission(index=index, kind="answer", mode="research", workspace_count=10)
+        return QuerySubmission(index=index, kind="answer", workspace_count=1)
+    return QuerySubmission(index=index, kind="answer", workspace_count=10)
 
 
 def percentile(values: list[float], quantile: float) -> float:

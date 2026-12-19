@@ -219,7 +219,7 @@ it('opens the interactive frame directly without a consent step', async () => {
   expect(canvas.getAttribute('aria-modal')).to.equal(null);
   expect(canvas.textContent).not.to.contain('Open interactive report');
   const frame = canvas.querySelector('dl-active-artifact-frame');
-  expect(frame).not.to.equal(null);
+  expect(frame !== null).to.equal(true);
   expect(frame?.active).to.equal(true);
 
   frame?.dispatchEvent(new CustomEvent('dl-artifact-frame-escape', {bubbles: true, composed: true}));
@@ -230,7 +230,7 @@ it('opens the interactive frame directly without a consent step', async () => {
   expect(canvas.getAttribute('aria-hidden')).to.equal('true');
   expect(canvas.hasAttribute('aria-labelledby')).to.equal(false);
   expect(canvas.hasAttribute('aria-modal')).to.equal(false);
-  expect(document.activeElement).to.equal(returnFocus);
+  expect(document.activeElement === returnFocus).to.equal(true);
 
   await canvas.open(htmlArtifact(), returnFocus);
   canvas.querySelector<HTMLButtonElement>('[aria-pressed][type="button"]')?.click();
@@ -239,8 +239,8 @@ it('opens the interactive frame directly without a consent step', async () => {
   canvas.close();
   await canvas.updateComplete;
   await new Promise((resolve) => requestAnimationFrame(resolve));
-  expect(canvas.querySelector('dl-active-artifact-frame')).to.equal(null);
-  expect(document.activeElement).to.equal(returnFocus);
+  expect(canvas.querySelector('dl-active-artifact-frame') === null).to.equal(true);
+  expect(document.activeElement === returnFocus).to.equal(true);
 });
 
 it('publishes modal, overlay, and wide predicates for Shell composition', async () => {
@@ -284,7 +284,7 @@ it('publishes modal, overlay, and wide predicates for Shell composition', async 
   focusable.at(-1)?.dispatchEvent(new KeyboardEvent('keydown', {
     key: 'Tab', bubbles: true, cancelable: true,
   }));
-  expect(document.activeElement).to.equal(focusable[0]);
+  expect(document.activeElement === focusable[0]).to.equal(true);
 
   canvas.prepareForInspector();
   await canvas.updateComplete;
@@ -322,7 +322,7 @@ it('reopening the Artifact it drew is not a second read, and a new digest is', a
   expect(reads.length).to.equal(1);
   const frame = canvas.querySelector<DlActiveArtifactFrame>('dl-active-artifact-frame');
   expect(frame?.source).to.contain('Report');
-  expect(canvas.querySelector('.artifact-error')).to.equal(null);
+  expect(canvas.querySelector('.artifact-error') === null).to.equal(true);
 
   // The same resource published again is a new digest, and therefore new bytes.
   await canvas.open({...htmlArtifact(), digest: 'b'.repeat(64)});
@@ -340,6 +340,9 @@ it('says which failure it met: a server answer, an unreachable server, or bytes 
   await canvas.open(htmlArtifact());
   await canvas.updateComplete;
   expect(canvas.querySelector('.artifact-error')?.textContent).to.contain('530');
+  const failure = canvas.querySelector('.artifact-error')!;
+  expect([failure.classList.contains('dl-callout'), failure.getAttribute('data-tone'), failure.getAttribute('role')])
+    .to.deep.equal([true, 'alert', 'alert']);
   expect(canvas.querySelector('.artifact-error')?.textContent).not.to.contain('safely');
   canvas.close();
 
@@ -367,11 +370,11 @@ it('operator-disabled HTML uses only the script-disabled static frame', async ()
   await canvas.updateComplete;
 
   const frame = canvas.querySelector('dl-active-artifact-frame');
-  expect(frame).not.to.equal(null);
+  expect(frame !== null).to.equal(true);
   expect(frame?.active).to.equal(false);
   expect(frame?.source).to.contain('Static');
   expect(canvas.textContent).not.to.contain('Open interactive report');
-  expect(canvas.querySelector('details')).to.equal(null);
+  expect(canvas.querySelector('details') === null).to.equal(true);
 });
 
 it('shows a PDF in a no-referrer frame that is not sandboxed', async () => {
@@ -407,13 +410,13 @@ it('plays a published video from the range-capable Artifact URL', async () => {
   await canvas.updateComplete;
 
   const video = canvas.querySelector<HTMLVideoElement>('[data-artifact-video]');
-  expect(video).not.to.equal(null);
+  expect(video !== null).to.equal(true);
   expect(video?.src).to.equal(
     new URL('/web/api/answer/run-1/artifacts/artifact-video', window.location.origin).href,
   );
   expect(video?.hasAttribute('controls')).to.equal(true);
   expect(video?.getAttribute('preload')).to.equal('metadata');
-  expect(canvas.querySelector('.artifact-download-only')).to.equal(null);
+  expect(canvas.querySelector('.artifact-download-only') === null).to.equal(true);
 });
 
 it('keeps the video player reachable inside the modal focus trap', async () => {
@@ -445,13 +448,13 @@ it('keeps the video player reachable inside the modal focus trap', async () => {
   expect(trapped.at(-1)).to.equal(video);
 
   video?.focus();
-  expect(document.activeElement).to.equal(video);
+  expect(document.activeElement === video).to.equal(true);
   const propagated = video?.dispatchEvent(new KeyboardEvent('keydown', {
     key: 'Tab', bubbles: true, cancelable: true,
   }));
   // Focus stays inside the dialog: the trap consumes Tab at its last stop.
   expect(propagated).to.equal(false);
-  expect(document.activeElement).to.equal(trapped[0]);
+  expect(document.activeElement === trapped[0]).to.equal(true);
 });
 
 it('an unavailable Artifact renders a persistent safe issue without fetching', async () => {
@@ -485,7 +488,7 @@ it('names the Artifact attestation status in the Canvas header, and nothing unde
   // An Artifact the server derived no record for draws no badge at all: `null` is not a verdict.
   canvas.artifact = {...htmlArtifact(), attestation: null};
   await canvas.updateComplete;
-  expect(canvas.querySelector('.artifact-attestation')).to.equal(null);
+  expect(canvas.querySelector('.artifact-attestation') === null).to.equal(true);
 
   const badgeFor = async (attestation: AnswerArtifact['attestation']) => {
     canvas.artifact = {...htmlArtifact(), attestation};
@@ -510,7 +513,7 @@ it('names the Artifact attestation status in the Canvas header, and nothing unde
   expect(attested?.getAttribute('data-attestation')).to.equal('attested');
   // The claim, not its basis: the Answer's delivery record names the verifier the claim rests on.
   expect(words(attested)).to.equal('Attested by sealed-research-brief');
-  expect(attested?.querySelector('.artifact-attestation-detail')).to.equal(null);
+  expect(attested?.querySelector('.artifact-attestation-detail') === null).to.equal(true);
 
   const unattested = await badgeFor({
     status: 'unattested', skill: null, verifier: null, reason: 'no_skill_loaded', basis: null,
@@ -543,10 +546,10 @@ it('names the Artifact attestation status in the Canvas header, and nothing unde
   });
   expect(unknown?.getAttribute('data-attestation')).to.equal('unknown');
   expect(words(unknown)).to.equal('Attestation unknown');
-  expect(unknown?.querySelector('.artifact-attestation-detail')).to.equal(null);
-  expect(unknown?.querySelectorAll('.artifact-attestation-unread')).to.have.length(0);
+  expect(unknown?.querySelector('.artifact-attestation-detail') === null).to.equal(true);
+  expect(unknown?.querySelectorAll('.artifact-attestation-unread').length).to.equal(0);
   // Records that cannot settle the question are not a failure, so nothing here is announced as one.
-  expect(canvas.querySelector('[role="alert"]')).to.equal(null);
+  expect(canvas.querySelector('[role="alert"]') === null).to.equal(true);
 
   // A Skill that declares no verifier made no claim for a status to judge: the Canvas names no
   // verdict, and the skipped read is the Answer's record to draw.

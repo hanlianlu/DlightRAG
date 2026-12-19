@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A Research Run's browser may register only if the Run was accepted able to, and its deployment
+"""A Run's browser may register only if the Run was accepted able to, and its deployment
 still allows it (ADR 0034).
 
 Each test accepts a Run for an owner and executes it with a real ``AnswerExecutor`` until its
@@ -22,15 +22,19 @@ from dlightrag.engine.agent.run.agent_browser.contracts import (
 )
 from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from tests.support.agent_browser import FakeProvider, browser_settings, idle_accounts_binding
+from tests.support.answer_service import (
+    FakeRunStore,
+    answer_run_request,
+    build_answer_executor,
+    build_answer_service,
+)
 from tests.support.callers import ANONYMOUS as _ANON
 from tests.support.model_connections import static_source
 from tests.support.modules import registry_of, replacing
-from tests.support.research_run import ResearchRig, research_rig
+from tests.support.run_rig import RunRig, run_rig
 from tests.support.tool_shapes import ToolShape
-from tests.unit.test_answer_executor import _executor
-from tests.unit.test_answer_service import _request, _Retrieval, _service, _Store
 
-_OWNER = "owner-1"
+ANSWER_OWNER = "owner-1"
 
 
 def _modules(root: Path, may_register: Any = None) -> Any:
@@ -41,10 +45,10 @@ def _modules(root: Path, may_register: Any = None) -> Any:
     )
 
 
-def _deployment(rig: ResearchRig, root: Path, *, allowed: bool) -> AnswerExecutor:
+def _deployment(rig: RunRig, root: Path, *, allowed: bool) -> AnswerExecutor:
     """The executor of a deployment with an Agent Browser that does or does not allow the Agent
     to register."""
-    return _executor(
+    return build_answer_executor(
         **rig.collaborators,
         bindings=static_source(),
         browser=AgentBrowserBinding(
@@ -55,15 +59,15 @@ def _deployment(rig: ResearchRig, root: Path, *, allowed: bool) -> AnswerExecuto
 
 
 async def _accepted(root: Path, *, registers: bool) -> dict[str, Any]:
-    """What is stored for a Research Run that a deployment accepts for the owner, whose
+    """What is stored for a Run that a deployment accepts for the owner, whose
     permission to register is ``registers``; another owner's is the opposite."""
 
     async def may_register(*, owner_id: str) -> bool:
-        return registers if owner_id == _OWNER else not registers
+        return registers if owner_id == ANSWER_OWNER else not registers
 
-    store = _Store()
-    service = _service(store=store, modules=_modules(root, may_register))
-    await service.runs.create(request=_request(mode="research"), owner_id=_OWNER, caller=_ANON)
+    store = FakeRunStore()
+    service = build_answer_service(store=store, modules=_modules(root, may_register))
+    await service.runs.create(request=answer_run_request(), owner_id=ANSWER_OWNER, caller=_ANON)
     return store.created[0]["prepared_input"]
 
 
@@ -72,11 +76,11 @@ async def _accepted(root: Path, *, registers: bool) -> dict[str, Any]:
     [(True, True), (False, True), (False, False)],
     ids=["pinned-on", "pinned-off", "not-allowed"],
 )
-async def test_a_research_run_is_offered_register_exactly_as_it_was_accepted_able_to(
+async def test_a_run_is_offered_register_exactly_as_it_was_accepted_able_to(
     registers: bool, allowed: bool, tmp_path: Path
 ) -> None:
     async with ResourceRegistry() as registry:
-        rig = research_rig(tmp_path=tmp_path, planning=_Retrieval(), registry=registry)
+        rig = run_rig(tmp_path=tmp_path, registry=registry)
         deployment = _deployment(rig, tmp_path, allowed=allowed)
 
         await rig.run(deployment, await _accepted(tmp_path, registers=registers))
@@ -94,7 +98,7 @@ async def test_a_run_stored_with_no_pin_cannot_register_so_one_planned_to_is_ref
     tmp_path: Path,
 ) -> None:
     async with ResourceRegistry() as registry:
-        rig = research_rig(tmp_path=tmp_path, planning=_Retrieval(), registry=registry)
+        rig = run_rig(tmp_path=tmp_path, registry=registry)
         deployment = _deployment(rig, tmp_path, allowed=True)
         accepted = await _accepted(tmp_path, registers=True)
         del accepted[MAY_REGISTER_PIN]
@@ -109,7 +113,7 @@ async def test_a_run_accepted_to_register_is_refused_once_its_deployment_withdra
     tmp_path: Path,
 ) -> None:
     async with ResourceRegistry() as registry:
-        rig = research_rig(tmp_path=tmp_path, planning=_Retrieval(), registry=registry)
+        rig = run_rig(tmp_path=tmp_path, registry=registry)
         accepted = await _accepted(tmp_path, registers=True)
 
         await rig.run(_deployment(rig, tmp_path, allowed=False), accepted)

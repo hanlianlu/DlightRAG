@@ -19,13 +19,15 @@ from dlightrag.adapters.http.browser.attachment_models import (
 )
 from dlightrag.adapters.http.browser.requests import WebAnswerRequest
 from dlightrag.adapters.validation_errors import invalid_fields
-from dlightrag.application.answer.client_contracts import AnswerEffort, normalize_answer_effort
-from dlightrag.application.answer.errors import UnsupportedAnswerModeError
+from dlightrag.application.answer.client_contracts import (
+    AnswerEffort,
+    normalize_answer_effort,
+    normalize_reported_timezone,
+)
 from dlightrag.application.answer.image_capability import (
     AnswerImageCapability,
     check_answer_image_count,
 )
-from dlightrag.application.answer.mode import AnswerMode, canonical_answer_mode
 
 # Bound the multipart parse *before* buffering any bodies so a client cannot
 # push Starlette's default 1000 parts into memory/disk ahead of the attachment
@@ -44,9 +46,10 @@ class ParsedWebAnswerRequest:
     conversation_id: UUID | None
     submission_id: UUID
     attachments: tuple[ValidatedWebAttachment, ...]
-    mode: str | None = None
     requested_skill: str | None = None
     effort: AnswerEffort | None = None
+    timezone: str | None = None
+    independent: bool = False
     delivery: Literal["queue", "steer"] | None = None
 
 
@@ -73,13 +76,14 @@ def _optional_delivery(value: Any) -> Literal["queue", "steer"] | None:
     raise HTTPException(status_code=422, detail="Invalid delivery")
 
 
-def _optional_mode(value: Any) -> AnswerMode | None:
+def _optional_flag(value: Any) -> bool:
+    """Read a form field that is a switch: absent or empty is off, and only ``true`` is on."""
     if value in (None, ""):
-        return None
-    try:
-        return canonical_answer_mode(str(value))
-    except UnsupportedAnswerModeError as exc:
-        raise HTTPException(status_code=422, detail="Invalid mode") from exc
+        return False
+    text = str(value).strip().lower()
+    if text in ("true", "false"):
+        return text == "true"
+    raise HTTPException(status_code=422, detail="Invalid flag")
 
 
 def _json_list(value: Any, *, field: str) -> list[Any]:
@@ -115,9 +119,10 @@ async def parse_web_answer_request(
             conversation_id=body.conversation_id,
             submission_id=body.submission_id,
             attachments=(),
-            mode=body.mode,
             requested_skill=_optional_skill(body.requested_skill),
             effort=body.effort,
+            timezone=body.timezone,
+            independent=body.independent,
             delivery=body.delivery,
         )
 
@@ -191,9 +196,10 @@ async def parse_web_answer_request(
                 workspaces=[str(item) for item in workspaces_raw] or None,
                 conversation_id=_optional_uuid(form.get("conversation_id")),
                 submission_id=UUID(str(form.get("submission_id"))),
-                mode=_optional_mode(form.get("mode")),
                 requested_skill=_optional_skill(form.get("requested_skill")),
                 effort=normalize_answer_effort(form.get("effort")),
+                timezone=normalize_reported_timezone(form.get("timezone")),
+                independent=_optional_flag(form.get("independent")),
                 delivery=_optional_delivery(form.get("delivery")),
             )
         except ValueError as exc:
@@ -204,9 +210,10 @@ async def parse_web_answer_request(
             conversation_id=body.conversation_id,
             submission_id=body.submission_id,
             attachments=attachments,
-            mode=body.mode,
             requested_skill=body.requested_skill,
             effort=body.effort,
+            timezone=body.timezone,
+            independent=body.independent,
             delivery=body.delivery,
         )
     finally:

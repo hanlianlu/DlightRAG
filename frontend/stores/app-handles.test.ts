@@ -14,7 +14,6 @@ const intent = {
   conversationId: 'c1',
   query: 'Question',
   workspaces: ['default'],
-  mode: null,
 };
 
 /** A submission that never answers, so it is still under way when the bag is reset. */

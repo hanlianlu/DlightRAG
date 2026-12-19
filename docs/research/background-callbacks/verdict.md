@@ -25,7 +25,7 @@
 - **控制面：A−**。cancel/steer/follow-up/fork/child control/guidance reply 都能不改码介入（`docs/interfaces.md:411-428`）。
 - **运行时扩展面：C+**。没有公开的多播 hook / event bus / middleware / webhook / 插件加载器；`EventSink` 是单槽且硬编码；settlement observer 只在私有 `_compose.py` 里 append；第三方不 patch 代码挂不到 agent loop 上。
 - **同步拦截/审批：C**。没有 pre-tool veto/改参，delivery check 明确写着 "advice, not a gate"（`engine/agent/session/runtime.py:1132-1141`）；ADR-0012 明确拒绝 per-tool/per-call approval。这是清醒取舍，但对要合规拦截的部署方是硬缺口。
-- **契约卫生：C**。`RunEventType = str` 没有版本字段；**唯一文档化的运行时扩展点 `CheckpointProvider` 已从 HEAD 删除，ADR-0060 与 CONTEXT.md 仍在宣称它存在**（详见 §3.4）。这是最刺眼的一条：不是"没预留"，而是"预留过的点烂掉了，没有契约测试拦住"。
+- **契约卫生：C**。`RunEventType = str` 没有版本字段；**唯一文档化的运行时扩展点 `CheckpointProvider` 已从 HEAD 删除，当时的目标模式 ADR（后并入 ADR 0077）与 CONTEXT.md 仍在宣称它存在**（详见 §3.4）。这是最刺眼的一条：不是"没预留"，而是"预留过的点烂掉了，没有契约测试拦住"。
 - 对照定位：**pi = 回调最富、执行最弱**（41 个类型化事件、`tool_call`/`tool_result` 可拦截改写、SDK/RPC，但无后台、单机、无沙箱）；**DSH = 扩展最强、执行重型**（cordis 插件、waterfall 钩子、审批/沙箱、jobs 事件、UI 槽、SDK/ACP/插件市场，但插件=宿主代码、job 进程内会丢）；**DlightRAG = 持久执行最好、观察最强、扩展最保守**——这是服务型产品的合理取舍，但需要把取舍契约化，否则"预留"只是叙事。
 
 ### 如果只做三件事
@@ -84,7 +84,7 @@
 | 需求 | 现成替代 | 成本 |
 |---|---|---|
 | Run 内并行干重活 | **Child Session**：`spawn_agent` 立即返回 handle，子 Session 异步并行，父 Run 用 `subagent_status`/`wait_subagent`/`read_subagent` 收结果；父 Run 可 park 并被结果唤醒 | 一个完整模型循环（token 成本）；父 Run 终态会取消仍在跑的子 Session（`docs/run-runtime.md:384-386`） |
-| Run 结束后继续干 | **Goal Round**：settlement observer 起下一轮 Run，同一 Session 续跑 | 单进程 arm、崩溃丢一轮（ADR-0060 "One process / No crash sweep"） |
+| Run 结束后继续干 | **Goal Round**：settlement observer 起下一轮 Run，同一 Session 续跑 | 单进程 arm、崩溃丢一轮（当时目标模式 ADR 的 "One process / No crash sweep" 一节，后并入 ADR 0077） |
 | 重活独立跑 + 轮询 | **Corpus Mutation Run**（独立 lane、独立 durable Run） | 只适用于 corpus 操作 |
 | 后台维护工作 | **Memory Pass**（Run 成功后置；DB 同时是队列，每进程 2 并发、600s sweep、claim + 退避） | 不是模型可见原语 |
 
@@ -175,10 +175,10 @@
 
 ### 3.4 一个必须处理的发现：CheckpointProvider 文档漂移
 
-- ADR-0060 第 4 条仍写："The extension point is a `CheckpointProvider`. The round prompt is composed from registered providers..."（`docs/adr/0060-...md:70-76`）；`CONTEXT.md:44-47` 也把 checkpoint provider 定义为 harness extension。
+- 当时的目标模式 ADR（后并入 ADR 0077）第 4 条仍写："The extension point is a `CheckpointProvider`. The round prompt is composed from registered providers..."（该 ADR 第 70–76 行）；`CONTEXT.md:44-47` 也把 checkpoint provider 定义为 harness extension。
 - 但 HEAD 的 `application/answer_runs/goal_rounds.py:300-314` 只有写死的 `goal_round_prompt(goal, round_number)`，`src/` 检索不到 `CheckpointProvider`；`application/answer/checkpoints.py` 源文件已不在，只剩一个陈旧的 `__pycache__/checkpoints.cpython-314.pyc`。
 - `git show fb456692` 确认：这次提交移除了 `providers`、`_findings()` 与 findings 注入，改成"Run 自己的 pre-delivery checkpoint 在轮内处理"；而提交标题是 "feat(agent): a pre-delivery checkpoint lets the model correct a skipped required read"。`85d70cff` 删除了 Protocol 文件。
-- **影响**：文档在向客户/团队承诺一个不存在的扩展点；任何按 ADR 实现的集成都会扑空。要么恢复一个真正的 `CheckpointProvider` 注册表（把 delivery findings 作为它的一个实现），要么把 ADR-0060 与 CONTEXT.md 改成当前状态。并加一条契约测试：文档宣称的扩展点必须在代码里存在。
+- **影响**：文档在向客户/团队承诺一个不存在的扩展点；任何按 ADR 实现的集成都会扑空。要么恢复一个真正的 `CheckpointProvider` 注册表（把 delivery findings 作为它的一个实现），要么把该 ADR 与 CONTEXT.md 改成当前状态。并加一条契约测试：文档宣称的扩展点必须在代码里存在。
 
 ---
 
@@ -223,7 +223,7 @@ class RunObserver(Protocol):
 ### L4（P1，恢复或删除）：CheckpointProvider
 
 - 恢复：`application/answer/checkpoints.py` 定义 `CheckpointProvider` Protocol + 注册表 + 逐 provider try/except（这正是被删掉的实现所做的），Goal Round 与 delivery check 共用；把 delivery findings 作为它的一个实现。
-- 或删除：同步修改 ADR-0060 第 4 条与 `CONTEXT.md`，明确"pre-delivery checkpoint 是轮内机制，不是可注册扩展点"。
+- 或删除：同步修改该 ADR 第 4 条与 `CONTEXT.md`，明确"pre-delivery checkpoint 是轮内机制，不是可注册扩展点"。
 - 加一条"文档-代码一致性"测试，防止再漂移。
 
 ### L5（P2，仅企业需求）：advisory pre-tool + 显式 veto 工具
@@ -301,7 +301,7 @@ class RunObserver(Protocol):
 | bash | `src/dlightrag/engine/agent/tools/files.py:340-348,971-1060` |
 | 子进程清理 | `src/dlightrag/engine/agent/environment/local.py:310-333,344-475` |
 | Child Session 异步 | `src/dlightrag/engine/agent/run/children/subagents.py:106-107,647-820`；`src/dlightrag/application/answer/execution/executor.py:1807-1834`；`docs/domain-language.md:199-205` |
-| Goal Round / CheckpointProvider 漂移 | `src/dlightrag/application/answer_runs/goal_rounds.py:82-100,300-314`；`docs/adr/0060-...md:70-76`；`CONTEXT.md:44-47`；提交 `fb456692`、`85d70cff` |
+| Goal Round / CheckpointProvider 漂移 | `src/dlightrag/application/answer_runs/goal_rounds.py:82-100,300-314`；该 ADR 第 70–76 行；`CONTEXT.md:44-47`；提交 `fb456692`、`85d70cff` |
 | Memory Pass | `src/dlightrag/application/memory/session_pass.py:1-30,470-518` |
 | 前端通知/可见性 | `frontend/ui/notifications.ts:54-92`；`frontend/ui/app.ts:387-389`；`frontend/lib/run-controller.ts:109-111,189-296`；`frontend/lib/chat-views.ts:19-21` |
 | REST Run 列表 | `src/dlightrag/adapters/http/rest/routes/runs.py:113-119` |

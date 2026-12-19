@@ -61,9 +61,10 @@ function previewBody(api: Wire): unknown {
   return asked(api, 'POST', '/web/api/schedules/preview').at(-1)?.body;
 }
 
-/** The cadence the form has last asked the server about, once the reader has paused. */
-async function previewed(api: Wire, body: unknown): Promise<void> {
-  await waitFor(() => JSON.stringify(previewBody(api)) === JSON.stringify(body), 1000);
+/** The cadence the form has last asked the server about, once the reader has paused, and whether it said the
+ *  Schedule runs a check command. */
+async function previewed(api: Wire, body: object, check = false): Promise<void> {
+  await waitFor(() => JSON.stringify(previewBody(api)) === JSON.stringify({...body, check}), 1000);
 }
 
 /** The inline edit form has exited back to Detail for `schedule` and restored focus to its Edit button. */
@@ -85,18 +86,18 @@ it('asks a name, a prompt and when, with everything else defaulted, and creates 
   const api = forming();
   const {sidebar, shell, dialog} = await newForm();
 
-  expect(sidebar.querySelectorAll('dl-schedule-dialogs dialog[open]')).to.have.length(1);
+  expect(sidebar.querySelectorAll('dl-schedule-dialogs dialog[open]').length).to.equal(1);
   expect(dialog.querySelector('#schedule-pane-title')!.textContent).to.equal('New schedule');
-  expect(document.activeElement).to.equal(field(dialog, 'name'));
+  expect(document.activeElement === field(dialog, 'name')).to.equal(true);
   expect(chosen(field<HTMLElement>(dialog, 'frequency'))).to.equal('daily');
   expect(field(dialog, 'time').value).to.equal('09:00');
   expect(field<HTMLTextAreaElement>(dialog, 'prompt').getAttribute('placeholder')).to.equal('What should the agent do each time?');
-  expect(field<HTMLTextAreaElement>(dialog, 'prompt').rows).to.equal(5);
+  expect(field<HTMLTextAreaElement>(dialog, 'prompt').rows === 5).to.equal(true);
   expect([...field<HTMLElement>(dialog, 'frequency').querySelectorAll('label')].map((chip) => chip.textContent!.trim())).to.deep.equal([
     'Once', 'Hourly', 'Daily', 'Weekdays', 'Weekly', 'Monthly', 'Custom',
   ]);
   // The design system's chips and radio rows carry every choice: the form has no native select.
-  expect(dialog.querySelector('select')).to.equal(null);
+  expect(dialog.querySelector('select') === null).to.equal(true);
   // Advanced is closed, and the zone is a word that opens its input.
   expect(dialog.querySelector('[data-advanced]')!.getAttribute('aria-expanded')).to.equal('false');
   expect(dialog.querySelector('[data-zone-toggle]')!.textContent).to.equal(browserZone());
@@ -116,7 +117,6 @@ it('asks a name, a prompt and when, with everything else defaulted, and creates 
   expect(asked(api, 'POST', '/web/api/schedules')[0]!.body).to.deep.equal({
     name: 'Digest',
     prompt: 'Summarize the week.',
-    mode: 'research',
     workspaces: ['alpha'],
     target: 'new_conversation',
     zone: browserZone(),
@@ -186,7 +186,7 @@ it('compiles each frequency to the cron it means, and asks the server what that 
   await previewed(api, {zone: 'Asia/Tokyo', at: '2099-05-31T23:00:00.000Z'});
 });
 
-it('keeps mode, workspaces, where each run goes, goal and ceiling under Advanced, with the defaults it starts with', async () => {
+it('keeps workspaces, where each run goes, goal and ceiling under Advanced, with the defaults it starts with', async () => {
   const api = forming();
   const {dialog, handles} = await newForm();
   useWorkspaces(handles, ['alpha', 'beta'], ['alpha']);
@@ -196,21 +196,16 @@ it('keeps mode, workspaces, where each run goes, goal and ceiling under Advanced
   advanced.click();
   await waitFor(() => field(dialog, 'ceiling') !== null);
   expect(advanced.getAttribute('aria-expanded')).to.equal('true');
-  expect(chosen(field<HTMLElement>(dialog, 'mode'))).to.equal('research');
   expect(field(dialog, 'ceiling').value).to.equal('1.5');
   expect(chosen(field<HTMLElement>(dialog, 'target'))).to.equal('new_conversation');
-  expect(dialog.querySelector('select')).to.equal(null);
+  expect(dialog.querySelector('select') === null).to.equal(true);
   const boxes = [...dialog.querySelectorAll<HTMLInputElement>('[data-workspace]')];
   expect(boxes.map((box) => [box.dataset.workspace, box.checked])).to.deep.equal([['alpha', true], ['beta', false]]);
 
   boxes[1]!.click();
-  choose(field<HTMLElement>(dialog, 'mode'), 'fast');
   choose(field<HTMLElement>(dialog, 'target'), 'same_conversation');
   field(dialog, 'goal').click();
   await waitFor(() => field(dialog, 'rounds') !== null);
-  const mode = field<HTMLElement>(dialog, 'mode');
-  expect([chosen(mode), [...mode.querySelectorAll('input')].every((radio) => radio.disabled)]).to.deep.equal(['research', true]);
-  expect(mode.textContent).to.contain('A goal runs in Research.');
   expect(field(dialog, 'rounds').value).to.equal('16');
   expect(dialog.textContent).to.contain('Goal objective');
   type(field(dialog, 'rounds'), '5');
@@ -223,7 +218,6 @@ it('keeps mode, workspaces, where each run goes, goal and ceiling under Advanced
   expect(asked(api, 'POST', '/web/api/schedules')[0]!.body).to.deep.equal({
     name: 'Deep dive',
     prompt: 'Map the market.',
-    mode: 'research',
     workspaces: ['alpha', 'beta'],
     target: 'same_conversation',
     zone: browserZone(),
@@ -233,13 +227,45 @@ it('keeps mode, workspaces, where each run goes, goal and ceiling under Advanced
   });
 });
 
+it('makes a schedule independent only when the reader chooses it, and shows it read-only afterwards', async () => {
+  const api = forming({
+    'PATCH /web/api/schedules/schedule-alone': (request) => Response.json({...wireSchedule('Alone', {independent: true}), ...(request.body as object)}),
+  }, [wireSchedule('Alone', {independent: true})]);
+  const {dialog} = await newForm();
+  dialog.querySelector<HTMLButtonElement>('[data-advanced]')!.click();
+  await waitFor(() => field(dialog, 'independent') !== null);
+
+  const choice = field(dialog, 'independent');
+  expect(choice.checked).to.equal(false);
+  expect(choice.disabled).to.equal(false);
+  expect(dialog.querySelector('#schedule-independent-hint')!.textContent).to.contain('cannot be changed once');
+  choice.click();
+  type(field(dialog, 'name'), 'Alone');
+  type(field<HTMLTextAreaElement>(dialog, 'prompt'), 'Look.');
+  submit(dialog);
+  await waitFor(() => asked(api, 'POST', '/web/api/schedules').length === 1);
+  expect((asked(api, 'POST', '/web/api/schedules')[0]!.body as {independent?: boolean}).independent).to.equal(true);
+
+  const {sidebar, handles} = await mountSidebar();
+  useWorkspaces(handles, ['alpha'], ['alpha']);
+  const editing = await editFormOpen(sidebar, 'schedule-alone');
+  editing.querySelector<HTMLButtonElement>('[data-advanced]')!.click();
+  await waitFor(() => field(editing, 'independent') !== null);
+  expect(field(editing, 'independent').checked, 'what it was made as').to.equal(true);
+  expect(field(editing, 'independent').disabled, 'and it cannot change').to.equal(true);
+  type(field(editing, 'name'), 'Renamed');
+  submit(editing);
+  await waitFor(() => asked(api, 'PATCH', '/web/api/schedules/schedule-alone').length === 1);
+  expect(Object.keys(asked(api, 'PATCH', '/web/api/schedules/schedule-alone')[0]!.body as object)).to.not.include('independent');
+});
+
 it('shows no workspace choice while there is one workspace, and runs the Schedule in it', async () => {
   const api = forming();
   const {dialog} = await newForm();
 
   dialog.querySelector<HTMLButtonElement>('[data-advanced]')!.click();
   await waitFor(() => field(dialog, 'ceiling') !== null);
-  expect(dialog.querySelector('[data-workspace]')).to.equal(null);
+  expect(dialog.querySelector('[data-workspace]') === null).to.equal(true);
   type(field(dialog, 'name'), 'Solo');
   type(field<HTMLTextAreaElement>(dialog, 'prompt'), 'Look.');
   submit(dialog);
@@ -289,14 +315,14 @@ it('shows the reason a cadence would be refused in the line that reads it back, 
   type(field(dialog, 'cron'), '*/5 * * * *');
   await waitFor(() => dialog.querySelector('[data-refused]')?.textContent === refusal.detail, 1000);
   expect(dialog.querySelector('[data-refused]')!.getAttribute('role')).to.equal('alert');
-  expect(dialog.querySelector('[data-next]')).to.equal(null);
+  expect(dialog.querySelector('[data-next]') === null).to.equal(true);
 
   type(field(dialog, 'name'), 'Too often');
   type(field<HTMLTextAreaElement>(dialog, 'prompt'), 'Look.');
   submit(dialog);
   await waitFor(() => problem(dialog) === refusal.detail);
 
-  expect(dialog.querySelector('dl-schedule-form')).not.to.equal(null);
+  expect(dialog.querySelector('dl-schedule-form') !== null).to.equal(true);
   expect(dialog.querySelector<HTMLButtonElement>('dl-schedule-form button[type=submit]')!.disabled).to.equal(false);
   expect(asked(api, 'POST', '/web/api/schedules')).to.have.length(1);
 });
@@ -329,11 +355,10 @@ it('reads a stored cadence back into the frequency it is, shows the Schedule bei
   );
   expect(dialog.querySelector('[data-zone-toggle]')!.textContent).to.equal('Europe/Stockholm');
   expect(dialog.querySelector('dl-schedule-form button[type=submit]')!.textContent).to.equal('Save');
-  // What it was made as stays: its mode is the goal's, and where its runs go and whether it is a goal are not offered.
+  // What it was made as stays: where its runs go and whether it is a goal are not offered.
   dialog.querySelector<HTMLButtonElement>('[data-advanced]')!.click();
   await waitFor(() => field(dialog, 'ceiling') !== null);
   expect(field(dialog, 'ceiling').value).to.equal('0.5');
-  expect([...field<HTMLElement>(dialog, 'mode').querySelectorAll('input')].every((radio) => radio.disabled)).to.equal(true);
   expect(field(dialog, 'target')).to.equal(null);
   expect(field(dialog, 'goal')).to.equal(null);
 
@@ -351,6 +376,26 @@ it('reads a stored cadence back into the frequency it is, shows the Schedule bei
   expect(dialog.querySelector('#schedule-pane-title')!.textContent).to.equal('Filing digest');
 
   expect(asked(api, 'PATCH', '/web/api/schedules/schedule-filing-watch')[0]!.body).to.deep.equal({name: 'Filing digest', cron: '0 8 * * 1,3,4'});
+});
+
+it('asks the server to read the cadence of a Schedule that runs a check command as one that may recur closer', async () => {
+  const watching = wireSchedule('Filing watch', {
+    cron: '*/5 * * * *',
+    workspaces: ['alpha'],
+    target: 'same_conversation',
+    check: {
+      command: 'python3 watch/check.py', last_at: null, last_result: null, last_note: null,
+      checks_today: 0, seconds_today: 0, limit_seconds: 3600, failures: 0, held: false,
+    },
+  });
+  const api = forming({}, [watching]);
+  const {sidebar, handles} = await mountSidebar();
+  useWorkspaces(handles, ['alpha'], ['alpha']);
+
+  const dialog = await editFormOpen(sidebar, 'schedule-filing-watch');
+  type(field(dialog, 'name'), 'Filing watch, daily');
+
+  await previewed(api, {zone: 'Europe/Stockholm', cron: '*/5 * * * *'}, true);
 });
 
 it('reads a cron that is no preset as Custom, and a one-time Schedule as the date and time of its own zone', async () => {

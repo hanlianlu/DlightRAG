@@ -509,7 +509,7 @@ export class DlRunOverview extends LightElement {
     ].filter((bucket) => bucket.count > 0);
     if (buckets.length < 2) return nothing;
     return html`
-      <p class=${styles.buckets} data-attestation-buckets>
+      <p class="dl-note ${styles.buckets}" data-attestation-buckets>
         ${buckets.map((bucket) => html`
           <span class=${styles.bucket} data-bucket=${bucket.key}>
             ${msg(bucket.copy.source, {id: bucket.copy.id})} ${bucket.count}
@@ -523,7 +523,7 @@ export class DlRunOverview extends LightElement {
   #count(label: string, count: number, name: string): TemplateResult {
     return html`
       <div class=${styles.deliveryCount} data-delivery-count=${name}>
-        <dt>${label}</dt>
+        <dt class="dl-note">${label}</dt>
         <dd>${count}</dd>
       </div>
     `;
@@ -634,7 +634,7 @@ export class DlRunOverview extends LightElement {
       <span class=${styles.metric} data-metric="tool-calls">${this.#toolCallCount(row.toolCalls)}</span>
     `);
     return html`
-      <span class=${styles.metrics} data-metrics>
+      <span class="dl-note ${styles.metrics}" data-metrics>
         ${metrics.map((metric, index) => (index === 0 ? metric : html`
           <span class=${styles.metricSeparator} aria-hidden="true">${METRICS_SEPARATOR}</span>${metric}
         `))}

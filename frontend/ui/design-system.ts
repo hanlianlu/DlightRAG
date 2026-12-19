@@ -23,6 +23,14 @@ const TOKEN_NAMES = [
   'color-accent-action',
   'color-danger',
   'color-success',
+  'color-chart-1',
+  'color-chart-2',
+  'color-chart-3',
+  'color-chart-4',
+  'color-chart-5',
+  'color-chart-6',
+  'color-chart-7',
+  'color-chart-8',
   'color-border-subtle',
   'focus-ring-color',
   'radius-control',
@@ -117,6 +125,60 @@ function fieldSpecimens(id: string) {
     </div>`;
 }
 
+/** A callout in each tone, a field row whose buttons stand on the controls' line, and a list card of form entries.
+ *  `id` keeps two specimens' ids apart. */
+function formSpecimens(id: string) {
+  return html`
+    <div class="ds-fields">
+      <p class="dl-callout" role="status" aria-label="Callout specimen">A callout says what the reader must not miss.</p>
+      <p class="dl-callout" data-tone="action" role="status" aria-label="Action callout specimen">
+        Lowering this stops every Schedule whose identity was confirmed longer ago than the new number.
+      </p>
+      <p class="dl-callout" data-tone="alert" role="alert" aria-label="Alert callout specimen">
+        max_age_days: Input should be greater than or equal to 1
+      </p>
+      <ul class="dl-list-card" role="list" aria-label="Form entry specimen">
+        <li class="dl-list-card-entry">
+          <div class="dl-field-row">
+            <label class="dl-field">
+              <span class="dl-field-label">Claim</span>
+              <input class="dl-input" type="text" value="email">
+            </label>
+            <label class="dl-field">
+              <span class="dl-field-label">Value</span>
+              <input class="dl-input" type="text" value="intern@example.com">
+            </label>
+            <div class="dl-field-row-actions">
+              <button class="dl-icon-button" type="button" aria-label="Move rule up ${id}">${icon('move-up', {size: 'sm'})}</button>
+              <button class="dl-icon-button" type="button" aria-label="Move rule down ${id}">${icon('move-down', {size: 'sm'})}</button>
+              <button class="dl-icon-button" type="button" aria-label="Remove rule ${id}">${icon('remove', {size: 'sm'})}</button>
+            </div>
+          </div>
+        </li>
+        <li class="dl-list-card-entry">
+          <p class="dl-note">The second entry: the list draws the hairline before it.</p>
+        </li>
+      </ul>
+    </div>`;
+}
+
+/** An aside with a mark leading its words, and one that names terms and the statements they name. */
+function asideSpecimens() {
+  return html`
+    <div class="ds-fields">
+      <div class="dl-aside" aria-label="Aside specimen with a mark">
+        <span class="dl-aside-icon">${icon('info', {size: 'sm'})}</span>
+        <span>Turn it on to view, forget or clear the stored memories.</span>
+      </div>
+      <dl class="dl-aside dl-aside--terms" aria-label="Aside specimen with terms">
+        <dt>May include</dt>
+        <dd>Your messages and the agent's answers, its reasoning and tool calls, and your feedback on them.</dd>
+        <dt>Never includes</dt>
+        <dd>The passwords of your agent accounts and the secrets of your connections.</dd>
+      </dl>
+    </div>`;
+}
+
 /** A tablist with its panel, and one with a disabled tab. The first follows the contract the README documents
  *  (wired below). */
 function tabsSpecimen(id: string) {
@@ -195,7 +257,11 @@ if (host) {
             <button class="dl-btn dl-btn-danger-text" type="button">Destructive</button>
             <button class="dl-btn dl-btn-primary" type="button">Primary</button>
             <button class="dl-btn dl-btn-primary" type="button" disabled>Primary disabled</button>
+            <button class="dl-btn dl-btn-primary" type="button" aria-disabled="true" aria-busy="true">Primary busy, keeps focus</button>
             <button class="dl-btn" type="button">${icon('add', {size: 'xs'})}With an icon</button>
+            <button class="dl-btn dl-btn-quiet" type="button">Quiet</button>
+            <button class="dl-btn dl-btn-quiet" type="button" aria-pressed="true">${icon('independent', {size: 'sm'})}Quiet, switched on</button>
+            <button class="dl-btn dl-btn-quiet" type="button" aria-pressed="true" disabled>Quiet, on and fixed</button>
             <label class="dl-dialog-checkbox"><input type="checkbox" checked> Checkbox</label>
             <label class="dl-dialog-checkbox"><input type="radio" checked> Radio</label>
             <button class="dl-switch" type="button" role="switch" aria-checked="false"
@@ -210,7 +276,21 @@ if (host) {
             <p class="dl-note">Marked: <mark class="dl-mark">found words</mark></p>
             <p class="dl-note">Monospace: <code>search_documents</code>, <kbd>Esc</kbd>, <samp>exit 0</samp></p>
             ${tagSpecimen()}
+            <article class="dl-quote-card ds-list-width" aria-label="Quote card specimen">
+              <header class="dl-quote-card-head">
+                <span>From the conversation</span><span class="dl-quote-card-title">Gold research</span>
+                <time datetime="2026-12-18T09:00:00Z">Dec 18, 09:00</time>
+              </header>
+              <div class="dl-quote-card-text">The case is sealed.
+See previous/case.json.</div>
+            </article>
+            <article class="dl-quote-card ds-list-width" data-tone="quiet" aria-label="Quiet quote card specimen">
+              <header class="dl-quote-card-head"><span>To the conversation</span><span class="dl-quote-card-title">Scheduled check</span></header>
+              <div class="dl-quote-card-text">Thanks, nothing further.</div>
+            </article>
             ${fieldSpecimens('narrow')}
+            ${formSpecimens('narrow')}
+            ${asideSpecimens()}
             ${tabsSpecimen('narrow')}
             ${pickerSpecimen()}
             ${pickerBoundedSpecimen()}
@@ -322,6 +402,8 @@ if (host) {
             </button>
             ${tagSpecimen()}
             ${fieldSpecimens('wide')}
+            ${formSpecimens('wide')}
+            ${asideSpecimens()}
             ${tabsSpecimen('wide')}
             ${pickerSpecimen()}
           </div>
@@ -368,7 +450,7 @@ if (tokenHost) {
         ${TOKEN_NAMES.map((name) => html`
           <div class="ds-token-row">
             <span class="ds-token-swatch" style=${`background:var(--${name})`}></span>
-            <code>--${name}: ${styles.getPropertyValue(`--${name}`).trim()}</code>
+            <code class="dl-note">--${name}: ${styles.getPropertyValue(`--${name}`).trim()}</code>
           </div>
         `)}
       </div>

@@ -1970,7 +1970,7 @@ class TestAnswerEndpoint:
         response = await client.post("/answer", json={"query": "hello"})
 
         assert response.status_code == 422
-        assert response.json()["error_kind"] == "ANSWER_INPUT_OVERFLOW"
+        assert response.json()["error_kind"] == "answer_input_overflow"
 
 
 # ---------------------------------------------------------------------------
@@ -2551,7 +2551,7 @@ class TestAnswerRunChildren:
         )
         captured = []
 
-        def children_side_effect(owner_id, run_id, *, page=None):
+        def children_side_effect(owner_id, run_id, *, page=None, reader=None):
             captured.append((owner_id, run_id, page))
             return ChildRosterPage(
                 children=({"child_session_id": "0199a0a0-0000-7000-8000-000000000088"},),

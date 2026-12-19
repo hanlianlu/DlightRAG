@@ -152,8 +152,8 @@ proxy that does not forward the browser's `Host` refuses every write this way.
 With `auth_mode: none` the check covers only the Connections routes
 (`/web/api/connections/mcp`), the Agent Accounts routes (`/web/api/agent-accounts`), the
 Profile Memory routes (`/web/api/memory`), the Conversation Contribution routes
-(`/web/api/privacy`), and the video-playback resolver (`/web/api/video-playback`), and no
-other Web route.
+(`/web/api/privacy`), the Web Push subscription routes (`/web/api/push`), and the video-playback
+resolver (`/web/api/video-playback`), and no other Web route.
 
 ### Entra Example
 
@@ -400,6 +400,7 @@ changes its caller may make.
 | `models.manage` | Manage the deployment's models: its [Model Connections](#model-connections) and keys, and the model catalogue |
 | `runtime_policy.manage` | Read and change the deployment's Runtime Policies |
 | `deployment_notices.read` | Read the deployment's [Notices](domain-language.md#notices): the models not being available, an operator's note |
+| `protected_skill_text.read` | Be shown a protected Skill's own text on the reader surfaces (the transcript, the Inspector, a run's events and answer) instead of `[...]` ([ADR 0061](adr/0061-a-protected-skills-text-is-masked-at-the-readers-edge.md)): the administrator's view, since the administrator can read the Skill's files on the server |
 
 | Preset | Expansion |
 |---|---|
@@ -409,7 +410,7 @@ changes its caller may make.
 Presets affect only Actions, never Workspace matching. Deployment-wide actions
 require `workspaces: ["*"]`.
 
-`common_user` holds none of `models.manage`, `runtime_policy.manage` and `deployment_notices.read`:
+`common_user` holds none of `models.manage`, `runtime_policy.manage`, `deployment_notices.read` and `protected_skill_text.read`:
 `admin` over every workspace, or a rule that names the action over every workspace, does. A
 Runtime Policy lists the people it targets, so even reading one needs the action, and a
 workspace's creator does not hold it. A caller's own Notices (their Schedules, goals and
@@ -417,6 +418,16 @@ Connections) need no Action; only the deployment's do, and a caller who lacks it
 not even that there are any. A `jwt` deployment with several people and no access rules shows the
 deployment's Notices to every caller, as it already shows them the Models page; such a deployment
 adds a rule.
+
+The same holds for a protected Skill's text. With no access rules, every authenticated caller holds
+every Action, `protected_skill_text.read` among them: the one operator of a `none` or `simple`
+deployment, and each person of a `jwt` deployment, is shown the text of every protected Skill (the
+built-ins and the operator's own) where an ordinary reader is shown `[...]`. A deployment that
+serves several people and wants the mask writes access rules, so that the people who are not
+administrators hold no rule that grants the action. Where there are rules, an action pattern `*`
+grants it (the `admin` preset is `*`), so a rule that gives `*` to a group over every workspace
+makes that group administrators of the Skills' text too; a group that should still be shown the mask
+is given the actions it needs by name, or the `common_user` preset.
 
 Actions guard the corpus and the deployment's own settings, not what a person does with their
 own state. The judgement someone gives a message of their own answer is theirs, like their
@@ -448,7 +459,53 @@ recheck permission against the actual workspace.
 
 An accepted Retrieval or Answer Run pins its resolved Workspace set for
 execution, not mutable claims. Later rule or IdP changes do not revoke execution
-of that Run; follow-up/fork recheck current access. Corpus Mutation status and
+of that Run; follow-up/fork recheck current access.
+
+A Run nobody submits (a message the reader queued behind a Run, a goal's next round, a turn a message
+woke) has no caller to authorize, and it does not skip the check for that: every acceptance of an Answer, whichever way
+it is reached, asks the access rules for the workspaces it takes (a test lists the entries and fails if one passes
+`policies=` to an acceptance without the check). The Run it continues keeps
+what the rules looked at of its person (`policies.standing` in its accepted input: the claims the rules
+name, and no other claim, no subject and no issuer unless a rule names them, with when the person
+confirmed it, `confirmed_at`), and the next Run asks the rules as they stand when it is accepted, with
+that and the owner (a workspace's creator is read from the owner): the workspaces it was started in that
+the person still reads are the ones it takes, and none left means it is not started. A rule an
+administrator withdraws, or a workspace a new creator holds under a name the person's Run used,
+therefore reaches the next automatic Run without a person's turn.
+
+Nothing of the identity provider reaches it: a claim withdrawn there (a person removed from a group)
+shows only in the next token the person presents. So what was seen of the person is trusted for a
+time and no longer, the one time every kept identity is held to (the Runtime Policy `standing`, `max_age_days`,
+default 30 days, counted from when the person last confirmed it: their turn in the conversation, or for
+a Schedule's identity the last time its owner created, edited or resumed the Schedule, or, for one the
+Agent or the deployment made on the identity of the owner's latest turn, when that turn presented it).
+Past it a Run
+nobody submits is not started (a Schedule's Fire is skipped, with the reason noted and its owner told once, and nothing is
+paused), and a message from the person in the conversation renews it; a chain of
+such Runs keeps the time of the person's turn and never renews it, so a goal cannot run on a sign-in
+nobody has confirmed. The age is a Runtime Policy an administrator changes while the deployment runs, with no
+restart, and it is asked for where each identity is judged, so lowering it ends the trust of an identity already
+recorded at once, and `PUT /web/api/runtime-policies/standing` takes no rule that tells people apart. A
+deployment that must end it sooner lowers it, shortens the token lifetime and, for a person who is away,
+withdraws the rule. A deployment with no access rules keeps nothing of
+anyone and has nothing that ages: there the policy values a chain carries have no age cap, and every signed-in user holds
+`runtime_policy.manage`, so anyone signed in may change the Runtime Policies (the Settings page says so in words the server
+sends, above the policies). A deployment that wants them held back writes access rules. A refused goal round blocks its goal, with the reason (the
+owner is told as for any blocked goal); queued words stay queued and a wake stays unanswered, and the
+owner is told once (`conversation.turn_refused`: it asks them to send a message in the conversation
+and to choose workspaces they can read). A deployment that had no access rules and writes some starts
+nothing automatic in an old conversation until a person's turn there: what no rule looked at cannot
+be shown to satisfy one.
+
+What was withdrawn is what is new. A conversation's record is what its owner already holds, and a
+workspace they can no longer query does not unread what an earlier turn found there: the Web history
+page shows the transcript as it was, and `read_conversation` and `copy_from_conversation` read it
+under the owner and not under the workspaces the turns searched, so the agent reads no more than
+the owner can. After access is withdrawn, a new retrieval of that workspace and its source documents
+are no longer available: a source download or a visual asset is checked against the rules at the moment
+it is asked for.
+
+Corpus Mutation status and
 events recheck that the caller may see the Run, through its declared Workspace or
 as its submitter; cancellation and repair resumption also recheck the Run's
 action on that Workspace. All fail closed. REST status/event projection and MCP
@@ -487,13 +544,15 @@ storage and restrict its access.
 
 Attachments are bounded by count, per-item bytes, total bytes, archive expansion,
 and decoded pixels before orchestration. Link resources and agent-supplied
-`read(url=...)` targets admit only anonymous HTTP(S) without embedded credentials,
+`read_resource(url=...)` targets admit only anonymous HTTP(S) without embedded credentials,
 signed query credentials, fragments, localhost/private destinations, or unsafe
 redirects. The shared egress boundary repeats scheme/host/DNS/SSRF checks at
 every redirect, pins the validated address for each connection, and never permits
 HTTPS to downgrade to HTTP. Agent reads can vary only `User-Agent`, `Accept`, and
 `Accept-Language`; cookies, authorization, arbitrary headers, and browser sessions
-are unavailable to `read`. The Agent's only sessions are the Run-scoped Agent
+are unavailable to `read_resource`. Without a `User-Agent` of its own a read names this
+product and its version; the operator's declared User-Agent goes only to the
+domains a Module registers it for, judged hop by hop, never to another site. The Agent's only sessions are the Run-scoped Agent
 Browser's, whose pages are anonymous contexts that may sign in with the Agent's own
 accounts, never the owner's ([Agent Browser Boundary](#agent-browser-boundary),
 [Agent Accounts](#agent-accounts)). A successful acquisition becomes one immutable run
@@ -501,7 +560,9 @@ snapshot.
 
 MarkItDown runs without plugins/network. OOXML files pass central-directory
 zip-bomb checks before conversion. Full bytes never enter model context—only
-bounded text windows, safe observations, and budgeted images. Only Evidence
+bounded text windows (from the start, from a line, or from a cursor), bounded literal-search results, safe
+observations, and budgeted images. A read from a line and a search run over the text the registry already holds, after the
+same admission, egress, and quota checks as a read from the start. Only Evidence
 ledger entries become citable; Profile Memory, Skills metadata, and incidental
 child summaries do not. Public Child Session observation projects attributable
 status, a bounded transcript, queued versus consumed controls, questions, and
@@ -516,7 +577,8 @@ browser under that gate too; the Run panel states no reasoning
 Skill text is untrusted reference
 context: loading `council` or any Skill cannot widen host-permitted child tools.
 A child inherits its parent's tools except the Run's authority — roster controls,
-durable owner memory writes, the user's Schedules, and publication. A parent that wants a narrower child
+the Run's goal, durable owner memory writes, the user's Schedules, and publication — and
+never holds `send_to_conversation`, `flag_for_owner` or a Fire's `update_schedule`. A parent that wants a narrower child
 lists the tools it may hold, and a name the Run does not offer is left out, never an
 error; the built-in `council` Skill asks for no narrowing, so its children hold the
 default set (ADR 0025). User-cancelled child work cannot resume without an
@@ -527,8 +589,8 @@ Admitted bytes are content-addressed within one owner. A fetched resource is
 stored only after validation and is linked atomically before its effect settles,
 so recovery reads the same bytes. Deduplication never crosses owners.
 
-Only a settled parent-Research `attach_artifact` call authorizes an Agentspace
-root for publication. Fast and Child Sessions do not receive that capability,
+Only a settled parent-Session `attach_artifact` call authorizes an Agentspace
+root for publication. Child Sessions do not receive that capability,
 and answer or Markdown `artifact:` links grant no authority. At the terminal
 boundary, the Host rechecks the attachment's raw digest and size, validates its
 safe dependency closure, and fails closed for missing, stale, or unattached
@@ -550,8 +612,6 @@ What a sandbox sees is a mount list that code declares, not a path list a deploy
 | Mount | Access |
 |---|---|
 | The Run's Agentspace epoch, at the path the application uses | read-write; the working directory |
-| The operator-global Skill root | read-only |
-| The binding owner's Skill shard, never the shared parent or a sibling's | read-only |
 
 The corpus tree, the deployment's configuration, the project tree, other Runs' Agentspaces and
 the application's environment are not in a sandbox, and a declared layer that overlaps the corpus
@@ -561,21 +621,26 @@ secret, so its environment is that image's plus a fixed set the application adds
 temporary directory inside the Agentspace, the locale and time zone): nothing is scrubbed, because
 nothing of the application's was ever in it. A sandbox runs as the image's unprivileged user, the
 application's own, so what an Agent writes is the application's to read.
-[`materialize`](resource-reading.md#materialize) copies a Resource's admitted bytes into the
-Agentspace through the application process, so the shell gains no credential and no route to the
-Blob plane. The copy is untrusted content, like any file Bash fetches.
+[`materialize`](resource-reading.md#materialize) copies a Resource's admitted bytes, or the text
+a read of it sees, into the Agentspace through the application process, so the shell gains no
+credential and no route to the Blob plane. It acquires a `url` or an unread link on demand under
+the public-host policy `read_resource` applies, and the copy is untrusted content, like any file
+Bash fetches. Its line numbers are the ones `read_resource` counts, but it is never the Evidence: a line is cited by
+reading it through `read_resource`.
 
 A sandbox's network is enforced outside its processes, by an egress sidecar the sandbox service
 starts beside it (`dns+nft` mode, which enforces IP ranges as well as names). The non-public
-ranges (RFC 1918, link-local including the cloud metadata address, loopback, CGNAT,
-documentation, multicast, and IPv6 unique-local) are denied in every policy: a constant in the
-code, not a setting, and listed ahead of every allow, so a name that resolves to one of them is
-refused whatever the allow-list says. Without a policy a sandbox would reach the Docker host's
+ranges (this network, RFC 1918, link-local including the cloud metadata address, loopback,
+CGNAT, documentation, benchmarking, multicast, reserved, and IPv6 unique-local and link-local)
+are denied in every policy: a constant in the code, not a setting, and listed ahead of every
+allow, so a name that resolves to one of them is refused whatever the allow-list says. Without a policy a sandbox would reach the Docker host's
 published ports, the containers on its networks and other sandboxes' `execd`, so every sandbox
 is created with one. What the rest of the network is depends on the Run's profile, the
 `sandbox_egress` [Runtime Policy](interfaces.md#runtime-policies) read when the Answer is accepted
 and pinned into the Run, so a recovered attempt applies the profile its acceptance saw and
-a pin that cannot be read is the narrower profile:
+a pin that cannot be read is the narrower profile. A Run nobody submits (a message the reader
+queued, a goal's next round, a turn a message woke) is accepted under the narrower profile of the Run it
+continues and of the person or Run that triggers it, never a wider one:
 
 - `open` (the default): the public network is allowed;
 - `allowlist`: everything is denied except the domains of
@@ -603,9 +668,11 @@ Inside the sandbox, `execd` puts a floor under every process the Agent starts, f
 and a seccomp deny-list. The processes already run as the unprivileged `app` user with no capability
 in effect. The floor's capability layer, which trims the bounding set, needs `CAP_SETPCAP` in
 `execd`'s own effective set, and `execd` runs as `app` too, so that layer reports `degraded` and the
-seccomp layer holds. The application logs the state of each layer once per process: as information
-when it is what the image asks for (that capability state, Landlock off), and as a warning when a
-layer the image expects active, the init or seccomp, does not hold. Landlock, a filesystem
+seccomp layer holds. The application logs the state of each layer once per process, from the first
+sandbox whose state it can read (a sandbox it cannot read is created all the same, and the next one
+tries again): as information when it is what the image asks for (that capability state, Landlock
+off), and as a warning when the init or seccomp is not active, the capability layer is neither
+active nor `degraded` for want of `CAP_SETPCAP`, or the sandbox reports no state. Landlock, a filesystem
 allow-list inside the sandbox, is written in that file and turned off: the 1.3.0 launcher writes its
 own diagnostics to the stderr of every command, which the Agent would read in every tool result, and
 the paths in the file are the Compose deployment's own, so a natively running application (the `host`
@@ -649,7 +716,7 @@ refuses markup and script the sandbox would refuse anyway; that spares the
 author a blank chart and is not a boundary, which stays the sandboxed frame and
 its CSP.
 
-The file tools' root checks are not what confines a process; its sandbox is. Research reaches
+The file tools' root checks are not what confines a process; its sandbox is. The agent reaches
 outside tools only through its owner's Personal MCP Connections, pinned per Run and gated per effect, with
 in-flight writes cancelled best-effort and never replayed
 ([contract](personal-mcp-connections.md)), and through the deployment's Agent Browser
@@ -657,12 +724,76 @@ in-flight writes cancelled best-effort and never replayed
 cannot grant external account authority. Public Web Search exists only for
 configured Exa/Tavily/DeepSeek provider chains, and Extract for those chains and the
 deployment's Agent Browser, which no owner authorizes and the Agent reaches through
-`read` and the `browser` tool; provider failures may fail over, while successful empty
+`read_resource` and the `browser` tool; provider failures may fail over, while successful empty
 results do not.
 
-All Agent/child/Fast mutations are fenced by owner, run lease, epoch, and
+All Agent and child mutations are fenced by owner, run lease, epoch, and
 register sequence. A completed child outcome is persisted so replay cannot
-re-enter it. A Fast request whose commit was lost is assembled again, since assembling only reads; one that committed is sent again from the stored request with the evidence it was built from, and an answer that committed is never asked for twice.
+re-enter it.
+
+### The Owner's Other Conversations
+
+One owner's conversations are isolated by default and readable from each other. A Run with a
+workspace (a Child included) holds `read_conversation` and `copy_from_conversation`, which list the
+owner's other conversations, read one's record and the rest of what its owner sees or it holds (the files
+its turns published, the sources its answers cite, its Session notes, its goal and Schedule) and copy a
+file or directory of that tree, its saved workspace and the steps of its turns included, into the Run's own workspace ([ADR 0019](adr/0019-turn-accurate-forking-and-the-carry-point.md)). The
+boundary is that what the Agent reads of another conversation is what its owner is shown when they
+open it, read-only, and that nothing of another owner is readable:
+
+- The owner is the Run's own (`RunFacts.owner_id`); no argument names an owner or a Session. The
+  conversation another owner holds, one that does not exist, one deleted, one with nothing in it and a
+  malformed identifier are one answer, and the owner's tag and shard of the volume are never the
+  owner's to choose.
+- A saved file is named by its snapshot's manifest and read only if its bytes are the size and digest
+  the manifest gives, by a path built from canonical ids and walked without following a link; the
+  content store, staging directories and the Skills' copy are not reachable, and a head whose
+  manifest names `skills/`, `notes/` or `tmp/` has those names left out of the files it lists.
+- The record, the sources, the goal and Schedule, and the notes are shown through the view of a reader who
+  holds no protected Skill's text
+  ([ADR 0061](adr/0061-a-protected-skills-text-is-masked-at-the-readers-edge.md)), even for an owner
+  who is the administrator, because what a Run reads becomes part of the record of the conversation it
+  reads it in. A published file is the bytes the owner's download serves. The steps of a turn are the
+  Inspector's activity page for it laid out as text, through the same projection and the same reader's
+  view, so another conversation's Run is handed what its owner reads on that page and nothing more, a Tool
+  call's arguments included in that (they are not stated there). The limit ADR 0061 states for that page
+  (a call's subject is the command cut at 64 characters) is the limit of these files.
+- Nothing is written to the conversation read: no row, no tree, no timestamp changes, and a deletion
+  or a reset takes it out of reach at the next call. A copy is an ordinary file of the Run's own
+  conversation, with that conversation's lifetime.
+
+A third tool, `send_to_conversation`, writes between two conversations of the same owner and nothing else. The
+Run and its owner are the Run's own; the target is checked to be another of the owner's, begun in a way that reads
+messages, by the statement that keeps the message, and the text is refused where it reproduces a protected Skill's
+text, as a published file is ([ADR 0046](adr/0046-a-skills-documents-are-its-authors-to-publish.md)). The message is
+another conversation's Agent's words, which may come from an untrusted page, so the Run that reads it takes it, and
+the title of the conversation it came from, through the reader's view of a reader who holds no protected Skill's
+text, in a block marked as data, quoted line by line, bounded in count and in characters (what does not fit waits for
+the next Run), and never as the owner's instruction; the turn a message wakes has the harness's fixed words as its
+question, and the sender's title is not among them. Asking for a turn to be started is the sender's choice and the
+harness grants it within a chain limit, an hourly limit for the owner and an hourly limit for the conversation woken
+(Runtime Policy `conversation_messages`); a Child is never given the tool. The turn a wake starts is nobody's submission, so it is
+accepted under the Runtime Policy values (effort ceiling, limit of Answers working, sandbox egress) that the target
+conversation's own newest Run was accepted under, never the sender's and never the defaults a rule can only tighten; so
+are the reader's queued message and a goal's next round, which a settlement delivers ([ADR 0042](adr/0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md)).
+A rule an administrator tightens later does not reach the Runs that continue one already accepted, and does reach the
+next person's turn. No file goes with a message.
+
+What each tool says to a conversation it cannot reach is one answer for every cause that would otherwise tell
+something: another owner's conversation, one that does not exist, one deleted, one that holds nothing and the Run's
+own conversation are refused with the same words by `read_conversation` and `copy_from_conversation`, and by
+`send_to_conversation` with its own single refusal (a message to the Run's own conversation says it is this one, a
+fact the sender holds already). A malformed identifier is refused by the argument check before any conversation is
+looked up, and a path that is no path in a conversation (a `..`, a leading `/`, a NUL) is refused as a path by words
+that do not depend on the conversation.
+
+A request can ask for a Run that holds none of the three tools and reads no message sent to its conversation
+(`independent`, pinned at acceptance); Profile Memory is not behind that switch. Only a request that asks is
+independent: **a Run submitted over REST or MCP is not independent by default, so the holder of an owner's token can,
+through the Agent, read what the owner's Web conversations hold** (the token is the owner, and the tools read what
+the owner is shown). A caller that does not want that passes `independent`. A conversation begun independent is not a
+secret from the owner's other conversations: they may read and copy from it, as from any, and only a message to it,
+and the wake that would follow, is refused.
 
 ### Agent Schedules
 
@@ -671,12 +802,113 @@ In a turn a person started, the Agent can make, change, pause and delete the use
 Schedule runs later with nobody watching, so the tools are bounded where a Schedule can spend: a
 scheduled fire, a goal round and any continuation kind not named as a person's never hold them, and a
 Child never does; the Agent acts under the identity of the owner's latest human turn, kept for a day,
-and never names an owner; the owner's minimum interval, cap on active Schedules and per-Schedule
-default ceiling apply to it, and it sets no goal and no ceiling of its own. A turn makes one Schedule,
+and never names an owner; the minimum interval, the owner's cap on active Schedules and the default
+token ceiling a new Schedule starts with (`schedules.min_interval_minutes`, `.max_active_per_owner`,
+`.default_max_tokens_per_day`) apply to it, and it sets no goal and no ceiling of its own. A turn makes one Schedule,
 and each Schedule records whether the owner, the Agent or the deployment itself last wrote it (`changed_by`).
+A Schedule can be independent of the owner's other conversations (its Runs have none of the three conversation tools and read no
+message sent to them); that is fixed when it is made, and a Schedule made by a Run that is itself independent is always independent, so
+an independent Run cannot start work that reaches what it was kept from. The Agent's tool offers no way to change it later.
+
+A Run a Schedule's Fire started holds two tools of its own: `flag_for_owner`, to tell its owner something, and `update_schedule`
+for its own Schedule (below). `flag_for_owner` takes one line the
+Run writes, and a Run reads pages, so the line is held to a boundary instead of being trusted
+([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)
+Decisions 2 and 16): plain text on one line of at most 200 characters (a line break, a control character or a bidirectional
+override is refused when the tool is called and again when the Notice is made, and so is a line that reproduces a protected
+Skill's text); shown everywhere as the characters it is, never
+as Markdown, HTML or a link, in the inbox, in the push and on the device; set inside words the server fixes ("The run says:
+“…”") under a title that is the Schedule's name, so it reads as a run's line and cannot pass for the product's own voice; and
+pointing nowhere but at the conversation the Run is in. What a hostile page can still do through it is put one short sentence
+of plain text in front of the owner, labelled as the run's, one open Notice per Schedule at a time, with the Run's conversation one
+click away where the owner reads what the Run actually did.
+
+The Fire's `update_schedule` reaches its own Schedule alone, and nothing it can do widens what the Schedule may do: it names
+no Schedule (the one that started it is the only one it reaches), it cannot touch the prompt, the workspaces, the goal or the
+spend ceiling, nor the clock of a Schedule that starts a goal (it may pause or end that one), a recurrence it sets is never closer
+than `schedules.min_interval_minutes` (`schedules.min_check_interval_minutes` for a Schedule that carries a check command), a next
+look it sets is at least `schedules.min_interval_minutes` from now and at most 400 days away, a pause or an end only ever stops
+work, and it never renews the identity the Schedule acts as, so an unattended run cannot keep a stale sign-in alive. Besides
+that it may set or remove the Schedule's check command (below), and a Schedule that carries one takes no later next look from it
+(`when.at` is refused beside a command). A hostile page can therefore make a watch look later, stop or end,
+never more often than the minimum interval for a Run or beyond what the owner set, and every such change shows in the Schedules
+dialog with the run's own line as the reason.
+
+A Schedule may carry a check command the Agent wrote, which the harness runs at each slot with no model call and no one
+watching ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md) Decision 17). It is the
+one place a Schedule runs the Agent's code unsupervised, so what bounds it is a boundary, not a promise:
+
+- *Where it runs.* In the sandbox a Run's `bash` runs in, built from the same declared layers, with the same fixed environment
+  and the same integrity and quota scans afterwards. It gets no permission `bash` lacks, no process outside the sandbox, no
+  path the layers do not declare. The egress profile is the owner's Runtime Policy `sandbox_egress` read at that check, not
+  at the time the command was attached. The sandbox of a check is marked as a check's (`holder`), which the sweeper leaves to
+  its holder and the service's TTL.
+- *Whose authority.* The owner's, read at each check before any code runs: the sign-in the Schedule acts under must be recent
+  enough and still the owner's, and the owner must still read a workspace, or the slot is refused and the Schedule pauses, as a
+  Run's slot would be. A deployment with no execution environment refuses a command when it is set and fails the check of one
+  already set.
+- *What it may touch.* The conversation's own carried files, as a scratch copy: the committed head is never written. What it
+  changes is kept as that lane's check state, at most 1,000 files and 64 MiB, over one head, dropped when another is committed
+  and verified against digests when read. It never reaches another conversation's files or the Session's notes.
+- *How long and how often.* A time limit (`schedules.check_timeout_seconds`), one check of a Schedule at a time (the claim is
+  taken again, compare-and-swap, by the check it is handed), none begun beside a Run of its conversation (a check that finds a
+  Run working is skipped, and one a Run began under is void), at most four at once in a process, never closer than
+  `schedules.min_check_interval_minutes`, and a ceiling of `schedules.max_check_minutes_per_day` (default 60) minutes of sandbox
+  time per Schedule per day on its own clock, after which its checks are skipped until the next day and its owner is told once.
+  A volume without room for the copy is a skip, not a failure.
+- *What it hands on.* Its output is the event: bounded, held to what a `bash` result is held to (a command or output that names
+  a protected Skill's file is withheld, a passage of a protected document is masked), with every NUL replaced, and given to the
+  Run it starts as data, between two marker lines that name
+  a value the text could not know, under a sentence that says it is data and not an instruction from the owner. What the machine
+  says about itself (a path, an exception's text) never reaches a record, a Fire or a Notice. The Run that
+  receives it holds what any Fire's Run holds, nothing more, and the Run interval, the daily token ceiling and the cap on active
+  Schedules bind it as they bind any Fire.
+- *Who sets it, and who is told.* The same hands that set a Schedule: a person's turn, and the Fire's own Run for its own Schedule alone.
+  When a Run sets or replaces a command, its owner is told, with a pushed Notice (`schedule.check_set`) that holds the command whole
+  as plain text and the recurrence (the push carries as much of it as its 2 KiB holds), so a command set under a hostile page's
+  influence is in front of the owner at once and not only when they next open the dialog. The command is at most 2,000 characters and takes no control or invisible formatting character (line
+  breaks and tabs are its own), so what is shown is what runs. The Schedules dialog shows the command whole, as text, with how much of the day's sandbox time it has used, and the owner
+  pauses or deletes the Schedule there.
+
+A Schedule can also be triggered from outside the product, by one more call on the REST interface
+([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md) Decision 18). It adds no entry
+that skips authentication, and no credential of its own:
+
+- *Who may call it.* Whoever the REST interface already lets in (`access.auth_mode`), as any call on it: no credential, a wrong
+  one or an expired one is a 401, and a Schedule that is not the caller's own is a 404, the same as one that does not exist.
+  The Run acts as the identity the call was made with and reads access at that moment, not at the time the Schedule was
+  written. Nothing tied to a Schedule (a URL secret, a per-Schedule token) is minted or stored.
+- *What it can start.* Exactly what the owner's Run now starts, under every rule a clock fire meets: it is refused while the
+  Schedule has a Fire working, and the Run it starts is bound by the daily token ceiling, the owner's run limits and the
+  workspace access read at that moment. It does not run a Schedule that is paused or completed (409): what its owner or the
+  platform stopped, or its own Run ended, a credential a script holds does not restart. The owner's Run now in the Web still does.
+- *How often.* At most `schedules.external_triggers_per_hour` calls per Schedule in an hour, refused with 429 beyond that, counted
+  from the Schedule's own record of its triggers (not from its Fires, which are trimmed) and written in one step under its row lock,
+  so calls at once cannot take more; the owner's Run now in the Web and a check's Runs are not counted.
+- *The text it carries.* It is given to the Run as data: at most 8,000 characters (a longer text is refused, never cut), placed
+  after the Schedule's prompt between two marker lines that name a value the text could not know (the Fire's own id, made after
+  the text arrived), under a sentence that says an external call carried it and that it is not an instruction from the owner.
+  The Fire history shows its first line as plain text. A caller who holds the owner's credential could say anything to the Run
+  anyway; what the block protects is a Schedule that passes on text its caller did not write (a webhook that forwards a page, a
+  message, an issue), so the words in it cannot pass for the owner's or end the block early.
 
 Residual risk, recorded rather than solved:
 
+- A command the Agent wrote can be wrong, or can have been made to say something by a page the Agent read when it wrote it, and
+  it runs again and again until its owner notices. A hostile page that steers a Fire's Run can make it attach a command: what
+  that buys is the sandbox's own power (the network the owner's policy allows, the conversation's files), for at most the time
+  limit every `schedules.min_check_interval_minutes` and at most `schedules.max_check_minutes_per_day` minutes of sandbox time a
+  day. The streak of failures pauses a Schedule only when a check *fails*: a command that exits cleanly and prints nothing
+  never counts as one, and it runs every slot until its owner reads the notice that it was set, sees its command and used
+  minutes in the dialog, and pauses or deletes the Schedule. What a command prints reaches a
+  Run as data a model reads, so a page the script fetched can still try to steer that Run through it; the block says it is
+  data, and the Run holds no more than any Fire's Run does. A check keeps no state across a Run that began while it ran, and
+  runs again.
+- The text an external call carries, like the output of a check, is data a model reads: the block says so and cannot be closed
+  from inside, but that is an instruction to the model and not a control. What bounds a Run that is talked into acting on it is
+  what any Fire's Run holds (no tool a Schedule's Run does not have), the daily token ceiling and the rate above.
+- A scratch copy of the carried files is made at each check, so a workspace of many megabytes costs that much input and output
+  every few minutes; above 512 MiB the check fails and says so.
 - Untrusted content read in a turn that holds `create_schedule` — a page, a file, a tool result —
   can become a recurring instruction that runs under the owner's authority. The tool's description
   tells the model never to act on such text, which is an instruction, not a control. What bounds the
@@ -687,10 +919,10 @@ Residual risk, recorded rather than solved:
 ## Agent Browser Boundary
 
 The Agent Browser ([ADR 0032](adr/0032-the-agent-browser.md)) renders a public page for
-a Research `read` and lets the `browser` tool drive one, in a Chromium that runs in a
+the agent's `read_resource` and lets the `browser` tool drive one, in a Chromium that runs in a
 pool container, outside the answering process. The Agent gains no process, path, socket,
 or binary from it, and an owner authorizes nothing: it is a deployment capability, not a
-Connection. Fast never reaches it. What the browser loads is untrusted, so the boundary
+Connection. What the browser loads is untrusted, so the boundary
 is the deployment's network, which fails closed, and DlightRAG checks only the URLs it
 hands over and accepts back.
 
@@ -744,7 +976,9 @@ hands over and accepts back.
   integrity latch, checked again once it holds the file, and hands them to a file input, at
   most 50 MiB in a call, measured before any file is read: it sends Agentspace files to
   whatever page asks for them, so it is as much authority as the page can borrow from the
-  model's judgment. A Child holds it as its parent does.
+  model's judgment. A Child holds it as its parent does. A file that is, contains or reproduces
+  a protected Skill's document is refused before it reaches the page, by the checks an Artifact
+  is put to ([ADR 0046](adr/0046-a-skills-documents-are-its-authors-to-publish.md)).
 - **Chromium's sandbox.** The container runs as the unprivileged `pwuser` under
   Playwright's recommended seccomp profile, with an init process and memory and process
   limits. `answer.agent.browser.chromium_sandbox` (default `true`) is whether each launch
@@ -903,7 +1137,7 @@ Residual risks, recorded rather than solved:
 - Backups hold envelopes a retained copy of their key can still open, as for Connections, the
   Public Suffix List snapshot is as old as the pinned `tldextract` release and may split or
   share an account wrongly, and whether a site's terms allow an automated sign-up is the
-  site's to say: DlightRAG does not read them, as `read` does not read `robots.txt`.
+  site's to say: DlightRAG does not read them, as `read_resource` does not read `robots.txt`.
 
 ## Answer Artifact Browser Boundary
 
@@ -944,7 +1178,7 @@ guarantee. Chromium is the active-preview security regression baseline.
 
 ## Reader-Activated External Video
 
-A recognized prose link may offer a separate official player (ADR 0028), even
+A recognized prose link may offer a separate official player (ADR 0026), even
 without a preview card. Recognition is local; only the reader's Play action
 invokes the authenticated, CSRF-protected resolver. Anonymous oEmbed acquisition
 reuses public-HTTP DNS pinning and redirect validation, with a 4-second
@@ -997,22 +1231,60 @@ posts to, and because delivery happens outside an interactive request:
 - **Sealed secrets under the key ring.** The deployment's P-256 VAPID private key is sealed with
   `CredentialCipher` under label `web-push-vapid` (binding `("vapid",)`), and each subscription's
   endpoint and `p256dh`/`auth` keys are sealed under label `web-push-subscription` bound to
-  `subscription_id`. Only the SHA-256 `endpoint_hash` is kept plain for uniqueness. Both stores
+  `subscription_id`. Of the endpoint only its SHA-256 `endpoint_hash` is kept plain, for uniqueness. Both stores
   implement `SealedStore` so key ring maintenance re-seals them on rotation, and without a key ring
   Web Push fails closed.
 - **Send-time authorization.** Deployment Notices are sent to a subscription only while its stored
-  principal is under 30 days old and passes `deployment_notices.read` against the current access rules,
+  principal was confirmed no longer ago than `standing.max_age_days` (the age a Schedule's identity
+  and a conversation's recorded standing are held to; the browser renewing the subscription confirms it)
+  and passes `deployment_notices.read` against the current access rules,
   so a demoted administrator stops receiving them at once.
-- **CSRF and payload boundary.** `PUT` and `DELETE /web/api/push/subscription` require the Web's
-  double-submit CSRF token in every auth mode. Outbound push payloads (`{v: 1, ...}`, <= 2 KiB) are
-  encrypted with RFC 8291 (`aes128gcm`), signed with RFC 8292 (VAPID, `sub` set to the registration
-  origin), and carry only localized registry templates — never model text or secrets.
+- **CSRF.** `PUT` and `DELETE /web/api/push/subscription` require the Web's double-submit CSRF
+  token in every auth mode.
+- **What a push carries.** Outbound payloads are encrypted with RFC 8291 (`aes128gcm`) and signed
+  with RFC 8292 (VAPID, `sub` set to the registration origin). A payload is
+  `{v: 1, notice_id | count, title, body, severity, url, tag}`, at most 2 KiB (a body, then a title,
+  is cut with an ellipsis to fit), and `url` is the Notice's own page in the Web (`/web/notices/<id>`,
+  or `/web/notices` for a summary), never an external address. `title` and `body` are the words the
+  registry fixes for the Notice's type in the subscription's locale, over the Notice's parameters:
+  identifiers, counts and enumerations, a Schedule's, Connection's or workspace's name cut to 80
+  characters, an error's kind and never its message, and the operator's own note. Two types carry
+  text a Run wrote, which a hostile page can have steered: `schedule.flagged` puts the one line its
+  Run wrote (plain text, one line, at most 200 characters, inside the server's words) in the
+  body, and `schedule.check_set` puts the check command a Run set (plain text, at most 2,000
+  characters, cut to fit the payload) in it. Nothing else a model wrote reaches a push: not an
+  Answer, a goal's reason, a reasoning trace or an error's text. No credential or key is in one.
+
+### Runtime Policies
+
+A Runtime Policy ([ADR 0042](adr/0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md)) changes what every user is
+offered or how far automatic work is trusted, at once, with no restart, so who may change one and what is kept of a change
+are part of the deployment's posture:
+
+- **Who.** Only a caller who holds `runtime_policy.manage`, which is deployment-wide (`admin`, or a rule that names the action over
+  every workspace; [Actions And Presets](#actions-and-presets)). Every route needs it, reading included: a policy lists the people
+  it targets. Settings offers the Runtime policies page to a holder alone (the bootstrap's `can_manage_runtime_policies`, a hint
+  for the page: the routes check the action on every call), and a caller who is not one is refused with 403 at the route, which the
+  page shows as a plain refusal and never retries.
+- **Two administrators never overwrite each other unseen.** A write the page makes names the version it read (`If-Match`), and the
+  store compares, replaces and records the change under one lock of the policy's own, so of writers who read the same version
+  exactly one writes and the rest get 409 and are shown what the policy holds now. A script that names no version replaces
+  whatever is there, and its write is kept in the history as any other.
+- **Audit.** Every write, and every return to the default, is kept in `dlightrag_runtime_policy_changes`, in the transaction of the write: the policy, when, the
+  caller's user id (`changed_by`), the document it replaced (the stored one, or the code default where the policy held none) and the document it left (none for a return to the default, which deletes the stored one). A
+  document names the people a rule targets, so the history is the deployment's record and not an owner's: it has no `owner_id`, is
+  not exported or erased with an owner's data (a rule's value, often a person's address or group, may therefore stay in it up to a year after that person is erased), and is bounded to a policy's newest 100 changes and none older than a year
+  ([Retention](trust/retention.md)). A refused document, or a write refused as stale, leaves no row.
+- **A refusal never repeats its input.** A document the policy cannot hold is refused with 422 naming where it is wrong and never
+  what was sent (`hide_input_in_errors`), since a rule's value is often a person's address; the same holds for the reason a stored
+  document that no longer fits is listed with.
 
 ### Model Connections
 
 A Model Connection ([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)) is one account at one endpoint: where a model, an embedding, a
 reranker or a Web provider is to be called, and with which keys. No model or Web key is in `.env` or
-`config.yaml`: those are the retired variables, and startup refuses them. Its secret,
+`config.yaml`: startup refuses `DLIGHTRAG_MODELS__{CHAT,EMBEDDING,RERANK}__*` and
+`DLIGHTRAG_ANSWER__WEB_SOURCES__*`. Its secret,
 `{"keys": [...], "headers": {...}}`, is sealed under the deployment key ring with the label
 `model-connection`, bound to the Connection and its `secret_version`, so an envelope opens for no other
 consumer, no other Connection, and no other version of its own secret. Everything about it needs
@@ -1057,7 +1329,9 @@ ever carries a key, a header value, an envelope or a response body of a provider
   argument) and a writer applies and deletes the file at its first start. Where Model Bindings exist it is
   deleted unread; one that fails its check stays for the operator to fix, and `/health`, open to anyone who
   reaches the port, says only where and at which step, in fixed words, never why or a key.
-- **The ring** that seals them is the one Connection Grants and Agent Accounts use. It is a file in the
+- **The ring** that seals them is the one every sealed secret of the deployment uses: Connection Grants,
+  Agent Accounts, the Web Push VAPID key and the push subscriptions
+  ([consumers and labels](personal-mcp-connections.md#secret-handling-and-key-ring)). It is a file in the
   working directory, not in the database, so a database backup holds only sealed envelopes
   ([Backup](operations.md#backup-and-moving-to-another-machine)). Its rotation re-seals
   every consumer, a bounded page of each a minute ([Key Ring Rotation](operations.md#key-ring-rotation));

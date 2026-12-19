@@ -24,11 +24,11 @@ needs a filesystem every process shares, a document parser, and a model provider
   (`SKILL.md`) the agent loads on demand. Charts, council, interactive HTML reports,
   Office documents and a Skill that writes Skills are built in; an operator adds
   Skills for everyone and an owner adds personal ones.
-- **Subagents.** A Research Run delegates to child agents and they report back to it.
+- **Subagents.** A Run delegates to child agents and they report back to it.
 - **MCP, both ways.** An MCP server with 18 tools, over stdio and streamable HTTP,
   lets other agents use the knowledge base and Runs. Personal Connections go the other
   way: each owner connects remote MCP servers, with a bearer token, a header or OAuth,
-  and their tools join every Research Run that owner starts
+  and their tools join every Run that owner starts
   ([Personal MCP Connections](docs/personal-mcp-connections.md)).
 - **An agent browser.** Pages are rendered, and driven, in Playwright containers
   behind an egress proxy, never in the application's own process
@@ -45,7 +45,7 @@ needs a filesystem every process shares, a document parser, and a model provider
   same Application services and authorization rules.
 
 **Runtime:** Python 3.14 (the checkout accepts any 3.14 — `.python-version` names the minor, so a
-machine is not blocked on a patch it cannot install; CI and the image run 3.14.10, the newest patch,
+machine is not blocked on a patch it cannot install; CI and the image run 3.14.11, the newest patch,
 and the MinerU sidecar venv uses 3.13, which
 MinerU supports) · PostgreSQL 19 ecosystem · Apache-2.0
 
@@ -62,8 +62,8 @@ parser, and the outside services a deployment reaches](docs/diagrams/system.svg)
 
 LightRAG supplies graph and vector retrieval; DlightRAG owns product policy,
 multimodal alignment, durable ingestion and answers, security, storage adapters,
-and public interfaces. Fast and Research answers share one durable conversation
-tree, and Research adds a per-run Agentspace, tools, memory, and child agents.
+and public interfaces. An answer is one agent's durable work over a conversation
+tree, with a per-run Agentspace, tools, memory, and child agents.
 Module and storage ownership is in [Architecture](docs/architecture.md).
 
 ### Deployment paths
@@ -226,9 +226,9 @@ curl -s localhost:8102/health   # service_role: reader
 
 ### Web
 
-The Web UI supports workspace and file management, durable Fast and Research
+The Web UI supports workspace and file management, durable
 conversations, answer attachments, citations, source highlights, child-agent
-status, and typed Answer Artifacts. Research publishes only Agentspace roots it
+status, and typed Answer Artifacts. The agent publishes only Agentspace roots it
 explicitly attaches; prose links alone never publish files. English, Chinese,
 and automatic browser language modes are available under Settings.
 
@@ -266,7 +266,7 @@ For a local stdio client:
 
 The Compose stack also exposes streamable HTTP on port 8101. MCP lets external
 agents manage source-backed knowledge, delegate durable Retrieval and Answer
-Runs, steer or continue research, and read its Artifacts. Its 18 tools cover
+Runs, steer or continue a Run, and read its Artifacts. Its 18 tools cover
 these tasks; personal Memory management, service administration, and direct
 child-agent supervision are available through Web and REST. All interfaces reuse
 the same Application services and authorization rules — see
@@ -319,7 +319,7 @@ make ci-e2e      # plus E2E smoke
 | [Interfaces](docs/interfaces.md) | Python, REST, MCP, and Web contracts |
 | [Retrieval and Answer](docs/retrieval-answer.md) | Retrieval, fusion, rerank, packing, citations, highlights |
 | [Run Runtime](docs/run-runtime.md) | Run lifecycle, lanes, admission limits, repair, retention, scaling |
-| [Personal MCP Connections](docs/personal-mcp-connections.md) | Owner-managed MCP Connections, authorization, and their binding into Research Runs |
+| [Personal MCP Connections](docs/personal-mcp-connections.md) | Owner-managed MCP Connections, authorization, and their binding into Answer Runs |
 | [Answer Resource Reading](docs/resource-reading.md) | `read`/`view` contracts for Answer attachments and Resources, conversion routes |
 | [Security](docs/security.md) | Authentication, authorization, ingress and content boundaries |
 | [Trust](docs/trust/data-map.md) | Data map, retention, subprocessors, and the [vulnerability disclosure](docs/trust/vulnerability-disclosure.md) at `/.well-known/security.txt` |

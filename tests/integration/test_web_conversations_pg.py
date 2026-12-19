@@ -12,6 +12,7 @@ PostgreSQL environment; skipped if unavailable.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import uuid
 from collections.abc import AsyncIterator
@@ -27,10 +28,12 @@ from dlightrag.adapters.postgres.web.web_conversations import (
 )
 from dlightrag.agent_modules.goals.goal import Goal, GoalPhase
 from dlightrag.agent_modules.goals.goal_service import GoalService
+from dlightrag.application.answer.accepted_policies import AcceptedPolicies
 from dlightrag.application.answer.records.envelope import accepted_input_envelope
 from dlightrag.application.web_conversations.models import (
     AgentspaceSnapshotChanges,
     CommandTone,
+    ConversationDeletion,
     ConversationHistoryCursor,
     ConversationHistoryPage,
     ConversationHistoryPageRequest,
@@ -40,6 +43,7 @@ from dlightrag.application.web_conversations.models import (
     queued_delivery_digest,
 )
 from dlightrag.engine.runtime.records import (
+    DeletedSession,
     PreparedRunEnvelope,
     RunAccessScope,
     SessionWorkBusyError,
@@ -50,6 +54,7 @@ from tests.support.pg import (
     drop_database,
     skip_without_postgres,
 )
+from tests.support.schedules import manual_fire
 
 pytestmark = [
     pytest.mark.integration,
@@ -57,6 +62,8 @@ pytestmark = [
 ]
 
 _OWNER = "principal-alpha"
+#: What a person nothing tightens is under, kept with the words they queue.
+_WIDE = AcceptedPolicies(effort_ceiling="max", active_run_limit=None, sandbox_egress="open")
 _OTHER_OWNER = "principal-beta"
 _MAX_COMMANDS = 100
 
@@ -378,7 +385,7 @@ async def test_deleting_a_conversation_cascades_its_commands(
     await _append(store, conversation_id)
     assert await _count(pool, "web_conversation_commands") == 1
 
-    assert await store.delete_conversation(_OWNER, conversation_id) is True
+    assert (await store.delete_conversation(_OWNER, conversation_id)).conversations == 1
 
     assert await _count(pool, "web_conversation_commands") == 0
     assert await _count(pool, "web_conversation_turns") == 0
@@ -393,8 +400,12 @@ async def test_queued_messages_round_trip_in_position_order(
     store: PGWebConversationStore,
 ) -> None:
     conversation_id = await _conversation(store)
-    first = await store.append_queued_message(_OWNER, conversation_id, content="first")
-    second = await store.append_queued_message(_OWNER, conversation_id, content="second")
+    first = await store.append_queued_message(
+        _OWNER, conversation_id, content="first", policies=_WIDE
+    )
+    second = await store.append_queued_message(
+        _OWNER, conversation_id, content="second", policies=_WIDE
+    )
     assert first is not None and second is not None
     assert (first.position, second.position) == (1, 2)
 
@@ -410,11 +421,16 @@ async def test_queued_messages_are_owner_scoped(
     store: PGWebConversationStore,
 ) -> None:
     conversation_id = await _conversation(store)
-    assert await store.append_queued_message(_OWNER, conversation_id, content="mine")
+    assert await store.append_queued_message(
+        _OWNER, conversation_id, content="mine", policies=_WIDE
+    )
 
     assert await store.queue_messages(_OTHER_OWNER, conversation_id) is None
     assert (
-        await store.append_queued_message(_OTHER_OWNER, conversation_id, content="theirs") is None
+        await store.append_queued_message(
+            _OTHER_OWNER, conversation_id, content="theirs", policies=_WIDE
+        )
+        is None
     )
 
 
@@ -422,9 +438,9 @@ async def test_queued_message_edit_remove_and_reorder(
     store: PGWebConversationStore,
 ) -> None:
     conversation_id = await _conversation(store)
-    first = await store.append_queued_message(_OWNER, conversation_id, content="a")
-    second = await store.append_queued_message(_OWNER, conversation_id, content="b")
-    third = await store.append_queued_message(_OWNER, conversation_id, content="c")
+    first = await store.append_queued_message(_OWNER, conversation_id, content="a", policies=_WIDE)
+    second = await store.append_queued_message(_OWNER, conversation_id, content="b", policies=_WIDE)
+    third = await store.append_queued_message(_OWNER, conversation_id, content="c", policies=_WIDE)
     assert first is not None and second is not None and third is not None
 
     edited = await store.edit_queued_message(
@@ -455,8 +471,8 @@ async def test_a_stale_reorder_set_is_a_conflict(
     store: PGWebConversationStore,
 ) -> None:
     conversation_id = await _conversation(store)
-    first = await store.append_queued_message(_OWNER, conversation_id, content="a")
-    second = await store.append_queued_message(_OWNER, conversation_id, content="b")
+    first = await store.append_queued_message(_OWNER, conversation_id, content="a", policies=_WIDE)
+    second = await store.append_queued_message(_OWNER, conversation_id, content="b", policies=_WIDE)
     assert first is not None and second is not None
 
     with pytest.raises(ConversationQueueConflict):
@@ -474,10 +490,10 @@ async def test_deleting_a_conversation_drops_its_queue(
     pool: Any,
 ) -> None:
     conversation_id = await _conversation(store)
-    assert await store.append_queued_message(_OWNER, conversation_id, content="a")
+    assert await store.append_queued_message(_OWNER, conversation_id, content="a", policies=_WIDE)
     assert await _count(pool, "web_conversation_queue") == 1
 
-    assert await store.delete_conversation(_OWNER, conversation_id)
+    assert (await store.delete_conversation(_OWNER, conversation_id)).conversations == 1
 
     assert await _count(pool, "web_conversation_queue") == 0
 
@@ -534,19 +550,101 @@ async def test_live_answer_run_is_the_conversations_non_terminal_answer(
     assert await store.live_answer_run(_OWNER, conversation_id) is None
 
 
-async def test_a_conversations_session_is_read_before_it_is_deleted(
-    store: PGWebConversationStore,
+async def test_deleting_a_conversation_names_the_session_it_removed(
+    store: PGWebConversationStore, pool: Any
 ) -> None:
+    """The disk follows the Session row: the deletion says which Session went, and only then.
+
+    A new conversation already holds the Agent Session of its own id. Another owner's deletion
+    of it removes nothing and names nothing. The Sessions a fork shares, and the ones a
+    delete-all leaves, are held beside those scenarios (`test_web_answer_runs_pg.py`).
+    """
     conversation_id = await _conversation(store)
 
-    session_id = await store.conversation_agent_session(_OWNER, conversation_id)
-    assert session_id is not None
-    assert session_id in await store.agent_sessions(_OWNER)
-    assert await store.conversation_agent_session(_OTHER_OWNER, conversation_id) is None
+    assert await store.delete_conversation(_OTHER_OWNER, conversation_id) == ConversationDeletion(0)
+    assert await _count(pool, "dlightrag_agent_sessions") == 1
 
-    assert await store.delete_conversation(_OWNER, conversation_id) is True
-    assert await store.conversation_agent_session(_OWNER, conversation_id) is None
-    assert session_id not in await store.agent_sessions(_OWNER)
+    assert await store.delete_conversation(_OWNER, conversation_id) == ConversationDeletion(
+        1, sessions=(DeletedSession(_OWNER, conversation_id),)
+    )
+    assert await _count(pool, "dlightrag_agent_sessions") == 0
+    assert await store.delete_conversation(_OWNER, conversation_id) == ConversationDeletion(0)
+
+
+async def test_the_service_deletes_one_conversation_and_only_its_sessions_head_trees(
+    store: PGWebConversationStore, tmp_path: Any
+) -> None:
+    """Deleting one conversation takes its own Session's files and no other Session's.
+
+    The same owner's other conversation keeps its trees, and so does another owner's: the
+    path of each is built from its own owner and Session, never from a pattern.
+    """
+    from dlightrag.application.access.principal import UserContext, owner_id_from_user
+    from dlightrag.application.web_conversations.service import WebConversationService
+    from dlightrag.engine.agent.run.agentspace import AgentspaceReclaimer, session_heads_root
+    from tests.support.answers import answers_double
+
+    user = UserContext(user_id="alice", auth_mode="jwt", claims={"iss": "https://idp.test"})
+    owner = owner_id_from_user(user)
+    doomed, kept = await _conversation(store, owner), await _conversation(store, owner)
+    others = await _conversation(store, _OTHER_OWNER)
+    for holder, session_id in ((owner, doomed), (owner, kept), (_OTHER_OWNER, others)):
+        carried = session_heads_root(tmp_path, holder, session_id) / "run-1" / "workspace"
+        carried.mkdir(parents=True)
+        (carried / "model.py").write_text("x", encoding="utf-8")
+    service = WebConversationService(
+        store=store,
+        answers=answers_double(),
+        max_attachments=6,
+        cursor_secret=b"integration-cursor-secret",
+        workspace_heads=AgentspaceReclaimer(tmp_path),
+    )
+
+    assert await service.delete(user, doomed) is True
+
+    assert not session_heads_root(tmp_path, owner, doomed).exists()
+    for holder, session_id in ((owner, kept), (_OTHER_OWNER, others)):
+        tree = session_heads_root(tmp_path, holder, session_id)
+        assert (tree / "run-1" / "workspace" / "model.py").is_file()
+
+    assert await service.delete_all(user) == 1
+    assert not session_heads_root(tmp_path, owner, kept).exists()
+    assert session_heads_root(tmp_path, _OTHER_OWNER, others).is_dir()
+
+
+async def test_the_empty_conversation_sweep_removes_the_head_trees_of_the_sessions_it_deleted(
+    store: PGWebConversationStore, tmp_path: Any
+) -> None:
+    """The hourly sweep deletes a Session's row along with its empty conversation, and used to
+    leave the files its heads carried: nothing named the Session again. Each owner's trees go under
+    that owner's own path, and a Session that was not deleted keeps its trees."""
+    from dlightrag.application.web_conversations.service import WebConversationService
+    from dlightrag.engine.agent.run.agentspace import AgentspaceReclaimer, session_heads_root
+    from tests.support.answers import answers_double
+
+    empty = [(owner, await _conversation(store, owner)) for owner in (_OWNER, _OTHER_OWNER)]
+    in_use = await _conversation(store)
+    await _submit(store, in_use, "a turn keeps this conversation")
+    for holder, session_id in (*empty, (_OWNER, in_use)):
+        carried = session_heads_root(tmp_path, holder, session_id) / "run-1" / "workspace"
+        carried.mkdir(parents=True)
+        (carried / "model.py").write_text("x", encoding="utf-8")
+    service = WebConversationService(
+        store=store,
+        answers=answers_double(),
+        max_attachments=6,
+        cursor_secret=b"integration-cursor-secret",
+        workspace_heads=AgentspaceReclaimer(tmp_path),
+    )
+
+    try:
+        await service.start_retention()
+    finally:
+        await service.aclose()
+
+    for holder, session_id in empty:
+        assert not session_heads_root(tmp_path, holder, session_id).exists()
+    assert session_heads_root(tmp_path, _OWNER, in_use).is_dir()
 
 
 async def _work_head(pool: Any, session_id: str) -> str | None:
@@ -605,14 +703,14 @@ async def test_a_failed_or_deleted_conversation_run_releases_the_session_slot(
         run_id=claim.run.run_id,
         worker_id="worker-head",
         fencing_epoch=claim.run.fencing_epoch,
-        error_kind="ANSWER_STREAM_FAILED",
+        error_kind="answer_stream_failed",
         error_message="phase failed",
     )
     assert await _work_head(pool, conversation_id) is None
     await _submit(store, conversation_id, "a retried phase")
 
     # Deleting the conversation while its Run is live takes the slot with it.
-    assert await store.delete_conversation(_OWNER, conversation_id) is True
+    assert (await store.delete_conversation(_OWNER, conversation_id)).conversations == 1
     assert await _work_head(pool, conversation_id) is None
 
 
@@ -644,8 +742,12 @@ async def test_a_queued_delivery_is_fenced_by_the_queue_it_read(
     store: PGWebConversationStore, pool: Any
 ) -> None:
     conversation_id = await _conversation(store)
-    first = await store.append_queued_message(_OWNER, conversation_id, content="the first words")
-    second = await store.append_queued_message(_OWNER, conversation_id, content="the second words")
+    first = await store.append_queued_message(
+        _OWNER, conversation_id, content="the first words", policies=_WIDE
+    )
+    second = await store.append_queued_message(
+        _OWNER, conversation_id, content="the second words", policies=_WIDE
+    )
     assert first is not None and second is not None
     stale = QueuedDeliveryGuard(
         message_ids=(first.message_id, second.message_id),
@@ -697,8 +799,7 @@ async def test_the_workspace_inspector_reads_heads_snapshots_and_file_history(
     from dlightrag.engine.runtime.records import SessionWorkBusyError
 
     conversation_id = await _conversation(store)
-    session_id = await store.conversation_agent_session(_OWNER, conversation_id)
-    assert session_id is not None
+    session_id = conversation_id  # a new conversation owns the Agent Session of its own id
     first = str(uuid.uuid7())
     second = str(uuid.uuid7())
     async with pool.acquire() as conn:
@@ -798,8 +899,7 @@ async def test_a_snapshot_diffs_against_its_parent_and_reads_a_pruned_parent_as_
     store: PGWebConversationStore, pool: Any
 ) -> None:
     conversation_id = await _conversation(store)
-    session_id = await store.conversation_agent_session(_OWNER, conversation_id)
-    assert session_id is not None
+    session_id = conversation_id  # a new conversation owns the Agent Session of its own id
     first, second, third = (str(uuid.uuid7()) for _ in range(3))
 
     def manifest(*files: tuple[str, str]) -> str:
@@ -916,7 +1016,6 @@ def _goal_delivery(
     request = _request(
         content,
         agent_session_id=conversation_id,
-        mode="research",
         continuation_kind="goal_round",
         goal_id=goal.id,
         goal_revision=goal.revision,
@@ -941,7 +1040,6 @@ async def test_a_goal_round_delivery_re_checks_the_goal_in_the_transaction(
     request = _request(
         content,
         agent_session_id=conversation_id,
-        mode="research",
         continuation_kind="goal_round",
         goal_id=goal.id,
         goal_revision=goal.revision + 1,
@@ -1035,7 +1133,6 @@ async def test_a_goal_round_delivery_refuses_a_mixed_reserved_pair(pool: Any, st
     request = _request(
         content,
         agent_session_id=conversation_id,
-        mode="research",
         continuation_kind="goal_round",
         goal_id=goal.id,
         goal_revision=edited.revision,
@@ -1122,7 +1219,6 @@ async def test_a_reserved_goal_round_is_refused_after_the_cap_dropped(
     request = _request(
         content,
         agent_session_id=conversation_id,
-        mode="research",
         continuation_kind="goal_round",
         goal_id=started.id,
         goal_revision=lowered.revision + 1,
@@ -1359,3 +1455,197 @@ async def test_the_blocked_goals_of_every_owner_are_listed_and_no_other_goal(
     listed = {(item.owner_id, item.session_id): item.goal for item in await goals.list_blocked()}
 
     assert listed == {(_OWNER, mine): blocked_mine, (_OTHER_OWNER, theirs): blocked_theirs}
+
+
+async def test_a_goal_is_read_back_for_the_run_that_wrote_its_current_revision_and_no_other(
+    pool: Any, store: Any
+) -> None:
+    """A Run recovered after its own update holds the goal as that update left it."""
+    goals = PGAnswerGoalStore(pool=pool)
+    session = await _conversation(store)
+    first = Goal.create("finish the model", max_rounds=3)
+    await goals.insert(owner_id=_OWNER, session_id=session, goal=first, run_id="run-a")
+
+    assert await goals.load_written_by(owner_id=_OWNER, session_id=session, run_id="run-a") == first
+    assert await goals.load_written_by(owner_id=_OWNER, session_id=session, run_id="run-b") is None
+
+    # The next revision is written by another Run: the first no longer wrote the current one.
+    second = first.edit(revision=first.revision, objective="finish the model well")
+    assert await goals.replace(
+        owner_id=_OWNER, session_id=session, previous=first, goal=second, run_id="run-b"
+    )
+    assert await goals.load_written_by(owner_id=_OWNER, session_id=session, run_id="run-a") is None
+    assert (
+        await goals.load_written_by(owner_id=_OWNER, session_id=session, run_id="run-b") == second
+    )
+    assert (
+        await goals.load_written_by(owner_id=_OTHER_OWNER, session_id=session, run_id="run-b")
+        is None
+    )
+
+
+# ---------------------------------------------------------------------------
+# A Schedule's Run that told its owner nothing is quiet (ADR 0103 Decision 16)
+# ---------------------------------------------------------------------------
+
+
+async def _submit_run(store: PGWebConversationStore, conversation_id: str, query: str) -> str:
+    """Accept one turn and give back the id of its Run."""
+    request = {**_request(query), "agent_session_id": conversation_id}
+    submission_id = str(uuid.uuid4())
+    run_id = str(uuid.uuid7())
+    created = await store.create_answer_turn(
+        principal_id=_OWNER,
+        conversation_id=conversation_id,
+        submission_id=submission_id,
+        envelope=_turn_envelope(
+            owner=_OWNER,
+            request=request,
+            submission_id=submission_id,
+            fingerprint=run_request_fingerprint(request),
+        ),
+        run_id=run_id,
+        title_hint="why",
+    )
+    assert created is not None
+    return run_id
+
+
+async def _settle(pool: Any, run_id: str, status: str = "succeeded") -> None:
+    async with pool.acquire() as conn:
+        # The rows a Run in each state must hold: a Run that is over has no prepared input and a
+        # finish time, a succeeded one a result, a failed one its error kind.
+        await conn.execute(
+            "UPDATE dlightrag_runs SET status = $2, "
+            "prepared_input_json = CASE WHEN $2 IN ('queued', 'running') "
+            "THEN prepared_input_json END, "
+            "result_json = CASE WHEN $2 = 'succeeded' THEN '{}'::jsonb END, "
+            "error_kind = CASE WHEN $2 = 'failed' THEN 'worker_lost' END, "
+            "finished_at = CASE WHEN $2 IN ('queued', 'running') THEN NULL ELSE NOW() END "
+            "WHERE run_id = $1::uuid",
+            run_id,
+            status,
+        )
+
+
+async def test_a_turn_kept_as_quiet_stays_quiet_whatever_becomes_of_its_schedule_and_no_other_is(
+    pool: Any, runs: PGRunStore, store: PGWebConversationStore
+) -> None:
+    from dlightrag.adapters.postgres.runtime.schedules import PGScheduleStore
+    from dlightrag.application.access.principal import UserContext
+    from dlightrag.application.schedules.cadence import Cadence, CronExpression
+    from dlightrag.application.schedules.model import FireState, Schedule, Target
+
+    schedules = PGScheduleStore(pool=pool)
+    now = datetime.datetime(2026, 12, 7, 12, tzinfo=datetime.UTC)
+    user = UserContext(user_id="alpha", auth_mode="jwt", claims={})
+    watching = await schedules.create(
+        Schedule.create(
+            owner_id=_OWNER,
+            principal=user,
+            name="Watch",
+            prompt="Check.",
+            workspaces=["alpha"],
+            target=Target.SAME_CONVERSATION,
+            cadence=Cadence("UTC", CronExpression.parse("0 * * * *"), None),
+            max_tokens_per_day=1_000,
+            now=now,
+        ),
+        max_active=20,
+    )
+    conversations: dict[str, str] = {}
+
+    async def turn(query: str) -> str:
+        # Each in a conversation of its own: a Session admits one live Run at a time.
+        conversation_id = await _conversation(store)
+        run_id = await _submit_run(store, conversation_id, query)
+        conversations[run_id] = conversation_id
+        return run_id
+
+    async def fired(hour: int) -> str:
+        run_id = await turn(f"check {hour}")
+        due = await manual_fire(
+            schedules, watching, now + datetime.timedelta(hours=hour), fires_kept=200
+        )
+        assert due is not None
+        await schedules.finish_fire(
+            _OWNER,
+            due.fire.fire_id,
+            expected=(FireState.PENDING,),
+            state=FireState.STARTED,
+            run_id=run_id,
+            conversation_id=conversations[run_id],
+            failure_streak=3,
+        )
+        await _settle(pool, run_id)
+        return run_id
+
+    kept = await fired(1)
+    unmarked = await fired(2)  # a Fire's Run that the Schedule did not keep as quiet
+    person = await turn("a person asked")
+    await _settle(pool, person)
+    running = await turn("still working")
+    await store.mark_turn_quiet(_OWNER, kept)
+    await store.mark_turn_quiet(_OWNER, str(uuid.uuid4()))  # a Run with no turn is left alone
+
+    expected = {kept: True, unmarked: False, person: False, running: False}
+
+    async def read() -> tuple[dict[str, bool], dict[str, bool]]:
+        turns: dict[str, bool] = {}
+        for conversation_id in conversations.values():
+            page = await _history(store, conversation_id, limit=5)
+            assert page is not None
+            (shown,) = page.turns
+            turns[shown.answer_run_id] = shown.quiet
+        activity = await store.recent_answer_runs(_OWNER, limit=20)
+        return turns, {item.run_id: item.quiet for item in activity}
+
+    assert await read() == (expected, expected)
+    # Trimming the Schedule's Fires to none, or deleting the Schedule, rewrites nothing the page showed.
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM dlightrag_schedule_fires WHERE owner_id = $1", _OWNER)
+    assert await read() == (expected, expected)
+    assert await schedules.delete(_OWNER, watching.schedule_id)
+    assert await read() == (expected, expected)
+
+
+async def test_a_conversation_is_independent_as_its_newest_turns_run_was_accepted(
+    store: PGWebConversationStore,
+) -> None:
+    """The page marks it and a later turn is accepted the same way: both read this one fact."""
+    asked = await _conversation(store)
+    ordinary = await _conversation(store)
+    untouched = await _conversation(store)
+
+    async def turn(conversation_id: str, **extra: Any) -> None:
+        request = {**_request("Research ACME", **extra), "agent_session_id": conversation_id}
+        submission_id = str(uuid.uuid4())
+        created = await store.create_answer_turn(
+            principal_id=_OWNER,
+            conversation_id=conversation_id,
+            submission_id=submission_id,
+            envelope=_turn_envelope(
+                owner=_OWNER,
+                request=request,
+                submission_id=submission_id,
+                fingerprint=run_request_fingerprint(request),
+            ),
+            run_id=str(uuid.uuid7()),
+            title_hint=None,
+        )
+        assert created is not None
+
+    await turn(asked, independent=True)
+    await turn(ordinary, independent=False)
+
+    async def independent(conversation_id: str) -> tuple[bool, bool]:
+        page = await _history(store, conversation_id, limit=10)
+        seed = await store.submission_seed(_OWNER, conversation_id, attachment_limit=0)
+        assert page is not None and seed is not None
+        return page.conversation.independent, seed.head.independent
+
+    assert await independent(asked) == (True, True)
+    assert await independent(ordinary) == (False, False)
+    # A conversation with no turn has not chosen, and another owner's reads nothing of it.
+    assert await independent(untouched) == (False, False)
+    assert await _history(store, asked, limit=10, owner=_OTHER_OWNER) is None

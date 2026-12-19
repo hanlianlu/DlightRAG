@@ -41,6 +41,7 @@ from dlightrag.adapters.http.browser.deps import (
     get_web_access_gate,
     get_web_conversation_service,
     get_workspace,
+    request_reader,
 )
 from dlightrag.adapters.http.browser.presentation import (
     AnswerPresentation,
@@ -226,10 +227,6 @@ async def _start_answer_run(
             requested_skill = require_known_skill(application, owner_id, requested_skill)
         except ValueError as exc:
             raise _command_error(422, "invalid_request", str(exc)) from exc
-    mode = body.mode
-    if requested_skill is not None and mode != "research":
-        # Skills (load_skill tool + metadata) exist only in Research runs.
-        mode = "research"
 
     target_workspaces = workspace_ids_for_names(body.workspaces or [workspace])
     for ws in target_workspaces:
@@ -242,9 +239,10 @@ async def _start_answer_run(
         query=query,
         workspaces=target_workspaces,
         attachments=body.attachments,
-        mode=mode,
         requested_skill=requested_skill,
         effort=body.effort,
+        timezone=body.timezone,
+        independent=body.independent,
         delivery=body.delivery,
     )
     if submitted is None:
@@ -252,7 +250,7 @@ async def _start_answer_run(
     if isinstance(submitted, WebAnswerDelivery):
         return project_answer_delivery(
             submitted,
-            mask_reader_text=application.skill_protection.mask,
+            reader=await request_reader(request),
         )
     return await accepted_answer(request, submitted)
 
@@ -303,7 +301,7 @@ async def answer_run_status(
             if (turn.run.result or {}).get("artifacts")
             else None
         ),
-        mask_reader_text=get_application(request).skill_protection.mask,
+        reader=await request_reader(request),
     )
 
 
@@ -336,6 +334,7 @@ async def answer_run_children(
         owner_id=owner_id_from_user(user),
         run_id=run_id,
         page=page_request,
+        reader=await request_reader(request),
     )
     if page is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
@@ -373,6 +372,7 @@ async def observe_answer_child(
         child_session_id=child_session_id,
         limit=limit,
         with_transcript=False,
+        reader=await request_reader(request),
     )
     if observation is None:
         raise HTTPException(status_code=404, detail="Answer child not found")
@@ -394,6 +394,7 @@ async def answer_run_trace_search(
         owner_id=owner_id_from_user(user),
         run_id=run_id,
         query=q,
+        reader=await request_reader(request),
     )
     if answer is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
@@ -439,6 +440,7 @@ async def answer_run_activity(
         before=before,
         limit=limit,
         since=since,
+        reader=await request_reader(request),
     )
     if page is None:
         raise HTTPException(status_code=404, detail="Answer child not found")
@@ -663,7 +665,7 @@ async def cancel_answer_run(
         replace(turn, run=outcome.run),
         downloadable_workspaces=downloadable,
         visual_workspaces=visual,
-        mask_reader_text=get_application(request).skill_protection.mask,
+        reader=await request_reader(request),
     )
 
 
@@ -744,6 +746,7 @@ async def answer_artifact_presentation(
     except UnicodeDecodeError as exc:
         raise HTTPException(status_code=422, detail="Artifact is not UTF-8") from exc
     downloadable, visual = await _projection_workspaces(request, turn.run.request_input())
+    reader = await request_reader(request)
     projected = project_answer_result(
         turn.run.result,
         source_link_builder=SourceDownloadLinkBuilder(base_url=WEB_SOURCE_DOWNLOAD_BASE),
@@ -753,7 +756,7 @@ async def answer_artifact_presentation(
         run_id=run_id,
         artifact_url_prefix="/web/api/answer",
         run_resource_prefix=RUN_RESOURCE_URL_BASE,
-        mask_reader_text=application.skill_protection.mask,
+        reader=reader,
     )
     projected = await attest_projected_artifacts(
         projected,
@@ -770,7 +773,7 @@ async def answer_artifact_presentation(
         downloadable_workspaces=downloadable,
         visual_workspaces=visual,
         image_url_prefix=WEB_IMAGE_URL_BASE,
-        mask_reader_text=application.skill_protection.mask,
+        reader=reader,
     )
     response.headers["Cache-Control"] = "private, no-store"
     return build_answer_presentation(
@@ -778,7 +781,7 @@ async def answer_artifact_presentation(
         # content gate like any other answer text (ADR 0061). Publication refused a file that
         # reproduced a protected document; an older Artifact, or one whose passage sits below
         # that 320-character bar, still must not hand the words to a reader here.
-        answer=application.skill_protection.mask(markdown),
+        answer=reader(markdown),
         sources=sources,
         evidence_images=[],
         link_cards=projected.get("link_cards") or [],
@@ -807,7 +810,7 @@ async def answer_run_events(
     downloadable, visual = await _projection_workspaces(request, turn.run.request_input())
     owner = owner_id_from_user(user)
     application = get_application(request)
-    skill_protection = application.skill_protection
+    reader = await request_reader(request)
     # Resolved once per subscription, beside the other read-time projections: a
     # pinned Connection tool keeps a human name even after the Connection later
     # changes, and the durable event keeps transport-neutral identity.
@@ -846,8 +849,7 @@ async def answer_run_events(
             # One renderer per subscription: its carry is how a protected run that spans
             # token batches stays out of every frame, and it belongs to this reader alone.
             ReaderFrameRenderer(
-                skill_protection.index,
-                skill_protection.mask,
+                reader,
                 downloadable_workspaces=downloadable,
                 visual_workspaces=visual,
                 live_after=turn.run.next_event_sequence - 1,
@@ -890,7 +892,7 @@ async def accepted_answer(
                     getattr(request.state, "user_context", None), linked.run.run_id
                 ),
             ),
-            mask_reader_text=get_application(request).skill_protection.mask,
+            reader=await request_reader(request),
         ),
     )
 

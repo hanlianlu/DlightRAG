@@ -23,6 +23,7 @@ free of the answer pipeline and testable with two strings.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 import unicodedata
@@ -86,9 +87,6 @@ A deliverable may be tens of megabytes; verifying it through one normalized stri
 memory proportional to the file for an answer that is usually "no". Windows overlap by one
 fingerprint so a run that straddles a boundary is still verified.
 """
-
-_MAX_RAW_EXPANSION = 10
-"""Most raw characters one normalized character can cost: ``&#x10FFFF;`` is ten."""
 
 _BASE = 0x9E3779B97F4A7C15
 """The rolling hash's multiplier. Odd, so it has an inverse modulo 2**64."""
@@ -402,6 +400,7 @@ class ProtectedTextIndex:
         self._hashes = hashes
         self._document_indexes = document_indexes
         self._positions = positions
+        self._digest: str | None = None
 
     @classmethod
     def empty(cls) -> ProtectedTextIndex:
@@ -424,6 +423,22 @@ class ProtectedTextIndex:
     def character_count(self) -> int:
         """How many normalized characters it indexes."""
         return sum(len(document.normalized) for document in self._documents)
+
+    @property
+    def digest(self) -> str:
+        """What the index holds, as a short token: two indexes over the same documents share it.
+
+        A cache that keeps a reader's projection (a validator over a page a reader was shown) asks
+        it, so the projection is not served again once a document became protected or changed.
+        """
+        if self._digest is None:
+            hasher = hashlib.sha256()
+            for document in self._documents:
+                for part in (document.name, document.path, document.normalized):
+                    hasher.update(part.encode("utf-8"))
+                    hasher.update(b"\0")
+            self._digest = hasher.hexdigest()[:32]
+        return self._digest
 
     @classmethod
     def build(cls, documents: Iterable[tuple[str, str, bytes]]) -> ProtectedTextIndex:
@@ -626,3 +641,43 @@ class ProtectedTextIndex:
             cursor = finding.text_end
         pieces.append(text[cursor:])
         return "".join(pieces)
+
+
+@dataclass(frozen=True, slots=True)
+class ReaderView:
+    """What one reader is shown of a protected Skill's text: the gate they read through.
+
+    Called with a string it is the content gate (the fingerprint mask); ``index`` is the same gate
+    for a stream that releases text a prefix at a time. ``withholds`` says whether a result a Tool
+    marked as a protected Skill's file (``ToolResult.reader_text``) is shown as the mark says or as
+    the record holds it. The view of an administrator, who can read the Skill's own files on the
+    server and so is protected from nothing, is the record as it stands: every string unchanged,
+    an index of nothing, no result withheld.
+
+    Every projection takes the view as a required argument, so a surface that has none does not
+    type-check; ``tag`` names what a view shows, for a cache of what a reader was shown.
+    """
+
+    mask: Callable[[str], str]
+    index: ProtectedTextIndex
+    withholds: bool = True
+
+    def __call__(self, text: str) -> str:
+        return self.mask(text)
+
+    @property
+    def tag(self) -> str:
+        """What this view shows, as a token: a cache of what a reader was shown keys on it.
+
+        An administrator is shown the record, which no index changes; any other reader is shown what
+        the documents the index holds leave, so the token follows the index.
+        """
+        return f"gated:{self.index.digest}" if self.withholds else "record"
+
+    @classmethod
+    def administrator(cls) -> ReaderView:
+        return cls(mask=_unchanged, index=ProtectedTextIndex.empty(), withholds=False)
+
+
+def _unchanged(text: str) -> str:
+    return text

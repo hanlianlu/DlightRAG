@@ -186,8 +186,7 @@ async def held_image_ids(store: RestoreStore, session: RunSession, answer: str) 
     """The ids of the images this Run attached for its Model, as its run-resource route serves.
 
     Read from the Run's stored rows rather than any one tool's memory, so a screenshot, a viewed
-    picture, a workspace image and a Child's attachment count alike, in a Fast Run as in a
-    Research Run. Only an Answer that places an ``evidence:`` id needs them.
+    picture, a workspace image and a Child's attachment count alike. Only an Answer that places an ``evidence:`` id needs them.
     """
     if "evidence:" not in answer.casefold():
         return frozenset()

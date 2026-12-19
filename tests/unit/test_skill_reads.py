@@ -1,49 +1,60 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Whether a Run read what its Skill says it must read: the rule, on recorded windows.
+"""Whether a Run read what its Skill says it must read: the rule, on the facts ``read`` records.
 
 ``engine/agent/skill_reads.py`` is the one place that says a document was read. These tests pin the
-rule against hand-built facts in the shape ``load_skill`` records them, and pin that its fact keys
-are the ones the Runtime forwards.
+rule against hand-built facts in the shape ``read`` states them on its settlement, and pin that its
+progress fact key is the one the Runtime forwards.
 """
 
 from __future__ import annotations
 
 from dlightrag.engine.agent.skill_reads import (
-    FACT_DOCUMENT_CHARS,
     FACT_KEYS,
-    FACT_OBSERVED_TRUNCATED,
-    FACT_PATH,
-    FACT_WINDOW_END,
-    FACT_WINDOW_START,
+    Activation,
     RequiredRead,
     SkillRead,
+    SkillRecord,
+    activation_from_facts,
     documents_read_to_end,
+    fact_values,
     missing_required_reads,
+    skill_loads_from_events,
     skill_read,
-    skill_reads_from_events,
 )
-from dlightrag.engine.agent.tools.contracts import TOOL_PROGRESS_FACT_KEYS
+from dlightrag.engine.agent.tools.contracts import TOOL_PROGRESS_FACT_KEYS, bounded_tool_facts
 
 _SKILL = "sealed-report"
 _DOC = "references/gotchas.md"
+_SHA = "a" * 64
+_MD = "c" * 64
 
 
-def _window(
-    start: int, end: int, chars: int, *, path: str = _DOC, skill: str = _SKILL
+def _lines(
+    start: int,
+    end: int,
+    total: int,
+    *,
+    path: str = _DOC,
+    skill: str = _SKILL,
+    sha: str = _SHA,
 ) -> SkillRead:
-    return SkillRead(skill=skill, path=path, start=start, end=end, document_chars=chars)
+    return SkillRead(skill, path, start, end, total, sha)
 
 
-def _fact(start: int, end: int, chars: int, *, path: str = _DOC) -> dict[str, object]:
+def _fact(start: int, end: int, total: int, *, path: str = f"skills/{_SKILL}/{_DOC}") -> dict:
     return {
-        FACT_PATH: path,
-        FACT_WINDOW_START: start,
-        FACT_WINDOW_END: end,
-        FACT_DOCUMENT_CHARS: chars,
+        "path": path,
+        "line_start": start,
+        "line_end": end,
+        "total_lines": total,
+        "sha256": _SHA,
     }
 
 
-# --- the fact keys -------------------------------------------------------------------------------
+def _activation(
+    *, skill: str = _SKILL, sha: str = _SHA, body: bool = True, paths: tuple[str, ...] = (_DOC,)
+) -> Activation:
+    return Activation(skill, "builtin", _MD, tuple((path, sha) for path in paths), body)
 
 
 def test_the_fact_keys_are_the_ones_the_runtime_forwards() -> None:
@@ -54,150 +65,230 @@ def test_the_fact_keys_are_the_ones_the_runtime_forwards() -> None:
 # --- the read rule ------------------------------------------------------------------------------
 
 
-def test_contiguous_windows_that_reach_the_end_are_a_read() -> None:
-    reads = [_window(0, 400, 1000), _window(400, 900, 1000), _window(900, 1000, 1000)]
-    assert documents_read_to_end(reads) == {(_SKILL, _DOC)}
+def test_contiguous_pages_that_reach_the_end_are_a_read() -> None:
+    reads = [_lines(1, 40, 100), _lines(41, 90, 100), _lines(91, 100, 100)]
+    assert documents_read_to_end(reads, [_activation()]) == {(_SKILL, _DOC)}
 
 
-def test_the_order_the_windows_arrive_in_does_not_matter_and_overlap_is_harmless() -> None:
-    reads = [_window(500, 1000, 1000), _window(0, 600, 1000)]
-    assert documents_read_to_end(reads) == {(_SKILL, _DOC)}
+def test_the_order_the_pages_arrive_in_does_not_matter_and_overlap_is_harmless() -> None:
+    reads = [_lines(50, 100, 100), _lines(1, 60, 100)]
+    assert documents_read_to_end(reads, [_activation()]) == {(_SKILL, _DOC)}
 
 
-def test_a_gap_between_windows_is_not_a_read() -> None:
-    reads = [_window(0, 400, 1000), _window(500, 1000, 1000)]
-    assert documents_read_to_end(reads) == frozenset()
+def test_a_gap_a_missing_start_or_a_stop_halfway_is_not_a_read() -> None:
+    activations = [_activation()]
+    assert documents_read_to_end([_lines(1, 40, 100), _lines(50, 100, 100)], activations) == set()
+    assert documents_read_to_end([_lines(40, 100, 100)], activations) == frozenset()
+    assert documents_read_to_end([_lines(1, 50, 100)], activations) == frozenset()
 
 
-def test_stopping_after_the_first_window_is_not_a_read() -> None:
-    """Whatever the first window held, a reader that stopped there has not read the document."""
-    assert documents_read_to_end([_window(0, 400, 1000)]) == frozenset()
+def test_only_pages_of_the_digest_the_skill_was_activated_with_count() -> None:
+    """A card a command changed is another document: reading it, however whole, is no read."""
+    edited = "b" * 64
+    activations = [_activation()]
+    assert documents_read_to_end([_lines(1, 100, 100, sha=edited)], activations) == frozenset()
+    # Pages of two digests do not combine either, and the Skill's own whole copy still counts.
+    mixed = [_lines(1, 50, 100), _lines(51, 100, 100, sha=edited)]
+    assert documents_read_to_end(mixed, activations) == frozenset()
+    assert documents_read_to_end([*mixed, _lines(1, 100, 100)], activations) == {(_SKILL, _DOC)}
 
 
-def test_a_document_that_fits_one_window_is_read_by_that_window() -> None:
-    assert documents_read_to_end([_window(0, 800, 800)]) == {(_SKILL, _DOC)}
+def test_a_document_the_activation_does_not_name_is_never_a_required_read() -> None:
+    other = _lines(1, 10, 10, path="references/other.md")
+    assert documents_read_to_end([other], [_activation()]) == frozenset()
+    assert documents_read_to_end([_lines(1, 10, 10)], []) == frozenset()
 
 
-def test_a_later_window_without_the_start_is_not_a_read() -> None:
-    assert documents_read_to_end([_window(400, 1000, 1000)]) == frozenset()
+def test_a_file_of_no_lines_is_read_by_any_read_of_it_and_the_same_path_in_two_skills_is_two() -> (
+    None
+):
+    assert documents_read_to_end([_lines(1, 0, 0)], [_activation()]) == {(_SKILL, _DOC)}
+    reads = [_lines(1, 100, 100, skill="a"), _lines(1, 50, 100, skill="b")]
+    activations = [_activation(skill="a"), _activation(skill="b")]
+    assert documents_read_to_end(reads, activations) == {("a", _DOC)}
 
 
-def test_windows_of_two_versions_of_a_document_do_not_combine() -> None:
-    """A Skill republished between two reads is two documents; neither was read to the end."""
-    first_half_of_old = _window(0, 500, 1000)
-    second_half_of_new = _window(500, 1200, 1200)
-    assert documents_read_to_end([first_half_of_old, second_half_of_new]) == frozenset()
+# --- the activation fact ------------------------------------------------------------------------
 
 
-def test_one_complete_version_is_a_read_whatever_the_other_version_holds() -> None:
-    reads = [_window(0, 500, 1000), _window(0, 1200, 1200)]
-    assert documents_read_to_end(reads) == {(_SKILL, _DOC)}
+def test_an_activation_is_stated_as_facts_a_result_can_keep_and_read_back_whole() -> None:
+    activation = _activation(paths=("references/a.md", "references/b.md"))
+    stated = bounded_tool_facts(activation.facts())
+    assert stated == activation.facts()
+    assert activation_from_facts(stated or {}) == activation
 
 
-def test_a_copy_records_no_window_and_never_reads() -> None:
-    assert documents_read_to_end([SkillRead(skill=_SKILL, path=_DOC)]) == frozenset()
+def test_a_damaged_or_absent_activation_is_none() -> None:
+    good = _activation().facts()
+    assert activation_from_facts({}) is None
+    for damaged in (
+        {**good, "skill": ""},
+        {**good, "skill_md": "abc"},
+        {**good, "required": {_DOC: "abc"}},
+        {**good, "required": [_DOC]},
+        {**good, "body": "yes"},
+        {k: v for k, v in good.items() if k != "tier"},
+    ):
+        assert activation_from_facts(damaged) is None, damaged
 
 
-def test_an_empty_document_is_read_by_any_window_of_it() -> None:
-    assert documents_read_to_end([_window(0, 0, 0)]) == {(_SKILL, _DOC)}
+# --- the Session's record ----------------------------------------------------------------------
 
 
-def test_the_same_path_in_two_skills_is_two_documents() -> None:
-    reads = [_window(0, 100, 100, skill="a"), _window(0, 50, 100, skill="b")]
-    assert documents_read_to_end(reads) == {("a", _DOC)}
+def test_a_read_in_an_earlier_run_counts_until_the_skill_is_activated_with_another_text() -> None:
+    record = SkillRecord()
+    record.activate(_activation())
+    record.add_read(_lines(1, 100, 100))
+    assert record.read_to_end() == {(_SKILL, _DOC)}
+
+    # The Skill was upgraded: the card has another digest now, and the earlier read is of the old one.
+    record.activate(_activation(sha="d" * 64))
+    assert record.read_to_end() == frozenset()
+    record.add_read(_lines(1, 100, 100, sha="d" * 64))
+    assert record.read_to_end() == {(_SKILL, _DOC)}
+
+
+def test_the_record_is_built_from_the_events_of_each_run_in_the_order_the_runs_came() -> None:
+    first = [
+        *_call("c1", "load_skill", _SKILL, facts=_activation().facts()),
+        *_call("c2", "read", f"skills/{_SKILL}", facts=_fact(1, 60, 100)),
+    ]
+    second = [
+        # The same call id as the first Run's: a call id is unique inside its Run only.
+        *_call("c1", "read", f"skills/{_SKILL}", facts=_fact(61, 100, 100)),
+        *_call("c2", "load_skill", _SKILL, facts=_activation().facts()),
+    ]
+    record = SkillRecord()
+    record.record_run(first)
+    assert record.read_to_end() == frozenset()
+    record.record_run(second)
+    assert record.read_to_end() == {(_SKILL, _DOC)}
+
+
+def test_a_failed_call_and_a_page_the_runtime_cut_are_no_read_and_no_activation() -> None:
+    record = SkillRecord()
+    record.record_run(
+        [
+            *_call("c1", "load_skill", _SKILL, facts=_activation().facts()),
+            *_call("c2", "read", "x", outcome="failed", facts=_fact(1, 100, 100)),
+        ]
+    )
+    assert record.read_to_end() == frozenset()
+    record.record_run(
+        [*_call("c3", "read", "x", observed_truncated=True, facts=_fact(1, 100, 100))]
+    )
+    assert record.read_to_end() == frozenset()
+    record.record_run([*_call("c4", "read", "x", facts=_fact(1, 100, 100))])
+    assert record.read_to_end() == {(_SKILL, _DOC)}
+
+    refused = SkillRecord()
+    refused.record_run(
+        [*_call("c1", "load_skill", _SKILL, outcome="failed", facts=_activation().facts())]
+    )
+    assert refused.activation(_SKILL) is None
+
+
+def test_a_skill_md_is_shown_once_a_load_that_handed_it_over_is_the_sessions_own() -> None:
+    record = SkillRecord()
+    # A Child's load handed the Child the page, not the Session's own model.
+    record.record_run(
+        [*_call("c1", "load_skill", _SKILL, child_session_id="s9", facts=_activation().facts())]
+    )
+    assert record.shown == set()
+    # A load whose settlement was cut to the model's residual showed it a prefix only.
+    record.record_run(
+        [*_call("c2", "load_skill", _SKILL, observed_truncated=True, facts=_activation().facts())]
+    )
+    assert record.shown == set()
+    # A load that only listed the files handed over no page.
+    record.record_run([*_call("c3", "load_skill", _SKILL, facts=_activation(body=False).facts())])
+    assert record.shown == set()
+    record.record_run([*_call("c4", "load_skill", _SKILL, facts=_activation().facts())])
+    assert record.shown == {(_SKILL, _MD)}
+
+
+def test_copying_a_record_leaves_the_original_alone() -> None:
+    record = SkillRecord()
+    record.activate(_activation())
+    duplicate = record.copy()
+    duplicate.add_read(_lines(1, 100, 100))
+    duplicate.activate(_activation(skill="other"))
+    assert record.read_to_end() == frozenset()
+    assert record.activation("other") is None
+    assert duplicate.read_to_end() == {(_SKILL, _DOC)}
+
+
+def test_the_event_keys_a_record_reads_are_collected_and_no_others() -> None:
+    values = fact_values(
+        {
+            "call_id": "c1",
+            "observed_truncated": True,
+            "child_session_id": "s1",
+            "facts": {**_fact(1, 2, 2), **_activation().facts(), "query": "x"},
+        }
+    )
+    assert values["observed_truncated"] is True and values["child_session_id"] == "s1"
+    assert "query" not in values and "call_id" not in values
+    assert values["required"] == {_DOC: _SHA}
 
 
 # --- one call's fact ----------------------------------------------------------------------------
 
 
-def test_a_complete_window_fact_is_a_read_with_its_window() -> None:
-    assert skill_read(_SKILL, _fact(0, 400, 1000)) == _window(0, 400, 1000)
+def test_a_read_of_a_skill_file_is_a_read_of_that_skill_by_its_own_path() -> None:
+    assert skill_read(_fact(1, 40, 100)) == _lines(1, 40, 100)
+    assert skill_read(_fact(1, 40, 100, path=f"skills/{_SKILL}/a/b/c.md")) == _lines(
+        1, 40, 100, path="a/b/c.md"
+    )
 
 
-def test_a_path_alone_is_a_copy() -> None:
-    assert skill_read(_SKILL, {FACT_PATH: _DOC}) == SkillRead(skill=_SKILL, path=_DOC)
+def test_a_read_of_anything_else_is_no_skill_read() -> None:
+    for path in ("notes/a.md", "src/skills/x/y.md", f"skills/{_SKILL}", "skills", "skills//a.md"):
+        assert skill_read(_fact(1, 40, 100, path=path)) is None, path
+    assert skill_read({}) is None
 
 
-def test_no_path_or_no_skill_is_no_fact() -> None:
-    assert skill_read(_SKILL, {}) is None
-    assert skill_read(_SKILL, {FACT_PATH: ""}) is None
-    assert skill_read("", {FACT_PATH: _DOC}) is None
-
-
-def test_a_window_that_is_damaged_is_never_credited() -> None:
-    """Present, so the record is known to postdate the fact; but never a read."""
+def test_a_fact_that_is_damaged_is_never_credited() -> None:
     damaged = [
-        {**_fact(0, 400, 1000), FACT_WINDOW_END: 1500},  # past the document
-        {**_fact(0, 400, 1000), FACT_WINDOW_START: 500},  # starts after it ends
-        {**_fact(0, 400, 1000), FACT_WINDOW_START: -1},
-        {**_fact(0, 400, 1000), FACT_WINDOW_END: True},  # a bool is not an offset
-        {**_fact(0, 400, 1000), FACT_DOCUMENT_CHARS: "1000"},
-        {FACT_PATH: _DOC, FACT_WINDOW_START: 0},  # a window missing its other keys
+        {**_fact(1, 40, 100), "line_end": 101},  # past the file
+        {**_fact(1, 40, 100), "line_start": 0},
+        {**_fact(1, 40, 100), "line_start": 103},
+        {**_fact(1, 40, 100), "line_end": True},  # a bool is not a line
+        {**_fact(1, 40, 100), "total_lines": "100"},
+        {**_fact(1, 40, 100), "sha256": "abc"},
+        {k: v for k, v in _fact(1, 40, 100).items() if k != "sha256"},
     ]
     for facts in damaged:
-        assert skill_read(_SKILL, facts) == SkillRead(skill=_SKILL, path=_DOC), facts
+        assert skill_read(facts) is None, facts
 
 
 # --- a Run's events -----------------------------------------------------------------------------
 
 
-def _call(
-    call_id: str,
-    skill: str,
-    *facts: dict[str, object],
-    outcome: str = "succeeded",
-    cut: bool = False,
-):
-    """One ``load_skill`` call's events; ``cut`` is the Runtime having cut the result on settling."""
-    base = {"call_id": call_id, "tool_name": "load_skill"}
-    events: list[tuple[str, dict[str, object]]] = [
+def _call(call_id: str, tool: str, label: str = "", *, outcome: str = "succeeded", **end):
+    base = {"call_id": call_id, "tool_name": tool}
+    return [
         ("tool_start", dict(base)),
-        ("tool_progress", {**base, "object_label": skill}),
+        ("tool_progress", {**base, **({"object_label": label} if label else {})}),
+        ("tool_end", {**base, "outcome": outcome, **end}),
     ]
-    events += [("tool_progress", {**base, "object_label": skill, **fact}) for fact in facts]
-    settled: dict[str, object] = {**base, "object_label": skill, "outcome": outcome}
-    if cut:
-        settled["observed_truncated"] = True
-    events.append(("tool_end", settled))
-    return events
 
 
-def test_events_merge_into_one_record_per_load_skill_call_in_call_order() -> None:
+def test_events_merge_into_one_load_record_per_load_skill_call_in_call_order() -> None:
     events = [
-        *_call("c1", _SKILL, _fact(0, 400, 1000)),
-        ("tool_start", {"call_id": "c2", "tool_name": "bash"}),
-        ("tool_progress", {"call_id": "c2", "tool_name": "bash", "object_label": "ls"}),
-        *_call("c3", "interactive-html", {FACT_PATH: "references/x.html"}),
-        *_call("c4", _SKILL, outcome="failed"),
+        *_call("c1", "load_skill", _SKILL),
+        *_call("c2", "bash", "ls"),
+        *_call("c3", "load_skill", "interactive-html"),
+        *_call("c4", "load_skill", _SKILL, outcome="failed"),
     ]
 
-    calls = skill_reads_from_events(events)
+    calls = skill_loads_from_events(events)
 
     assert [(call.call_id, call.skill, call.outcome) for call in calls] == [
         ("c1", _SKILL, "succeeded"),
         ("c3", "interactive-html", "succeeded"),
         ("c4", _SKILL, "failed"),
     ]
-    assert calls[0].read == _window(0, 400, 1000)
-    assert calls[1].read == SkillRead(skill="interactive-html", path="references/x.html")
-    assert calls[2].read is None
-
-
-def test_a_call_a_recovery_reported_twice_is_one_fact() -> None:
-    events = _call("c1", _SKILL, _fact(0, 400, 1000), _fact(0, 400, 1000))
-    (call,) = skill_reads_from_events(events)
-    assert call.read == _window(0, 400, 1000)
-
-
-def test_a_call_that_recorded_no_fact_has_none() -> None:
-    (call,) = skill_reads_from_events(_call("c1", _SKILL))
-    assert call.read is None
-
-
-def test_a_payload_key_outside_the_fact_is_not_part_of_one() -> None:
-    events = _call("c1", _SKILL, {**_fact(0, 10, 10), "text_chars": 99, "extra": "x"})
-    (call,) = skill_reads_from_events(events)
-    assert call.read == _window(0, 10, 10)
 
 
 # --- what was declared and not read --------------------------------------------------------------
@@ -229,52 +320,3 @@ def test_a_path_read_in_another_skill_does_not_satisfy_this_one() -> None:
     assert missing_required_reads({_SKILL: [entry]}, [_SKILL], frozenset({("other", _DOC)})) == (
         (_SKILL, entry),
     )
-
-
-# --- a window the Runtime cut ---------------------------------------------------------------------
-
-
-def test_a_call_the_runtime_cut_keeps_its_path_and_loses_its_window() -> None:
-    """The window ``load_skill`` recorded is what it returned, not what the model was given."""
-    cut = skill_read(_SKILL, {**_fact(0, 400, 1000), FACT_OBSERVED_TRUNCATED: True})
-
-    assert cut is not None and cut == SkillRead(skill=_SKILL, path=_DOC)
-    assert documents_read_to_end([cut]) == frozenset()
-    # Only a true bool is the Runtime's cut: anything else leaves the window as recorded.
-    for not_a_cut in (False, None, 1, "true"):
-        assert skill_read(_SKILL, {**_fact(0, 400, 1000), FACT_OBSERVED_TRUNCATED: not_a_cut}) == (
-            _window(0, 400, 1000)
-        )
-
-
-def test_the_cut_flag_is_read_from_the_settlement_and_not_counted_as_a_fact_key() -> None:
-    assert FACT_OBSERVED_TRUNCATED not in FACT_KEYS
-    assert FACT_OBSERVED_TRUNCATED not in TOOL_PROGRESS_FACT_KEYS
-
-
-def test_a_cut_window_leaves_a_gap_the_next_windows_cannot_close() -> None:
-    """A cut page never showed the model the continuation it ends with, so the document is not read."""
-    events = [
-        *_call("c1", _SKILL, _fact(0, 400, 1000), cut=True),
-        *_call("c2", _SKILL, _fact(400, 1000, 1000)),
-    ]
-
-    first, second = skill_reads_from_events(events)
-
-    assert first.read == SkillRead(skill=_SKILL, path=_DOC)
-    assert second.read == _window(400, 1000, 1000)
-    assert (
-        documents_read_to_end([call.read for call in (first, second) if call.read]) == frozenset()
-    )
-
-
-def test_a_cut_page_does_not_void_the_pages_that_were_not_cut() -> None:
-    """Credit is per call: the same document read whole in another call is still a read."""
-    events = [
-        *_call("c1", _SKILL, _fact(0, 400, 1000), cut=True),
-        *_call("c2", _SKILL, _fact(0, 1000, 1000)),
-    ]
-
-    reads = [call.read for call in skill_reads_from_events(events) if call.read]
-
-    assert documents_read_to_end(reads) == {(_SKILL, _DOC)}

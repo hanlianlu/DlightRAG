@@ -11,12 +11,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from dlightrag.agent_modules.artifacts.tools import AttachArtifactArgs, attach_artifact_tool
-from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.application.answer.context import ContextAssembler
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
 from dlightrag.engine.agent.run.agentspace import RunAgentspace
-from dlightrag.engine.agent.run.compaction import CompactionOutcome
+from dlightrag.engine.agent.run.compaction import CompactionOutcome, CompactionUnavailable
 from dlightrag.engine.agent.run.composer import child_forbidden_tools
 from dlightrag.engine.agent.run.continuation_handles import MAX_SPILL_HANDLES
 from dlightrag.engine.agent.run.contract import EvidenceBacking
@@ -32,42 +32,29 @@ from dlightrag.engine.agent.sealed_artifact import SealedArtifact
 from dlightrag.engine.agent.session.entries import AssistantMessageEntry
 from dlightrag.engine.agent.session.ids import EntryId, ProjectionId, SessionId
 from dlightrag.engine.agent.session.projection import ContextProjection
+from dlightrag.engine.agent.session.registers import RequestSnapshot
 from dlightrag.engine.agent.skill_delivery import DeliveryLedger
-from dlightrag.engine.agent.skill_reads import RequiredRead, SkillRead
+from dlightrag.engine.agent.skill_reads import RequiredRead
 from dlightrag.engine.agent.skills import SealedArtifactDeclaration, SkillsBundle
 from dlightrag.engine.agent.tools.contracts import ToolResult
 from dlightrag.engine.agent.tools.files import ResourceReadRequest
 from dlightrag.engine.ai.messages import AssistantTurn
-from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.evidence.ledger import EvidenceLedger
 from dlightrag.engine.runtime.agentspace import CommittedSpillRecord
 from dlightrag.engine.runtime.settlements import InventoryPathRecord
 from tests.support.agent_browser import inert_browser_options
+from tests.support.answer_service import (
+    build_orchestrator,
+    owner_with_subagents,
+    prepared_child,
+)
 from tests.support.evidence import add_rows
 from tests.support.host_sandbox import HostEnvironment
-from tests.support.modules import RESEARCH_ACCEPTED, corpus_hosts, registry_of
+from tests.support.modules import registry_of
 from tests.support.tool_helpers import recording_tool_runtime, tool_runtime
 from tests.support.tool_shapes import ToolShape
 from tests.support.workspace_store import InMemoryWorkspaceStore
 from tests.unit.conftest import answer_image_policy, answer_model_profile
-
-
-def _orchestrator(*, model=None, retrieve=None, **options):
-
-    profile = answer_model_profile()
-
-    async def default_retrieve(_query: str):
-        return MagicMock(contexts={"chunks": [], "entities": [], "relationships": []}, trace={})
-
-    return RunOrchestrator(
-        hosts=corpus_hosts(retrieve or default_retrieve),
-        context_factory=ContextAssembler,
-        model_func=model,
-        stream_model_func=None,
-        model_profile=profile,
-        telemetry=NOOP_TELEMETRY,
-        **{"modules": registry_of(ToolShape(), Path()), "accepted": RESEARCH_ACCEPTED, **options},
-    )
 
 
 async def test_an_explicit_skill_request_goes_to_the_parent_and_not_to_its_children(
@@ -79,21 +66,54 @@ async def test_an_explicit_skill_request_goes_to_the_parent_and_not_to_its_child
         "---\nname: review\ndescription: Review plans.\n---\nbody",
         encoding="utf-8",
     )
-    orchestrator = _research_owner_with_subagents(tmp_path)
+    orchestrator = owner_with_subagents(tmp_path)
     orchestrator._skills = SkillsBundle(global_root=global_root, requested_skill="review")
 
     async def request_text(run) -> str:
-        messages = await run.context.control_turn(evidence=run.evidence, working=run.working)
+        messages = (
+            await run.context.control_turn(evidence=run.evidence, working=run.working)
+        ).messages
         return json.dumps(messages)
 
     parent = await request_text(orchestrator.prepare_run("question"))
-    child = await request_text(_prepared_child(orchestrator))
+    child = await request_text(prepared_child(orchestrator))
 
     assert "load_skill(name='review')" in parent
     assert "review: Review plans." in parent
     # A Child holds load_skill and sees the catalog, but the user's request was not made to it.
     assert "load_skill(name='review')" not in child
     assert "review: Review plans." in child
+
+
+def test_a_child_session_is_bound_with_the_protected_digests_of_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Child never attaches but may upload, so it is held to the documents the Run is."""
+    from dlightrag.engine.agent.run import orchestrator as orchestrator_module
+
+    global_root = tmp_path / "global"
+    (global_root / "card").mkdir(parents=True)
+    (global_root / "card" / "SKILL.md").write_text(
+        "---\nname: card\ndescription: A card.\n---\nbody", encoding="utf-8"
+    )
+    orchestrator = owner_with_subagents(tmp_path)
+    orchestrator._skills = SkillsBundle(global_root=global_root)
+    bound_to = []
+    real_bind = orchestrator_module.bind
+
+    def spy(modules, pins, composition, run):
+        bound_to.append(run)
+        return real_bind(modules, pins, composition, run)
+
+    monkeypatch.setattr(orchestrator_module, "bind", spy)
+
+    prepared_child(orchestrator)
+
+    catalog = orchestrator._skills.catalog() if orchestrator._skills else None
+    assert catalog is not None
+    expected = catalog.protected_digests()
+    assert expected and bound_to
+    assert all(run.protected_digests == expected for run in bound_to)
 
 
 def test_skills_bundle_tool_membership_differs_between_parent_and_child(tmp_path: Path) -> None:
@@ -111,11 +131,11 @@ def test_skills_bundle_tool_membership_differs_between_parent_and_child(tmp_path
     assert owner_skill_authority <= child_forbidden_tools(registry_of(ToolShape(), tmp_path))
 
 
-def test_research_preparation_composes_closed_host_tools() -> None:
+def test_preparation_composes_closed_host_tools() -> None:
     async def model(**_kwargs):
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    prepared = _orchestrator(model=model).prepare_run("question")
+    prepared = build_orchestrator(model=model).prepare_run("question")
     names = {tool.name for tool in prepared.tools}
     assert "search_knowledge_base" in names
     assert "subagent_status" not in names
@@ -128,7 +148,7 @@ async def test_parent_prompt_advertises_artifacts_only_with_workspace_tools(
     async def model(**_kwargs):
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    orchestrator = _orchestrator(model=model)
+    orchestrator = build_orchestrator(model=model)
     orchestrator.bind_agentspace(
         RunAgentspace(
             epoch=1,
@@ -138,16 +158,20 @@ async def test_parent_prompt_advertises_artifacts_only_with_workspace_tools(
         )
     )
     with_workspace = orchestrator.prepare_run("question")
-    without_workspace = _orchestrator(model=model).prepare_run("question")
+    without_workspace = build_orchestrator(model=model).prepare_run("question")
 
-    with_messages = await with_workspace.context.control_turn(
-        evidence=with_workspace.evidence,
-        working=with_workspace.working,
-    )
-    without_messages = await without_workspace.context.control_turn(
-        evidence=without_workspace.evidence,
-        working=without_workspace.working,
-    )
+    with_messages = (
+        await with_workspace.context.control_turn(
+            evidence=with_workspace.evidence,
+            working=with_workspace.working,
+        )
+    ).messages
+    without_messages = (
+        await without_workspace.context.control_turn(
+            evidence=without_workspace.evidence,
+            working=without_workspace.working,
+        )
+    ).messages
 
     assert "attach_artifact" in str(with_messages[0]["content"])
     assert "attach_artifact" not in str(without_messages[0]["content"])
@@ -234,20 +258,20 @@ async def test_e2_a_continuation_carries_the_note_the_parent_compacted(
         store=child_store,
         notes=await child_store.load_session_notes(session_id=session_id),
     )
-    orchestrator = _orchestrator(model=model)
+    orchestrator = build_orchestrator(model=model)
     orchestrator.bind_agentspace(
         child,
         child_store,
         session_notes=await child_store.load_session_notes(session_id=session_id),
     )
     prepared = orchestrator.prepare_run("continue the task")
-    first = await prepared.context.control_turn(
-        evidence=prepared.evidence, working=prepared.working
-    )
+    first = (
+        await prepared.context.control_turn(evidence=prepared.evidence, working=prepared.working)
+    ).messages
     prepared.working.record([{"role": "assistant", "content": "a further turn"}])
-    second = await prepared.context.control_turn(
-        evidence=prepared.evidence, working=prepared.working
-    )
+    second = (
+        await prepared.context.control_turn(evidence=prepared.evidence, working=prepared.working)
+    ).messages
 
     file = child.workspace / "notes" / "findings.md"
     assert file.read_text(encoding="utf-8") == content
@@ -276,7 +300,7 @@ def test_a_child_can_read_rendered_exactly_when_its_run_has_a_browser() -> None:
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
     def read_properties(*, browser: bool) -> dict[str, Any]:
-        orchestrator = _orchestrator(
+        orchestrator = build_orchestrator(
             model=model,
             **(inert_browser_options() if browser else {"resource_reader": AsyncMock()}),
         )
@@ -308,7 +332,7 @@ def test_child_preparation_excludes_every_parent_subagent_control() -> None:
     async def model(**_kwargs):
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    orchestrator = _orchestrator(model=model)
+    orchestrator = build_orchestrator(model=model)
     orchestrator._subagent_host = SubagentHost()  # same Host composition owner
     child = orchestrator.prepare_child_session(
         ChildRequest(objective="investigate"),
@@ -355,7 +379,7 @@ async def test_a_child_states_its_objective_once_and_a_steer_keeps_the_last_word
     async def model(**_kwargs):
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    orchestrator = _orchestrator(model=model)
+    orchestrator = build_orchestrator(model=model)
     orchestrator._subagent_host = SubagentHost()  # same Host composition owner
     objective = "Find every 2023 revenue figure."
     child = orchestrator.prepare_child_session(
@@ -392,7 +416,7 @@ async def test_a_child_states_its_objective_once_and_a_steer_keeps_the_last_word
     working.record([*searched("c1"), {"role": "user", "content": steer}])
     working.record(searched("c2"))
 
-    messages = await child.context.control_turn(evidence=child.evidence, working=working)
+    messages = (await child.context.control_turn(evidence=child.evidence, working=working)).messages
 
     assert "tmp/children/child-7/" in str(messages[0]["content"])
     assert sum(objective in str(message["content"]) for message in messages) == 1
@@ -401,43 +425,8 @@ async def test_a_child_states_its_objective_once_and_a_steer_keeps_the_last_word
     assert all(objective not in str(message["content"]) for message in messages[steer_at:])
 
 
-def _research_owner_with_subagents(tmp_path: Path, **options):
-    """A parent that can compose path tools, so capability and authority both exist."""
-    from dlightrag.engine.agent.run.children.subagents import SubagentHost
-
-    async def model(**_kwargs):
-        return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
-
-    orchestrator = _orchestrator(model=model, **options)
-    orchestrator.bind_agentspace(
-        RunAgentspace(
-            epoch=1,
-            workspace=tmp_path,
-            spill_dir=tmp_path / "spill",
-            environment=HostEnvironment(tmp_path),
-        )
-    )
-    orchestrator._subagent_host = SubagentHost()
-    return orchestrator
-
-
-def _prepared_child(orchestrator, **request_kwargs):
-    from dlightrag.engine.agent.run.children.subagents import ChildContextSnapshot, ChildRequest
-    from dlightrag.engine.agent.session.ids import EntryId, SessionId
-
-    return orchestrator.prepare_child_session(
-        ChildRequest(objective="investigate", **request_kwargs),
-        context_snapshot=ChildContextSnapshot.from_values(
-            parent_session_id=SessionId.new(),
-            parent_entry_id=EntryId.new(),
-            depth=0,
-            messages=[],
-        ),
-    )
-
-
 def _child_tools(orchestrator, **request_kwargs):
-    return {tool.name for tool in _prepared_child(orchestrator, **request_kwargs).tools}
+    return {tool.name for tool in prepared_child(orchestrator, **request_kwargs).tools}
 
 
 def test_a_childs_default_is_its_parents_capability_minus_authority(tmp_path: Path) -> None:
@@ -448,7 +437,7 @@ def test_a_childs_default_is_its_parents_capability_minus_authority(tmp_path: Pa
     it. Subtracting the authority groups instead means the two sets differ by exactly
     that table, which is what this pins (ADR 0025).
     """
-    orchestrator = _research_owner_with_subagents(tmp_path)
+    orchestrator = owner_with_subagents(tmp_path)
     forbidden = child_forbidden_tools(orchestrator._modules)
     parent_names = {tool.name for tool in orchestrator.prepare_run("question").tools}
     child_names = _child_tools(orchestrator)
@@ -473,9 +462,9 @@ def test_every_child_of_a_run_with_an_agent_browser_holds_the_browser_tool_unles
     tmp_path: Path,
 ) -> None:
     """The browser is capability: the table withholds nothing of it, and `tools` only narrows."""
-    orchestrator = _research_owner_with_subagents(tmp_path, **inert_browser_options())
+    orchestrator = owner_with_subagents(tmp_path, **inert_browser_options())
     parent = {tool.name for tool in orchestrator.prepare_run("question").tools}
-    child = {tool.name for tool in _prepared_child(orchestrator).tools}
+    child = {tool.name for tool in prepared_child(orchestrator).tools}
 
     assert "browser" in parent and "browser" in child
     assert _child_tools(orchestrator, tools=["browser"]) == {"browser", "ask_parent"}
@@ -486,7 +475,7 @@ def test_a_child_may_register_exactly_where_its_run_may_and_always_logs_in(
     tmp_path: Path, registration: bool
 ) -> None:
     """A Child's browser is its Run's, so the switch the Run was accepted with reaches it."""
-    orchestrator = _research_owner_with_subagents(
+    orchestrator = owner_with_subagents(
         tmp_path, **inert_browser_options(may_register=registration)
     )
 
@@ -496,7 +485,7 @@ def test_a_child_may_register_exactly_where_its_run_may_and_always_logs_in(
         ]["enum"]
         for tools in (
             orchestrator.prepare_run("question").tools,
-            _prepared_child(orchestrator).tools,
+            prepared_child(orchestrator).tools,
         )
     )
 
@@ -506,7 +495,7 @@ def test_a_child_may_register_exactly_where_its_run_may_and_always_logs_in(
 
 def test_an_explicit_tool_list_narrows_a_child_and_restores_nothing(tmp_path: Path) -> None:
     """`tools` only narrows: a name the Run does not offer or a Child may never hold is left out."""
-    orchestrator = _research_owner_with_subagents(tmp_path)
+    orchestrator = owner_with_subagents(tmp_path)
 
     narrowed = _child_tools(orchestrator, tools=["bash", "search_knowledge_base"])
     assert narrowed == {"bash", "search_knowledge_base", "ask_parent"}
@@ -526,17 +515,19 @@ async def test_a_child_narrowed_away_from_load_skill_is_not_shown_the_catalog(
     (global_root / "review" / "SKILL.md").write_text(
         "---\nname: review\ndescription: Review plans.\n---\nbody", encoding="utf-8"
     )
-    orchestrator = _research_owner_with_subagents(tmp_path)
+    orchestrator = owner_with_subagents(tmp_path)
     orchestrator._skills = SkillsBundle(global_root=global_root)
 
     async def request_text(run) -> str:
-        messages = await run.context.control_turn(evidence=run.evidence, working=run.working)
+        messages = (
+            await run.context.control_turn(evidence=run.evidence, working=run.working)
+        ).messages
         return json.dumps(messages)
 
-    default = await request_text(_prepared_child(orchestrator))
-    narrowed = await request_text(_prepared_child(orchestrator, tools=["search_knowledge_base"]))
+    default = await request_text(prepared_child(orchestrator))
+    narrowed = await request_text(prepared_child(orchestrator, tools=["search_knowledge_base"]))
     keeps_loader = await request_text(
-        _prepared_child(orchestrator, tools=["search_knowledge_base", "load_skill"])
+        prepared_child(orchestrator, tools=["search_knowledge_base", "load_skill"])
     )
 
     assert "review: Review plans." in default
@@ -630,7 +621,7 @@ async def test_a_parent_context_child_inherits_only_what_the_parent_has_settled(
     )
     assert isinstance(committed, TransactionCommit)
 
-    orchestrator = _research_owner_with_subagents(tmp_path)
+    orchestrator = owner_with_subagents(tmp_path)
     assert orchestrator._subagent_host is not None
     orchestrator._subagent_host.parent_session_id = session_id
     orchestrator.bind_child_context(
@@ -644,7 +635,9 @@ async def test_a_parent_context_child_inherits_only_what_the_parent_has_settled(
     child = orchestrator.prepare_child_session(
         ChildRequest(objective="investigate", context="parent"), context_snapshot=captured
     )
-    request = await child.context.control_turn(evidence=child.evidence, working=child.working)
+    request = (
+        await child.context.control_turn(evidence=child.evidence, working=child.working)
+    ).messages
 
     # The provider-ready request is accepted: no call is left without its output.
     response_input(request)
@@ -686,7 +679,7 @@ def test_child_admission_record_is_shared_and_idempotent_across_retry() -> None:
         "is_error": False,
         **tool_content_message_fields((part,)),
     }
-    orchestrator = _orchestrator(model=model)
+    orchestrator = build_orchestrator(model=model)
     orchestrator._image_budget = answer_image_policy(max_images=4).new_budget()
     orchestrator.restore_child_attachment_snapshots({"res-1": payload})
     context = ChildContextSnapshot.from_values(
@@ -730,7 +723,7 @@ async def test_compaction_handles_put_the_runs_spills_before_its_evidence(tmp_pa
     pins is the wiring: a Run that spilled a Tool output holds that handle even
     when the Evidence ledger is empty and the handle's own text is gone.
     """
-    orchestrator = _orchestrator()
+    orchestrator = build_orchestrator()
     store = _RecordingWorkspaceStore()
     store.spills = [_spill_record("spill_read_ab12")]
     orchestrator.bind_agentspace(
@@ -758,7 +751,7 @@ async def test_session_note_names_come_from_the_runs_working_copy(tmp_path: Path
     registry could disagree with the Inventory about what the Run holds. The
     `artifacts/` path proves the filter is a directory rule, not a file-pattern one.
     """
-    orchestrator = _orchestrator()
+    orchestrator = build_orchestrator()
     store = _RecordingWorkspaceStore()
     store.inventory = [
         _inventory_record("artifacts/report.md"),
@@ -800,7 +793,7 @@ async def test_compaction_carries_the_spill_handles_into_the_projection(tmp_path
     argument crosses and is covered by test_compaction.py, so it is recorded here
     rather than rebuilt for a snapshot shape this path does not own.
     """
-    orchestrator = _orchestrator()
+    orchestrator = build_orchestrator()
     store = _RecordingWorkspaceStore()
     store.spills = [_spill_record("spill_grep_7f21")]
     store.inventory = [_inventory_record("notes/plan.md", size_bytes=1_240)]
@@ -868,7 +861,7 @@ async def test_reading_a_spill_admits_no_evidence_and_mints_no_citation(tmp_path
     spill_dir = tmp_path / "spills"
     spill_dir.mkdir()
     (spill_dir / "spill_read_ab12.txt").write_text("line one\nline two\n", encoding="utf-8")
-    orchestrator = _orchestrator()
+    orchestrator = build_orchestrator()
     orchestrator.bind_agentspace(
         RunAgentspace(epoch=1, workspace=tmp_path, spill_dir=spill_dir, environment=MagicMock()),
         _RecordingWorkspaceStore(),
@@ -877,7 +870,7 @@ async def test_reading_a_spill_admits_no_evidence_and_mints_no_citation(tmp_path
     reader = orchestrator._resource_reader_for_run()
     assert reader is not None
     result = await reader(
-        ResourceReadRequest(resource_id="spill_read_ab12", url=None, focus=None, cursor=None),
+        ResourceReadRequest(resource_id="spill_read_ab12", url=None),
         MagicMock(),
     )
 
@@ -888,11 +881,14 @@ async def test_reading_a_spill_admits_no_evidence_and_mints_no_citation(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_a_spill_handle_is_not_a_web_resource_to_read_rendered(tmp_path: Path) -> None:
+@pytest.mark.parametrize("line_arguments", [{"offset": 2}, {"find": "line"}])
+async def test_a_spill_is_read_in_order_not_by_line_or_search(
+    tmp_path: Path, line_arguments: dict[str, Any]
+) -> None:
     spill_dir = tmp_path / "spills"
     spill_dir.mkdir()
-    (spill_dir / "spill_read_ab12.txt").write_text("line one\n", encoding="utf-8")
-    orchestrator = _orchestrator()
+    (spill_dir / "spill_read_ab12.txt").write_text("line one\nline two\n", encoding="utf-8")
+    orchestrator = build_orchestrator()
     orchestrator.bind_agentspace(
         RunAgentspace(epoch=1, workspace=tmp_path, spill_dir=spill_dir, environment=MagicMock()),
         _RecordingWorkspaceStore(),
@@ -901,9 +897,29 @@ async def test_a_spill_handle_is_not_a_web_resource_to_read_rendered(tmp_path: P
     reader = orchestrator._resource_reader_for_run()
     assert reader is not None
     result = await reader(
-        ResourceReadRequest(
-            resource_id="spill_read_ab12", url=None, focus=None, cursor=None, rendered=True
-        ),
+        ResourceReadRequest(resource_id="spill_read_ab12", url=None, **line_arguments),
+        MagicMock(),
+    )
+
+    assert result.is_error is True
+    assert "continue it with its cursor" in result.text_content
+
+
+@pytest.mark.asyncio
+async def test_a_spill_handle_is_not_a_web_resource_to_read_rendered(tmp_path: Path) -> None:
+    spill_dir = tmp_path / "spills"
+    spill_dir.mkdir()
+    (spill_dir / "spill_read_ab12.txt").write_text("line one\n", encoding="utf-8")
+    orchestrator = build_orchestrator()
+    orchestrator.bind_agentspace(
+        RunAgentspace(epoch=1, workspace=tmp_path, spill_dir=spill_dir, environment=MagicMock()),
+        _RecordingWorkspaceStore(),
+    )
+
+    reader = orchestrator._resource_reader_for_run()
+    assert reader is not None
+    result = await reader(
+        ResourceReadRequest(resource_id="spill_read_ab12", url=None, rendered=True),
         MagicMock(),
     )
 
@@ -943,7 +959,7 @@ async def test_the_summary_names_the_products_the_run_attached(tmp_path: Path) -
     """
     from dlightrag.engine.runtime.agentspace import RunArtifactRecord
 
-    orchestrator = _orchestrator()
+    orchestrator = build_orchestrator()
     store = _RecordingWorkspaceStore()
     store.artifacts = [
         RunArtifactRecord(
@@ -993,7 +1009,7 @@ def _one_passage_ledger() -> EvidenceLedger:
 # The provider-input anchor reads an Entry's recorded usage
 # ---------------------------------------------------------------------------
 
-#: The shape a Fast turn records: the Run's usage record, not the provider's payload.
+#: A usage record of a Run: counters nested under ``usage_details``, not the provider's flat payload.
 _RECORDED_USAGE_RECORD: dict[str, Any] = {
     "usage_details": {
         "prompt_tokens": 18_211,
@@ -1017,12 +1033,12 @@ def _assistant_entry(usage: object) -> AssistantMessageEntry:
 
 
 def test_anchor_reads_counters_out_of_a_recorded_usage_record() -> None:
-    """Regression: a Fast turn's usage record must not fail the next Request.
+    """Regression: a recorded usage record must not fail the next Request.
 
     The record nests the counters under ``usage_details`` with child and inclusive
     breakdowns beside them. Reading it as if it were the provider's own payload raised
-    ``TypeError: int() argument must be ... not 'dict'`` while assembling turn 0 of any
-    Research continuation on a lane whose previous turn was Fast, which surfaced as a
+    ``TypeError: int() argument must be ... not 'dict'`` while assembling turn 0 of a
+    continuation on a lane whose previous turn recorded one, which surfaced as a
     ``runtime_fault`` and failed the Run before its first provider call.
     """
     snapshot = SimpleNamespace(entries=[_assistant_entry(_RECORDED_USAGE_RECORD)])
@@ -1065,10 +1081,10 @@ def test_prompt_cache_notice_reads_a_recorded_usage_record() -> None:
 
 
 def test_recorded_child_usage_is_summed_not_dropped() -> None:
-    """A Fast turn's recorded usage still counts toward the child usage total.
+    """A turn's recorded usage record still counts toward the child usage total.
 
     Summing integers out of the recorded usage silently skipped the nested counters, so
-    a Run that followed a Fast turn under-reported what it spent.
+    a Run that followed such a turn under-reported what it spent.
     """
     total = usage_from_snapshot_entries(
         snapshot_entries=[_assistant_entry(_RECORDED_USAGE_RECORD)],
@@ -1127,7 +1143,7 @@ async def test_response_input_usage_stops_a_systematically_undercounted_request(
     runtime_context.state = MagicMock(turn_count=1)
     runtime_context.meta.plan_digest = "a" * 64
 
-    assembled = await _orchestrator().assemble_runtime_request(
+    assembled = await build_orchestrator().assemble_runtime_request(
         run,
         runtime_context,
     )
@@ -1148,15 +1164,17 @@ async def test_a_declined_compaction_still_assembles_the_request(tmp_path: Path)
     without ever calling the provider.
     """
     from dlightrag.engine.agent.run.orchestrator import PreparedRun
-    from dlightrag.engine.agent.session.registers import RequestSnapshot
+    from dlightrag.engine.agent.run.request_context import ComposedTurn
     from dlightrag.engine.agent.session.runtime import CompactionRequired
     from dlightrag.engine.ai.capacity import ModelProfile
 
-    orchestrator = _orchestrator()
+    orchestrator = build_orchestrator()
     context = MagicMock()
     context.observe_provider_input = MagicMock()
     context.accounted_input_tokens = MagicMock(return_value=200_000)
-    context.control_turn = AsyncMock(return_value=[{"role": "user", "content": "exact"}])
+    context.control_turn = AsyncMock(
+        return_value=ComposedTurn(messages=[{"role": "user", "content": "exact"}], stable_prefix=1)
+    )
     context.output_allowance = MagicMock(return_value=256)
     # The fixed envelope fits, so compaction is requested rather than refused as
     # an overflow: this test is about the decline, not the floor.
@@ -1190,6 +1208,76 @@ async def test_a_declined_compaction_still_assembles_the_request(tmp_path: Path)
     assert declined.turn_number == 4
 
 
+class _Recalls:
+    """A recall that says which Skills it was made for, and every set it was asked for."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, ...]] = []
+
+    async def __call__(self, loaded: tuple[str, ...]) -> str:
+        self.asked.append(loaded)
+        return f"Remembered about this owner (context only): for {', '.join(loaded) or 'nothing'}."
+
+
+async def _request_messages(orchestrator: RunOrchestrator, run: Any) -> str:
+    """The messages of the next request the Run composes, as the one string they serialize to."""
+    runtime_context = MagicMock()
+    runtime_context.snapshot = SimpleNamespace(active_projection=None, graph=None, entries=[])
+    runtime_context.operation_id = "operation-1"
+    runtime_context.state = MagicMock(turn_count=0)
+    runtime_context.meta.plan_digest = "a" * 64
+    request = await orchestrator.assemble_runtime_request(run, runtime_context)
+    assert isinstance(request, RequestSnapshot)
+    return request.messages_json
+
+
+async def test_the_recall_block_is_made_again_when_the_run_loads_a_skill(tmp_path: Path) -> None:
+    """What a Run remembers follows the work it does: a Skill's load changes the next request."""
+    orchestrator, recalls = owner_with_subagents(tmp_path), _Recalls()
+    orchestrator.bind_recall(recalls)
+    run = orchestrator.prepare_run("question")
+    ledger = orchestrator._delivery_ledger = DeliveryLedger()
+
+    first = await _request_messages(orchestrator, run)
+    ledger.record_load(skill="report-writing", verifier=None, required_reads=())
+    second = await _request_messages(orchestrator, run)
+    ledger.record_load(skill="source-research", verifier=None, required_reads=())
+    third = await _request_messages(orchestrator, run)
+
+    assert recalls.asked == [(), ("report-writing",), ("report-writing", "source-research")]
+    assert "for nothing." in first
+    # Each request carries the block as it then stood, and only that one.
+    assert "for report-writing." in second and "for nothing." not in second
+    assert "for report-writing, source-research." in third and "for report-writing." not in third
+    # A Child composes through the same orchestrator and carries the block as it then stands.
+    child = await _request_messages(orchestrator, prepared_child(orchestrator))
+    assert "for report-writing, source-research." in child
+    assert len(recalls.asked) == 3
+
+
+async def test_an_unchanged_set_of_loaded_skills_is_not_recalled_for_again(tmp_path: Path) -> None:
+    orchestrator, recalls = owner_with_subagents(tmp_path), _Recalls()
+    orchestrator.bind_recall(recalls)
+    run = orchestrator.prepare_run("question")
+    ledger = orchestrator._delivery_ledger = DeliveryLedger()
+    ledger.record_load(skill="report-writing", verifier=None, required_reads=())
+
+    for _ in range(3):
+        await _request_messages(orchestrator, run)
+    # Loading the same Skill again changes nothing the block depends on.
+    ledger.record_load(skill="report-writing", verifier=None, required_reads=())
+    await _request_messages(orchestrator, run)
+
+    assert recalls.asked == [("report-writing",)]
+
+
+async def test_a_run_with_no_recall_bound_composes_no_memory_block(tmp_path: Path) -> None:
+    orchestrator = owner_with_subagents(tmp_path)
+    run = orchestrator.prepare_run("question")
+
+    assert "Remembered" not in await _request_messages(orchestrator, run)
+
+
 def _terminal_snapshot(
     *, assistant_stop_reason: Literal["length", "stop"] | None
 ) -> SimpleNamespace:
@@ -1221,7 +1309,7 @@ def test_restoring_a_terminal_snapshot_keeps_the_provider_stop_reason(
     async def model(**_kwargs: Any) -> AssistantTurn:
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    orchestrator = _orchestrator(model=model)
+    orchestrator = build_orchestrator(model=model)
     prepared = orchestrator.prepare_run("question")
 
     orchestrator.restore_runtime_snapshot(
@@ -1246,7 +1334,6 @@ def _loaded_sealed_ledger() -> DeliveryLedger:
         required_reads=(
             RequiredRead(paths=("references/gate-grounding.md",), when="before the first number"),
         ),
-        read=SkillRead(skill="sealed-report", path="SKILL.md"),
         sealed_artifact=_SEALED,
     )
     return ledger
@@ -1256,7 +1343,7 @@ def test_an_attempt_that_attached_nothing_warns_of_no_delivery_but_still_labels_
     None
 ):
     """The warning follows an attached Artifact, whatever Skill ran; the label follows the seal."""
-    orchestrator = _orchestrator()
+    orchestrator = build_orchestrator()
     ledger = _loaded_sealed_ledger()
     orchestrator._delivery_ledger = ledger
 
@@ -1266,7 +1353,10 @@ def test_an_attempt_that_attached_nothing_warns_of_no_delivery_but_still_labels_
 
     ledger.record_attachment("artifacts/report.html")
     attached = orchestrator.delivery_findings()
-    assert any(line.startswith("not read: references/gate-grounding.md") for line in attached.lines)
+    assert any(
+        line.startswith("not read: skills/sealed-report/references/gate-grounding.md")
+        for line in attached.lines
+    )
     assert attached.unsealed_labels == ("Unsealed memo",)
 
     ledger.record_sealed_attestation("sealed-report")
@@ -1275,20 +1365,13 @@ def test_an_attempt_that_attached_nothing_warns_of_no_delivery_but_still_labels_
 
 def test_a_sealed_skill_attested_in_this_run_does_not_need_reads_or_a_clean_verifier() -> None:
     """Attestation is the gate; a skipped read is evidence, not a completion refusal on its own."""
-    orchestrator = _orchestrator()
+    orchestrator = build_orchestrator()
     ledger = DeliveryLedger()
     ledger.record_load(
         skill="sealed-report",
         verifier="scripts/validate_model.py",
         required_reads=(
             RequiredRead(paths=("references/gate-grounding.md",), when="before the first number"),
-        ),
-        read=SkillRead(
-            skill="sealed-report",
-            path="SKILL.md",
-            start=0,
-            end=10,
-            document_chars=10,
         ),
         sealed_artifact=_SEALED,
     )
@@ -1319,7 +1402,7 @@ def _load_events(call_id: str, outcome: str) -> list[tuple[str, dict[str, object
     base = {"call_id": call_id, "tool_name": "load_skill", "object_label": "case-skill"}
     return [
         ("tool_start", {"call_id": call_id, "tool_name": "load_skill"}),
-        ("tool_progress", {**base, "skill_path": "SKILL.md"}),
+        ("tool_progress", dict(base)),
         ("tool_end", {**base, "outcome": outcome}),
     ]
 
@@ -1363,7 +1446,7 @@ def test_a_resumed_attempt_labels_the_answer_for_a_skill_an_earlier_attempt_load
     async def model(**_kwargs: Any) -> AssistantTurn:
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    orchestrator = _orchestrator(model=model)
+    orchestrator = build_orchestrator(model=model)
     orchestrator._skills = SkillsBundle(builtin_root=_case_skill_root(tmp_path))
     orchestrator.prepare_run("question")  # the resumed attempt: a new, empty ledger
     assert orchestrator.delivery_findings().unsealed_labels == ()
@@ -1379,12 +1462,193 @@ def test_a_resumed_attempt_labels_the_answer_for_a_skill_an_earlier_attempt_load
     assert _label_unsealed("The answer.", labels) == "**Unsealed memo**\n\nThe answer."
 
 
+def test_a_new_run_starts_from_what_the_sessions_earlier_runs_activated_and_read(
+    tmp_path: Path,
+) -> None:
+    """A required read counts in the Session, and a SKILL.md it was handed is not handed again."""
+    from dlightrag.engine.agent.skill_reads import Activation
+
+    orchestrator = build_orchestrator(model=AsyncMock())
+    orchestrator._skills = SkillsBundle(builtin_root=_case_skill_root(tmp_path))
+    orchestrator.prepare_run("question")
+    card = "references/a.md"
+    activation = Activation("case-skill", "builtin", "c" * 64, ((card, "a" * 64),), True)
+    earlier_run = [
+        ("tool_end", {"call_id": "e1", "tool_name": "load_skill", "facts": activation.facts()}),
+        (
+            "tool_end",
+            {
+                "call_id": "e2",
+                "tool_name": "read",
+                "facts": {
+                    "path": f"skills/case-skill/{card}",
+                    "line_start": 1,
+                    "line_end": 5,
+                    "total_lines": 5,
+                    "sha256": "a" * 64,
+                },
+            },
+        ),
+    ]
+    ledger = orchestrator._delivery_ledger
+    assert ledger is not None and ledger.record.read_to_end() == frozenset()
+
+    orchestrator.restore_delivery_record(
+        _load_events("c1", "succeeded"), session_runs=[earlier_run]
+    )
+
+    assert ledger.record.read_to_end() == {("case-skill", card)}
+    assert ledger.record.shown == {("case-skill", "c" * 64)}
+    # What a Run's own earlier attempts recorded is restored too, after the Session's.
+    assert ledger.loaded_skills() == ("case-skill",)
+
+
+def _earlier_run_that_handed_over_and_read(
+    card: str, *, entry_sequence: int | None = None
+) -> list[tuple[str, dict[str, Any]]]:
+    """An earlier Run that was handed the SKILL.md in the Session entry ``entry_sequence`` (which the
+    Runtime states on the settlement, and a record made before it did not) and read a card."""
+    from dlightrag.engine.agent.skill_reads import Activation
+
+    activation = Activation("case-skill", "builtin", "c" * 64, ((card, "a" * 64),), True)
+    page = {
+        "path": f"skills/case-skill/{card}",
+        "line_start": 1,
+        "line_end": 5,
+        "total_lines": 5,
+        "sha256": "a" * 64,
+    }
+    return [
+        (
+            "tool_end",
+            {
+                "call_id": "e1",
+                "tool_name": "load_skill",
+                "facts": activation.facts(),
+                **({} if entry_sequence is None else {"entry_sequence": entry_sequence}),
+            },
+        ),
+        ("tool_end", {"call_id": "e2", "tool_name": "read", "facts": page}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("entry_sequence", "still_in_context"),
+    [
+        pytest.param(9, True, id="after-the-first-retained-entry"),
+        pytest.param(8, True, id="at-the-first-retained-entry"),
+        pytest.param(7, False, id="before-the-boundary"),
+        pytest.param(None, False, id="not-stated"),
+    ],
+)
+def test_a_compacted_branch_is_told_again_only_the_skill_md_the_compaction_summarized(
+    tmp_path: Path, entry_sequence: int | None, still_in_context: bool
+) -> None:
+    """A page handed in an entry the compaction kept (entry 8 on) is still in front of the model and
+    is not sent again; one handed before the boundary was summarized away, so a load hands it over
+    again. Where the record does not say which, the page is not counted. The reads stand either way."""
+    orchestrator = build_orchestrator(model=AsyncMock())
+    orchestrator._skills = SkillsBundle(builtin_root=_case_skill_root(tmp_path))
+    orchestrator.prepare_run("question")
+    ledger = orchestrator._delivery_ledger
+    assert ledger is not None
+
+    orchestrator.restore_delivery_record(
+        [],
+        session_runs=[
+            _earlier_run_that_handed_over_and_read("references/a.md", entry_sequence=entry_sequence)
+        ],
+        retained_from=8,
+    )
+
+    assert ledger.record.shown == ({("case-skill", "c" * 64)} if still_in_context else set())
+    assert ledger.record.read_to_end() == {("case-skill", "references/a.md")}
+
+
+def test_a_branch_that_was_never_compacted_keeps_every_skill_md_it_was_handed(
+    tmp_path: Path,
+) -> None:
+    orchestrator = build_orchestrator(model=AsyncMock())
+    orchestrator._skills = SkillsBundle(builtin_root=_case_skill_root(tmp_path))
+    orchestrator.prepare_run("question")
+    ledger = orchestrator._delivery_ledger
+    assert ledger is not None
+
+    orchestrator.restore_delivery_record(
+        [], session_runs=[_earlier_run_that_handed_over_and_read("references/a.md")]
+    )
+
+    assert ledger.record.shown == {("case-skill", "c" * 64)}
+
+
+@pytest.mark.asyncio
+async def test_a_compaction_the_run_commits_voids_the_skill_md_it_handed_over(
+    tmp_path: Path,
+) -> None:
+    from dlightrag.engine.agent.skill_reads import Activation
+
+    orchestrator = build_orchestrator(model=AsyncMock())
+    orchestrator._skills = SkillsBundle(builtin_root=_case_skill_root(tmp_path))
+    orchestrator.prepare_run("question")
+    orchestrator.bind_agentspace(
+        RunAgentspace(epoch=1, workspace=tmp_path, spill_dir=tmp_path, environment=MagicMock()),
+        _RecordingWorkspaceStore(),
+    )
+    ledger = orchestrator._delivery_ledger
+    assert ledger is not None
+    ledger.record.activate(Activation("case-skill", "builtin", "c" * 64, body=True))
+    assert ledger.record.shown == {("case-skill", "c" * 64)}
+
+    class _Coordinator:
+        def __init__(self, *, declines: bool) -> None:
+            self.declines = declines
+
+        async def prepare(self, _snapshot: object, **_kwargs: Any):
+            if self.declines:
+                raise CompactionUnavailable("no complete exchange to summarize")
+            return (
+                ContextProjection(
+                    projection_id=ProjectionId.new(),
+                    first_retained_sequence=1,
+                    covered_through_sequence=0,
+                    summary=None,
+                ),
+                CompactionOutcome(
+                    covered_through_sequence=0,
+                    first_retained_sequence=1,
+                    accounted_before=100,
+                    accounted_after=50,
+                    summary_chars=0,
+                    hierarchical=False,
+                    tail_target_tokens=0,
+                ),
+            )
+
+    run = MagicMock()
+    run.model_profile = answer_model_profile()
+    run.evidence = EvidenceLedger()
+    run.context.corrected_input_tokens.return_value = 100
+    run.trace = {}
+    context = MagicMock(session_id=SessionId.new(), snapshot=MagicMock())
+
+    orchestrator._compaction_coordinator = lambda _run: _Coordinator(declines=True)  # type: ignore[method-assign]
+    await orchestrator.compact_runtime_context(run, context, attempt=1)
+    assert ledger.record.shown == {("case-skill", "c" * 64)}, (
+        "a declined compaction summarizes nothing"
+    )
+
+    orchestrator._compaction_coordinator = lambda _run: _Coordinator(declines=False)  # type: ignore[method-assign]
+    await orchestrator.compact_runtime_context(run, context, attempt=1)
+    assert ledger.record.shown == set()
+    assert ledger.record.activation("case-skill") is not None
+
+
 @pytest.mark.parametrize(("sealed", "labels"), [(True, ()), (False, ("Unsealed memo",))])
 async def test_a_resumed_attempt_follows_the_gates_verdict_on_an_attached_sealed_artifact(
     tmp_path: Path, sealed: bool, labels: tuple[str, ...]
 ) -> None:
     """Attach, defer, resume: an attested attach comes back from the Run's events; a refused one does not."""
-    orchestrator = _orchestrator(model=AsyncMock())
+    orchestrator = build_orchestrator(model=AsyncMock())
     orchestrator._skills = SkillsBundle(builtin_root=_case_skill_root(tmp_path))
     orchestrator.prepare_run("question")
     orchestrator.restore_delivery_record(_load_events("c1", "succeeded"))
@@ -1399,7 +1663,7 @@ def test_restoring_a_snapshot_without_an_assistant_turn_states_the_model_stopped
     async def model(**_kwargs: Any) -> AssistantTurn:
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
 
-    orchestrator = _orchestrator(model=model)
+    orchestrator = build_orchestrator(model=model)
     prepared = orchestrator.prepare_run("question")
 
     orchestrator.restore_runtime_snapshot(prepared, _terminal_snapshot(assistant_stop_reason=None))
@@ -1409,7 +1673,7 @@ def test_restoring_a_snapshot_without_an_assistant_turn_states_the_model_stopped
 
 def test_a_goal_cannot_complete_while_a_sealed_skill_delivery_is_unattested() -> None:
     """The goal tool's completion gate reuses the attempt's delivery evidence, not a second rule."""
-    orchestrator = _orchestrator()
+    orchestrator = build_orchestrator()
     assert orchestrator.goal_completion_refusal() is None
 
     ledger = DeliveryLedger()
@@ -1418,13 +1682,6 @@ def test_a_goal_cannot_complete_while_a_sealed_skill_delivery_is_unattested() ->
         verifier="scripts/validate_model.py",
         required_reads=(
             RequiredRead(paths=("references/gate-grounding.md",), when="before the first number"),
-        ),
-        read=SkillRead(
-            skill="sealed-report",
-            path="SKILL.md",
-            start=0,
-            end=10,
-            document_chars=10,
         ),
         sealed_artifact=_SEALED,
     )
@@ -1442,14 +1699,18 @@ def test_a_goal_cannot_complete_while_a_sealed_skill_delivery_is_unattested() ->
         required_reads=(
             RequiredRead(paths=("references/gate-grounding.md",), when="before the first number"),
         ),
-        read=SkillRead(
-            skill="sealed-report",
-            path="references/gate-grounding.md",
-            start=0,
-            end=10,
-            document_chars=10,
-        ),
         sealed_artifact=_SEALED,
+    )
+    ledger.record_call(
+        tool_name="read",
+        facts={
+            "path": "skills/sealed-report/references/gate-grounding.md",
+            "line_start": 1,
+            "line_end": 10,
+            "total_lines": 10,
+            "sha256": "a" * 64,
+        },
+        failed=False,
     )
     ledger.record_execution(
         tool_name="bash",
@@ -1464,19 +1725,12 @@ def test_a_goal_cannot_complete_while_a_sealed_skill_delivery_is_unattested() ->
 
 def test_a_corrected_sealed_artifact_clears_the_earlier_refusal_and_can_complete() -> None:
     """One refused attempt must not poison complete after the same Skill's gate attests a retry."""
-    orchestrator = _orchestrator()
+    orchestrator = build_orchestrator()
     ledger = DeliveryLedger()
     ledger.record_load(
         skill="sealed-report",
         verifier="scripts/validate_model.py",
         required_reads=(),
-        read=SkillRead(
-            skill="sealed-report",
-            path="SKILL.md",
-            start=0,
-            end=10,
-            document_chars=10,
-        ),
         sealed_artifact=_SEALED,
     )
     orchestrator._delivery_ledger = ledger

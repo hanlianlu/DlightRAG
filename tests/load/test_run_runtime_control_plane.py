@@ -156,7 +156,6 @@ async def test_10k_addressable_clients_keep_the_control_plane_bounded() -> None:
             envelope = run_envelope(
                 shape.kind,
                 key=f"client-{index:05d}",
-                mode=shape.mode or "fast",
                 workspace_count=shape.workspace_count,
             )
             started = _operation_started()
@@ -360,11 +359,15 @@ async def test_10k_addressable_clients_keep_the_control_plane_bounded() -> None:
             "retrieval": sum(
                 query_submission(index).kind == "retrieval" for index in range(_QUERY_SUBMISSIONS)
             ),
-            "fast_answer": sum(
-                query_submission(index).mode == "fast" for index in range(_QUERY_SUBMISSIONS)
+            "single_workspace_answer": sum(
+                query_submission(index).kind == "answer"
+                and query_submission(index).workspace_count == 1
+                for index in range(_QUERY_SUBMISSIONS)
             ),
-            "research_answer": sum(
-                query_submission(index).mode == "research" for index in range(_QUERY_SUBMISSIONS)
+            "ten_workspace_answer": sum(
+                query_submission(index).kind == "answer"
+                and query_submission(index).workspace_count == 10
+                for index in range(_QUERY_SUBMISSIONS)
             ),
         }
         mutation_counts = {

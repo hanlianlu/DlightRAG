@@ -7,12 +7,12 @@ import errno
 import io
 import shutil
 import threading
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from opentelemetry.trace import StatusCode
@@ -26,10 +26,7 @@ from dlightrag.application.answer.capabilities import (
     RequestModelContext,
 )
 from dlightrag.application.answer.errors import CurrentImagePayloadError
-from dlightrag.application.answer.execution.contracts import AnswerExecutorSettings
-from dlightrag.application.answer.execution.executor import (
-    AnswerExecutor,
-)
+from dlightrag.application.answer.execution.driver import validate_pinned_agent_run_plan
 from dlightrag.application.answer.execution.finish import publication_plan, stage_publications
 from dlightrag.application.answer.execution.input import (
     AnswerRunRequest,
@@ -40,20 +37,13 @@ from dlightrag.application.answer.execution.input import (
     in_memory_attachment_loader,
     new_resource_identity,
 )
-from dlightrag.application.answer.execution.mode_resolution import (
-    ensure_resolved_mode,
-    route_with_model,
-)
-from dlightrag.application.answer.highlights import SemanticHighlightSettings
 from dlightrag.application.answer.image_capability import AnswerImageCapability
 from dlightrag.application.answer.model_runtime import AnswerModelRuntime
-from dlightrag.application.answer.research.driver import validate_pinned_agent_run_plan
 from dlightrag.application.answer.resources.resolver import (
     AnswerResourceResolver,
     AnswerResourceSettings,
     answer_run_resources,
 )
-from dlightrag.application.answer.router import AnswerModeRouter
 from dlightrag.application.config.sections import AgentBrowserConfig
 from dlightrag.application.errors import CorpusUnavailableError
 from dlightrag.engine.agent.environment.layers import DeclaredLayers
@@ -92,13 +82,12 @@ from dlightrag.engine.agent.session.transactions import (
     RegisterExpectation,
     SessionTransaction,
 )
-from dlightrag.engine.ai.bindings import BrowserStep, pinned_bindings
+from dlightrag.engine.ai.bindings import BrowserStep
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
 from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
 from dlightrag.engine.ai.reasoning import best_effort_reasoning_profile
 from dlightrag.engine.ai.scheduler import ModelScheduler
-from dlightrag.engine.ai.settings import MODEL_ROLE_NAMES, ModelSettings
-from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
+from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.dependencies import (
     MAX_DEPENDENCY_DEFERRALS,
     DependencyRetriesExhausted,
@@ -115,25 +104,23 @@ from dlightrag.engine.runtime.records import (
 )
 from dlightrag.engine.web_sources.contracts import WebSearchRequest
 from tests.support.agent_browser import FakeProvider, browser_settings, idle_accounts_binding
+from tests.support.answer_service import build_answer_executor, pinned_roles
 from tests.support.assembly import stand_in_for_assembly
 from tests.support.dns import public_dns
 from tests.support.evidence import evidence
-from tests.support.host_sandbox import HostSandboxProvider
 from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 from tests.support.model_connections import (
     StaticBindings,
     StaticBindingsSource,
     StaticPosition,
-    static_source,
 )
 from tests.support.modules import (
-    RESEARCH_ACCEPTED,
-    RESEARCH_PLAN,
+    ACCEPTED,
+    PLAN,
     corpus_hosts,
     registry_of,
-    replacing,
 )
-from tests.support.plans import fast_run_plan
+from tests.support.plans import agent_run_plan
 from tests.support.session_turns import commit_turn
 from tests.support.tool_shapes import ToolShape
 from tests.unit.conftest import OtlpExport, answer_image_policy
@@ -284,7 +271,7 @@ async def _compact_lane(
     lane_id: LaneId,
     goal: str,
 ) -> Any:
-    """Commit one compaction covering a Lane's head, as Fast and Research commit one."""
+    """Commit one compaction covering a Lane's head, as a Run commits one."""
     from datetime import UTC
     from datetime import datetime as moment
 
@@ -397,52 +384,6 @@ async def test_a_fork_refuses_a_projection_its_point_never_had() -> None:
     assert raised.value.kind == "fork_point_stale"
 
 
-async def test_a_run_missing_the_plan_of_a_mode_it_may_resolve_to_is_refused_before_routing() -> (
-    None
-):
-    """Acceptance pinned a Plan for every valid mode, so a Run that holds fewer was accepted by an
-    earlier release: it is refused at the door, and no model is asked where it should run."""
-    from dlightrag.application.answer.execution.input import AnswerRunInput
-    from dlightrag.application.answer.records.routing import RoutingRecord
-
-    store = MagicMock(
-        load_routing=AsyncMock(
-            return_value=RoutingRecord(
-                requested_mode="auto",
-                valid_modes=("fast", "research"),
-                resolved_mode=None,
-                agent_session_id=SessionId.new().value,
-                agent_lane_id="main",
-                source_lane_id=None,
-            )
-        )
-    )
-    models = MagicMock()
-    models.new_highlight_model.side_effect = AssertionError("routing ran")
-    request = AnswerRunInput(
-        query="why",
-        workspaces=("default",),
-        pinned_models=_pinned_models(),
-        context_policy_revision=CONTEXT_POLICY_REVISION,
-        evidence_schema_revision=EVIDENCE_SCHEMA_REVISION,
-        idempotency_fingerprint="one-plan",
-        resource_identity=new_resource_identity(),
-        agent_session_id=SessionId.new().value,
-        agent_lane_id="main",
-        fast_run_plan=fast_run_plan(),
-    )
-
-    with pytest.raises(IncompatibleActiveRunError, match="research Plan"):
-        await ensure_resolved_mode(
-            cast(Any, store),
-            models,
-            cast(RunSession, MagicMock(owner_id="owner", run_id="run")),
-            request,
-            cast(Any, StaticBindings()),
-            history=[],
-        )
-
-
 def _routing_record(
     session_id: str,
     *,
@@ -453,9 +394,6 @@ def _routing_record(
     from dlightrag.application.answer.records.routing import RoutingRecord
 
     return RoutingRecord(
-        requested_mode="fast",
-        valid_modes=("fast",),
-        resolved_mode="fast",
         agent_session_id=session_id,
         agent_lane_id=agent_lane_id,
         source_lane_id=None,
@@ -466,49 +404,6 @@ def _routing_record(
 
 def _fingerprint(role: str) -> ModelInvocationFingerprint:
     return ModelInvocationFingerprint("openai", f"test-{role}", None, "chat_completion")
-
-
-def _pinned_roles() -> dict[str, Any]:
-    """The models `_pinned_models` states, role by role."""
-    return {role: ModelSettings(model=f"test-{role}") for role in MODEL_ROLE_NAMES}
-
-
-def _executor(**overrides: Any) -> AnswerExecutor:
-    executor = AnswerExecutor(
-        **{
-            "store": MagicMock(),
-            "blob_store": MagicMock(),
-            "warm": Mock(),
-            "retrieve": AsyncMock(),
-            "planning": MagicMock(),
-            "models": MagicMock(),
-            "capabilities": MagicMock(),
-            "resources": MagicMock(),
-            "settings": AnswerExecutorSettings(
-                default_top_k=10,
-                default_chunk_top_k=20,
-                semantic_highlights=SemanticHighlightSettings(
-                    enabled=True,
-                    timeout=10.0,
-                    max_concurrency=8,
-                    batch_size=8,
-                    max_input_chars=4096,
-                    cache_size=500,
-                ),
-            ),
-            "telemetry": NOOP_TELEMETRY,
-            # The models a Run accepted before the pin existed was accepted with (`_pinned_models`).
-            "bindings": static_source(ModelSettings(model="test-default"), **_pinned_roles()),
-            "agent_layers": DeclaredLayers(),
-            "sandbox": HostSandboxProvider(),
-            "modules": registry_of(ToolShape(environment=True), Path()),
-            **overrides,
-        }
-    )
-
-    # These unit doubles replace execution; dedicated model-contract tests exercise preflight.
-    executor.validate_active_prepared_input = Mock()
-    return executor
 
 
 async def test_markdown_artifacts_keep_independent_citation_sources(tmp_path: Path) -> None:
@@ -576,7 +471,7 @@ async def test_markdown_artifacts_keep_independent_citation_sources(tmp_path: Pa
     assert content_by_filename["appendix.md"] == b"Appendix fact [2-1]."
 
 
-async def test_research_declarations_include_every_configured_surface_without_binding(
+async def test_declarations_include_every_configured_surface_without_binding(
     monkeypatch,
 ) -> None:
     from dlightrag.agent_modules.artifacts.module import ArtifactsModule
@@ -590,7 +485,7 @@ async def test_research_declarations_include_every_configured_surface_without_bi
     from dlightrag.engine.agent.tools.contracts import (
         ToolDeclaration,
     )
-    from tests.support.modules import allowlist_egress, door_declarations
+    from tests.support.modules import door_declarations
 
     async def memory_capability(**_kwargs: Any) -> tuple[bool, int]:
         return enabled, 0
@@ -599,7 +494,7 @@ async def test_research_declarations_include_every_configured_surface_without_bi
         return (
             CorpusModule(),
             ResourcesModule(),
-            EnvironmentModule(available=True, egress=allowlist_egress),
+            EnvironmentModule(available=True, layers=DeclaredLayers()),
             ArtifactsModule(available=True),
             ChildSessionsModule(),
             ProfileMemoryModule(MagicMock(), capability=memory_capability),
@@ -783,7 +678,7 @@ async def test_a_deployment_allows_registration_only_with_an_agent_browser_and_t
         assert await components.agent_accounts.may_register(owner_id="alice") is False
 
 
-async def test_a_research_runs_browser_tool_drives_the_browser_it_was_given(
+async def test_a_runs_browser_tool_drives_the_browser_it_was_given(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from dlightrag.engine.agent.run.agent_browser.contracts import (
@@ -822,7 +717,7 @@ async def test_a_research_runs_browser_tool_drives_the_browser_it_was_given(
     await run_browser.aclose()
 
 
-async def test_a_research_runs_browser_tool_acts_on_the_agent_accounts_it_was_given(
+async def test_a_runs_browser_tool_acts_on_the_agent_accounts_it_was_given(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from dlightrag.engine.agent.run.agent_browser.contracts import (
@@ -855,7 +750,7 @@ async def test_a_research_runs_browser_tool_acts_on_the_agent_accounts_it_was_gi
     assert refused.is_error and refused.text_content.startswith("Agent Accounts are unavailable")
 
 
-async def test_a_research_runs_materialize_tool_copies_from_the_registry_it_was_given(
+async def test_a_runs_materialize_tool_copies_from_the_registry_it_was_given(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from dlightrag.engine.agent.run.agentspace import RunAgentspace
@@ -919,7 +814,7 @@ def test_a_deployment_reports_the_chromium_sandbox_it_configures_for_its_agent_b
 
 async def test_closing_the_executor_closes_the_browser_pool() -> None:
     provider = FakeProvider()
-    executor = _executor(
+    executor = build_answer_executor(
         browser=AgentBrowserBinding(provider, browser_settings(), idle_accounts_binding())
     )
 
@@ -938,12 +833,12 @@ async def test_acceptance_plan_matches_runtime_tool_composition(tmp_path: Path) 
     from dlightrag.engine.agent.run.children.subagents import SubagentHost
     from dlightrag.engine.agent.run.composer import bind, compose, restore_pins
     from tests.support.host_sandbox import HostEnvironment
-    from tests.support.modules import allowlist_egress, door_declarations, run_services
+    from tests.support.modules import door_declarations, run_services
 
     modules = (
         CorpusModule(),
         ResourcesModule(),
-        EnvironmentModule(available=True, egress=allowlist_egress),
+        EnvironmentModule(available=True, layers=DeclaredLayers()),
         ArtifactsModule(available=True),
         ChildSessionsModule(),
         SkillsModule(None),
@@ -961,10 +856,10 @@ async def test_acceptance_plan_matches_runtime_tool_composition(tmp_path: Path) 
         resource_reader=read_resource,
         environment=HostEnvironment(tmp_path),
         artifacts_root=tmp_path / "artifacts",
-        publication_limits=_executor()._settings.publication,
+        publication_limits=build_answer_executor()._settings.publication,
         subagent_host=SubagentHost(model_guidance=""),
     )
-    pins = restore_pins(modules, RESEARCH_ACCEPTED, run)
+    pins = restore_pins(modules, ACCEPTED, run)
     runtime_tools = bind(modules, pins, compose(modules, pins), run)
     runtime_by_name = {tool.name: tool for tool in runtime_tools}
     runtime_surface = tuple(runtime_by_name[tool.name] for tool in accepted)
@@ -1007,11 +902,6 @@ def test_execution_rejects_tools_that_differ_from_the_accepted_agent_plan() -> N
     request = MagicMock(agent_run_plan=plan, context_policy_revision="policy-1")
 
     validate_pinned_agent_run_plan(request, (accepted_tool,))
-    with pytest.raises(IncompatibleActiveRunError, match="missing"):
-        validate_pinned_agent_run_plan(
-            MagicMock(agent_run_plan=None),
-            (accepted_tool,),
-        )
     with pytest.raises(IncompatibleActiveRunError, match="differs"):
         validate_pinned_agent_run_plan(
             request,
@@ -1145,37 +1035,31 @@ def test_a_resume_under_rotated_database_credentials_mints_the_same_handles(
 
 
 @pytest.mark.parametrize(
-    ("chain", "renderer", "browser_expected", "asked"),
+    ("chain", "renderer", "asked"),
     [
         pytest.param(
             ("exa", "tavily", "deepseek", "browser"),
-            True,
             True,
             ["exa+tavily+deepseek", "browser"],
             id="ends-in-browser",
         ),
         pytest.param(
-            ("exa", "tavily"), True, True, ["exa+tavily"], id="a-chain-without-it-has-no-browser"
+            ("exa", "tavily"), True, ["exa+tavily"], id="a-chain-without-it-has-no-browser"
         ),
-        pytest.param(("browser",), True, True, ["browser"], id="no-hosted-provider"),
+        pytest.param(("browser",), True, ["browser"], id="no-hosted-provider"),
         pytest.param(
-            ("exa", "browser", "tavily"), True, True, ["exa", "browser", "tavily"], id="between"
+            ("exa", "browser", "tavily"), True, ["exa", "browser", "tavily"], id="between"
         ),
-        pytest.param(("browser", "exa"), True, True, ["browser", "exa"], id="first"),
-        pytest.param(
-            ("exa", "browser", "tavily"), False, False, ["exa+tavily"], id="fast-has-no-browser"
-        ),
+        pytest.param(("browser", "exa"), True, ["browser", "exa"], id="first"),
         pytest.param(
             ("exa", "browser", "tavily"),
             False,
-            True,
             ["exa+browser+tavily"],
-            id="research-without-one-passes-it-over",
+            id="a-run-without-one-passes-it-over",
         ),
-        pytest.param(("browser",), False, True, [], id="research-without-one-and-nothing-hosted"),
+        pytest.param(("browser",), False, [], id="a-run-without-one-and-nothing-hosted"),
         pytest.param(
             ("deepseek", "browser", "exa"),
-            True,
             True,
             ["deepseek", "browser", "exa"],
             id="deepseek-first",
@@ -1186,14 +1070,12 @@ async def test_a_run_tries_hosted_providers_and_its_browser_in_the_pinned_order(
     monkeypatch: pytest.MonkeyPatch,
     chain: tuple[str, ...],
     renderer: bool,
-    browser_expected: bool,
     asked: list[str],
 ) -> None:
     """The pinned chain decides what a Run asks, and when.
 
-    The browser is a position only where the chain names it. A Run with no renderer asks the
-    hosted providers around it as one. Fast has none by design and skips the position; a Research
-    Run whose deployment has none (or turned it off after the chain was published) hands it to the
+    The browser is a position only where the chain names it. A Run with no renderer, because its
+    deployment has none (or turned it off after the chain was published), hands the position to the
     hosted step, which passes it over as unavailable and says so.
     """
 
@@ -1220,7 +1102,6 @@ async def test_a_run_tries_hosted_providers_and_its_browser_in_the_pinned_order(
         ),
         page_renderer=render if renderer else None,
         resource_identity=new_resource_identity(),
-        browser_expected=browser_expected,
     )
 
     await registry.read(registry.manifest()[0].resource_id, max_window_tokens=2000)
@@ -1267,10 +1148,9 @@ async def test_a_runs_web_chains_are_those_of_the_revision_it_pinned_and_not_the
     async def resolved_on(revision: str) -> Any:
         return await resolver.resolve(
             [ResourceInput(url="https://example.com/report")],
-            bindings=await pinned_bindings(source, revision),
+            bindings=await source.at(revision),
             models=_request_models(query_images=False, vlm_images=False),
             confirm_image_context=AsyncMock(),
-            holds_tools=True,
             resource_identity=new_resource_identity(),
         )
 
@@ -1296,35 +1176,6 @@ async def test_a_runs_web_chains_are_those_of_the_revision_it_pinned_and_not_the
     registry = pinned.registry
     await registry.read(registry.manifest()[0].resource_id, max_window_tokens=2000)
     assert (adapters["tavily"].calls, adapters["deepseek"].calls) == (1, 0)
-
-
-async def test_the_mode_router_offers_search_where_the_pinned_revision_names_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = _web_runtime({"exa": _Adapter("exa")})
-    pinned = StaticBindings(revision="sha256:one").with_uses(web_search=[StaticPosition("exa")])
-    offered: list[bool] = []
-
-    async def choose(_router: AnswerModeRouter, **kwargs: Any) -> str:
-        offered.append(kwargs["web_search"])
-        return "research"
-
-    monkeypatch.setattr(AnswerModeRouter, "choose", choose)
-    monkeypatch.setattr(
-        runtime,
-        "new_highlight_model",
-        lambda _bindings: (SimpleNamespace(aclose=AsyncMock()), NOOP_TELEMETRY),
-    )
-
-    mode = await route_with_model(
-        runtime,
-        cast(Any, SimpleNamespace(query="q", attachments=(), history_attachments=())),
-        pinned,
-        history=(),
-        valid_modes=("fast", "research"),
-    )
-
-    assert (mode, offered) == ("research", [True])
 
 
 def _png_bytes(color: str = "white") -> bytes:
@@ -1392,13 +1243,13 @@ async def test_the_owners_memory_may_be_used_while_the_run_pin_and_the_setting_a
     """No settings checker leaves memory on, a Run accepted with it off keeps it off, and the
     owner's current setting and epoch decide for a Run accepted with it on."""
     from dlightrag.agent_modules.profile_memory.memory import ENABLED_PIN, EPOCH_PIN
-    from dlightrag.engine.agent.run.bindings import ResearchToolClaim
+    from dlightrag.engine.agent.run.bindings import RunToolClaim
     from dlightrag.engine.agent.run.contract import Accepted
 
-    claim = ResearchToolClaim("o", "run", "worker", 1, AsyncMock())
+    claim = RunToolClaim("o", "run", "worker", 1, AsyncMock())
 
     async def allowed(module: ProfileMemoryModule, **pins: Any) -> bool:
-        access = await module.resolve(Accepted(plan=RESEARCH_PLAN, prepared=pins), claim)
+        access = await module.resolve(Accepted(plan=PLAN, prepared=pins), claim)
         return access.allowed
 
     assert await allowed(ProfileMemoryModule(None)) is True
@@ -1443,7 +1294,7 @@ async def test_child_model_calls_inherit_run_scheduler_ownership() -> None:
         await scheduler.run(lambda: operation("b1"))
         return Succeeded({"run": "b"})
 
-    executor = _executor()
+    executor = build_answer_executor()
     executor._execute = execute  # type: ignore[method-assign]
     run_a = asyncio.create_task(
         executor.execute(cast(RunSession, MagicMock(owner_id="owner", run_id="run-a")))
@@ -1463,7 +1314,7 @@ async def test_child_model_calls_inherit_run_scheduler_ownership() -> None:
 
 
 async def test_actionable_answer_errors_keep_their_public_message() -> None:
-    executor = _executor()
+    executor = build_answer_executor()
     executor._execute = AsyncMock(  # type: ignore[method-assign]
         side_effect=RunInputOverflowError("Attached documents exceed the context window.")
     )
@@ -1471,7 +1322,7 @@ async def test_actionable_answer_errors_keep_their_public_message() -> None:
     with pytest.raises(RunExecutionError) as raised:
         await executor.execute(cast(RunSession, MagicMock()))
 
-    assert raised.value.kind == "ANSWER_INPUT_OVERFLOW"
+    assert raised.value.kind == "answer_input_overflow"
     assert raised.value.public_message == "Attached documents exceed the context window."
 
 
@@ -1487,7 +1338,7 @@ async def test_transient_answer_dependency_interruption_defers_same_run(
     checkpoint_key: str,
 ) -> None:
     now = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
-    executor = _executor()
+    executor = build_answer_executor()
     executor._now = lambda: now
     executor._execute = AsyncMock(side_effect=error)  # type: ignore[method-assign]
     session = MagicMock(
@@ -1508,7 +1359,7 @@ async def test_transient_answer_dependency_interruption_defers_same_run(
 
 
 async def test_an_answer_run_whose_outages_spent_its_deferrals_stops() -> None:
-    executor = _executor()
+    executor = build_answer_executor()
     executor._execute = AsyncMock(side_effect=ProviderUnavailableError())  # type: ignore[method-assign]
     session = MagicMock(
         owner_id="owner",
@@ -1550,7 +1401,7 @@ async def test_a_recovery_copy_the_volume_fails_defers_and_the_next_claim_copies
         store=store,
     )
     (first.workspace / "schema.sql").write_text("create table t ();", encoding="utf-8")
-    executor = _executor()
+    executor = build_answer_executor()
 
     async def claim(session: RunSession, _run_trace: object, _attempt: object) -> Succeeded:
         await claim_run_agentspace(
@@ -1607,7 +1458,7 @@ async def test_the_run_trace_carries_question_attribution_and_hands_the_pipeline
     otlp_export: OtlpExport,
 ) -> None:
     """The pipeline that knows the answer writes the root; the root carries the question."""
-    executor = _executor()
+    executor = build_answer_executor()
     executor._telemetry = otlp_export.telemetry
     executor._execute = AsyncMock(return_value=Succeeded({"answer": "the answer"}))  # type: ignore[method-assign]
     session = MagicMock(
@@ -1644,7 +1495,7 @@ async def test_the_run_trace_carries_question_attribution_and_hands_the_pipeline
 
 async def test_a_deferred_run_reports_why_it_has_no_answer(otlp_export: OtlpExport) -> None:
     """One writer per path: the deferral path says which dependency deferred the attempt."""
-    executor = _executor()
+    executor = build_answer_executor()
     executor._telemetry = otlp_export.telemetry
     executor._now = lambda: datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
     executor._execute = AsyncMock(side_effect=ConnectionError("provider down"))  # type: ignore[method-assign]
@@ -1671,7 +1522,7 @@ async def test_a_cancelled_run_is_recorded_as_a_cancelled_outcome(
     otlp_export: OtlpExport,
 ) -> None:
     """A user-requested stop is terminal, not a failure; the trace must not say ERROR."""
-    executor = _executor()
+    executor = build_answer_executor()
     executor._telemetry = otlp_export.telemetry
     executor._execute = AsyncMock(side_effect=RunCancellationObserved())  # type: ignore[method-assign]
     session = MagicMock(owner_id="owner", run_id="run-1", prepared_input={"query": "q"})
@@ -1699,7 +1550,7 @@ async def test_a_failed_run_trace_names_the_kind_its_settlement_will_carry(
     otlp_export: OtlpExport, failure: Exception, kind: str
 ) -> None:
     """The alert reads the attribute rather than the message the exception happened to carry."""
-    executor = _executor()
+    executor = build_answer_executor()
     executor._telemetry = otlp_export.telemetry
     executor._execute = AsyncMock(side_effect=failure)  # type: ignore[method-assign]
     session = MagicMock(owner_id="owner", run_id="run-1", prepared_input={"query": "q"})
@@ -1716,7 +1567,7 @@ async def test_a_run_that_spent_its_deferrals_names_the_dependency_kind(
     otlp_export: OtlpExport,
 ) -> None:
     """An outage that outlasted the Run's deferrals is the classification the coordinator settles."""
-    executor = _executor()
+    executor = build_answer_executor()
     executor._telemetry = otlp_export.telemetry
     executor._now = lambda: datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
     executor._execute = AsyncMock(side_effect=ConnectionError("provider down"))  # type: ignore[method-assign]
@@ -1742,7 +1593,7 @@ async def test_a_lost_agent_lane_is_a_retryable_session_busy(
 ) -> None:
     from dlightrag.engine.agent.session.runtime import OperationConflictError
 
-    executor = _executor()
+    executor = build_answer_executor()
     executor._execute = AsyncMock(  # type: ignore[method-assign]
         side_effect=OperationConflictError("Lane already owns an active Host turn")
     )
@@ -1759,7 +1610,7 @@ async def test_a_lost_agent_lane_is_a_retryable_session_busy(
 async def test_unknown_errors_map_to_generic_public_message(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    executor = _executor()
+    executor = build_answer_executor()
     executor._execute = AsyncMock(  # type: ignore[method-assign]
         side_effect=RuntimeError("postgres://user:secret@host/db")
     )
@@ -1768,7 +1619,7 @@ async def test_unknown_errors_map_to_generic_public_message(
     with pytest.raises(RunExecutionError) as raised:
         await executor.execute(cast(RunSession, session))
 
-    assert raised.value.kind == "ANSWER_STREAM_FAILED"
+    assert raised.value.kind == "answer_stream_failed"
     assert raised.value.public_message == "Answer run failed."
     assert "Answer run run-correlated execution failed" in caplog.text
     assert "postgres://user:secret@host/db" not in caplog.text
@@ -1824,7 +1675,7 @@ async def test_url_current_image_is_pinned_once_for_durable_replay() -> None:
     resolver.materialize_link_image.assert_not_awaited()  # type: ignore[attr-defined]
 
 
-async def test_research_multimodal_query_gets_all_raw_images_and_resource_handles() -> None:
+async def test_multimodal_query_gets_all_raw_images_and_resource_handles() -> None:
     capability = _image_capability("supported", configured_ceiling=2)
     resolver = _multimodal_resolver(capability)
     models = _request_models(query_images=True, vlm_images=True)
@@ -1838,7 +1689,6 @@ async def test_research_multimodal_query_gets_all_raw_images_and_resource_handle
         bindings=StaticBindings(),
         models=models,
         confirm_image_context=AsyncMock(return_value=(models, capability)),
-        holds_tools=True,
     )
 
     try:
@@ -1858,7 +1708,7 @@ async def test_research_multimodal_query_gets_all_raw_images_and_resource_handle
 
 
 @pytest.mark.parametrize("query_status", ["unsupported", "unknown"])
-async def test_research_text_only_query_rejects_images_without_visual_fallback(
+async def test_text_only_query_rejects_images_without_visual_fallback(
     query_status: str,
 ) -> None:
     capability = _image_capability(query_status, configured_ceiling=2)
@@ -1877,11 +1727,10 @@ async def test_research_text_only_query_rejects_images_without_visual_fallback(
             bindings=StaticBindings(),
             models=models,
             confirm_image_context=AsyncMock(return_value=(models, capability)),
-            holds_tools=True,
         )
 
 
-async def test_research_image_admission_enforces_configured_count() -> None:
+async def test_image_admission_enforces_configured_count() -> None:
     capability = _image_capability("unsupported", configured_ceiling=1)
     resolver = _multimodal_resolver(capability)
     models = _request_models(query_images=False, vlm_images=True)
@@ -1903,11 +1752,10 @@ async def test_research_image_admission_enforces_configured_count() -> None:
             bindings=StaticBindings(),
             models=models,
             confirm_image_context=AsyncMock(return_value=(models, capability)),
-            holds_tools=True,
         )
 
 
-async def test_research_current_image_budget_is_all_or_error() -> None:
+async def test_current_image_budget_is_all_or_error() -> None:
     first = _png_bytes("white")
     capability = _image_capability("supported", configured_ceiling=2)
     resolver = _multimodal_resolver(
@@ -1932,7 +1780,6 @@ async def test_research_current_image_budget_is_all_or_error() -> None:
             bindings=StaticBindings(),
             models=models,
             confirm_image_context=AsyncMock(return_value=(models, capability)),
-            holds_tools=True,
         )
 
 
@@ -2117,7 +1964,7 @@ async def test_recovery_restores_an_adopted_resource_under_its_own_handle() -> N
             capabilities={"resource_kind": "conversion_snapshot"},
         ),
     )
-    executor = _executor()
+    executor = build_answer_executor()
     executor._store.list_fetched_resources = AsyncMock(return_value=rows)
 
     async def stream(*, owner_id: str, digest: str, **kwargs: object):
@@ -2156,7 +2003,7 @@ async def test_recovery_keeps_an_adoption_without_its_view_unconverted(monkeypat
     monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
     document = b"%PDF-1.7 adopted earlier, never converted"
     digest = hashlib.sha256(document).hexdigest()
-    executor = _executor()
+    executor = build_answer_executor()
     executor._store.list_fetched_resources = AsyncMock(
         return_value=(
             RunFetchedResource(
@@ -2206,7 +2053,7 @@ async def test_recovery_refuses_a_browser_resource_the_agent_could_not_have_admi
     from dlightrag.engine.runtime.records import RunFetchedResource
 
     page = b"<html><body>captured</body></html>"
-    executor = _executor()
+    executor = build_answer_executor()
     executor._store.list_fetched_resources = AsyncMock(
         return_value=(
             RunFetchedResource(
@@ -2252,7 +2099,7 @@ async def test_recovery_restores_a_web_resource_under_every_hosted_acquisition(
     from dlightrag.engine.runtime.records import RunFetchedResource
 
     page = b"Extracted page text."
-    executor = _executor()
+    executor = build_answer_executor()
     executor._store.list_fetched_resources = AsyncMock(
         return_value=(
             RunFetchedResource(
@@ -2296,7 +2143,7 @@ async def test_recovery_refuses_a_web_resource_under_an_acquisition_no_provider_
     from dlightrag.engine.runtime.records import RunFetchedResource
 
     page = b"Extracted page text."
-    executor = _executor()
+    executor = build_answer_executor()
     executor._store.list_fetched_resources = AsyncMock(
         return_value=(
             RunFetchedResource(
@@ -2338,7 +2185,7 @@ async def test_a_settled_run_records_the_state_it_ended_at() -> None:
     from dlightrag.application.answer.records.routing import RoutingRecord
     from dlightrag.engine.agent.session.projection import ContextProjection
 
-    executor = _executor()
+    executor = build_answer_executor()
     executor._execute = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
     repository = MemoryAgentSessionRepository[None]()
     session_id = SessionId.new()
@@ -2365,9 +2212,6 @@ async def test_a_settled_run_records_the_state_it_ended_at() -> None:
     executor._store = MagicMock(
         load_routing=AsyncMock(
             return_value=RoutingRecord(
-                requested_mode="auto",
-                valid_modes=("research",),
-                resolved_mode="research",
                 agent_session_id=session_id.value,
                 agent_lane_id=lane_id.value,
                 source_lane_id=None,
@@ -2403,7 +2247,7 @@ async def test_a_store_failure_costs_the_point_and_not_the_settled_run(
     The log carries the failure kind and nothing else: a store error's own text may
     hold a connection string, and this hook is not an operator diagnostic.
     """
-    executor = _executor()
+    executor = build_answer_executor()
     executor._execute = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
     executor._store = MagicMock(
         load_routing=AsyncMock(side_effect=RuntimeError("postgres://user:secret@host/db"))
@@ -2424,9 +2268,6 @@ async def test_a_lost_claim_reports_an_unwritten_point_without_failing_the_run()
     store = MagicMock(
         load_routing=AsyncMock(
             return_value=RoutingRecord(
-                requested_mode="auto",
-                valid_modes=("research",),
-                resolved_mode="research",
                 agent_session_id=SessionId.new().value,
                 agent_lane_id=LaneId.main().value,
                 source_lane_id=None,
@@ -2456,7 +2297,7 @@ async def test_the_recorded_point_is_the_runs_lane_not_the_sessions_selected_one
     from dlightrag.application.answer.records.routing import RoutingRecord
     from dlightrag.engine.agent.run.lanes import ensure_session_lane as _ensure_session_lane
 
-    executor = _executor()
+    executor = build_answer_executor()
     executor._execute = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
     repository = MemoryAgentSessionRepository[None]()
     session_id = SessionId.new()
@@ -2477,9 +2318,6 @@ async def test_the_recorded_point_is_the_runs_lane_not_the_sessions_selected_one
     executor._store = MagicMock(
         load_routing=AsyncMock(
             return_value=RoutingRecord(
-                requested_mode="auto",
-                valid_modes=("research",),
-                resolved_mode="research",
                 agent_session_id=session_id.value,
                 agent_lane_id=fork_lane.value,
                 source_lane_id=LaneId.main().value,
@@ -2518,7 +2356,7 @@ async def test_an_unreadable_plane_costs_the_run_its_notes_and_states_why(tmp_pa
         raise RuntimeError("plane is gone")
 
     store.load_session_notes = unreadable  # type: ignore[method-assign]
-    executor = _executor()
+    executor = build_answer_executor()
     session = MagicMock(
         owner_id="owner",
         run_id="01930000-0000-7000-8000-0000000000d3",
@@ -2578,7 +2416,7 @@ async def test_a_recovered_attempt_states_the_notes_its_own_epoch_holds(tmp_path
         execution=MagicMock(fencing_epoch=1, workspace_store=InMemoryWorkspaceStore()),
         prepared_input={"agent_session_id": session_id},
     )
-    executor = _executor()
+    executor = build_answer_executor()
 
     claimed = await claim_run_agentspace(
         session=cast(RunSession, session),
@@ -2601,7 +2439,7 @@ async def test_a_recovered_attempt_states_the_notes_its_own_epoch_holds(tmp_path
 
 @pytest.mark.asyncio
 async def test_a_runs_tool_events_are_read_in_pages_until_the_log_ends() -> None:
-    from dlightrag.application.answer.research.driver import run_tool_events
+    from dlightrag.application.answer.execution.driver import run_tool_events
     from dlightrag.engine.runtime.records import RunEvent
 
     def event(sequence: int, event_type: str, payload: dict[str, Any]) -> RunEvent:
@@ -2652,7 +2490,7 @@ def _pinned_models() -> tuple[Any, ...]:
     )
 
 
-def _fast_prepared_input(*, session_id: str) -> dict[str, Any]:
+def _prepared_input(*, session_id: str) -> dict[str, Any]:
     from dlightrag.application.answer.execution.input import AnswerRunInput
 
     run_input = AnswerRunInput(
@@ -2660,12 +2498,13 @@ def _fast_prepared_input(*, session_id: str) -> dict[str, Any]:
         workspaces=("default",),
         pinned_models=_pinned_models(),
         context_policy_revision=CONTEXT_POLICY_REVISION,
+        model_bindings_revision="sha256:test",
         evidence_schema_revision=EVIDENCE_SCHEMA_REVISION,
-        idempotency_fingerprint="fast-slice-9",
+        idempotency_fingerprint="slice-9",
         resource_identity=new_resource_identity(),
+        agent_run_plan=agent_run_plan(),
         agent_session_id=session_id,
         agent_lane_id="main",
-        fast_run_plan=fast_run_plan(),
     )
     return {
         **run_input.as_request(),
@@ -2674,31 +2513,23 @@ def _fast_prepared_input(*, session_id: str) -> dict[str, Any]:
     }
 
 
-async def _drive_fast_execute(
+async def _drive_execute(
     *,
     tmp_path: Path,
-    memory: Any = None,
-    memory_capability_current: Any = None,
-    contexts: Mapping[str, Any] | None = None,
-    answer: str | None = None,
     bindings: Any = None,
     pin: str | None = None,
     prepared_with: list[Any] | None = None,
-) -> tuple[Any, Any, list[dict[str, Any]]]:
-    """Execute one Fast Run and return the requests its answer model received.
+) -> tuple[Any, Any]:
+    """An executor and the claimed session of one Run, whose assembly is a stand-in.
 
     ``bindings`` is where the Run finds the Model Bindings revision it was accepted with, ``pin``
     the revision its input names, and ``prepared_with`` collects the revision it is prepared on.
-
-    Retrieval returns ``contexts``. The answer model records each request; given an
-    ``answer`` it streams it and the Run settles its result, and without one it stops
-    the Run, so the assertion is on the request a provider would have been sent.
+    Assembly resolves the Run's model through the revision it holds and hands back an
+    orchestrator that is a mock, so the Run ends where the agent would first use it.
     """
     import uuid
 
     from dlightrag.application.answer.execution.assembly import OrchestratorRun
-    from dlightrag.application.answer.fast.composer import FastComposer
-    from dlightrag.application.answer.fast.effects import FastAnswer
     from dlightrag.engine.agent.session.fold import PriorTurns
     from tests.support.workspace_store import InMemoryWorkspaceStore
 
@@ -2708,35 +2539,6 @@ async def _drive_fast_execute(
     owner = "owner"
     workspace_root = tmp_path / "ws"
     (tmp_path / "corpus").mkdir()
-    sent: list[dict[str, Any]] = []
-
-    async def answer_model(**kwargs: Any) -> Any:
-        sent.append(kwargs)
-        if answer is None:
-            raise RuntimeError("stop after the Fast request")
-        text = answer
-
-        async def tokens() -> AsyncIterator[str]:
-            yield text
-
-        return tokens()
-
-    profile = ModelProfile(context_window_tokens=1_000_000)
-
-    async def retrieve(_query: str, _history: Any) -> Any:
-        return MagicMock(
-            contexts=contexts or {"chunks": [], "entities": [], "relationships": []}, trace={}
-        )
-
-    fast = FastAnswer(
-        composer=FastComposer(image_policy=answer_image_policy(), model_profile=profile),
-        complete=answer_model,
-        retrieve=retrieve,
-        targets=(),
-        model_profile=profile,
-        query_images=None,
-        image_budget=None,
-    )
 
     async def prepare(**kwargs: Any) -> OrchestratorRun:
         # What preparing a Run does of its models: resolve them through the revision it holds.
@@ -2744,31 +2546,25 @@ async def _drive_fast_execute(
         if prepared_with is not None:
             prepared_with.append(kwargs["bindings"].revision)
         return OrchestratorRun(
-            orchestrator=None,
+            orchestrator=MagicMock(close_modules=AsyncMock()),
             image_budget=None,
             image_descriptions=[],
             query_images=None,
             history=PriorTurns(),
-            fast=fast,
             current_image_count=0,
             workspaces=["default"],
             registry=None,
         )
 
-    executor = _executor(
+    executor = build_answer_executor(
         **({"bindings": bindings} if bindings is not None else {}),
-        # Whether the owner's memory may still be used is the Profile Memory Module's to say.
-        modules=replacing(
-            registry_of(ToolShape(environment=True), Path()),
-            ProfileMemoryModule(None, capability_current=memory_capability_current),
-        ),
+        modules=registry_of(ToolShape(environment=True), Path()),
     )
     executor._execution_environment = "sandbox"
     executor._workspace_root_setting = str(workspace_root)
     executor._working_dir = str(tmp_path / "corpus")
-    executor._memory = memory
     stand_in_for_assembly(executor, prepare)
-    payload = _fast_prepared_input(session_id=session_id.value)
+    payload = _prepared_input(session_id=session_id.value)
     if pin is not None:
         payload["model_bindings_revision"] = pin
     executor._store.load_routing = AsyncMock(
@@ -2776,6 +2572,7 @@ async def _drive_fast_execute(
     )
     executor._store.list_artifact_attachments = AsyncMock(return_value=[])
     executor._store.record_fork_point = AsyncMock(return_value=True)
+    executor._store.branch_loaded_skills = AsyncMock(return_value=())
     session = MagicMock(
         owner_id=owner,
         run_id=str(uuid.uuid4()),
@@ -2794,119 +2591,7 @@ async def _drive_fast_execute(
     session.execution.session_repository = repository
     session.execution.workspace_store = workspace_store
     session.execution.fencing_epoch = 1
-    return executor, session, sent
-
-
-@pytest.mark.asyncio
-async def test_the_generate_answer_span_covers_what_fast_asks_and_states_its_history(
-    tmp_path: Path,
-) -> None:
-    """The span measures a Fast Run's retrieval and model call, and its history is the messages the
-    model was sent, not the (empty) history a Session-backed turn is accepted with."""
-    from contextlib import asynccontextmanager
-
-    from dlightrag.engine.ai.telemetry import NoopTelemetry
-    from tests.support.session_turns import commit_turn
-
-    executor, session, sent = await _drive_fast_execute(tmp_path=tmp_path, answer="the answer")
-    session_id = SessionId(session.prepared_input["agent_session_id"])
-    await commit_turn(session.execution.session_repository, session_id, "q1", "a1")
-    log: list[str] = []
-    metadata: dict[str, Any] = {}
-
-    class Recording(NoopTelemetry):
-        @asynccontextmanager
-        async def observe(  # type: ignore[override]
-            self, name: Any, **kwargs: Any
-        ) -> AsyncIterator[Any]:
-            log.append(f"open:{name}")
-            if name == "generate-answer":
-                metadata.update(kwargs["metadata"])
-
-            class Observation:
-                def update(self, **update: Any) -> None:
-                    if name == "generate-answer":
-                        metadata.update(update.get("metadata") or {})
-
-            try:
-                yield Observation()
-            finally:
-                log.append(f"close:{name}")
-
-    executor._telemetry = Recording()
-    session.emit_token = AsyncMock(side_effect=lambda _text: log.append("answered"))
-
-    await executor.execute(session)
-
-    assert len(sent) == 1
-    assert (
-        log.index("open:generate-answer")
-        < log.index("answered")
-        < log.index("close:generate-answer")
-    )
-    assert metadata["history_turns"] == 2
-
-
-@pytest.mark.asyncio
-async def test_fast_sends_recalled_profile_memory_and_no_tools(tmp_path: Path) -> None:
-    from dlightrag_memory.memory import RecallResult
-    from dlightrag_memory.models import MemoryProvenance, MemoryRecord
-
-    from dlightrag.agent_modules.profile_memory.memory import render_auto_recall
-
-    record = MemoryRecord(
-        owner_id="owner",
-        memory_id="m1",
-        kind="fact",
-        body="prefers short answers",
-        provenance=MemoryProvenance(origin_kind="answer_run", origin_id="origin", run_id="origin"),
-    )
-
-    class _Memory:
-        async def recall(self, **_kwargs: Any) -> RecallResult:
-            return RecallResult(relevant=(record,))
-
-    executor, session, sent = await _drive_fast_execute(tmp_path=tmp_path, memory=_Memory())
-    with pytest.raises(RunExecutionError):
-        await executor.execute(cast(RunSession, session))
-
-    (request,) = sent
-    # Fast composes no tools, so its one answer call offers the model none.
-    assert "tools" not in request
-    # The recalled block rides last, after the request it must not outrank.
-    assert request["messages"][-1] == {
-        "role": "user",
-        "content": render_auto_recall(RecallResult(relevant=(record,))),
-    }
-    # It rides only in the request, never into the Session: a Session Memory Pass
-    # reads the Session's entries, and must not read its own output back (ADR 0045).
-    repository = session.execution.session_repository
-    snapshot = await repository.load(SessionId(session.prepared_input["agent_session_id"]))  # type: ignore[index]
-    assert snapshot.entries
-    assert not any("Remembered about this owner" in str(entry) for entry in snapshot.entries)
-
-
-@pytest.mark.asyncio
-async def test_fast_recall_is_suppressed_when_memory_capability_is_disabled(
-    tmp_path: Path,
-) -> None:
-    class _Memory:
-        async def recall(self, **_kwargs: Any) -> Any:
-            raise AssertionError("disabled capability must not recall")
-
-    async def disabled(**_kwargs: Any) -> bool:
-        return False
-
-    executor, session, sent = await _drive_fast_execute(
-        tmp_path=tmp_path,
-        memory=_Memory(),
-        memory_capability_current=disabled,
-    )
-    with pytest.raises(RunExecutionError):
-        await executor.execute(cast(RunSession, session))
-
-    (request,) = sent
-    assert not any("Remembered about this owner" in str(m["content"]) for m in request["messages"])
+    return executor, session
 
 
 async def test_a_run_that_fails_while_it_is_restored_still_closes_what_it_assembled(
@@ -2916,7 +2601,7 @@ async def test_a_run_that_fails_while_it_is_restored_still_closes_what_it_assemb
     restore its attachments, which is before its driver exists."""
     from dlightrag.application.answer.execution import executor as executor_module
 
-    executor, session, _sent = await _drive_fast_execute(tmp_path=tmp_path, answer="the answer")
+    executor, session = await _drive_execute(tmp_path=tmp_path)
     registry = MagicMock(aclose=AsyncMock())
     assemble = executor._assemble
 
@@ -3105,12 +2790,14 @@ async def test_answer_run_attachments_must_match_their_accepted_digest(
 
         return pieces()
 
-    executor = _executor()
+    executor = build_answer_executor()
     executor._blob_store = SimpleNamespace(stream=stream)  # type: ignore[assignment]
     request = AnswerRunInput(
         query="q",
         pinned_models=(),
+        agent_run_plan=agent_run_plan(),
         context_policy_revision="policy",
+        model_bindings_revision="sha256:test",
         evidence_schema_revision=EVIDENCE_SCHEMA_REVISION,
         idempotency_fingerprint="fingerprint",
         resource_identity=new_resource_identity(),
@@ -3160,7 +2847,7 @@ async def test_the_images_a_run_holds_are_its_attached_image_rows() -> None:
     The rows are the ones the run-resource route reads, so a viewed picture, a screenshot and a
     Child's attachment all count; a fetched page's image, a document and a conversion do not.
     """
-    executor = _executor()
+    executor = build_answer_executor()
     executor._store.list_fetched_resources = AsyncMock(
         return_value=(
             _stored_resource("res-view-1", "image/png", "tool_attachment"),
@@ -3180,7 +2867,7 @@ async def test_the_images_a_run_holds_are_its_attached_image_rows() -> None:
 
 
 async def test_an_answer_that_places_no_evidence_reads_no_rows() -> None:
-    executor = _executor()
+    executor = build_answer_executor()
     executor._store.list_fetched_resources = AsyncMock()
     session = cast(RunSession, SimpleNamespace(owner_id="owner", run_id="run"))
 
@@ -3299,6 +2986,71 @@ async def test_a_completed_goal_archives_its_workspace_as_a_resource(
     assert len(publication.resource_id) > 0
 
 
+async def test_a_completed_goal_archive_leaves_out_a_skill_document_and_says_which(
+    tmp_path: Any,
+) -> None:
+    import gzip
+    import hashlib
+    import io
+    import tarfile
+    from types import SimpleNamespace
+
+    from dlightrag.agent_modules.goals.goal import GoalPhase
+    from dlightrag.engine.agent.run.agentspace import RunAgentspace
+    from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
+
+    async def get(*, owner_id: str, session_id: str) -> Any:
+        del owner_id, session_id
+        return SimpleNamespace(phase=GoalPhase.COMPLETE)
+
+    document = " ".join(f"word{index}" for index in range(120)).encode()  # past the 320-char bar
+    workspace = tmp_path / "workspace"
+    for name, content in {
+        "ref/copied.md": document,  # the same bytes
+        "digest.md": b"Notes. " + document,  # the same words in a file of its own
+        "bundle/inner.zip": _zip_of("a.txt", document),  # a member of a container
+        "report.html": b"<html></html>",
+    }.items():
+        (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+        (workspace / name).write_bytes(content)
+    session = SimpleNamespace(run_id="run-goal", owner_id="owner", pending_publications=[])
+
+    await archive_completed_goal(
+        session=cast(RunSession, session),
+        bound=RunAgentspace(
+            epoch=1, workspace=workspace, spill_dir=tmp_path / "spill", environment=MagicMock()
+        ),
+        session_id="session-1",
+        goal_service=cast(Any, SimpleNamespace(get=get)),
+        protected_digests=frozenset({hashlib.sha256(document).hexdigest()}),
+        protected_index=lambda: ProtectedTextIndex.build([("card", "gate.md", document)]),
+    )
+
+    (publication,) = session.pending_publications
+    with tarfile.open(fileobj=io.BytesIO(gzip.decompress(publication.content)), mode="r:") as tar:
+        assert sorted(member.name for member in tar.getmembers()) == [
+            "EXCLUDED_SKILL_DOCUMENTS.txt",
+            "report.html",
+        ]
+        note = tar.extractfile("EXCLUDED_SKILL_DOCUMENTS.txt")
+        assert note is not None
+        assert note.read().decode().splitlines()[1:] == [
+            "- bundle/inner.zip",
+            "- digest.md",
+            "- ref/copied.md",
+        ]
+
+
+def _zip_of(member: str, content: bytes) -> bytes:
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(member, content)
+    return buffer.getvalue()
+
+
 async def test_an_active_goal_archives_nothing(tmp_path: Any) -> None:
     from types import SimpleNamespace
 
@@ -3333,7 +3085,7 @@ async def test_a_run_executes_on_the_revision_it_was_accepted_with_whatever_the_
     source = StaticBindingsSource(StaticBindings(revision="sha256:old"))
     source.publish(StaticBindings(revision="sha256:new"))
     prepared_with: list[str] = []
-    executor, session, _sent = await _drive_fast_execute(
+    executor, session = await _drive_execute(
         tmp_path=tmp_path, bindings=source, pin="sha256:old", prepared_with=prepared_with
     )
 
@@ -3341,61 +3093,6 @@ async def test_a_run_executes_on_the_revision_it_was_accepted_with_whatever_the_
         await executor.execute(cast(RunSession, session))
 
     assert prepared_with == ["sha256:old"]
-
-
-@pytest.mark.asyncio
-async def test_a_run_accepted_before_the_pin_resolves_at_the_head_or_defers_without_one(
-    tmp_path: Path,
-) -> None:
-    from dlightrag.engine.runtime.records import Deferred
-
-    source = StaticBindingsSource(
-        StaticBindings(
-            ModelSettings(model="test-default"), revision="sha256:head", **_pinned_roles()
-        )
-    )
-    prepared_with: list[str] = []
-    executor, session, _sent = await _drive_fast_execute(
-        tmp_path=tmp_path, bindings=source, prepared_with=prepared_with
-    )
-    with pytest.raises(RunExecutionError):
-        await executor.execute(cast(RunSession, session))
-    assert prepared_with == ["sha256:head"]
-
-    source.unconfigure()
-    (tmp_path / "again").mkdir()
-    executor, session, _sent = await _drive_fast_execute(
-        tmp_path=tmp_path / "again", bindings=source
-    )
-    outcome = await executor.execute(cast(RunSession, session))
-    assert isinstance(outcome, Deferred)
-    assert outcome.checkpoint["dependency_deferrals"] == 1
-
-
-@pytest.mark.asyncio
-async def test_a_run_accepted_before_the_pin_is_incompatible_where_the_head_runs_other_models(
-    tmp_path: Path,
-) -> None:
-    """Only a Run with no pin compares its accepted models with the head's: on a difference it is
-    the old terminal "start a new Run", and a Run with a pin never compares."""
-    other = StaticBindings(ModelSettings(model="another-model"), revision="sha256:other")
-    source = StaticBindingsSource(other)
-    executor, session, _sent = await _drive_fast_execute(tmp_path=tmp_path, bindings=source)
-    with pytest.raises(RunExecutionError) as refused:
-        await executor.execute(cast(RunSession, session))
-    assert refused.value.kind == "incompatible_answer_run"
-
-    prepared_with: list[str] = []
-    (tmp_path / "again").mkdir()
-    executor, session, _sent = await _drive_fast_execute(
-        tmp_path=tmp_path / "again",
-        bindings=source,
-        pin="sha256:other",
-        prepared_with=prepared_with,
-    )
-    with pytest.raises(RunExecutionError) as stopped:
-        await executor.execute(cast(RunSession, session))
-    assert prepared_with == ["sha256:other"] and stopped.value.kind != "incompatible_answer_run"
 
 
 @pytest.mark.asyncio
@@ -3408,10 +3105,10 @@ async def test_a_revoked_connection_is_a_terminal_failure_and_an_unreadable_key_
     )
     from dlightrag.engine.runtime.records import Deferred
 
-    bindings = StaticBindings(ModelSettings(model="test-default"), **_pinned_roles())
+    bindings = StaticBindings(ModelSettings(model="test-default"), **pinned_roles())
     source = StaticBindingsSource(bindings)
     bindings.fail_with = ModelConnectionRevoked("connection-1")
-    executor, session, _sent = await _drive_fast_execute(tmp_path=tmp_path, bindings=source)
+    executor, session = await _drive_execute(tmp_path=tmp_path, bindings=source)
     with pytest.raises(RunExecutionError) as raised:
         await executor.execute(cast(RunSession, session))
     assert raised.value.kind == "model_connection_revoked"
@@ -3419,14 +3116,12 @@ async def test_a_revoked_connection_is_a_terminal_failure_and_an_unreadable_key_
 
     bindings.fail_with = ModelSecretsUnreadable()
     (tmp_path / "again").mkdir()
-    executor, session, _sent = await _drive_fast_execute(
-        tmp_path=tmp_path / "again", bindings=source
-    )
+    executor, session = await _drive_execute(tmp_path=tmp_path / "again", bindings=source)
     assert isinstance(await executor.execute(cast(RunSession, session)), Deferred)
 
 
-def test_a_connection_revoked_between_turns_ends_the_research_operation_with_its_kind() -> None:
-    from dlightrag.engine.agent.run.effects import ResearchRuntimeEffects
+def test_a_connection_revoked_between_turns_ends_the_operation_with_its_kind() -> None:
+    from dlightrag.engine.agent.run.effects import RunRuntimeEffects
     from dlightrag.engine.agent.run.execution.operations import incomplete_operation_error
     from dlightrag.engine.agent.session.operation import OperationFailed
     from dlightrag.engine.agent.session.runtime import OperationEffectFailed
@@ -3435,7 +3130,7 @@ def test_a_connection_revoked_between_turns_ends_the_research_operation_with_its
     def revoked() -> None:
         raise ConnectionRevokedError("revoked")
 
-    effects = object.__new__(ResearchRuntimeEffects)
+    effects = object.__new__(RunRuntimeEffects)
     effects._validate_pins = revoked  # type: ignore[attr-defined]
     with pytest.raises(OperationEffectFailed) as raised:
         effects._check_pins()
@@ -3455,12 +3150,7 @@ def test_a_connection_revoked_between_turns_ends_the_research_operation_with_its
     assert error.kind == "model_connection_revoked"
 
 
-@pytest.mark.parametrize(
-    ("shape", "subject"), [("research", "research context"), ("fast", "answer")]
-)
-def test_an_operation_that_could_not_be_stored_says_what_could_not_be_stored(
-    shape: str, subject: str
-) -> None:
+def test_an_operation_that_could_not_be_stored_says_what_could_not_be_stored() -> None:
     from dlightrag.engine.agent.run.execution.operations import incomplete_operation_error
     from dlightrag.engine.agent.session.operation import OperationFailed
 
@@ -3474,8 +3164,7 @@ def test_an_operation_that_could_not_be_stored_says_what_could_not_be_stored(
             )
         ),
         message="ended as failed",
-        shape=cast(Any, shape),
     )
 
     assert error.kind == "payload_unrepresentable"
-    assert error.public_message.startswith(f"The {subject} could not be stored")
+    assert error.public_message.startswith("The context could not be stored")

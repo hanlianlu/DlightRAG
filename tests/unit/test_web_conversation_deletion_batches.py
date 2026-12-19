@@ -17,7 +17,8 @@ import pytest
 
 from dlightrag.adapters.postgres.web import web_conversations as pg_web
 from dlightrag.adapters.postgres.web.web_conversations import PGWebConversationStore
-from dlightrag.engine.runtime.records import RunDeletion
+from dlightrag.application.web_conversations.models import ConversationDeletion
+from dlightrag.engine.runtime.records import DeletedSession, RunDeletion
 from tests.support.pg_fakes import FakePool
 
 
@@ -56,6 +57,7 @@ class _RecordingConnection:
         self.execute_calls = 0
         self.max_fetched_rows = 0
         self.max_pending_session_cleanups = 0
+        self.released: list[tuple[list[str], list[str]]] = []
         self._pending_session_cleanups: list[str] = []
 
     def transaction(self) -> _Transaction:
@@ -64,6 +66,17 @@ class _RecordingConnection:
     def _record_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         self.max_fetched_rows = max(self.max_fetched_rows, len(rows))
         return rows
+
+    def delete_unreferenced_sessions(self, session_ids: list[str]) -> list[str]:
+        """The Session cleanup a conversation deletion runs, answering with the rows it removed."""
+        assert sorted(session_ids) == sorted(self._pending_session_cleanups)
+        self._pending_session_cleanups = []
+        removed: list[str] = []
+        for session_id in session_ids:
+            if session_id not in self.state.routing.values() and session_id in self.state.sessions:
+                self.state.sessions.discard(session_id)
+                removed.append(session_id)
+        return removed
 
     async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
         self.fetch_calls += 1
@@ -144,20 +157,13 @@ class _RecordingConnection:
 
     async def execute(self, query: str, *args: Any) -> str:
         self.execute_calls += 1
-        principal_id, session_values = args
-        assert principal_id == "owner"
-        if query == pg_web._DELETE_AGENT_SESSION_IF_UNREFERENCED:  # pyright: ignore[reportPrivateUsage]
-            session_ids = [str(session_values)]
-        elif query == pg_web._DELETE_AGENT_SESSION_BATCH_IF_UNREFERENCED:  # pyright: ignore[reportPrivateUsage]
-            session_ids = [str(value) for value in session_values]
-        else:
-            raise AssertionError(f"unexpected execute query: {query}")
-        assert session_ids == self._pending_session_cleanups
-        self._pending_session_cleanups = []
-        for session_id in session_ids:
-            if session_id not in self.state.routing.values():
-                self.state.sessions.discard(session_id)
-        return f"DELETE {len(session_ids)}"
+        if query == pg_web._RELEASE_STALE_SESSION_WORK:  # pyright: ignore[reportPrivateUsage]
+            assert not self._pending_session_cleanups
+            owners, session_ids = args
+            assert set(owners) == {"owner"}
+            self.released.append((list(owners), [str(value) for value in session_ids]))
+            return "DELETE 0"
+        raise AssertionError(f"unexpected execute query: {query}")
 
 
 class _DeletingRunStore:
@@ -195,14 +201,30 @@ class _DeletingRunStore:
             survivors = [run_id for run_id in linked_ids if run_id not in selected]
             deleted += len(linked_ids) - len(survivors)
             conn.state.runs[conversation_id] = survivors
-        for run_id in selected:
+        removed_sessions: list[DeletedSession] = []
+        for run_id in sorted(selected):
             conn.state.blobs.discard(run_id)
             session_id = conn.state.routing.pop(run_id, None)
-            if session_id is not None and session_id not in conn.state.routing.values():
+            if (
+                session_id is not None
+                and session_id not in conn.state.routing.values()
+                and session_id in conn.state.sessions
+            ):
+                # As the real store does: the Session row goes with its last Run, and the
+                # deletion names it, so a caller that reclaims files hears of it.
                 conn.state.sessions.discard(session_id)
+                removed_sessions.append(DeletedSession(owner_id=owner_id, session_id=session_id))
         if self.malformed_result:
             return cast(Any, SimpleNamespace(runs="many", artifacts=0))
-        return RunDeletion(runs=deleted, artifacts=deleted)
+        return RunDeletion(runs=deleted, artifacts=deleted, sessions=tuple(removed_sessions))
+
+    async def delete_unreferenced_sessions_in(
+        self, conn: _RecordingConnection, *, sessions: list[tuple[str, str]]
+    ) -> tuple[DeletedSession, ...]:
+        """The one statement that deletes a Session row no routed Run references."""
+        assert {owner for owner, _session in sessions} == {"owner"}
+        removed = conn.delete_unreferenced_sessions([session for _owner, session in sessions])
+        return tuple(DeletedSession(owner_id="owner", session_id=session) for session in removed)
 
 
 def _id(value: int) -> str:
@@ -274,3 +296,74 @@ async def test_malformed_deletion_inputs_fail_closed(
         )
 
     assert conn.state == before
+
+
+@pytest.mark.asyncio
+async def test_a_conversation_deletion_names_the_session_whichever_statement_removed_it() -> None:
+    """The Session row can go with the conversation's last Run (the run store's deletion) or
+    after the conversation row (the cleanup that follows it); either way the result names it, with
+    the owner, so the files its heads carry are reclaimed."""
+    state = _state(conversations=1, runs_per_first=1)
+    conversation_id = next(iter(state.conversations))
+    session_id = state.conversations[conversation_id]
+    state.routing[state.runs[conversation_id][0]] = session_id
+    conn = _RecordingConnection(state)
+
+    deletion = await _store(conn, _DeletingRunStore()).delete_conversation("owner", conversation_id)
+
+    assert deletion == ConversationDeletion(
+        conversations=1, sessions=(DeletedSession(owner_id="owner", session_id=session_id),)
+    )
+    assert session_id not in state.sessions
+    # The work slot of the Session is released by its own statement, naming the Session.
+    assert conn.released == [(["owner"], [session_id])]
+
+
+@pytest.mark.asyncio
+async def test_a_conversation_without_runs_still_has_its_session_removed_and_named() -> None:
+    state = _state(conversations=1)
+    conversation_id = next(iter(state.conversations))
+    session_id = state.conversations[conversation_id]
+
+    deletion = await _store(_RecordingConnection(state), _DeletingRunStore()).delete_conversation(
+        "owner", conversation_id
+    )
+
+    assert deletion.sessions == (DeletedSession(owner_id="owner", session_id=session_id),)
+
+
+@pytest.mark.asyncio
+async def test_a_session_a_surviving_run_still_routes_to_is_not_named() -> None:
+    """A fork's Run, in no conversation being deleted, routes to the Session: the row stays and
+    so do the trees, and the deletion reports nothing to reclaim."""
+    state = _state(conversations=1)
+    conversation_id = next(iter(state.conversations))
+    session_id = state.conversations[conversation_id]
+    state.routing[_id(3_000_000)] = session_id
+    conn = _RecordingConnection(state)
+
+    deletion = await _store(conn, _DeletingRunStore()).delete_conversation("owner", conversation_id)
+
+    assert deletion == ConversationDeletion(conversations=1)
+    assert session_id in state.sessions
+
+
+@pytest.mark.asyncio
+async def test_deleting_every_conversation_names_each_session_that_went_and_not_the_survivor() -> (
+    None
+):
+    state = _state(conversations=3)
+    ordered = sorted(state.conversations.items())
+    survivor = ordered[1][1]
+    state.routing[_id(3_000_000)] = survivor  # a Run outside every conversation routes to it
+    conn = _RecordingConnection(state)
+
+    deletion = await _store(conn, _DeletingRunStore()).delete_all_conversations("owner")
+
+    assert deletion.conversations == 3
+    assert deletion.sessions == tuple(
+        DeletedSession(owner_id="owner", session_id=session)
+        for _conversation, session in ordered
+        if session != survivor
+    )
+    assert state.sessions == {survivor}

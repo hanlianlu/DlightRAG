@@ -488,7 +488,6 @@ const answerPresentation: AnswerPresentation = {
     url: '/web/api/images/default/chunk-1?size=full',
     thumbnailUrl: '/web/api/images/default/chunk-1?size=thumb',
     label: 'Chart',
-    answerImageSent: true,
   }],
   linkCards: [],
   artifacts: [],
@@ -598,9 +597,9 @@ it('places popovers and menus from their trigger through one anchored primitive'
   expect(px(theme.right)).to.equal(0);
   expect(theme.left).to.not.equal('0px');
 
-  const mode = anchoredIn('composer-mode-menu dl-anchored dl-anchored--above dl-anchored--end');
-  expect(px(mode.bottom)).to.be.closeTo(40 + gap, 0.5);
-  expect(px(mode.right)).to.equal(0);
+  const effort = anchoredIn('composer-effort-menu dl-anchored dl-anchored--above dl-anchored--end');
+  expect(px(effort.bottom)).to.be.closeTo(40 + gap, 0.5);
+  expect(px(effort.right)).to.equal(0);
 
   const skills = anchoredIn('skill-menu dl-anchored dl-anchored--above');
   expect(px(skills.bottom)).to.be.closeTo(40 + token('--space-2xs'), 0.5);
@@ -780,15 +779,15 @@ it('sets the composer menus, notices and Run rows in the type scale', () => {
     return node;
   };
   const roles: Array<[HTMLElement, string]> = [
-    [within('composer-mode', 'button', 'composer-mode-trigger'), '--font-size-detail'],
-    [within('composer-mode-menu', 'button', ''), '--font-size-detail'],
-    [within(null, 'span', 'composer-effort-default'), '--font-size-caption'],
+    [within('composer-effort', 'button', 'composer-effort-trigger'), '--font-size-detail'],
+    [within('composer-effort-menu', 'button', ''), '--font-size-detail'],
+    [within(null, 'span', 'dl-note composer-effort-default'), '--font-size-caption'],
     [within('skill-menu', 'span', 'skill-menu-name'), '--font-size-detail'],
-    [within('skill-menu', 'span', 'skill-menu-desc'), '--font-size-caption'],
+    [within('skill-menu', 'span', 'dl-note skill-menu-desc'), '--font-size-caption'],
     [within('skill-menu', 'span', 'skill-menu-source'), '--font-size-caption'],
     [within(null, 'div', 'skill-notice'), '--font-size-detail'],
     [within(null, 'div', chatStyles.toolRow), '--font-size-detail'],
-    [within(null, 'span', chatStyles.toolDuration), '--font-size-caption'],
+    [within(null, 'span', `dl-note ${chatStyles.toolDuration}`), '--font-size-caption'],
     [within(null, 'span', `${chatStyles.streamingDot} ${chatStyles.progressPhase}`), '--font-size-detail'],
   ];
   for (const [node, token] of roles) {

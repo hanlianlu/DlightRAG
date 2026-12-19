@@ -35,5 +35,5 @@ it('draws the bounded tool subject beside the verb, escaped, and still shows the
     'volvo <b>2026</b> tariff exposure',
   );
   expect((session(dock)?.textContent ?? '').includes('3 results'), 'the result excerpt is unchanged').to.equal(true);
-  expect(subject?.querySelector('b'), 'the subject is plain text, never HTML').to.equal(null);
+  expect(subject?.querySelector('b') === null, 'the subject is plain text, never HTML').to.equal(true);
 });

@@ -4,7 +4,7 @@ import {msg} from '@lit/localize';
 import {html, type PropertyValues, type TemplateResult} from 'lit';
 import {waitFor} from 'xstate';
 import type {AgentEffort} from '../api/agent-effort.ts';
-import type {AnswerDelivery, AnswerMode} from '../api/answer-request.ts';
+import type {AnswerDelivery} from '../api/answer-request.ts';
 import {BrowserAnswerSubmissionAdapter} from '../api/answer-submission.ts';
 import {
   type ConversationTurn,
@@ -61,7 +61,9 @@ import {
 import './chat-message-list.ts';
 import {
   type ChatCommandView,
+  type ChatMessageView,
   chatCommandView,
+  chatMessageView,
   type ChatTurnView,
   isTerminalTurnState,
 } from '../lib/chat-views.ts';
@@ -106,6 +108,21 @@ export interface ChatContentChangeDetail {
   hasMessages: boolean;
 }
 
+/** What the open conversation lets the reader decide about its independence from the owner's other
+ *  conversations, and what it says: a conversation with no turn yet is theirs to begin independent (`choice`),
+ *  one that began independent says so and cannot change (`mark`), and any other says nothing (`hidden`).
+ *  A choice is `locked` while the page holds a first message that was not taken and waits for Retry, Edit or
+ *  Discard: what Retry sends is what that message asked, so the choice shows it and cannot move until Edit
+ *  gives it back or Discard drops it. */
+export type ChatIndependence =
+  | {kind: 'hidden'}
+  | {kind: 'choice'; chosen: boolean; locked: boolean}
+  | {kind: 'mark'};
+
+export interface ChatIndependenceChangeDetail {
+  independence: ChatIndependence;
+}
+
 export interface ChatRunActivityDetail {
   runId: string;
   /** The Run's own events, as the batch they arrived in: an open dock reads its pages for these. */
@@ -148,6 +165,11 @@ function optimisticTurn(
   };
 }
 
+/** Which conversation a view shows, so that what the reader decided for one is not carried to another. */
+function conversationKey(view: ChatView): string {
+  return view.kind === 'ready' ? `ready:${view.conversationId}` : view.kind;
+}
+
 /** Chat composition root: owns submission, following, replay, and run intent. */
 export class DlChatFeature extends LightElement {
   static properties = {
@@ -160,7 +182,9 @@ export class DlChatFeature extends LightElement {
     interactionLocked: {attribute: false},
     turns: {state: true},
     commands: {state: true},
+    messages: {state: true},
     runRevision: {state: true},
+    independentChoice: {state: true},
   };
 
   declare handles: AppHandles;
@@ -175,7 +199,13 @@ export class DlChatFeature extends LightElement {
   /** The server-executed commands of the conversation on show, which the message list interleaves
    *  with the turns by sequence. */
   declare commands: readonly ChatCommandView[];
+  /** The messages between the owner's conversations that this conversation's record holds, which
+   *  the message list interleaves with the turns and the commands. */
+  declare messages: readonly ChatMessageView[];
   declare runRevision: number;
+  /** The reader's choice to begin the conversation on show independent of the owner's others. It is the
+   *  first turn's to carry: it is asked of a conversation with no turn, and forgotten with that conversation. */
+  declare independentChoice: boolean;
 
   readonly #runController: RunController;
   readonly #submissionAdapter = new BrowserAnswerSubmissionAdapter();
@@ -186,6 +216,10 @@ export class DlChatFeature extends LightElement {
   #scrollRequest = 0;
   #announcedActive = false;
   #announcedHasMessages: boolean | null = null;
+  #announcedIndependence = '';
+  /** The conversation this page's first turn made independent of the owner's others, until the page is shown its
+   *  history, which says so itself. */
+  #acceptedIndependent: string | null = null;
   /** Whether the conversation has a live Run the server knows about, followed here or not. */
   #conversationLive = false;
   #stopRunActivity: (() => void) | null = null;
@@ -202,7 +236,9 @@ export class DlChatFeature extends LightElement {
     this.interactionLocked = false;
     this.turns = [];
     this.commands = [];
+    this.messages = [];
     this.runRevision = 0;
+    this.independentChoice = false;
     this.#runController = new RunController({
       onStateChange: () => this.#runStateChanged(),
       cursorStore: () => this.handles.answerEventCursors,
@@ -260,6 +296,15 @@ export class DlChatFeature extends LightElement {
     this.#composer()?.focusInput();
   }
 
+  /** Begin the conversation on show independent of the owner's others, or take that back; only a conversation
+   *  with no turn has the choice. */
+  toggleIndependent(): void {
+    const independence = this.#independence();
+    if (independence.kind === 'choice' && !independence.locked) {
+      this.independentChoice = !this.independentChoice;
+    }
+  }
+
   /** The turn on show that a Run answers. */
   #turnOfRun(runId: string): ChatTurnView | undefined {
     return this.turns.find((turn) => turn.runId === runId);
@@ -274,6 +319,57 @@ export class DlChatFeature extends LightElement {
       return [];
     }
     return this.handles.conversations.commands.map(chatCommandView);
+  }
+
+  /** Whether the conversation on show has a turn the server holds, so that what it began as is no longer
+   *  the reader's to choose. The page's own message does not count while it is refused or waiting for
+   *  Retry, Edit or Discard: nothing of the conversation exists yet, and Edit gives the choice back. */
+  #conversationStarted(): boolean {
+    const own = this.#submissionTurnId;
+    const untaken = this.#untakenSubmission() !== null;
+    return this.turns.some((turn) => !(untaken && turn.id === own));
+  }
+
+  /** The page's own message while it was refused or waits for Retry, Edit or Discard, or `null`: the
+   *  server holds nothing of it, and what Retry would send is what it asked. */
+  #untakenSubmission(): {independent: boolean} | null {
+    const actor = this.#submissionActor;
+    if (actor === null || this.#submissionTurnId === null) return null;
+    const status = answerSubmissionSnapshot(actor).status;
+    if (status !== 'editable' && status !== 'retryable' && status !== 'conflict') return null;
+    return {independent: actor.getSnapshot().context.intent.independent === true};
+  }
+
+  /** Whether the conversation on show began independent of the owner's others: what its history says,
+   *  or, while its first turn is still on its way and the history is not read yet, what that turn asked. */
+  #conversationIndependent(): boolean {
+    if (this.view.kind === 'ready' && this.view.independent === true) return true;
+    const active = this.handles.conversations.activeConversationId;
+    if (this.#acceptedIndependent !== null && active === this.#acceptedIndependent) return true;
+    return this.#submissionActor !== null
+      && this.#submissionActor.getSnapshot().context.intent.independent === true;
+  }
+
+  /** What the conversation on show says of its independence; nothing while it is not one the reader can write to. */
+  #independence(): ChatIndependence {
+    if (this.view.kind !== 'new' && this.view.kind !== 'ready') return {kind: 'hidden'};
+    if (!this.#conversationStarted()) {
+      const held = this.#untakenSubmission();
+      return held === null
+        ? {kind: 'choice', chosen: this.independentChoice, locked: false}
+        : {kind: 'choice', chosen: held.independent, locked: true};
+    }
+    return this.#conversationIndependent() ? {kind: 'mark'} : {kind: 'hidden'};
+  }
+
+  /** The messages the message list draws, held for the conversation on show as its commands are. */
+  #messagesForView(): readonly ChatMessageView[] {
+    const conversationId = this.view.kind === 'ready' ? this.view.conversationId : null;
+    if (conversationId === null
+      || this.handles.conversations.activeConversationId !== conversationId) {
+      return [];
+    }
+    return this.handles.conversations.messages.map(chatMessageView);
   }
 
   /** What the Inspector's Run traces dock reads for a Run this chat shows. The dock's reads go
@@ -312,6 +408,10 @@ export class DlChatFeature extends LightElement {
 
   protected override willUpdate(changed: PropertyValues<this>): void {
     if (!changed.has('view')) return;
+    const previous = changed.get('view') as ChatView | undefined;
+    if (previous !== undefined && conversationKey(previous) !== conversationKey(this.view)) {
+      this.independentChoice = false;
+    }
     this.#pendingResume = null;
     const routeConversationId = this.view.kind === 'ready' ? this.view.conversationId : null;
     this.#submissionActor = this.handles.submissions.actor(routeConversationId);
@@ -359,6 +459,7 @@ export class DlChatFeature extends LightElement {
     // Commands belong to the conversation the store holds, not to the route alone: the store keeps
     // them beside the turns and republishes a view whenever one is appended, so the list stays in step.
     this.commands = this.#commandsForView();
+    this.messages = this.#messagesForView();
     const submissionTurn = this.#submissionTurnForRoute();
     if (submissionTurn && !this.turns.some((turn) => turn.id === submissionTurn.id)) {
       this.turns = [...this.turns, submissionTurn];
@@ -366,10 +467,17 @@ export class DlChatFeature extends LightElement {
   }
 
   protected override updated(changed: PropertyValues<this>): void {
-    const hasMessages = this.turns.length > 0 || this.commands.length > 0;
+    const hasMessages = this.turns.length > 0 || this.commands.length > 0
+      || this.messages.length > 0;
     if (hasMessages !== this.#announcedHasMessages) {
       this.#announcedHasMessages = hasMessages;
       raise(this, 'dl-chat-content-change', {hasMessages});
+    }
+    const independence = this.#independence();
+    const stated = JSON.stringify(independence);
+    if (stated !== this.#announcedIndependence) {
+      this.#announcedIndependence = stated;
+      raise(this, 'dl-chat-independence-change', {independence});
     }
     if (!changed.has('view') || !this.#pendingResume) return;
     const pending = this.#pendingResume;
@@ -387,6 +495,7 @@ export class DlChatFeature extends LightElement {
     return html`
       <dl-chat-message-list .handles=${this.handles} .view=${this.view} .turns=${this.turns}
         .commands=${this.commands}
+        .messages=${this.messages}
         .scrollRequest=${this.#scrollRequest}
         .answerFeedbackEnabled=${this.answerFeedbackEnabled}
         .interactionLocked=${this.interactionLocked}
@@ -395,6 +504,7 @@ export class DlChatFeature extends LightElement {
         @dl-chat-load-older=${this.#loadOlderMessages}></dl-chat-message-list>
       ${this.#submissionFailureControls()}
       <dl-goal-bar .conversationId=${this.handles.conversations.activeConversationId}
+        .workspaces=${this.handles.workspaces.active}
         @dl-goal-resumed=${this.#goalResumed}></dl-goal-bar>
       <dl-queue-strip
         .conversationId=${this.handles.conversations.activeConversationId}></dl-queue-strip>
@@ -473,7 +583,7 @@ export class DlChatFeature extends LightElement {
 
   #submit = (event: CustomEvent<ComposerSubmitDetail>): void => {
     event.stopPropagation();
-    const {query, mode, requestedSkill, effort, delivery} = event.detail;
+    const {query, requestedSkill, effort, delivery} = event.detail;
     const command = findWebCommand(query);
     if (command !== null) {
       void this.#runWebCommand(command);
@@ -481,7 +591,9 @@ export class DlChatFeature extends LightElement {
     }
     let accepted: AcceptedSubmission | null = null;
     try {
-      accepted = this.#acceptSubmission(query, mode, requestedSkill, effort, delivery);
+      // The choice is the first turn's to carry: a conversation that has a turn does not ask again.
+      const independent = this.independentChoice && !this.#conversationStarted();
+      accepted = this.#acceptSubmission(query, requestedSkill, effort, delivery, independent);
     } finally {
       // The composer clears its box only for words that were taken: a refusal cancels the event, and so
       // does a throw, which would otherwise leave the box emptied for a message nobody has.
@@ -498,7 +610,7 @@ export class DlChatFeature extends LightElement {
     const delivery = this.#conversationLive || this.#runController.active ? 'queue' : undefined;
     let accepted: AcceptedSubmission | null = null;
     try {
-      accepted = this.#acceptSubmission(event.detail.query, null, null, null, delivery);
+      accepted = this.#acceptSubmission(event.detail.query, null, null, delivery);
     } finally {
       if (accepted !== null) {
         void this.#observeSubmission(accepted.actor, accepted.turnId, accepted.conversationId);
@@ -548,6 +660,10 @@ export class DlChatFeature extends LightElement {
    *  the words its catalog matched, then draws the command the server kept. */
   async #runWebCommand(invocation: CommandInvocation): Promise<void> {
     const conversations = this.handles.conversations;
+    // The choice is the reader's for a conversation with no turn, and moving to the conversation the
+    // command creates clears it: it is read first, and goes with the command that starts the goal.
+    const independent = invocation.command.name === 'goal'
+      && this.independentChoice && !this.#conversationStarted();
     let conversationId =
       conversations.answerConversationId ?? conversations.activeConversationId;
     let created = false;
@@ -590,6 +706,7 @@ export class DlChatFeature extends LightElement {
         name: invocation.command.name,
         input: invocation.args,
         workspaces: [...this.handles.workspaces.active],
+        ...(independent ? {independent} : {}),
       });
       conversations.appendCommand(conversationId, command);
       this.commands = this.#commandsForView();
@@ -651,10 +768,10 @@ export class DlChatFeature extends LightElement {
    *  wrote them. */
   #acceptSubmission(
     query: string,
-    mode: AnswerMode | null,
     requestedSkill: string | null,
     effort: AgentEffort | null,
     delivery?: AnswerDelivery,
+    independent = false,
   ): AcceptedSubmission | null {
     // A send while a Run is live is delivered to it, not admitted as a competing Run; the composer
     // only offers that with a delivery. A send with none while a Run is active is a command or a
@@ -684,12 +801,12 @@ export class DlChatFeature extends LightElement {
     const turn = optimisticTurn(submissionId, query, lease.items);
     const actor = this.handles.submissions.start({
       query,
-      mode,
       conversationId,
       submissionId,
       workspaces: [...this.handles.workspaces.active],
       ...(requestedSkill ? {requestedSkill} : {}),
       effort,
+      ...(independent ? {independent} : {}),
       ...(delivery ? {delivery} : {}),
     }, lease, this.#submissionAdapter);
     if (!actor) {
@@ -794,6 +911,9 @@ export class DlChatFeature extends LightElement {
       this.#runStateChanged();
       return;
     }
+    if (actor.getSnapshot().context.intent.independent === true) {
+      this.#acceptedIndependent = acceptedConversationId;
+    }
     this.#submissionActor = null;
     this.#submissionTurnId = null;
     if (!expectedConversationId) {
@@ -843,12 +963,13 @@ export class DlChatFeature extends LightElement {
     if (!actor) return;
     const intent = actor.getSnapshot().context.intent;
     actor.send({type});
+    // Edit gives back what the message asked, and Discard drops it with the rest.
+    this.independentChoice = type === 'EDIT' && intent.independent === true;
     if (type === 'EDIT') {
       this.handles.workspaces.restoreActive(intent.workspaces);
       this.querySelector<DlChatComposer>('dl-chat-composer')
         ?.restoreSubmission(
           intent.query,
-          intent.mode,
           intent.requestedSkill ?? null,
           intent.effort ?? null,
         );
@@ -1004,6 +1125,7 @@ declare global {
 
   interface HTMLElementEventMap {
     'dl-chat-content-change': CustomEvent<ChatContentChangeDetail>;
+    'dl-chat-independence-change': CustomEvent<ChatIndependenceChangeDetail>;
     'dl-chat-running-change': CustomEvent<ChatRunningChangeDetail>;
     'dl-chat-memory-operation': CustomEvent<MemoryOperationEvent>;
     'dl-run-activity': CustomEvent<ChatRunActivityDetail>;

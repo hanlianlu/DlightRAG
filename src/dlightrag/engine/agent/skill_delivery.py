@@ -1,11 +1,12 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The delivery record a Run can see before it finishes, from what the Run itself recorded.
 
-A Skill declares what a Run must read and which verifier checks what it delivers (ADR 0057,
-ADR 0058). Until now that record was derived only when a reader asked, after the Run could no
-longer act on it. This module keeps a small ledger of the current attempt — the Skill loads and
-their read facts, and the command lines the Run executed — so the Tool that attaches an Artifact
-can tell the Agent what the reader's record is about to say, while the Agent can still correct it.
+A Skill declares what must be read and which verifier checks what it delivers (ADR 0057, ADR
+0058). Until now that record was derived only when a reader asked, after the Run could no longer act
+on it. This module keeps a small ledger of the current attempt — the Skill loads, the Session's
+record of what each activation recorded and what was read, and the command lines the Run executed —
+so the Tool that attaches an Artifact can tell the Agent what the reader's record is about to say,
+while the Agent can still correct it.
 
 **Evidence, not a verdict.** The preview states what the attempt recorded: the declared reads it
 has not covered, whether a command executed a Skill's declared verifier (reading the file is not
@@ -17,34 +18,40 @@ second implementation of it, and the two would drift.
 
 **It imports nothing of the product but `skill_reads.py`**: the read rule and the verifier-execution
 rule are one rule each, imported by the durable derivation (which this module may not reach upward to) and by
-the in-loop preview. The rule for whether a document was read is `documents_read_to_end`; a
-`write_to` copy has a path and no window, so it is present in the ledger and never satisfies a
-declared read.
+the in-loop preview. The rule for whether a document was read is `SkillRecord.read_to_end`, over the
+activation each Skill was last given and the lines the Session's `read` calls returned of a file under
+`skills/<name>/`.
 
 **What the ledger cannot see.** It is the current attempt's memory, not the Run's durable record. A
-Run that was reclaimed and continued starts a new ledger and gets back the Skill loads its earlier
-attempts made (`SkillsBundle.restore_loads`) and the sealed artifacts the gate attested then (the
-`sealed_skill` fact of a successful `attach_artifact`), both from the Run's durable events, so the
-label follows the Run and not the attempt. A command that ran before the continuation left no
-durable event this ledger can read. That is why the preview says "so far in this attempt", and why
-the durable derivation remains the authority.
+Run that was reclaimed and continued, or a Run that follows others in a Session, starts a new ledger
+and gets back what the Session's earlier Runs and its own earlier attempts recorded: the Skill loads,
+the activations and the reads (`SkillsBundle.restore_loads`, `restore_session`, `restore_run`) and the
+sealed artifacts the gate attested then (the `sealed_skill` fact of a successful `attach_artifact`), all
+from the durable events, so the label follows the Run and not the attempt. A command that ran before
+the continuation left no durable event this ledger can read. That is why the preview says "so far in
+this attempt", and why the durable derivation remains the authority. A page the Runtime cut to the
+model's residual capacity is voided here as it is in the durable record: both are recorded when the
+call settles, with the cut.
 """
 
 from __future__ import annotations
 
+import itertools
 import re
 import shlex
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from dlightrag.engine.agent.skill_reads import (
+    FACT_OBSERVED_TRUNCATED,
+    Activation,
     RequiredRead,
-    SkillRead,
-    documents_read_to_end,
+    SkillRecord,
     missing_required_reads,
 )
+from dlightrag.engine.agent.skill_withholding import SKILLS_DIRECTORY
 
 if TYPE_CHECKING:
     from dlightrag.engine.agent.skills import SealedArtifactDeclaration
@@ -123,11 +130,27 @@ def _starts_verifier(segment: list[str], name: str) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class MissingRead:
-    """One declared read this attempt has not covered: the Skill, the paths, and when it was due."""
+    """One declared read the Session has not covered: the Skill, the paths, and when it was due."""
 
     skill: str
     paths: tuple[str, ...]
     when: str
+
+    def line(self) -> str:
+        """The preview's line: paths a model can ``read`` from the workspace root, and what counts."""
+        paths = " or ".join(f"{SKILLS_DIRECTORY}/{self.skill}/{path}" for path in self.paths)
+        return (
+            f"not read: {paths} (declared by {self.skill}: {self.when}); `read` it to its last "
+            "line, which is the only reading that counts"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ChangedFile:
+    """A file of an activated Skill whose copy in the workspace is no longer the Skill's own."""
+
+    skill: str
+    path: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,13 +206,19 @@ class DeliveryPreview:
     sealed_attested: tuple[str, ...] = ()
     sealed_refused: tuple[tuple[str, str, str], ...] = ()
     unsealed_labels: tuple[str, ...] = ()
+    changed_files: tuple[ChangedFile, ...] = ()
 
     def lines(self) -> tuple[str, ...]:
         """What a reader's record would report that this attempt can state: attach and warning alike."""
-        lines = [
-            f"not read: {' or '.join(missing.paths)} (declared by {missing.skill}: {missing.when})"
-            for missing in self.missing_reads
-        ]
+        lines = [missing.line() for missing in self.missing_reads]
+        for skill, changed in itertools.groupby(self.changed_files, key=lambda file: file.skill):
+            names = ", ".join(f"{SKILLS_DIRECTORY}/{skill}/{file.path}" for file in changed)
+            lines.append(
+                f"{names} no longer hold(s) the text the {skill} Skill was activated with (a "
+                "command changed them); a document you had already read to its last line stays "
+                f"read, `load_skill` {skill} puts the Skill's own copy back, and only a read of "
+                "that copy counts as a read"
+            )
         for verifier in self.verifiers:
             if verifier.passed:
                 continue
@@ -224,7 +253,7 @@ class DeliveryPreview:
             return ""
         return "\n".join(
             (
-                "Delivery record preview (recorded so far in this attempt; nothing here is enforced):",
+                "Delivery record preview (what this attempt and the Session's earlier Runs recorded so far; nothing here is enforced):",
                 *lines,
                 "The reader's record is derived from the Run's durable events when the Run "
                 "settles; this preview withholds nothing and changes no file.",
@@ -244,7 +273,8 @@ class DeliveryLedger:
     _declared: dict[
         str, tuple[str | None, SealedArtifactDeclaration | None, tuple[RequiredRead, ...]]
     ] = field(default_factory=dict)
-    _reads: list[SkillRead] = field(default_factory=list)
+    record: SkillRecord = field(default_factory=SkillRecord)
+    _source_access: dict[str, str] = field(default_factory=dict)
     _executions: list[tuple[str | None, bool]] = field(default_factory=list)
     _sealed_attested: set[str] = field(default_factory=set)
     _sealed_refused: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -256,19 +286,80 @@ class DeliveryLedger:
         skill: str,
         verifier: str | None,
         required_reads: Sequence[RequiredRead],
-        read: SkillRead | None,
         sealed_artifact: SealedArtifactDeclaration | None = None,
+        source_access: str | None = None,
     ) -> None:
-        """One successful Skill load, with the declaration the catalog served and its read fact.
+        """One successful Skill load, with the declaration the catalog served.
 
         ``sealed_artifact`` is the served declaration itself; the ledger keeps it for the label an
         answer without an attested artifact opens with. Its gate is the attach Tool's business, not
-        this record's. ``read`` is ``None`` for a load whose durable record carries no read fact: the
-        Skill was loaded, and no document is credited.
+        this record's. ``source_access`` is the file the Skill declares the Session's access to
+        public sources is recorded in.
         """
         self._declared.setdefault(skill, (verifier, sealed_artifact, tuple(required_reads)))
-        if read is not None:
-            self._reads.append(read)
+        self.record_source_access(skill, source_access)
+
+    def record_source_access(self, skill: str, path: str | None) -> None:
+        """A Skill the Session has activated, whether in this Run or an earlier one, and the file it
+        declares the access record in (none when it declares none).
+
+        Kept apart from the loads of this attempt: an answer's label follows the Run, and the file
+        follows the Session.
+        """
+        if path is not None:
+            self._source_access.setdefault(skill, path)
+
+    def source_access_paths(self) -> tuple[str, ...]:
+        """The workspace files the Session's activated Skills declare the source access record in."""
+        return tuple(dict.fromkeys(self._source_access.values()))
+
+    def record_call(
+        self,
+        *,
+        tool_name: str,
+        facts: Mapping[str, Any] | None,
+        failed: bool,
+        truncated: bool = False,
+        child: bool = False,
+    ) -> None:
+        """One settled call's facts, kept when they state an activation or lines of a Skill's document.
+
+        ``truncated`` is the Runtime's own cut of the settled result to the model's residual
+        capacity: the model saw a prefix of the page the facts state, so it is no read and no SKILL.md
+        handed over. It is known only when the call settles, which is why the settlement records it,
+        and the durable event states the same cut (``observed_truncated``).
+        """
+        self.record.record_call(
+            tool_name,
+            {**(facts or {}), FACT_OBSERVED_TRUNCATED: True} if truncated else (facts or {}),
+            failed=failed,
+            child=child,
+        )
+
+    def restore_session(self, runs: Iterable[Iterable[tuple[str, Mapping[str, Any]]]]) -> None:
+        """Put what the Session's earlier Runs recorded of activations and reads into the ledger.
+
+        ``runs`` are those Runs' durable events, oldest Run first; the Run's own earlier attempts are
+        :meth:`restore_run`'s.
+        """
+        for events in runs:
+            self.record.record_run(events)
+
+    def restore_run(self, events: Iterable[tuple[str, Mapping[str, Any]]]) -> None:
+        """Put what the Run's earlier attempts recorded of activations and reads back."""
+        self.record.record_run(events)
+
+    def activations(self) -> tuple[Activation, ...]:
+        """The latest activation of each Skill this attempt has loaded, in the order first loaded."""
+        return tuple(
+            activation
+            for skill in self._declared
+            if (activation := self.record.activation(skill)) is not None
+        )
+
+    def loaded_skills(self) -> tuple[str, ...]:
+        """The Skills this ledger has seen loaded, in the order each was first loaded."""
+        return tuple(self._declared)
 
     def record_execution(self, *, tool_name: str, command: str | None, failed: bool) -> None:
         """One executed Tool call, when the Tool is one whose subject can name a verifier."""
@@ -333,7 +424,12 @@ class DeliveryLedger:
             "Answer ends, then attach the file again",
         )
 
-    def preview(self, *, page: PageProvenance | None = None) -> DeliveryPreview | None:
+    def preview(
+        self,
+        *,
+        page: PageProvenance | None = None,
+        changed_files: Sequence[ChangedFile] = (),
+    ) -> DeliveryPreview | None:
         """The record this attempt can state so far, or ``None`` when no Skill was loaded.
 
         The page finding is only carried when a Skill was loaded: without one the page is not a
@@ -348,7 +444,7 @@ class DeliveryLedger:
             for skill, (_, declaration, _) in self._declared.items()
             if declaration is not None
         }
-        covered = documents_read_to_end(self._reads)
+        covered = self.record.read_to_end()
         missing = tuple(
             MissingRead(skill=skill, paths=entry.paths, when=entry.when)
             for skill, entry in missing_required_reads(declared, loaded, covered)
@@ -373,6 +469,7 @@ class DeliveryLedger:
             missing_reads=missing,
             verifiers=tuple(verifiers),
             page=page,
+            changed_files=tuple(changed_files),
             sealed_skills=tuple(sealed),
             sealed_attested=tuple(sorted(self._sealed_attested)),
             sealed_refused=tuple(
@@ -385,15 +482,21 @@ class DeliveryLedger:
             ),
         )
 
-    def preview_text(self, *, page: PageProvenance | None = None) -> str:
+    def preview_text(
+        self,
+        *,
+        page: PageProvenance | None = None,
+        changed_files: Sequence[ChangedFile] = (),
+    ) -> str:
         """The block to append to an attach result: the preview's text prefixed, or ``""``."""
-        preview = self.preview(page=page)
+        preview = self.preview(page=page, changed_files=changed_files)
         text = "" if preview is None else preview.text()
         return "" if not text else f"\n\n{text}"
 
 
 __all__ = [
     "EXECUTION_TOOLS",
+    "ChangedFile",
     "DeliveryFindings",
     "DeliveryLedger",
     "DeliveryPreview",

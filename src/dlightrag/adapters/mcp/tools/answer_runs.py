@@ -29,8 +29,10 @@ from dlightrag.application.access.control import (
 from dlightrag.application.access.scope import (
     current_request_scope,
 )
-from dlightrag.application.answer.client_contracts import conversation_history_as_dicts
-from dlightrag.application.answer.mode import AnswerMode
+from dlightrag.application.answer.client_contracts import (
+    AnswerTimezone,
+    conversation_history_as_dicts,
+)
 from dlightrag.application.answer.resources.links import answer_link_resources
 from dlightrag.application.answer.results import project_answer_result
 from dlightrag.application.answer.service.contracts import AnswerRequest as ServiceAnswerRequest
@@ -85,10 +87,6 @@ async def answer_tool(
         Field(default=False, description="Include semantic highlight phrases in cited sources."),
     ] = False,
     history: HistoryParam = None,
-    mode: Annotated[
-        AnswerMode | None,
-        Field(default=None, description="Answer mode. Omit for auto."),
-    ] = None,
     effort: Annotated[
         Literal["low", "high", "max"] | None,
         Field(
@@ -101,6 +99,18 @@ async def answer_tool(
             ),
         ),
     ] = None,
+    timezone: AnswerTimezone = None,
+    independent: Annotated[
+        bool,
+        Field(
+            default=False,
+            description=(
+                "Run with no way to read, copy from or message the owner's other conversations, "
+                "and without the messages other conversations sent this one. Memory is not "
+                "affected."
+            ),
+        ),
+    ] = False,
     idempotency_key: IdempotencyKeyParam = None,
 ) -> dict[str, Any]:
     args = mcp_server._parse_args(AnswerInput, locals())
@@ -117,6 +127,8 @@ async def answer_tool(
         request=ServiceAnswerRequest(
             query=args.query,
             effort=args.effort,
+            timezone=args.timezone,
+            independent=args.independent,
             workspaces=tuple(resolved_workspaces),
             retrieval=RetrievalOptions(
                 top_k=args.top_k,
@@ -129,7 +141,6 @@ async def answer_tool(
             semantic_highlights=args.semantic_highlights,
             history=tuple(conversation_history_as_dicts(args.history) or ()),
             resources=tuple(answer_link_resources(args.attachments)),
-            mode=args.mode,
         ),
         idempotency_key=args.idempotency_key,
         owner_id=mcp_server._owner_id(),
@@ -187,7 +198,7 @@ async def get_run_tool(
                 ),
                 run_id=record.run_id,
                 artifact_url_prefix=None,
-                mask_reader_text=application.skill_protection.mask,
+                reader=await mcp_server._request_reader(application),
             )
         else:
             result = dict(record.result)
@@ -231,7 +242,7 @@ async def cancel_run_tool(
 
 @mcp_app.tool(
     name="steer_answer_run",
-    description="Queue one ordered steering instruction for a live Research run.",
+    description="Queue one ordered steering instruction for a live Run.",
     annotations=ToolAnnotations(read_only_hint=False, idempotent_hint=False),
 )
 async def steer_answer_run_tool(
@@ -242,7 +253,7 @@ async def steer_answer_run_tool(
         owner_id=mcp_server._owner_id(), run_id=run_id, instruction=instruction
     )
     if receipt is None:
-        raise ToolRejection("Run is not a live Research session")
+        raise ToolRejection("Run is not a live Run")
     return {
         "run_id": receipt.run_id,
         "control_sequence": receipt.control_sequence,
@@ -337,8 +348,12 @@ async def get_answer_transcript_tool(
     run_id: Annotated[str, Field(description="Run id")],
     limit: Annotated[int, Field(default=20, ge=1, le=100)] = 20,
 ) -> dict[str, Any]:
-    transcript = await (await mcp_server._ensure_application()).answers.observation.transcript_tail(
-        owner_id=mcp_server._owner_id(), run_id=run_id, limit=limit
+    application = await mcp_server._ensure_application()
+    transcript = await application.answers.observation.transcript_tail(
+        owner_id=mcp_server._owner_id(),
+        run_id=run_id,
+        limit=limit,
+        reader=await mcp_server._request_reader(application),
     )
     if transcript is None:
         raise ToolRejection(f"Answer run not found: {run_id}")
@@ -386,7 +401,7 @@ async def list_answer_artifacts_tool(
         record.result,
         run_id=run_id,
         artifact_url_prefix=None,
-        mask_reader_text=application.skill_protection.mask,
+        reader=await mcp_server._request_reader(application),
     )
     return {
         "artifacts": projected["artifacts"],

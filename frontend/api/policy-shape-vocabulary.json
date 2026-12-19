@@ -1,0 +1,49 @@
+{
+  "kinds": {
+    "boolean": [],
+    "integer": [
+      "minimum",
+      "maximum",
+      "exclusive_minimum",
+      "exclusive_maximum"
+    ],
+    "number": [
+      "minimum",
+      "maximum",
+      "exclusive_minimum",
+      "exclusive_maximum"
+    ],
+    "string": [
+      "min_length",
+      "max_length"
+    ],
+    "choice": [
+      "options"
+    ],
+    "nullable": [
+      "of",
+      "none_label"
+    ],
+    "list": [
+      "item",
+      "max_items"
+    ],
+    "object": [
+      "fields"
+    ],
+    "targeted": [
+      "value",
+      "max_rules",
+      "claim_max_length",
+      "match_max_length"
+    ],
+    "json": []
+  },
+  "field": [
+    "name",
+    "title",
+    "description",
+    "default",
+    "shape"
+  ]
+}

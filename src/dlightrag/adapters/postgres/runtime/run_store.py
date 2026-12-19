@@ -12,8 +12,9 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal, cast
 
 import asyncpg
@@ -109,7 +110,6 @@ from dlightrag.engine.runtime.agentspace import AgentspaceHeadCommit
 from dlightrag.engine.runtime.contracts import RunKind, RunLane, RunPhase
 from dlightrag.engine.runtime.errors import RunSchemaError
 from dlightrag.engine.runtime.policy import (
-    INCOMPATIBLE_ANSWER_RUN_ERROR_KIND,
     MAX_RECLAIMS_WITHOUT_PROGRESS,
     RUN_ABANDONED_ERROR_KIND,
     RUN_LEASE_SECONDS,
@@ -119,6 +119,7 @@ from dlightrag.engine.runtime.records import (
     CancellationOutcome,
     ClaimedRun,
     DeletedRun,
+    DeletedSession,
     IdempotencyKeyConflict,
     LeaseRenewal,
     PendingArtifact,
@@ -513,100 +514,6 @@ CREATE TRIGGER trg_dlightrag_run_events_enforce
     EXECUTE FUNCTION public.dlightrag_enforce_run_event_constraints();
 """
 
-# ADR 0124, step 3: a Fast turn no longer reserves its Lane in a register and no Run stages its
-# result, so what the previous version left behind is cleared when the store starts. A Run that has
-# ended can never release its reservation, and the question it left unanswered stays on the Lane.
-# A Run that is queued, or whose lease ran out, cannot continue on this version either (its Plan
-# predates the answer shape), so it ends as incompatible with its reservation. Only a Run whose
-# lease is live belongs to a process of the previous version that is still working, and this
-# version refuses to start until that one has finished. The old register kind leaves the schema
-# check and the stages table is dropped. This step goes in the next release, once no stored
-# Session can hold a reservation.
-_LIVE_FAST_TURN_HOLDERS = """
-SELECT run.run_id::text
-FROM dlightrag_agent_session_registers AS held
-JOIN dlightrag_runs AS run
-  ON run.owner_id = held.owner_id
- AND run.run_id::text = held.payload_json->>'reservation_id'
-WHERE held.register_kind = 'host_turn_reservation'
-  AND run.status = 'running'
-  AND run.lease_expires_at > NOW()
-ORDER BY run.run_id
-"""
-
-_UNFINISHED_FAST_TURN_HOLDERS = """
-SELECT DISTINCT run.owner_id, run.run_id
-FROM dlightrag_agent_session_registers AS held
-JOIN dlightrag_runs AS run
-  ON run.owner_id = held.owner_id
- AND run.run_id::text = held.payload_json->>'reservation_id'
-WHERE held.register_kind = 'host_turn_reservation'
-  AND run.status IN ('queued', 'running')
-"""
-
-_CLEAR_FAST_TURN_RESERVATIONS = """
-DELETE FROM dlightrag_agent_session_registers WHERE register_kind = 'host_turn_reservation'
-"""
-
-_REGISTER_KIND_CHECK = "dlightrag_agent_session_registers_kind_check"
-
-_INCOMPATIBLE_FAST_TURN_MESSAGE = (
-    "This Answer Run was accepted by an earlier release and cannot continue on this one. "
-    "Start a new Run."
-)
-
-_TIGHTEN_REGISTER_KIND_CHECK = f"""
-ALTER TABLE dlightrag_agent_session_registers
-    DROP CONSTRAINT IF EXISTS {_REGISTER_KIND_CHECK},
-    ADD CONSTRAINT {_REGISTER_KIND_CHECK} CHECK (register_kind IN (
-        'lane_head', 'lane_state', 'operation_meta', 'operation_state',
-        'request_snapshot', 'tool_arguments', 'pending_input', 'context_projection',
-        'session_fault'
-    ))
-"""  # noqa: S608 - interpolates only a trusted constant name
-
-
-async def _clear_fast_turn_reservations(conn: Any) -> None:
-    async with conn.transaction():
-        # No reservation is written while the others are read and deleted.
-        await conn.execute(
-            "LOCK TABLE dlightrag_agent_session_registers IN SHARE ROW EXCLUSIVE MODE"
-        )
-        live = [row[0] for row in await conn.fetch(_LIVE_FAST_TURN_HOLDERS)]
-        if live:
-            raise RunSchemaError(
-                "Fast turn reservations are held by Runs a process of the previous version is "
-                f"still working on ({', '.join(live)}). Let it finish them before this one starts."
-            )
-        unfinished = await conn.fetch(_UNFINISHED_FAST_TURN_HOLDERS)
-        if unfinished:
-            await conn.fetchval(
-                _FINALIZE_UNLEASED,
-                [row["owner_id"] for row in unfinished],
-                [row["run_id"] for row in unfinished],
-                "failed",
-                INCOMPATIBLE_ANSWER_RUN_ERROR_KIND,
-                _INCOMPATIBLE_FAST_TURN_MESSAGE,
-                "error",
-                json.dumps(
-                    {
-                        "kind": INCOMPATIBLE_ANSWER_RUN_ERROR_KIND,
-                        "message": _INCOMPATIBLE_FAST_TURN_MESSAGE,
-                    }
-                ),
-            )
-        await conn.execute(_CLEAR_FAST_TURN_RESERVATIONS)
-        admits_reservations = await conn.fetchval(
-            "SELECT pg_get_constraintdef(oid) LIKE '%host_turn_reservation%'"
-            " FROM pg_constraint"
-            " WHERE conrelid = 'dlightrag_agent_session_registers'::regclass AND conname = $1",
-            _REGISTER_KIND_CHECK,
-        )
-        if admits_reservations:
-            await conn.execute(_TIGHTEN_REGISTER_KIND_CHECK)
-        await conn.execute("DROP TABLE IF EXISTS dlightrag_answer_run_stages")
-
-
 _CREATE_SESSIONS = """
 CREATE TABLE IF NOT EXISTS dlightrag_agent_sessions (
     owner_id             TEXT        NOT NULL,
@@ -790,9 +697,6 @@ _CREATE_ROUTING = """
 CREATE TABLE IF NOT EXISTS dlightrag_answer_run_routing (
     owner_id                 TEXT        NOT NULL,
     run_id                   UUID        NOT NULL,
-    requested_mode           TEXT        NOT NULL,
-    valid_modes              TEXT[]      NOT NULL,
-    resolved_mode            TEXT,
     model_fingerprints       JSONB       NOT NULL DEFAULT '{}'::jsonb,
     context_policy_revision  TEXT        NOT NULL,
     agent_session_id         UUID        NOT NULL,
@@ -804,16 +708,7 @@ CREATE TABLE IF NOT EXISTS dlightrag_answer_run_routing (
     updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (owner_id, run_id),
     FOREIGN KEY (owner_id, run_id)
-        REFERENCES dlightrag_runs (owner_id, run_id) ON DELETE CASCADE,
-    CONSTRAINT dlightrag_answer_run_routing_requested_check
-        CHECK (requested_mode IN ('auto', 'fast', 'research')),
-    CONSTRAINT dlightrag_answer_run_routing_valid_check
-        CHECK (COALESCE(array_length(valid_modes, 1), 0) >= 1
-               AND valid_modes <@ ARRAY['fast', 'research']::text[]),
-    CONSTRAINT dlightrag_answer_run_routing_resolved_check
-        CHECK (resolved_mode IS NULL
-               OR (resolved_mode IN ('fast', 'research')
-                   AND resolved_mode = ANY (valid_modes)))
+        REFERENCES dlightrag_runs (owner_id, run_id) ON DELETE CASCADE
 )
 """
 
@@ -1001,7 +896,7 @@ CREATE TABLE IF NOT EXISTS dlightrag_session_workspace_snapshots (
 )
 """
 
-#: Every settled research Run keeps a restorable tree of what it left; the head pointer
+#: Every settled Run keeps a restorable tree of what it left; the head pointer
 #: then names one of these snapshots. Written in the same terminal transaction.
 _INSERT_WORKSPACE_SNAPSHOT = """
 INSERT INTO dlightrag_session_workspace_snapshots
@@ -1028,21 +923,29 @@ WHERE heads.head_run_id = $6::uuid
 RETURNING revision
 """
 
-#: One restorable snapshot per settled phase is kept; the oldest beyond the bound are
-#: dropped here, and the next claim's prune removes their trees. The bound is a product
-#: constant like the Run tree clock: history enough to fork from, not a backup.
+#: A Session keeps the newest snapshots up to this bound, and the one each lane's head names: history
+#: enough to fork from, not a backup. The terminal transaction that adds a snapshot drops the older
+#: ones, and the next claim of the Session collects their trees. The bound is a product constant like
+#: the Run tree clock.
 _WORKSPACE_SNAPSHOT_HISTORY = 32
 
 _PRUNE_WORKSPACE_SNAPSHOTS = """
-DELETE FROM dlightrag_session_workspace_snapshots
-WHERE owner_id = $1
-  AND session_id = $2::uuid
-  AND run_id NOT IN (
+DELETE FROM dlightrag_session_workspace_snapshots AS snapshot
+WHERE snapshot.owner_id = $1
+  AND snapshot.session_id = $2::uuid
+  AND snapshot.run_id NOT IN (
       SELECT run_id
       FROM dlightrag_session_workspace_snapshots
       WHERE owner_id = $1 AND session_id = $2::uuid
       ORDER BY created_at DESC, run_id DESC
       LIMIT $3
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM dlightrag_session_workspace_heads AS heads
+      WHERE heads.owner_id = snapshot.owner_id
+        AND heads.session_id = snapshot.session_id
+        AND heads.head_run_id = snapshot.run_id
   )
 """
 
@@ -1196,6 +1099,28 @@ CREATE TABLE IF NOT EXISTS dlightrag_runtime_policies (
 )
 """
 
+# Every write of a Runtime Policy, so an administrator can see who changed what and when and read the value
+# before. It is the deployment's record, not an owner's: no `owner_id`, and `changed_by` names the
+# administrator who answers for the change. The write that adds a row removes what is older than a year or
+# beyond a policy's newest hundred (`PolicyRunStoreMixin`), so it is bounded without a sweep of its own.
+_CREATE_RUNTIME_POLICY_CHANGES = """
+CREATE TABLE IF NOT EXISTS dlightrag_runtime_policy_changes (
+    change_id  BIGINT      GENERATED ALWAYS AS IDENTITY,
+    key        TEXT        NOT NULL,
+    changed_at TIMESTAMPTZ NOT NULL,
+    changed_by TEXT        NOT NULL,
+    previous   JSONB,
+    -- NULL is the policy restored to what the code says: nothing is stored then, and it follows the code.
+    value      JSONB,
+    PRIMARY KEY (change_id),
+    CONSTRAINT dlightrag_runtime_policy_changes_key_check CHECK (length(key) BETWEEN 1 AND 64),
+    CONSTRAINT dlightrag_runtime_policy_changes_previous_check
+        CHECK (previous IS NULL OR jsonb_typeof(previous) = 'object'),
+    CONSTRAINT dlightrag_runtime_policy_changes_value_check
+        CHECK (value IS NULL OR jsonb_typeof(value) = 'object')
+)
+"""
+
 # Each owner's Conversation Contribution: whether their conversations may be used to evaluate and
 # train models, and since when. A row exists only once the owner has chosen, and an owner with none
 # contributes nothing. The permission is the moment it began, so the flag and the moment cannot
@@ -1256,6 +1181,7 @@ RUN_MIGRATIONS = (
             *AGENT_ACCOUNTS_DDL,
             *AGENT_ACCOUNT_SETTINGS_DDL,
             _CREATE_RUNTIME_POLICIES,
+            _CREATE_RUNTIME_POLICY_CHANGES,
             _CREATE_PRIVACY_SETTINGS,
             *SESSION_MEMORY_PROGRESS_DDL,
         ),
@@ -1642,9 +1568,6 @@ _RUN_TABLES = (
         columns=(
             "owner_id",
             "run_id",
-            "requested_mode",
-            "valid_modes",
-            "resolved_mode",
             "model_fingerprints",
             "context_policy_revision",
             "agent_session_id",
@@ -1659,11 +1582,7 @@ _RUN_TABLES = (
         foreign_keys=(
             ForeignKeyRequirement(columns=("owner_id", "run_id"), references="dlightrag_runs"),
         ),
-        checks=(
-            "dlightrag_answer_run_routing_requested_check",
-            "dlightrag_answer_run_routing_valid_check",
-            "dlightrag_answer_run_routing_resolved_check",
-        ),
+        checks=(),
     ),
     TableRequirement(
         name="dlightrag_answer_child_sessions",
@@ -1856,6 +1775,16 @@ _RUN_TABLES = (
         checks=(
             "dlightrag_runtime_policies_key_check",
             "dlightrag_runtime_policies_value_check",
+        ),
+    ),
+    TableRequirement(
+        name="dlightrag_runtime_policy_changes",
+        columns=("change_id", "key", "changed_at", "changed_by", "previous", "value"),
+        primary_key=("change_id",),
+        checks=(
+            "dlightrag_runtime_policy_changes_key_check",
+            "dlightrag_runtime_policy_changes_previous_check",
+            "dlightrag_runtime_policy_changes_value_check",
         ),
     ),
     TableRequirement(
@@ -2156,16 +2085,14 @@ FOR UPDATE
 
 _INSERT_ROUTING = """
 INSERT INTO dlightrag_answer_run_routing (
-    owner_id, run_id, requested_mode, valid_modes, resolved_mode,
-    model_fingerprints, context_policy_revision,
+    owner_id, run_id, model_fingerprints, context_policy_revision,
     agent_session_id, agent_lane_id, source_lane_id
 )
-VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)
+VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7)
 """
 
 _SELECT_ROUTING = """
-SELECT requested_mode, valid_modes, resolved_mode,
-       agent_session_id::text, agent_lane_id, source_lane_id,
+SELECT agent_session_id::text, agent_lane_id, source_lane_id,
        fork_point_entry_id, fork_point_projection_id
 FROM dlightrag_answer_run_routing
 WHERE owner_id = $1 AND run_id = $2
@@ -2182,19 +2109,6 @@ WHERE rt.owner_id = r.owner_id AND rt.run_id = r.run_id
   AND r.lease_owner = $3 AND r.fencing_epoch = $4
   AND r.status = 'running'
 RETURNING TRUE
-"""
-
-_RESOLVE_ROUTING = """
-UPDATE dlightrag_answer_run_routing AS rt
-SET resolved_mode = $5,
-    updated_at = NOW()
-FROM dlightrag_runs AS r
-WHERE rt.owner_id = r.owner_id AND rt.run_id = r.run_id
-  AND rt.owner_id = $1 AND rt.run_id = $2
-  AND r.lease_owner = $3 AND r.fencing_epoch = $4
-  AND r.status = 'running'
-  AND (rt.resolved_mode IS NULL OR rt.resolved_mode = $5)
-RETURNING rt.resolved_mode
 """
 
 _CLAIM_RUN = f"""
@@ -2548,6 +2462,16 @@ FROM dlightrag_answer_child_sessions
 WHERE (owner_id, run_id) IN (SELECT * FROM unnest($1::text[], $2::uuid[]))
 """
 
+_ANY_RUN = "SELECT EXISTS (SELECT 1 FROM dlightrag_runs)"
+
+_ANY_AGENT_SESSION = "SELECT EXISTS (SELECT 1 FROM dlightrag_agent_sessions)"
+
+_SELECT_PRESENT_AGENT_SESSIONS = """
+SELECT DISTINCT session_id::text AS session_id
+FROM dlightrag_agent_sessions
+WHERE session_id = ANY($1::uuid[])
+"""
+
 _LOCK_AGENT_SESSION_CANDIDATES = """
 SELECT owner_id, session_id
 FROM dlightrag_agent_sessions
@@ -2568,7 +2492,7 @@ AND NOT EXISTS (
     WHERE routing.owner_id = sessions.owner_id
       AND routing.agent_session_id = sessions.session_id
 )
-RETURNING 1
+RETURNING sessions.owner_id, sessions.session_id::text AS session_id
 """
 
 # Retention order: references first, then blob chunks/metadata only when no
@@ -2815,16 +2739,39 @@ def _digest_pairs(rows: Sequence[Any]) -> tuple[list[str], list[str]]:
     return owners, digests
 
 
-async def _delete_unreferenced_agent_sessions(conn: Any, rows: Sequence[Any]) -> int:
-    candidates = {(str(row["owner_id"]), uuid.UUID(str(row["session_id"]))) for row in rows}
+def _session_pairs(rows: Sequence[Any]) -> list[tuple[str, Any]]:
+    """The ``(owner, Session)`` a run deletion's routing and child rows name."""
+    return [(str(row["owner_id"]), row["session_id"]) for row in rows]
+
+
+async def _delete_unreferenced_agent_sessions(
+    conn: Any, sessions: Iterable[tuple[str, Any]]
+) -> tuple[DeletedSession, ...]:
+    """Delete the candidate Sessions no routed Run references, and name the ones that went.
+
+    The one statement that deletes an Agent Session's row, which every path that can leave a
+    Session unreferenced goes through (a run deletion, the retention prune, a conversation
+    deletion), so none can remove a row and not say so. The caller reclaims the files the
+    Session's heads held, so only a Session this statement removed is reported: one a surviving
+    Run (a fork's) still routes to keeps its trees.
+    """
+    candidates = {(str(owner), uuid.UUID(str(session_id))) for owner, session_id in sessions}
     if not candidates:
-        return 0
+        return ()
     ordered = sorted(candidates, key=lambda item: (item[0], str(item[1])))
     owners = [owner for owner, _session_id in ordered]
     session_ids = [session_id for _owner, session_id in ordered]
     await conn.fetch(_LOCK_AGENT_SESSION_CANDIDATES, owners, session_ids)
     deleted = await conn.fetch(_DELETE_UNREFERENCED_AGENT_SESSIONS, owners, session_ids)
-    return len(deleted)
+    return tuple(
+        sorted(
+            (
+                DeletedSession(owner_id=str(row["owner_id"]), session_id=str(row["session_id"]))
+                for row in deleted
+            ),
+            key=lambda session: (session.owner_id, session.session_id),
+        )
+    )
 
 
 async def _try_delete_unreferenced(
@@ -2834,6 +2781,11 @@ async def _try_delete_unreferenced(
     try:
         async with conn.transaction():
             deleted = await conn.fetchval(_DELETE_UNREFERENCED_BLOBS, owners, digests)
+    # Only RestrictViolationError (SQLSTATE 23001) is a lost race, and it is the PostgreSQL 19
+    # report, the version this product requires, of deleting a row that an `ON DELETE RESTRICT`
+    # reference still holds. PostgreSQL 17 reports the same event as ForeignKeyViolationError
+    # (23503), which is not caught here: a server older than 19 is refused at start, so this keeps
+    # no fallback for it, and the missing 23503 is no oversight. Any other PostgresError is a fault.
     except asyncpg.RestrictViolationError:
         return None
     except asyncpg.PostgresError:
@@ -3038,6 +2990,9 @@ def _transcript_message(
         }
         if isinstance(stored_facts, Mapping):
             message["facts"] = dict(stored_facts)
+        # What a reader is shown where a protected Skill's text stood (ADR 0061).
+        if isinstance(payload.get("reader_text"), str):
+            message["reader_text"] = payload["reader_text"]
         return message
     return None
 
@@ -3175,6 +3130,18 @@ class PGRunStore(
     async def _run_write[T](self, operation: Callable[[Any], Awaitable[T]]) -> T:
         return await self._run_once(operation)
 
+    async def now(self) -> datetime:
+        """The instant the database reads: the clock every process of the deployment shares.
+
+        What is stamped for a person to confirm (an identity kept while they are away) and what judges
+        whether it has aged out read this and not the host's own, which two hosts do not agree on.
+        """
+
+        async def _operation(conn: Any) -> datetime:
+            return await conn.fetchval("SELECT clock_timestamp()")
+
+        return await self._run(_operation)
+
     async def initialize(self, *, validate_only: bool = False) -> None:
         """Create the RunRuntime and Answer projection schema, or validate a reader."""
         if self._initialized:
@@ -3202,7 +3169,6 @@ class PGRunStore(
             # rename leaves this body naming what is no longer there, and every run event write
             # fails at runtime. Each writer reconciles the body with this revision instead.
             await conn.execute(_ENFORCE_RUN_EVENT_CONSTRAINTS)
-            await _clear_fast_turn_reservations(conn)
 
         await self._run(_operation)
         self._initialized = True
@@ -3480,6 +3446,9 @@ class PGRunStore(
                 "Workspace head commit for Session %s was refused: head moved on",
                 head.session_id,
             )
+        await conn.execute(
+            _PRUNE_WORKSPACE_SNAPSHOTS, owner, session_uuid, _WORKSPACE_SNAPSHOT_HISTORY
+        )
 
     async def _write_publications(
         self, conn: Any, owner: str, run_uuid: uuid.UUID, publications: Sequence[Any]
@@ -3586,9 +3555,6 @@ class PGRunStore(
             _INSERT_ROUTING,
             owner,
             run_uuid,
-            record.requested_mode,
-            list(record.valid_modes),
-            record.resolved_mode,
             json.dumps(dict(record.model_fingerprints), ensure_ascii=False),
             record.context_policy_revision,
             uuid.UUID(record.agent_session_id),
@@ -3606,11 +3572,7 @@ class PGRunStore(
             row = await conn.fetchrow(_SELECT_ROUTING, owner, run_uuid)
             if row is None:
                 return None
-            valid = tuple(str(item) for item in (row["valid_modes"] or ()))
             return RoutingRecord(
-                requested_mode=str(row["requested_mode"]),
-                valid_modes=valid,
-                resolved_mode=row["resolved_mode"],
                 agent_session_id=str(row["agent_session_id"]),
                 agent_lane_id=str(row["agent_lane_id"]),
                 source_lane_id=(str(row["source_lane_id"]) if row["source_lane_id"] else None),
@@ -3662,33 +3624,6 @@ class PGRunStore(
                     projection_id,
                 )
             )
-
-        return await self._run_write(_operation)
-
-    async def resolve(
-        self,
-        *,
-        owner_id: str,
-        run_id: str,
-        worker_id: str,
-        fencing_epoch: int,
-        resolved_mode: str,
-    ) -> str | None:
-        owner = _require_owner(owner_id)
-        run_uuid = parse_run_id(run_id)
-        if run_uuid is None:
-            raise ValueError("run_id must be a canonical UUID")
-
-        async def _operation(conn: Any) -> str | None:
-            value = await conn.fetchval(
-                _RESOLVE_ROUTING,
-                owner,
-                run_uuid,
-                worker_id,
-                fencing_epoch,
-                resolved_mode,
-            )
-            return str(value) if value is not None else None
 
         return await self._run_write(_operation)
 
@@ -3946,7 +3881,6 @@ class PGRunStore(
             for row in reversed(rows):
                 entry_type = str(row["entry_type"])
                 objective = row.get("child_objective")
-                payload = _json_object(row["payload_json"])
                 hit: dict[str, Any] = {
                     "sequence": int(row["sequence"]),
                     "role": "assistant"
@@ -3961,15 +3895,6 @@ class PGRunStore(
                         str(objective) if isinstance(objective, str) and objective else None,
                     ),
                 }
-                # A tool result names its tool; a load_skill one is a bounded Skill document,
-                # not the megabytes a tool result may hold, so its hit carries the text and the
-                # reader-facing mapping masks a protected document instead of shipping a snippet.
-                if entry_type == "tool_result":
-                    hit["name"] = str(payload.get("tool_name") or "")
-                if hit.get("name") == "load_skill":
-                    hit["content"] = tool_content_message_fields(
-                        decode_tool_content(payload.get("content"))
-                    ).get("content", "")
                 hits.append(hit)
             return tuple(hits)
 
@@ -3993,10 +3918,6 @@ class PGRunStore(
             async with conn.transaction():
                 run = await conn.fetchrow(_LOCK_CONTROL_RUN, owner, run_uuid)
                 if run is None or str(run["status"]) not in {"queued", "running"}:
-                    return None
-                resolved = str(run["resolved_mode"] or "")
-                requested = str(run["requested_mode"] or "")
-                if resolved != "research" and not (not resolved and requested == "research"):
                     return None
                 sequence = int(await conn.fetchval(_NEXT_CONTROL_SEQUENCE, owner, run_uuid) or 1)
                 await conn.execute(
@@ -4152,10 +4073,24 @@ class PGRunStore(
         pairs = await conn.fetch(_SELECT_RUN_DIGESTS, owners, run_uuids)
         session_rows = await conn.fetch(_SELECT_RUN_AGENT_SESSIONS, owners, run_uuids)
         deleted_rows = await conn.fetch(_DELETE_RUNS, owners, run_uuids)
-        await _delete_unreferenced_agent_sessions(conn, session_rows)
+        sessions = await _delete_unreferenced_agent_sessions(conn, _session_pairs(session_rows))
         artifacts = await _delete_unreferenced(conn, *_digest_pairs(pairs))
         deleted = _deleted_runs(deleted_rows)
-        return RunDeletion(runs=len(deleted), artifacts=artifacts, deleted=deleted)
+        return RunDeletion(
+            runs=len(deleted), artifacts=artifacts, deleted=deleted, sessions=sessions
+        )
+
+    async def delete_unreferenced_sessions_in(
+        self, conn: Any, *, sessions: Iterable[tuple[str, str]]
+    ) -> tuple[DeletedSession, ...]:
+        """Delete the given ``(owner, Session)`` pairs no routed Run references any more.
+
+        The composition seam for a caller whose own deletion (a conversation's, which routes a
+        Session by its own row rather than through a Run) can leave a Session unreferenced: the
+        same statement a run deletion uses, in the caller's transaction, naming the Sessions whose
+        rows went so that their files are reclaimed.
+        """
+        return await _delete_unreferenced_agent_sessions(conn, sessions)
 
     async def iter_active_run_requirements(
         self,
@@ -4234,6 +4169,43 @@ class PGRunStore(
         async def _operation(conn: Any) -> RunRecord | None:
             row = await conn.fetchrow(_SELECT_RUN_GLOBAL, run_uuid)
             return run_record(row) if row is not None else None
+
+        return await self._run_read(_operation)
+
+    async def agent_sessions_present(self, *, session_ids: Sequence[str]) -> frozenset[str]:
+        """Which of these Agent Session ids still have a row, for any owner.
+
+        The sweep of the Agent Workspace volume names a Session by its directory, and the owner
+        is a hash in the path, so the question is by id alone. An id that is not a canonical UUID
+        names no Session and is not reported present.
+        """
+        parsed = {
+            str(parsed)
+            for parsed in (parse_run_id(value) for value in session_ids)
+            if parsed is not None
+        }
+        if not parsed:
+            return frozenset()
+
+        async def _operation(conn: Any) -> frozenset[str]:
+            rows = await conn.fetch(_SELECT_PRESENT_AGENT_SESSIONS, sorted(parsed))
+            return frozenset(str(row["session_id"]) for row in rows)
+
+        return await self._run_read(_operation)
+
+    async def any_run(self) -> bool:
+        """Whether this database holds any Run row, of any kind and owner."""
+
+        async def _operation(conn: Any) -> bool:
+            return bool(await conn.fetchval(_ANY_RUN))
+
+        return await self._run_read(_operation)
+
+    async def any_agent_session(self) -> bool:
+        """Whether this database holds any Agent Session row, of any owner."""
+
+        async def _operation(conn: Any) -> bool:
+            return bool(await conn.fetchval(_ANY_AGENT_SESSION))
 
         return await self._run_read(_operation)
 
@@ -5390,10 +5362,14 @@ class PGRunStore(
                 digest_rows = await conn.fetch(_SELECT_RUN_DIGESTS, owners, run_ids)
                 session_rows = await conn.fetch(_SELECT_RUN_AGENT_SESSIONS, owners, run_ids)
                 deleted_rows = await conn.fetch(_DELETE_RUNS, owners, run_ids)
-                await _delete_unreferenced_agent_sessions(conn, session_rows)
+                sessions = await _delete_unreferenced_agent_sessions(
+                    conn, _session_pairs(session_rows)
+                )
                 artifacts = await _delete_unreferenced(conn, *_digest_pairs(digest_rows))
                 deleted = _deleted_runs(deleted_rows)
-                return RunDeletion(runs=len(deleted), artifacts=artifacts, deleted=deleted)
+                return RunDeletion(
+                    runs=len(deleted), artifacts=artifacts, deleted=deleted, sessions=sessions
+                )
 
         return await self._run_write(_operation)
 

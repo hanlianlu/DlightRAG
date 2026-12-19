@@ -44,6 +44,7 @@ from dlightrag.adapters.http.browser.deps import (
     get_application,
     get_web_access_gate,
     get_web_conversation_service,
+    request_reader,
 )
 from dlightrag.adapters.http.browser.run_resources import image_rewrites
 from dlightrag.agent_modules.goals.goal import GoalError
@@ -187,7 +188,7 @@ async def conversation_history(
         page,
         image_rewrites=await _run_image_rewrites(service, _user(request), page),
         attestations=await _turn_attestations(request, page),
-        mask_reader_text=get_application(request).skill_protection.mask,
+        reader=await request_reader(request),
         next_cursor=(
             service.history_cursor_codec.encode(page.next_cursor)
             if page.next_cursor is not None
@@ -240,9 +241,7 @@ async def conversation_goal(
     return (
         None
         if goal is None
-        else project_conversation_goal(
-            goal, mask_reader_text=get_application(request).skill_protection.mask
-        )
+        else project_conversation_goal(goal, reader=await request_reader(request))
     )
 
 
@@ -289,9 +288,7 @@ async def command_conversation_goal(
     return (
         None
         if goal is None
-        else project_conversation_goal(
-            goal, mask_reader_text=get_application(request).skill_protection.mask
-        )
+        else project_conversation_goal(goal, reader=await request_reader(request))
     )
 
 
@@ -318,13 +315,15 @@ async def execute_conversation_command(
         body.name,
         body.input,
         workspaces=await _authorized_command_workspaces(request, body.workspaces),
+        independent=body.independent,
+        timezone=body.timezone,
     )
     if command is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return ConversationCommandResponse(
         command=project_conversation_command(
             command,
-            mask_reader_text=get_application(request).skill_protection.mask,
+            reader=await request_reader(request),
         )
     )
 
@@ -440,24 +439,22 @@ async def run_resource_thumbnail(
 # ---------------------------------------------------------------------------
 
 
-def _conversation_queue(
+async def _conversation_queue(
     messages: Sequence[ApplicationQueuedMessage],
     request: Request,
 ) -> ConversationQueue:
-    mask = get_application(request).skill_protection.mask
+    reader = await request_reader(request)
     return ConversationQueue(
-        items=[project_queued_message(message, mask_reader_text=mask) for message in messages]
+        items=[project_queued_message(message, reader=reader) for message in messages]
     )
 
 
-def _queued_message_response(
+async def _queued_message_response(
     message: ApplicationQueuedMessage,
     request: Request,
 ) -> QueueMessageResponse:
     return QueueMessageResponse(
-        message=project_queued_message(
-            message, mask_reader_text=get_application(request).skill_protection.mask
-        )
+        message=project_queued_message(message, reader=await request_reader(request))
     )
 
 
@@ -474,7 +471,7 @@ async def read_conversation_queue(
     messages = await service.queue(_user(request), str(conversation_id))
     if messages is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return _conversation_queue(messages, request)
+    return await _conversation_queue(messages, request)
 
 
 @router.post(
@@ -492,7 +489,7 @@ async def enqueue_conversation_message(
     message = await service.enqueue(_user(request), str(conversation_id), body.content)
     if message is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return _queued_message_response(message, request)
+    return await _queued_message_response(message, request)
 
 
 @router.put(
@@ -513,7 +510,7 @@ async def reorder_conversation_queue(
     )
     if messages is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return _conversation_queue(messages, request)
+    return await _conversation_queue(messages, request)
 
 
 @router.patch(
@@ -533,7 +530,7 @@ async def edit_queued_message(
     )
     if message is None:
         raise HTTPException(status_code=404, detail="Queued message not found")
-    return _queued_message_response(message, request)
+    return await _queued_message_response(message, request)
 
 
 @router.delete(
@@ -674,7 +671,11 @@ async def reset_conversation_agentspace(
     request: Request,
     service: WebConversationService = Depends(get_web_conversation_service),
 ) -> Response:
-    """Forget the conversation's workspace branches and snapshots, at rest only."""
+    """Forget the files of the conversation's Session (every branch and snapshot), at rest only.
+
+    The Session is shared with the conversation's forks and the one it was forked from; their
+    saved copies go with it.
+    """
     try:
         cleared = await service.reset_agentspace(_user(request), str(conversation_id))
     except ConversationSessionBusy as exc:

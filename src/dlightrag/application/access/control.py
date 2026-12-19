@@ -1,14 +1,24 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Authorization policy for DlightRAG product resources."""
 
-from collections.abc import Iterable, Mapping, Sequence, Set
+import hashlib
+import json
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
+from datetime import datetime
 from types import MappingProxyType
 from typing import Protocol
 
 from dlightrag.application.access.principal import Principal, owner_id_from_user
+from dlightrag.application.access.standing import StandingAgeSource
+from dlightrag.application.errors import StandingExpiredError, StandingUnconfirmedError
+from dlightrag.application.standing_record import CONFIRMED_AT, confirmed_at_of
 
 type AccessSubject = Principal | None
+
+#: The instant the deployment's database reads: the one every process agrees on, so that when an identity was
+#: confirmed and whether it has aged out are judged on one clock and not on each host's own.
+type DatabaseClock = Callable[[], Awaitable[datetime]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +60,11 @@ class AccessAction:
     # Reading the deployment's Notices (ADR 0131): the Model Bindings, an operator's note. Deployment-wide
     # like the two above, so a rule needs every workspace, and only the admin preset carries it.
     DEPLOYMENT_NOTICES_READ = "deployment_notices.read"
+    # Reading a protected Skill's own text where a reader is otherwise shown a placeholder: the
+    # transcript, the Inspector, a run's events and its answer. The administrator can read the
+    # Skill's files on the server, so the mask protects them from nothing. Deployment-wide like
+    # the Actions above, so a rule needs every workspace, and only the admin preset carries it.
+    PROTECTED_SKILL_TEXT_READ = "protected_skill_text.read"
 
 
 # What a caller may do with a corpus it can reach, and nothing that changes it.
@@ -164,6 +179,57 @@ class AccessControl(Protocol):
         """The submitters among these whose Runs on ``workspace`` the subject may see."""
         ...
 
+    async def require_query(self, subject: AccessSubject, /, *, workspaces: Sequence[str]) -> None:
+        """Refuse, with ``AccessDeniedError``, a submission that would query a workspace the subject may not.
+
+        What a Run accepted for a person who is present reads is asked here, at the one place that
+        accepts it, whichever transport the person came through and whichever way its workspaces were
+        named (the composer's choice, a conversation's last selection, a Schedule's, a continuation's).
+        """
+        ...
+
+    async def fingerprint(self) -> str:
+        """What the answers these rules give depend on, as one short string: the rules themselves and how
+        long an identity is trusted without its person.
+
+        Equal strings mean a refusal made under one still holds under the other (for what can only be
+        asked of the rules again); a rule written or an age changed makes them differ, so a look that
+        skipped what was refused looks at it again.
+        """
+        ...
+
+    async def standing(
+        self, subject: AccessSubject, /, *, confirmed_at: datetime | None = None
+    ) -> dict[str, object]:
+        """What these rules look at of a caller: the claims they name and nothing else, and when.
+
+        A Run is accepted for the caller who was present, and a Run nobody submits that follows it
+        asks the rules again with no caller to ask. This is what it asks them with: kept in the
+        accepted Run, plain data, and as small as the rules allow, so no identity is kept that
+        no rule reads. ``confirmed_at`` is when the person last confirmed it (now, for a person's own
+        turn; a Schedule's identity says when its owner last did): a Run nobody submits is trusted
+        on it for the Runtime Policy ``standing`` and no longer.
+        """
+        ...
+
+    async def readable(
+        self,
+        standing: Mapping[str, object],
+        /,
+        *,
+        owner_id: str,
+        workspaces: Sequence[str],
+    ) -> list[str]:
+        """Which of these workspaces the caller a ``standing`` was taken of may query, by today's rules.
+
+        The rules are the ones now in force and the claims are the ones that were seen, so a rule
+        withdrawn since reaches the answer and a claim the identity provider has withdrawn since
+        does not: nothing here can see a new token, which is why a standing that was confirmed too
+        long ago is not asked at all and raises ``StandingExpiredError`` instead. The workspace's
+        creator is read from the owner, which needs no caller.
+        """
+        ...
+
 
 class AllowAllAccessControl:
     async def check(
@@ -192,13 +258,44 @@ class AllowAllAccessControl:
     ) -> set[str]:
         return set(submitters)
 
+    async def require_query(self, subject: AccessSubject, /, *, workspaces: Sequence[str]) -> None:
+        return None
+
+    async def fingerprint(self) -> str:
+        return "no-rules"
+
+    async def standing(
+        self, subject: AccessSubject, /, *, confirmed_at: datetime | None = None
+    ) -> dict[str, object]:
+        # No rule looks at anyone, so nothing is kept that could age.
+        return {}
+
+    async def readable(
+        self,
+        standing: Mapping[str, object],
+        /,
+        *,
+        owner_id: str,
+        workspaces: Sequence[str],
+    ) -> list[str]:
+        return list(workspaces)
+
 
 class JwtClaimsAccessControl:
     """Deployment rules over JWT claims; each workspace's creator also holds it."""
 
-    def __init__(self, settings: AccessSettings, creators: WorkspaceCreators) -> None:
+    def __init__(
+        self,
+        settings: AccessSettings,
+        creators: WorkspaceCreators,
+        *,
+        standing_age: StandingAgeSource,
+        clock: DatabaseClock,
+    ) -> None:
         self._rules = settings.rules
+        self._standing_age = standing_age
         self._creators = creators
+        self._clock = clock
 
     async def check(
         self,
@@ -254,11 +351,90 @@ class JwtClaimsAccessControl:
         creator = (await self._creators.workspace_creators([workspace])).get(workspace)
         return own | (others if creator is None else others & {creator})
 
+    async def require_query(self, subject: AccessSubject, /, *, workspaces: Sequence[str]) -> None:
+        allowed = set(
+            await self.filter_workspaces(subject, AccessAction.WORKSPACE_QUERY, workspaces)
+        )
+        for workspace in workspaces:
+            if workspace not in allowed:
+                raise AccessDeniedError(
+                    f"Access denied for action={AccessAction.WORKSPACE_QUERY} workspace={workspace}"
+                )
+
+    async def fingerprint(self) -> str:
+        rules = [
+            [rule.claim, rule.value, list(rule.workspaces), list(rule.actions)]
+            for rule in self._rules
+        ]
+        days = (await self._standing_age()).days
+        canonical = json.dumps([rules, days], sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+    async def standing(
+        self, subject: AccessSubject, /, *, confirmed_at: datetime | None = None
+    ) -> dict[str, object]:
+        if subject is None or subject.auth_mode != "jwt":
+            # An identity that is not signed in has nothing the rules read, and nothing that ages.
+            return {"auth_mode": "none" if subject is None else subject.auth_mode, "claims": {}}
+        names = sorted({rule.claim for rule in self._rules})
+        return {
+            "auth_mode": "jwt",
+            # What the rules were looking at when this was taken, which says a claim that is absent here was
+            # absent of the person, and one the rules did not name then was never looked at.
+            "seen": names,
+            "claims": {
+                name: json.loads(json.dumps(subject.claims[name], default=str))
+                for name in names
+                if name in subject.claims
+            },
+            CONFIRMED_AT: (confirmed_at or await self._clock()).isoformat(),
+        }
+
+    async def readable(
+        self,
+        standing: Mapping[str, object],
+        /,
+        *,
+        owner_id: str,
+        workspaces: Sequence[str],
+    ) -> list[str]:
+        auth_mode = standing.get("auth_mode")
+        if auth_mode is not None and auth_mode != "jwt":
+            return []  # an identity that was not signed in is not one a rule can name
+        claims = standing.get("claims")
+        seen = standing.get("seen")
+        names = {rule.claim for rule in self._rules}
+        if (
+            auth_mode is None
+            or not isinstance(claims, Mapping)
+            or not isinstance(seen, list)
+            or not names <= set(seen)
+        ):
+            # What the person's turn kept was not taken under these rules: it is no old answer to what they
+            # say now, it never was one (the deployment had no rules, or the rules now name a claim it did
+            # not keep). Their next message in the conversation is what asks the rules about them.
+            raise StandingUnconfirmedError
+        confirmed = confirmed_at_of(standing)
+        age = await self._standing_age()  # as it is set now, not as it was when this was recorded
+        if confirmed is None or age.expired(confirmed, await self._clock()):
+            # What was seen of the person is too old to ask the rules about, or says when nowhere:
+            # their next turn in the conversation takes it again.
+            raise StandingExpiredError(age.days)
+        action = AccessAction.WORKSPACE_QUERY
+        ruled = {workspace for workspace in workspaces if self._ruled_by(claims, action, workspace)}
+        created = await self._created_by(
+            owner_id, action, [workspace for workspace in workspaces if workspace not in ruled]
+        )
+        return [workspace for workspace in workspaces if workspace in ruled | created]
+
     def _ruled(self, subject: AccessSubject, action: str, workspace: str | None) -> bool:
         if subject is None or subject.auth_mode != "jwt":
             return False
+        return self._ruled_by(subject.claims, action, workspace)
+
+    def _ruled_by(self, claims: Mapping[str, object], action: str, workspace: str | None) -> bool:
         return any(
-            claim_matches(subject.claims, rule.claim, rule.value)
+            claim_matches(claims, rule.claim, rule.value)
             and _action_matches(rule.actions, action)
             and _workspace_matches(rule.workspaces, workspace)
             for rule in self._rules
@@ -271,25 +447,27 @@ class JwtClaimsAccessControl:
         workspaces: Sequence[str],
     ) -> set[str]:
         """The workspaces among these that this subject created, for a creator action."""
-        if (
-            not workspaces
-            or subject is None
-            or subject.auth_mode != "jwt"
-            or action not in CREATOR_ACTIONS
-        ):
+        if subject is None or subject.auth_mode != "jwt":
             return set()
-        creator = owner_id_from_user(subject)
+        return await self._created_by(owner_id_from_user(subject), action, workspaces)
+
+    async def _created_by(self, owner_id: str, action: str, workspaces: Sequence[str]) -> set[str]:
+        """The workspaces among these that this owner created, for a creator action."""
+        if not workspaces or action not in CREATOR_ACTIONS:
+            return set()
         creators = await self._creators.workspace_creators(workspaces)
-        return {workspace for workspace in workspaces if creators.get(workspace) == creator}
+        return {workspace for workspace in workspaces if creators.get(workspace) == owner_id}
 
 
 def access_control_from_settings(
     settings: AccessSettings,
     *,
     creators: WorkspaceCreators,
+    standing_age: StandingAgeSource,
+    clock: DatabaseClock,
 ) -> AccessControl:
     if settings.rules:
-        return JwtClaimsAccessControl(settings, creators)
+        return JwtClaimsAccessControl(settings, creators, standing_age=standing_age, clock=clock)
     return AllowAllAccessControl()
 
 
@@ -336,6 +514,7 @@ __all__ = [
     "AccessDeniedError",
     "AccessSubject",
     "AllowAllAccessControl",
+    "DatabaseClock",
     "JwtClaimsAccessControl",
     "WorkspaceCreators",
     "access_control_from_settings",

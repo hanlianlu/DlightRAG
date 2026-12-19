@@ -64,6 +64,7 @@ const webBootstrap = v.pipe(
     agent_effort: agentEffortBootstrap,
     answer_feedback_enabled: v.boolean(),
     can_manage_models: v.boolean(),
+    can_manage_runtime_policies: v.boolean(),
     push_enabled: v.optional(v.boolean(), false),
     push_vapid_public_key: v.optional(v.nullable(v.string()), null),
     observability: v.optional(v.nullable(observabilityBootstrap)),
@@ -85,6 +86,8 @@ const webBootstrap = v.pipe(
     /** Whether the reader holds `models.manage`, so Settings offers them the Models page. It only decides what the page
      *  shows: every route of that page checks the action itself. */
     canManageModels: w.can_manage_models,
+    /** Whether the reader holds `runtime_policy.manage`, so Settings offers them the Runtime policies page. */
+    canManageRuntimePolicies: w.can_manage_runtime_policies,
     /** Whether the deployment offers Web Push and the VAPID public key used to subscribe. */
     pushEnabled: w.push_enabled,
     pushVapidPublicKey: w.push_vapid_public_key ?? null,

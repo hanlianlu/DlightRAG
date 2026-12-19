@@ -30,7 +30,7 @@ from dlightrag.application.memory.projections import (
 )
 from dlightrag.application.memory.service import MemorySettings
 
-from .deps import get_application
+from .deps import get_application, request_reader
 
 router = APIRouter()
 IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=255)]
@@ -84,14 +84,15 @@ async def list_memories(
         owner_id=owner_id_from_user(user),
         page=page_request,
     )
-    mask_reader_text = application.skill_protection.mask
+    reader = await request_reader(request, user)
     return {
         "memories": [
             {
                 "memory_id": row.memory_id,
                 "kind": row.kind,
-                "body": mask_reader_text(row.body),
+                "body": reader(row.body),
                 "origin_kind": row.provenance.origin_kind,
+                "scope": row.scope,
             }
             for row in page.records
         ],
@@ -112,7 +113,7 @@ async def run_memory_changes(
     """What this Run's writers left in the owner's Profile Memory, still active; empty while off."""
     application = get_application(request)
     changes = await application.memory.run_changes(owner_id=owner_id_from_user(user), run_id=run_id)
-    return memory_run_changes_payload(changes, mask_reader_text=application.skill_protection.mask)
+    return memory_run_changes_payload(changes, reader=await request_reader(request, user))
 
 
 @router.post("/memory")
@@ -131,7 +132,7 @@ async def remember_memory(
         provenance=_management_provenance(idempotency_key),
         idempotency_key=f"rest:{idempotency_key}",
     )
-    return memory_receipt_payload(receipt, mask_reader_text=application.skill_protection.mask)
+    return memory_receipt_payload(receipt, reader=await request_reader(request, user))
 
 
 @router.delete("/memory/{memory_id}")
@@ -148,7 +149,7 @@ async def forget_memory(
         provenance=_management_provenance(idempotency_key),
         idempotency_key=f"rest:{idempotency_key}",
     )
-    return memory_receipt_payload(receipt, mask_reader_text=application.skill_protection.mask)
+    return memory_receipt_payload(receipt, reader=await request_reader(request, user))
 
 
 @router.post("/memory/fuse")
@@ -167,7 +168,7 @@ async def fuse_memories(
         provenance=_management_provenance(idempotency_key),
         idempotency_key=f"rest:{idempotency_key}",
     )
-    return memory_receipt_payload(receipt, mask_reader_text=application.skill_protection.mask)
+    return memory_receipt_payload(receipt, reader=await request_reader(request, user))
 
 
 @router.post("/memory/changes/{change_id}/undo")
@@ -184,7 +185,7 @@ async def undo_memory_change(
         provenance=_undo_provenance(idempotency_key),
         idempotency_key=f"rest:{idempotency_key}",
     )
-    return memory_receipt_payload(receipt, mask_reader_text=application.skill_protection.mask)
+    return memory_receipt_payload(receipt, reader=await request_reader(request, user))
 
 
 @router.get("/memory/settings")

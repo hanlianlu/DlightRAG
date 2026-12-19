@@ -144,6 +144,10 @@ class SessionMemoryStore(Protocol):
         self, *, owner_id: str, session_id: str, before: int, rounds: int
     ) -> Sequence[SessionTurn]: ...
 
+    async def session_loaded_skills(
+        self, *, owner_id: str, session_id: str, through: int | None = None
+    ) -> tuple[str, ...]: ...
+
     async def pending_session_memory(self, *, limit: int) -> Sequence[PendingSession]: ...
 
     async def back_off_session_memory(
@@ -352,9 +356,18 @@ class SessionMemoryPass:
         The batch covers the entries from ``read_from`` through ``through``. The model is also
         shown the last ``CONTEXT_ROUNDS`` rounds before ``read_from``, as context to read the
         batch by, and the search for the memories it compares the batch with reads that context as well.
+        It is told the Skills the Session's Runs loaded up to ``through``, which are the scopes its
+        experiences may name.
         """
-        earlier = await self._store.session_turns_before(
-            owner_id=owner_id, session_id=session_id, before=read_from, rounds=CONTEXT_ROUNDS
+        earlier, scopes = await asyncio.gather(
+            self._store.session_turns_before(
+                owner_id=owner_id, session_id=session_id, before=read_from, rounds=CONTEXT_ROUNDS
+            ),
+            # The work the conversation did up to the part being judged: what an experience it
+            # holds is about, and so where that experience stands.
+            self._store.session_loaded_skills(
+                owner_id=owner_id, session_id=session_id, through=through
+            ),
         )
         # Searched by the end of the context and the batch together, so that a reply too short
         # to name what it means still finds the memories about what it answers.
@@ -371,6 +384,7 @@ class SessionMemoryPass:
             candidates=candidates,
             session_records=own,
             record_limit=self._settings.session_record_limit,
+            scopes=scopes,
         )
         try:
             with model_call_scope(_SCHEDULING_OWNER):
@@ -394,6 +408,7 @@ class SessionMemoryPass:
                 handles=request.handles,
                 record_limit=self._settings.session_record_limit,
                 owner_words=request.owner_words,
+                scopes=request.scopes,
             ),
             run_id=run_id,
         )

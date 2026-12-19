@@ -98,9 +98,8 @@ test('a first multipart submission omits the optional conversation field', () =>
 });
 
 test('an effort choice rides both the JSON envelope and the multipart form', () => {
-  const chosen = {...envelope, mode: 'research' as const, requestedSkill: 'brief', effort: 'max' as const};
+  const chosen = {...envelope, requestedSkill: 'brief', effort: 'max' as const};
   const json = JSON.parse(buildAnswerRequest(chosen, []).body as string) as Record<string, unknown>;
-  assert.equal(json.mode, 'research');
   assert.equal(json.requested_skill, 'brief');
   assert.equal(json.effort, 'max');
 
@@ -114,6 +113,21 @@ test('an unset effort is omitted so the deployment default applies', () => {
 
   const form = buildAnswerRequest(envelope, [file('a.png', 'image/png')]).body as FormData;
   assert.equal(form.has('effort'), false);
+});
+
+test('a time zone rides both the JSON envelope and the multipart form, and is omitted when unset', () => {
+  const zoned = {...envelope, timezone: 'Asia/Shanghai'};
+  const json = JSON.parse(buildAnswerRequest(zoned, []).body as string) as Record<string, unknown>;
+  assert.equal(json.timezone, 'Asia/Shanghai');
+  const form = buildAnswerRequest(zoned, [file('a.png', 'image/png')]).body as FormData;
+  assert.equal(form.get('timezone'), 'Asia/Shanghai');
+
+  const bare = JSON.parse(buildAnswerRequest(envelope, []).body as string) as Record<string, unknown>;
+  assert.ok(!('timezone' in bare));
+  assert.equal(
+    (buildAnswerRequest(envelope, [file('a.png', 'image/png')]).body as FormData).has('timezone'),
+    false,
+  );
 });
 
 test('a rebuilt request from the same attachments never duplicates the file parts', () => {

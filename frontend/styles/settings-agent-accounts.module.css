@@ -100,11 +100,6 @@
     font-size: var(--font-size-detail);
   }
 
-  .secondary {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-  }
-
   /* ── Three-line rows ── */
 
   .item {
@@ -125,9 +120,4 @@
     min-width: 0;
   }
 
-  .meta {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
-  }
 }

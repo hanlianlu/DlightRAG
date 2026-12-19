@@ -2,7 +2,7 @@
 """The one port a producer knows (ADR 0131 Decision 9).
 
 A producer depends on this and on nothing else of Notices: it does not know whether there is an
-inbox, a push or a webhook, and a channel added later changes no producer. It raises after its
+inbox or a push, and a channel added later changes no producer. It raises after its
 own state change has committed, never inside its transaction, and a Notice that cannot be kept
 never reaches it: the sink catches and logs what it cannot store, so a Notice is never a reason
 for a Fire, a Run or an import to fail.

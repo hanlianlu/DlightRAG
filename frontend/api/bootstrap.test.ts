@@ -39,7 +39,7 @@ test('bootstrap v7 requires the agent effort offer', async () => {
       extensions: [], image_capability: 'unknown', image_limit: 0, accept: ''},
     active_html_preview_enabled: false,
     agent_effort: {levels: ['low', 'high', 'max'], default: 'high'},
-    answer_feedback_enabled: true, can_manage_models: false,
+    answer_feedback_enabled: true, can_manage_models: false, can_manage_runtime_policies: false,
   };
   globalThis.fetch = async () => Response.json(fixture);
   const bootstrap = await getWebBootstrap();
@@ -65,6 +65,7 @@ test('bootstrap v7 states whether the reader is offered the thumbs under an answ
     active_html_preview_enabled: false,
     agent_effort: {levels: ['low'], default: null},
     can_manage_models: false,
+    can_manage_runtime_policies: false,
   };
   globalThis.fetch = async () => Response.json({...fixture, answer_feedback_enabled: true});
   assert.equal((await getWebBootstrap()).answerFeedbackEnabled, true);
@@ -83,6 +84,7 @@ test('bootstrap v7 states whether the reader holds models.manage, and is unreada
     active_html_preview_enabled: false,
     agent_effort: {levels: ['low'], default: null},
     answer_feedback_enabled: false,
+    can_manage_runtime_policies: false,
   };
   globalThis.fetch = async () => Response.json({...fixture, can_manage_models: true});
   assert.equal((await getWebBootstrap()).canManageModels, true);
@@ -93,6 +95,25 @@ test('bootstrap v7 states whether the reader holds models.manage, and is unreada
   await assert.rejects(getWebBootstrap(), ApiError);
 });
 
+test('bootstrap states whether the reader holds runtime_policy.manage: the server always says, so a reply that does not is refused', async () => {
+  const fixture = {
+    contract_version: 7, workspaces: [], primary_workspace: '', active_workspaces: [],
+    answer_attachments: {count_limit: 0, image_max_bytes: 1, document_max_bytes: 1,
+      extensions: [], image_capability: 'unknown', image_limit: 0, accept: ''},
+    active_html_preview_enabled: false,
+    agent_effort: {levels: ['low'], default: null},
+    answer_feedback_enabled: false,
+    can_manage_models: false,
+  };
+  globalThis.fetch = async () => Response.json({...fixture, can_manage_runtime_policies: true});
+  assert.equal((await getWebBootstrap()).canManageRuntimePolicies, true);
+  globalThis.fetch = async () => Response.json({...fixture, can_manage_runtime_policies: false});
+  assert.equal((await getWebBootstrap()).canManageRuntimePolicies, false);
+  // The server always says: a reply without it is not one of this contract, and is not read as "not held".
+  globalThis.fetch = async () => Response.json(fixture);
+  await assert.rejects(getWebBootstrap());
+});
+
 test('bootstrap carries the browser channel only where the server configured both its halves', async () => {
   const fixture = {
     contract_version: 7, workspaces: [], primary_workspace: '', active_workspaces: [],
@@ -100,7 +121,7 @@ test('bootstrap carries the browser channel only where the server configured bot
       extensions: [], image_capability: 'unknown', image_limit: 0, accept: ''},
     active_html_preview_enabled: false,
     agent_effort: {levels: ['low'], default: null},
-    answer_feedback_enabled: true, can_manage_models: false,
+    answer_feedback_enabled: true, can_manage_models: false, can_manage_runtime_policies: false,
   };
   globalThis.fetch = async () => Response.json(fixture);
   // The server omits the object when it has no channel to offer, and the page starts no SDK.

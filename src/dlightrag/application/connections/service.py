@@ -27,8 +27,8 @@ from dlightrag.application.notices.core_types import (
 from dlightrag.application.notices.model import Audience, NoticeDraft, Target
 from dlightrag.application.notices.sink import NO_NOTICES, NoticeSink
 from dlightrag.engine.agent.run.bindings import (
-    ResearchToolClaim,
     RunConnectionBinding,
+    RunToolClaim,
 )
 from dlightrag.engine.agent.tools.contracts import (
     AgentTool,
@@ -52,7 +52,7 @@ from .credentials import (
 from .models import (
     AuthorizationStart,
     BoundConnectionSurface,
-    BoundResearchConnections,
+    BoundRunConnections,
     CatalogueTool,
     ConnectionCommand,
     ConnectionsError,
@@ -176,9 +176,9 @@ class Connections:
         self._worker = uuid.uuid4().hex
         self._tasks: list[asyncio.Task[None]] = []
 
-    async def bind_research(self, *, owner_id: str) -> BoundResearchConnections:
+    async def bind_run(self, *, owner_id: str) -> BoundRunConnections:
         """Read only complete enabled local definitions; never discover on acceptance."""
-        catalogues = await self._store.research_catalogues(owner_id)
+        catalogues = await self._store.run_catalogues(owner_id)
         tokens = _surface_tokens(
             (catalogue.binding.connection_id, catalogue.label) for catalogue in catalogues
         )
@@ -191,7 +191,7 @@ class Connections:
             )
             for catalogue in catalogues
         )
-        return BoundResearchConnections(
+        return BoundRunConnections(
             tools=tuple(
                 _catalogue_declaration(tool) for catalogue in catalogues for tool in catalogue.tools
             ),
@@ -200,8 +200,8 @@ class Connections:
             resource_tools_available=self._resources is not None,
         )
 
-    async def restore_research(
-        self, *, bindings: tuple[RunConnectionBinding, ...], claim: ResearchToolClaim
+    async def restore_run(
+        self, *, bindings: tuple[RunConnectionBinding, ...], claim: RunToolClaim
     ) -> tuple[AgentTool, ...]:
         """Restore accepted generations, never current heads or credentials."""
         await claim.check_cancelled()
@@ -233,7 +233,7 @@ class Connections:
     async def _gate_access(
         self,
         *,
-        claim: ResearchToolClaim,
+        claim: RunToolClaim,
         runtime: ToolRuntime,
         dispatch: DispatchCredentials,
         gate: Callable[[], Awaitable[DispatchCredentials]],
@@ -292,7 +292,7 @@ class Connections:
     async def _dispatch(
         self,
         tool: CatalogueTool,
-        claim: ResearchToolClaim,
+        claim: RunToolClaim,
         bindings: tuple[RunConnectionBinding, ...],
         raw: BaseModel,
         runtime: ToolRuntime,
@@ -411,7 +411,7 @@ class Connections:
     async def _watch_call(
         self,
         task: asyncio.Task[ToolResult],
-        claim: ResearchToolClaim,
+        claim: RunToolClaim,
         runtime: ToolRuntime,
         dispatch: DispatchCredentials,
     ) -> None:
@@ -436,7 +436,7 @@ class Connections:
     async def list_resources(
         self,
         *,
-        claim: ResearchToolClaim,
+        claim: RunToolClaim,
         runtime: ToolRuntime,
         connection_id: str,
         cursor: str | None = None,
@@ -453,7 +453,7 @@ class Connections:
     async def list_resource_templates(
         self,
         *,
-        claim: ResearchToolClaim,
+        claim: RunToolClaim,
         runtime: ToolRuntime,
         connection_id: str,
         cursor: str | None = None,
@@ -470,7 +470,7 @@ class Connections:
     async def read_resource(
         self,
         *,
-        claim: ResearchToolClaim,
+        claim: RunToolClaim,
         runtime: ToolRuntime,
         connection_id: str,
         uri: str,
@@ -488,7 +488,7 @@ class Connections:
         self,
         operation: Literal["list_resources", "list_resource_templates", "read_resource"],
         *,
-        claim: ResearchToolClaim,
+        claim: RunToolClaim,
         runtime: ToolRuntime,
         connection_id: str,
         cursor: str | None = None,

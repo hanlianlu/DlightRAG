@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from dlightrag_memory import MemoryOperationReceipt, MemoryProvenance
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 
@@ -32,6 +33,7 @@ from dlightrag.application.policies.service import (
     PolicyUnreadableError,
 )
 from dlightrag.application.runs import IdempotencyKeyConflict, RunCancellation, RunView
+from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER, ProtectedTextIndex
 from dlightrag.engine.runtime.records import (
     RunAccessScope,
     RunCreation,
@@ -39,6 +41,7 @@ from dlightrag.engine.runtime.records import (
     RunRecord,
 )
 from tests.support.application_double import application_double, delegate
+from tests.support.reader_gate import OrdinaryReaders, protection_of
 
 _ANON = UserContext(user_id="anonymous", auth_mode="none")
 _RUN_ID = "0199a0a0-0000-7000-8000-000000000001"
@@ -133,6 +136,8 @@ class _RunApplication:
         )
         self.created: list[dict[str, Any]] = []
         self.cancelled: list[str] = []
+        #: The view each observation was read through, which is the caller's (ADR 0061).
+        self.readers: list[Any] = []
         self.subscriptions: list[dict[str, Any]] = []
         self.record: RunRecord | None = _record()
         self.events: list[RunEvent] = []
@@ -283,8 +288,11 @@ class _RunApplication:
         self.continuations.append(dict(kwargs))
         return RunCreation(run=self.record or _record(), replayed=False)
 
-    async def transcript_tail(self, *, owner_id: str, run_id: str, limit: int) -> Any:
+    async def transcript_tail(
+        self, *, owner_id: str, run_id: str, limit: int, reader: Any = None
+    ) -> Any:
         del owner_id, limit
+        self.readers.append(reader)
         if self.record is None or self.record.run_kind != "answer":
             return None
         return SimpleNamespace(
@@ -299,8 +307,10 @@ class _RunApplication:
         owner_id: str,
         run_id: str,
         page: Any = None,
+        reader: Any = None,
     ) -> Any:
         del owner_id, run_id, page
+        self.readers.append(reader)
         if self.record is None or self.record.run_kind != "answer":
             return None
         return ChildRosterPage(
@@ -310,6 +320,7 @@ class _RunApplication:
         )
 
     async def observe_child(self, **kwargs: Any) -> Any:
+        self.readers.append(kwargs.get("reader"))
         if self.record is None or self.record.run_kind != "answer":
             return None
         return SimpleNamespace(
@@ -607,7 +618,7 @@ class TestStatus:
     ) -> None:
         run_application.record = _record(
             status="running",
-            phase="researching",
+            phase="working",
             durable_progress_version=2,
             cancel_requested_at=_NOW,
         )
@@ -615,7 +626,7 @@ class TestStatus:
         body = (await client.get(f"/runs/{_RUN_ID}")).json()
 
         assert body["status"] == "running"
-        assert body["phase"] == "researching"
+        assert body["phase"] == "working"
         assert body["durable_progress_version"] == 2
         assert body["cancel_requested"] is True
         assert body["result"] is None
@@ -694,7 +705,6 @@ def _stored_result() -> dict[str, Any]:
                 "workspace": "default",
                 "source_ref": "1-1",
                 "label": "report.pdf · Page 2",
-                "answer_image_sent": False,
             }
         ],
         "artifacts": [],
@@ -705,7 +715,7 @@ def _stored_result() -> dict[str, Any]:
 
 
 class TestResultProjection:
-    async def test_evidence_images_keep_stored_transport_state(
+    async def test_evidence_images_are_projected_with_their_addresses(
         self, client: AsyncClient, run_application: _RunApplication
     ) -> None:
         run_application.record = _record(status="succeeded", result=_stored_result())
@@ -713,7 +723,6 @@ class TestResultProjection:
         result = (await client.get(f"/runs/{_RUN_ID}")).json()["result"]
 
         image = result["evidence_images"][0]
-        assert image["answer_image_sent"] is False
         assert image["url"] == "/images/default/c1?size=full"
         assert "workspace" not in image
         assert result["parts"][0]["type"] == "markdown"
@@ -757,7 +766,7 @@ class TestEvents:
     ) -> None:
         run_application.record = _record(status="succeeded", result=_stored_result())
         run_application.events = [
-            _event(1, "progress", {"phase": "planning"}),
+            _event(1, "progress", {"phase": "preparing"}),
             _event(2, "token", {"text": "hi"}),
             _event(3, "done", {"status": "succeeded", "result": _stored_result()}),
         ]
@@ -940,6 +949,127 @@ async def test_schema_validation_error_is_a_safe_503(
 
     assert response.status_code == 503
     assert "dlightrag_runs" not in response.text
+
+
+# ---------------------------------------------------------------------------
+# Every exit that shows a reader a protected Skill's text reads it through the caller's view
+# ---------------------------------------------------------------------------
+
+_SEALED = (
+    "The sealed method reconciles the ledger in two passes: it groups every receipt by its "
+    "audit window, then compares the grouped totals against the settlement extract."
+)
+_SEALED_INDEX = ProtectedTextIndex.build([("charts", "references/method.md", _SEALED.encode())])
+_MEMORY_ID = "00000000-0000-0000-0000-0000000000bb"
+
+
+def _sealed_result() -> dict[str, Any]:
+    return {**_stored_result(), "answer": f"The method:\n\n{_SEALED}\n\nDone."}
+
+
+def _arrange_a_finished_run(run_application: _RunApplication) -> None:
+    run_application.record = _record(status="succeeded", result=_sealed_result())
+
+
+def _arrange_a_live_stream(run_application: _RunApplication) -> None:
+    run_application.record = _record(status="running")
+    text = f"I read: {_SEALED} That is all."
+    pieces = [text[offset : offset + 11] for offset in range(0, len(text), 11)]
+    run_application.events = [
+        *(_event(number, "token", {"text": piece}) for number, piece in enumerate(pieces, start=1)),
+        _event(len(pieces) + 1, "done", {"status": "succeeded", "result": _sealed_result()}),
+    ]
+
+
+def _arrange_a_markdown_artifact(run_application: _RunApplication) -> None:
+    _publish_test_artifact(run_application, content=f"# Report\n\n{_SEALED}\n".encode())
+
+
+def _arrange_a_receipt(run_application: _RunApplication) -> None:
+    receipt = MemoryOperationReceipt(
+        change_id="change-1",
+        action="remember",
+        outcome="changed",
+        memory_ids=("memory-1",),
+        provenance=MemoryProvenance(origin_kind="management", origin_id="request-1"),
+        kind="fact",
+        body=_SEALED,
+    )
+    for operation in ("remember", "forget", "fuse", "undo"):
+        getattr(run_application.application.memory, operation).return_value = receipt
+
+
+_REST_EXITS = [
+    pytest.param("GET", f"/runs/{_RUN_ID}", None, _arrange_a_finished_run, id="run-status"),
+    pytest.param("GET", f"/runs/{_RUN_ID}/events", None, _arrange_a_live_stream, id="run-events"),
+    pytest.param(
+        "GET",
+        f"/answer/{_RUN_ID}/artifacts/artifact-report/presentation",
+        None,
+        _arrange_a_markdown_artifact,
+        id="artifact-presentation",
+    ),
+    pytest.param(
+        "POST", "/memory", {"kind": "fact", "body": "A fact."}, _arrange_a_receipt, id="remember"
+    ),
+    pytest.param("DELETE", f"/memory/{_MEMORY_ID}", None, _arrange_a_receipt, id="forget"),
+    pytest.param(
+        "POST",
+        "/memory/fuse",
+        {"memory_ids": [_MEMORY_ID, _MEMORY_ID.replace("bb", "cc")], "body": "A fused fact."},
+        _arrange_a_receipt,
+        id="fuse",
+    ),
+    pytest.param("POST", f"/memory/changes/{_MEMORY_ID}/undo", None, _arrange_a_receipt, id="undo"),
+]
+
+
+@pytest.mark.parametrize(("method", "url", "body", "arrange"), _REST_EXITS)
+async def test_a_rest_exit_shows_an_administrator_the_passage_and_an_ordinary_reader_none_of_it(
+    client: AsyncClient,
+    run_application: _RunApplication,
+    method: str,
+    url: str,
+    body: dict[str, Any] | None,
+    arrange: Any,
+) -> None:
+    run_application.application.skill_protection = protection_of(
+        _SEALED_INDEX.mask, index=_SEALED_INDEX
+    )
+    headers = {"Idempotency-Key": "exit-test"} if url.startswith("/memory") else {}
+    arrange(run_application)
+
+    as_administrator = await client.request(method, url, json=body, headers=headers)
+    run_application.application.access_control = OrdinaryReaders()
+    arrange(run_application)
+    as_reader = await client.request(method, url, json=body, headers=headers)
+
+    assert as_administrator.status_code == as_reader.status_code < 300
+    assert _SEALED in as_administrator.text
+    assert _SEALED[:40] not in as_reader.text and MASK_PLACEHOLDER in as_reader.text
+
+
+async def test_the_rest_artifact_list_projects_the_run_in_the_callers_view(
+    client: AsyncClient, run_application: _RunApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The list states no answer text, so what the view changes is not in its output: the view is the test."""
+    from dlightrag.adapters.http.rest.routes import answer_runs
+
+    views: list[Any] = []
+    project = answer_runs.project_answer_result
+
+    def spy(stored: Any, **kwargs: Any) -> dict[str, Any]:
+        views.append(kwargs["reader"])
+        return project(stored, **kwargs)
+
+    monkeypatch.setattr(answer_runs, "project_answer_result", spy)
+    _publish_test_artifact(run_application)
+
+    await client.get(f"/answer/{_RUN_ID}/artifacts")
+    run_application.application.access_control = OrdinaryReaders()
+    await client.get(f"/answer/{_RUN_ID}/artifacts")
+
+    assert [view.withholds for view in views] == [False, True]
 
 
 # ---------------------------------------------------------------------------
@@ -1247,6 +1377,28 @@ class TestAgentControls:
         assert run_application.controls == ["focus", "follow:next", "fork:branch"]
         # A continuation is accepted under the Runtime Policies of whoever continues.
         assert [item["caller"] for item in run_application.continuations] == [_ANON, _ANON]
+
+    async def test_rest_reads_each_observation_through_the_callers_view(
+        self, client: AsyncClient, run_application: _RunApplication
+    ) -> None:
+        """No rules: the one operator is an administrator. With none holding the Action, nobody is."""
+        urls = (
+            f"/answer/{_RUN_ID}/transcript",
+            f"/answer/{_RUN_ID}/children",
+            f"/answer/{_RUN_ID}/children/child-1",
+        )
+        for url in urls:
+            assert (await client.get(url)).status_code == 200
+        administrator = [reader.withholds for reader in run_application.readers]
+        run_application.readers.clear()
+
+        run_application.application.access_control = OrdinaryReaders()
+        for url in urls:
+            assert (await client.get(url)).status_code == 200
+        ordinary = [reader.withholds for reader in run_application.readers]
+
+        assert administrator == [False, False, False]
+        assert ordinary == [True, True, True]
 
     async def test_rest_child_control_and_guidance_reply_require_idempotency(
         self, client: AsyncClient, run_application: _RunApplication

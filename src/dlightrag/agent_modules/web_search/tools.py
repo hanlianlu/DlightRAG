@@ -59,7 +59,7 @@ class WebSearchInput(BaseModel):
         default=10,
         ge=1,
         le=20,
-        description="Number of results; each adds its page's passages to your context.",
+        description="Number of search hits to return.",
     )
     include_domains: tuple[str, ...] = Field(
         default=(),
@@ -116,12 +116,18 @@ class WebSearchInput(BaseModel):
         return WebSearchRequest(**self.model_dump())
 
 
+_OPEN_RESULT = (
+    "Search results are excerpts. Open the source with read_resource(resource_id=...), "
+    "and locate a passage in it with find='...'."
+)
+
+
 def web_search_declaration() -> ToolDeclaration:
     return ToolDeclaration(
         "search_web",
         "Search the open web for one concrete unresolved or current fact, source page, "
-        "document, image, or file. Results are page excerpts. Use it before claiming "
-        "open-web search is unavailable.",
+        "document, image, or file. Use it before claiming open-web search is unavailable. "
+        + _OPEN_RESULT,
         WebSearchInput,
         contract_version=2,
         read_only=True,
@@ -239,7 +245,8 @@ async def _search_open_web(
     if result.degradation:
         content += f"\n{result.degradation}"
     return ToolResult.text(
-        content,
+        f"{content}\n{_OPEN_RESULT}",
+        protected_text=_OPEN_RESULT,
         telemetry={
             "web_search_provider": result.provider,
             "web_search_hits": len(result.hits),
@@ -264,9 +271,9 @@ def _open_web_unavailable(
     """
     next_step = (
         " The Agent Browser is available in this Run: drive a search engine's page with the browser "
-        "tool, or read a URL you already know with read."
+        "tool, or read a URL you already know with read_resource."
         if browser_available
-        else " Answer from the evidence you already have, or read a URL you already know with read."
+        else " Answer from the evidence you already have, or read a URL you already know with read_resource."
     )
     return ToolResult.text(
         f"Open-web search is unavailable: {failure}.{next_step}",

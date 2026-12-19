@@ -3,15 +3,18 @@
 
 import asyncio
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, Protocol, cast
 
+from dlightrag.engine.evidence.access import SourceAccess, SourceReach, source_accesses
 from dlightrag.engine.evidence.citations.indexer import CitationIndexer
 from dlightrag.engine.evidence.codec import (
     graph_from_json,
     item_to_json,
     passage_from_json,
+    reach_from_json,
+    reach_to_json,
 )
 from dlightrag.engine.evidence.model import (
     EVIDENCE_SCHEMA_REVISION,
@@ -36,7 +39,7 @@ from dlightrag.engine.evidence.render import (
 )
 
 _NO_KG = "No knowledge graph context available."
-_LISTS = ("passages", "entities", "relationships")
+_LISTS = ("passages", "entities", "relationships", "revived")
 
 
 class ImageBudget(Protocol):
@@ -59,10 +62,12 @@ class EvidenceDelta:
 
 @dataclass(frozen=True, slots=True)
 class ChildMerge:
-    """What admitting a Child's Evidence added, and the handles of every source it names."""
+    """What a Child's Evidence added, the handles of its sources, and ``tags``: each marker body
+    of the Child's numbering (``a`` or ``a-b``) as this ledger numbers the same source or passage."""
 
     delta: EvidenceDelta
     handles: tuple[str, ...]
+    tags: Mapping[str, str]
 
 
 def has_unrepresentable_text(value: object) -> bool:
@@ -102,10 +107,13 @@ class EvidenceLedger:
     renders the items admitted since the previous call inside one batch budget:
     recent passages are kept verbatim and that batch's older ones collapse to compact
     re-readable handles that still preserve citation identity, and the caller
-    freezes the text into the Tool result that admitted them. Evidence text and
-    evidence pixels part company here: a durable state keeps no pixels, so
-    ``visual_blocks`` serves them from one shared image budget as their own
-    per-request lane instead.
+    freezes the text into the Tool result that admitted them. A Child's evidence is
+    admitted the same way and never rendered here: the result that claims the Child
+    names each of its sources by handle, so a Child's reading costs its parent a line
+    per source instead of the sources' text, until the parent reads one itself and is shown it
+    like any other. Evidence text and evidence pixels part
+    company here: a durable state keeps no pixels, so ``visual_blocks`` serves them
+    from one shared image budget as their own per-request lane instead.
     """
 
     def __init__(self, *, image_budget: ImageBudget | None = None) -> None:
@@ -113,6 +121,9 @@ class EvidenceLedger:
         self._entities: list[GraphItem] = []
         self._relationships: list[GraphItem] = []
         self._source_ids: dict[tuple[str, str, str], str] = {}
+        #: What tools did with a source beyond a search finding it: read its original or copied it
+        #: (``SourceReach``), kept with the passages so a Session's Evidence says it as it says them.
+        self._reaches: dict[tuple[str, str], SourceReach] = {}
         self._seen_passages: set[str] = set()
         self._seen_graph: dict[GraphKind, set[str]] = {"entity": set(), "relationship": set()}
         self._image_budget = image_budget
@@ -123,6 +134,12 @@ class EvidenceLedger:
         self._image_budget_lock = asyncio.Lock()
         #: Passages whose admitting Tool already carries their text in its own result.
         self._carried: set[str] = set()
+        #: Keys of the passages and graph rows whose admitting result names their sources by
+        #: handle, so no freeze renders them.
+        self._named: set[str] = set()
+        #: The keys of named items this Run then read itself, in the order it did: the next freeze
+        #: renders each once, wherever it stands in the lists.
+        self._revived: list[str] = []
         # Items the model has already been shown as frozen transcript text. The
         # ledger holds this cursor instead of a pending list so an ordinary
         # header skip advances it to "nothing new" without adhoc bookkeeping.
@@ -154,12 +171,32 @@ class EvidenceLedger:
 
     @property
     def is_empty(self) -> bool:
-        return not self.row_count and not self._source_ids
+        return not self.row_count and not self._source_ids and not self._reaches
+
+    def note_reach(self, reach: SourceReach) -> None:
+        """Keep that a tool read the original of a Resource or copied it, once for each way.
+
+        A Resource is read or copied by many calls and the ledger needs to know only that it was, so
+        a repeat changes nothing. The addresses a Resource is known by can grow (a read learns the
+        address a redirect ended at), so the same statement with more of them replaces the first.
+        """
+        key = _reach_key(reach)
+        held = self._reaches.get(key)
+        if held is not None:
+            known = {held.url, *held.given_urls}
+            addresses = known | {reach.url, *reach.given_urls}
+            if addresses == known:
+                return
+            reach = replace(reach, given_urls=tuple(sorted(addresses - {reach.url})))
+        self._reaches[key] = reach
+
+    def source_accesses(self) -> tuple[SourceAccess, ...]:
+        """Every public source this ledger's Session reached, and the furthest way it did."""
+        return source_accesses(self._passages, self._reaches.values())
 
     def pending_row_count(self) -> int:
-        """Return how many admitted items no Tool result has frozen yet."""
-        lengths = self._lengths()
-        return sum(lengths[key] - self._shown[key] for key in _LISTS)
+        """Return how many admitted items no Tool result has frozen yet, and one would render."""
+        return sum(len(rows) for rows in self._pending(self._shown))
 
     def durable_state(self) -> dict[str, Any]:
         """JSON-ready identity and items, without pixels or the run-local flags."""
@@ -168,6 +205,13 @@ class EvidenceLedger:
             "passages": [item_to_json(item) for item in self._passages],
             "graph": [item_to_json(item) for item in (*self._entities, *self._relationships)],
             "source_ids": [[*key, value] for key, value in self._source_ids.items()],
+            # Absent from a state written before a tool stated how it reached a source; a reader
+            # takes that as none.
+            **(
+                {"reaches": [reach_to_json(reach) for reach in self._reaches.values()]}
+                if self._reaches
+                else {}
+            ),
         }
 
     def citation_handles(self, *, matching: Iterable[PassageItem] | None = None) -> list[str]:
@@ -190,11 +234,12 @@ class EvidenceLedger:
 
     def restore_ledger_state(self, state: Mapping[str, Any]) -> None:
         """Replace the ledger with durable Session-recovered state."""
-        passages, graph, source_ids = _decode_state(state)
+        passages, graph, source_ids, reaches = _decode_state(state)
         self._passages = passages
         self._entities = [item for item in graph if item.kind == "entity"]
         self._relationships = [item for item in graph if item.kind == "relationship"]
         self._source_ids = source_ids
+        self._reaches = {_reach_key(reach): reach for reach in reaches}
         self._seen_passages = {item.key for item in passages}
         self._seen_graph = {
             "entity": {_graph_identity(item) for item in self._entities},
@@ -203,6 +248,8 @@ class EvidenceLedger:
         self._pixels = {}
         self._image_blocks = {}
         self._carried = set()
+        self._named = set()
+        self._revived = []
         # A recovered ledger was already rendered into the Session transcript by
         # the Tool results that admitted it; nothing is pending on restore, and
         # the pictures it held are gone with the process that held them.
@@ -218,26 +265,42 @@ class EvidenceLedger:
     ) -> ChildMerge:
         """Admit child items into the parent ledger with explicit lineage.
 
-        The caller invokes this before settling the parent spawn intent, so
-        the parent's ordinary fenced evidence settlement persists the merge
-        atomically with the ToolResult.
+        The items are citable from here on, and none is ever frozen as text: the caller's
+        result names the sources by the returned handles, and a parent that needs a
+        source's text reads it again. The caller invokes this before settling the parent
+        spawn intent, so the parent's ordinary fenced evidence settlement persists the
+        merge atomically with the ToolResult.
         """
-        passages, graph, _ = _decode_state(state)
+        passages, graph, _, reaches = _decode_state(state)
+        for reach in reaches:
+            self.note_reach(reach)
         lineage = ChildLineage(child_session_id, parent_call_id)
         # How an item arrived is its own bookkeeping, not the document's.
         merged: list[EvidenceItem] = [
             *(replace(item, provenance=_through(item.provenance, lineage)) for item in passages),
             *(replace(item, provenance=_through(item.provenance, lineage)) for item in graph),
         ]
-        delta = self.add(Admission(tuple(merged)))
-        return ChildMerge(delta, tuple(self.citation_handles(matching=passages)))
+        delta = self.add(Admission(tuple(merged)), named_by_handle=True)
+        return ChildMerge(
+            delta,
+            tuple(self.citation_handles(matching=passages)),
+            _child_tags(passages, self._passages),
+        )
 
-    def add(self, admission: Admission, *, carried_by_tool: bool = False) -> EvidenceDelta:
+    def add(
+        self,
+        admission: Admission,
+        *,
+        carried_by_tool: bool = False,
+        named_by_handle: bool = False,
+    ) -> EvidenceDelta:
         """Admit items under this Run's numbering, skipping any it already holds.
 
         ``carried_by_tool`` says the admitting Tool's own result already carries these
         passages' text, so the next freeze labels them where they stand instead of
         rendering them again. The Tool declares this at admission; nothing infers it.
+        ``named_by_handle`` says that result names their sources by handle, so no freeze
+        renders them at all.
         """
         new_chunks = 0
         dropped_rows = 0
@@ -250,11 +313,15 @@ class EvidenceLedger:
                 continue
             normalized = self._numbered(item)
             if normalized.key in self._seen_passages:
+                if not named_by_handle:
+                    self._revive(normalized.key, carried=carried_by_tool)
                 continue
             self._seen_passages.add(normalized.key)
             self._passages.append(normalized)
             if carried_by_tool:
                 self._carried.add(normalized.key)
+            if named_by_handle:
+                self._named.add(normalized.key)
             pixels = admission.pixels.get(item.key)
             if pixels and normalized.pixels and self._image_budget is not None:
                 self._pixels[normalized.key] = pixels
@@ -270,8 +337,12 @@ class EvidenceLedger:
             identity = _graph_identity(item)
             seen = self._seen_graph[item.kind]
             if identity in seen:
+                if not named_by_handle:
+                    self._revive(identity, carried=False)
                 continue
             seen.add(identity)
+            if named_by_handle:
+                self._named.add(identity)
             (self._entities if item.kind == "entity" else self._relationships).append(item)
             counts[item.kind] += 1
         return EvidenceDelta(
@@ -280,6 +351,17 @@ class EvidenceLedger:
             new_relationships=counts["relationship"],
             dropped_rows=dropped_rows,
         )
+
+    def _revive(self, key: str, carried: bool) -> None:
+        """An item a Child's result named by handle is read by this Run itself: it is now shown
+        here like any item the Run read, so the next freeze renders it, or labels it where the
+        Tool's own result carries its text."""
+        if key not in self._named:
+            return
+        self._named.discard(key)
+        self._revived.append(key)
+        if carried:
+            self._carried.add(key)
 
     async def aflush_images(self) -> None:
         """Budget newly admitted evidence images without blocking the event loop."""
@@ -305,10 +387,10 @@ class EvidenceLedger:
         *,
         budget_tokens: int,
         intent_key: str | None = None,
-    ) -> tuple[str, str]:
+    ) -> tuple[tuple[tuple[str, str], ...], str]:
         """Render the items admitted since the previous call as model-visible text.
 
-        Durable Research freezes this text into the Tool result that admitted the
+        The durable agent freezes this text into the Tool result that admitted the
         passages, so a passage reaches the model once, at the position it arrived, and
         every later request reuses those exact bytes as a cacheable prefix. The
         previous shape re-rendered the whole ledger *after* the growing Session
@@ -318,7 +400,8 @@ class EvidenceLedger:
 
         Returns ``(labels, rendered)``. A passage the admitting Tool marked as already
         carried by its own model-visible result contributes only its ``[n-m]`` label,
-        so the passage is not carried twice in one request.
+        as a ``(passage text, label)`` pair so the caller can put the label directly above
+        that passage, and the passage is not carried twice in one request.
 
         ``budget_tokens`` bounds one batch exactly as the old pack bounded the
         request: the newest passages render verbatim while the batch's older ones
@@ -342,12 +425,10 @@ class EvidenceLedger:
         }
         if marks is not None:
             marks.update(start)
-        chunks = self._passages[start["passages"] :]
-        entities = self._entities[start["entities"] :]
-        relationships = self._relationships[start["relationships"] :]
+        chunks, entities, relationships = self._pending(start)
         self._shown = self._lengths()
         if not chunks and not entities and not relationships:
-            return "", ""
+            return (), ""
 
         indexer = CitationIndexer()
         indexer.build_index(self._passages)
@@ -371,7 +452,7 @@ class EvidenceLedger:
         kg = format_kg_context(entities, relationships, indexer)
         if kg != _NO_KG:
             blocks.append({"type": "text", "text": f"## Knowledge graph evidence\n{kg}"})
-        blocks.extend(self._render_chunk_blocks(kept, indexer, {}))
+        blocks.extend(self._render_chunk_blocks(kept, indexer))
         handle_block = _collapsed_handle_block(collapsed)
         if handle_block is not None:
             blocks.append(handle_block)
@@ -382,8 +463,7 @@ class EvidenceLedger:
             )
             if text
         )
-        labels = "\n".join(_cited_label(chunk, indexer) for chunk in labelled)
-        return labels, rendered
+        return tuple((chunk.text, _cited_label(chunk, indexer)) for chunk in labelled), rendered
 
     def rollback_show(self, intent_key: str) -> None:
         """Retract one Tool's freeze because the caller could not use its text.
@@ -433,35 +513,39 @@ class EvidenceLedger:
             blocks.append(image_block)
         return blocks
 
-    def render_blocks(
-        self, image_blocks: Mapping[str, dict[str, Any]]
-    ) -> tuple[list[dict[str, Any]], CitationIndexer]:
-        """Render every admitted source as the whole evidence of one request: Fast's.
+    def _pending(
+        self, start: Mapping[str, int]
+    ) -> tuple[list[PassageItem], list[GraphItem], list[GraphItem]]:
+        """The items past ``start`` a freeze renders, and the named ones this Run has since read,
+        in list order: all but those a result names by handle."""
+        named = self._named
+        revived = set(self._revived[start["revived"] :])
 
-        ``image_blocks`` are the pixels the caller's image budget admitted, keyed by
-        passage; a passage whose image is not among them renders its text alone.
-        """
-        indexer = CitationIndexer()
-        indexer.build_index(self._passages)
-        blocks: list[dict[str, Any]] = []
-        kg = format_kg_context(self._entities, self._relationships, indexer)
-        if kg != _NO_KG:
-            blocks.append({"type": "text", "text": f"## Knowledge graph evidence\n{kg}"})
-        blocks.extend(self._render_chunk_blocks(self._passages, indexer, image_blocks))
-        return blocks, indexer
+        def fresh[T](items: Sequence[T], position: int, identity: Callable[[T], str]) -> list[T]:
+            return [
+                item
+                for index, item in enumerate(items)
+                if identity(item) in revived or (index >= position and identity(item) not in named)
+            ]
+
+        return (
+            fresh(self._passages, start["passages"], lambda item: item.key),
+            fresh(self._entities, start["entities"], _graph_identity),
+            fresh(self._relationships, start["relationships"], _graph_identity),
+        )
 
     def _lengths(self) -> dict[str, int]:
         return {
             "passages": len(self._passages),
             "entities": len(self._entities),
             "relationships": len(self._relationships),
+            "revived": len(self._revived),
         }
 
     def _render_chunk_blocks(
         self,
         chunks: Sequence[PassageItem],
         indexer: CitationIndexer,
-        image_blocks: Mapping[str, dict[str, Any]],
     ) -> list[dict[str, Any]]:
         """Render chunk lanes only. Knowledge-graph evidence is a caller's choice.
 
@@ -489,13 +573,7 @@ class EvidenceLedger:
             if not lane:
                 continue
             blocks.append({"type": "text", "text": title})
-            blocks.extend(
-                build_excerpt_lane_blocks(
-                    lane,
-                    indexer=indexer,
-                    image_blocks_by_key=image_blocks,
-                )
-            )
+            blocks.extend(build_excerpt_lane_blocks(lane, indexer=indexer))
         return blocks
 
     def _budget_image(self, item: PassageItem) -> None:
@@ -525,6 +603,50 @@ class EvidenceLedger:
         return replace(item, reference_id=reference_id)
 
 
+def _reach_key(reach: SourceReach) -> tuple[str, str]:
+    """A statement of reach is who it is about and what was done: the Resource and the way."""
+    return (reach.resource_id, reach.access)
+
+
+def _child_tags(child: Sequence[PassageItem], parent: Sequence[PassageItem]) -> dict[str, str]:
+    """Map the Child's citation markers to this ledger's, by the passages both hold.
+
+    A marker names a document, or a passage by its place among the document's passages. Both
+    ledgers hold each merged passage under one key, so its two markers pair exactly; one that
+    pairs with nothing is absent, never guessed, and so is a document pairing with several.
+    Where a document has a picture-only passage, the Child numbered its places while it held
+    the picture, which a durable state does not keep: every marker of it falls back to the
+    document.
+    """
+    held = {item.key: item for item in parent if item.key}
+    child_index, parent_index = CitationIndexer(), CitationIndexer()
+    child_index.build_index(child)
+    parent_index.build_index(parent)
+    documents: dict[str, list[PassageItem]] = {}
+    for item in child:
+        if item.reference_id:
+            documents.setdefault(item.reference_id, []).append(item)
+    tags: dict[str, str] = {}
+    for document, items in documents.items():
+        pairs = [(item, held[item.key]) for item in items if item.key in held]
+        numbers = {mine.reference_id for _, mine in pairs}
+        if len(numbers) != 1:
+            continue
+        (number,) = numbers
+        tags[document] = number
+        if any(
+            not i.text and i.visual is not None and i.visual.recorded and not i.pixels
+            for i in items
+        ):
+            tags.update({f"{document}-{place}": number for place in range(1, len(items) + 1)})
+            continue
+        for item, mine in pairs:
+            theirs, ours = child_index.chunk_index(item), parent_index.chunk_index(mine)
+            if theirs is not None and ours is not None:
+                tags[f"{document}-{theirs}"] = f"{number}-{ours}"
+    return tags
+
+
 def _through(provenance: Provenance, lineage: ChildLineage) -> Provenance:
     return Provenance(provenance.workspace, lineage)
 
@@ -536,7 +658,7 @@ def _graph_identity(item: GraphItem) -> str:
 
 def _decode_state(
     state: Mapping[str, Any],
-) -> tuple[list[PassageItem], list[GraphItem], dict[tuple[str, str, str], str]]:
+) -> tuple[list[PassageItem], list[GraphItem], dict[tuple[str, str, str], str], list[SourceReach]]:
     if state.get("revision") != EVIDENCE_SCHEMA_REVISION:
         raise ValueError("evidence state is of another revision")
     passages_json, graph_json, ids_json = (
@@ -556,10 +678,14 @@ def _decode_state(
             raise ValueError("evidence state has a malformed source id")
         scope, kind, value, reference_id = (str(part) for part in cast(list[Any], entry))
         source_ids[(scope, kind, value)] = reference_id
+    reaches_json = state.get("reaches", [])
+    if not isinstance(reaches_json, list):
+        raise ValueError("evidence state is malformed")
     return (
         [passage_from_json(item) for item in cast(list[Any], passages_json)],
         [graph_from_json(item) for item in cast(list[Any], graph_json)],
         source_ids,
+        [reach_from_json(item) for item in cast(list[Any], reaches_json)],
     )
 
 

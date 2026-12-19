@@ -20,7 +20,9 @@ from dlightrag.application.answer.views.overview import (
     RunTotals,
 )
 from dlightrag.application.config.sections import DlightragConfig
+from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
 from tests.support.application_double import application_double
+from tests.support.reader_gate import OrdinaryReaders, gate_ordinary_readers
 from tests.unit.web.answer_run_fixtures import RUN_ID, linked_turn
 
 _T0 = datetime.datetime(2026, 8, 12, 12, 0, 0, tzinfo=datetime.UTC)
@@ -334,6 +336,29 @@ async def test_overview_answers_304_for_the_version_the_client_holds(
 
     assert moved.status_code == 200
     assert moved.headers["etag"] != first.headers["etag"]
+
+
+async def test_overview_validator_follows_the_view_the_caller_reads_in(
+    client: AsyncClient, application: Any
+) -> None:
+    """A role that changed between two reads must not be told 304 over the other role's page."""
+    url = f"/web/api/answer/{RUN_ID}/overview"
+    as_administrator = await client.get(url)
+
+    application.access_control = OrdinaryReaders()
+    as_reader = await client.get(url, headers={"If-None-Match": as_administrator.headers["etag"]})
+
+    assert as_reader.status_code == 200
+    assert as_reader.headers["etag"] != as_administrator.headers["etag"]
+    # The reader's own validator is answered, and a Skill that becomes protected moves it again.
+    held = as_reader.headers["etag"]
+    assert (await client.get(url, headers={"If-None-Match": held})).status_code == 304
+    document = "a protected passage long enough to be indexed " * 3
+    index = ProtectedTextIndex.build([("skill", "references/a.md", document.encode())])
+    gate_ordinary_readers(application, index.mask, index=index)
+    reread = await client.get(url, headers={"If-None-Match": held})
+
+    assert reread.status_code == 200 and reread.headers["etag"] != held
 
 
 async def test_overview_unknown_run_is_404_before_any_read(

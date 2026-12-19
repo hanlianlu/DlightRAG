@@ -81,11 +81,6 @@
     gap: var(--space-tight);
   }
 
-  .label > span {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-  }
-
   .label a {
     color: inherit;
     text-decoration: none;
@@ -96,11 +91,6 @@
     display: flex;
     flex-wrap: wrap;
     gap: var(--space-inline);
-  }
-
-  .provider {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
   }
 
   .source {

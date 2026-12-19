@@ -179,6 +179,11 @@ class RequestSnapshot:
     tools_json: str
     tool_choice: str
     max_tokens: int | None
+    #: How many leading messages are the same from one request of the Run to the next (the system
+    #: prompt, the conversation and the transcript); what follows them is what the Run composes for
+    #: this request alone. A provider that caches by marker marks the end of the first. ``None``
+    #: where the request states no such boundary, and a marker then goes on its last message.
+    stable_prefix: int | None = None
 
     def __post_init__(self) -> None:
         if self.turn_number < 1:
@@ -193,6 +198,8 @@ class RequestSnapshot:
         tools = json.loads(self.tools_json)
         if not isinstance(messages, list) or not isinstance(tools, list):
             raise ValueError("provider Request Snapshot messages/tools must be arrays")
+        if self.stable_prefix is not None and not 0 < self.stable_prefix <= len(messages):
+            raise ValueError("provider Request Snapshot stable prefix must lie within its messages")
 
     @classmethod
     def from_values(
@@ -206,6 +213,7 @@ class RequestSnapshot:
         tools: list[dict[str, Any]],
         tool_choice: str,
         max_tokens: int | None,
+        stable_prefix: int | None = None,
     ) -> RequestSnapshot:
         return cls(
             operation_id=operation_id,
@@ -216,6 +224,7 @@ class RequestSnapshot:
             tools_json=canonical_json(tools),
             tool_choice=tool_choice,
             max_tokens=max_tokens,
+            stable_prefix=stable_prefix,
         )
 
     @property
@@ -231,7 +240,7 @@ class RequestSnapshot:
         return RegisterRef("request_snapshot", self.operation_id.value)
 
     def canonical_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": REGISTER_SCHEMA_VERSION,
             "operation_id": self.operation_id.value,
             "turn_number": self.turn_number,
@@ -242,6 +251,9 @@ class RequestSnapshot:
             "tool_choice": self.tool_choice,
             "max_tokens": self.max_tokens,
         }
+        if self.stable_prefix is not None:
+            payload["stable_prefix"] = self.stable_prefix
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -455,6 +467,9 @@ def decode_register(*, kind: str, payload: dict[str, Any]) -> SessionRegister:
             tools=list(payload.get("tools") or []),
             tool_choice=str(payload["tool_choice"]),
             max_tokens=(int(payload["max_tokens"]) if payload.get("max_tokens") else None),
+            stable_prefix=(
+                int(payload["stable_prefix"]) if payload.get("stable_prefix") is not None else None
+            ),
         )
     if kind == "tool_arguments":
         return ToolArguments(

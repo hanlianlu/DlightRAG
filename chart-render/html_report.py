@@ -9,8 +9,9 @@ runtime inlined, which runs inside the Artifact sandbox without a network. ``--p
 every chart to PNG through the same code the browser runs, so the author can look before it ships.
 
 The document carries the fragment it was built from, deflated in its head, and ``source`` writes
-that back: an Agent Workspace does not outlive its Run and a Resource cannot be edited, so a later
-turn that must change a report would otherwise have no source to edit.
+that back: the workspace carries a Run's files to the next turn only if the Run succeeds, and only
+until the reader resets it, and a Resource cannot be edited, so a later turn that must change a
+report could otherwise have no source to edit.
 """
 
 from __future__ import annotations

@@ -42,17 +42,20 @@ async def test_a_lease_asks_for_a_display_only_when_it_wants_one(
     headed_option: bool, headless: bool
 ) -> None:
     leases = FakeLeases()
-    async with launch_recorder() as member:
-        provider = pool(leases, member.endpoint, headed=(member.endpoint,))
+    async with launch_recorder() as plain, launch_recorder() as displayed:
+        provider = pool(leases, plain.endpoint, displayed.endpoint, headed=(displayed.endpoint,))
         try:
             with pytest.raises(AgentBrowserError):
                 await provider.lease(HOLDER, wait_seconds=0, headed=headed_option)
         finally:
             await provider.aclose()
 
-    assert member.launches == [
+    # The lease reached the member of its own kind, and the other was not asked at all.
+    asked, left_alone = (displayed, plain) if headed_option else (plain, displayed)
+    assert asked.launches == [
         {"headless": headless, "chromiumSandbox": True, "proxy": {"server": EGRESS}}
     ]
+    assert left_alone.launches == []
 
 
 async def test_a_headed_lease_claims_only_a_headed_member() -> None:
@@ -67,6 +70,51 @@ async def test_a_headed_lease_claims_only_a_headed_member() -> None:
 
     # A headless member is never asked to run with a display, and never claimed for one.
     assert leases.claimed == ["ws://displayed/"]
+
+
+class _OnlyFree(FakeLeases):
+    """A lease store in which only ``free`` members are free, recording what each claim asked for."""
+
+    def __init__(self, *free: str) -> None:
+        super().__init__()
+        self.free = set(free)
+        self.asked: list[tuple[str, ...]] = []
+
+    async def claim(self, holder, endpoints, exclude=()):  # type: ignore[no-untyped-def]
+        self.asked.append(tuple(endpoints))
+        return await super().claim(holder, [e for e in endpoints if e in self.free], exclude)
+
+
+async def test_a_headless_lease_never_takes_the_headed_member_however_busy_the_others_are() -> None:
+    # Every headless member is held; the headed one is free, and is kept for a display.
+    leases = _OnlyFree("ws://displayed/")
+    provider = pool(leases, "ws://plain/", "ws://displayed/", headed=("ws://displayed/",))
+    provider._connect = _refuse  # pyright: ignore[reportAttributeAccessIssue]
+    try:
+        with pytest.raises(AgentBrowserError) as refused:
+            await provider.lease(HOLDER, wait_seconds=0)
+        assert refused.value.reason == "busy"
+        # The one that is free is the one the headed lease would be given.
+        with pytest.raises(AgentBrowserError):
+            await provider.lease(OTHER, wait_seconds=0, headed=True)
+    finally:
+        await provider.aclose()
+
+    assert leases.asked == [("ws://plain/",), ("ws://displayed/",)]
+    assert leases.claimed == ["ws://displayed/"]
+
+
+async def test_a_pool_of_headed_members_alone_serves_no_headless_lease() -> None:
+    leases = FakeLeases()
+    provider = pool(leases, "ws://displayed/", headed=("ws://displayed/",))
+    try:
+        with pytest.raises(AgentBrowserError) as refused:
+            await provider.lease(HOLDER, wait_seconds=0)
+        assert refused.value.reason == "not_configured"
+    finally:
+        await provider.aclose()
+
+    assert leases.claimed == []
 
 
 async def test_a_deployment_with_no_headed_member_refuses_a_headed_lease() -> None:

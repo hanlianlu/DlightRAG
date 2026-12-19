@@ -143,15 +143,6 @@ def test_a_volume_name_the_sandbox_service_cannot_reference_is_refused(name: str
 
 
 @pytest.mark.parametrize(
-    "key", ["fd_path", "ripgrep_path", "search_tool_cache_root", "search_tool_auto_install"]
-)
-def test_the_search_tools_are_the_sandbox_images_and_their_old_settings_are_gone(key: str) -> None:
-    """`rg` and `fd` are what the sandbox image's PATH finds; naming one is refused, with no alias."""
-    with pytest.raises(ValidationError, match=key):
-        AgentExecutionConfig.model_validate({key: "anything"})
-
-
-@pytest.mark.parametrize(
     ("field", "value"),
     [
         ("skills_root", "skills"),
@@ -208,6 +199,18 @@ def test_chromiums_sandbox_is_on_unless_the_operator_turns_it_off_and_reaches_th
 
     assert config.answer.agent.browser.chromium_sandbox is sandboxed
     assert settings is not None and settings.chromium_sandbox is sandboxed
+
+
+def test_the_headed_members_are_some_of_the_pool_and_not_all_of_it() -> None:
+    from dlightrag.application.config.sections import AgentBrowserConfig
+
+    pool = {**_POOL, "headed_endpoints": ("ws://agent-browser-2:3000/",)}
+    assert AgentBrowserConfig(**pool).headed_endpoints == pool["headed_endpoints"]  # pyright: ignore[reportArgumentType]
+    # A headless lease never takes a headed member, so a pool that is all headed serves none.
+    with pytest.raises(ValidationError, match="must leave a member of endpoints for headless"):
+        AgentBrowserConfig(**{**_POOL, "headed_endpoints": _POOL["endpoints"]})  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValidationError, match="must also be in endpoints"):
+        AgentBrowserConfig(**{**_POOL, "headed_endpoints": ("ws://elsewhere:3000/",)})  # pyright: ignore[reportArgumentType]
 
 
 @pytest.mark.parametrize(

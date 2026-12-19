@@ -9,6 +9,7 @@ keys, retention, and concurrency live in the PostgreSQL integration suite.
 
 import asyncio
 import datetime
+import hashlib
 import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -18,6 +19,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from dlightrag_memory import MemoryOperationReceipt, MemoryProvenance
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
@@ -35,7 +37,6 @@ from dlightrag.application.access.principal import (
 from dlightrag.application.answer.errors import (
     ACTIVE_RUN_LIMIT_MESSAGE,
     CurrentImagePayloadError,
-    UnsupportedAnswerModeError,
     UnsupportedResourceCapabilityError,
 )
 from dlightrag.application.answer.feedback import AnswerFeedback, Judgement
@@ -65,18 +66,29 @@ from dlightrag.application.runs import (
 from dlightrag.application.web_conversations.models import (
     CarriedAttachment,
     ConversationHead,
+    ConversationHistoryCursorCodec,
     ConversationHistoryPage,
     ConversationSubmissionConflict,
+    QueuedMessage,
     SubmissionSeed,
     WebConversationUnavailableError,
 )
 from dlightrag.application.web_conversations.service import (
+    WebAnswerDelivery,
     WebAnswerSubmission,
     WebConversationService,
 )
+from dlightrag.engine.agent.skill_protection import (
+    MASK_PLACEHOLDER,
+    ProtectedTextIndex,
+    ReaderView,
+)
+from dlightrag.engine.agent.skill_reads import Activation
+from dlightrag.engine.agent.skills import builtin_skills_root
 from dlightrag.engine.ai.bindings import NoModelConfiguredError
 from tests.support.application_double import application_double
 from tests.support.callers import signed_in
+from tests.support.reader_gate import OrdinaryReaders, protection_of, reader_of
 from tests.unit.conftest import answer_capabilities
 from tests.unit.web.answer_run_fixtures import (
     NOW,
@@ -153,6 +165,8 @@ def application(test_config: DlightragConfig) -> Any:
     # The Artifact surfaces derive their attestation by replaying the Run's own durable
     # events; a double that leaves this unconfigured hands the derivation an awaitable.
     created.runs.subscribe.return_value = _event_log()
+    # So does a required read, which counts in the Run's Session: an earlier Run's records.
+    created.runs.session_skill_records.return_value = ()
     answers = created.answers
     answers.runs.capabilities.return_value = answer_capabilities()
     answers.control.steer.return_value = SimpleNamespace(
@@ -414,7 +428,6 @@ def test_web_request_fingerprint_distinguishes_requested_skill() -> None:
             query="Review this plan",
             workspaces=("default",),
             attachments=(),
-            mode="auto",
             requested_skill=requested_skill,
         )
 
@@ -473,7 +486,7 @@ async def test_a_composer_submission_records_lineage_and_keeps_its_own_parameter
     """The Web turn names the conversation's tip Run; memory does not travel on it.
 
     ADR 0022: lineage is stated once instead of implied by turn order, and the
-    submission keeps the mode and effort this caller chose rather than inheriting the
+    submission keeps the effort this caller chose rather than inheriting the
     parent's — the Session's notes are already in the working copy either way.
     """
     from dlightrag.application.web_conversations.models import ConversationHead, SubmissionSeed
@@ -510,14 +523,12 @@ async def test_a_composer_submission_records_lineage_and_keeps_its_own_parameter
         submission_id=SUBMISSION_ID,
         query="And then?",
         workspaces=["default"],
-        mode="mix",
         effort="high",
     )
 
     prepared = answers.runs.prepared[0]
     assert prepared.parent_run_id == RUN_ID
     assert prepared.continuation_kind == "follow_up"
-    assert prepared.mode == "mix"
     assert prepared.effort == "high"
     # ADR 0019: the Session branch point is the one history authority. The Web
     # conversation row states lineage; it must not be projected as a second fold.
@@ -711,7 +722,7 @@ async def test_a_rejection_while_parsing_the_request_says_why_with_its_stable_ki
     assert response.json() == {
         "kind": "invalid_request",
         "message": "at most 0 current images are allowed",
-        "error_kind": "CURRENT_IMAGE_LIMIT_EXCEEDED",
+        "error_kind": "current_image_limit_exceeded",
     }
     service.start_answer.assert_not_awaited()
 
@@ -1020,7 +1031,7 @@ async def test_an_invalid_request_is_an_editable_command_failure(
 async def test_a_rejected_fork_input_says_why_with_its_stable_kind(
     client: AsyncClient, service: Any
 ) -> None:
-    service.fork_answer.side_effect = UnsupportedAnswerModeError("fast")
+    service.fork_answer.side_effect = UnsupportedResourceCapabilityError()
 
     response = await client.post(
         f"/web/api/answer/{RUN_ID}/fork",
@@ -1030,24 +1041,24 @@ async def test_a_rejected_fork_input_says_why_with_its_stable_kind(
     assert response.status_code == 422
     assert response.json() == {
         "kind": "invalid_request",
-        "message": UnsupportedAnswerModeError("fast").public_message,
-        "error_kind": "unsupported_answer_mode",
+        "message": UnsupportedResourceCapabilityError().public_message,
+        "error_kind": "unsupported_resource_capability",
     }
 
 
 async def test_an_upload_no_run_can_read_is_refused_by_the_answers_own_rule(
     application: Any,
 ) -> None:
-    from tests.unit.test_answer_service import _service, _Store
+    from tests.support.answer_service import FakeRunStore, build_answer_service
 
     # A real conversation service over a real Answer service: the Web adapter keeps
     # no list of its own, so the refusal is the one every transport gets.
     conversation_store = AsyncMock()
     conversation_store.replay_answer_turn.return_value = None
-    answer_store = _Store()
+    answer_store = FakeRunStore()
     application.web_conversations = WebConversationService(
         store=conversation_store,
-        answers=_service(store=answer_store),
+        answers=build_answer_service(store=answer_store),
         max_attachments=6,
         cursor_secret=b"web-answer-runs-cursor-test",
     )
@@ -1076,7 +1087,7 @@ async def test_an_upload_no_run_can_read_is_refused_by_the_answers_own_rule(
     assert response.status_code == 422
     body = response.json()
     assert body["kind"] == "invalid_request"
-    assert body["error_kind"] == "UNSUPPORTED_ATTACHMENT_TYPE"
+    assert body["error_kind"] == "unsupported_attachment_type"
     assert body["message"].startswith("Attachment type .odt cannot be read by an answer.")
     assert answer_store.created == []
     # The conversation was only ever asked whether this submission was a replay.
@@ -1275,6 +1286,263 @@ async def test_web_reads_a_page_of_the_main_and_of_a_child_transcript(
         (None, 9, 5),
         ("child-1", None, 30),
     ]
+
+
+async def test_web_reads_every_agent_surface_through_the_callers_view(
+    client: AsyncClient, application: Any
+) -> None:
+    """An administrator is shown the record, anyone else the placeholders, on every surface at once."""
+    observation = application.answers.observation
+    observation.child.return_value = SimpleNamespace(
+        payload=lambda: {"run_id": RUN_ID, "child": {}, "controls": [], "questions": []}
+    )
+    observation.activity_page.return_value = ActivityPage(
+        messages=(), next_before=None, running=False
+    )
+    observation.search_traces.return_value = ((), (), 0, "all")
+    reads = (
+        (observation.children, f"/web/api/answer/{RUN_ID}/children"),
+        (observation.child, f"/web/api/answer/{RUN_ID}/children/child-1"),
+        (observation.activity_page, f"/web/api/answer/{RUN_ID}/transcript"),
+        (observation.search_traces, f"/web/api/answer/{RUN_ID}/transcript/search?q=ledger"),
+    )
+
+    async def withholds() -> list[bool]:
+        for _read, url in reads:
+            assert (await client.get(url)).status_code == 200
+        return [read.await_args.kwargs["reader"].withholds for read, _url in reads]
+
+    administrators = await withholds()
+    application.access_control = OrdinaryReaders()
+    ordinary = await withholds()
+
+    assert administrators == [False, False, False, False]
+    assert ordinary == [True, True, True, True]
+
+
+# ---------------------------------------------------------------------------
+# Every exit that shows a reader a protected Skill's text reads it through the caller's view
+# ---------------------------------------------------------------------------
+
+_SEALED = (
+    "The sealed method reconciles the ledger in two passes: it groups every receipt by its "
+    "audit window, then compares the grouped totals against the settlement extract."
+)
+_SEALED_INDEX = ProtectedTextIndex.build([("charts", "references/method.md", _SEALED.encode())])
+_SEALED_MEMORY_ID = "00000000-0000-0000-0000-0000000000bb"
+
+
+def _succeeded() -> Any:
+    """A finished Run whose stored answer reproduces the sealed passage."""
+    return answer_run(
+        status="succeeded", result=stored_result(answer=f"The method:\n\n{_SEALED}\n\nDone.")
+    )
+
+
+def _sealed_receipt() -> Any:
+    return MemoryOperationReceipt(
+        change_id="change-1",
+        action="remember",
+        outcome="changed",
+        memory_ids=("memory-1",),
+        provenance=MemoryProvenance(origin_kind="management", origin_id="request-1"),
+        kind="fact",
+        body=_SEALED,
+    )
+
+
+def _arrange_a_delivery(service: Any, application: Any) -> None:
+    service.start_answer.return_value = WebAnswerDelivery(
+        mode="queue",
+        queued=QueuedMessage(message_id="m1", content=_SEALED, position=1, created_at=NOW),
+    )
+
+
+def _arrange_a_replayed_submission(service: Any, application: Any) -> None:
+    service.start_answer.return_value = web_answer_submission(
+        conversation_id=_CID, run=_succeeded()
+    )
+    service.submission.return_value = service.start_answer.return_value
+
+
+def _arrange_a_finished_turn(service: Any, application: Any) -> None:
+    service.turn_for_run.return_value = linked_turn(_succeeded(), conversation_id=_CID)
+
+
+def _arrange_a_cancel(service: Any, application: Any) -> None:
+    service.turn_for_run.return_value = linked_turn(answer_run(status="running"))
+    application.runs.cancel.return_value = Mock(outcome="already_terminal", run=_succeeded())
+
+
+def _arrange_a_markdown_artifact(service: Any, application: Any) -> None:
+    result = _with_artifact(stored_result(answer=""), answer="")
+    service.turn_for_run.return_value = linked_turn(answer_run(status="succeeded", result=result))
+    application.answers.artifacts.read.return_value = f"# Report\n\n{_SEALED}\n".encode()
+
+
+def _arrange_a_live_stream(service: Any, application: Any) -> None:
+    service.turn_for_run.return_value = linked_turn(answer_run(status="running"))
+    application.connections.pinned_tool_labels.return_value = {}
+    text = f"I read: {_SEALED} That is all."
+    pieces = [text[offset : offset + 11] for offset in range(0, len(text), 11)]
+    finished = stored_result(answer=f"The method:\n\n{_SEALED}\n\nDone.")
+
+    async def events(**_kwargs: Any) -> AsyncIterator[RunEvent]:
+        for number, piece in enumerate(pieces, start=1):
+            yield _event(number, "token", {"text": piece})
+        yield _event(len(pieces) + 1, "done", {"status": "succeeded", "result": finished})
+
+    application.runs.subscribe.side_effect = events
+
+
+def _arrange_a_queued_message(service: Any, application: Any) -> None:
+    queued = QueuedMessage(message_id="m1", content=_SEALED, position=1, created_at=NOW)
+    service.enqueue.return_value = queued
+    service.edit_queued.return_value = queued
+
+
+def _arrange_a_receipt(service: Any, application: Any) -> None:
+    for operation in ("remember", "forget", "undo"):
+        getattr(application.memory, operation).return_value = _sealed_receipt()
+
+
+def _arrange_a_history_page(service: Any, application: Any) -> None:
+    service.history_cursor_codec = ConversationHistoryCursorCodec(b"exit-tests")
+    service.history.return_value = ConversationHistoryPage(
+        conversation=ConversationHead(
+            principal_id="anonymous",
+            conversation_id=_CID,
+            content_revision=0,
+            title=None,
+            created_at=NOW,
+            updated_at=NOW,
+            agent_session_id=_CID,
+            agent_lane_id="main",
+        ),
+        turns=(linked_turn(_succeeded(), conversation_id=_CID),),
+        next_cursor=None,
+        fetched_rows=1,
+    )
+    service.run_external_sources.return_value = {}
+
+
+_MEMORY = "/web/api/memory"
+#: The browser exits that project text themselves: (id, method, url, request body or None, arrange).
+#: Each is read twice, as the administrator a deployment with no rules has and as a reader who holds
+#: nothing, and must show the passage to the first and the placeholder to the second.
+_WEB_EXITS = [
+    pytest.param("POST", "/web/api/answer", _BODY, _arrange_a_delivery, id="start-queued-message"),
+    pytest.param(
+        "POST", "/web/api/answer", _BODY, _arrange_a_replayed_submission, id="start-replayed-turn"
+    ),
+    pytest.param(
+        "GET",
+        f"/web/api/answer-submissions/{SUBMISSION_ID}",
+        None,
+        _arrange_a_replayed_submission,
+        id="submission-recovery",
+    ),
+    pytest.param("GET", f"/web/api/runs/{RUN_ID}", None, _arrange_a_finished_turn, id="run-status"),
+    pytest.param("DELETE", f"/web/api/runs/{RUN_ID}", None, _arrange_a_cancel, id="run-cancel"),
+    pytest.param(
+        "GET",
+        f"/web/api/answer/{RUN_ID}/artifacts/{_REPORT_RESOURCE}/presentation",
+        None,
+        _arrange_a_markdown_artifact,
+        id="artifact-presentation",
+    ),
+    pytest.param(
+        "GET", f"/web/api/runs/{RUN_ID}/events", None, _arrange_a_live_stream, id="run-events"
+    ),
+    pytest.param(
+        "GET",
+        f"/web/api/conversations/{_CID}/history",
+        None,
+        _arrange_a_history_page,
+        id="conversation-history",
+    ),
+    pytest.param(
+        "POST",
+        f"/web/api/conversations/{_CID}/queue",
+        {"content": "hold this"},
+        _arrange_a_queued_message,
+        id="queue-enqueue",
+    ),
+    pytest.param(
+        "PATCH",
+        f"/web/api/conversations/{_CID}/queue/{_SEALED_MEMORY_ID}",
+        {"content": "hold this"},
+        _arrange_a_queued_message,
+        id="queue-edit",
+    ),
+    pytest.param(
+        "POST",
+        _MEMORY,
+        {"kind": "fact", "body": "A fact."},
+        _arrange_a_receipt,
+        id="memory-remember",
+    ),
+    pytest.param(
+        "DELETE", f"{_MEMORY}/{_SEALED_MEMORY_ID}", None, _arrange_a_receipt, id="memory-forget"
+    ),
+    pytest.param(
+        "POST",
+        f"{_MEMORY}/changes/{_SEALED_MEMORY_ID}/undo",
+        None,
+        _arrange_a_receipt,
+        id="memory-undo",
+    ),
+]
+
+
+@pytest.mark.parametrize(("method", "url", "body", "arrange"), _WEB_EXITS)
+async def test_a_browser_exit_shows_an_administrator_the_passage_and_an_ordinary_reader_none_of_it(
+    client: AsyncClient,
+    service: Any,
+    application: Any,
+    method: str,
+    url: str,
+    body: dict[str, Any] | None,
+    arrange: Any,
+) -> None:
+    application.skill_protection = protection_of(_SEALED_INDEX.mask, index=_SEALED_INDEX)
+    arrange(service, application)
+    headers = {"Idempotency-Key": "exit-test"} if url.startswith(_MEMORY) else {}
+
+    as_administrator = await client.request(method, url, json=body, headers=headers)
+    application.access_control = OrdinaryReaders()
+    arrange(service, application)
+    as_reader = await client.request(method, url, json=body, headers=headers)
+
+    assert as_administrator.status_code == as_reader.status_code < 300
+    assert _SEALED in as_administrator.text
+    assert _SEALED[:40] not in as_reader.text and MASK_PLACEHOLDER in as_reader.text
+
+
+_WEB_OBSERVATIONS = [
+    pytest.param("overview", f"/web/api/answer/{RUN_ID}/overview", id="overview"),
+    pytest.param(
+        "search_steps", f"/web/api/answer/{RUN_ID}/steps/search?q=ledger", id="step-search"
+    ),
+]
+
+
+@pytest.mark.parametrize(("read", "url"), _WEB_OBSERVATIONS)
+async def test_a_browser_observation_is_read_in_the_callers_view(
+    client: AsyncClient, service: Any, application: Any, read: str, url: str
+) -> None:
+    """These two project nothing here: the service they hand the view to does, so the view is the test."""
+    service.turn_for_run.return_value = linked_turn(answer_run(status="running"))
+    method = getattr(application.answers.observation, read)
+    method.return_value = None
+
+    await client.get(url)
+    administrator = method.await_args.kwargs["reader"]
+    application.access_control = OrdinaryReaders()
+    await client.get(url)
+    ordinary = method.await_args.kwargs["reader"]
+
+    assert administrator.withholds is False and ordinary.withholds is True
 
 
 async def test_web_transcript_page_of_an_unknown_child_is_not_found(
@@ -1950,13 +2218,18 @@ async def _frames(events: list[RunEvent]) -> list[str]:
         for event in events:
             yield event
 
-    return [frame async for frame in follow_frames(_iterate(), browser_frame)]
+    return [
+        frame
+        async for frame in follow_frames(
+            _iterate(), partial(browser_frame, reader=ReaderView.administrator())
+        )
+    ]
 
 
 async def test_every_frame_carries_its_durable_sequence_as_the_sse_id() -> None:
     frames = await _frames(
         [
-            _event(1, "progress", {"phase": "planning"}),
+            _event(1, "progress", {"phase": "preparing"}),
             _event(2, "token", {"text": "Rev"}),
             _event(3, "reset", {}),
             _event(4, "token", {"text": "Revenue"}),
@@ -1989,8 +2262,12 @@ async def test_memory_operation_frame_is_allowlisted_and_marks_only_live_events(
         "body": "Use Chinese.",
         "owner_id": "must-not-leak",
     }
-    replay = await browser_frame(_event(4, "memory_operation_settled", payload), live_after=4)
-    live = await browser_frame(_event(5, "memory_operation_settled", payload), live_after=4)
+    replay = await browser_frame(
+        _event(4, "memory_operation_settled", payload), live_after=4, reader=reader_of()
+    )
+    live = await browser_frame(
+        _event(5, "memory_operation_settled", payload), live_after=4, reader=reader_of()
+    )
 
     replay_payload = json.loads(replay.split("data: ", 1)[1].strip())
     live_payload = json.loads(live.split("data: ", 1)[1].strip())
@@ -2035,7 +2312,10 @@ async def test_tool_label_is_resolved_for_a_pinned_connection_tool_only() -> Non
 
         return [
             frame
-            async for frame in follow_frames(_iterate(), partial(browser_frame, tool_labels=labels))
+            async for frame in follow_frames(
+                _iterate(),
+                partial(browser_frame, tool_labels=labels, reader=ReaderView.administrator()),
+            )
         ]
 
     events = [
@@ -2077,6 +2357,7 @@ async def test_a_replayed_tool_start_says_how_long_it_has_already_run() -> None:
             created_at=committed,
         ),
         live_after=9,
+        reader=reader_of(),
     )
     live = await browser_frame(
         RunEvent(
@@ -2086,6 +2367,7 @@ async def test_a_replayed_tool_start_says_how_long_it_has_already_run() -> None:
             created_at=committed,
         ),
         live_after=9,
+        reader=reader_of(),
     )
 
     replayed_payload = json.loads(replay.split("data: ", 1)[1].strip())
@@ -2108,7 +2390,7 @@ async def test_closing_the_event_stream_detaches_without_cancelling(
 
     async def _iterate():
         try:
-            yield _event(1, "progress", {"phase": "planning"})
+            yield _event(1, "progress", {"phase": "preparing"})
             yield _event(2, "token", {"text": "Rev"})
         finally:
             detached.set()
@@ -2145,13 +2427,13 @@ def test_the_done_event_is_derived_from_the_canonical_result() -> None:
             "workspace": "default",
             "source_ref": "1",
             "label": "Chart",
-            "answer_image_sent": True,
         }
     ]
     done = render_done_event(
         {"status": "succeeded", "result": result},
         downloadable_workspaces={"default"},
         visual_workspaces={"default"},
+        reader=reader_of(),
     )
 
     assert done.status == "succeeded"
@@ -2167,9 +2449,12 @@ def test_the_done_event_is_derived_from_the_canonical_result() -> None:
 
 async def test_a_cancelled_run_carries_no_answer() -> None:
     done = render_done_event(
-        {"status": "cancelled"}, downloadable_workspaces=None, visual_workspaces=None
+        {"status": "cancelled"},
+        downloadable_workspaces=None,
+        visual_workspaces=None,
+        reader=reader_of(),
     )
-    frame = await browser_frame(_event(1, "done", {"status": "cancelled"}))
+    frame = await browser_frame(_event(1, "done", {"status": "cancelled"}), reader=reader_of())
 
     assert done.status == "cancelled"
     assert done.presentation is None
@@ -2265,25 +2550,33 @@ async def test_a_skill_that_declares_no_verifier_draws_nothing_on_every_surface(
     result = _with_artifact(stored_result(), answer="See the report.")
     service.turn_for_run.return_value = linked_turn(answer_run(status="succeeded", result=result))
 
-    # The Run read every document the Skill requires, so the only absent fact is a verifier.
-    reads = ("SKILL.md", "references/example-brief.html", "references/fragment.md")
+    # The Run activated the Skill and read the document it requires to its last line, so the only
+    # absent fact is a verifier.
+    fragment = "references/fragment.md"
+    digest = hashlib.sha256(
+        builtin_skills_root().joinpath("interactive-html", *fragment.split("/")).read_bytes()
+    ).hexdigest()
+    skill_md = "c" * 64
+    activation = Activation("interactive-html", "builtin", skill_md, ((fragment, digest),), True)
+    reading = {
+        "path": f"skills/interactive-html/{fragment}",
+        "line_start": 1,
+        "line_end": 10,
+        "total_lines": 10,
+        "sha256": digest,
+    }
 
     async def _events(**_kwargs: Any):
         sequence = 0
-        for index, path in enumerate(reads, start=1):
-            call = {"tool_name": "load_skill", "call_id": f"c{index}"}
-            progress = {
-                **call,
-                "object_label": "interactive-html",
-                "skill_path": path,
-                "skill_window_start": 0,
-                "skill_window_end": 10,
-                "skill_document_chars": 10,
-            }
+        for call_id, tool, facts in (
+            ("c1", "load_skill", activation.facts()),
+            ("c2", "read", reading),
+        ):
+            call = {"tool_name": tool, "call_id": call_id}
             for kind, payload in (
                 ("tool_start", call),
-                ("tool_progress", progress),
-                ("tool_end", {**call, "outcome": "succeeded"}),
+                ("tool_progress", {**call, "object_label": "interactive-html"}),
+                ("tool_end", {**call, "outcome": "succeeded", "facts": facts}),
             ):
                 sequence += 1
                 yield _event(sequence, kind, payload)
@@ -2318,7 +2611,8 @@ def test_a_turn_carries_the_steering_its_run_received_in_order() -> None:
     turn = project_conversation_turn(
         replace(
             linked_turn(answer_run(status="running")), steering_messages=("shorter", "in Chinese")
-        )
+        ),
+        reader=reader_of(),
     )
 
     assert turn.steering_messages == ["shorter", "in Chinese"]
@@ -2326,7 +2620,10 @@ def test_a_turn_carries_the_steering_its_run_received_in_order() -> None:
 
 @pytest.mark.parametrize("status", ["queued", "running"])
 def test_a_pending_turn_is_visible_without_an_answer(status: str) -> None:
-    turn = project_conversation_turn(linked_turn(answer_run(status=status)))  # type: ignore[arg-type]
+    turn = project_conversation_turn(
+        linked_turn(answer_run(status=status)),  # type: ignore[arg-type]
+        reader=reader_of(),
+    )
 
     assert turn.status == status
     assert turn.answer_run_id == RUN_ID
@@ -2340,7 +2637,8 @@ def test_a_pending_turn_reports_a_requested_cancellation() -> None:
     turn = project_conversation_turn(
         linked_turn(
             answer_run(status="running", cancel_requested_at=datetime.datetime.now(datetime.UTC))
-        )
+        ),
+        reader=reader_of(),
     )
 
     assert turn.cancel_requested is True
@@ -2365,19 +2663,11 @@ def test_a_turn_never_pays_the_gate_for_contexts_it_does_not_draw() -> None:
 
     turn = project_conversation_turn(
         linked_turn(answer_run(status="succeeded", result=result)),
-        mask_reader_text=mask,
+        reader=ReaderView(mask=mask, index=ProtectedTextIndex.empty()),
     )
 
     assert turn.assistant_text == "Nothing protected here."
     assert set(masked) == {"Nothing protected here."}
-
-
-def test_a_turn_carries_the_number_of_children_its_run_spawned() -> None:
-    spawned = project_conversation_turn(linked_turn(answer_run(status="succeeded"), child_count=3))
-    plain = project_conversation_turn(linked_turn(answer_run(status="succeeded")))
-
-    assert spawned.model_dump(mode="json")["child_count"] == 3
-    assert plain.model_dump(mode="json")["child_count"] == 0
 
 
 def test_a_turn_names_the_message_it_answered_with_and_the_owners_judgement_of_it() -> None:
@@ -2385,9 +2675,13 @@ def test_a_turn_names_the_message_it_answered_with_and_the_owners_judgement_of_i
     settled = linked_turn(answer_run(status="succeeded"))
     judged = Judgement(value="down", reasons=("unsupported", "too_verbose"), note="no source")
 
-    answered = project_conversation_turn(replace(settled, answer_sequence=7, feedback=judged))
-    unjudged = project_conversation_turn(replace(settled, answer_sequence=7))
-    unanswered = project_conversation_turn(linked_turn(answer_run(status="running")))
+    answered = project_conversation_turn(
+        replace(settled, answer_sequence=7, feedback=judged), reader=reader_of()
+    )
+    unjudged = project_conversation_turn(replace(settled, answer_sequence=7), reader=reader_of())
+    unanswered = project_conversation_turn(
+        linked_turn(answer_run(status="running")), reader=reader_of()
+    )
 
     wire = [turn.model_dump(mode="json") for turn in (answered, unjudged, unanswered)]
     assert [(turn["answer_sequence"], turn["feedback"]) for turn in wire] == [
@@ -2405,7 +2699,8 @@ def test_a_failed_turn_stays_visible_with_its_public_error() -> None:
                 error_kind="answer_stream_failed",
                 error_message="Service error.",
             )
-        )
+        ),
+        reader=reader_of(),
     )
 
     assert turn.status == "failed"
@@ -2419,6 +2714,7 @@ def test_a_succeeded_turn_renders_from_the_run_result() -> None:
         linked_turn(answer_run(status="succeeded", result=stored_result())),
         downloadable_workspaces={"default"},
         visual_workspaces={"default"},
+        reader=reader_of(),
     )
 
     assert turn.assistant_text == "Revenue increased [1]."
@@ -2436,7 +2732,7 @@ def test_a_succeeded_turn_exposes_a_published_artifact_part() -> None:
     result = _with_artifact(stored_result(), answer="[Report][r]\n\n[r]: artifact:report.md")
     result["artifact_bindings"] = {"artifact:report.md": _REPORT_RESOURCE}
     turn = project_conversation_turn(
-        linked_turn(answer_run(status="succeeded", result=result)),
+        linked_turn(answer_run(status="succeeded", result=result)), reader=reader_of()
     )
 
     assert turn.presentation is not None
@@ -2452,6 +2748,7 @@ def test_the_done_event_carries_the_published_artifact() -> None:
         downloadable_workspaces=None,
         visual_workspaces=None,
         run_id=RUN_ID,
+        reader=reader_of(),
     )
 
     assert done.presentation is not None
@@ -2516,7 +2813,9 @@ async def test_a_stored_answer_image_is_addressed_on_our_own_origin() -> None:
     )
 
     rewrites = await conversation_routes._run_image_rewrites(service, None, page)
-    projected = project_conversation_turn(page.turns[0], image_rewrites=rewrites[RUN_ID])
+    projected = project_conversation_turn(
+        page.turns[0], image_rewrites=rewrites[RUN_ID], reader=reader_of()
+    )
 
     html = (projected.presentation.parts[0].html or "") if projected.presentation else ""
     assert f'src="/web/api/runs/{RUN_ID}/resources/res-view-1"' in html
@@ -2542,6 +2841,7 @@ async def test_every_projection_of_one_answer_carries_the_same_image_address() -
         visual_workspaces=None,
         run_id=RUN_ID,
         image_rewrites=image_rewrites(RUN_ID, await service.run_external_sources(None, RUN_ID)),
+        reader=reader_of(),
     )
 
     # The rendered image is ours; the answer text still quotes what it wrote.
@@ -2640,7 +2940,7 @@ def test_uploads_are_addressed_through_their_run() -> None:
         ]
     )
 
-    turn = project_conversation_turn(linked_turn(answer_run(request=request)))
+    turn = project_conversation_turn(linked_turn(answer_run(request=request)), reader=reader_of())
 
     attachment = turn.user_attachments[0]
     assert attachment.url == f"/web/api/runs/{RUN_ID}/resources/attachment-1"
@@ -2648,3 +2948,95 @@ def test_uploads_are_addressed_through_their_run() -> None:
     assert attachment.kind == "image"
     assert attachment.byte_size == 9
     assert "digest" not in attachment.model_dump()
+
+
+def _independence_service(*, parent: bool, independent: bool) -> tuple[Any, Any, Any]:
+    """A service over one existing conversation, with or without a turn, that began as it says."""
+    from dlightrag.application.web_conversations.models import ConversationHead, SubmissionSeed
+
+    now = datetime.datetime.now(datetime.UTC)
+    store = AsyncMock()
+    store.replay_answer_turn.return_value = None
+    store.submission_seed.return_value = SubmissionSeed(
+        head=ConversationHead(
+            principal_id="anonymous",
+            conversation_id=_CID,
+            agent_session_id=_CID,
+            agent_lane_id="main",
+            content_revision=1,
+            title="Conversation",
+            created_at=now,
+            updated_at=now,
+            independent=independent,
+        ),
+        parent_run_id=RUN_ID if parent else None,
+    )
+    store.live_answer_run.return_value = None
+    store.create_answer_turn.return_value = answer_turn_creation(conversation_id=_CID)
+    answers = fake_answers()
+    service = WebConversationService(
+        store=store,
+        answers=answers,
+        max_attachments=6,
+        cursor_secret=b"web-answer-runs-cursor-test",
+    )
+    return service, answers, store
+
+
+async def _submit(service: Any, *, independent: bool, conversation_id: str | None = _CID) -> None:
+    await service.start_answer(
+        None,
+        conversation_id=conversation_id,
+        submission_id=SUBMISSION_ID,
+        query="Research ACME",
+        workspaces=["default"],
+        independent=independent,
+    )
+
+
+@pytest.mark.parametrize("asked", [True, False])
+async def test_a_new_conversation_begins_as_its_first_turn_asks(asked: bool) -> None:
+    service, answers, _ = _independence_service(parent=False, independent=False)
+
+    await _submit(service, independent=asked, conversation_id=None)
+
+    assert answers.runs.prepared[0].independent is asked
+
+
+@pytest.mark.parametrize("asked", [True, False])
+async def test_a_conversation_with_no_turn_yet_still_chooses(asked: bool) -> None:
+    service, answers, _ = _independence_service(parent=False, independent=not asked)
+
+    await _submit(service, independent=asked)
+
+    assert answers.runs.prepared[0].independent is asked
+
+
+@pytest.mark.parametrize(
+    ("began", "asked"), [(True, False), (True, True), (False, True), (False, False)]
+)
+async def test_a_later_turn_is_accepted_as_the_conversation_began_whatever_it_asks(
+    began: bool, asked: bool
+) -> None:
+    service, answers, _ = _independence_service(parent=True, independent=began)
+
+    await _submit(service, independent=asked)
+
+    assert answers.runs.prepared[0].independent is began
+
+
+async def test_a_submission_that_asks_for_independence_is_not_a_replay_of_one_that_does_not() -> (
+    None
+):
+    from dlightrag.application.web_conversations import service as module
+
+    fingerprint = module._web_answer_request_fingerprint  # pyright: ignore[reportPrivateUsage]
+    fields: dict[str, Any] = {
+        "conversation_id": _CID,
+        "query": "q",
+        "workspaces": ["default"],
+        "attachments": (),
+    }
+
+    assert fingerprint(**fields, independent=True) != fingerprint(**fields)
+    assert fingerprint(**fields) == fingerprint(**fields, independent=False)

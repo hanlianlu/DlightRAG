@@ -1,11 +1,11 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The effects a Research Run gives the Agent Runtime: assembling its request, calling its provider,
+"""The effects a Run gives the Agent Runtime: assembling its request, calling its provider,
 executing its tools and compacting its context, and the settlement each leaves."""
 
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -20,10 +20,10 @@ from dlightrag.engine.agent.run.errors import (
     RunInputError,
     reasoning_control_rejection_message,
 )
-from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
+from dlightrag.engine.agent.run.orchestrator import RunOrchestrator, fresh_prompt_cache
+from dlightrag.engine.agent.run.phases import GENERATING, WORKING
 from dlightrag.engine.agent.run.resource_settlement import attached_resource_update
 from dlightrag.engine.agent.run.resources.registry import (
-    FetchedBytesSink,
     FetchedResourceBytes,
     ResourceEffectOwner,
 )
@@ -49,6 +49,7 @@ from dlightrag.engine.agent.session.runtime import (
     ProviderAttemptFailed,
     ProviderContextOverflow,
     RuntimeContext,
+    SessionLeaseLostError,
     ToolEffectResult,
 )
 from dlightrag.engine.agent.skill_delivery import DeliveryFindings
@@ -66,12 +67,14 @@ from dlightrag.engine.ai.messages import AssistantTurn, carries_pixels
 from dlightrag.engine.ai.providers.base import (
     is_provider_context_overflow,
     provider_cache_hit_tokens,
+    provider_cache_lifetime,
+    provider_cache_write_tokens,
     provider_input_tokens,
     provider_status_code,
     usage_counters,
 )
-from dlightrag.engine.ai.telemetry import Telemetry, bounded_telemetry_text
-from dlightrag.engine.ai.tokens import estimate_tokens
+from dlightrag.engine.ai.telemetry import Telemetry, bounded_telemetry_text, safe_log_text
+from dlightrag.engine.ai.tokens import estimate_messages_tokens, estimate_tokens
 from dlightrag.engine.dependencies import classify_transient_dependency
 from dlightrag.engine.evidence.ledger import (
     EvidenceLedger,
@@ -79,6 +82,7 @@ from dlightrag.engine.evidence.ledger import (
 )
 from dlightrag.engine.runtime.blob_chunks import blob_digest, plan_blob
 from dlightrag.engine.runtime.coordinator import (
+    LeaseLostError,
     RunCancellationObserved,
     RunSession,
 )
@@ -166,16 +170,10 @@ def _evidence_render_budget(
 #: A reusable prefix below this size is cache-breakpoint noise, not a regression.
 _CACHE_NOTICE_MIN_PROMPT_TOKENS = 8_192
 
-#: How long a provider is trusted to keep a prefix. Anthropic's default cache lives five
-#: minutes and OpenAI's five to ten idle ones, so a miss after a longer pause is the
-#: provider's retention rather than a regression; DeepSeek keeps its cache longer, and
-#: a miss there after the pause goes unjudged.
-_CACHE_RETENTION = timedelta(minutes=5)
 
-
-def _is_fast_answer(entry: AssistantMessageEntry) -> bool:
-    call = entry.call
-    return isinstance(call, Mapping) and call.get("answer_shape") == "fast"
+def _ancestry(snapshot: Any) -> list[Any]:
+    graph = getattr(snapshot, "graph", None)
+    return list(graph.ancestry() if graph is not None else snapshot.entries)
 
 
 def _reusable_prompt_tokens(
@@ -184,30 +182,80 @@ def _reusable_prompt_tokens(
     *,
     requested_at: datetime,
 ) -> int | None:
-    """Return what this request can reuse: what the previous Agent request billed.
+    """Return what this request can reuse: what the previous Agent request billed of its prefix.
 
     That request may belong to this Run or to an earlier one: the transcript only
-    appends, so its billed prompt bounds what a prefix cache can reuse now. There is no
-    measure when that request is older than a provider keeps a cache, when a compaction
-    started a new prefix on purpose, or when the Session has none; a Fast turn's request
-    is not a Research prefix and is passed over (a turn the earlier release wrote does not say
-    it was Fast, so one that ended a Session of that release is taken for an Agent turn). Nor is there one when this request
-    re-renders pixels after its transcript: they are never reusable, and nothing counts
-    them before the provider does, which is also why the estimator anchor skips them.
+    appends, so the part of its billed prompt that precedes what that Run composed for it alone
+    bounds what a prefix cache can reuse now. What follows the transcript (the notes, memory and
+    references a Run holds, its date and time) stands after a longer transcript each time and is
+    read again, so this request's own tail is taken out of the billed prompt as the best measure
+    of the previous one's: the same words within a Run, close to them across Runs. There is no
+    measure when that request began longer ago than the lifetime its own usage says its writes
+    were given (an hour where it asked for one and was granted it, otherwise the five minutes
+    every provider keeps at least), when a compaction started a new prefix on purpose, or when the
+    Session has none. Nor is there one when this request re-renders pixels after its transcript:
+    they are never reusable, and nothing counts them before the provider does, which is also why
+    the estimator anchor skips them.
     """
-    graph = getattr(snapshot, "graph", None)
-    ancestry = graph.ancestry() if graph is not None else snapshot.entries
-    for entry in reversed(list(ancestry)):
+    for entry in reversed(_ancestry(snapshot)):
         if isinstance(entry, CompactionEntry):
             return None
-        # A Fast answer states the shape of the Plan it ran under; an Agent turn states another.
-        if isinstance(entry, AssistantMessageEntry) and not _is_fast_answer(entry):
-            if requested_at - entry.timestamp > _CACHE_RETENTION or carries_pixels(
+        if isinstance(entry, AssistantMessageEntry):
+            counts = usage_counters(entry.usage)
+            lifetime = provider_cache_lifetime(counts).total_seconds()
+            if _seconds_since_began(entry, requested_at) > lifetime or carries_pixels(
                 request.messages
             ):
                 return None
-            return provider_input_tokens(usage_counters(entry.usage))
+            billed = provider_input_tokens(counts)
+            if billed is None:
+                return None
+            return max(0, billed - _tail_tokens(request))
     return None
+
+
+def _seconds_since_began(entry: AssistantMessageEntry, requested_at: datetime) -> float:
+    """How long before ``requested_at`` the request that ``entry`` answers began.
+
+    A provider writes or refreshes a cache entry as it takes a request, and the entry lives from
+    there, not from the end of the response: a response that took two minutes and a Tool that took
+    three are five minutes of a five-minute life. The start is read back from when the response was
+    recorded and how long the call took, which a call that left no record counts as nothing.
+    """
+    took_ms = entry.call.get("duration_ms") if isinstance(entry.call, Mapping) else None
+    began = entry.timestamp - timedelta(
+        milliseconds=took_ms if isinstance(took_ms, int | float) else 0
+    )
+    return max(0.0, (requested_at - began).total_seconds())
+
+
+def _seconds_since_previous_request_began(snapshot: Any, requested_at: datetime) -> float | None:
+    """Return how long before this request the lane's previous Agent request began, or None when
+    the Session has none: the interval a cache entry's lifetime is spent against.
+
+    A compaction between the two does not change it: the system and Tool prefix it leaves alone
+    outlives the transcript beneath it.
+    """
+    entry = next(
+        (
+            entry
+            for entry in reversed(_ancestry(snapshot))
+            if isinstance(entry, AssistantMessageEntry)
+        ),
+        None,
+    )
+    if entry is None:
+        return None
+    return round(_seconds_since_began(entry, requested_at), 1)
+
+
+def _tail_tokens(request: RequestSnapshot) -> int:
+    """What a request holds after its transcript, which its provider cannot read from a cache the
+    request before it wrote: the Run's own tail, counted as the estimator counts a message."""
+    stable = getattr(request, "stable_prefix", None)
+    if stable is None:
+        return 0
+    return estimate_messages_tokens(request.messages[stable:])
 
 
 def _record_prompt_cache(
@@ -215,6 +263,7 @@ def _record_prompt_cache(
     assistant: AssistantTurn,
     *,
     reusable_prompt_tokens: int | None = None,
+    interval_seconds: float | None = None,
 ) -> None:
     """Aggregate one turn's prefix-cache hit against what the provider billed.
 
@@ -230,6 +279,12 @@ def _record_prompt_cache(
     were exempt, and a zero-hit rule would not have caught them anyway, because a
     question block in front of the transcript still let the system prompt and the
     Tool definitions hit (0.8k-7.8k of 70k-244k tokens).
+
+    Each request also leaves one record of its own, the numbers beside the interval since the
+    lane's previous request began, so that the cost of a cache that lapsed between two requests
+    can be set against what a longer-lived one would cost (ADR 0015): the interval and the
+    tokens the request read and wrote are the two columns that question needs, and nothing else
+    in a Run's telemetry carries the first.
     """
     usage = assistant.usage_details if isinstance(assistant.usage_details, Mapping) else None
     counts = usage_counters(usage) or {}
@@ -237,13 +292,22 @@ def _record_prompt_cache(
     if billed is None:
         return
     hit = provider_cache_hit_tokens(counts)
-    cache = trace.setdefault(
-        "prompt_cache",
-        {"turns": 0, "prompt_tokens": 0, "cache_hit_tokens": 0, "cold_turns": 0},
-    )
+    written = provider_cache_write_tokens(counts)
+    cache = trace.setdefault("prompt_cache", fresh_prompt_cache())
     cache["turns"] = int(cache["turns"]) + 1
     cache["prompt_tokens"] = int(cache["prompt_tokens"]) + billed
     cache["cache_hit_tokens"] = int(cache["cache_hit_tokens"]) + (hit or 0)
+    cache["cache_write_tokens"] = int(cache["cache_write_tokens"]) + (written or 0)
+    logger.info(
+        "prompt cache of one model request",
+        extra={
+            "turn": cache["turns"],
+            "prompt_tokens": billed,
+            **({} if hit is None else {"cache_hit_tokens": hit}),
+            **({} if written is None else {"cache_write_tokens": written}),
+            **({} if interval_seconds is None else {"interval_seconds": interval_seconds}),
+        },
+    )
     reusable = min(billed, reusable_prompt_tokens or 0)
     if hit is not None and reusable >= _CACHE_NOTICE_MIN_PROMPT_TOKENS and hit * 2 < reusable:
         cache["cold_turns"] = int(cache["cold_turns"]) + 1
@@ -304,24 +368,46 @@ def _with_admitted_evidence(
     )
 
 
-def _spliced_tool_text(result: ToolResult, *, labels: str, rendered: str) -> str:
-    """Splice evidence around a Tool's own text, keeping any continuation last."""
+def _spliced_tool_text(
+    result: ToolResult, *, labels: Sequence[tuple[str, str]], rendered: str
+) -> str:
+    """Splice evidence into a Tool's own text, keeping any continuation last.
+
+    Each label goes directly above the passage it names. A passage the text does not hold
+    verbatim, such as the pixels of a viewed image, has its label above the whole text.
+    """
     text = result.text_content
     protected = result.protected_text
     if protected and text.endswith(protected):
-        body, tail = text[: -len(protected)].rstrip(), protected
+        body, tail = text[: -len(protected)], protected
     else:
         body, tail = text, ""
-    return "\n\n".join(part for part in (labels, body.strip(), rendered, tail) if part)
+    pieces: list[str] = []
+    unplaced: list[str] = []
+    emitted = searched = 0
+    for passage, label in labels:
+        at = body.find(passage, searched)
+        if at < 0:
+            unplaced.append(label)
+            continue
+        opens = at + len(passage) - len(passage.lstrip())
+        pieces += (body[emitted:opens], f"{label}\n")
+        emitted, searched = opens, at + len(passage)
+    pieces.append(body[emitted:])
+    spliced = "".join(pieces).strip()
+    return "\n\n".join(part for part in ("\n".join(unplaced), spliced, rendered, tail) if part)
 
 
 class FetchedResourceBuffer:
-    """Fetched bytes partitioned by explicit Session and model tool call."""
+    """Fetched bytes partitioned by explicit Session and model tool call.
+
+    :meth:`persist` is the buffer as a :data:`FetchedBytesSink`: bytes wait here until the intent that owns them
+    settles, and :meth:`drain` hands them over then."""
 
     def __init__(self) -> None:
         self._items: dict[tuple[str, str], dict[str, FetchedResourceBytes]] = {}
 
-    def append(
+    async def persist(
         self,
         fetched: FetchedResourceBytes,
         owner: ResourceEffectOwner | None,
@@ -335,18 +421,6 @@ class FetchedResourceBuffer:
         # them to the first durable settlement rather than sharing a live list.
         fetched.extend(self._items.pop(("", ""), {}).values())
         return tuple(fetched)
-
-
-def _buffered_fetched_bytes_sink(buffer: FetchedResourceBuffer) -> FetchedBytesSink:
-    """Buffer fetched bytes until their explicit owning intent settles."""
-
-    async def persist(
-        fetched: FetchedResourceBytes,
-        owner: ResourceEffectOwner | None,
-    ) -> None:
-        buffer.append(fetched, owner)
-
-    return persist
 
 
 def _memory_operation_settlement(
@@ -531,7 +605,7 @@ def _build_effect_host_update(
     )
 
 
-class ResearchRuntimeEffects:
+class RunRuntimeEffects:
     """Answer Host adapters for the product-neutral AgentSessionRuntime effects."""
 
     def __init__(
@@ -548,8 +622,10 @@ class ResearchRuntimeEffects:
         publish_provider_text: bool = False,
         session_fencing_epoch: int | None = None,
         session_notes: SessionNotesPlane | None = None,
+        child_session_id: str = "",
     ) -> None:
         self._orchestrator = orchestrator
+        self._child_session_id = child_session_id
         self._prepared = prepared
         self._session = session
         self._session_id = session_id
@@ -563,6 +639,8 @@ class ResearchRuntimeEffects:
         self._tools = {tool.name: tool for tool in prepared.tools}
         self._telemetry = telemetry
         self._session_notes = session_notes
+        #: What each attempt at compacting this Run's history raised, in order.
+        self._compaction_failures: list[str] = []
 
     async def delivery_findings(self, context: RuntimeContext) -> DeliveryFindings:
         """The pre-delivery evidence for this Run, from the attempt's current ledger."""
@@ -574,7 +652,7 @@ class ResearchRuntimeEffects:
         context: RuntimeContext,
         *,
         compaction_declined: bool = False,
-    ) -> AssembledRequest[EffectHostUpdate] | CompactionRequired:
+    ) -> AssembledRequest | CompactionRequired:
         await self._check_cancelled()
         self._check_pins()
         try:
@@ -601,7 +679,7 @@ class ResearchRuntimeEffects:
             # follow-up, a Child result or a correction: that draft is not the answer.
             await self._session.reset_output()
             self._prepared.streamed_terminal_text = None
-            await self._session.enter_phase("researching")
+            await self._session.enter_phase(WORKING)
         await emit_ephemeral(
             AgentSessionEvent(
                 kind="model_start",
@@ -620,7 +698,7 @@ class ResearchRuntimeEffects:
             if not text:
                 return
             if not emitted:
-                await self._session.enter_phase("generating")
+                await self._session.enter_phase(GENERATING)
             emitted.append(text)
             await self._session.emit_token(text)
             await emit_ephemeral(
@@ -686,12 +764,13 @@ class ResearchRuntimeEffects:
                 request,
                 requested_at=requested_at,
             ),
+            interval_seconds=_seconds_since_previous_request_began(context.snapshot, requested_at),
         )
         if assistant.tool_calls or streamed_text != assistant.text:
             if emitted:
                 await self._session.reset_output()
             if assistant.tool_calls and emitted:
-                await self._session.enter_phase("researching")
+                await self._session.enter_phase(WORKING)
             self._prepared.streamed_terminal_text = None
         elif emitted:
             self._prepared.streamed_terminal_text = streamed_text
@@ -756,8 +835,8 @@ class ResearchRuntimeEffects:
                         "source_index": item.source_index,
                         "text_chars": len(result.text_content),
                         **({"object_label": result.subject} if result.subject else {}),
-                        # The facts a Tool reports about the call it is answering (the document a
-                        # load_skill read and the window of it), and nothing else in details.
+                        # The facts a Tool reports about the call it is answering (the Skills whose
+                        # gate attested what attach_artifact attached), and nothing else in details.
                         **result.progress_facts,
                     },
                     ephemeral=True,
@@ -822,10 +901,10 @@ class ResearchRuntimeEffects:
         # freeze, the trace, the fetched-bytes buffer, and the Session notes.
         await in_source_order()
         observation_capacity = CONTEXT_POLICY.observation_capacity(self._prepared.model_profile)
-        # The passages the result may add are budgeted against the reserve rather than the
-        # ceiling: the reserve is the capacity the runtime guarantees a result plus its
-        # framing, and evidence is framing the runtime adds, so it does not spend the extra
-        # room the ceiling exists to give a long result.
+        # The passages the result may add are budgeted against the observation capacity, the
+        # room one result is guaranteed. The ceiling the whole result is cut at is that same
+        # figure (the policy holds one result to its guarantee), so the result and the evidence
+        # added to it share one budget, and what does not fit below is re-rendered as handles.
         result_ceiling = CONTEXT_POLICY.tool_result_ceiling(self._prepared.model_profile)
         evidence = self._prepared.evidence
         if item.intent_id is None:
@@ -861,6 +940,15 @@ class ResearchRuntimeEffects:
             )
             fitted = fit_tool_result(result, max_tokens=result_ceiling)
         outcome = "failed" if fitted.is_error else "succeeded"
+        # What the call states of Skills and reads is recorded once the Runtime has fitted it: a page
+        # it cut is no read, and a SKILL.md page it cut was not handed over.
+        self._orchestrator.record_settlement(
+            item.tool_name,
+            facts=fitted.facts,
+            failed=fitted.is_error,
+            truncated=fitted.observed_truncated,
+            child=bool(self._child_session_id),
+        )
         durable = ToolResultEntry(
             tool_name=item.tool_name,
             call_id=item.call_id,
@@ -868,6 +956,7 @@ class ResearchRuntimeEffects:
             parts=fitted.parts,
             details=fitted.details,
             cached=fitted.cached,
+            reader_text=fitted.reader_text,
             facts=fitted.facts,
         )
         self._prepared.trace["tool_observations"].append(
@@ -929,11 +1018,28 @@ class ResearchRuntimeEffects:
             self._prepared.trace[SESSION_NOTES_DEGRADED_KEY] = reason
 
     async def compact(self, context: RuntimeContext, attempt: int) -> Any:
-        return await self._orchestrator.compact_runtime_context(
-            self._prepared,
-            context,
-            attempt,
-        )
+        try:
+            result = await self._orchestrator.compact_runtime_context(
+                self._prepared,
+                context,
+                attempt,
+            )
+            # A later compaction of this Run starts its own list of attempts.
+            self._compaction_failures.clear()
+            return result
+        except (
+            AgentOperationCancelled,
+            SessionLeaseLostError,
+            RunCancellationObserved,
+            LeaseLostError,
+        ):
+            raise
+        except Exception as exc:
+            self._compaction_failures.append(
+                f"attempt {attempt} ({type(exc).__name__}): {safe_log_text(exc)}"
+            )
+            # The kernel keeps what the last attempt raised, so it carries every attempt's reason.
+            raise RuntimeError("; ".join(self._compaction_failures)) from exc
 
     async def _bind_subagent_intent(
         self,

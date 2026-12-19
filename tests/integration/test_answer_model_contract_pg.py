@@ -23,15 +23,16 @@ from dlightrag.engine.runtime.errors import RunSchemaError
 from dlightrag.engine.runtime.records import Succeeded
 from tests.integration import test_answer_run_coordinator_pg as coordinator_pg
 from tests.integration.test_answer_run_coordinator_pg import _wait_for_status
+from tests.support.application_parts import ApplicationParts
 from tests.support.model_connections import StaticBindings
-from tests.support.plans import fast_run_plan
-from tests.unit.test_application import _CLOSE_ORDER, _Parts
+from tests.support.plans import agent_run_plan
+from tests.unit.test_application import _CLOSE_ORDER
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 store = coordinator_pg.store
 
 
-@pytest.mark.parametrize("incompatibility", ["four_pins", "reasoning", "policy"])
+@pytest.mark.parametrize("incompatibility", ["four_pins", "reasoning", "policy", "plan"])
 async def test_incompatible_answer_does_not_block_startup_or_new_run(
     store, test_config, monkeypatch, incompatibility
 ):
@@ -57,12 +58,13 @@ async def test_incompatible_answer_does_not_block_startup_or_new_run(
         workspaces=("default",),
         pinned_models=pins,
         context_policy_revision=CONTEXT_POLICY_REVISION,
+        model_bindings_revision="sha256:test",
         evidence_schema_revision=EVIDENCE_SCHEMA_REVISION,
         idempotency_fingerprint="new-request",
         resource_identity=new_resource_identity(),
         agent_session_id=str(uuid7()),
         agent_lane_id="main",
-        fast_run_plan=fast_run_plan(),
+        agent_run_plan=agent_run_plan(),
     )
     old = replace(current, query="old", idempotency_fingerprint="old-request")
     match incompatibility:
@@ -74,8 +76,12 @@ async def test_incompatible_answer_does_not_block_startup_or_new_run(
             )
         case "policy":
             old = replace(old, context_policy_revision="obsolete")
-    creation = await store.create_run(owner_id="owner-alpha", prepared_input=old.as_request())
-    parts = _Parts()
+    stored = old.as_request()
+    if incompatibility == "plan":
+        # A Plan an earlier revision of the Plan schema wrote.
+        stored["agent_run_plan"] = {**stored["agent_run_plan"], "schema_version": 3}
+    creation = await store.create_run(owner_id="owner-alpha", prepared_input=stored)
+    parts = ApplicationParts()
     application = parts.application(test_config)
     application._components = replace(
         application._components,
@@ -129,7 +135,7 @@ async def test_active_run_storage_failure_still_aborts_startup(
         raise error
 
     monkeypatch.setattr(store, "iter_active_run_requirements", broken_requirements)
-    parts = _Parts()
+    parts = ApplicationParts()
     application = parts.application(test_config)
     application._components = replace(
         application._components, validate_active_runs=components.validate_active_runs

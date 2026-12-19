@@ -6,17 +6,14 @@ from typing import Literal
 
 from dlightrag.engine.ai.reasoning import ReasoningProfile
 
-CONTEXT_POLICY_REVISION = "agent-v6-absolute-reserves"
+CONTEXT_POLICY_REVISION = "agent-v7-reserve-capped-at-a-third"
 
 #: What a model must have for the whole 60K reserve to be affordable. Below it the
 #: reserve shrinks with the profile rather than being charged flat: a constant a small
 #: window cannot afford is not a reserve, it is a rewrite of that model's history budget.
+#: The reserve is therefore at most this fraction of the hard input limit, and the history a
+#: window keeps is the rest.
 _DYNAMIC_RESERVE_SHRINK_DIVISOR = 3
-
-#: The flat reserve a profile was charged before the reserve became a floor. It survives as
-#: the reserve's own floor, so no profile's guarantee is smaller than it was: shrinking a
-#: constant is the one thing this change must not do.
-_LEGACY_FLAT_RESERVE_TOKENS = 40_000
 
 type ModelInputOverflowKind = Literal[
     "hard_input_limit_exceeded",
@@ -94,15 +91,13 @@ class ContextPolicy:
     """Explicit model input, output, and dynamic-context reserves.
 
     Provider limits remain physical facts. Absolute reserves express the
-    product request instead of multiplying opaque percentages. Research may
-    clamp the dynamic reserve on small profiles; Fast explicitly requests the
-    full reserve and is rejected when the resolved profile cannot preserve it.
+    product request instead of multiplying opaque percentages. The dynamic
+    reserve is clamped on small profiles.
 
-    The dynamic reserve is a **floor**, not a flat charge: :meth:`dynamic_context_reserve`
-    returns the configured floor where the profile can afford it, a third of the hard input
-    limit otherwise, and never less than the flat reserve the product charged before this
-    change. Small profiles therefore keep history instead of losing it to a constant, and no
-    profile's guarantee shrinks. The reserve is still the guarantee that one Tool result fits
+    The dynamic reserve is a **cap**, not a flat charge: :meth:`dynamic_context_reserve`
+    returns the configured 60,000 where the profile can afford it and a third of the hard
+    input limit otherwise. Small profiles therefore keep two thirds of their input for history
+    instead of losing it to a constant. The reserve is the guarantee that one Tool result fits
     under the proactive compaction trigger.
 
     ``tool_result_ceiling`` is that same guarantee, named for what it limits: the most one
@@ -122,7 +117,7 @@ class ContextPolicy:
 
     requested_output_reserve_tokens: int = 16_384
     dynamic_context_reserve_tokens: int = 60_000
-    """The floor one Tool result is guaranteed and the reserve Fast admits against.
+    """The most one Tool result is guaranteed.
 
     It is not charged flat: :meth:`dynamic_context_reserve` shrinks it on profiles too
     small to afford it.
@@ -160,46 +155,25 @@ class ContextPolicy:
     def dynamic_context_reserve(self, profile: ModelProfile) -> int:
         """Return the reserve this profile can actually afford.
 
-        The configured floor is charged whole while the profile has room for it, a third of the
-        hard input limit otherwise, and never less than the flat reserve a profile used to be
-        charged. The last clamp is a monotonicity guarantee rather than a tuning choice: the
-        profile whose guarantee would otherwise shrink under this change — a 128K window, whose
-        third is 37,205 against the 40,000 it paid before — keeps the larger of the two, so no
-        profile's per-result capacity is a cut. The clamp is applied again where the ceiling is
-        derived, which is what makes it an invariant rather than a convention.
+        The configured 60,000 where a third of the hard input limit is at least that, and a
+        third of the hard input limit otherwise: a window never gives more than a third of its
+        input to the room one Tool result is guaranteed, and keeps the rest as history.
         """
         hard_limit = self.hard_input_limit(profile)
-        floor = min(self.minimum_input_tokens, hard_limit)
-        previously_charged = min(_LEGACY_FLAT_RESERVE_TOKENS, max(0, hard_limit - floor))
-        return max(
-            0,
-            min(
-                self.dynamic_context_reserve_tokens,
-                max(hard_limit // _DYNAMIC_RESERVE_SHRINK_DIVISOR, previously_charged),
-            ),
+        return min(
+            self.dynamic_context_reserve_tokens,
+            hard_limit // _DYNAMIC_RESERVE_SHRINK_DIVISOR,
         )
 
-    def compaction_trigger(
-        self,
-        profile: ModelProfile,
-        *,
-        require_full_dynamic_reserve: bool = False,
-    ) -> int:
-        """Return the proactive input ceiling before dynamic context is added.
-
-        Fast passes ``require_full_dynamic_reserve=True``: a negative or tiny
-        ceiling is intentional and makes its fixed envelope fail admission
-        instead of silently shrinking the product reserve.
-        """
+    def compaction_trigger(self, profile: ModelProfile) -> int:
+        """Return the proactive input ceiling before dynamic context is added."""
         hard_limit = self.hard_input_limit(profile)
-        if require_full_dynamic_reserve:
-            return hard_limit - self.dynamic_context_reserve_tokens
         floor = min(self.minimum_input_tokens, hard_limit)
         reserve = min(self.dynamic_context_reserve(profile), max(0, hard_limit - floor))
         return hard_limit - reserve
 
     def observation_capacity(self, profile: ModelProfile) -> int:
-        """Return how many tokens one Tool result is guaranteed in a Research request.
+        """Return how many tokens one Tool result is guaranteed in a request.
 
         It is the room the compaction trigger leaves below the hard input limit. The
         runtime cuts a result at :meth:`tool_result_ceiling`, which is never smaller, and
@@ -209,7 +183,7 @@ class ContextPolicy:
         return max(0, self.hard_input_limit(profile) - self.compaction_trigger(profile))
 
     def tool_result_ceiling(self, profile: ModelProfile) -> int:
-        """Return the most one Tool result may add to a Research request.
+        """Return the most one Tool result may add to a request.
 
         It is the guarantee :meth:`observation_capacity` states — the room the proactive
         compaction trigger leaves below the hard input limit — and not a share of the window
@@ -234,20 +208,12 @@ class ContextPolicy:
         """
         return max(1, self.observation_capacity(profile) - _PAGE_LABEL_TOKENS)
 
-    def history_allowance_cap(
-        self,
-        profile: ModelProfile,
-        *,
-        require_full_dynamic_reserve: bool = False,
-    ) -> int:
+    def history_allowance_cap(self, profile: ModelProfile) -> int:
         """Let each reachable call allocate history from its actual residual."""
-        return self.compaction_trigger(
-            profile,
-            require_full_dynamic_reserve=require_full_dynamic_reserve,
-        )
+        return self.compaction_trigger(profile)
 
     def retained_tail_target(self, profile: ModelProfile) -> int:
-        """Return the absolute recent Research exchange target retained verbatim."""
+        """Return the absolute recent exchange target retained verbatim."""
         return min(self.retained_tail_tokens, self.hard_input_limit(profile))
 
     def classify_input(

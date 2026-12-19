@@ -28,6 +28,7 @@ from dlightrag.application.notices.settings import NoticesSettings
 from dlightrag.engine.credential_cipher import CredentialCipher
 from tests.support.application_double import application_double
 from tests.support.config_helpers import mutate_config
+from tests.support.standing import age_of
 from tests.unit.test_web_push import (
     _FakeKeyStore,
     _FakeSubStore,
@@ -94,6 +95,7 @@ def _build_app(
         transport=_RecordingTransport(PushSendResult(kind="sent")),
         key_generator=PyWebPushKeyGenerator(),
         allowed_hosts=DEFAULT_PUSH_ENDPOINT_HOSTS,
+        standing_age=age_of(30),
     )
     app_double = application_double(test_config, push=push_service)
     app = create_app()

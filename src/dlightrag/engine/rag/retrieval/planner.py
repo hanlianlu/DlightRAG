@@ -146,7 +146,6 @@ def _planner_user_payload(
     metadata_schema: str | None = None,
     history: PlannerHistory | None = None,
     current_images: list[str] | None = None,
-    preserve_query: bool = False,
 ) -> str:
     # The metadata schema is fixed for the workspace and the request is not, so the
     # stable part leads: a later planner call in the same corpus then shares that
@@ -155,8 +154,8 @@ def _planner_user_payload(
     if metadata_schema:
         payload["metadata_schema"] = metadata_schema
     payload["query"] = query
-    if preserve_query:
-        payload["preserve_query"] = True
+    # The query is searched as stated, so the planner is told to copy it.
+    payload["preserve_query"] = True
     history_text = _convert_history_to_text(history)
     if history_text:
         payload["conversation_history"] = history_text
@@ -232,14 +231,12 @@ class RetrievalPlanner:
         *,
         schema: dict[str, Any] | None = None,
         current_image_descriptions: list[str] | None = None,
-        preserve_query: bool | None = None,
     ) -> Callable[..., int]:
         """Return the exact planner serializer used by the shared projector."""
         system_prompt, render_input = self._input_renderer(
             query,
             schema=schema,
             current_image_descriptions=current_image_descriptions,
-            preserve_query=preserve_query,
         )
 
         def measure(messages: PlannerHistory, projected_summary: str = "") -> int:
@@ -256,7 +253,6 @@ class RetrievalPlanner:
         *,
         schema: dict[str, Any] | None,
         current_image_descriptions: list[str] | None,
-        preserve_query: bool | None,
     ) -> tuple[str, Callable[[PlannerHistory], str]]:
         system_prompt = RETRIEVAL_PLANNER_SYSTEM_PROMPT
         if current_image_descriptions:
@@ -269,7 +265,6 @@ class RetrievalPlanner:
                 metadata_schema=schema_text,
                 history=messages,
                 current_images=current_image_descriptions,
-                preserve_query=not bool(messages) if preserve_query is None else preserve_query,
             )
 
         if metadata_schema:
@@ -285,7 +280,6 @@ class RetrievalPlanner:
         conversation_history: PlannerHistory | None = None,
         schema: dict[str, Any] | None = None,
         current_image_descriptions: list[str] | None = None,
-        preserve_query: bool | None = None,
     ) -> RetrievalPlan:
         """Produce one bounded retrieval plan from one model call."""
         if self._llm_func is None:
@@ -296,7 +290,6 @@ class RetrievalPlanner:
             query,
             schema=schema,
             current_image_descriptions=current_image_descriptions,
-            preserve_query=preserve_query,
         )
 
         def fit_to_envelope() -> tuple[str, int, bool]:
@@ -327,8 +320,7 @@ class RetrievalPlanner:
         )
         if plan is None:
             return RetrievalPlan.fallback(query, "fallback_invalid_response")
-        if preserve_query is True or (preserve_query is None and not history):
-            plan.standalone_query = query
+        plan.standalone_query = query
 
         logger.info(
             "[Planner] result: standalone=%r, bm25_query=%r, filter_source=%s, "

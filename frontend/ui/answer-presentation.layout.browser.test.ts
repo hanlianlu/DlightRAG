@@ -145,7 +145,7 @@ it('keeps every reference title on one gutter, however wide the ids grow', async
 
 it('isolates typed thumbnails and cards from prose image and link styles', async () => {
   const image = {
-    id: 'shot', chunkId: '', sourceRef: '', label: 'Shot', answerImageSent: true, thumbnailUrl: '',
+    id: 'shot', chunkId: '', sourceRef: '', label: 'Shot', thumbnailUrl: '',
     url: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
   };
   const card: LinkCard = {
@@ -279,7 +279,7 @@ for (const [viewportWidth, columnWidth] of [[800, 390], [1600, 880]] as const) {
 
     // The record is one Run-level line under the files, and its evidence is folded: the row reads
     // at the column's width, with the disclosure on screen rather than pushed out of it.
-    expect(element.querySelectorAll('.answer-artifact-record')).to.have.length(1);
+    expect(element.querySelectorAll('.answer-artifact-record').length).to.equal(1);
     const record = element.querySelector<HTMLElement>('.answer-artifact-record')!;
     expect(record.getBoundingClientRect().right).to.be.at.most(columnBox.right + 0.5);
     const toggle = record.querySelector<HTMLButtonElement>('.answer-artifact-record-toggle')!;
@@ -300,7 +300,7 @@ for (const [viewportWidth, columnWidth] of [[800, 390], [1600, 880]] as const) {
     const reason = evidence.querySelector<HTMLElement>('.answer-artifact-record-reason')!;
     const lines = [...evidence.querySelectorAll<HTMLElement>('.artifact-attestation-unread')];
     expect(reason.textContent, 'the reason folds with the lines').to.contain('reported failures');
-    expect(lines).to.have.length(2);
+    expect(lines.length).to.equal(2);
 
     toggle.click();
     await element.updateComplete;

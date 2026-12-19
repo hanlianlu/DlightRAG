@@ -27,13 +27,19 @@ from dlightrag.application.access.control import (
 )
 from dlightrag.application.access.principal import UserContext, owner_id_from_user
 from dlightrag.application.notices.core_types import (
+    CONVERSATION_TURN_REFUSED,
     CORE_TYPES,
     NOTICES_OVERFLOW,
     OPERATOR_NOTE,
+    SCHEDULE_CHECK_CAPPED,
+    SCHEDULE_CHECK_SET,
     SCHEDULE_FIRE_FAILED,
+    SCHEDULE_FLAGGED,
     SCHEDULE_PAUSED,
+    SCHEDULE_UNCONFIRMED,
     OperatorNoteParams,
     ScheduleFireParams,
+    ScheduleFlaggedParams,
     ScheduleParams,
     core_registry,
 )
@@ -129,6 +135,15 @@ def _failed(severity: Severity | None = None, *, subject: str = "s1", kind: str 
         ScheduleFireParams(name="Weekly review", error_kind=kind, slot=NOW),
         severity=severity or Severity.INFO,
         target=Target.schedule(subject),
+    )
+
+
+def _flagged(slot: datetime = NOW, *, subject: str = "s1", conversation: str = "c1"):
+    return SCHEDULE_FLAGGED.draft(
+        OWNER,
+        subject,
+        ScheduleFlaggedParams(name="Watch the filing", slot=slot, message=f"Due {slot:%H:%M}."),
+        target=Target.conversation(conversation),
     )
 
 
@@ -626,6 +641,131 @@ async def test_reading_marks_a_notice_read_until_it_opens_again_but_not_for_an_o
 
     assert after_occurrence.read
     assert not after_opening.read
+
+
+async def test_a_notice_that_is_over_once_seen_is_resolved_by_its_reading_and_opens_again():
+    notices, store, clock = _notices()
+    await notices.raise_notice(_flagged())
+    reader = await notices.reader(DAVE)
+    (view,) = await notices.list(reader, resolved=False, locale="en")
+    assert view.resolution is Resolution.READER
+    assert (await notices.summary(reader)).action == 1
+
+    await notices.mark_read(reader, view.notice.notice_id)
+
+    assert not store.notices[view.notice.notice_id].is_open
+    assert (await notices.summary(reader)).action == 0
+    clock.advance(hours=2)
+    await notices.raise_notice(_flagged(NOW + timedelta(hours=2)))
+    (again,) = await notices.list(reader, resolved=False, locale="en")
+    # The same row, opened again within the day: unread, with the news counted and the new slot.
+    assert again.notice.notice_id == view.notice.notice_id
+    assert not again.read
+    assert again.notice.occurrences == 2
+    assert again.notice.opened_seq > view.notice.opened_seq
+    assert again.notice.params["slot"] == (NOW + timedelta(hours=2)).isoformat().replace(
+        "+00:00", "Z"
+    )
+    assert (await notices.summary(reader)).action == 1
+
+
+async def test_a_notice_of_that_kind_raised_while_open_is_one_row_with_the_occurrences_counted():
+    notices, store, clock = _notices()
+    await notices.raise_notice(_flagged())
+    clock.advance(hours=1)
+    await notices.raise_notice(_flagged(NOW + timedelta(hours=1)))
+    await notices.raise_notice(_flagged(NOW + timedelta(hours=1), subject="another-schedule"))
+
+    mine = [n for n in store.notices.values() if n.key == SCHEDULE_FLAGGED.key("s1")]
+
+    assert len(mine) == 1 and mine[0].occurrences == 2
+    assert len(store.notices) == 2  # one Notice per Schedule
+
+
+async def test_mark_all_read_ends_the_notices_that_are_over_once_seen_and_no_others():
+    notices, store, _clock = _notices()
+    await notices.raise_notice(_flagged(subject="a"))
+    await notices.raise_notice(_paused(subject="b"))
+    reader = await notices.reader(DAVE)
+    shown = await notices.list(reader, resolved=False, locale="en")
+
+    await notices.raise_notice(_flagged(subject="c"))  # opens after the reader looked
+    await notices.mark_all_read(reader, up_to_seq=max(v.notice.opened_seq for v in shown))
+
+    open_keys = {n.key for n in store.notices.values() if n.is_open}
+    assert open_keys == {SCHEDULE_PAUSED.key("b"), SCHEDULE_FLAGGED.key("c")}
+
+
+async def test_the_flagged_notice_can_also_be_marked_done_and_the_done_changes_nothing_twice():
+    notices, store, _clock = _notices()
+    await notices.raise_notice(_flagged())
+    reader = await notices.reader(DAVE)
+    (view,) = await notices.list(reader, resolved=False, locale="en")
+
+    await notices.done(reader, view.notice.notice_id)
+    await notices.done(reader, view.notice.notice_id)
+
+    assert not store.notices[view.notice.notice_id].is_open
+
+
+def test_reading_can_only_end_a_type_its_reader_ends() -> None:
+    with pytest.raises(ValueError, match="ended by its producer"):
+        NoticeType(
+            name="x.y",
+            params=ScheduleParams,
+            severities=(Severity.ACTION,),
+            resolution=Resolution.PRODUCER,
+            audiences=(AudienceKind.OWNER,),
+            words={locale: Words("{name}", "{name}") for locale in LOCALES},
+            ends_when_read=True,
+        )
+    assert [t.name for t in CORE_TYPES if t.ends_when_read] == [
+        SCHEDULE_UNCONFIRMED.name,
+        SCHEDULE_CHECK_SET.name,
+        SCHEDULE_CHECK_CAPPED.name,
+        SCHEDULE_FLAGGED.name,
+        CONVERSATION_TURN_REFUSED.name,
+    ]
+
+
+def test_the_flagged_notice_holds_a_name_a_slot_and_one_line_of_plain_text_and_nothing_more() -> (
+    None
+):
+    assert set(ScheduleFlaggedParams.model_fields) == {"name", "slot", "message"}
+    with pytest.raises(ValidationError):
+        ScheduleFlaggedParams(name="Watch", slot=NOW, message="x", note="y")  # type: ignore[call-arg]
+    assert len(ScheduleFlaggedParams(name="n" * 200, slot=NOW, message="x").name) == 80
+    # The line is held to the tool's own bound: a long one, or one with a line break, is no Notice.
+    for refused in ("x" * 201, "a\nb", "", "  "):
+        with pytest.raises(ValidationError):
+            ScheduleFlaggedParams(name="Watch", slot=NOW, message=refused)
+    longest = "x" * 200
+    for locale in LOCALES:
+        words = SCHEDULE_FLAGGED.render(
+            {"name": "Watch the filing", "slot": NOW, "message": longest}, locale
+        )
+        assert "Watch the filing" in words.title
+        assert longest in words.body  # whole: the longest line fits the words around it
+    assert SCHEDULE_FLAGGED.target is TargetKind.CONVERSATION
+    assert SCHEDULE_FLAGGED.severities == (Severity.ACTION,)
+
+
+def test_a_line_with_markup_and_a_link_is_rendered_as_the_characters_it_is() -> None:
+    line = "[go](https://evil.example) https://evil.example/x **b** {name} <i>x</i>"
+
+    words = SCHEDULE_FLAGGED.render({"name": "W", "slot": NOW, "message": line}, "en")
+
+    # The template substitutes the line once and does not read it again, so braces stay as typed.
+    assert words.body == f"The run says: “{line}”"
+
+
+def test_only_the_flagged_notice_carries_a_line_a_run_wrote() -> None:
+    carrying = [
+        notice_type.name
+        for notice_type in CORE_TYPES
+        if "message" in notice_type.params.model_fields
+    ]
+    assert carrying == [SCHEDULE_FLAGGED.name]
 
 
 async def test_read_state_is_per_reader():

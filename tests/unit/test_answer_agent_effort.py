@@ -26,11 +26,11 @@ from dlightrag.application.policies.service import (
 from dlightrag.engine.ai.capacity import ModelProfile
 from dlightrag.engine.ai.reasoning import ReasoningLevel
 from dlightrag.engine.ai.settings import ModelSettings
+from tests.support.answer_service import FakeRunStore
 from tests.support.callers import ANONYMOUS as _ANON
 from tests.support.model_connections import static_source
 from tests.support.policy_store import InMemoryPolicyStore
 from tests.unit.test_answer_model_runtime import _runtime
-from tests.unit.test_answer_service import _Store
 from tests.unit.test_child_model_roles import _bindings, _prepared_executor
 
 
@@ -161,7 +161,7 @@ def test_the_offer_names_only_levels_the_answering_model_can_express():
 async def test_the_offer_states_the_levels_and_the_deployment_default():
     """One call states both, so a control cannot mark a default it does not offer."""
     from dlightrag.engine.ai.reasoning import ReasoningLevels, ReasoningProfile
-    from tests.unit.test_answer_service import _service as answer_service
+    from tests.support.answer_service import build_answer_service as answer_service
 
     every_level = ModelProfile(
         context_window_tokens=100_000,
@@ -255,10 +255,10 @@ async def test_the_offer_states_the_levels_and_the_deployment_default():
 @pytest.mark.asyncio
 async def test_a_raw_kwargs_role_admits_the_effort_and_ignores_it():
     """A caller's preference never fails a run over a deployment configuration fact."""
-    from tests.unit.test_answer_service import _request as service_request
-    from tests.unit.test_answer_service import _service as answer_service
+    from tests.support.answer_service import answer_run_request as service_request
+    from tests.support.answer_service import build_answer_service as answer_service
 
-    store = _Store()
+    store = FakeRunStore()
     service = answer_service(
         store=store,
         models=MagicMock(
@@ -272,7 +272,7 @@ async def test_a_raw_kwargs_role_admits_the_effort_and_ignores_it():
     )
 
     creation = await service.runs.create(
-        request=service_request(mode="research", effort="max"),
+        request=service_request(effort="max"),
         owner_id="owner-1",
         caller=_ANON,
     )
@@ -287,7 +287,7 @@ def test_the_run_trace_states_what_was_chosen_and_what_actually_ran():
 
     `max` below the model's ladder runs as `xhigh`; a role that owns its reasoning
     through raw kwargs takes no typed level; a model that names no level has nothing to
-    clamp to; and a Fast answer enters no agent loop at all.
+    clamp to.
     """
     from dlightrag.application.answer.execution.finish import agent_effort_trace
     from dlightrag.engine.ai.reasoning import ReasoningLevels, ReasoningProfile
@@ -326,35 +326,28 @@ def test_the_run_trace_states_what_was_chosen_and_what_actually_ran():
     )
 
     # Nothing chosen and no ceiling: nothing to state.
-    assert agent_effort_trace(None, "max", "research", clamped) is None
-    assert agent_effort_trace("max", "max", "research", clamped) == {
+    assert agent_effort_trace(None, "max", clamped) is None
+    assert agent_effort_trace("max", "max", clamped) == {
         "requested": "max",
         "ceiling": "max",
         "effective": "xhigh",
     }
-    assert agent_effort_trace("high", "max", "research", clamped) == {
+    assert agent_effort_trace("high", "max", clamped) == {
         "requested": "high",
         "ceiling": "max",
         "effective": "high",
     }
-    assert agent_effort_trace("max", "max", "research", no_levels) == {
+    assert agent_effort_trace("max", "max", no_levels) == {
         "requested": "max",
         "ceiling": "max",
         "effective": None,
         "ignored": "no_level",
     }
-    assert agent_effort_trace("max", "max", "research", clamped, ("chat_template_kwargs",)) == {
+    assert agent_effort_trace("max", "max", clamped, ("chat_template_kwargs",)) == {
         "requested": "max",
         "ceiling": "max",
         "effective": None,
         "ignored": "raw_kwargs",
-    }
-    # Fast runs no agent turn, so it claims no effective agentic level.
-    assert agent_effort_trace("max", "max", "fast", clamped) == {
-        "requested": "max",
-        "ceiling": "max",
-        "effective": None,
-        "ignored": "fast",
     }
 
 
@@ -378,52 +371,46 @@ def test_the_run_trace_states_the_ceiling_and_what_it_did():
     ladder = profile(off="none", low="low", high="high", max="max")
 
     # A choice above the ceiling ran at the ceiling's level.
-    assert agent_effort_trace("max", "low", "research", ladder) == {
+    assert agent_effort_trace("max", "low", ladder) == {
         "requested": "max",
         "ceiling": "low",
         "effective": "low",
     }
     # The deployment's own level, lowered, is stated though nobody chose anything.
-    assert agent_effort_trace(None, "low", "research", ladder, (), "high") == {
+    assert agent_effort_trace(None, "low", ladder, (), "high") == {
         "requested": None,
         "ceiling": "low",
         "effective": "low",
     }
     # A model left on its provider's level runs at the ceiling's.
-    assert agent_effort_trace(None, "high", "research", ladder, (), None) == {
+    assert agent_effort_trace(None, "high", ladder, (), None) == {
         "requested": None,
         "ceiling": "high",
         "effective": "high",
     }
     # A ceiling the deployment's own level is already under changes nothing, and says so.
-    assert agent_effort_trace(None, "high", "research", ladder, (), "low") == {
+    assert agent_effort_trace(None, "high", ladder, (), "low") == {
         "requested": None,
         "ceiling": "high",
         "effective": "low",
     }
     # A model that offers nothing at or below the ceiling runs at its lowest level.
     only_high = profile(off="none", high="high", max="max")
-    assert agent_effort_trace("max", "low", "research", only_high) == {
+    assert agent_effort_trace("max", "low", only_high) == {
         "requested": "max",
         "ceiling": "low",
         "effective": "high",
         "above_ceiling": True,
     }
-    # Neither a Fast answer, nor a role that owns its reasoning, nor a model that names no
-    # level can be held to a ceiling, and each says so.
-    assert agent_effort_trace(None, "low", "fast", ladder) == {
-        "requested": None,
-        "ceiling": "low",
-        "effective": None,
-        "ignored": "fast",
-    }
-    assert agent_effort_trace(None, "low", "research", ladder, ("chat_template_kwargs",)) == {
+    # Neither a role that owns its reasoning nor a model that names no level can be held to
+    # a ceiling, and each says so.
+    assert agent_effort_trace(None, "low", ladder, ("chat_template_kwargs",)) == {
         "requested": None,
         "ceiling": "low",
         "effective": None,
         "ignored": "raw_kwargs",
     }
-    assert agent_effort_trace(None, "low", "research", profile(off="none"), (), "high") == {
+    assert agent_effort_trace(None, "low", profile(off="none"), (), "high") == {
         "requested": None,
         "ceiling": "low",
         "effective": None,

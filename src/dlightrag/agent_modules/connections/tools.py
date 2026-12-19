@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Research tools for the documents a user's connected MCP servers expose as Resources.
+"""Agent tools for the documents a user's connected MCP servers expose as Resources.
 
 A Connection publishes tools and, separately, Resources: documents addressed by URI.
 These three tools read those documents without routing every read through one server

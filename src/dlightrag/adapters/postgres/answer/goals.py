@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A Session's current Goal in PostgreSQL (ADR 0060, ADR 0077).
+"""A Session's current Goal in PostgreSQL (ADR 0077).
 
 One row per Agent Session, cascading with the Session like its notes. The row is the whole
 durable goal: objective, phase, round cap and rounds started. Every mutation is a compare-and-set
@@ -93,6 +93,12 @@ _READ_GOAL = """
 SELECT goal_id, revision, objective, phase, max_rounds, rounds_started, blocked_reason
 FROM dlightrag_answer_goals
 WHERE owner_id = $1 AND session_id = $2::uuid
+"""
+
+_READ_GOAL_WRITTEN_BY = """
+SELECT goal_id, revision, objective, phase, max_rounds, rounds_started, blocked_reason
+FROM dlightrag_answer_goals
+WHERE owner_id = $1 AND session_id = $2::uuid AND written_by_run_id = $3
 """
 
 #: Every goal the database still records as active, with the newest answer Run that carried its
@@ -206,6 +212,15 @@ class PGAnswerGoalStore(PostgresOperationRunner):
     async def load(self, *, owner_id: str, session_id: str) -> Goal | None:
         async def operation(conn: Any) -> Goal | None:
             row = await conn.fetchrow(_READ_GOAL, owner_id, session_id)
+            return None if row is None else _goal_from_row(row)
+
+        return await self._run(operation)
+
+    async def load_written_by(self, *, owner_id: str, session_id: str, run_id: str) -> Goal | None:
+        """The stored goal, when ``run_id`` is the Run that wrote its current revision."""
+
+        async def operation(conn: Any) -> Goal | None:
+            row = await conn.fetchrow(_READ_GOAL_WRITTEN_BY, owner_id, session_id, run_id)
             return None if row is None else _goal_from_row(row)
 
         return await self._run(operation)

@@ -5,14 +5,14 @@
  * "When" is one choice of frequency and the few controls it needs, which compile to cron here. A line under it
  * reads the choice back in words, and asks the server what it would be and whether it would be refused (the
  * server holds the cadence to the rules saving it would, so a refusal shows before the reader saves). Editing
- * sends only what changed. What a Schedule is made as stays: where its fires go and whether it starts a goal
- * are chosen when it is made.
+ * sends only what changed. What a Schedule is made as stays: where its fires go, whether it starts a goal and
+ * whether its runs are independent of the owner's other conversations are chosen when it is made.
  */
 
 import {msg, str} from '@lit/localize';
 import {html, nothing, type TemplateResult} from 'lit';
 import {live} from 'lit/directives/live.js';
-import type {Schedule, ScheduleChanges, ScheduleMode, ScheduleTarget} from '../api/schedules.ts';
+import type {Schedule, ScheduleChanges, ScheduleTarget} from '../api/schedules.ts';
 import {previewCadence} from '../api/schedules.ts';
 import {ApiError} from '../api/wire.ts';
 import {icon} from '../design-system/index.ts';
@@ -87,12 +87,13 @@ interface Draft {
   zone: string;
   zoneShown: boolean;
   advanced: boolean;
-  mode: ScheduleMode;
   workspaces: string[];
   target: ScheduleTarget;
   /** Whether the Schedule starts a goal, which is fixed when it is made. */
   goal: boolean;
   goalRounds: string;
+  /** Whether every run it starts is independent of the owner's other conversations, fixed when it is made. */
+  independent: boolean;
   ceiling: string;
   saving: boolean;
   /** Why the last save did not happen, in words; null while nothing has failed. */
@@ -178,11 +179,11 @@ export class DlScheduleForm extends LightElement {
       zone: browserZone(),
       zoneShown: false,
       advanced: false,
-      mode: 'research',
       workspaces: workspaces.active.length > 0 ? [...workspaces.active] : workspaces.records.slice(0, 1).map((record) => record.workspace),
       target: 'new_conversation',
       goal: false,
       goalRounds: DEFAULT_GOAL_ROUNDS,
+      independent: false,
       ceiling: millionsText(schedules.defaultCeiling),
       saving: false,
       problem: null,
@@ -198,11 +199,11 @@ export class DlScheduleForm extends LightElement {
       zone: schedule.zone,
       zoneShown: false,
       advanced: false,
-      mode: schedule.mode,
       workspaces: [...schedule.workspaces],
       target: schedule.target,
       goal: schedule.goalMaxRounds !== null,
       goalRounds: String(schedule.goalMaxRounds ?? DEFAULT_GOAL_ROUNDS),
+      independent: schedule.independent,
       ceiling: millionsText(schedule.maxTokensPerDay),
       saving: false,
       problem: null,
@@ -257,7 +258,11 @@ export class DlScheduleForm extends LightElement {
   async #ask(cadence: Cadence): Promise<void> {
     const signal = this.#previews.start();
     try {
-      const [slot] = await previewCadence('cron' in cadence ? cadence : {zone: cadence.zone, at: cadence.at.toISOString()}, signal);
+      const [slot] = await previewCadence(
+        'cron' in cadence ? cadence : {zone: cadence.zone, at: cadence.at.toISOString()},
+        this.schedule !== null && this.schedule.check !== null,
+        signal,
+      );
       if (this.#previews.isCurrent(signal)) this.preview = slot ? {kind: 'next', slot, zone: cadence.zone} : {kind: 'idle'};
     } catch (error) {
       if (!this.#previews.isCurrent(signal)) return;
@@ -278,7 +283,6 @@ export class DlScheduleForm extends LightElement {
     const changes: {-readonly [Key in keyof ScheduleChanges]: ScheduleChanges[Key]} = {};
     if (draft.name.trim() !== schedule.name) changes.name = draft.name.trim();
     if (draft.prompt.trim() !== schedule.prompt) changes.prompt = draft.prompt.trim();
-    if (draft.mode !== schedule.mode) changes.mode = draft.mode;
     if (!same(draft.workspaces, schedule.workspaces)) changes.workspaces = draft.workspaces;
     if (ceiling !== schedule.maxTokensPerDay) changes.maxTokensPerDay = ceiling;
     if (cadence.zone !== schedule.zone) changes.zone = cadence.zone;
@@ -349,11 +353,11 @@ export class DlScheduleForm extends LightElement {
       ? await store.create({
         name: draft.name.trim(),
         prompt: draft.prompt.trim(),
-        mode: draft.mode,
         workspaces: draft.workspaces,
         target: draft.target,
         maxTokensPerDay: ceiling,
         goalMaxRounds: draft.goal ? rounds : undefined,
+        ...(draft.independent ? {independent: true} : {}),
         zone: cadence.zone,
         ...('cron' in cadence ? {cron: cadence.cron} : {at: cadence.at.toISOString()}),
       })
@@ -449,7 +453,7 @@ export class DlScheduleForm extends LightElement {
         : describeOnce(cadence.at, cadence.zone, locale);
     const preview = this.preview;
     return html`
-      <p class=${styles.summary} data-summary aria-live="polite">
+      <p class="dl-note ${styles.summary}" data-summary aria-live="polite">
         <span>${words}</span>
         <span aria-hidden="true">·</span>
         <button type="button" class="dl-text-action" data-zone-toggle
@@ -508,18 +512,16 @@ export class DlScheduleForm extends LightElement {
     options: ReadonlyArray<readonly [Value, string]>,
     current: Value,
     chosen: (value: Value) => void,
-    {disabled = false, hint}: {disabled?: boolean; hint?: string} = {},
   ): TemplateResult {
     return html`
-      <fieldset class="dl-field" data-field=${name} aria-describedby=${hint ? `schedule-${name}-hint` : nothing}>
+      <fieldset class="dl-field" data-field=${name}>
         <legend class="dl-field-label">${caption}</legend>
         ${options.map(([value, label]) => html`
           <label class="dl-dialog-checkbox ${styles.choice}">
-            <input type="radio" name=${`schedule-${name}`} value=${value} .checked=${live(current === value)} ?disabled=${disabled}
+            <input type="radio" name=${`schedule-${name}`} value=${value} .checked=${live(current === value)}
               @change=${() => { chosen(value); }}>
             <span>${label}</span>
           </label>`)}
-        ${hint ? html`<span id=${`schedule-${name}-hint`} class="dl-note">${hint}</span>` : nothing}
       </fieldset>`;
   }
 
@@ -532,19 +534,10 @@ export class DlScheduleForm extends LightElement {
           @click=${() => { this.#set({advanced: !this.draft?.advanced}); }}>${msg('Advanced', {id: 'scheduleForm.advanced'})}${icon('chevron-down', {size: 'xs'})}</button>
         <div id="schedule-advanced" class=${styles.advancedBody} ?hidden=${!draft.advanced}>
           ${draft.advanced ? html`
-            <div class=${styles.pair}>
-              ${this.#choice('mode', msg('Mode', {id: 'schedules.mode'}), [
-                ['research', msg('Research', {id: 'schedules.modeResearch'})],
-                ['fast', msg('Fast', {id: 'schedules.modeFast'})],
-              ], draft.mode, (mode: ScheduleMode) => { this.#set({mode}); }, {
-                disabled: draft.goal,
-                hint: draft.goal ? msg('A goal runs in Research.', {id: 'schedules.goalResearch'}) : undefined,
-              })}
-              ${creating ? this.#choice('target', msg('Each run goes to', {id: 'schedules.target'}), [
-                ['new_conversation', msg('A new conversation each time', {id: 'schedules.targetNew'})],
-                ['same_conversation', msg('One ongoing conversation', {id: 'schedules.targetSame'})],
-              ], draft.target, (target: ScheduleTarget) => { this.#set({target}); }) : nothing}
-            </div>
+            ${creating ? this.#choice('target', msg('Each run goes to', {id: 'schedules.target'}), [
+              ['new_conversation', msg('A new conversation each time', {id: 'schedules.targetNew'})],
+              ['same_conversation', msg('One ongoing conversation', {id: 'schedules.targetSame'})],
+            ], draft.target, (target: ScheduleTarget) => { this.#set({target}); }) : nothing}
             ${this.#field(msg('Daily limit', {id: 'schedules.ceiling'}), html`
               <span class=${styles.line}>
                 <input class="dl-input ${styles.number}" data-field="ceiling" type="number" min="0.1" step="0.1" inputmode="decimal"
@@ -553,12 +546,21 @@ export class DlScheduleForm extends LightElement {
                 <span class=${styles.word}>${msg('million tokens', {id: 'schedules.ceilingUnit'})}</span>
               </span>`, msg('The schedule pauses once its runs have spent this much in 24 hours.', {id: 'schedules.ceilingHint'}))}
             ${this.#workspaces(draft)}
+            <label class="dl-dialog-checkbox ${styles.choice}">
+              <input type="checkbox" data-field="independent" .checked=${live(draft.independent)}
+                ?disabled=${!creating} aria-describedby="schedule-independent-hint"
+                @change=${(event: Event) => { this.#set({independent: (event.currentTarget as HTMLInputElement).checked}); }}>
+              <span>${msg('Independent runs', {id: 'schedules.independent'})}</span>
+            </label>
+            <span id="schedule-independent-hint" class="dl-note">${creating
+              ? msg('Each run reads and contacts none of my other conversations. It cannot be changed once the schedule is saved.', {id: 'schedules.independentHint'})
+              : msg('Chosen when the schedule was made; it cannot be changed.', {id: 'schedules.independentFixed'})}</span>
             ${creating ? html`
               <label class="dl-dialog-checkbox ${styles.choice}">
                 <input type="checkbox" data-field="goal" .checked=${draft.goal}
                   @change=${(event: Event) => {
                     const goal = (event.currentTarget as HTMLInputElement).checked;
-                    this.#set(goal ? {goal, mode: 'research'} : {goal});
+                    this.#set({goal});
                   }}>
                 <span>${msg('Run as a goal', {id: 'schedules.goal'})}</span>
               </label>

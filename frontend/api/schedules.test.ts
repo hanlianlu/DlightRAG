@@ -30,7 +30,6 @@ const wireSchedule = {
   schedule_id: 'schedule/1',
   name: 'Weekly review',
   prompt: 'Summarize the week.',
-  mode: 'research',
   workspaces: ['alpha'],
   target: 'new_conversation',
   conversation_id: null,
@@ -39,13 +38,24 @@ const wireSchedule = {
   at: null,
   max_tokens_per_day: 2_000_000,
   goal_max_rounds: null,
+  independent: false,
   state: 'active',
   pause_reason: null,
   changed_by: 'owner',
+  change_reason: null,
+  check: null,
   next_fire_at: '2026-12-14T07:00:00.000000Z',
   created_at: '2026-12-07T10:00:20.000000Z',
   updated_at: '2026-12-07T10:00:20.000000Z',
 };
+
+/** One Fire as the wire sends it: every field present, null where it has nothing to say. */
+function wireFire(extra: Record<string, unknown>): Record<string, unknown> {
+  return {
+    reason: null, run_id: null, conversation_id: null, missed_count: null, last_slot: null, origin: 'clock',
+    input_preview: null, last_error: null, flag_message: null, plan: null, ...extra,
+  };
+}
 
 interface Sent {
   url: string;
@@ -74,7 +84,6 @@ test('the list keeps its times as dates, its recurrence or single time as stated
     scheduleId: 'schedule/1',
     name: 'Weekly review',
     prompt: 'Summarize the week.',
-    mode: 'research',
     workspaces: ['alpha'],
     target: 'new_conversation',
     conversationId: null,
@@ -83,9 +92,12 @@ test('the list keeps its times as dates, its recurrence or single time as stated
     at: null,
     maxTokensPerDay: 2_000_000,
     goalMaxRounds: null,
+    independent: false,
     state: 'active',
     pauseReason: null,
     changedBy: 'owner',
+    changeReason: null,
+    check: null,
     nextFireAt: new Date('2026-12-14T07:00:00Z'),
   });
   assert.equal(schedules[1].cron, null);
@@ -109,7 +121,6 @@ test('a new Schedule is one POST of snake_case JSON with the CSRF token, and ans
   const created = await createSchedule({
     name: 'Weekly review',
     prompt: 'Summarize the week.',
-    mode: 'research',
     workspaces: ['alpha'],
     target: 'same_conversation',
     zone: 'Europe/Stockholm',
@@ -127,7 +138,6 @@ test('a new Schedule is one POST of snake_case JSON with the CSRF token, and ans
   assert.deepEqual(JSON.parse(String(sent[0].init?.body)), {
     name: 'Weekly review',
     prompt: 'Summarize the week.',
-    mode: 'research',
     workspaces: ['alpha'],
     target: 'same_conversation',
     zone: 'Europe/Stockholm',
@@ -135,6 +145,30 @@ test('a new Schedule is one POST of snake_case JSON with the CSRF token, and ans
     max_tokens_per_day: 500,
     goal_max_rounds: 4,
   });
+});
+
+test('a new schedule says it is independent only when it is, and an edit has no way to say it', async () => {
+  const sent = answering({...wireSchedule, independent: true});
+
+  const created = await createSchedule({
+    name: 'Alone', prompt: 'Ask.', workspaces: ['alpha'], target: 'new_conversation',
+    maxTokensPerDay: 500, zone: 'UTC', cron: '0 8 * * 1', independent: true,
+  });
+  await createSchedule({
+    name: 'Plain', prompt: 'Ask.', workspaces: ['alpha'], target: 'new_conversation',
+    maxTokensPerDay: 500, zone: 'UTC', cron: '0 8 * * 1',
+  });
+
+  assert.equal(created.independent, true);
+  assert.equal(JSON.parse(String(sent[0].init?.body)).independent, true);
+  assert.equal('independent' in JSON.parse(String(sent[1].init?.body)), false);
+});
+
+test('a schedule the server states no independence for is refused', async () => {
+  const {independent: _independent, ...without} = wireSchedule;
+  answering(without);
+
+  await assert.rejects(pauseSchedule('s1'), /HTTP 200/);
 });
 
 test('an edit names only what changed, and an id that needs escaping is escaped', async () => {
@@ -178,8 +212,11 @@ test('running now answers the Fire, whose state says what became of it', async (
     conversation_id: null,
     missed_count: null,
     last_slot: null,
-    manual: true,
+    origin: 'manual',
+    input_preview: null,
     last_error: null,
+    flag_message: null,
+    plan: null,
   });
 
   const fire = await runScheduleNow('s1');
@@ -192,22 +229,18 @@ test('running now answers the Fire, whose state says what became of it', async (
     reason: 'its owner can no longer read any of its workspaces',
     conversationId: null,
     missedCount: null,
-    manual: true,
+    origin: 'manual',
+    inputPreview: null,
+    flagMessage: null,
+    plan: null,
   });
 });
 
 test('a page of Fires is asked for by its cursor and answers the cursor of the next', async () => {
   const sent = answering({
-    fires: [{
-      fire_id: 'f2',
-      slot: '2026-12-14T07:00:00.000000Z',
-      state: 'succeeded',
-      reason: null,
-      conversation_id: 'c1',
-      missed_count: null,
-      manual: false,
-      last_error: null,
-    }],
+    fires: [wireFire({
+      fire_id: 'f2', slot: '2026-12-14T07:00:00.000000Z', state: 'succeeded', conversation_id: 'c1',
+    })],
     next_cursor: '2026-12-14T07:00:00.000000Z',
   });
 
@@ -227,16 +260,117 @@ test('a preview answers the slots as dates, and a cadence saving would refuse is
     ],
   });
 
-  const slots = await previewCadence({zone: 'UTC', cron: '0 8 * * 2'});
+  const slots = await previewCadence({zone: 'UTC', cron: '0 8 * * 2'}, false);
 
   assert.deepEqual(slots, [new Date('2026-12-08T08:00:00Z'), new Date('2026-12-15T08:00:00Z')]);
-  assert.deepEqual(JSON.parse(String(sent[0].init?.body)), {zone: 'UTC', cron: '0 8 * * 2'});
+  assert.deepEqual(JSON.parse(String(sent[0].init?.body)), {zone: 'UTC', cron: '0 8 * * 2', check: false});
 
   globalThis.fetch = async () => Response.json(
     {detail: 'slots may be at least 60 minutes apart', error_type: 'validation'},
     {status: 422},
   );
-  await assert.rejects(previewCadence({zone: 'UTC', cron: '* * * * *'}), (error: unknown) => (
+  await assert.rejects(previewCadence({zone: 'UTC', cron: '* * * * *'}, false), (error: unknown) => (
     error instanceof ApiError && error.status === 422 && error.detail === 'slots may be at least 60 minutes apart'
   ));
+});
+
+test('a Fire reads the line its run told its owner and what it decided about the Schedule\'s clock', async () => {
+  answering({
+    fires: [wireFire({
+      fire_id: 'f1', slot: '2026-12-07T10:00:00.000000Z', state: 'succeeded', conversation_id: 'c1',
+      flag_message: 'Results are due 15 Feb.',
+      plan: {kind: 'next', at: '2027-02-15T08:00:00.000000Z', reason: 'Nothing moves before then.'},
+    }), wireFire({fire_id: 'f0', slot: '2026-12-06T10:00:00.000000Z', state: 'succeeded'})],
+    next_cursor: null,
+  });
+
+  const page = await listScheduleFires('s1', null);
+
+  assert.equal(page.items[0].flagMessage, 'Results are due 15 Feb.');
+  assert.deepEqual(page.items[0].plan, {
+    kind: 'next', at: new Date('2027-02-15T08:00:00Z'), reason: 'Nothing moves before then.',
+  });
+  // A Fire that told nothing and decided nothing says null for both.
+  assert.equal(page.items[1].flagMessage, null);
+  assert.equal(page.items[1].plan, null);
+});
+
+test('a Schedule that carries a check command reads it whole with what its checks did, as dates and counts', async () => {
+  answering({
+    schedules: [{
+      ...wireSchedule,
+      target: 'same_conversation',
+      check: {
+        command: 'python3 watch/check.py',
+        last_at: '2026-12-07T10:05:20.000000Z',
+        last_result: 'failed',
+        last_note: 'it did not end within 120 seconds',
+        checks_today: 7,
+        seconds_today: 340,
+        limit_seconds: 3600,
+        failures: 1,
+        held: true,
+      },
+    }],
+    default_max_tokens_per_day: 1,
+  });
+
+  const {schedules} = await listSchedules();
+
+  assert.deepEqual(schedules[0].check, {
+    command: 'python3 watch/check.py',
+    lastAt: new Date('2026-12-07T10:05:20Z'),
+    lastResult: 'failed',
+    lastNote: 'it did not end within 120 seconds',
+    checksToday: 7,
+    secondsToday: 340,
+    limitSeconds: 3600,
+    failures: 1,
+    held: true,
+  });
+});
+
+test('a Fire a check started or failed says so, and shows the first line of what the check printed', async () => {
+  answering({
+    fires: [wireFire({
+      fire_id: 'f1', slot: '2026-12-07T10:00:00.000000Z', state: 'started', conversation_id: 'c1',
+      origin: 'check', input_preview: 'new annual report dated 2026-12-01',
+    }), wireFire({
+      fire_id: 'f0', slot: '2026-12-07T09:55:00.000000Z', state: 'check_failed',
+      reason: 'it did not end within 120 seconds', origin: 'check',
+    })],
+    next_cursor: null,
+  });
+
+  const page = await listScheduleFires('s1', null);
+
+  assert.equal(page.items[0].origin, 'check');
+  assert.equal(page.items[0].inputPreview, 'new annual report dated 2026-12-01');
+  assert.equal(page.items[1].state, 'check_failed');
+  assert.equal(page.items[1].inputPreview, null);
+});
+
+test('a Fire an outside call started reads as external, with the first line of the text it carried', async () => {
+  answering({
+    fires: [wireFire({
+      fire_id: 'f1', slot: '2026-12-07T10:00:00.000000Z', state: 'started', conversation_id: 'c1',
+      origin: 'external', input_preview: 'Build 4471 failed on main.',
+    })],
+    next_cursor: null,
+  });
+
+  const page = await listScheduleFires('s1', null);
+
+  assert.equal(page.items[0].origin, 'external');
+  assert.equal(page.items[0].inputPreview, 'Build 4471 failed on main.');
+});
+
+test('a Fire or a Schedule that leaves out a field the server always sends is refused, not read with a default', async () => {
+  const {plan: _plan, ...withoutPlan} = wireFire({fire_id: 'f1', slot: '2026-12-07T10:00:00.000000Z', state: 'succeeded'});
+  answering({fires: [withoutPlan], next_cursor: null});
+  await assert.rejects(listScheduleFires('s1', null), ApiError);
+
+  const {check: _check, ...withoutCheck} = wireSchedule;
+  answering({schedules: [withoutCheck], default_max_tokens_per_day: 1});
+  await assert.rejects(listSchedules(), ApiError);
 });

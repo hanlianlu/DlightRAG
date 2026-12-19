@@ -47,11 +47,7 @@ def _locate(path: Path, settings: OpenSandboxSettings) -> _Source:
             return _Source(
                 root=volume.root, relative=path.relative_to(volume.root), volume=volume.name
             )
-    for host in settings.hosts:
-        if path.is_relative_to(host.root):
-            relative = path.relative_to(host.root)
-            return _Source(root=host.root, relative=relative, host_path=host.host_root / relative)
-    raise MountRefused(f"{path} is in no configured volume or host mount")
+    raise MountRefused(f"{path} is in no configured volume")
 
 
 def require_mountable(path: Path, settings: OpenSandboxSettings) -> None:
@@ -107,7 +103,6 @@ def build_volumes(spec: SandboxSpec, settings: OpenSandboxSettings) -> list[Volu
     volumes.extend(
         _volume(f"layer-{index}", layer.resolved(), read_only=True, settings=settings)
         for index, layer in enumerate(spec.layers)
-        if layer.resolved() not in settings.unmounted
     )
     return volumes
 

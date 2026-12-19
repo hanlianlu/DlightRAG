@@ -3,7 +3,7 @@
 
 from dlightrag.adapters.opensandbox.mounts import require_mountable
 from dlightrag.adapters.opensandbox.provider import OpenSandboxProvider
-from dlightrag.adapters.opensandbox.settings import HostSource, OpenSandboxSettings, VolumeSource
+from dlightrag.adapters.opensandbox.settings import OpenSandboxSettings, VolumeSource
 from dlightrag.adapters.opensandbox.sweeper import (
     RunHoldsSandbox,
     SandboxSweeper,
@@ -11,7 +11,6 @@ from dlightrag.adapters.opensandbox.sweeper import (
 )
 
 __all__ = [
-    "HostSource",
     "OpenSandboxProvider",
     "OpenSandboxSettings",
     "RunHoldsSandbox",

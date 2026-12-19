@@ -20,10 +20,8 @@ Usage:
     python3 scripts/run_skill_routing_eval.py --base-url http://127.0.0.1:8110 --out /tmp/skill-eval
 
 The endpoint is the REST surface (`make eval-serve` runs an app for it with no sign-in, on a database
-of its own). Two things are deliberate: the run mode is explicit (`research`, because Skills exist only
-there -- a run started without it never sees the catalog, which is a measurement of the harness rather
-than of routing), and `requested_skill` is never set, because a run told which Skill to load measures
-nothing about routing.
+of its own). One thing is deliberate: `requested_skill` is never set, because a run told which Skill to
+load measures nothing about routing.
 
 Exit status is 0 when every case settled, 1 otherwise, and 2 when `--only` matches no case; a case
 that times out is reported and kept.
@@ -76,9 +74,9 @@ def _request(url: str, payload: dict[str, Any] | None = None, timeout: float = 6
         ) from exc
 
 
-def _start(base_url: str, query: str, mode: str = "research") -> str:
-    """Start one run. `mode` is explicit because Skills exist only in Research runs."""
-    payload: dict[str, Any] = {"query": query, "mode": mode}
+def _start(base_url: str, query: str) -> str:
+    """Start one run."""
+    payload: dict[str, Any] = {"query": query}
     descriptor = _request(f"{base_url}/answer", payload)
     run_id = descriptor.get("run_id")
     if not run_id:
@@ -236,7 +234,7 @@ def _run_routing(args: argparse.Namespace, out: Path, wanted: set[str]) -> int:
         case_dir.mkdir(parents=True, exist_ok=True)
         print(f"[{case['id']}] starting: {case['query'][:70]}", flush=True)
         try:
-            run_id = _start(args.base_url, case["query"], mode=args.mode)
+            run_id = _start(args.base_url, case["query"])
         except RuntimeError as exc:
             print(f"[{case['id']}] refused: {exc}", flush=True)
             failures += 1
@@ -296,11 +294,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout", type=float, default=5400.0, help="seconds per case")
     parser.add_argument("--poll", type=float, default=20.0, help="seconds between status reads")
     parser.add_argument("--only", default="", help="comma-separated case ids")
-    parser.add_argument(
-        "--mode",
-        default="research",
-        help="Answer mode; Skills (load_skill + catalog) exist only in research runs",
-    )
     return parser
 
 

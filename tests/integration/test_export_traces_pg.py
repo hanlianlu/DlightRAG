@@ -85,10 +85,9 @@ VALUES ($1, $2, $3, 'query', $1, 'owner', $4, $5::jsonb, $8::jsonb, $4, $7, $9::
 
 _INSERT_ROUTING = """
 INSERT INTO dlightrag_answer_run_routing (
-    owner_id, run_id, requested_mode, valid_modes, resolved_mode, context_policy_revision,
-    agent_session_id, agent_lane_id, source_lane_id
+    owner_id, run_id, context_policy_revision, agent_session_id, agent_lane_id, source_lane_id
 )
-VALUES ($1, $2, 'auto', ARRAY['fast', 'research'], $6, 'test', $3, $4, $5)
+VALUES ($1, $2, 'test', $3, $4, $5)
 """
 
 _INSERT_SESSION = """
@@ -297,7 +296,6 @@ class Scratch:
         after: str | None = None,
         accepted: dict[str, Any] | None = None,
         result: dict[str, Any] | None = None,
-        mode: str | None = None,
         evidence: str | None = None,
         error_message: str | None = None,
         acceptance: bool = False,
@@ -330,7 +328,7 @@ class Scratch:
             )
             if kind != "answer":
                 return str(run_id)
-            await conn.execute(_INSERT_ROUTING, owner, run_id, session, lane, source_lane, mode)
+            await conn.execute(_INSERT_ROUTING, owner, run_id, session, lane, source_lane)
             # The row is written when the Run first commits to its Session, a moment after the
             # Run was accepted, and the Session keeps that time as later Runs join it.
             await conn.execute(
@@ -1012,9 +1010,9 @@ async def test_a_row_that_says_off_exports_nothing_even_if_it_still_holds_a_mome
 class World:
     """Three conversations of two owners who contribute, and one of an owner who does not.
 
-    ``s1`` began with ``r0``, which retention has since pruned, and goes on with ``r1``, a research
+    ``s1`` began with ``r0``, which retention has since pruned, and goes on with ``r1``, a
     turn that spawned a Child, passing its id on and reading a page of someone else's, and whose
-    answer the owner judged twice, and ``r2``, a fast follow-up that follows both, compacted, and
+    answer the owner judged twice, and ``r2``, a follow-up that follows both, compacted, and
     answers under the id of its own Run. ``s2`` holds a failed Run and ``s3`` a cancelled one,
     which is another owner's.
     """
@@ -1053,16 +1051,13 @@ async def build_world(scratch: Scratch) -> World:
     s1, s2 = session_where(0.1, 1.0, "world-1"), session_where(0.1, 1.0, "world-2")
     s3 = session_where(0.0, 0.1, "world-3")
     child_id, foreign, intent, projection, lane = (uuid.uuid4() for _ in range(5))
-    r0 = await scratch.accept(
-        "alice", at=start, session=s1, text="pruned-parent-words", mode="research"
-    )
+    r0 = await scratch.accept("alice", at=start, session=s1, text="pruned-parent-words")
     await scratch.chat("alice", s1, r0, at=start + 2 * SECOND, text="pruned-parent-answer")
     r1 = await scratch.accept(
         "alice",
         at=start + MINUTE,
         session=s1,
-        text="research-question",
-        mode="research",
+        text="spawning-question",
         after=scratch.entries[r0][-1],
         accepted={"agent_session_id": str(s1), "parent_run_id": r0},
         evidence="evidence-snapshot-marker",
@@ -1119,7 +1114,7 @@ async def build_world(scratch: Scratch) -> World:
             ],
         },
     )
-    answer = await scratch.chat("alice", s1, r1, at=at + 4 * SECOND, text="research-answer")
+    answer = await scratch.chat("alice", s1, r1, at=at + 4 * SECOND, text="spawning-answer")
     child, child_answer = await scratch.child(
         "alice",
         s1,
@@ -1138,8 +1133,7 @@ async def build_world(scratch: Scratch) -> World:
         "alice",
         at=at,
         session=s1,
-        text="fast-follow-up",
-        mode="fast",
+        text="follow-up-question",
         lane=str(lane),
         source_lane="main",
         after=scratch.entries[r1][-1],
@@ -1168,7 +1162,7 @@ async def build_world(scratch: Scratch) -> World:
             "source_digest": "d" * 64,
         },
     )
-    await scratch.chat("alice", s1, r2, at=at + 2 * SECOND, text="fast-answer")
+    await scratch.chat("alice", s1, r2, at=at + 2 * SECOND, text="follow-up-answer")
     await scratch.head(r2)
     r3 = await scratch.accept(
         "alice",
@@ -1365,7 +1359,7 @@ async def test_a_dataset_is_reproducible_and_its_datasheet_describes_exactly_its
             for record in part
         ]
         assert order == sorted(order)
-    assert all(record["schema_version"] == 5 for record in records)
+    assert all(record["schema_version"] == 6 for record in records)
 
     # What the datasheet counts is what the files hold.
     counts = one.sheet["counts"]
@@ -1379,7 +1373,6 @@ async def test_a_dataset_is_reproducible_and_its_datasheet_describes_exactly_its
     assert counts["evidence_snapshots"] == sum(len(r["evidence"]) for r in records)
     assert counts["session_notes"] == sum(len(r["session_notes"]) for r in records) == 1
     assert counts["by_status"] == {"cancelled": 1, "failed": 1, "succeeded": 2}
-    assert counts["by_mode"] == {"fast": 1, "research": 1, "unresolved": 2}
     for side, part in (("train", one.train), ("eval", one.held_out)):
         assert {record["split"] for record in part} <= {side}
         assert counts["by_split"][side] == {
@@ -1516,7 +1509,7 @@ async def test_no_stored_id_survives_into_a_dataset_while_every_link_still_resol
     assert third["run"]["owner_id"] == third["run"]["submitted_by"] == pseudonym("alice")
     assert third["session"]["id"] == pseudonym(world.s1)
     assert third["input"]["accepted"] == {
-        "query": "fast-follow-up",
+        "query": "follow-up-question",
         "agent_session_id": pseudonym(world.s1),
         "parent_run_id": pseudonym(world.r1),
         "agent_lane_id": pseudonym(world.lane),
@@ -1864,7 +1857,7 @@ async def test_a_dataset_says_when_each_tool_ran_and_how_long_each_child_took(
     since = await scratch.turn("alice", True)
     assert since is not None
     session, start = uuid.uuid4(), since + HOUR
-    run = await scratch.accept("alice", at=start, session=session, text="timed", mode="research")
+    run = await scratch.accept("alice", at=start, session=session, text="timed")
     at = start + 20 * SECOND
     model_call = {
         "model": {"role": "query", "model": "a-model", "served_model": "a-model-2026"},

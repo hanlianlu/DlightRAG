@@ -2,6 +2,7 @@
 
 import {msg, str} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
+import {createRef, ref, type Ref} from 'lit/directives/ref.js';
 import {repeat} from 'lit/directives/repeat.js';
 import {
   deleteFilesRequest,
@@ -96,6 +97,15 @@ export class DlInspectorFiles extends LightElement {
   #appendedFiles = 0;
   #restoreOlderFocus = false;
   #deleteTrigger: HTMLElement | null = null;
+  readonly #workspaceActionDialogRef: Ref<HTMLDialogElement> = createRef();
+  readonly #workspaceActionConfirmInputRef: Ref<HTMLInputElement> = createRef();
+  readonly #deleteFileDialogRef: Ref<HTMLDialogElement> = createRef();
+  readonly #deleteFileTitleRef: Ref<HTMLElement> = createRef();
+  readonly #deleteFileMessageRef: Ref<HTMLElement> = createRef();
+  readonly #fileListRef: Ref<HTMLElement> = createRef();
+  readonly #fileInputRef: Ref<HTMLInputElement> = createRef();
+  readonly #folderInputRef: Ref<HTMLInputElement> = createRef();
+  readonly #failedFileRecoveryRef: Ref<DlFailedFileRecovery> = createRef();
 
   constructor() {
     super();
@@ -162,7 +172,7 @@ export class DlInspectorFiles extends LightElement {
     if (workspace !== this.#workspace) {
       // Hide the old Workspace before any new-Workspace I/O. A failed load must
       // never leave actionable rows from the previously selected Workspace.
-      this.querySelector<HTMLDialogElement>('#workspace-action-dialog')?.close();
+      this.#workspaceActionDialogRef.value?.close();
       this.snapshot = null;
       this.#olderFiles.reset(null);
       this.acceptedFiles = 0;
@@ -241,7 +251,7 @@ export class DlInspectorFiles extends LightElement {
       if (older.nextCursor === null && this.#restoreOlderFocus) {
         this.#restoreOlderFocus = false;
         void this.updateComplete.then(() => {
-          this.querySelector<HTMLElement>('#file-list')?.focus({preventScroll: true});
+          this.#fileListRef.value?.focus({preventScroll: true});
         });
       }
     });
@@ -304,7 +314,7 @@ export class DlInspectorFiles extends LightElement {
   }
 
   pause(): void {
-    this.querySelector<HTMLDialogElement>('#workspace-action-dialog')?.close();
+    this.#workspaceActionDialogRef.value?.close();
     this.#actionClosed();
     this.#invalidateOlderFiles();
     this.#session.pause();
@@ -320,9 +330,9 @@ export class DlInspectorFiles extends LightElement {
   async #deleteFiles(filePaths: readonly string[], fromSelectMode = false): Promise<void> {
     const paths = [...new Set(filePaths.filter(Boolean))];
     if (paths.length === 0) return;
-    const dialog = this.querySelector<HTMLDialogElement>('#delete-file-dialog');
-    const title = this.querySelector<HTMLElement>('#delete-file-title');
-    const message = this.querySelector<HTMLElement>('#delete-file-message');
+    const dialog = this.#deleteFileDialogRef.value;
+    const title = this.#deleteFileTitleRef.value;
+    const message = this.#deleteFileMessageRef.value;
     if (!dialog || !title || !message) return;
     if (paths.length === 1) {
       const filename = paths[0].split('/').pop() || paths[0];
@@ -422,8 +432,7 @@ export class DlInspectorFiles extends LightElement {
         : msg('Corpus update did not finish.', {id: 'inspectorFiles.corpusUpdateFailed'}),
     });
     await this.reload(false);
-    const recovery = this.querySelector<DlFailedFileRecovery>('dl-failed-file-recovery');
-    await recovery?.refresh(false);
+    await this.#failedFileRecoveryRef.value?.refresh(false);
   }
 
   /** The accepted Run's status is refused now; show the Corpus as it is. */
@@ -439,8 +448,7 @@ export class DlInspectorFiles extends LightElement {
         }),
     });
     await this.reload(false);
-    const recovery = this.querySelector<DlFailedFileRecovery>('dl-failed-file-recovery');
-    await recovery?.refresh(false);
+    await this.#failedFileRecoveryRef.value?.refresh(false);
   }
 
   /** A mutation that followed no new Run hands polling back to the one this panel still follows. */
@@ -484,11 +492,11 @@ export class DlInspectorFiles extends LightElement {
   }
 
   #chooseFiles(): void {
-    this.querySelector<HTMLInputElement>('#file-input')?.click();
+    this.#fileInputRef.value?.click();
   }
 
   #chooseFolder(): void {
-    this.querySelector<HTMLInputElement>('#folder-input')?.click();
+    this.#folderInputRef.value?.click();
   }
 
   #fileInputChanged(event: Event): void {
@@ -535,14 +543,14 @@ export class DlInspectorFiles extends LightElement {
     this.actionIntent = {kind, workspace};
     this.actionConfirmed = false;
     await this.updateComplete;
-    const dialog = this.querySelector<HTMLDialogElement>('#workspace-action-dialog');
+    const dialog = this.#workspaceActionDialogRef.value;
     if (!dialog || !this.active || !this.isConnected || workspace !== this.handles.ingest.workspace) return;
-    const input = this.querySelector<HTMLInputElement>('#workspace-action-confirm-input');
+    const input = this.#workspaceActionConfirmInputRef.value;
     if (input) input.value = '';
     dialog.returnValue = '';
     showOwnedModal(this, dialog);
     window.requestAnimationFrame(() => {
-      this.querySelector<HTMLInputElement>('#workspace-action-confirm-input')?.focus();
+      this.#workspaceActionConfirmInputRef.value?.focus();
     });
   }
 
@@ -560,6 +568,7 @@ export class DlInspectorFiles extends LightElement {
       : msg('Reset Corpus', {id: 'inspectorFiles.resetTitle'});
     return html`
       <dialog id="workspace-action-dialog" class="workspace-dialog"
+              ${ref(this.#workspaceActionDialogRef)}
               aria-labelledby="workspace-action-title" @cancel=${this.#actionCancelled}
               @close=${this.#actionClosed}>
         <form @submit=${this.#submitWorkspaceAction}>
@@ -572,6 +581,7 @@ export class DlInspectorFiles extends LightElement {
           `}
           <p class="workspace-dialog-text">${msg('Type the workspace name to confirm', {id: 'inspectorFiles.typeToConfirm'})}</p>
           <input type="text" id="workspace-action-confirm-input" class="dl-dialog-input"
+                 ${ref(this.#workspaceActionConfirmInputRef)}
                  autocomplete="off"
                  placeholder=${msg('Type workspace name...', {id: 'inspectorFiles.confirmPlaceholder'})}
                  aria-label=${msg(str`Type ${displayName} to confirm`, {id: 'inspectorFiles.typeNameToConfirmAria'})}
@@ -579,9 +589,7 @@ export class DlInspectorFiles extends LightElement {
                  @input=${this.#actionInput}>
           <div class="dl-dialog-actions">
             <button type="button" ?disabled=${this.actionPending}
-                    @click=${() => this.querySelector<HTMLDialogElement>(
-                      '#workspace-action-dialog',
-                    )?.close()}>${msg('Cancel', {id: 'inspectorFiles.cancel'})}</button>
+                    @click=${() => this.#workspaceActionDialogRef.value?.close()}>${msg('Cancel', {id: 'inspectorFiles.cancel'})}</button>
             <button type="submit" class="dl-dialog-danger"
                     ?disabled=${this.actionPending || !this.actionConfirmed}>
               ${deleting
@@ -623,7 +631,7 @@ export class DlInspectorFiles extends LightElement {
       if (!this.#isCurrent(signal, workspace)) return;
       this.#deleteRunId = kind === 'delete' ? receipt.runId : null;
       this.#tracker.follow(receipt);
-      this.querySelector<HTMLDialogElement>('#workspace-action-dialog')?.close();
+      this.#workspaceActionDialogRef.value?.close();
       requestToast(this, {
         message: kind === 'delete'
           ? msg(str`Workspace deletion accepted for ${workspace}.`, {id: 'inspectorFiles.deleteWorkspaceAccepted'})
@@ -646,8 +654,8 @@ export class DlInspectorFiles extends LightElement {
       if (this.#session.finishRequest(signal)) {
         this.actionPending = false;
         await this.updateComplete;
-        if (this.querySelector<HTMLDialogElement>('#workspace-action-dialog')?.open) {
-          this.querySelector<HTMLInputElement>('#workspace-action-confirm-input')?.focus();
+        if (this.#workspaceActionDialogRef.value?.open) {
+          this.#workspaceActionConfirmInputRef.value?.focus();
         }
       }
       this.#reloadIfDeferred();
@@ -689,10 +697,11 @@ export class DlInspectorFiles extends LightElement {
   #deleteDialog(): TemplateResult {
     return html`
       <dialog id="delete-file-dialog" class="confirm-dialog"
+              ${ref(this.#deleteFileDialogRef)}
               aria-labelledby="delete-file-title" aria-describedby="delete-file-message">
         <form method="dialog">
-          <h2 id="delete-file-title"></h2>
-          <p id="delete-file-message"></p>
+          <h2 id="delete-file-title" ${ref(this.#deleteFileTitleRef)}></h2>
+          <p id="delete-file-message" ${ref(this.#deleteFileMessageRef)}></p>
           <div class="dl-dialog-actions">
             <button type="submit" value="cancel">${msg('Cancel', {id: 'inspectorFiles.cancel'})}</button>
             <button type="submit" value="confirm" class="dl-dialog-danger">${msg('Delete', {id: 'inspectorFiles.delete'})}</button>
@@ -767,14 +776,17 @@ export class DlInspectorFiles extends LightElement {
         <button type="button" class=${fileStyles['upload-folder-action']}
                 @click=${() => { this.#chooseFolder(); }}>${msg('Choose folder', {id: 'inspectorFiles.chooseFolder'})}</button>
         <input class="hidden" type="file" id="file-input" name="files" multiple
+               ${ref(this.#fileInputRef)}
                @change=${(event: Event) => { this.#fileInputChanged(event); }}>
         <input class="hidden" type="file" id="folder-input" webkitdirectory directory multiple
+               ${ref(this.#folderInputRef)}
                @change=${(event: Event) => { this.#folderInputChanged(event); }}>
         <div id="upload-spinner" class=${fileStyles['file-status']}>${msg('Uploading...', {id: 'inspectorFiles.uploadingStatus'})}</div>
       </div>
       ` : nothing}
       ${changes.includes('retry') ? html`
       <dl-failed-file-recovery
+        ${ref(this.#failedFileRecoveryRef)}
         .workspace=${workspace}
         .active=${this.active}
         @dl-failed-file-recovery-complete=${() => { this.#reloadAfterMutations(); }}
@@ -843,7 +855,7 @@ export class DlInspectorFiles extends LightElement {
             ` : nothing}
           </div>
         ` : nothing}
-        <div id="file-list" role="list" aria-label=${msg('Processed files', {id: 'inspectorFiles.processedFilesAria'})} tabindex="-1">
+        <div id="file-list" role="list" ${ref(this.#fileListRef)} aria-label=${msg('Processed files', {id: 'inspectorFiles.processedFilesAria'})} tabindex="-1">
           ${repeat(
             visibleFiles,
             (file) => file.filePath,
@@ -924,7 +936,7 @@ export class DlInspectorFiles extends LightElement {
                   ); }}>${msg('Reset Corpus…', {id: 'inspectorFiles.resetAction'})}</button>
           ` : nothing}
           ${isDefault && resettable ? html`
-            <p class="workspace-actions-note">${msg('The default workspace can be reset but not deleted.', {id: 'inspectorFiles.defaultWorkspaceKept'})}</p>
+            <p class="dl-note">${msg('The default workspace can be reset but not deleted.', {id: 'inspectorFiles.defaultWorkspaceKept'})}</p>
           ` : nothing}
           ${deletable ? html`
             <button type="button" class="dl-btn dl-btn-danger-text" data-delete-workspace

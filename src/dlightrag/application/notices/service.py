@@ -257,13 +257,30 @@ class Notices:
         return await self._store.unread(reader, types=self._registry.names)
 
     async def mark_read(self, reader: Reader, notice_id: str) -> None:
-        await self._visible(reader, notice_id)
+        """Mark one Notice read; a type that is over once seen (``ends_when_read``) ends with it."""
+        record = await self._visible(reader, notice_id)
         await self._store.mark_read(reader, notice_id)
+        notice_type = self._registry.get(record.type)
+        if notice_type is not None and notice_type.ends_when_read:
+            await self._store.resolve_by(notice_id, reader)
 
     async def mark_all_read(self, reader: Reader, *, up_to_seq: int) -> None:
         """Mark what the reader's listing showed as read: the open Notices opened no later than
-        ``up_to_seq``, its newest, so one opened since is still news to them."""
+        ``up_to_seq``, its newest, so one opened since is still news to them. The ones of a type
+        that is over once seen end with it."""
         await self._store.mark_all_read(reader, types=self._registry.names, up_to_seq=up_to_seq)
+        ending = tuple(kind.name for kind in self._registry if kind.ends_when_read)
+        if not ending:
+            return
+        seen = await self._store.list(
+            reader,
+            types=ending,
+            resolved=False,
+            limit=OPEN_CAP,
+            before_seq=up_to_seq + 1,
+        )
+        for item in seen:
+            await self._store.resolve_by(item.notice.notice_id, reader)
 
     async def done(self, reader: Reader, notice_id: str) -> None:
         """Resolve a Notice its reader ends, for its whole audience; refused for one its producer

@@ -217,8 +217,8 @@ it('switches between Open and Resolved tabs, marks Done on reader notices, and m
   await waitFor(() => dialog.querySelectorAll('[data-notice-id]').length === 2);
 
   // Only the reader-resolved row has a Done button.
-  expect(dialog.querySelector('[data-notice-id="n-reader"] [data-done]')).not.to.equal(null);
-  expect(dialog.querySelector('[data-notice-id="n-prod"] [data-done]')).to.equal(null);
+  expect(dialog.querySelector('[data-notice-id="n-reader"] [data-done]') !== null).to.equal(true);
+  expect(dialog.querySelector('[data-notice-id="n-prod"] [data-done]') === null).to.equal(true);
 
   // Mark all read sends up_to_opened_seq = 20 and clears unread state.
   dialog.querySelector<HTMLButtonElement>('[data-mark-all-read]')!.click();
@@ -236,8 +236,8 @@ it('switches between Open and Resolved tabs, marks Done on reader notices, and m
   // Switch to Resolved tab and verify both resolved notices appear.
   dialog.querySelector<HTMLButtonElement>('#notices-tab-resolved')!.click();
   await waitFor(() => dialog.querySelectorAll('[data-notice-id]').length === 2);
-  expect(dialog.querySelector('[data-notice-id="n-reader"]')).not.to.equal(null);
-  expect(dialog.querySelector('[data-notice-id="n-old"]')).not.to.equal(null);
+  expect(dialog.querySelector('[data-notice-id="n-reader"]') !== null).to.equal(true);
+  expect(dialog.querySelector('[data-notice-id="n-old"]') !== null).to.equal(true);
 });
 
 it('hands off conversation, schedule, and settings targets and marks the notice read', async () => {
@@ -317,7 +317,7 @@ it('deep-links to a specific Notice by focusing it and marking it read', async (
   await waitFor(() =>
     sidebar.querySelector('[data-notice-id="n-2"]')?.getAttribute('data-focused') === 'true',
   );
-  expect(document.activeElement).to.equal(sidebar.querySelector('[data-notice-id="n-2"]'));
+  expect(document.activeElement === sidebar.querySelector('[data-notice-id="n-2"]')).to.equal(true);
   await waitFor(() => server.calls.some((c) => c.url === '/web/api/notices/n-2/read'));
 });
 
@@ -408,7 +408,7 @@ it('shows the Push to this device switch when push is offered and toggles subscr
   void dialogEl.open(null);
   await waitFor(() => dialogEl.querySelector<HTMLDialogElement>('#notices-dialog')?.open === true);
   const sw = dialogEl.querySelector<HTMLButtonElement>('[data-push-switch]')!;
-  expect(sw).to.not.equal(null);
+  expect(sw !== null).to.equal(true);
   expect(sw.getAttribute('aria-checked')).to.equal('true');
 
   sw.click();
@@ -447,10 +447,10 @@ it('shows semantic tags, unread dots, per-row Mark read, and a severity filter w
 
   // Quick severity filter narrows to Alerts and back to All.
   const filter = dialog.querySelector<HTMLElement>('[data-severity-filter]')!;
-  expect(filter).not.to.equal(null);
+  expect(filter !== null).to.equal(true);
   filter.querySelector<HTMLInputElement>('input[value="alert"]')!.click();
   await waitFor(() => dialog.querySelectorAll('[data-notice-id]').length === 1);
-  expect(dialog.querySelector('[data-notice-id="n-alert"]')).not.to.equal(null);
+  expect(dialog.querySelector('[data-notice-id="n-alert"]') !== null).to.equal(true);
 
   filter.querySelector<HTMLInputElement>('input[value="all"]')!.click();
   await waitFor(() => dialog.querySelectorAll('[data-notice-id]').length === 3);
@@ -459,6 +459,6 @@ it('shows semantic tags, unread dots, per-row Mark read, and a severity filter w
   actionRow.querySelector<HTMLButtonElement>('[data-mark-read]')!.click();
   await waitFor(() => server.calls.some((c) => c.url === '/web/api/notices/n-action/read'));
   await waitFor(() => dialog.querySelector('[data-notice-id="n-action"]')?.getAttribute('data-unread') === 'false');
-  expect(dialog.querySelector('[data-notice-id="n-action"] .dl-unread-dot')).to.equal(null);
-  expect(dialog.querySelector('[data-notice-id="n-action"] [data-mark-read]')).to.equal(null);
+  expect(dialog.querySelector('[data-notice-id="n-action"] .dl-unread-dot') === null).to.equal(true);
+  expect(dialog.querySelector('[data-notice-id="n-action"] [data-mark-read]') === null).to.equal(true);
 });

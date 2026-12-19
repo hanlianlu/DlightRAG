@@ -9,15 +9,15 @@ operator's trace export reads it.
 
 ## Status
 
-Accepted; partly implemented. The setting is stored, served at
-`/web/api/privacy/settings`, shown on the Privacy page of Settings, and honoured
-by the operator's trace export, `scripts/export_traces.py`: it reads only Runs
-of owners who contribute and only Sessions that began at or after the
-permission, and it has no option that includes more. Its de-identification and
-its packaging into a dataset are
+Accepted and implemented. The setting is stored in `dlightrag_privacy_settings`,
+served at `/web/api/privacy/settings`, shown on the Privacy page of Settings, and
+honoured by the operator's trace export, `scripts/export_traces.py`: it reads only
+Runs of owners who contribute and only Sessions that began at or after the
+permission, and it has no option that includes more. Its de-identification and its
+packaging into a dataset are
 [ADR 0044](0044-the-training-dataset-is-a-full-re-export-of-whole-consented-sessions.md).
-Still to do: an archive that keeps a contributed conversation after its owner
-deletes it.
+An archive that keeps a contributed conversation after its owner deletes it does not
+exist; it would be a separate decision.
 
 It is separate from
 [ADR 0039](0039-observability-is-always-on-and-the-seam-masks-private-data.md),
@@ -43,9 +43,9 @@ conversation row, is what carries the earlier text.
 Two neighbours look like this and are not:
 
 - **Monitoring** is what keeps the service running, and it has no off state. Its
-  traces keep conversation content: the Run's question (up to 2000 characters),
-  its answer, each message's text (up to 4000 characters) and the Tools'
-  summaries, with only secrets, bytes and images masked
+  traces keep bounded conversation content: the Run's question, its answer,
+  each message's text and the Tools' summaries, with only secrets, bytes and
+  images masked
   ([ADR 0039](0039-observability-is-always-on-and-the-seam-masks-private-data.md)).
   This switch changes none of that. "Off" is a promise about what DlightRAG's
   own export does, not about the terms of the model providers a deployment
@@ -62,11 +62,12 @@ Two neighbours look like this and are not:
   behalf.
 - **The permission is a timestamp.** `contribute_since` is when the current
   permission began, and it is null exactly when the switch is off; the table's
-  check refuses a row where the two disagree. One atomic statement sets it from
-  the database's clock when the switch turns on after being off or absent, keeps
-  it when it is turned on again, and clears it when it turns off, so two tabs or
-  a retry cannot move it. The clock is read as the statement writes and not as
-  its transaction began, so a turn-on that waited behind a turn-off is dated
+  check (`dlightrag_privacy_settings_since_check`) refuses a row where the two
+  disagree. One atomic statement (`_UPSERT_PRIVACY`) sets it from the database's
+  clock when the switch turns on after being off or absent, keeps it when it is
+  turned on again, and clears it when it turns off, so two tabs or a retry cannot
+  move it. The clock is `clock_timestamp()`, read as the statement writes and not
+  as its transaction began, so a turn-on that waited behind a turn-off is dated
   after that turn-off committed. A write is made once and never replayed: a
   replay arriving after a later turn-off would give back a permission the owner
   had withdrawn.
@@ -97,9 +98,9 @@ Two neighbours look like this and are not:
   wants rather than a toggle, so a page that is out of date cannot flip it. In
   `none` and `simple` authentication every caller is the same owner, so one
   switch covers the whole deployment, REST and MCP clients included.
-- **What it does not do yet.** The only export is the operator's host tool,
-  which reads what the rule above allows and nothing else, and which can
-  de-identify its records and pack them into a dataset
+- **What it covers.** The only export is the operator's host tool, which reads
+  what the rule above allows and nothing else, and which can de-identify its
+  records and pack them into a dataset
   ([ADR 0044](0044-the-training-dataset-is-a-full-re-export-of-whole-consented-sessions.md)).
   There is no archive of deleted conversations. Deleting a conversation deletes
   its Runs, and this setting does not change that; the export reads nothing of a
@@ -107,8 +108,8 @@ Two neighbours look like this and are not:
   forks until that Session is deleted, and a surviving fork's record carries them
   as the context it ran on. An archive that would keep a contributed
   conversation after its owner deletes it is a separate decision, and the text
-  shown to the owner will say so when it arrives. Until then the page says only
-  what is true today.
+  shown to the owner would say so when it arrives; until then the page says only
+  what is true.
 
 ## Considered options
 
@@ -139,14 +140,15 @@ Two neighbours look like this and are not:
   every Session stamped in an earlier window, which the timestamp rule leaves
   behind.
 - **An epoch**, a counter bumped when the switch goes off, as Memory's
-  capability keeps. Rejected. It needs the same stamp, and a counter cannot say
-  *when*, so "began at or after" would need a second record to translate it.
+  capability keeps (`dlightrag_answer_memory_settings.epoch`). Rejected. It
+  needs the same stamp, and a counter cannot say *when*, so "began at or after"
+  would need a second record to translate it.
 - **A switch for each surface.** Rejected. The owner answers one question;
   separate switches would each need their own wording, could disagree, and would
   leave the export to take their intersection.
-- **A history of every grant and withdrawal.** Rejected for now. Turning the
-  switch off withdraws every earlier window, so nothing needs the past ones, and
-  a log of when someone consented is itself a record to protect.
+- **A history of every grant and withdrawal.** Rejected. Turning the switch off
+  withdraws every earlier window, so nothing needs the past ones, and a log of
+  when someone consented is itself a record to protect.
 - **Fold it into the feedback policy.** Rejected. That policy is an
   administrator's, about what is offered, and this is the owner's, about what is
   used.
@@ -165,9 +167,12 @@ Two neighbours look like this and are not:
   the history a REST caller sends, in the `history` field, with a request made
   after the permission began, since the owner chose to send them then.
 - A Profile Memory the agent recalls in a covered conversation is part of that
-  conversation too: `recall_memory` returns its body as a Tool result, and the
-  receipts of `remember` and `forget` carry it, so the export writes it and no
-  filter removes it.
+  conversation too: `memory_lookup` returns its body as a Tool result, and the
+  receipts of `memory_remember`, `memory_forget` and `memory_undo` carry it, so
+  the export writes it and no filter removes it. That includes a memory the
+  Session Memory Pass wrote from another conversation
+  ([ADR 0045](0045-profile-memory-is-maintained-per-session-and-owned-across-them.md)):
+  the switch that governs contribution is the only gate on it.
 - Turning the switch off stops every later export of that owner's conversations.
   It does not recall a file an earlier export wrote.
 - `scripts/export_traces.py`, the operator's host tool, honours the setting with
@@ -187,18 +192,21 @@ Two neighbours look like this and are not:
   was written after the permission began, and it is practically unreachable: it
   needs the permission turned on while that Run waited to be claimed and the
   Session to outlive that Run's retention.
-- The setting adds one table, `dlightrag_privacy_settings`, in the Run store's
-  schema, with one more migration appended. A database made before it gains the
-  table at the next writer start.
-- Tests hold the rule: an owner with no row reads as off; the moment is the
-  database's, a second turn-on keeps it, a turn-off clears it, a new turn-on
-  makes it later, and a turn-on that waited behind a turn-off is dated after it;
-  writers at once, and a writer that waits on another, decide against what the
-  other left; the table refuses a flag and a moment that disagree; a write is
-  not tried again after a lost connection; a malformed body or a write the page
-  did not make changes nothing; and the trace export reads one snapshot and only
-  the Sessions that began at or after the permission, one whose oldest Runs
-  retention pruned included, whatever options it is given, and a Run's record
-  holds exactly the entries that Run wrote, in the order of their sequence, so
-  the words of a fork its owner deleted are in no record and Runs that take
-  turns in one Session each keep their own.
+- The setting is one table, `dlightrag_privacy_settings`, in the Run store's
+  schema.
+- Tests hold the rule (`tests/unit/test_privacy_settings.py`,
+  `tests/integration/test_privacy_settings_pg.py`,
+  `tests/integration/test_privacy_web_pg.py`, `tests/unit/test_export_traces.py`,
+  `tests/integration/test_export_traces_pg.py`): an owner with no row reads as
+  off; the moment is the database's, a second turn-on keeps it, a turn-off
+  clears it, a new turn-on makes it later, and a turn-on that waited behind a
+  turn-off is dated after it; writers at once, and a writer that waits on
+  another, decide against what the other left; the table refuses a flag and a
+  moment that disagree; a write is not tried again after a lost connection; a
+  malformed body or a write the page did not make changes nothing; and the
+  trace export reads one snapshot and only the Sessions that began at or after
+  the permission, one whose oldest Runs retention pruned included, whatever
+  options it is given, and a Run's record holds exactly the entries that Run
+  wrote, in the order of their sequence, so the words of a fork its owner
+  deleted are in no record and Runs that take turns in one Session each keep
+  their own.

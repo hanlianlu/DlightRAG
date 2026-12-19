@@ -13,10 +13,12 @@ import {getLocale} from '../i18n/locale.ts';
 import {
   isTerminalTurnState,
   type ChatCommandView,
+  type ChatMessageView,
   type ChatTurnView,
   type ProcessEntry,
 } from '../lib/chat-views.ts';
-import {toolTime} from '../lib/date-format.ts';
+import {dateTime, toolTime} from '../lib/date-format.ts';
+import {firstSentence} from '../lib/first-sentence.ts';
 import {raise} from '../lib/dom.ts';
 import {formatFileSize} from '../lib/file-size.ts';
 import {LightElement} from '../lib/lit-host.ts';
@@ -53,6 +55,8 @@ export type ChatView =
       conversationId: string;
       history: readonly ConversationTurn[];
       lineage: string | null;
+      /** The conversation began independent of the owner's others: the top bar says so. */
+      independent?: boolean;
       /** A snapshot of the history's next-page state, taken with this view. */
       olderMessages?: KeysetPagerStatus;
     }
@@ -131,35 +135,63 @@ function liveImageIds(turns: readonly ChatTurnView[]): Set<string> {
   return ids;
 }
 
-/** One line of the conversation the list draws: a turn, or a command the server kept. */
+/** A turn the list folds into a quiet line, with the place it holds among the page's turns. */
+interface QuietTurn {
+  readonly turn: ChatTurnView;
+  readonly index: number;
+}
+
+/** One line of the conversation the list draws: a turn, a run of turns a Schedule's Fire made that told
+ *  the reader nothing, a command the server kept, or a message another conversation sent or this one
+ *  sent. */
 type ConversationEntry =
   | {readonly kind: 'turn'; readonly key: string; readonly sequence: number; readonly turn: ChatTurnView; readonly index: number}
-  | {readonly kind: 'command'; readonly key: string; readonly sequence: number; readonly command: ChatCommandView};
+  | {readonly kind: 'quiet'; readonly key: string; readonly sequence: number; readonly turns: readonly QuietTurn[]}
+  | {readonly kind: 'command'; readonly key: string; readonly sequence: number; readonly command: ChatCommandView}
+  | {readonly kind: 'message'; readonly key: string; readonly sequence: number; readonly message: ChatMessageView};
 
-/** The page's turns and commands in the order they happened. They share one counter — a turn's
- *  `sequence` is its `turn_number` — so a command falls between the turns around it. A turn the
- *  server has not numbered yet (one the reader has just sent) sorts last. Commands are small and
- *  bounded, so every command on the page is drawn while the turns keep their window. */
+/** The page's turns, commands and messages in the order they happened. They share one counter — a
+ *  turn's `sequence` is its `turn_number` — so a command or a message falls between the turns around
+ *  it. A turn the server has not numbered yet (one the reader has just sent) sorts last. Commands and
+ *  messages are small and bounded, so every one on the page is drawn while the turns keep their
+ *  window. */
 function conversationEntries(
   turns: readonly ChatTurnView[],
   commands: readonly ChatCommandView[],
+  messages: readonly ChatMessageView[],
 ): ConversationEntry[] {
-  const ordered = [...commands].sort((left, right) => left.sequence - right.sequence);
+  const ordered: ConversationEntry[] = [
+    ...commands.map((command): ConversationEntry => ({
+      kind: 'command', key: `command-${command.id}`, sequence: command.sequence, command,
+    })),
+    ...messages.map((message): ConversationEntry => ({
+      kind: 'message', key: `message-${message.id}`, sequence: message.sequence, message,
+    })),
+  ].sort((left, right) => left.sequence - right.sequence);
   const entries: ConversationEntry[] = [];
   let next = 0;
+  // The run of quiet turns being gathered: a command or a message, or a turn that has something to
+  // say, ends it.
+  let quiet: QuietTurn[] | null = null;
   for (const [index, turn] of turns.entries()) {
     const sequence = turn.sequence ?? Number.POSITIVE_INFINITY;
     while (next < ordered.length && ordered[next].sequence < sequence) {
-      const command = ordered[next];
-      entries.push({kind: 'command', key: `command-${command.id}`, sequence: command.sequence, command});
+      entries.push(ordered[next]);
       next += 1;
+      quiet = null;
     }
+    if (turn.quiet === true && turn.state === 'succeeded') {
+      if (quiet === null) {
+        quiet = [];
+        entries.push({kind: 'quiet', key: `quiet-${turn.id}`, sequence, turns: quiet});
+      }
+      quiet.push({turn, index});
+      continue;
+    }
+    quiet = null;
     entries.push({kind: 'turn', key: turn.id, sequence, turn, index});
   }
-  for (; next < ordered.length; next += 1) {
-    const command = ordered[next];
-    entries.push({kind: 'command', key: `command-${command.id}`, sequence: command.sequence, command});
-  }
+  for (; next < ordered.length; next += 1) entries.push(ordered[next]);
   return entries;
 }
 
@@ -170,6 +202,7 @@ export class DlChatMessageList extends LightElement {
     view: {attribute: false},
     turns: {attribute: false},
     commands: {attribute: false},
+    messages: {attribute: false},
     scrollRequest: {attribute: false},
     interactionLocked: {attribute: false},
     answerFeedbackEnabled: {attribute: false},
@@ -180,6 +213,7 @@ export class DlChatMessageList extends LightElement {
   declare turns: readonly ChatTurnView[];
   /** The server-executed commands on this page, drawn between the turns by sequence. */
   declare commands: readonly ChatCommandView[];
+  declare messages: readonly ChatMessageView[];
   declare scrollRequest: number;
   declare interactionLocked: boolean;
   /** Whether the reader is offered the thumbs under a settled answer. */
@@ -194,6 +228,9 @@ export class DlChatMessageList extends LightElement {
   /** The live traces the reader is following: absent or true means the newest row stays in view,
    *  false means they scrolled up into the history and a redraw must not pull them back down. */
   readonly #processFollow = new Map<string, boolean>();
+  /** The runs of quiet turns, and the quiet turns, the reader has opened. A quiet turn is shut until
+   *  asked for, so nothing here is the render's to decide. */
+  readonly #quietOpen = new Set<string>();
   #stickAfterUpdate = true;
   #scrollFrame = 0;
   #elapsedTimer: ReturnType<typeof setInterval> | null = null;
@@ -212,6 +249,7 @@ export class DlChatMessageList extends LightElement {
     this.view = {kind: 'new'};
     this.turns = [];
     this.commands = [];
+    this.messages = [];
     this.scrollRequest = 0;
     this.interactionLocked = false;
     this.answerFeedbackEnabled = false;
@@ -418,7 +456,7 @@ export class DlChatMessageList extends LightElement {
   }
 
   protected override render(): TemplateResult {
-    const entries = conversationEntries(this.turns, this.commands);
+    const entries = conversationEntries(this.turns, this.commands, this.messages);
     return html`
       <main class="chat-area" id="chat-area" aria-label=${msg('Chat', {id: 'chatMessageList.chatAria'})} @click=${this.#backgroundClick}>
         ${loadOlderControl({
@@ -443,7 +481,11 @@ export class DlChatMessageList extends LightElement {
               ? entry.command.tone === 'error'
                 ? this.#commandNode(entry.command)
                 : nothing
-              : this.#turnSlot(entry.turn, entry.index),
+              : entry.kind === 'message'
+                ? this.#messageNode(entry.message)
+                : entry.kind === 'quiet'
+                  ? this.#quietRun(entry.key, entry.turns)
+                  : this.#turnSlot(entry.turn, entry.index),
           )}
           ${this.#showWelcome() ? html`
             <div class="welcome" id="welcome">
@@ -476,7 +518,7 @@ export class DlChatMessageList extends LightElement {
   };
 
   #showWelcome(): boolean {
-    return this.turns.length === 0 && this.commands.length === 0
+    return this.turns.length === 0 && this.commands.length === 0 && this.messages.length === 0
       && (this.view.kind === 'new' || this.view.kind === 'ready');
   }
 
@@ -513,6 +555,65 @@ export class DlChatMessageList extends LightElement {
         ` : nothing}
       </div>
     `;
+  }
+
+  #toggleQuiet(key: string): void {
+    if (!this.#quietOpen.delete(key)) this.#quietOpen.add(key);
+    this.requestUpdate();
+  }
+
+  /** A run of turns a Schedule's Fire made that told the reader nothing, folded into one line that
+   *  says how many there were (more than one) and a list of one line each, shut until asked for. A
+   *  single one is just its line. Each line opens on the whole turn, drawn as any turn is. */
+  #quietRun(key: string, turns: readonly QuietTurn[]): TemplateResult {
+    const listId = `${key}-list`;
+    const single = turns.length === 1;
+    const open = single || this.#quietOpen.has(key);
+    const list = html`
+      <ul id=${listId} class="dl-list-card ${chatStyles.quietList}" role="list" ?hidden=${!open} data-quiet-list>
+        ${turns.map(({turn}) => this.#quietRow(turn))}
+      </ul>`;
+    return html`
+      <section class=${chatStyles.quietRun} data-quiet-run
+               aria-label=${msg('Checks with nothing for you', {id: 'chatMessageList.quietRunAria'})}>
+        ${single ? nothing : html`
+          <button type="button" class="dl-text-action dl-text-action--disclosure" data-quiet-toggle="run"
+                  aria-expanded=${String(open)} aria-controls=${listId}
+                  @click=${() => { this.#toggleQuiet(key); }}>
+            ${msg(str`Checked ${turns.length} times, nothing for you`, {id: 'chatMessageList.quietRunCount'})}
+            ${icon('chevron-down', {size: 'xs'})}
+          </button>`}
+        ${list}
+      </section>`;
+  }
+
+  /** One quiet turn: when it ran and the first sentence it answered, with a control that opens the whole turn. */
+  #quietRow(turn: ChatTurnView): TemplateResult {
+    const open = this.#quietOpen.has(turn.id);
+    const bodyId = `quiet-turn-${turn.id}`;
+    const sentence = firstSentence(turn.presentation?.answerText ?? '');
+    const when = turn.createdAt ? dateTime(turn.createdAt, getLocale()) : '';
+    // The visible word is "Show" or "Hide"; what it shows is named by the line beside it, so a reader of the
+    // button alone is told which check it opens.
+    const label = open
+      ? msg(str`Hide the check ${when} ${sentence}`, {id: 'chatMessageList.quietHideAria'})
+      : msg(str`Show the check ${when} ${sentence}`, {id: 'chatMessageList.quietShowAria'});
+    return html`
+      <li class=${chatStyles.quietRow} data-quiet-turn data-turn-id=${turn.id}>
+        <div class=${chatStyles.quietLine}>
+          ${turn.createdAt ? html`<span class="dl-note ${chatStyles.quietTime}">${dateTime(turn.createdAt, getLocale())}</span>` : nothing}
+          <span class=${chatStyles.quietSentence} data-quiet-sentence>${sentence}</span>
+          <button type="button" class="dl-text-action dl-text-action--disclosure" data-quiet-toggle="turn"
+                  aria-label=${label} aria-expanded=${String(open)} aria-controls=${bodyId}
+                  @click=${() => { this.#toggleQuiet(turn.id); }}>
+            ${open ? msg('Hide', {id: 'chatMessageList.quietHide'}) : msg('Show', {id: 'chatMessageList.quietShow'})}
+            ${icon('chevron-down', {size: 'xs'})}
+          </button>
+        </div>
+        <div id=${bodyId} class=${chatStyles.quietFull} ?hidden=${!open}>
+          ${open ? this.#turn(turn) : nothing}
+        </div>
+      </li>`;
   }
 
   /** One mounted turn, drawn from the cache key its own content depends on.
@@ -661,6 +762,35 @@ export class DlChatMessageList extends LightElement {
     `;
   }
 
+  /** One message between two conversations of the owner, drawn as a card of its own: neither the
+   *  reader's words nor an answer. A line says which way it went and with whom (the title the other
+   *  conversation had when it was sent) and when, the words follow as written, and a tag marks one
+   *  that asked for a turn to be started. The text is another conversation's Agent's, so it is
+   *  drawn as plain text and nothing in it is a link, a command or a control. */
+  #messageNode(message: ChatMessageView): TemplateResult {
+    const other = message.otherTitle ?? msg('Untitled conversation', {id: 'chatMessageList.message.untitled'});
+    const received = message.direction === 'received';
+    return html`
+      <article class="dl-quote-card message-node" data-message-id=${message.id}
+               data-direction=${message.direction} data-tone=${received ? nothing : 'quiet'}
+               aria-label=${received
+                 ? msg(str`Message from the conversation ${other}`, {id: 'chatMessageList.message.fromAria'})
+                 : msg(str`Message sent to the conversation ${other}`, {id: 'chatMessageList.message.toAria'})}>
+        <header class="dl-quote-card-head">
+          <span>${received
+            ? msg('From the conversation', {id: 'chatMessageList.message.from'})
+            : msg('To the conversation', {id: 'chatMessageList.message.to'})}</span>
+          <span class="dl-quote-card-title">${other}</span>
+          <time datetime=${message.createdAt}>${dateTime(message.createdAt, getLocale())}</time>
+          ${message.wake ? html`<span class="dl-tag">${received
+            ? msg('Asked for a turn here', {id: 'chatMessageList.message.wokeFrom'})
+            : msg('Asked it to start a turn', {id: 'chatMessageList.message.wokeTo'})}</span>` : nothing}
+        </header>
+        <div class="dl-quote-card-text">${message.text}</div>
+      </article>
+    `;
+  }
+
   #answer(turn: ChatTurnView): TemplateResult | typeof nothing {
     if (turn.state === 'succeeded' && turn.presentation) {
       return html`<dl-answer-presentation .presentation=${turn.presentation}
@@ -734,7 +864,7 @@ export class DlChatMessageList extends LightElement {
         </span>
         <span class=${chatStyles.toolLabel}>${toolRowText(row)}</span>
         ${rowDuration
-          ? html`<span class=${chatStyles.toolDuration}
+          ? html`<span class="dl-note ${chatStyles.toolDuration}"
                   aria-hidden=${String(row.state === 'running')}>${rowDuration}</span>`
           : nothing}
       </div>
@@ -745,7 +875,7 @@ export class DlChatMessageList extends LightElement {
     const state = answerReconnectState(turn.cancelRequested);
     const copy = ANSWER_RECONNECT_COPY[state];
     return html`
-      <div class=${chatStyles.answerReconnect} data-reconnect-state=${state}>
+      <div class="dl-callout ${chatStyles.answerReconnect}" data-tone=${state === 'stopping' ? 'action' : 'alert'} data-reconnect-state=${state}>
         <span class=${chatStyles.answerReconnectStatus} role="status">
           ${turn.error ? localizedText(turn.error) : msg(copy.status, {id: `chatMessageList.reconnect.${state}.status`})}
         </span>
@@ -786,7 +916,7 @@ export class DlChatMessageList extends LightElement {
         <button type="button" @click=${() => this.#runAction('fork', turn.runId)}>${msg('Fork', {id: 'chatMessageList.fork'})}</button>
         ${this.#feedback(turn)}
         ${tokenCount > 0 ? html`
-          <span class=${chatStyles.runUsage}>${tokenCountLabel(tokenCount)}</span>
+          <span class="dl-note" data-run-usage>${tokenCountLabel(tokenCount)}</span>
         ` : nothing}
         ${this.#memoryNotice(turn)}
       </div>
@@ -862,7 +992,7 @@ export class DlChatMessageList extends LightElement {
             const content = html`
               <span class=${chatStyles.documentChipInfo}>
                 <span class=${chatStyles.documentChipName}>${reference.filename}</span>
-                <span class=${chatStyles.documentChipMeta}>${formatFileSize(reference.byteSize)}</span>
+                <span class="dl-note">${formatFileSize(reference.byteSize)}</span>
               </span>
             `;
             return href
@@ -996,7 +1126,7 @@ export class DlChatMessageList extends LightElement {
             ? html`
               <span class=${chatStyles.processState}>${this.#processState(summary)}</span>
               <span class=${chatStyles.processSeparator} aria-hidden="true">·</span>
-              <span class=${chatStyles.processCalls}>${this.#callsText(calls)}</span>
+              <span class="dl-note ${chatStyles.processCalls}">${this.#callsText(calls)}</span>
               ${duration
                 ? html`<span class=${chatStyles.processSeparator} aria-hidden="true">·</span>
                   <span class=${chatStyles.processDuration}
@@ -1112,5 +1242,7 @@ export function storedTurnView(stored: ConversationTurn): ChatTurnView {
     sequence: stored.turnNumber,
     answerSequence: stored.answerSequence,
     feedback: stored.feedback,
+    quiet: stored.quiet,
+    createdAt: stored.createdAt,
   };
 }

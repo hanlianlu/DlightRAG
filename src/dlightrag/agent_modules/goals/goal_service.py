@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Goal operations for one Agent Session (ADR 0060, ADR 0077).
+"""Goal operations for one Agent Session (ADR 0077).
 
 The service is the authority layer the harness tools and the round driver call. It owns two
 things the domain deliberately does not:
@@ -46,6 +46,27 @@ ROUND_LIMIT_REASON = (
     "the goal reached its round cap; edit the cap or scope a new objective to continue"
 )
 
+#: What a goal carries when its owner can no longer query the workspaces it was started in: the next round
+#: was not started, and the goal waits for its owner, who chooses workspaces they can read and resumes.
+ACCESS_LOST_REASON = (
+    "its owner can no longer query the workspaces it was started in; "
+    "choose workspaces you can read and resume"
+)
+
+#: What a goal carries when nobody has spoken in its conversation for so long that the identity it runs under
+#: is no longer trusted without them (the Runtime Policy ``standing``): a message from them renews it.
+STANDING_EXPIRED_REASON = (
+    "nobody has written in this conversation for more than {days} days, so the sign-in it runs under "
+    "is no longer trusted without you; send a message here to renew it, then resume"
+)
+
+#: What a goal carries when the access rules now look at something nobody has confirmed of the person it runs for
+#: (they were changed since the person last wrote in the conversation): a message from them renews it.
+STANDING_UNCONFIRMED_REASON = (
+    "the access rules changed since you last wrote in this conversation, and what they now look at has "
+    "never been confirmed of you; send a message here to renew it, then resume"
+)
+
 #: What a goal carries when a round ended at the model's token limit; the work is resumable.
 MODEL_OUTPUT_LIMIT_REASON = "the goal round stopped at the model token limit; resume to continue"
 
@@ -75,6 +96,10 @@ class GoalStore(Protocol):
     """
 
     async def load(self, *, owner_id: str, session_id: str) -> Goal | None: ...
+
+    async def load_written_by(self, *, owner_id: str, session_id: str, run_id: str) -> Goal | None:
+        """The stored goal when ``run_id`` is the Run that wrote its current revision, else ``None``."""
+        ...
 
     async def insert(
         self, *, owner_id: str, session_id: str, goal: Goal, run_id: str
@@ -113,6 +138,17 @@ class GoalService:
 
     async def get(self, *, owner_id: str, session_id: str) -> Goal | None:
         return await self._store.load(owner_id=owner_id, session_id=session_id)
+
+    async def written_by(self, *, owner_id: str, session_id: str, run_id: str) -> Goal | None:
+        """The goal as it stands when ``run_id`` is the Run that wrote this revision of it.
+
+        One read, so the revision and its writer cannot disagree: a Run recovered after it updated
+        the goal itself holds the goal as that update left it, and a goal changed since by anyone
+        else is not its own.
+        """
+        return await self._store.load_written_by(
+            owner_id=owner_id, session_id=session_id, run_id=run_id
+        )
 
     async def active_goals(self) -> tuple[ActiveGoal, ...]:
         """Every durable active goal, read-only; the startup recovery feeds these to the driver."""
@@ -301,6 +337,29 @@ class GoalService:
             goal_id=goal_id,
             revision=revision,
             transition=lambda goal, fresh: goal.block(revision=fresh, reason=ROUND_LIMIT_REASON),
+        )
+
+    async def block_access_lost(
+        self,
+        *,
+        owner_id: str,
+        session_id: str,
+        goal_id: str,
+        revision: int,
+        reason: str = ACCESS_LOST_REASON,
+    ) -> Goal | None:
+        """Block an active goal whose next round the access rules refused: it waits for its owner.
+
+        ``reason`` says which it was and what the owner does: the workspaces they can no longer query (they
+        choose others and resume), or the identity the goal runs under (a message from them renews it).
+        """
+        return await self._stop_active(
+            owner_id=owner_id,
+            session_id=session_id,
+            run_id="",
+            goal_id=goal_id,
+            revision=revision,
+            transition=lambda goal, fresh: goal.block(revision=fresh, reason=reason),
         )
 
     async def stop_round_failed(

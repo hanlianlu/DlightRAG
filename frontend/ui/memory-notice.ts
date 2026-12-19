@@ -326,7 +326,7 @@ export class DlMemoryNotice extends LightElement {
         <span class="dl-tag ${styles.kind}">${memoryKindLabel(change.kind)}</span>
         <p class=${styles.text}>${change.body}</p>
         ${change.undone ? html`
-          <span class=${styles.done}>${msg('Undone', {id: 'memoryNotice.undone'})}</span>
+          <span class="dl-note ${styles.done}">${msg('Undone', {id: 'memoryNotice.undone'})}</span>
         ` : html`
           <button type="button" class=${styles.undo} data-undo
                   aria-label=${msg(str`Undo: ${change.body}`, {id: 'memoryNotice.undoAria'})}

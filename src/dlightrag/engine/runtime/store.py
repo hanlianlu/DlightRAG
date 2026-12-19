@@ -27,6 +27,39 @@ class RunExistenceReader(Protocol):
     async def get_run_global(self, *, run_id: str) -> object | None: ...
 
 
+class RunPopulationReader(Protocol):
+    """Whether the database holds any Run at all, which a sweep asks before it trusts a missing row."""
+
+    async def any_run(self) -> bool: ...
+
+
+class RunSweepReader(RunExistenceReader, RunPopulationReader, Protocol):
+    """What a sweep of trees named by Run id reads: a Run by id, and whether there are any."""
+
+
+class AgentSessionExistenceReader(Protocol):
+    """Which Agent Sessions still have a row, whichever owner they belong to.
+
+    A Session id is globally unique, and a sweep that walks a directory tree knows a Session by its
+    name alone (the owner is a hash in the path), so existence is asked by id.
+    """
+
+    async def agent_sessions_present(self, *, session_ids: Sequence[str]) -> frozenset[str]: ...
+
+    async def any_agent_session(self) -> bool:
+        """Whether the database holds a single Agent Session row.
+
+        A sweep that judges trees by "no row names it" asks first whether any row exists at all:
+        none, with trees on the volume, means the database and the volume probably do not belong
+        together, and every tree would read as an orphan.
+        """
+        ...
+
+
+class OrphanSweepReader(RunSweepReader, AgentSessionExistenceReader, Protocol):
+    """Everything the sweep of the Agent Workspace volume reads: Runs, and Sessions."""
+
+
 class RunStore(Protocol):
     """Lifecycle operations used by the coordinator and Run application service."""
 
@@ -150,6 +183,9 @@ class RunStore(Protocol):
     async def prune_expired_runs(self) -> RunDeletion: ...
     async def get_run(self, *, owner_id: str, run_id: str) -> RunRecord | None: ...
     async def get_run_global(self, *, run_id: str) -> RunRecord | None: ...
+    async def agent_sessions_present(self, *, session_ids: Sequence[str]) -> frozenset[str]: ...
+    async def any_agent_session(self) -> bool: ...
+    async def any_run(self) -> bool: ...
     async def list_runs(
         self,
         *,
@@ -179,4 +215,12 @@ class RunBlobStore(Protocol):
     async def size(self, *, owner_id: str, digest: str) -> int | None: ...
 
 
-__all__ = ["RunExistenceReader", "RunBlobStore", "RunStore"]
+__all__ = [
+    "AgentSessionExistenceReader",
+    "OrphanSweepReader",
+    "RunBlobStore",
+    "RunExistenceReader",
+    "RunPopulationReader",
+    "RunStore",
+    "RunSweepReader",
+]

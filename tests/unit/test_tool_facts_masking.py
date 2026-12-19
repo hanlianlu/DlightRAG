@@ -25,6 +25,7 @@ from dlightrag.engine.agent.skill_protection import (
     MASK_PLACEHOLDER,
     ProtectedTextIndex,
 )
+from tests.support.reader_gate import reader_of
 
 _DOCUMENT = (
     "The run ledger is the first thing a calculation states: every input carries the period it "
@@ -60,11 +61,7 @@ def _event(sequence: int, event_type: str, payload: dict[str, Any]) -> RunEvent:
 def test_transcript_projection_masks_facts_strings() -> None:
     index = _index()
 
-    projected = public_transcript_message(
-        _tool_message(),
-        protected_skill_documents=frozenset(),
-        mask_reader_text=index.mask,
-    )
+    projected = public_transcript_message(_tool_message(), reader=reader_of(index))
 
     assert projected["facts"]["query"] == MASK_PLACEHOLDER
     assert projected["facts"]["note"] == f"A note: {MASK_PLACEHOLDER}"
@@ -74,11 +71,7 @@ def test_transcript_projection_masks_facts_strings() -> None:
 def test_transcript_tail_masks_facts_strings() -> None:
     index = _index()
 
-    projected = masked_store_message(
-        _tool_message(),
-        protected=frozenset(),
-        mask_reader_text=index.mask,
-    )
+    projected = masked_store_message(_tool_message(), reader=reader_of(index))
 
     assert projected["facts"]["query"] == MASK_PLACEHOLDER
     assert projected["facts"]["note"] == f"A note: {MASK_PLACEHOLDER}"
@@ -97,20 +90,19 @@ async def test_both_event_streams_mask_facts_strings(render: str) -> None:
     }
     event = _event(7, "tool_end", payload)
     renderer: Any = (
-        partial(
-            rest_routes.run_frame,
+        rest_routes.run_event_renderer(
             downloadable_workspaces=None,
             visual_workspaces=None,
             run_id="019893f4-0000-7000-8000-000000000001",
             run_kind="answer",
-            mask_reader_text=index.mask,
+            reader=reader_of(index),
         )
         if render == "rest"
         else partial(
             web_events.browser_frame,
             downloadable_workspaces=None,
             visual_workspaces=None,
-            mask_reader_text=index.mask,
+            reader=reader_of(index),
         )
     )
     rendered: Any = renderer(event)

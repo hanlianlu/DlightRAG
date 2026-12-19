@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Which Run holds each Agent Browser endpoint, in PostgreSQL.
 
-Every process that runs Query workers may execute a Research Run, so the pool's
+Every process that runs Query workers may execute a Run, so the pool's
 leases are shared state (ADR 0032). A lease is live exactly while its holder's Run
 lease is: the same worker and fencing epoch on a running Run whose lease has not
 expired. The Run's own heartbeat therefore renews it without a write of its own, and a

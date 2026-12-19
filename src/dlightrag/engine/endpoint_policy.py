@@ -46,8 +46,8 @@ class EndpointPolicy(BaseModel):
         A name that leads to a private address (``nip.io`` names, ``host.docker.internal``,
         ``metadata.google.internal``) is refused unless the policy allow-lists the host. The
         answer is the resolver's of this moment: pinning the address a call connects to, against
-        a name that changes its answer, is the production clients' to do once they are built
-        from Connections (ADR 0127, slice 3).
+        a name that changes its answer, is not done here or by any client; the deployment's
+        network decides what a Run's process may reach (ADR 0127, ``docs/security.md``).
         """
         self.admit(endpoint)
         await avalidate_public_http_url(endpoint, allow_private_hosts=self.allow_private_hosts)

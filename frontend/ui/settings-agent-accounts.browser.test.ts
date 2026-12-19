@@ -125,7 +125,7 @@ it('lists each website with how the agent signs in there, when it registered, an
   expect(rows[3]!.children[3]!.textContent).to.match(/^\w{3} \d{1,2}, \d{4}$/);
   // The monogram is the site's first letter and decorative, and no row asks for an image.
   expect(rows[0]!.querySelector('[class*=tile]')!.getAttribute('aria-hidden')).to.equal('true');
-  expect(feature.querySelector('img')).to.equal(null);
+  expect(feature.querySelector('img') === null).to.equal(true);
   expect(api.requests.map((request) => `${request.method} ${request.path}`)).to.deep.equal(['GET /web/api/agent-accounts']);
   expect(api.unexpected).to.deep.equal([]);
   expect([...feature.querySelectorAll('[data-remove]')].map((button) => button.getAttribute('aria-label')))
@@ -135,7 +135,7 @@ it('lists each website with how the agent signs in there, when it registered, an
 it('writes each account as three lines where the page is too narrow for a table: the website, how it signs in, and when it last did', async () => {
   const {feature} = await shown(listing(), NARROW);
 
-  expect(feature.querySelector('table')).to.equal(null);
+  expect(feature.querySelector('table') === null).to.equal(true);
   const rows = [...feature.querySelectorAll('li')].map((row) => [...row.querySelectorAll('[class*=itemText] > span')]
     .map((line) => line.textContent!.trim()));
   // An account with no identity on file has no identity line to show.
@@ -157,10 +157,10 @@ it('turns from a table to three-line rows as its pane narrows past 36rem, and ba
   // Just under and just over the line, the way a pane meets it: by being resized while open.
   pane.style.width = '560px';
   await waitFor(() => layout() === 'rows');
-  expect(feature.querySelectorAll('li')).to.have.length(ACCOUNTS.length);
+  expect(feature.querySelectorAll('li').length).to.equal(ACCOUNTS.length);
   pane.style.width = '600px';
   await waitFor(() => layout() === 'table');
-  expect(feature.querySelectorAll('tbody tr')).to.have.length(ACCOUNTS.length);
+  expect(feature.querySelectorAll('tbody tr').length).to.equal(ACCOUNTS.length);
 });
 
 it('shows when an account registered even where it never signed in and there is no room for a table', async () => {
@@ -174,10 +174,10 @@ it('shows when an account registered even where it never signed in and there is 
 it('invites the first account when there is none, and keeps the switch', async () => {
   const {feature} = await shown(listing([]));
 
-  expect(feature.querySelector('table')).to.equal(null);
+  expect(feature.querySelector('table') === null).to.equal(true);
   expect(feature.textContent).to.contain('No accounts yet');
   expect(feature.textContent).to.contain(
-    'When Research meets a website that needs a free account, the agent signs up under its own identity and the account appears here.',
+    'When the agent meets a website that needs a free account, it signs up under its own identity and the account appears here.',
   );
   expect(registration(feature)).not.to.equal(null);
 });
@@ -199,7 +199,7 @@ it('says it could not load, offers Retry, and shows the accounts once a retry re
   retry.click();
 
   await waitFor(() => feature.querySelectorAll('tbody tr').length === 4);
-  expect(feature.querySelector('[role="alert"]')).to.equal(null);
+  expect(feature.querySelector('[role="alert"]') === null).to.equal(true);
   expect(reads).to.equal(2);
   // The Retry that asked is gone, so focus follows to the first control of what answered.
   await waitFor(() => document.activeElement === registration(feature));
@@ -242,8 +242,8 @@ describe('while Settings stays open', () => {
     });
 
     await waitFor(() => reads >= 3);
-    expect(feature.querySelectorAll('tbody tr')).to.have.length(4);
-    expect(feature.querySelector('[role="alert"]')).to.equal(null);
+    expect(feature.querySelectorAll('tbody tr').length).to.equal(4);
+    expect(feature.querySelector('[role="alert"]') === null).to.equal(true);
     expect(heard).to.deep.equal([]);
   });
 
@@ -282,7 +282,7 @@ describe('the sign-up switch', () => {
     expect(caption(feature)).to.equal(
       'This deployment does not allow sign-ups, so the agent only signs in with the accounts below.',
     );
-    expect(feature.querySelectorAll('tbody tr')).to.have.length(4);
+    expect(feature.querySelectorAll('tbody tr').length).to.equal(4);
   });
 
   it('is out of reach when the deployment has not enabled Agent Accounts, and stored accounts can still go', async () => {
@@ -362,7 +362,7 @@ describe('removing an account', () => {
     dialog.querySelector<HTMLButtonElement>('button[value=cancel]')!.click();
     await waitFor(() => !dialog.open && document.activeElement === trigger);
     expect(api.requests.some((request) => request.method === 'DELETE')).to.equal(false);
-    expect(feature.querySelectorAll('tbody tr')).to.have.length(4);
+    expect(feature.querySelectorAll('tbody tr').length).to.equal(4);
   });
 
   it('removes it with one DELETE carrying the CSRF token, shows the view that answers, and keeps focus on the list', async () => {
@@ -461,7 +461,7 @@ describe('removing an account', () => {
     await waitFor(() => heard.length === 1);
 
     expect(heard).to.deep.equal(['Could not remove the account.']);
-    expect(feature.querySelectorAll('tbody tr')).to.have.length(4);
+    expect(feature.querySelectorAll('tbody tr').length).to.equal(4);
   });
 });
 
@@ -469,7 +469,7 @@ describe('what the page never shows', () => {
   it('renders no field at all, so nothing secret can be typed or revealed on it', async () => {
     const {feature} = await shown(listing());
 
-    expect(feature.querySelectorAll('input, textarea, select, [type="password"]')).to.have.length(0);
+    expect(feature.querySelectorAll('input, textarea, select, [type="password"]').length).to.equal(0);
     expect(feature.textContent).not.to.match(/hunter|secret|token/i);
   });
 

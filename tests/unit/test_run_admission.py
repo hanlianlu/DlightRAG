@@ -56,13 +56,12 @@ from dlightrag.engine.runtime.records import (
     RunAdmissionLimitExceededError as RuntimeRunAdmissionLimitExceededError,
 )
 from dlightrag.engine.runtime.records import RunCreation as RuntimeRunCreation
+from tests.support.answer_service import answer_run_request, build_answer_service
 from tests.support.callers import ANONYMOUS as _ANON
 from tests.support.model_connections import StaticRerankers, static_source
-from tests.unit.test_answer_service import _request as answer_request
-from tests.unit.test_answer_service import _service as answer_service
 
-_OWNER = "owner-1"
-_NOW = datetime.datetime(2026, 9, 30, tzinfo=datetime.UTC)
+ANSWER_OWNER = "owner-1"
+ANSWER_NOW = datetime.datetime(2026, 9, 30, tzinfo=datetime.UTC)
 _STORED_RUN = "0199a0a0-0000-7000-8000-0000000000aa"
 _STAGED_RUN = "0199a0a0-0000-7000-8000-0000000000bb"
 # The store's own wording names owner and key; the caller must never see it.
@@ -72,7 +71,7 @@ _PUBLIC_CONFLICT = "Idempotency key was reused with a different request"
 _PUBLIC_LIMIT = "Deployment-wide nonterminal admission limit reached"
 
 
-class _Store:
+class FakeRunStore:
     """Replays and accepts in memory, recording what each kind submitted."""
 
     def __init__(self) -> None:
@@ -97,8 +96,8 @@ class _Store:
             raise self.accept_error
         self.accepted.append((envelope, run_id))
         if self.accept_replays is not None:
-            return RuntimeRunCreation(run=_record(envelope, self.accept_replays), replayed=True)
-        return RuntimeRunCreation(run=_record(envelope, run_id), replayed=False)
+            return RuntimeRunCreation(run=run_record(envelope, self.accept_replays), replayed=True)
+        return RuntimeRunCreation(run=run_record(envelope, run_id), replayed=False)
 
 
 class _Scheduler:
@@ -117,7 +116,7 @@ class _Scheduler:
         self.wakes += 1
 
 
-def _record(envelope: PreparedRunEnvelope, run_id: str) -> RunRecord:
+def run_record(envelope: PreparedRunEnvelope, run_id: str) -> RunRecord:
     return RunRecord(
         run_id=run_id,
         run_kind=envelope.run_kind,
@@ -143,8 +142,8 @@ def _record(envelope: PreparedRunEnvelope, run_id: str) -> RunRecord:
         result=None,
         error_kind=None,
         error_message=None,
-        created_at=_NOW,
-        updated_at=_NOW,
+        created_at=ANSWER_NOW,
+        updated_at=ANSWER_NOW,
         started_at=None,
         finished_at=None,
     )
@@ -163,21 +162,21 @@ class _Kind:
     input_error: type[Exception]
     # Which refusal wins when the input is too large and the runtime is down.
     unavailable_before_oversized: bool
-    build: Callable[[_Store, _Scheduler, Path], Any]
+    build: Callable[[FakeRunStore, _Scheduler, Path], Any]
     submit: Callable[[Any, str | None], Awaitable[RunCreation]]
 
 
-def _answer(store: _Store, scheduler: _Scheduler, _root: Path) -> Any:
-    return answer_service(store=store, coordinator=scheduler)
+def _answer(store: FakeRunStore, scheduler: _Scheduler, _root: Path) -> Any:
+    return build_answer_service(store=store, coordinator=scheduler)
 
 
 async def _submit_answer(service: Any, key: str | None) -> RunCreation:
     return await service.runs.create(
-        request=answer_request(), owner_id=_OWNER, caller=_ANON, idempotency_key=key
+        request=answer_run_request(), owner_id=ANSWER_OWNER, caller=_ANON, idempotency_key=key
     )
 
 
-def _retrieval(store: _Store, scheduler: _Scheduler, _root: Path) -> RetrievalService:
+def _retrieval(store: FakeRunStore, scheduler: _Scheduler, _root: Path) -> RetrievalService:
     service = RetrievalService(
         rerankers=StaticRerankers(),
         pool=AsyncMock(),
@@ -202,7 +201,7 @@ def _retrieval(store: _Store, scheduler: _Scheduler, _root: Path) -> RetrievalSe
 async def _submit_retrieval(service: Any, key: str | None) -> RunCreation:
     return await service.create(
         request=RetrieveRequest(query="q", workspaces=("finance",)),
-        owner_id=_OWNER,
+        owner_id=ANSWER_OWNER,
         idempotency_key=key,
     )
 
@@ -211,7 +210,7 @@ async def _registered(_workspace: str) -> bool:
     return True
 
 
-def _mutation(store: _Store, scheduler: _Scheduler, root: Path) -> CorpusMutationService:
+def _mutation(store: FakeRunStore, scheduler: _Scheduler, root: Path) -> CorpusMutationService:
     return CorpusMutationService(
         source_root=root / "inputs",
         corpus_root=root / "corpus",
@@ -226,7 +225,7 @@ def _mutation(store: _Store, scheduler: _Scheduler, root: Path) -> CorpusMutatio
 async def _submit_mutation(service: Any, key: str | None) -> RunCreation:
     return await service.create_delete(
         workspace="default",
-        submitted_by=_OWNER,
+        submitted_by=ANSWER_OWNER,
         document_ids=["doc-1"],
         idempotency_key=key,
     )
@@ -238,7 +237,7 @@ _KINDS = (
         runtime="Answer",
         run_kind="answer",
         lane="query",
-        scope=("owner", _OWNER),
+        scope=("owner", ANSWER_OWNER),
         retention_seconds=DEFAULT_RUN_RETENTION_SECONDS,
         input_error=AnswerRequestError,
         unavailable_before_oversized=True,
@@ -250,7 +249,7 @@ _KINDS = (
         runtime="Retrieval",
         run_kind="retrieval",
         lane="query",
-        scope=("owner", _OWNER),
+        scope=("owner", ANSWER_OWNER),
         retention_seconds=RETRIEVAL_RUN_RETENTION_SECONDS,
         input_error=RetrievalInputError,
         unavailable_before_oversized=True,
@@ -278,8 +277,8 @@ def kind(request: pytest.FixtureRequest) -> _Kind:
 
 
 @pytest.fixture
-def store() -> _Store:
-    return _Store()
+def store() -> FakeRunStore:
+    return FakeRunStore()
 
 
 @pytest.fixture
@@ -288,7 +287,7 @@ def scheduler() -> _Scheduler:
 
 
 @pytest.fixture
-def service(kind: _Kind, store: _Store, scheduler: _Scheduler, tmp_path: Path) -> Any:
+def service(kind: _Kind, store: FakeRunStore, scheduler: _Scheduler, tmp_path: Path) -> Any:
     return kind.build(store, scheduler, tmp_path)
 
 
@@ -296,7 +295,7 @@ def _stored(kind: _Kind) -> RuntimeRunCreation:
     envelope = PreparedRunEnvelope(
         run_kind=cast(Any, kind.run_kind),
         lane=cast(Any, kind.lane),
-        submitted_by=_OWNER,
+        submitted_by=ANSWER_OWNER,
         access_scope=RunAccessScope(kind=cast(Any, kind.scope[0]), scope_id=kind.scope[1]),
         submission_key="key-1",
         request_fingerprint="stored-fingerprint",
@@ -304,22 +303,22 @@ def _stored(kind: _Kind) -> RuntimeRunCreation:
         accepted_input={},
         retention_seconds=kind.retention_seconds,
     )
-    return RuntimeRunCreation(run=_record(envelope, _STORED_RUN), replayed=True)
+    return RuntimeRunCreation(run=run_record(envelope, _STORED_RUN), replayed=True)
 
 
 async def test_a_keyed_submission_is_replayed_then_accepted_once_and_wakes_the_scheduler(
-    kind: _Kind, store: _Store, scheduler: _Scheduler, service: Any
+    kind: _Kind, store: FakeRunStore, scheduler: _Scheduler, service: Any
 ) -> None:
     creation = await kind.submit(service, "key-1")
 
     [replay] = store.replays
-    assert replay["owner_id"] == _OWNER
+    assert replay["owner_id"] == ANSWER_OWNER
     assert replay["idempotency_key"] == "key-1"
     assert replay["run_kind"] == kind.run_kind
     [(envelope, run_id)] = store.accepted
     assert uuid.UUID(run_id).version == 7
     assert (envelope.run_kind, envelope.lane) == (kind.run_kind, kind.lane)
-    assert envelope.submitted_by == _OWNER
+    assert envelope.submitted_by == ANSWER_OWNER
     assert (envelope.access_scope.kind, envelope.access_scope.scope_id) == kind.scope
     assert envelope.submission_key == "key-1"
     assert envelope.request_fingerprint == replay["idempotency_fingerprint"]
@@ -331,7 +330,7 @@ async def test_a_keyed_submission_is_replayed_then_accepted_once_and_wakes_the_s
 
 
 async def test_an_unkeyed_submission_is_keyed_by_its_own_run_id(
-    kind: _Kind, store: _Store, scheduler: _Scheduler, service: Any
+    kind: _Kind, store: FakeRunStore, scheduler: _Scheduler, service: Any
 ) -> None:
     await kind.submit(service, None)
 
@@ -342,7 +341,7 @@ async def test_an_unkeyed_submission_is_keyed_by_its_own_run_id(
 
 
 async def test_a_retried_key_returns_its_run_even_while_the_runtime_is_down(
-    kind: _Kind, store: _Store, scheduler: _Scheduler, service: Any
+    kind: _Kind, store: FakeRunStore, scheduler: _Scheduler, service: Any
 ) -> None:
     store.replay_result = _stored(kind)
     scheduler.is_started = False
@@ -355,7 +354,7 @@ async def test_a_retried_key_returns_its_run_even_while_the_runtime_is_down(
 
 
 async def test_a_key_reused_with_changed_input_is_the_public_conflict(
-    kind: _Kind, store: _Store, scheduler: _Scheduler, service: Any
+    kind: _Kind, store: FakeRunStore, scheduler: _Scheduler, service: Any
 ) -> None:
     store.replay_error = RuntimeIdempotencyKeyConflict(_STORE_CONFLICT)
 
@@ -369,7 +368,7 @@ async def test_a_key_reused_with_changed_input_is_the_public_conflict(
 
 
 async def test_a_conflict_met_while_accepting_is_the_same_public_conflict(
-    kind: _Kind, store: _Store, scheduler: _Scheduler, service: Any
+    kind: _Kind, store: FakeRunStore, scheduler: _Scheduler, service: Any
 ) -> None:
     store.accept_error = RuntimeIdempotencyKeyConflict(_STORE_CONFLICT)
 
@@ -382,7 +381,7 @@ async def test_a_conflict_met_while_accepting_is_the_same_public_conflict(
 
 
 async def test_the_admission_limit_is_a_public_retryable_refusal(
-    kind: _Kind, store: _Store, scheduler: _Scheduler, service: Any
+    kind: _Kind, store: FakeRunStore, scheduler: _Scheduler, service: Any
 ) -> None:
     store.accept_error = RuntimeRunAdmissionLimitExceededError(_STORE_LIMIT)
 
@@ -396,7 +395,7 @@ async def test_the_admission_limit_is_a_public_retryable_refusal(
 
 
 async def test_an_unstarted_runtime_refuses_before_anything_is_accepted(
-    kind: _Kind, store: _Store, scheduler: _Scheduler, service: Any
+    kind: _Kind, store: FakeRunStore, scheduler: _Scheduler, service: Any
 ) -> None:
     scheduler.is_started = False
 
@@ -411,7 +410,7 @@ async def test_an_unstarted_runtime_refuses_before_anything_is_accepted(
 
 
 async def test_an_admission_slot_closed_under_the_submission_refuses_alike(
-    kind: _Kind, store: _Store, scheduler: _Scheduler, service: Any
+    kind: _Kind, store: FakeRunStore, scheduler: _Scheduler, service: Any
 ) -> None:
     scheduler.admits = False
 
@@ -426,7 +425,7 @@ async def test_an_admission_slot_closed_under_the_submission_refuses_alike(
 
 async def test_an_oversized_prepared_input_is_the_callers_to_fix(
     kind: _Kind,
-    store: _Store,
+    store: FakeRunStore,
     scheduler: _Scheduler,
     service: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -445,7 +444,7 @@ async def test_an_oversized_prepared_input_is_the_callers_to_fix(
 
 async def test_an_oversized_input_meets_a_stopped_runtime_in_each_kinds_order(
     kind: _Kind,
-    store: _Store,
+    store: FakeRunStore,
     scheduler: _Scheduler,
     service: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -461,7 +460,7 @@ async def test_an_oversized_input_meets_a_stopped_runtime_in_each_kinds_order(
 
 
 async def test_other_store_failures_pass_through_untranslated(
-    kind: _Kind, store: _Store, scheduler: _Scheduler, service: Any
+    kind: _Kind, store: FakeRunStore, scheduler: _Scheduler, service: Any
 ) -> None:
     store.accept_error = ConnectionError("store unavailable")
 
@@ -472,7 +471,7 @@ async def test_other_store_failures_pass_through_untranslated(
 
 
 async def test_a_run_the_store_replays_while_accepting_still_wakes_the_scheduler(
-    kind: _Kind, store: _Store, scheduler: _Scheduler, service: Any
+    kind: _Kind, store: FakeRunStore, scheduler: _Scheduler, service: Any
 ) -> None:
     store.accept_replays = _STORED_RUN
 
@@ -483,7 +482,7 @@ async def test_a_run_the_store_replays_while_accepting_still_wakes_the_scheduler
 
 
 async def test_a_linked_answer_acceptance_that_links_nothing_wakes_nothing(
-    store: _Store, scheduler: _Scheduler
+    store: FakeRunStore, scheduler: _Scheduler
 ) -> None:
     class _NoConversation:
         async def replay_run(self, **_call: Any) -> None:
@@ -492,11 +491,11 @@ async def test_a_linked_answer_acceptance_that_links_nothing_wakes_nothing(
         async def accept_run(self, **_call: Any) -> None:
             return None
 
-    service = answer_service(store=store, coordinator=scheduler)
+    service = build_answer_service(store=store, coordinator=scheduler)
 
     linked = await service.runs.accept(
-        request=answer_request(),
-        owner_id=_OWNER,
+        request=answer_run_request(),
+        owner_id=ANSWER_OWNER,
         idempotency_key="key-1",
         idempotency_fingerprint="submission-fingerprint",
         acceptor=_NoConversation(),
@@ -517,7 +516,7 @@ class _Upload:
 
 
 async def test_a_staged_upload_is_accepted_under_its_stage_without_a_separate_replay(
-    store: _Store, scheduler: _Scheduler, tmp_path: Path
+    store: FakeRunStore, scheduler: _Scheduler, tmp_path: Path
 ) -> None:
     service = _mutation(store, scheduler, tmp_path)
     (staged,) = await service.stage_uploads(
@@ -528,7 +527,7 @@ async def test_a_staged_upload_is_accepted_under_its_stage_without_a_separate_re
         workspace="default",
         run_id=_STAGED_RUN,
         staged=staged,
-        submitted_by=_OWNER,
+        submitted_by=ANSWER_OWNER,
         idempotency_key="key-1",
     )
 
@@ -541,7 +540,7 @@ async def test_a_staged_upload_is_accepted_under_its_stage_without_a_separate_re
 
 
 async def test_a_staged_upload_whose_key_another_run_holds_drops_its_stage(
-    store: _Store, scheduler: _Scheduler, tmp_path: Path
+    store: FakeRunStore, scheduler: _Scheduler, tmp_path: Path
 ) -> None:
     service = _mutation(store, scheduler, tmp_path)
     (staged,) = await service.stage_uploads(
@@ -553,7 +552,7 @@ async def test_a_staged_upload_whose_key_another_run_holds_drops_its_stage(
         workspace="default",
         run_id=_STAGED_RUN,
         staged=staged,
-        submitted_by=_OWNER,
+        submitted_by=ANSWER_OWNER,
         idempotency_key="key-1",
     )
 

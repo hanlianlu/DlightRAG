@@ -1,11 +1,12 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """How a Run is assembled: what it resolves its Resources and models to, what it browses with, the
-orchestrator and the Fast answer it is handed, and, at its end, what it closes.
+orchestrator it is handed, and, at its end, what it closes.
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+import datetime
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, cast
@@ -18,10 +19,7 @@ from dlightrag.agent_modules.resources.tools import (
 )
 from dlightrag.application.answer.capabilities import AnswerCapabilityCoordinator
 from dlightrag.application.answer.client_contracts import AnswerEffort
-from dlightrag.application.answer.execution.acceptance import (
-    AnswerHistoryBudget,
-    RetrievalPlanning,
-)
+from dlightrag.application.answer.context import ContextAssembler
 from dlightrag.application.answer.execution.contracts import (
     AnswerExecutorSettings,
     RawRetrieval,
@@ -32,9 +30,7 @@ from dlightrag.application.answer.execution.input import (
     child_model_guidance,
     pinned_model_selectors,
 )
-from dlightrag.application.answer.fast.effects import FastAnswer
 from dlightrag.application.answer.model_runtime import AnswerModelRuntime
-from dlightrag.application.answer.research.context import ContextAssembler
 from dlightrag.application.answer.resources.resolver import AnswerResourceResolver
 from dlightrag.engine.agent.run.agent_browser.accounts import run_agent_accounts
 from dlightrag.engine.agent.run.agent_browser.contracts import AgentBrowserBinding, BrowserHolder
@@ -64,30 +60,25 @@ from dlightrag.engine.runtime.coordinator import RunSession
 class OrchestratorRun:
     """One durable request resolved into what composes it and its exact inputs."""
 
-    #: What composes a Research Run's tools and context; ``None`` for a Fast Run, which holds none.
-    orchestrator: RunOrchestrator | None
+    #: What composes the Run's tools and context.
+    orchestrator: RunOrchestrator
     #: The Run's image budget, shared by everything that admits an image to its request.
     image_budget: RunImageBudget | None
     image_descriptions: list[str]
     query_images: list[dict[str, Any]] | None
     history: PriorTurns
-    #: What a Run resolved to Fast answers with; ``None`` for a Research Run.
-    fast: FastAnswer | None
     current_image_count: int
     workspaces: list[str]
     registry: ResourceRegistry | None
 
 
-def run_browsing(
-    browser: AgentBrowserBinding | None, session: RunSession, accepted: Accepted
-) -> RunBrowsing | None:
-    """What this Research Run browses with, if the deployment has an Agent Browser: the
+def run_browsing(browser: AgentBrowserBinding | None, session: RunSession) -> RunBrowsing | None:
+    """What this Run browses with, if the deployment has an Agent Browser: the
     browser it leases from the pool on first need, and the Agent Accounts it logs in with,
-    and registers with when it may. Fast has no tools and gains no hidden rendering
-    (ADR 0020), so it gets none. The Run's Child-scoped accounts live in this object, so they
+    and registers with when it may. The Run's Child-scoped accounts live in this object, so they
     go with the Run, and only its browser has anything to close.
     """
-    if not accepted.research or browser is None:
+    if browser is None:
         return None
     return RunBrowsing(
         RunAgentBrowser(
@@ -112,7 +103,6 @@ async def prepare_orchestrated_run(
     *,
     retrieve_result: RawRetrieval,
     warm: WorkspaceWarmer,
-    planning: RetrievalPlanning,
     models_runtime: AnswerModelRuntime,
     capabilities: AnswerCapabilityCoordinator,
     resource_resolver: AnswerResourceResolver,
@@ -121,17 +111,12 @@ async def prepare_orchestrated_run(
     protected_index: Callable[[], ProtectedTextIndex] | None,
     modules: Registry,
     bindings: Bindings,
-    query: str,
     workspaces: list[str],
     retrieval: RetrievalOptions,
     filters: MetadataFilter | None,
     resources: list[ResourceInput] | None,
     fetched_bytes_sink: FetchedBytesSink | None = None,
     pinned_image_descriptions: tuple[str, ...],
-    #: A worst case, not the injected text: the capability check that can disable
-    #: recall runs later, and reserving a block recall does not use is the safe
-    #: direction, while under-reserving spends the difference on chunks.
-    worst_case_memory: str = "",
     projected_history: PriorTurns,
     model_profiles: Mapping[ChatModelSelector, ModelProfile],
     resource_identity: str,
@@ -142,6 +127,10 @@ async def prepare_orchestrated_run(
     effort_ceiling: AnswerEffort = "max",
     facts: RunFacts = RunFacts(),
     accepted: Accepted,
+    #: The instant the Run began, which its request states the date and time from.
+    began: datetime.datetime,
+    #: The IANA zone the request named, which the clock line states the Run's start in beside UTC.
+    timezone: str | None = None,
     lineage_loader: LineageResourceLoader | None = None,
     browsing: RunBrowsing | None = None,
 ) -> OrchestratorRun:
@@ -159,7 +148,6 @@ async def prepare_orchestrated_run(
         models=models,
         confirm_image_context=partial(capabilities.pinned_answer_context, bindings),
         fetched_bytes_sink=fetched_bytes_sink,
-        holds_tools=accepted.research,
         resource_identity=resource_identity,
         page_renderer=browsing.browser.render if browsing is not None else None,
     )
@@ -169,152 +157,110 @@ async def prepare_orchestrated_run(
         image_descriptions = list(pinned_image_descriptions)
         orchestrated_run: OrchestratorRun | None = None
 
-        async def retrieve(
-            search_query: str,
-            conversation_history: Sequence[Mapping[str, Any]],
-            *,
-            preserve_query: bool | None,
-        ) -> RetrievalResult:
+        async def retrieve_knowledge_base(search_query: str) -> RetrievalResult:
+            active_history = orchestrated_run.history if orchestrated_run is not None else history
             return await retrieve_result(
                 search_query,
                 bindings=bindings,
                 workspaces=workspaces,
-                conversation_history=conversation_history,
+                conversation_history=active_history.messages,
                 retrieval=retrieval,
                 filters=filters,
                 query_images=resolved.current_images,
                 image_descriptions=image_descriptions,
-                preserve_query=preserve_query,
                 model_profile=models.extract,
             )
 
-        async def retrieve_knowledge_base(search_query: str) -> RetrievalResult:
-            active_history = orchestrated_run.history if orchestrated_run is not None else history
-            # Research states its question and plans it as it was stated.
-            return await retrieve(search_query, active_history.messages, preserve_query=True)
+        tool_model = models_runtime.live_tool_model(
+            bindings,
+            "query",
+            agentic_reasoning=_agent_reasoning_request(
+                child_pins["query"],
+                chosen=agent_effort,
+                ceiling=effort_ceiling,
+                owns_reasoning=bool(bindings.options("query").raw_agentic_reasoning_keys),
+            ),
+        )
 
-        fast: FastAnswer | None = None
-        if not accepted.research:
-            fast = FastAnswer(
-                composer=models_runtime.fast_composer(query_profile),
-                complete=models_runtime.answer_completion(bindings),
-                # Fast's question is rewritten against the conversation, so retrieval
-                # decides whether to keep it as stated.
-                retrieve=partial(retrieve, preserve_query=None),
-                # The calls acceptance fitted, measured again over the durable Session
-                # history this Run actually continues.
-                targets=AnswerHistoryBudget(
-                    query=query,
-                    profiles=model_profiles,
-                    planner_for=partial(planning.planner_for, bindings),
-                    schema=await planning.schema_for(workspaces),
-                    answer_image_policy=capabilities.answer_image_policy,
-                    image_descriptions=image_descriptions,
-                    current_images=resolved.current_images,
-                    memory_text=worst_case_memory,
-                ).fast_targets(),
-                model_profile=query_profile,
-                query_images=resolved.query_images,
-                image_budget=resolved.image_budget,
-            )
-
-        orchestrator: RunOrchestrator | None = None
-        if accepted.research:
-            tool_model = models_runtime.live_tool_model(
+        def resolve_child_model(
+            role: str,
+        ) -> tuple[Callable[..., Any], Callable[..., AsyncIterator[str]], ModelProfile]:
+            if role not in CHAT_MODEL_SELECTORS:
+                raise ValueError(f"unknown child model role: {role}")
+            selected_role = cast(ChatModelSelector, role)
+            pin = child_pins[role]
+            profile = pin.profile
+            # A child runs on its parent's pin, at the level its role was configured with,
+            # under the same ceiling as the Run's own agent.
+            selected = models_runtime.live_tool_model(
                 bindings,
-                "query",
+                selected_role,
                 agentic_reasoning=_agent_reasoning_request(
-                    child_pins["query"],
-                    chosen=agent_effort,
+                    pin,
+                    chosen=None,
                     ceiling=effort_ceiling,
-                    owns_reasoning=bool(bindings.options("query").raw_agentic_reasoning_keys),
+                    owns_reasoning=bool(bindings.options(selected_role).raw_agentic_reasoning_keys),
                 ),
             )
+            return selected, selected.stream_text, profile
 
-            def resolve_child_model(
-                role: str,
-            ) -> tuple[Callable[..., Any], Callable[..., AsyncIterator[str]], ModelProfile]:
-                if role not in CHAT_MODEL_SELECTORS:
-                    raise ValueError(f"unknown child model role: {role}")
-                selected_role = cast(ChatModelSelector, role)
-                pin = child_pins[role]
-                profile = pin.profile
-                # A child runs on its parent's pin, at the level its role was configured with,
-                # under the same ceiling as the Run's own agent.
-                selected = models_runtime.live_tool_model(
-                    bindings,
-                    selected_role,
-                    agentic_reasoning=_agent_reasoning_request(
-                        pin,
-                        chosen=None,
-                        ceiling=effort_ceiling,
-                        owns_reasoning=bool(
-                            bindings.options(selected_role).raw_agentic_reasoning_keys
-                        ),
-                    ),
-                )
-                return selected, selected.stream_text, profile
-
-            resource_reader = None
-            admitted_bytes_reader = None
-            if resolved.registry is not None:
-                resource_reader = make_resource_reader(
-                    resolved.registry,
-                    CONTEXT_POLICY.read_window_tokens(query_profile),
-                    lineage=lineage_loader,
-                )
-                admitted_bytes_reader = make_admitted_bytes_reader(
-                    resolved.registry, lineage=lineage_loader
-                )
-            orchestrator = RunOrchestrator(
-                context_factory=ContextAssembler,
-                hosts=Hosts.of(CorpusHost(retrieve_knowledge_base)),
-                web=resolved.web_sources,
-                registry=resolved.registry,
-                browsing=browsing,
-                model_func=tool_model,
-                stream_model_func=tool_model.stream_text,
-                resource_manifest=resolved.resource_manifest,
-                image_budget=resolved.image_budget,
-                model_profile=query_profile,
-                context_policy=CONTEXT_POLICY,
-                publication_limits=settings.publication,
-                telemetry=telemetry,
-                subagent_host=SubagentHost(
-                    max_concurrency=settings.child_concurrency,
-                    guidance_timeout_seconds=settings.child_guidance_timeout_seconds,
-                    model_guidance=child_model_guidance(
-                        pinned_models, effort_ceiling=effort_ceiling
-                    ),
-                ),
-                resource_viewer=(
-                    make_resource_viewer(resolved.registry, lineage=lineage_loader)
-                    if resolved.registry
-                    else None
-                ),
-                resource_reader=resource_reader,
-                admitted_bytes_reader=admitted_bytes_reader,
-                child_model_resolver=resolve_child_model,
-                child_model_identities={
-                    pin.role: {
-                        **pin.as_json()["fingerprint"],
-                        "reasoning_settings": pin.reasoning_settings,
-                    }
-                    for pin in pinned_models
-                },
-                skills=skills,
-                protected_index=protected_index,
-                modules=modules,
-                accepted=accepted,
-                facts=facts,
+        resource_reader = None
+        admitted_bytes_reader = None
+        if resolved.registry is not None:
+            resource_reader = make_resource_reader(
+                resolved.registry,
+                CONTEXT_POLICY.read_window_tokens(query_profile),
+                lineage=lineage_loader,
             )
+            admitted_bytes_reader = make_admitted_bytes_reader(
+                resolved.registry, lineage=lineage_loader
+            )
+        orchestrator = RunOrchestrator(
+            context_factory=partial(ContextAssembler, began=began, timezone=timezone),
+            hosts=Hosts.of(CorpusHost(retrieve_knowledge_base)),
+            web=resolved.web_sources,
+            registry=resolved.registry,
+            browsing=browsing,
+            model_func=tool_model,
+            stream_model_func=tool_model.stream_text,
+            resource_manifest=resolved.resource_manifest,
+            image_budget=resolved.image_budget,
+            model_profile=query_profile,
+            context_policy=CONTEXT_POLICY,
+            publication_limits=settings.publication,
+            telemetry=telemetry,
+            subagent_host=SubagentHost(
+                max_concurrency=settings.child_concurrency,
+                guidance_timeout_seconds=settings.child_guidance_timeout_seconds,
+                model_guidance=child_model_guidance(pinned_models, effort_ceiling=effort_ceiling),
+            ),
+            resource_viewer=(
+                make_resource_viewer(resolved.registry, lineage=lineage_loader)
+                if resolved.registry
+                else None
+            ),
+            resource_reader=resource_reader,
+            admitted_bytes_reader=admitted_bytes_reader,
+            child_model_resolver=resolve_child_model,
+            child_model_identities={
+                pin.role: {
+                    **pin.as_json()["fingerprint"],
+                    "reasoning_settings": pin.reasoning_settings,
+                }
+                for pin in pinned_models
+            },
+            skills=skills,
+            protected_index=protected_index,
+            modules=modules,
+            accepted=accepted,
+            facts=facts,
+        )
         orchestrated_run = OrchestratorRun(
             orchestrator=orchestrator,
             image_budget=resolved.image_budget,
             image_descriptions=image_descriptions,
             query_images=resolved.query_images,
             history=history,
-            fast=fast,
             current_image_count=resolved.current_image_count,
             workspaces=workspaces,
             registry=resolved.registry,

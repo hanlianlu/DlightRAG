@@ -300,7 +300,7 @@ export interface ConflictNote {
  *  refusal, a 409 that is not that included, says what the server says. */
 export function failureNote(error: unknown, conflict: ConflictNote): TemplateResult {
   if (error instanceof PublicationRefused) {
-    return html`<div class=${shared.note} role="alert" data-failure>
+    return html`<div class="dl-callout" data-tone="alert" role="alert" data-failure>
       <p class=${styles.lead}>${msg('Nothing was published. The first step that failed:', {id: 'models.refused'})}</p>
       <ul class="${shared.list} ${styles.results}" role="list">
         ${error.results.map((item) => html`<li>${placeText(item.where)}
@@ -309,12 +309,12 @@ export function failureNote(error: unknown, conflict: ConflictNote): TemplateRes
     </div>`;
   }
   if (isRevisionConflict(error)) {
-    return html`<div class=${shared.note} role="alert" data-failure data-conflict>
+    return html`<div class="dl-callout" data-tone="alert" role="alert" data-failure data-conflict>
       <p class=${styles.lead}>${conflict.note}</p>
       ${conflict.action ? html`<button type="button" class="dl-btn" @click=${conflict.action.run}>${conflict.action.label}</button>` : nothing}
     </div>`;
   }
-  return html`<p class=${shared.note} role="alert" data-failure>${reasonOf(error)}</p>`;
+  return html`<p class="dl-callout" data-tone="alert" role="alert" data-failure>${reasonOf(error)}</p>`;
 }
 
 /** What sending a command that publishes a revision (a draft, or an old one again) came to: what it answered, or

@@ -7,17 +7,15 @@ logged, and `publish_skill` refuses to create one in the first place.
 
 ## Status
 
-Accepted and implemented. It revises what `disabled_builtin_skills` was documented to allow
-("Global and owner skills with the same names remain discoverable") and the precedence sentence in
-the Agent Skill entry of [domain-language](../domain-language.md). No migration: discovery reads
-the roots it already resolves, so an owner's Skill that collides today is simply not served from
-the next Run.
+Accepted and implemented. Discovery reads the roots it already resolves, so an owner's Skill whose
+name a stronger tier serves is simply not served from the next Run; the Agent Skill entry of
+[domain-language](../domain-language.md) states the same precedence.
 
 ## Context
 
-Precedence was built-in, then global, then owner, with each tier replacing the one below it by
-name, so an owner who published `charts` overrode the product's `charts` for themselves. The
-intent was helpfulness: an owner knows what they want.
+The usual precedence would be built-in, then global, then owner, with each tier replacing the one
+before it by name, so an owner who published `charts` would override the product's `charts` for
+themselves. The intent is helpfulness: an owner knows what they want.
 
 It is the wrong shape for a Skill library, for one reason that is not about authority at all. **A
 Skill's name is how the agent names it.** The catalog is the list a model reads, `load_skill(name)`
@@ -65,9 +63,9 @@ be the version being served.
   from; the name is the interface.
 - **Refusing the deployment.** A global root is a filesystem an operator puts files in, so a
   collision there cannot be refused at write time; it is resolved deterministically and logged.
-- **Renaming a conflicting Skill automatically.** A Skill's name is its author's choice, and the
-  frontmatter requires the name to equal the directory: renaming one would invent a name nobody
-  wrote.
+- **Renaming a conflicting Skill automatically.** A Skill's name is its author's choice, and
+  publication requires the frontmatter name to equal the published name: renaming one would invent
+  a name nobody wrote.
 
 ## Considered options
 

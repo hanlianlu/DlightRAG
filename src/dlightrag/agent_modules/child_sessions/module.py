@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Child Sessions: the kernel's tools, standing where they stand among the Modules'.
+"""Child Sessions: the harness's tools, standing where they stand among the Modules'.
 
 Not a capability a Run holds but how it runs, so this Module has no switch of its own; it is in
 the registry for its place, between Artifacts' tools and Profile Memory's.

@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from dlightrag.engine.agent.session.plan import AGENT_RUN_PLAN_SCHEMA_VERSION
 from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION
 from tests.support.answer_driver import ScriptedRetrieval, answer_world
 
@@ -16,9 +17,7 @@ from tests.support.answer_driver import ScriptedRetrieval, answer_world
 async def test_a_run_holding_evidence_of_another_revision_is_refused_at_the_door(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pinned: str | None
 ) -> None:
-    world = answer_world(
-        monkeypatch, tmp_path, mode="research", retrieval=ScriptedRetrieval(), script=[]
-    )
+    world = answer_world(monkeypatch, tmp_path, retrieval=ScriptedRetrieval(), script=[])
     accepted = world.prepared_input
 
     async def stale(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -40,34 +39,25 @@ async def test_a_run_holding_evidence_of_another_revision_is_refused_at_the_door
 async def test_a_run_accepted_now_pins_the_current_revision(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    world = answer_world(
-        monkeypatch, tmp_path, mode="research", retrieval=ScriptedRetrieval(), script=[]
-    )
+    world = answer_world(monkeypatch, tmp_path, retrieval=ScriptedRetrieval(), script=[])
 
     prepared = await world.prepared_input("q", run_id="run-1", attachments=())
 
     assert prepared["evidence_schema_revision"] == EVIDENCE_SCHEMA_REVISION
 
 
-@pytest.mark.parametrize("mode", ["research", "fast"])
-async def test_a_run_accepted_before_every_mode_was_pinned_a_plan_is_refused_at_the_door(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+async def test_a_run_accepted_under_another_plan_schema_is_refused_at_the_door(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    world = answer_world(monkeypatch, tmp_path, mode=mode, retrieval=ScriptedRetrieval(), script=[])
+    world = answer_world(monkeypatch, tmp_path, retrieval=ScriptedRetrieval(), script=[])
     accepted = world.prepared_input
 
-    async def before_plans(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    async def before_this_schema(*args: Any, **kwargs: Any) -> dict[str, Any]:
         prepared = await accepted(*args, **kwargs)
-        # A Research Run's plan was alone in its field, and a Fast Run had none.
-        prepared.pop("fast_run_plan", None)
-        if mode == "fast":
-            prepared["agent_run_plan"] = None
-        else:
-            prepared["agent_run_plan"]["schema_version"] = 2
-            del prepared["agent_run_plan"]["answer_shape"]
+        prepared["agent_run_plan"]["schema_version"] = AGENT_RUN_PLAN_SCHEMA_VERSION - 1
         return prepared
 
-    monkeypatch.setattr(world, "prepared_input", before_plans)
+    monkeypatch.setattr(world, "prepared_input", before_this_schema)
 
     attempt = await world.run("How many vessel calls?", run_id="run-1", fails=True)
 

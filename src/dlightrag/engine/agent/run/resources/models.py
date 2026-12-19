@@ -30,6 +30,34 @@ class ResourceCursorError(ResourceRegistryError):
     """Raised when a continuation cursor is unknown or bound to another read."""
 
 
+class ResourceOffsetError(ResourceRegistryError):
+    """Raised when a read starts at a line the Resource's text does not have.
+
+    It says what the text is when that is not the Resource's own text: a failed fetch is one line
+    of explanation, and a read past it is told so rather than that the text is short.
+    """
+
+    def __init__(
+        self,
+        offset: int,
+        lines: int,
+        *,
+        extraction_status: str = EXTRACTION_TEXT,
+        note: str | None = None,
+    ) -> None:
+        self.offset = offset
+        self.lines = lines
+        message = (
+            f"offset {offset} is past the end of the text: "
+            f"it has {lines} line{'s' if lines != 1 else ''}"
+        )
+        if extraction_status != EXTRACTION_TEXT:
+            message += f"; extraction_status={extraction_status}"
+        if note:
+            message += f"; {note}"
+        super().__init__(message)
+
+
 class RenderedReadTargetError(ResourceRegistryError):
     """Raised when ``rendered=true`` names a target that is not a Web Resource."""
 
@@ -37,28 +65,6 @@ class RenderedReadTargetError(ResourceRegistryError):
         super().__init__(
             f"rendered=true reads a URL or a Web Resource; {resource_id} is not a Web Resource"
         )
-
-
-class NoAdmittedBytesError(ResourceRegistryError):
-    """Raised when a Web Resource holds no bytes of its own to copy.
-
-    Nothing may fetch or render them for the copy, so the message names the call that makes them.
-    """
-
-    def __init__(self, resource_id: str, *, rendered: bool) -> None:
-        if rendered:
-            message = (
-                f"{resource_id} holds only the Agent Browser's rendering, which is not bytes the "
-                'Resource admitted; open the page with browser(action="navigate", url=...), '
-                'capture it with browser(action="capture"), and materialize the capture\'s '
-                "resource_id"
-            )
-        else:
-            message = (
-                f"{resource_id} holds no admitted bytes yet; read_resource(resource_id={resource_id!r}) "
-                "acquires them, then materialize copies them"
-            )
-        super().__init__(message)
 
 
 class ResourceDecodeError(ResourceRegistryError):
@@ -112,10 +118,10 @@ class ResourceInput:
     """Immutable Run resource: inline bytes, an inert HTTPS link, or a loader.
 
     Exactly one of ``content``, ``url``, or ``loader`` is supplied by the caller.
-    Links stay inert until an explicit read materializes them under full SSRF
+    Links stay inert until an explicit read, view or copy acquires them under full SSRF
     revalidation. ``loader`` is an authorized, execution-local async callable used
     for durable server-owned bytes (e.g. prior Web attachments) that must stay
-    lazy: the registry invokes it only when the model reads or views the
+    lazy: the registry invokes it only when the model reads, copies or views the
     resource, so no path or provider locator is ever exposed.
     """
 
@@ -163,21 +169,43 @@ class VisualHandle:
     label: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ResourceReadResult:
-    """Bounded evidence returned for one resource read."""
+    """One contiguous slice of a Resource's text, the cursor immediately after it, and its source."""
 
     resource_id: str
-    locator: TextWindowLocator | None
-    content: str
     extraction_status: str
-    has_more: bool
-    next_cursor: str | None
+    content: str
+    locator: TextWindowLocator | None = None
+    start_offset: int = 0
+    end_offset: int = 0
+    next_cursor: str | None = None
+    total_chars: int = 0
     visual_handles: tuple[VisualHandle, ...] = field(default_factory=tuple)
     evidence_available: bool = True
     note: str | None = None
     rendered: bool = False
-    """Whether the text is the Web Resource's rendered representation, not its snapshot."""
+
+    @property
+    def has_more(self) -> bool:
+        return self.next_cursor is not None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ResourceFindResult:
+    """The lines of a Resource's text that hold a literal: a few of them, and how many there are.
+
+    It locates and is never evidence: what to cite is read with ``offset``.
+    """
+
+    resource_id: str
+    needle: str
+    lines: tuple[tuple[int, str], ...]
+    matching_lines: int
+    total_lines: int
+    extraction_status: str
+    note: str | None = None
+    rendered: bool = False
 
 
 #: The handle families this system mints. A durable handle is whatever its minter
@@ -206,7 +234,6 @@ __all__ = [
     "PUBLISHED_ARTIFACT_HANDLE_PREFIX",
     "RESOURCE_HANDLE_PREFIXES",
     "is_resource_handle",
-    "NoAdmittedBytesError",
     "ResourceAdmissionError",
     "ResourceConversionError",
     "ResourceConversionRefusedError",
@@ -217,6 +244,8 @@ __all__ = [
     "ResourceNotConvertedError",
     "ResourceNotFoundError",
     "RenderedReadTargetError",
+    "ResourceFindResult",
+    "ResourceOffsetError",
     "ResourceReadResult",
     "ResourceRegistryError",
     "TextWindowLocator",

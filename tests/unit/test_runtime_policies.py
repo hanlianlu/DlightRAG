@@ -25,6 +25,7 @@ from dlightrag.application.policies.targeted import (
     Targeted,
     resolve,
 )
+from dlightrag.application.web_conversations.message_settings import CONVERSATION_MESSAGES
 from tests.support.policy_store import InMemoryPolicyStore
 
 _RULE = {"claim": "email", "value": "intern@example.com", "then": False}
@@ -301,5 +302,52 @@ class TestWhatTheNoticesPolicyHolds:
 
         with pytest.raises(PolicyDocumentError):
             await RuntimePolicies(store=store).write(NOTICES, document, "admin")
+
+        assert store.rows == {}
+
+
+class TestWhatTheConversationMessagesPolicyHolds:
+    """The limits on messages that wake a conversation: one document for the deployment (ADR 0019)."""
+
+    async def test_a_policy_nobody_wrote_holds_the_limits_it_ships_with(self) -> None:
+        settings = await RuntimePolicies(store=InMemoryPolicyStore()).conversation_messages()
+
+        assert (
+            settings.wake_chain_limit,
+            settings.wake_per_hour,
+            settings.wake_per_conversation_per_hour,
+        ) == (20, 60, 12)
+
+    async def test_what_an_administrator_writes_is_read_back_whole(self) -> None:
+        policies = RuntimePolicies(store=InMemoryPolicyStore())
+
+        await policies.write(CONVERSATION_MESSAGES, {"wake_chain_limit": 5}, "admin")
+
+        settings = await policies.conversation_messages()
+        assert (settings.wake_chain_limit, settings.wake_per_hour) == (5, 60)
+        assert settings.wake_per_conversation_per_hour == 12
+
+    @pytest.mark.parametrize(
+        "document",
+        [
+            {"wake_chain_limit": 0},
+            {"wake_chain_limit": 1001},
+            {"wake_per_hour": 0},
+            {"wake_per_hour": "sixty"},
+            {"wake_per_hour": 2.5},
+            {"wake_per_conversation_per_hour": 0},
+            {"wake_per_conversation_per_hour": 10_001},
+            {"wake_per_conversation_per_hour": "twelve"},
+            {"wake_per_conversation_per_hour": 1.5},
+            {"depth": 1},
+        ],
+    )
+    async def test_a_document_that_does_not_fit_is_refused_and_nothing_is_kept(
+        self, document: dict[str, Any]
+    ) -> None:
+        store = InMemoryPolicyStore()
+
+        with pytest.raises(PolicyDocumentError):
+            await RuntimePolicies(store=store).write(CONVERSATION_MESSAGES, document, "admin")
 
         assert store.rows == {}

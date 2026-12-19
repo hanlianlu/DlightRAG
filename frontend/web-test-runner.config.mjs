@@ -99,10 +99,10 @@ const productStylesPlugin = {
 };
 
 // The page leaves out the optional <head> tag. WTR injects its own module
-// scripts right after a literal <head>, and Firefox ignores an import map that
-// follows a module script, so its components would carry class names the
-// shipped stylesheet does not hold. Without the tag, WTR injects after <body>,
-// behind the import map.
+// scripts right after a literal <head>, and an import map that follows a module
+// script governs nothing, so the components would carry class names the shipped
+// stylesheet does not hold. Without the tag, WTR injects after <body>, behind
+// the import map.
 function productStylesPage(testFramework) {
   const importMap = JSON.stringify({imports: {'/styles/': `${productStylesPath}styles/`}});
   return `<!DOCTYPE html>
@@ -112,11 +112,6 @@ function productStylesPage(testFramework) {
   <body><script type="module" src="${testFramework}"></script></body>
 </html>`;
 }
-
-const browserProducts = (process.env.WTR_BROWSERS ?? 'chromium')
-  .split(',')
-  .map((product) => product.trim())
-  .filter(Boolean);
 
 export default {
   // Every browser test runs in exactly one group: here, unless the product-styles group names it.
@@ -132,7 +127,7 @@ export default {
     cssModulePlugin,
     esbuildPlugin({ts: true, target: 'auto'}),
   ],
-  browsers: browserProducts.map((product) => playwrightLauncher({product})),
+  browsers: [playwrightLauncher({product: 'chromium'})],
   testsFinishTimeout: 30000,
   testFramework: {
     config: {

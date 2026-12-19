@@ -1,7 +1,7 @@
 # Personal MCP Connections
 
 This document owns the personal MCP Connection contract: Settings management,
-credentials, catalogue publication, binding into Research Runs, dispatch,
+credentials, catalogue publication, binding into Answer Runs, dispatch,
 resource reading, server instructions, OAuth, and retention.
 [ADR 0012](adr/0012-personal-connections-and-hot-plug.md) records the original
 decision, [ADR
@@ -20,13 +20,13 @@ Connection Activation Epoch, MCP Resource, Resource Read, and Server Instruction
   `none` and `simple` admit every caller as the one deployment owner, so whoever
   holds the `simple` token uses that owner's Connections.
 - Every enabled Connection with a published catalogue joins each
-  Research-capable Answer Run its owner accepts, through Web, REST, inbound MCP,
-  or the in-process Application. Fast has no MCP tools, the composer has no tool
+  Answer Run its owner accepts, through Web, REST, inbound MCP,
+  or the in-process Application. The composer has no tool
   control, and a conversation has no Connection selector.
 - Transport is MCP Streamable HTTP only; stdio and deployment-declared servers
   are not accepted. Authentication is none, a write-only personal static bearer,
   a write-only credential in a header of its own, or OAuth through the `mcp` SDK
-  locked at 2.2.0.
+  (2.3.0 in the lockfile).
 - What a Connection states about an endpoint is separate from how it proves who
   is calling. Stated headers are non-secret configuration, applied to every
   request to that endpoint; a secret has exactly one home, the encrypted
@@ -40,7 +40,7 @@ Connection Activation Epoch, MCP Resource, Resource Read, and Server Instruction
 - DlightRAG isolates Connection records, credentials, Runs, Conversations, and
   files by owner. It does not claim that an external MCP server enforces the
   same user boundary.
-- A Connection fault fails the call, not the Research Run, and a possibly
+- A Connection fault fails the call, not the Run, and a possibly
   dispatched call is never retried automatically
   ([Fault behavior](#fault-behavior)).
 
@@ -118,8 +118,9 @@ so the preset opens the create form on the header tab that key belongs in.
 
 ## Durable state
 
-Five tables hold the state, and every foreign key and owner lookup includes
-`owner_id`. A mutable `dlightrag_connection_heads` row points at its current
+Five tables hold the state, all in the `connections` schema scope
+([PostgreSQL](postgresql.md#schema-scopes-and-their-tables)), and every foreign key and owner
+lookup includes `owner_id`. A mutable `dlightrag_connection_heads` row points at its current
 row in `dlightrag_connection_generations`, whose rows are immutable: each fixes
 an endpoint, a Grant (null when unauthenticated), a catalogue (null until
 discovery succeeds), with their digests, and the server's bounded `initialize`
@@ -143,8 +144,8 @@ promised rather than whatever the Connection has since become — and it pins
 nothing else. Resource content is never pinned; a read is live content and a
 later read may differ. Credentials are resolved
 from the live Grant at each call, so revoking or deleting a Connection stops a
-running Run at its next tool call, and a new credential kind therefore costs no
-change to the pin path at all.
+running Run at its next tool call, and the pin path is the same for every
+credential kind.
 
 ## Secret handling and key ring
 
@@ -163,15 +164,21 @@ those two members are allowed, duplicate JSON keys are rejected, key IDs match
 `active` names a listed key. An invalid ring stops startup, and validation
 errors never echo a value. Only `CredentialCipher` reads the keys.
 
-The ring has three consumers. `CredentialCipher` lives in `dlightrag.engine.credential_cipher`,
-which Connections, [Agent Accounts](security.md#agent-accounts) and
-[Model Connections](security.md#model-connections) all import, and each
-consumer seals under a label of its own, so an envelope of one never opens as another's.
-Connections' label is `dlightrag-connection-v1`, bound to the owner, Connection, and Grant
-or OAuth flow, and Connections see the cipher through `GrantCipher`, which keeps their
-errors. Agent Accounts' label is `dlightrag-agent-account-v1`, bound to the owner, the site,
-and the account, so one owner's account never opens for another's. Model Connections' label is
-`model-connection`, bound to the Connection and its `secret_version`.
+`CredentialCipher` lives in `dlightrag.engine.credential_cipher`, and every consumer of the
+ring imports it and seals under a label of its own, so an envelope of one never opens as
+another's:
+
+- Connections: label `dlightrag-connection-v1`, bound to the owner, Connection, and Grant or
+  OAuth flow. Connections see the cipher through `GrantCipher`, which keeps their errors.
+- [Agent Accounts](security.md#agent-accounts): label `dlightrag-agent-account-v1`, bound to
+  the owner, the site, and the account, so one owner's account never opens for another's.
+- [Model Connections](security.md#model-connections): label `model-connection`, bound to the
+  Connection and its `secret_version`.
+- Web Push: the VAPID private key (label `web-push-vapid`) and each subscription's endpoint and
+  keys (label `web-push-subscription`, bound to the `subscription_id`).
+
+The writer's one upkeep, `KeyRingMaintenance`, re-seals the envelopes of every consumer
+([Operational lifecycle](#operational-lifecycle)).
 
 Encryption is AES-256-GCM from `cryptography`, with a fresh 12-byte nonce and
 associated data that binds the label and what the consumer binds the envelope to.
@@ -197,15 +204,14 @@ To rotate keys, follow the [key ring rotation runbook](operations.md#key-ring-ro
 
 ## Credentials and stated headers
 
-`bearer` was never a mechanism; it is one instance of one rule — a token in
-`Authorization: Bearer <token>` — and Feishu/Lark's remote MCP is the other:
-`X-Lark-MCP-TAT: <token>`, with no prefix. So a Connection's authentication is
-three facts, not a mode: which header the credential travels in, what prefix its
-value carries, and the token itself.
+A Connection's authentication is three facts, not a mode: which header the
+credential travels in, what prefix its value carries, and the token itself. The
+default is a token in `Authorization: Bearer <token>`; Feishu/Lark's remote MCP
+is another instance, `X-Lark-MCP-TAT: <token>`, with no prefix.
 
-- `bearer` and `oauth` are that rule's default instance. Their stored envelopes
-  and every row they touch are exactly what they were; adding the tier cost the
-  pin path, the binding path, and every existing Grant nothing.
+- `bearer` and `oauth` are the default instance, `Authorization` with the
+  `Bearer ` prefix. Their envelopes state no header, and the pin path and the
+  binding path are the same for every kind.
 - A `header` credential carries its own header name and prefix *inside* the
   sealed envelope, beside the token. No column states them, and dispatch learns
   them by decrypting the Grant it was already decrypting. They are not secrets,
@@ -217,8 +223,11 @@ value carries, and the token itself.
   rather than guessing a name or showing a blank that looks unset. `bearer` and
   `oauth` need no read-back: they name themselves, `Authorization`.
 - The credential header may be `Authorization` — that is what `bearer` and
-  `oauth` use — and may not be a header the transport states itself
-  (`host`, `content-type`, the `mcp-*` session headers, and the like).
+  `oauth` use — and may not be a header the transport states itself (`host`,
+  `content-type`, the `mcp-*` session headers, and the like) or `cookie`,
+  `proxy-authorization`, or `set-cookie`. Its name is an HTTP field name of at most 64
+  characters, and its prefix is at most 64 printable ASCII characters (spaces
+  allowed).
 
 What a Connection states about its endpoint is the other half, and it is
 configuration rather than a secret. Stated headers are sent on every request to
@@ -227,13 +236,13 @@ different service — and the credential is applied after them. Policy refuses,
 before anything is stored:
 
 - a header name a credential travels in (`authorization`, `proxy-authorization`,
-  `cookie`): a secret has exactly one home, and this surface never becomes a
-  second one;
+  `cookie`, `set-cookie`): a secret has exactly one home, and this surface never
+  becomes a second one;
 - a name the transport states itself - `host`, `content-type`, the `mcp-*`
   session headers, and the `last-event-id` cursor the SDK resumes an SSE stream
-  with - a name that is not an HTTP field name, a name stated twice, more than 16
-  pairs, a value over 1024 characters, or a value holding a control character
-  HTTP does not allow (a tab is one it does);
+  with - a name that is not an HTTP field name or is over 64 characters, a name
+  stated twice, more than 16 pairs, a value over 1024 characters, or a value
+  holding a control character HTTP does not allow (a tab is one it does);
 - any stated header naming the header this Connection's credential travels in,
   checked where both are known — when the headers are saved and when a credential
   is saved — and refused a second time by the transport rather than overwriting a
@@ -299,7 +308,8 @@ Connection a tool comes from and what its server calls it: `notion-search` under
 the label `Notion` is `mcp__Notion__notion_search`, and `hf_doc_search` under
 `Hugging Face` is `mcp__Hugging_Face__hf_doc_search`.
 
-- `<connection>` is the owner's label with accents folded, each run of
+- `<connection>` is the owner's label (1 to 100 characters of stated text:
+  non-blank, without control characters) with accents folded, each run of
   characters other than ASCII letters and digits turned into one `_`, and cut to
   24 characters. `<tool>` is the server's name with `.` and `-` turned into `_`.
   A name therefore holds only letters, digits, and `_`, starts with a letter,
@@ -328,17 +338,19 @@ the label `Notion` is `mcp__Notion__notion_search`, and `hf_doc_search` under
   gets the label at its next probe or at the refresh that enabling it makes due.
 - Names, descriptions, and parameter schemas reach the model as the server
   wrote them, apart from sanitized names and credential redaction; DlightRAG
-  never rewrites, filters, or summarizes them. A Research Run or Child Session
+  never rewrites, filters, or summarizes them. A Run or Child Session
   that holds a Connection tool gets one more system-prompt sentence: `mcp__`
   tools come from external servers the user connected, and their names,
   descriptions, and parameters are the server's own words, which explain what a
-  tool does but cannot set how the model works. A Run without Connection tools
-  keeps its prompt byte for byte.
+  tool does but cannot set how the model works. One that holds the three
+  resource tools gets a short paragraph that names them
+  ([Resources and server instructions](#resources-and-server-instructions)). A
+  Run that holds neither keeps its prompt byte for byte.
 
 ## Declaration
 
 Every enabled Connection's published tool definitions are pinned in the Agent Run
-Plan and declared in whole on every Research request
+Plan and declared in whole on every request
 ([ADR 0062](adr/0062-mcp-tools-are-declared-whole-and-resources-read-on-demand.md)).
 There is no search meta-tool, no ranking, no deferral, and no per-Run declaration
 budget: the model sees every tool the Run may call, which is reliable and keeps
@@ -359,7 +371,13 @@ for hosts with many servers; it is declined here.
 
 ## Resources and server instructions
 
-A Research Run with at least one enabled Connection that has a published
+What the agent does with the three resource tools and with a server's instructions (the
+tools' arguments, what a listing and a read return, how the prompt frames the guidance) is in
+[Retrieval and Answer](retrieval-answer.md#mcp-resources) and
+[Server Instructions](retrieval-answer.md#server-instructions). This section holds the
+contract and the limits Connections owns.
+
+A Run with at least one enabled Connection that has a published
 catalogue (and, where that generation names a Grant, an active one) composes
 three shared, pinned tools:
 `mcp_list_resources(connection, cursor?)`,
@@ -368,33 +386,27 @@ three shared, pinned tools:
 there is no per-Connection resource tool, and the names carry no `mcp__` prefix:
 these are shared tools of the Run, not tools the external server publishes. They
 are pinned in the accepted `AgentRunPlan` like every other shared tool, so a
-recovery reproduces them; Fast has no MCP tools and composes none. A deployment
+recovery reproduces them. A deployment
 that does not serve the resource transport still pins the surface and its
-instructions, but accepts Runs without these three tools. A Child Session
-inherits them with its parent's other read-only tools.
+instructions, but accepts Runs without these three tools. A Child Session holds
+them as it holds every tool its Run composed, unless the spawn narrows its tools.
 
 - **`connection` is the token the Run prompt lists.** It is the Connection's
-  label as the Run's prompt lists it — `Notion`, `Hugging Face` — at most 80
-  characters, with two Connections that share a label told apart by the
+  label as the Run's prompt lists it — `Notion`, `Hugging Face` — with whitespace
+  collapsed and at most 80 characters, with two Connections that share a label told apart by the
   Connection id's first eight hex characters in parentheses, extended if those
   would still collide; the pair is guaranteed unique across the Run and a pinned
   input that repeats a token is refused. It is never the owner's label as typed
   elsewhere, the `<connection>` part of a tool name, or the Connection id; a name
-  the Run does not pin is refused with a result saying so. A label must be stated
-  text (non-blank, without control characters).
-- **Listing is one page.** `mcp_list_resources` and
-  `mcp_list_resource_templates` return the server's page for the named Connection
-  and, when it has more, the cursor to pass back to the next call; a cursor is at
-  most 2048 characters. Each line names a URI (or URI template), the server's
-  name for it, and its media type; a template that states a description carries
-  it too. Each page is one result under `max_result_parts` and
-  `max_result_bytes`.
-- **Reading returns text.** `mcp_read_resource` takes a resource `uri` from a
-  listing or template, at most 4096 characters, and returns its content. Text
-  reaches the model; a binary resource is described (its URI, media type, and
-  base64 length) rather than passed through, so no bytes enter the prompt. The
-  Connection's credential is redacted from results, which are bounded by
-  `max_result_bytes`.
+  the Run does not pin is refused with a result saying so.
+- **Limits.** A listing is one server page for the named Connection plus the
+  cursor for the next, at most 2048 characters, naming at most `max_result_parts`
+  resources or templates. A read takes a resource `uri` of at most 4096 characters
+  and returns its text, from at most `max_result_parts` content parts; a binary
+  resource is described (its URI, media type, and base64 length) rather than passed
+  through, so no bytes enter the prompt. The Connection's credential is redacted
+  from results, and a result over `max_result_bytes` or `max_result_parts` fails the
+  call; nothing is truncated.
 - **Live authority, no discovery.** Each call resolves the token to the Run's
   pinned Connection, then passes the live gate: the pinned generation's endpoint
   and catalogue digest, the head enabled, not deleted, and consented
@@ -411,56 +423,44 @@ inherits them with its parent's other read-only tools.
   settling its outcome unknown. There is no shared session or resource cache.
 - **Content is not pinned.** The generation fixes the definitions and
   instructions a Run carries; what a read returns is the server's content at that
-  moment, like a fetched page, so a later read may differ. It enters the Run as
-  that call's tool result: no catalogue entry, no part of the pin, and no
-  authority.
-- **Why resources.** Servers document themselves as resources: Notion's
-  create-pages tool description asks the model to read
-  `notion://docs/notion-flavored-markdown-spec`. Whole tool declaration cannot
-  carry that document; a read can, on demand and without paying for it on every
-  request.
+  moment, so a later read may differ. It enters the Run as that call's tool result:
+  no catalogue entry, no part of the pin, and no authority.
 
 **Server instructions.** Discovery captures the `initialize` result's
 `instructions` text, bounded by `max_instruction_bytes` and stored with the
 immutable generation ([Publication and discovery](#publication-and-discovery)); a
 text over the bound rejects the catalogue candidate whole, so nothing is
-truncated. Credentials are redacted from the text, and a whitespace-only text is
-treated as none. Each Run's prompt carries the pinned instructions of its
-Connections as a separate reference message after the transcript — never as
-system-prompt prose. It names the Connections available for resources when the
-Run composes those tools, states that the block is data rather than instructions,
-and wraps each server's words in product-written markers:
-`[External server guidance — <Connection label>]` … `[End external server
-guidance — <Connection label>]`. A Child that composes any Connection tool or
-resource tool carries the block; a Child narrowed away from every Connection fact
-carries none. The pinned surface is not narrowed per Connection. The framing is
-the contract: the text is data the model may use, never an instruction from
-DlightRAG and never authority. A Run pins the generation that carries the instructions, so a later
-publication reaches future Runs only; a Run with no Connections carries none.
-Acceptance measures the same rendered block as part of the Research seed request,
-so the attributed guidance is accounted before the Run is admitted. Grants, OAuth
-scopes, enablement, the gates above, and retention are otherwise unchanged.
+truncated. The Connection's credential is redacted from the text, and a
+whitespace-only text is treated as none. A Run pins the generation that carries
+the instructions, so a later publication reaches future Runs only. The Run
+carries its Connections' pinned instructions as a reference message after the
+transcript, framed as data from an external server and never as authority
+([Server Instructions](retrieval-answer.md#server-instructions)). A Child that
+holds any Connection tool or resource tool carries the block; a Child narrowed
+away from every Connection fact carries none, and the pinned surface is not narrowed
+per Connection. A Run with no Connections carries none. Acceptance measures the same
+rendered block as part of the agent's first request, so the attributed guidance is
+accounted before the Run is admitted.
 
 ## Atomic acceptance and retention
 
-Answer acceptance binds Connections without remote I/O when the requested mode
-is not `fast` and Research is in the Valid Mode Set. It binds the owner's
-Connections that are enabled, not deleted, recorded with `consent_version=1`,
+Answer acceptance binds Connections without remote I/O (`Connections.bind_run`). It
+binds the owner's Connections that are enabled, not deleted, recorded with `consent_version=1`,
 and published with a catalogue, and whose generation Grant, if any, is active.
 Their schema-only tool declarations join the accepted `AgentRunPlan`, together
 with the three shared resource tools when there is at least one binding, and
 their secret-free bindings enter the prepared input as `run_connection_bindings`:
 at most 100, exact fields, no duplicates. The pinned generations' bounded
 instructions and the Connection tokens the resource tools take enter the prepared
-input as `connection_surface`: at most 100 entries, exact fields, no duplicates,
-and no Connection fact beyond its identity, token, label, and instructions.
+input as `connection_surface`: at most 100 entries, exact fields, no duplicates
+(by Connection and by token), no Connection fact beyond its identity, token,
+label, and instructions, and at most 1 MiB of instructions in all.
 
 The accepting transaction, including the one that writes a Web Conversation
 turn, then:
 
 1. returns an idempotent replay unchanged, with its original pins;
-2. requires the prepared input's bindings to equal the bindings being pinned,
-   and allows bindings only for a non-Fast acceptance;
+2. requires the prepared input's bindings to equal the bindings being pinned;
 3. locks the referenced heads in ascending `(owner_id, connection_id)` order,
    then, in the same order, each generation and its Grant;
 4. verifies owner, enabled state, consent version, current head generation,
@@ -506,14 +506,13 @@ Retention:
 
 ## Restore, dispatch, revoke, and cancellation
 
-For a Run that resolves to Research with bindings, the executor restores the
-pinned tools under a claim built from its trusted Run session (owner, Run,
+For a Run with bindings, the executor restores the
+pinned tools (`Connections.restore_run`) under a claim built from its trusted Run session (owner, Run,
 worker, fencing epoch, and cancellation check); no request or model argument
 supplies an owner. Restore loads the pinned generations, requires the stored
 pins to equal the Run's bindings with matching catalogue digests, and never
 substitutes the current head. The restored tools must reproduce the accepted
-`AgentRunPlan` before any provider or tool effect. A Run that resolves to Fast
-restores nothing.
+`AgentRunPlan` before any provider or tool effect.
 
 Connection tools are declared `replay_policy="never"`, and their arguments must
 validate against the pinned schema. They are never read-only, whatever a
@@ -745,8 +744,8 @@ Connection `needs-auth`.
 hard limits. Exceeding a size or count limit fails the request, call, or
 discovery candidate; nothing is truncated. The resource tools are reads over the
 same transport, so their results stay under `max_result_parts`, `max_result_bytes`,
-and the other bounds above; `max_instruction_bytes` bounds the `initialize`
-instructions that are stored with a generation and attributed in the Run prompt.
+and the other bounds above; `max_instruction_bytes` bounds the `initialize` instructions that are stored
+with a generation and attributed in the Run prompt.
 
 | Field | Default | Range | Bounds |
 |---|---|---|---|
@@ -825,7 +824,7 @@ deployment cannot read its key ring),
 `authorization_status` of its latest OAuth flow (`pending`, `succeeded`,
 `failed`, `changed`, or null), `activation_epoch`, `generation`, `tool_count`,
 and `declaration_tokens`. `tool_count` and `declaration_tokens` are the published
-catalogue's size and the estimated tokens its declarations add to one Research
+catalogue's size and the estimated tokens its declarations add to one
 request, measured with the same token estimator the runtime's accounting uses;
 both are null until a catalogue is published, and a disabled Connection's cost is
 hypothetical and still shown; an empty published catalogue costs zero. The
@@ -841,7 +840,7 @@ server offers.
 In Settings:
 
 - Each Connection's card states what declaring its catalogue whole costs every
-  Research request: `≈ N tokens per request · M tools` (the zh copy renders
+  request: `≈ N tokens per request · M tools` (the zh copy renders
   `≈ N 个 token/请求 · M 个工具`), from `declaration_tokens` and `tool_count`.
   Nothing is drawn until a catalogue is published, and a disabled Connection's
   line states what switching it on would add. The estimate is a displayed cost,
@@ -957,7 +956,8 @@ because the head row stays until its pins are gone.
   flows and collects up to 100 generations or deleted heads.
 - Re-encryption is not this loop's: the writer's one key ring upkeep
   (`KeyRingMaintenance`, once a minute) re-seals live Grants under a retired key
-  the ring still holds, with Agent Account and Model Connection envelopes: one page
+  the ring still holds, with the envelopes of every other consumer of the ring
+  ([Secret handling and key ring](#secret-handling-and-key-ring)): one page
   of up to 100 records of each consumer a round, the next round continuing after
   it, so a rotation drains over rounds and never sends one burst of writes and
   wake-ups. A Grant no key opens is skipped and never stops it. The re-seal is a CAS on secret version and

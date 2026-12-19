@@ -10,11 +10,15 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, replace
 from functools import partial
+from typing import Literal
+
+import httpx
 
 from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
 )
 from dlightrag.engine.agent.run.resources.formatting import (
+    format_resource_find,
     format_resource_read,
     resource_read_continuation,
 )
@@ -31,6 +35,7 @@ from dlightrag.engine.agent.run.resources.models import (
     ResourceCursorError,
     ResourceNotConvertedError,
     ResourceNotFoundError,
+    ResourceOffsetError,
     ResourceRegistryError,
 )
 from dlightrag.engine.agent.run.resources.registry import ResourceEffectOwner, ResourceRegistry
@@ -49,6 +54,8 @@ from dlightrag.engine.agent.tools.contracts import (
     AdmittedBytesReader,
     EvidenceSourceFact,
     ResourceAttachmentBytes,
+    ResourceCopy,
+    SourceReachFact,
     ToolEffects,
     ToolResult,
     ToolRuntime,
@@ -78,7 +85,7 @@ def _placement(resource_id: str, label: str) -> str:
     """The one line that tells the Model how to put these pixels in front of the reader.
 
     A Model handed a picture has no way to guess the placement grammar, and until it is told, the
-    only thing it can do with an image it fetched is describe it -- which is what a Research Run on
+    only thing it can do with an image it fetched is describe it -- which is what a Run on
     an empty corpus used to do, three turns running, because the Answer had no way to carry an image
     the Agent had looked at. Naming the placement beside the bytes it addresses keeps the grammar in
     one place, and mirrors how an Artifact attachment already hands back its own ``artifact:`` link.
@@ -88,6 +95,17 @@ def _placement(resource_id: str, label: str) -> str:
     original the Run happened to fetch.
     """
     return f"\nTo show the reader this image: ![{label}](evidence:{resource_id})"
+
+
+def _settled(
+    registry: ResourceRegistry, resource_id: str, *, rendered: bool
+) -> tuple[ResourceAttachmentBytes, ...]:
+    """What settles with a read of a Resource: its conversion view, and its rendering when the
+    read returned that, so recovery restores both."""
+    return (
+        *registry.conversion_effects(resource_id),
+        *(registry.rendered_effects(resource_id) if rendered else ()),
+    )
 
 
 def _stale_cursor_refusal(exc: ResourceCursorError) -> str:
@@ -239,10 +257,26 @@ def make_resource_reader(
         elif registry.loads_on_read(resource_id):
             await runtime.in_source_order()
         try:
+            if request.find is not None:
+                found = await registry.find(
+                    resource_id,
+                    request.find,
+                    max_window_tokens=max_window_tokens,
+                    rendered=request.rendered,
+                    effect_owner=_effect_owner(runtime),
+                )
+                # A search only locates, so it admits no evidence: a line is cited by reading it.
+                return ToolResult.text(
+                    format_resource_find(found),
+                    effects=ToolEffects(
+                        attached_resources=_settled(registry, resource_id, rendered=found.rendered)
+                    ),
+                )
             result = await registry.read(
                 resource_id,
                 max_window_tokens=max_window_tokens,
-                focus=request.focus,
+                offset=request.offset,
+                limit=request.limit,
                 cursor=request.cursor,
                 rendered=request.rendered,
                 effect_owner=_effect_owner(runtime),
@@ -252,32 +286,36 @@ def make_resource_reader(
                 "extraction_status=safety_refused; no evidence admitted. Do not retry another parser or renderer around the restriction.",
                 is_error=True,
                 effects=ToolEffects(
-                    attached_resources=(
-                        *registry.conversion_effects(resource_id),
-                        *registry.rendered_effects(resource_id),
-                    )
+                    attached_resources=_settled(registry, resource_id, rendered=True)
                 ),
             )
+        except ResourceOffsetError as exc:
+            return ToolResult.text(
+                str(exc),
+                is_error=True,
+                effects=ToolEffects(
+                    attached_resources=_settled(registry, resource_id, rendered=request.rendered)
+                ),
+            )
+        # A window the Run holds as evidence is a read of the Resource; a failed extraction is not.
+        admitted = result.evidence_available and bool(result.content.strip())
         effects = (
             _evidence_effects(
                 result.resource_id,
                 registry.evidence_source(result.resource_id, text=True, rendered=result.rendered),
+                passages=(result.content,),
             )
             if result.evidence_available
             else ToolEffects()
         )
-        # A rendering settles with the read that returned it, so recovery restores it.
-        effects = replace(
-            effects,
-            attached_resources=(
-                *registry.conversion_effects(result.resource_id),
-                *(registry.rendered_effects(result.resource_id) if result.rendered else ()),
-            ),
-        )
         return ToolResult.text(
             format_resource_read(result),
             protected_text=resource_read_continuation(result),
-            effects=effects,
+            effects=replace(
+                effects,
+                attached_resources=_settled(registry, resource_id, rendered=result.rendered),
+                reached=_reached(registry, result.resource_id, "read") if admitted else (),
+            ),
         )
 
     async def read(request: ResourceReadRequest, runtime: ToolRuntime) -> ToolResult:
@@ -340,8 +378,8 @@ def make_resource_viewer(
             resource_id = registry.canonical_resource_id(resource_id)
             held_rendering = held[1]
         provenance = registry.evidence_source(resource_id, rendered=held_rendering)
-        # Each label names the document too: a later turn, or a Fast follow-up that
-        # sees the image without this call, has no manifest that maps the id to it.
+        # Each label names the document too: a later turn that sees the image without this
+        # call has no manifest that maps the id to it.
         name = provenance["title"]
         parts = []
         attached = []
@@ -491,6 +529,8 @@ def make_resource_viewer(
                     *(registry.rendered_effects(resource_id) if held_rendering else ()),
                     *attached,
                 ),
+                # Pixels of the original are put in front of the model: that is a read of it too.
+                reached=_reached(registry, resource_id, "read"),
             ),
         )
 
@@ -518,32 +558,70 @@ def make_resource_viewer(
 def make_admitted_bytes_reader(
     registry: ResourceRegistry, *, lineage: LineageResourceLoader | None = None
 ) -> AdmittedBytesReader:
-    """The Host's way to the bytes ``materialize`` copies.
+    """Acquire workspace copies on demand. A product restore only uses held bytes."""
 
-    An earlier turn's handle is adopted first, as ``view`` adopts one: a copy needs only the
-    bytes, so no stored conversion view is required.
-    """
-
-    async def admitted(resource_id: str, runtime: ToolRuntime) -> AdmittedBytes:
-        return await registry.admitted_bytes(resource_id, effect_owner=_effect_owner(runtime))
-
-    async def reader(resource_id: str, runtime: ToolRuntime) -> AdmittedBytes | ToolResult:
+    async def reader(
+        target: str | ResourceCopy, runtime: ToolRuntime
+    ) -> AdmittedBytes | ToolResult:
+        if isinstance(target, str):
+            resource_id, format = target, None
+        else:
+            # A url the public-host policy refuses raises here, exactly as read_resource's does.
+            resource_id = target.resource_id or registry.register_agent_url(target.url or "")
+            format = target.format
         try:
-            return await _call_adopting_earlier(
-                partial(admitted, resource_id, runtime),
+            admitted = await _call_adopting_earlier(
+                partial(
+                    registry.admitted_bytes,
+                    resource_id,
+                    effect_owner=_effect_owner(runtime),
+                    format=format,
+                ),
                 resource_id=resource_id,
                 lineage=lineage,
                 registry=registry,
                 runtime=runtime,
+                needs_text=format == "markdown",
+            )
+            if isinstance(admitted, AdmittedBytes) and format is not None:
+                # A copy asked for by the Agent is a way of reaching the Resource; restoring the
+                # bytes of a product the Run published is not.
+                admitted = replace(admitted, reach=registry.reach(admitted.resource_id, "copied"))
+            return admitted
+        except ResourceNotConvertedError as exc:
+            return ToolResult.text(
+                _unconverted_refusal(exc.filename, exc.media_type), is_error=True
             )
         except ResourceRegistryError as exc:
-            # A Web Resource with no bytes yet, or a lazy upload past the request total.
-            return ToolResult.text(str(exc), is_error=True)
+            effects = ToolEffects()
+            if format == "markdown":
+                effects = ToolEffects(
+                    attached_resources=(
+                        *registry.conversion_effects(resource_id),
+                        *registry.rendered_effects(resource_id),
+                    )
+                )
+            return ToolResult.text(str(exc), is_error=True, effects=effects)
+        except httpx.HTTPStatusError as exc:
+            # httpx's own message names the URL, which may be one the caller signed.
+            return ToolResult.text(
+                f"Resource acquisition failed with HTTP {exc.response.status_code}.", is_error=True
+            )
 
     return reader
 
 
-def _evidence_effects(resource_id: str, source: dict[str, str]) -> ToolEffects:
+def _reached(
+    registry: ResourceRegistry, resource_id: str, access: Literal["read", "copied"]
+) -> tuple[SourceReachFact, ...]:
+    """How the call reached the Resource, when it has a public address to state it under."""
+    reach = registry.reach(resource_id, access)
+    return () if reach is None else (reach,)
+
+
+def _evidence_effects(
+    resource_id: str, source: dict[str, str], *, passages: tuple[str, ...] = ()
+) -> ToolEffects:
     return ToolEffects(
         evidence_sources=(
             EvidenceSourceFact(
@@ -551,6 +629,7 @@ def _evidence_effects(resource_id: str, source: dict[str, str]) -> ToolEffects:
                 source_type=source.get("source_type", "unknown"),
                 source_uri=source.get("source_uri", resource_id),
                 title=source.get("title", resource_id),
+                passages=passages,
                 attributes=tuple(
                     (name, source[name])
                     for name in ("resource_kind", "admission_origin", "acquisition")

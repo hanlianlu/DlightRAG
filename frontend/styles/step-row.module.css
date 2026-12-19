@@ -31,9 +31,7 @@
   }
 
   .subject {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
+    composes: dl-note from global;
     min-inline-size: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -57,10 +55,8 @@
   }
 
   .agent {
-    color: var(--color-text-muted);
+    composes: dl-note from global;
     flex: none;
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
   }
 
   .hoverTint:hover {

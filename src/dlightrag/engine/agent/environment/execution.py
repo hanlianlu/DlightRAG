@@ -9,7 +9,7 @@ reach its sandbox service defers the Run rather than running its processes besid
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -52,6 +52,8 @@ class ExecutionEnvironment(Protocol):
 
     def write_bytes(self, path: Path, data: bytes) -> None: ...
 
+    def write_files(self, files: Sequence[tuple[Path, int, Callable[[], bytes]]]) -> None: ...
+
     async def run(
         self,
         argv: Sequence[str],
@@ -62,8 +64,11 @@ class ExecutionEnvironment(Protocol):
         on_output: ProcessOutputSink | None = None,
     ) -> CompletedProcess: ...
 
-    async def aclose(self) -> None:
-        """Release the Run's processes: kill its sandbox, if any. The Run settles after this."""
+    async def aclose(self) -> bool:
+        """Release the Run's processes: kill its sandbox, if any. The Run settles after this.
+
+        ``True`` when the sandbox is known gone (see ``ProcessSandbox.aclose``).
+        """
         ...
 
 
@@ -100,7 +105,7 @@ class SandboxExecutionAdapter:
         if self._closed:
             raise RuntimeError("execution adapter is closed")
         root = workspace.expanduser().resolve()
-        layers = self._layers.for_owner(binding.owner_id)
+        layers = self._layers.declared
         sandbox = self._provider.open(SandboxSpec(binding=binding, workspace=root, layers=layers))
         return AgentspaceEnvironment(
             root,

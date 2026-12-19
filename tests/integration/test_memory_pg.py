@@ -1991,7 +1991,7 @@ async def test_pg_list_active_page_traverses_ties_and_over_hundred_rows(
 
 
 # ---------------------------------------------------------------------------
-# The MCP host and the Research tools over the real store
+# The MCP host and the Run's tools over the real store
 # ---------------------------------------------------------------------------
 
 
@@ -2833,3 +2833,315 @@ async def test_pg_recall_counts_a_quote_against_its_budget(store: PostgresMemory
         if line.startswith(("- (", '  owner said: "'))
     )
     assert shown <= recall_cost(result.records)
+
+
+# ------------------------------------------------------------------------------------ scopes
+
+_REPORTS = "report-writing"
+_SOURCES = "source-research"
+
+
+async def _scoped(
+    memory: Memory,
+    body: str,
+    scope: str | None = _REPORTS,
+    *,
+    kind: MemoryKind = "experience",
+    key: str | None = None,
+    supersedes_id: str | None = None,
+) -> MemoryOperationReceipt:
+    """One plain remember stating the work its record holds in, as the pass writes it."""
+    return await memory.remember(
+        owner_id="alpha",
+        kind=kind,
+        body=body,
+        provenance=MemoryProvenance(
+            origin_kind="session_pass", origin_id="s:1-2", run_id="run-9", session_id="session-9"
+        ),
+        idempotency_key=key or f"scoped:{uuid.uuid5(uuid.NAMESPACE_URL, body)}",
+        supersedes_id=supersedes_id,
+        scope=scope,
+    )
+
+
+async def test_pg_a_scope_is_stored_with_its_record_and_every_read_returns_it(
+    store: PostgresMemoryStore,
+) -> None:
+    memory = Memory(store)
+    scoped = await _scoped(memory, "A report needs a header.")
+    plain = await _scoped(memory, "Any answer needs a source.", None)
+
+    by_id = {row.memory_id: row for row in await _active(memory)}
+    assert by_id[str(scoped.memory_id)].scope == _REPORTS
+    assert by_id[str(plain.memory_id)].scope is None
+    got = await store.get(owner_id="alpha", memory_id=str(scoped.memory_id))
+    assert got is not None and got.scope == _REPORTS
+    session_records = await memory.session_records(
+        owner_id="alpha", session_id="session-9", origin_kind="session_pass"
+    )
+    assert {r.body: r.scope for r in session_records} == {
+        "A report needs a header.": _REPORTS,
+        "Any answer needs a source.": None,
+    }
+    changes = await memory.run_changes(owner_id="alpha", run_id="run-9")
+    assert {c.record.body: c.record.scope for c in changes} == {
+        "A report needs a header.": _REPORTS,
+        "Any answer needs a source.": None,
+    }
+    # A lookup is the agent asking: it reaches every scope, and each line says its own.
+    looked = await memory.lookup(owner_id="alpha", query="unrelated question")
+    assert {r.body: r.scope for r in looked.standing} == {
+        "A report needs a header.": _REPORTS,
+        "Any answer needs a source.": None,
+    }
+    mcp = await mcp_lookup(memory, subject="alpha", query="unrelated question")
+    assert {r["body"]: r["scope"] for r in mcp["standing"]} == {
+        "A report needs a header.": _REPORTS,
+        "Any answer needs a source.": None,
+    }
+    block = render_auto_recall(looked)
+    assert f"- (experience for {_REPORTS}, " in block
+    assert "- (experience, " in block
+
+
+async def test_pg_recall_leaves_a_scoped_record_out_until_its_scope_is_in_effect(
+    store: PostgresMemoryStore,
+) -> None:
+    memory = Memory(store)
+    await _scoped(memory, "Any answer needs a source.", None)
+    await _scoped(memory, "A report needs a header.")
+    # A fact reaches a request only through relevance, so it is the relevant section's case.
+    await _scoped(memory, "Reports are filed in euros.", kind="fact")
+    await _remember(memory, "Meetings are held in euros.", kind="fact")
+
+    def bodies(result: Any) -> set[str]:
+        return {record.body for record in result.records}
+
+    nowhere = await memory.recall(owner_id="alpha", query="euros")
+    elsewhere = await memory.recall(owner_id="alpha", query="euros", scopes=(_SOURCES,))
+    where_loaded = await memory.recall(owner_id="alpha", query="euros", scopes=(_REPORTS,))
+    anywhere = await memory.recall(owner_id="alpha", query="euros", scopes=None)
+
+    # Both sections obey it: the standing experience and the relevant fact.
+    assert (
+        bodies(nowhere)
+        == bodies(elsewhere)
+        == {
+            "Any answer needs a source.",
+            "Meetings are held in euros.",
+        }
+    )
+    assert (
+        bodies(where_loaded)
+        == bodies(anywhere)
+        == {
+            "Any answer needs a source.",
+            "A report needs a header.",
+            "Reports are filed in euros.",
+            "Meetings are held in euros.",
+        }
+    )
+    assert nowhere.standing_omitted == 0
+
+
+async def test_pg_the_scope_filter_runs_before_each_limit_and_counts_only_what_is_in_effect(
+    store: PostgresMemoryStore,
+) -> None:
+    memory = Memory(store)
+    await _scoped(memory, "Any answer needs a source.", None)
+    # The newest records are scoped, so a limit applied before the filter would show none.
+    for index in range(3):
+        await _scoped(memory, f"Report rule {index}.", _REPORTS)
+
+    shown, total = await store.list_standing(owner_id="alpha", limit=1, scopes=())
+    assert [r.body for r in shown] == ["Any answer needs a source."] and total == 1
+    shown, total = await store.list_standing(owner_id="alpha", limit=1, scopes=(_REPORTS,))
+    assert len(shown) == 1 and total == 4
+    _, total = await store.list_standing(owner_id="alpha", limit=1, scopes=None)
+    assert total == 4
+
+    # The sparse leg: the best match is scoped, and the general record still comes back first.
+    await _remember(memory, "Report rule for the general reader.", kind="fact")
+    found = await store.search(owner_id="alpha", query="report rule", limit=1, scopes=())
+    assert [c.record.body for c in found] == ["Report rule for the general reader."]
+    unfiltered = await store.search(owner_id="alpha", query="report rule", limit=10)
+    assert {c.record.scope for c in unfiltered} == {None, _REPORTS}
+
+
+async def test_pg_every_search_leg_leaves_a_scoped_record_out_and_finds_it_in_scope(
+    dense_store: tuple[PostgresMemoryStore, _TopicEmbedder],
+) -> None:
+    store, _ = dense_store
+    memory = Memory(store)
+    scoped = await _scoped(memory, "Prefers green tea.", _REPORTS, kind="fact")
+    exact_query = "Prefers green tea."
+
+    for scopes, present in (((), False), ((_SOURCES,), False), ((_REPORTS,), True), (None, True)):
+        found = await store.search(owner_id="alpha", query=exact_query, limit=10, scopes=scopes)
+        legs = {
+            candidate.leg for candidate in found if candidate.record.memory_id == scoped.memory_id
+        }
+        assert legs == ({"exact", "sparse", "dense"} if present else set()), scopes
+
+
+async def test_pg_a_correction_keeps_the_scope_of_the_record_it_replaces(
+    store: PostgresMemoryStore,
+) -> None:
+    memory = Memory(store)
+    old = await _scoped(memory, "A report needs a header.")
+    unscoped_old = await _scoped(memory, "Any answer needs a source.", None)
+
+    new = await _scoped(
+        memory, "A report needs a title and a header.", None, supersedes_id=old.memory_id, key="c-1"
+    )
+    other = await memory.remember(
+        owner_id="alpha",
+        kind="experience",
+        body="Any answer needs a source, cited.",
+        provenance=_provenance(),
+        idempotency_key="c-2",
+        supersedes_id=unscoped_old.memory_id,
+    )
+
+    assert new.outcome == other.outcome == "changed"
+    assert {r.body: r.scope for r in await _active(memory)} == {
+        "A report needs a title and a header.": _REPORTS,
+        "Any answer needs a source, cited.": None,
+    }
+    # The same words under another kind re-file the record, and it holds where it held.
+    refiled = await _remember(memory, "A report needs a title and a header.", kind="fact")
+    assert refiled.outcome == "changed"
+    assert {(r.kind, r.scope) for r in await _active(memory) if "header" in r.body} == {
+        ("fact", _REPORTS)
+    }
+    # Stating the same words again changes nothing, scope included.
+    again = await _scoped(memory, "A report needs a title and a header.", _SOURCES, kind="fact")
+    assert again.outcome == "unchanged"
+    assert {r.scope for r in await _active(memory) if "header" in r.body} == {_REPORTS}
+
+
+async def test_pg_a_fuse_of_records_of_one_scope_keeps_it_and_a_mixed_one_is_refused(
+    store: PostgresMemoryStore,
+) -> None:
+    memory = Memory(store)
+    first = await _scoped(memory, "A report needs a header.")
+    second = await _scoped(memory, "A report needs a summary.")
+    other_work = await _scoped(memory, "A source needs a login.", _SOURCES)
+    general = await _scoped(memory, "Any answer needs a source.", None)
+
+    fused = await _fuse(memory, (first, second), "A report needs a header and a summary.")
+
+    assert fused.outcome == "changed"
+    assert {r.body: r.scope for r in await _active(memory)} == {
+        "A report needs a header and a summary.": _REPORTS,
+        "A source needs a login.": _SOURCES,
+        "Any answer needs a source.": None,
+    }
+    # Merging records of different work would widen one of them; none of it is written.
+    merged = [await _scoped(memory, "Reports are checked.", _REPORTS)]
+    for mixed in ((merged[0], other_work), (merged[0], general), (other_work, general)):
+        with pytest.raises(MemoryWriteRejectedError, match="one scope"):
+            await _fuse(memory, mixed, "Merged.", key="fuse-mixed")
+    assert {r.body for r in await _active(memory)} == {
+        "A report needs a header and a summary.",
+        "A source needs a login.",
+        "Any answer needs a source.",
+        "Reports are checked.",
+    }
+    # Records of no scope fuse into one of none.
+    plain = await _scoped(memory, "Answers cite sources.", None)
+    fused_plain = await _fuse(memory, (general, plain), "Answers cite their sources.", key="f-2")
+    assert fused_plain.outcome == "changed"
+    assert {r.body: r.scope for r in await _active(memory)}["Answers cite their sources."] is None
+
+
+async def test_pg_undo_restores_the_scope_with_the_record(store: PostgresMemoryStore) -> None:
+    memory = Memory(store)
+    header = "A report needs a header."
+    first = await _scoped(memory, header)
+    forgotten = await memory.forget(
+        owner_id="alpha", memory_id=first.memory_id, provenance=_provenance(), idempotency_key="f"
+    )
+    assert (await _undo(memory, forgotten.change_id, key="undo-forget")).outcome == "changed"
+    assert {r.body: r.scope for r in await _active(memory)} == {header: _REPORTS}
+
+    [restored] = await _active(memory)
+    corrected = await _scoped(
+        memory, "A report needs a title.", None, supersedes_id=restored.memory_id, key="c"
+    )
+    assert (await _undo(memory, corrected.change_id, key="undo-update")).outcome == "changed"
+    assert {r.body: r.scope for r in await _active(memory)} == {header: _REPORTS}
+
+    summary = await _scoped(memory, "A report needs a summary.", _SOURCES)
+    titled = await _scoped(memory, "A report needs a title.", _SOURCES)
+    fused = await _fuse(memory, (summary, titled), "A report needs a summary and a title.")
+    assert fused.outcome == "changed"
+    assert (await _undo(memory, fused.change_id, key="undo-fuse")).outcome == "changed"
+    assert {r.body: r.scope for r in await _active(memory)} == {
+        header: _REPORTS,
+        "A report needs a summary.": _SOURCES,
+        "A report needs a title.": _SOURCES,
+    }
+
+
+async def test_pg_an_undo_of_a_change_journaled_before_scopes_restores_a_record_with_none(
+    store: PostgresMemoryStore,
+) -> None:
+    memory = Memory(store)
+    first = await _scoped(memory, "A report needs a header.")
+    forgotten = await memory.forget(
+        owner_id="alpha", memory_id=first.memory_id, provenance=_provenance(), idempotency_key="f"
+    )
+    async with store._pool.acquire() as conn:  # type: ignore[union-attr]
+        # What the journal held before records had a scope: the snapshot has no such key.
+        await conn.execute(
+            "UPDATE dlightrag_memory_operations "
+            "SET before_records = (SELECT jsonb_agg(record - 'scope') "
+            "FROM jsonb_array_elements(before_records) AS record) "
+            "WHERE change_id = $1",
+            uuid.UUID(forgotten.change_id),
+        )
+
+    restored = await _undo(memory, forgotten.change_id, key="undo-old")
+
+    assert restored.outcome == "changed"
+    assert {r.body: r.scope for r in await _active(memory)} == {"A report needs a header.": None}
+
+
+async def test_pg_a_key_replays_with_its_scope_and_is_refused_with_another(
+    store: PostgresMemoryStore,
+) -> None:
+    memory = Memory(store)
+    first = await _scoped(memory, "A report needs a header.", key="k")
+
+    replay = await _scoped(memory, "A report needs a header.", key="k")
+    with pytest.raises(MemoryWriteRejectedError, match="different input"):
+        await _scoped(memory, "A report needs a header.", _SOURCES, key="k")
+    with pytest.raises(MemoryWriteRejectedError, match="different input"):
+        await _scoped(memory, "A report needs a header.", None, key="k")
+
+    assert replay == first
+    assert [r.scope for r in await _active(memory)] == [_REPORTS]
+
+
+async def test_pg_a_scope_that_cannot_stand_is_refused_and_nothing_is_written(
+    store: PostgresMemoryStore,
+) -> None:
+    memory = Memory(store)
+
+    for scope in ("", "has space", "x" * 65, "*"):
+        with pytest.raises(MemoryWriteRejectedError):
+            await _scoped(memory, "A report needs a header.", scope)
+    with pytest.raises(MemoryWriteRejectedError):
+        await memory.apply(
+            MemoryOperation(
+                owner_id="alpha",
+                idempotency_key="forget-scoped",
+                action="forget",
+                provenance=_provenance(),
+                body="A report needs a header.",
+                scope=_REPORTS,
+            )
+        )
+
+    assert await _active(memory) == ()

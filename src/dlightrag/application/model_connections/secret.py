@@ -2,7 +2,7 @@
 """A Model Connection's secret: what it holds, and how the deployment key ring seals it.
 
 The secret is one sealed document, ``{"keys": [...], "headers": {...}}``: one or more
-interchangeable keys (ADR 0102's pool) and the credential-bearing request headers a gateway
+interchangeable keys (ADR 0127's pool) and the credential-bearing request headers a gateway
 needs. It is sealed under its own label and bound to its Connection and its ``secret_version``,
 so an envelope never opens as another consumer's, for another Connection, or after a rotation.
 Nothing here ever puts a key or a header value in an error, a log or a repr.

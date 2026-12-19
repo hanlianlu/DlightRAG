@@ -160,7 +160,7 @@ export class DlSettingsNotifications extends LightElement {
         <div class=${shared.row} data-push-row data-push-unoffered>
           <div class=${shared.rowText}>
             <span class="${shared.rowLabel} ${shared.rowLabelMuted}">${label}</span>
-            <p class="dl-note ${shared.rowCaption}" data-push-note>${msg(
+            <p class="dl-note" data-push-note>${msg(
               'Push notifications are not offered on this deployment.',
               {id: 'settings.notifications.pushUnavailable'},
             )}</p>
@@ -181,7 +181,7 @@ export class DlSettingsNotifications extends LightElement {
       <label class=${shared.row} data-push-row>
         <span class=${shared.rowText}>
           <span id="notifications-push-label" class=${shared.rowLabel}>${label}</span>
-          <span id="notifications-push-caption" class=${shared.rowCaption}>${caption}</span>
+          <span id="notifications-push-caption" class="dl-note">${caption}</span>
         </span>
         <span class="dl-tag" data-push-status data-tone=${subscribed ? 'active' : nothing}>
           ${subscribed
@@ -209,7 +209,7 @@ export class DlSettingsNotifications extends LightElement {
       <div class=${shared.row} data-browser-row>
         <div class=${shared.rowText}>
           <span class=${shared.rowLabel}>${msg('Browser notifications', {id: 'settings.notifications.browserLabel'})}</span>
-          <p class="dl-note ${shared.rowCaption}" data-browser-caption>${permissionExplanation(state)}</p>
+          <p class="dl-note" data-browser-caption>${permissionExplanation(state)}</p>
         </div>
         <span class="dl-tag" data-browser-permission=${state} data-tone=${permissionTone(state)}>
           ${permissionLabel(state)}

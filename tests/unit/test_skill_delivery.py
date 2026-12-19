@@ -4,11 +4,12 @@
 import pytest
 
 from dlightrag.engine.agent.skill_delivery import (
+    ChangedFile,
     DeliveryLedger,
     PageProvenance,
     executes_verifier,
 )
-from dlightrag.engine.agent.skill_reads import RequiredRead, SkillRead
+from dlightrag.engine.agent.skill_reads import Activation, RequiredRead
 from dlightrag.engine.agent.skills import SealedArtifactDeclaration
 
 _LABEL = "Unsealed research memo / 未封存研究备忘"
@@ -24,15 +25,40 @@ _GROUNDING = RequiredRead(
 )
 
 
+_CARD = "references/grounding-protocol.md"
+_DIGEST = "a" * 64
+
+
+def _activate(ledger: DeliveryLedger, *, digest: str = _DIGEST, skill: str = _SKILL) -> None:
+    """The ledger is told what a ``load_skill`` activated, as its settlement states it."""
+    ledger.record_call(
+        tool_name="load_skill",
+        facts=Activation(skill, "builtin", "c" * 64, ((_CARD, digest),), True).facts(),
+        failed=False,
+    )
+
+
 def _read(
+    ledger: DeliveryLedger,
     path: str,
     *,
-    start: int = 0,
+    start: int = 1,
     end: int = 10,
-    chars: int = 10,
     skill: str = _SKILL,
-) -> SkillRead:
-    return SkillRead(skill=skill, path=path, start=start, end=end, document_chars=chars)
+    digest: str = _DIGEST,
+) -> None:
+    """The ledger is told what a ``read`` of a Skill's file returned, as its settlement states it."""
+    ledger.record_call(
+        tool_name="read",
+        facts={
+            "path": f"skills/{skill}/{path}",
+            "line_start": start,
+            "line_end": end,
+            "total_lines": 10,
+            "sha256": digest,
+        },
+        failed=False,
+    )
 
 
 def _ledger(
@@ -45,8 +71,8 @@ def _ledger(
         skill=_SKILL,
         verifier=verifier,
         required_reads=required_reads,
-        read=_read("SKILL.md"),
     )
+    _activate(ledger)
     return ledger
 
 
@@ -62,20 +88,17 @@ def test_a_declared_read_the_attempt_did_not_make_is_reported() -> None:
     ]
     text = preview.text()
     assert "Delivery record preview" in text
+    # The path is the one a model can ``read`` from the workspace root, and the line says what counts.
     assert (
-        f"not read: references/grounding-protocol.md (declared by {_SKILL}: before the first number"
-        in text
-    )
+        f"not read: skills/{_SKILL}/references/grounding-protocol.md (declared by {_SKILL}: before "
+        "the first number"
+    ) in text
+    assert "`read` it to its last line, which is the only reading that counts" in text
 
 
 def test_a_whole_document_read_covers_the_declaration() -> None:
     ledger = _ledger()
-    ledger.record_load(
-        skill=_SKILL,
-        verifier=_VERIFIER,
-        required_reads=(_GROUNDING,),
-        read=_read("references/grounding-protocol.md", start=0, end=10, chars=10),
-    )
+    _read(ledger, "references/grounding-protocol.md")
 
     preview = ledger.preview()
 
@@ -83,14 +106,99 @@ def test_a_whole_document_read_covers_the_declaration() -> None:
     assert preview.missing_reads == ()
 
 
+def test_half_a_document_or_a_shell_or_another_tool_is_not_a_read() -> None:
+    ledger = _ledger()
+    _read(ledger, "references/grounding-protocol.md", end=4)
+    ledger.record_execution(
+        tool_name="bash",
+        command="cat skills/sealed-report/references/grounding-protocol.md",
+        failed=False,
+    )
+    ledger.record_call(tool_name="bash", facts={"path": "skills/sealed-report/x"}, failed=False)
+
+    preview = ledger.preview()
+
+    assert preview is not None and len(preview.missing_reads) == 1
+    # The rest of the page, from a read that returned it, closes the gap.
+    _read(ledger, "references/grounding-protocol.md", start=5)
+    closed = ledger.preview()
+    assert closed is not None and closed.missing_reads == ()
+
+
+def test_a_copy_a_command_changed_is_not_a_read_of_the_skills_card() -> None:
+    ledger = _ledger()
+    _read(ledger, _CARD, digest="b" * 64)
+
+    preview = ledger.preview()
+
+    assert preview is not None and len(preview.missing_reads) == 1
+    _read(ledger, _CARD)
+    closed = ledger.preview()
+    assert closed is not None and closed.missing_reads == ()
+
+
+def test_a_read_in_an_earlier_run_of_the_session_covers_the_declaration() -> None:
+    ledger = _ledger()
+    ledger.restore_session(
+        [
+            [
+                ("tool_end", {"call_id": "c1", "tool_name": "load_skill", "facts": _activated()}),
+                ("tool_end", {"call_id": "c2", "tool_name": "read", "facts": _read_facts()}),
+            ]
+        ]
+    )
+
+    preview = ledger.preview()
+
+    assert preview is not None and preview.missing_reads == ()
+
+
+def test_a_skill_upgraded_since_the_earlier_read_has_it_read_again() -> None:
+    ledger = DeliveryLedger()
+    ledger.restore_session(
+        [[("tool_end", {"call_id": "c2", "tool_name": "read", "facts": _read_facts()})]]
+    )
+    ledger.record_load(skill=_SKILL, verifier=None, required_reads=(_GROUNDING,))
+    _activate(ledger, digest="d" * 64)
+
+    preview = ledger.preview()
+
+    assert preview is not None and len(preview.missing_reads) == 1
+
+
+def test_files_the_workspace_no_longer_holds_as_the_skill_does_are_named_on_the_preview() -> None:
+    ledger = _ledger(verifier=None)
+    _read(ledger, _CARD)
+    changed = (ChangedFile(_SKILL, _CARD), ChangedFile(_SKILL, "SKILL.md"))
+
+    preview = ledger.preview(changed_files=changed)
+
+    assert preview is not None
+    text = preview.text()
+    assert f"skills/{_SKILL}/{_CARD}, skills/{_SKILL}/SKILL.md" in text
+    assert f"`load_skill` {_SKILL} puts the Skill's own copy back" in text
+    assert "a document you had already read to its last line stays read" in text
+    # A copy nobody changed says nothing.
+    assert ledger.preview_text() == ""
+
+
+def _activated() -> dict:
+    return Activation(_SKILL, "builtin", "c" * 64, ((_CARD, _DIGEST),), True).facts()
+
+
+def _read_facts() -> dict:
+    return {
+        "path": f"skills/{_SKILL}/{_CARD}",
+        "line_start": 1,
+        "line_end": 10,
+        "total_lines": 10,
+        "sha256": _DIGEST,
+    }
+
+
 def test_a_command_naming_the_verifier_is_evidence_that_it_ran() -> None:
     ledger = _ledger()
-    ledger.record_load(
-        skill=_SKILL,
-        verifier=_VERIFIER,
-        required_reads=(_GROUNDING,),
-        read=_read("references/grounding-protocol.md", start=0, end=10, chars=10),
-    )
+    _read(ledger, "references/grounding-protocol.md")
     ledger.record_execution(
         tool_name="bash",
         command="python scripts/validate_model.py case.draft.json --write-audit "
@@ -128,7 +236,6 @@ def test_a_skill_with_no_verifier_and_no_missing_read_has_no_preview_text() -> N
         skill="interactive-html",
         verifier=None,
         required_reads=(),
-        read=_read("SKILL.md", skill="interactive-html"),
     )
 
     preview = ledger.preview()
@@ -165,7 +272,6 @@ def test_an_attachment_with_no_loaded_skill_states_the_reader_record() -> None:
         skill=_SKILL,
         verifier=_VERIFIER,
         required_reads=(_GROUNDING,),
-        read=_read("SKILL.md"),
     )
     assert ledger.no_skill_delivery() == ()
 
@@ -243,7 +349,6 @@ def test_the_answer_label_follows_the_gate_attestation_not_the_reads_or_the_veri
         skill="interactive-html",
         verifier=None,
         required_reads=(),
-        read=SkillRead(skill="interactive-html", path="SKILL.md"),
     )
     other = ledger.preview()
     assert other is not None and other.unsealed_labels == ()  # no declaration, no label
@@ -252,7 +357,6 @@ def test_the_answer_label_follows_the_gate_attestation_not_the_reads_or_the_veri
         skill=_SKILL,
         verifier=_VERIFIER,
         required_reads=(),
-        read=_read("SKILL.md"),
         sealed_artifact=_SEALED_DECLARATION,
     )
     loaded = ledger.preview()
@@ -285,7 +389,6 @@ def test_a_gate_refusal_is_a_finding_and_a_later_attestation_supersedes_it() -> 
         skill=_SKILL,
         verifier=_VERIFIER,
         required_reads=(),
-        read=_read("SKILL.md"),
         sealed_artifact=_SEALED_DECLARATION,
     )
     ledger.record_execution(tool_name="bash", command=f"python {_VERIFIER} c.json", failed=False)

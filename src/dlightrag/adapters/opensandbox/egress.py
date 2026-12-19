@@ -4,7 +4,7 @@
 Without a policy a sandbox reaches the Docker host's published ports, every container on the
 bridge and on other Compose networks, other sandboxes' unauthenticated ``execd`` and, on a cloud
 host, the metadata service. So every sandbox gets one, and the non-public floor is part of every
-policy: the profile only decides what the rest of the network is (ADR 0122, step 0).
+policy: the profile only decides what the rest of the network is (ADR 0122).
 """
 
 from __future__ import annotations

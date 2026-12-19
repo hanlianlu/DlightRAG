@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 import logging
 import random
 import uuid
@@ -28,15 +29,15 @@ from dlightrag.engine.runtime.errors import RunExecutionError
 from dlightrag.engine.runtime.records import (
     ClaimedRun,
     Deferred,
-    DeletedRun,
     Failed,
     PendingPublication,
+    RunDeletion,
     RunEvent,
     RunExecutionOutcome,
     Succeeded,
     WaitingForRepair,
 )
-from dlightrag.engine.runtime.store import RunExistenceReader, RunStore
+from dlightrag.engine.runtime.store import OrphanSweepReader, RunStore
 from dlightrag.engine.runtime.subscription import RunEventBroker, follow_run_events
 
 logger = logging.getLogger(__name__)
@@ -126,17 +127,18 @@ class RunExecutor(Protocol):
 
 
 class RunAgentspaceReclaimer(Protocol):
-    """Removes per-run working trees once no Run will use them again.
+    """Removes the working trees of what a deletion removed, once nothing will use them again.
 
-    Runtime stays filesystem-neutral: it reports deleted identities and asks,
-    then lets each reclaimer sweep for trees whose Run it can look up. A
-    missing root is success. A failed deletion must not raise to the
-    maintenance pass; the next orphan sweep retries it.
+    Runtime stays filesystem-neutral: it reports the Runs and the Agent Sessions a prune
+    deleted and asks, then lets each reclaimer sweep for trees whose Run or Session it can look
+    up. A missing tree is success. A failed deletion must not raise to the maintenance pass; the
+    next orphan sweep retries a Run's tree and, once a Session's head trees have been untouched
+    long enough, theirs, so a failure is logged with what it concerned and finished later.
     """
 
-    async def reclaim(self, runs: Sequence[DeletedRun]) -> None: ...
+    async def reclaim(self, deletion: RunDeletion) -> None: ...
 
-    async def sweep_orphans(self, store: RunExistenceReader) -> int: ...
+    async def sweep_orphans(self, store: OrphanSweepReader) -> int: ...
 
 
 class RunSession:
@@ -176,6 +178,11 @@ class RunSession:
         self.owner_id = execution.owner_id
         self.run_id = execution.run_id
         self.run_kind: RunKind = run.run_kind
+        if run.started_at is None:
+            raise ValueError(f"claimed run {run.run_id} has no start: a claim stamps it")
+        #: When the Run first began: the row's own, which a claim sets once and a takeover or a
+        #: restart keeps, so every attempt of the Run states the same instant.
+        self.started_at: datetime.datetime = run.started_at
         self.worker_id = execution.worker_id
         self.fencing_epoch = execution.fencing_epoch
         self.durable_progress_version = run.durable_progress_version
@@ -833,10 +840,10 @@ class RunCoordinator:
             await asyncio.sleep(_MAINTENANCE_BATCH_PAUSE_SECONDS)
         while True:
             deletion = await self._store.prune_expired_runs()
-            if deletion.deleted:
+            if deletion.deleted or deletion.sessions:
                 for reclaimer in self._workspace_reclaimers:
                     try:
-                        await reclaimer.reclaim(deletion.deleted)
+                        await reclaimer.reclaim(deletion)
                     except Exception:
                         logger.warning("Run workspace reclaim failed", exc_info=True)
             if deletion.runs <= 0:

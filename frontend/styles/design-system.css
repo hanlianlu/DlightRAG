@@ -174,11 +174,6 @@
     width: var(--dl-icon-size-md);
   }
 
-  .ds-token-row code {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-  }
-
   @media (forced-colors: active) {
     .ds-card,
     .ds-icon-specimen,

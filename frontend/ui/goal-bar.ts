@@ -36,9 +36,13 @@ import styles from '../styles/goal-bar.module.css';
 export class DlGoalBar extends LightElement {
   static override properties = {
     conversationId: {attribute: false},
+    workspaces: {attribute: false},
   };
 
   declare conversationId: string | null;
+  /** The composer's current workspace selection: a resume continues the goal over it, so a reader whose access
+   *  changed chooses what they can read and resumes, and the round is read for who they are now. */
+  declare workspaces: readonly string[];
   #goal: ConversationGoal | null = null;
   #editing = false;
   #draft = '';
@@ -47,6 +51,11 @@ export class DlGoalBar extends LightElement {
   #capError: string | null = null;
   #busy = false;
   #failure: string | null = null;
+
+  constructor() {
+    super();
+    this.workspaces = [];
+  }
 
   override connectedCallback(): void {
     super.connectedCallback();
@@ -117,12 +126,13 @@ export class DlGoalBar extends LightElement {
     action: GoalAction,
     extra: {objective?: string; maxGoalRounds?: number} = {},
   ): Promise<void> {
+    const selection = action === 'resume' && this.workspaces.length > 0 ? {workspaces: this.workspaces} : {};
     const conversationId = this.conversationId ?? null;
     if (!conversationId || this.#busy) return;
     this.#busy = true;
     this.requestUpdate();
     try {
-      const goal = await sendGoalCommand(conversationId, {...extra, action}, this.lifetime);
+      const goal = await sendGoalCommand(conversationId, {...extra, ...selection, action}, this.lifetime);
       if (!this.isConnected || this.conversationId !== conversationId) return;
       this.#goal = goal;
       this.#editing = false;
@@ -205,7 +215,11 @@ export class DlGoalBar extends LightElement {
       if (raised === null) throw new Error('goal edit returned no goal');
       this.#goal = raised;
       edited = true;
-      const resumed = await sendGoalCommand(conversationId, {action: 'resume'}, this.lifetime);
+      const resumed = await sendGoalCommand(
+        conversationId,
+        {action: 'resume', ...(this.workspaces.length > 0 ? {workspaces: this.workspaces} : {})},
+        this.lifetime,
+      );
       if (!this.isConnected || this.conversationId !== conversationId) return;
       if (resumed === null) throw new Error('goal resume returned no goal');
       this.#goal = resumed;
@@ -280,7 +294,7 @@ export class DlGoalBar extends LightElement {
           <span class=${styles.capPromptTitle} id="goal-cap-title">
             ${msg('Goal reached its round cap', {id: 'goalBar.raiseCapTitle'})}
           </span>
-          <span class=${styles.capPromptCopy} id="goal-cap-copy">
+          <span class="dl-note" id="goal-cap-copy">
             ${msg('This goal has used all its rounds. Raise the cap to continue.', {
               id: 'goalBar.raiseCapCopy',
             })}
@@ -312,7 +326,7 @@ export class DlGoalBar extends LightElement {
               }
             }}
           >
-          <span class=${styles.capPromptHint}>
+          <span class="dl-note">
             ${msg('Must be above the rounds already started.', {id: 'goalBar.raiseCapHint'})}
           </span>
         </div>

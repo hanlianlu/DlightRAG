@@ -5,7 +5,6 @@ import asyncio
 import json
 import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -104,10 +103,16 @@ def test_web_resource_cursor_does_not_create_new_evidence_for_the_same_window() 
 
     def read(cursor: str) -> ToolResult:
         return ToolResult.text(
-            f"same window\n[more text available; cursor={cursor}]",
+            f"same window\n[more; cursor={cursor}]",
             effects=ToolEffects(
                 evidence_sources=(
-                    EvidenceSourceFact("res-1", "web_search", "https://example.com/a", "Page A"),
+                    EvidenceSourceFact(
+                        "res-1",
+                        "web_search",
+                        "https://example.com/a",
+                        "Page A",
+                        passages=("same window",),
+                    ),
                 )
             ),
         )
@@ -315,7 +320,7 @@ def test_admitted_evidence_keeps_recent_rows_and_collapses_older_to_handles() ->
     assert "Retained evidence (re-read for detail)" in text
     assert "[1]" in text
     # A second take has nothing left: the transcript already carries this text.
-    assert ledger.take_admitted_text(budget_tokens=60) == ("", "")
+    assert ledger.take_admitted_text(budget_tokens=60) == ((), "")
 
 
 def test_admitted_evidence_does_not_guess_an_image_token_cost() -> None:
@@ -327,7 +332,7 @@ def test_admitted_evidence_does_not_guess_an_image_token_cost() -> None:
     # A zero-token window still renders nothing for a body-less visual row: the
     # text estimator charges no tokens for pixels, and the row's pixels ride in
     # the run-local visual lane instead of the transcript.
-    assert ledger.take_admitted_text(budget_tokens=0) == ("", "")
+    assert ledger.take_admitted_text(budget_tokens=0) == ((), "")
     assert ledger.visual_blocks() == []
 
 
@@ -369,7 +374,7 @@ def test_admitted_evidence_renders_only_what_the_previous_take_left() -> None:
     _add(ledger, [_corpus_row(chunk="c1", content="alpha evidence")])
     ledger.take_admitted_text(budget_tokens=1_000_000)
 
-    assert ledger.take_admitted_text(budget_tokens=1_000_000) == ("", "")
+    assert ledger.take_admitted_text(budget_tokens=1_000_000) == ((), "")
 
 
 def test_an_empty_ledger_settles_as_the_empty_object_and_a_held_one_as_its_state() -> None:
@@ -405,11 +410,129 @@ def test_child_evidence_adoption_is_citable_idempotent_and_records_lineage() -> 
     assert parent.passages[0].provenance.child == ChildLineage("child-session", "spawn-call")
     cited = finalize_answer("Finding [1-1].", parent.items).sources
     assert [source.cited_chunk_ids for source in cited] == [["child-c1"]]
-    # Lineage is the row's bookkeeping. It once printed in the heading, and every
-    # later request replayed it from the frozen Tool result.
+
+
+def test_a_childs_items_are_admitted_and_never_rendered() -> None:
+    """The result that claims a Child names its sources; no freeze renders their text."""
+    child = EvidenceLedger()
+    _add(
+        child,
+        [_corpus_row(chunk="child-c1", content="child finding")],
+        entities=[{"entity_name": "Acme", "entity_type": "ORG", "description": "child entity"}],
+    )
+    parent = EvidenceLedger()
+    _add(parent, [_corpus_row(workspace="beta", chunk="own-c1", content="own finding")])
+
+    parent.merge_child_state(
+        child.durable_state(), child_session_id="child-session", parent_call_id="spawn-call"
+    )
+
+    # What the parent admitted itself is still pending and still rendered, beside them.
+    assert parent.pending_row_count() == 1
     _labels, text = parent.take_admitted_text(budget_tokens=1_000_000)
-    assert "### Document [1] [workspace: alpha]: report.pdf" in text.splitlines()
-    assert "child-session" not in text
+    assert "own finding" in text
+    assert "child finding" not in text and "Acme" not in text
+    assert [item.row["entity_name"] for item in parent.entities] == ["Acme"]
+    assert parent.pending_row_count() == 0
+
+
+def _parent_holding_a_childs(*rows: dict[str, object]) -> EvidenceLedger:
+    child = EvidenceLedger()
+    _add(child, list(rows))
+    parent = EvidenceLedger()
+    parent.merge_child_state(
+        child.durable_state(), child_session_id="child-session", parent_call_id="spawn-call"
+    )
+    return parent
+
+
+def test_a_parent_reading_what_a_child_read_is_shown_it_with_its_label() -> None:
+    """The child's passage was only named by handle; the parent's own read is its first sight."""
+    window = _corpus_row(chunk="c1", content="the child read this")
+    parent = _parent_holding_a_childs(window, _corpus_row(chunk="c2", content="only the child"))
+
+    # A read of the same window, whose Tool result carries the text, is labelled where it stands,
+    # in list order beside what the same result admits fresh.
+    _add(parent, [window, _corpus_row(chunk="c3", content="new to both")], carried=True)
+    labels, rendered = parent.take_admitted_text(budget_tokens=1_000_000, intent_key="read")
+    assert labels == (
+        ("the child read this", "[1-1] report.pdf"),
+        ("new to both", "[1-3] report.pdf"),
+    )
+    assert rendered == ""
+    # The passage the parent did not read is still only named.
+    assert parent.take_admitted_text(budget_tokens=1_000_000) == ((), "")
+    # The same Effect Intent run again renders the same labels, and a second read adds nothing.
+    again, _ = parent.take_admitted_text(budget_tokens=1_000_000, intent_key="read")
+    assert again == labels
+    _add(parent, [window], carried=True)
+    assert parent.take_admitted_text(budget_tokens=1_000_000) == ((), "")
+
+
+def test_a_parent_reading_what_a_child_read_renders_it_when_the_tool_does_not_carry_it() -> None:
+    window = _corpus_row(chunk="c1", content="the child read this")
+    parent = _parent_holding_a_childs(window)
+
+    _add(parent, [window])
+
+    labels, rendered = parent.take_admitted_text(budget_tokens=1_000_000)
+    assert labels == () and "the child read this" in rendered
+
+
+def test_a_second_child_naming_the_same_passage_does_not_show_it_to_the_parent() -> None:
+    window = _corpus_row(chunk="c1", content="the child read this")
+    parent = _parent_holding_a_childs(window)
+    other = EvidenceLedger()
+    _add(other, [window])
+
+    parent.merge_child_state(
+        other.durable_state(), child_session_id="child-2", parent_call_id="spawn-call-2"
+    )
+
+    assert parent.take_admitted_text(budget_tokens=1_000_000) == ((), "")
+
+
+def test_a_parent_retrieving_a_graph_row_a_child_named_is_shown_it() -> None:
+    entity = {"entity_name": "Acme", "entity_type": "ORG", "description": "child entity"}
+    child = EvidenceLedger()
+    _add(child, entities=[entity])
+    parent = EvidenceLedger()
+    parent.merge_child_state(
+        child.durable_state(), child_session_id="child-session", parent_call_id="spawn-call"
+    )
+
+    _add(parent, entities=[entity])
+
+    _labels, rendered = parent.take_admitted_text(budget_tokens=1_000_000)
+    assert "Acme" in rendered
+
+
+def _merged_tags(rows: list[dict[str, Any]], *, forked: bool = False) -> dict[str, str]:
+    """How the child's markers read in a parent that already holds one source of its own."""
+    parent = EvidenceLedger()
+    _add(parent, [_corpus_row(workspace="beta", chunk="own")])
+    child = EvidenceLedger()
+    if forked:
+        child.restore_ledger_state(parent.durable_state())
+    _add(child, rows)
+    state = child.durable_state()
+    return dict(parent.merge_child_state(state, child_session_id="c", parent_call_id="p").tags)
+
+
+def test_a_childs_markers_map_by_passage_and_fall_back_to_the_document_when_places_are_unknown() -> (
+    None
+):
+    plain = [_corpus_row(chunk="a"), _corpus_row(chunk="b")]
+    assert _merged_tags(plain) == {"1": "2", "1-1": "2-1", "1-2": "2-2"}
+    # What a fork inherited keeps the number it had.
+    assert _merged_tags(plain[:1], forked=True) == {"1": "1", "1-1": "1-1", "2": "2", "2-1": "2-1"}
+    # The child counted its picture as passage 2; its durable state no longer holds the picture,
+    # so no place in that document can be reproduced and each marker means the document.
+    figure = {**_corpus_row(chunk="fig", content=""), "image_data": _PIXELS}
+    assert _merged_tags([plain[0], figure, plain[1]]) == {
+        "1": "2",
+        **{f"1-{place}": "2" for place in (1, 2, 3)},
+    }
 
 
 def test_ledger_state_round_trips_identities_without_image_bytes() -> None:
@@ -436,13 +559,14 @@ def test_ledger_state_round_trips_identities_without_image_bytes() -> None:
     ]
 
 
-def test_a_picture_the_answer_model_was_sent_is_still_cited_after_a_round_trip() -> None:
-    """A passage that is only a picture is evidence while the model that was shown it can cite it.
+def test_a_picture_only_passage_is_out_of_the_index_after_a_round_trip_and_keeps_its_address() -> (
+    None
+):
+    """A passage that is only a picture is evidence while its pixels are held.
 
-    Pixels are in no durable state, so a recovered Fast Run restores none, but the row still says
-    the picture was sent and that it existed: the passage stays citable and its public row still
-    points at the picture. A Research passage whose picture is gone stays out of the index, as it
-    has, and keeps its picture's address.
+    Pixels are in no durable state, so a recovered Run restores none: the passage stays out of
+    the citation index, and its public row still points at the picture, which a reader finds by
+    the passage's key.
     """
     ledger = EvidenceLedger()
     _add(ledger, [{**_corpus_row(chunk="fig", content=""), "image_data": _PIXELS}])
@@ -452,10 +576,8 @@ def test_a_picture_the_answer_model_was_sent_is_still_cited_after_a_round_trip()
     def after_a_round_trip(item: PassageItem) -> PassageItem:
         return passage_from_json(json.loads(canonical_json(item_to_json(item))))
 
-    shown = after_a_round_trip(replace(held, visual=replace(held.visual, sent=True)))
-    cited = finalize_answer("See [1-1].", [shown]).sources
+    cited = finalize_answer("See [1-1].", [held]).sources
     assert [source.cited_chunk_ids for source in cited] == [["fig"]]
-    assert public_contexts([shown])["chunks"][0]["image_url"] == "/images/alpha/fig?size=full"
 
     gone = after_a_round_trip(held)
     assert finalize_answer("See [1-1].", [gone]).sources == []
@@ -520,10 +642,32 @@ def test_a_body_the_tool_already_carried_is_labelled_not_repeated() -> None:
 
     # The label is what the Citation Contract asks the model to reuse; the body is
     # not carried twice in one request.
-    assert labels == "[1-1] report.pdf"
+    assert labels == ((read_body, "[1-1] report.pdf"),)
     assert read_body not in rendered
     assert "passage only the ledger carries" in rendered
     assert "[1-2] report.pdf" in rendered
+
+
+def test_each_label_sits_directly_above_the_passage_it_names() -> None:
+    from dlightrag.engine.agent.run.effects import _spliced_tool_text
+
+    passages = ("alpha passage\n", "beta passage\n", "gamma passage\n")
+    body = "\n".join(f"[resource: res-1 | part {n}]\n{text}" for n, text in enumerate(passages))
+    source = EvidenceSourceFact(
+        "res-1", "web_search", "https://example.com/a", "Page A", passages=passages
+    )
+    result = ToolResult.text(body, effects=ToolEffects(evidence_sources=(source,)))
+    ledger = EvidenceLedger()
+    ledger.add(resource_evidence(EvidenceBacking("read"), result), carried_by_tool=True)
+    labels, rendered = ledger.take_admitted_text(budget_tokens=1_000_000)
+
+    lines = _spliced_tool_text(result, labels=labels, rendered=rendered).splitlines()
+
+    for number, text in enumerate(passages, start=1):
+        assert lines[lines.index(text.strip()) - 1].startswith(f"[1-{number}]")
+    # A label whose passage the text does not hold, like a viewed image's, leads the text.
+    unplaced = _spliced_tool_text(result, labels=(("pixels", "[2-1] Chart"),), rendered="")
+    assert unplaced.startswith("[2-1] Chart\n\n[resource: res-1")
 
 
 def test_visual_evidence_keeps_its_own_lane_with_a_citation_label() -> None:
@@ -578,7 +722,7 @@ def test_an_incremental_batch_states_the_graph_once_and_never_again() -> None:
     _add(ledger, [_corpus_row(chunk="c2", content="later passage")])
     _labels, second = ledger.take_admitted_text(budget_tokens=1_000_000)
 
-    assert labels == ""
+    assert labels == ()
     assert first.count("## Knowledge graph evidence") == 1
     assert "Acme" in first
     assert "## Knowledge graph evidence" not in second
@@ -596,7 +740,7 @@ def test_a_restored_ledger_renders_nothing_it_already_froze() -> None:
 
     # The committed Tool results already carry that text; a recovery must not
     # render it a second time into a later result.
-    assert restored.take_admitted_text(budget_tokens=1_000_000) == ("", "")
+    assert restored.take_admitted_text(budget_tokens=1_000_000) == ((), "")
 
 
 def test_re_executing_one_intent_freeze_reproduces_the_same_bytes() -> None:
@@ -612,8 +756,8 @@ def test_re_executing_one_intent_freeze_reproduces_the_same_bytes() -> None:
     other = ledger.take_admitted_text(budget_tokens=1_000_000, intent_key="intent-2")
 
     assert first == replay
-    assert first != ("", "")
-    assert other == ("", "")
+    assert first != ((), "")
+    assert other == ((), "")
 
 
 def test_rollback_show_returns_the_rows_to_the_pending_set() -> None:
@@ -635,7 +779,7 @@ def test_a_body_no_tool_carried_is_always_rendered_however_short() -> None:
 
     labels, rendered = ledger.take_admitted_text(budget_tokens=1_000_000)
 
-    assert labels == ""
+    assert labels == ()
     assert "added" in rendered
 
 
@@ -644,17 +788,15 @@ def test_a_carried_declaration_is_a_run_local_rendering_fact() -> None:
     ledger = EvidenceLedger()
     _add(ledger, [_corpus_row(chunk="read-1", content=body)], carried=True)
     labels, rendered = ledger.take_admitted_text(budget_tokens=1_000_000)
-    assert labels == "[1-1] report.pdf" and body not in rendered
+    assert labels == ((body, "[1-1] report.pdf"),) and body not in rendered
 
-    # What a Child's recovered state hands the parent was never carried by the parent's Tool, so
-    # the parent renders its body like any other passage, untagged.
+    # What a Child's recovered state hands the parent was never carried by the parent's Tool,
+    # and no freeze renders it either: its result names the source by handle.
     parent = EvidenceLedger()
     parent.merge_child_state(
         ledger.durable_state(), child_session_id="child-1", parent_call_id="call-1"
     )
-    labels, rendered = parent.take_admitted_text(budget_tokens=1_000_000)
-    assert labels == ""
-    assert body in rendered
+    assert parent.take_admitted_text(budget_tokens=1_000_000) == ((), "")
 
 
 def test_the_visual_lane_never_exceeds_its_image_budget() -> None:

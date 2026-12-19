@@ -11,7 +11,7 @@ from dlightrag.application.answer.execution.assembly import (
     prepare_orchestrated_run,
 )
 from dlightrag.application.answer.execution.executor import AnswerExecutor
-from dlightrag.engine.agent.run.effects import _buffered_fetched_bytes_sink
+from tests.support.answer_driver import FROZEN_NOW
 
 
 async def assembled(executor: AnswerExecutor, **kwargs: Any) -> OrchestratorRun:
@@ -19,7 +19,6 @@ async def assembled(executor: AnswerExecutor, **kwargs: Any) -> OrchestratorRun:
     return await prepare_orchestrated_run(
         retrieve_result=executor._retrieve_result,  # pyright: ignore[reportPrivateUsage]
         warm=executor._warm,  # pyright: ignore[reportPrivateUsage]
-        planning=executor._planning,  # pyright: ignore[reportPrivateUsage]
         models_runtime=executor._models,  # pyright: ignore[reportPrivateUsage]
         capabilities=executor._capabilities,  # pyright: ignore[reportPrivateUsage]
         resource_resolver=executor._resources,  # pyright: ignore[reportPrivateUsage]
@@ -27,7 +26,7 @@ async def assembled(executor: AnswerExecutor, **kwargs: Any) -> OrchestratorRun:
         telemetry=executor._telemetry,  # pyright: ignore[reportPrivateUsage]
         protected_index=executor._protected_index,  # pyright: ignore[reportPrivateUsage]
         modules=executor._modules,  # pyright: ignore[reportPrivateUsage]
-        **kwargs,
+        **{"began": FROZEN_NOW, **kwargs},
     )
 
 
@@ -55,7 +54,7 @@ def stand_in_for_assembly(
             accepted=accepted,
             browsing=browsing,
             projected_history=history,
-            fetched_bytes_sink=_buffered_fetched_bytes_sink(fetched_buffer),
+            fetched_bytes_sink=fetched_buffer.persist,
         )
 
     executor._assemble = assemble  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]

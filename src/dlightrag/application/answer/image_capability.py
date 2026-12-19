@@ -3,7 +3,7 @@
 
 The startup probe records whether the *query-role* answer model accepts
 ``image_url`` blocks as a genuine tri-state. The configured ceiling remains a
-request-ingress fact for both Fast and Research;
+request-ingress fact for every Run;
 raw query-model transport additionally requires confirmed query-role support.
 Capability is re-validated every process start rather than cached in any store.
 """
@@ -74,12 +74,12 @@ def check_answer_image_capability(
         return
     if capability is None or capability.status == "unknown":
         raise AnswerImageError(
-            f"[ANSWER_IMAGE_CAPABILITY_UNKNOWN] {_ERROR_CAPABILITY_UNKNOWN}",
+            f"[answer_image_capability_unknown] {_ERROR_CAPABILITY_UNKNOWN}",
             error_kind=ANSWER_IMAGE_CAPABILITY_UNKNOWN,
         )
     if capability.status == "unsupported":
         raise AnswerImageError(
-            f"[IMAGES_NOT_SUPPORTED_BY_MODEL] {_ERROR_IMAGES_NOT_SUPPORTED}",
+            f"[images_not_supported_by_model] {_ERROR_IMAGES_NOT_SUPPORTED}",
             error_kind=CURRENT_IMAGES_UNSUPPORTED,
         )
 

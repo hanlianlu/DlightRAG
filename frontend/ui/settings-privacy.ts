@@ -14,7 +14,6 @@ import {getLocale} from '../i18n/locale.ts';
 import {shortDate} from '../lib/date-format.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import shared from '../styles/settings-page.module.css';
-import styles from '../styles/settings-privacy.module.css';
 import {commitSwitch, loadState, switchCard} from './settings-parts.ts';
 import {reportSettingsSummary} from './settings-summary.ts';
 
@@ -77,19 +76,19 @@ export class DlSettingsPrivacy extends LightElement {
   /** What a contribution covers and what it never does, in the words the owner decides on. */
   #scope(): TemplateResult {
     return html`
-      <dl class=${styles.scope}>
-        <dt class=${styles.term}>${msg('May include', {id: 'settings.privacy.includesTerm'})}</dt>
-        <dd class=${styles.statement}>${msg(
+      <dl class="dl-aside dl-aside--terms">
+        <dt>${msg('May include', {id: 'settings.privacy.includesTerm'})}</dt>
+        <dd>${msg(
           'Your messages and the agent\'s answers, its reasoning and tool calls, the passages it read, and your feedback on answers with its reasons and notes.',
           {id: 'settings.privacy.includes'},
         )}</dd>
-        <dt class=${styles.term}>${msg('Never includes', {id: 'settings.privacy.excludesTerm'})}</dt>
-        <dd class=${styles.statement}>${msg(
+        <dt>${msg('Never includes', {id: 'settings.privacy.excludesTerm'})}</dt>
+        <dd>${msg(
           'The passwords of your agent accounts and the secrets of your connections.',
           {id: 'settings.privacy.excludes'},
         )}</dd>
-        <dt class=${styles.term}>${msg('How it works', {id: 'settings.privacy.worksTerm'})}</dt>
-        <dd class=${styles.statement}>${msg(
+        <dt>${msg('How it works', {id: 'settings.privacy.worksTerm'})}</dt>
+        <dd>${msg(
           'It applies to conversations you start after you turn it on, and stops as soon as you turn it off.',
           {id: 'settings.privacy.works'},
         )}</dd>

@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The ``browser`` tool through real Run settlement, Child Sessions, and recovery.
 
-A Research Run drives the tool in a real Chromium behind a real Playwright run-server, leased
+A Run drives the tool in a real Chromium behind a real Playwright run-server, leased
 through PostgreSQL as production leases it. What the tool admits settles with the call that made
 it, in a disposable database; the web is a loopback proxy serving ``http://*.example`` pages.
 """
@@ -41,7 +41,7 @@ from dlightrag.engine.agent.run.children.runner import (
     check_child_write,
 )
 from dlightrag.engine.agent.run.children.subagents import SubagentHost
-from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, ResearchRuntimeEffects
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, RunRuntimeEffects
 from dlightrag.engine.agent.run.execution.restore import (
     restore_child_attachments,
     restore_registry_fetches,
@@ -76,7 +76,7 @@ from tests.support.dns import public_dns
 from tests.support.pg import skip_without_postgres
 from tests.support.tool_helpers import tool_runtime
 from tests.unit.conftest import answer_model_profile
-from tests.unit.test_research_runtime_migration import _Session
+from tests.unit.test_agent_runtime_effects import _Session
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -122,6 +122,23 @@ def handle_in(text: str) -> str:
     found = re.search(r"\b(res-[0-9a-f]{24})\b", text)
     assert found is not None, text
     return found.group(1)
+
+
+_CITATION_LABEL = re.compile(r"\[\d+-\d+\] \S.*")
+
+
+def without_its_citation_label(shown: str) -> str:
+    """What a model was shown of a read, less the label its evidence was given.
+
+    The Runtime puts that label on a line of its own directly above the passage it names (the
+    Citation Contract), so a read made outside a Run, which admits no evidence, holds the same
+    text with that one line missing.
+    """
+    lines = shown.split("\n")
+    labels = [at for at, line in enumerate(lines) if _CITATION_LABEL.fullmatch(line)]
+    assert len(labels) == 1, shown
+    del lines[labels[0]]
+    return "\n".join(lines)
 
 
 Step = Callable[[str], ToolCall | str | Awaitable[ToolCall | str]]
@@ -235,7 +252,7 @@ def attempt_of(
     buffer = FetchedResourceBuffer()
 
     async def sink(fetched: Any, owner: Any) -> None:
-        buffer.append(fetched, owner)
+        await buffer.persist(fetched, owner)
 
     registry = ResourceRegistry(
         resource_secret=b"browser-run", cursor_secret=b"browser-cursor", fetched_bytes_sink=sink
@@ -354,11 +371,15 @@ async def test_captures_and_downloads_settle_with_their_call_and_restore_without
         read = make_resource_reader(resumed, 4000)
         for resource_id, original in ((download_id, "read-download"), (capture_id, "read-capture")):
             again = await read(
-                ResourceReadRequest(resource_id=resource_id, url=None, focus=None, cursor=None),
+                ResourceReadRequest(resource_id=resource_id, url=None),
                 tool_runtime(tool_name="read_resource"),
             )
-            # The model saw the read under the citation label its evidence was given.
-            assert again.text_content in model.results[original]
+            # The same resource, read as it was: the header names its handle and the passage is
+            # the one the model saw, word for word, which only the citation label above it was
+            # not part of.
+            seen = model.results[original]
+            assert resource_id in again.text_content.split("\n", 1)[0]
+            assert again.text_content == without_its_citation_label(seen)
         source = resumed.evidence_source(capture_id, text=True)
         assert (source["source_type"], source["source_uri"]) == (
             "web_search",
@@ -617,7 +638,7 @@ def runtime_of(
 ) -> AgentSessionRuntime[Any]:
     return AgentSessionRuntime(
         repository=session.execution.session_repository,
-        effects=ResearchRuntimeEffects(
+        effects=RunRuntimeEffects(
             telemetry=NOOP_TELEMETRY,
             orchestrator=host,
             prepared=prepared,

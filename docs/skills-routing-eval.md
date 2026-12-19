@@ -14,7 +14,7 @@ needs the orchestrator model families.
 `make eval-serve` runs an app for the driver with no sign-in, on a database of its own (`$EVAL_DB`, default
 `dlightrag_eval`, created when absent and never dropped); then
 `uv run python scripts/run_skill_routing_eval.py --base-url http://127.0.0.1:8110 --out /tmp/skill-eval [--only ID]`
-starts one research-mode run per case and writes `events.txt`, `transcript.json`, `artifacts.json` and `score.json`
+starts one run per case and writes `events.txt`, `transcript.json`, `artifacts.json` and `score.json`
 under `<out>/<case>/`.
 
 - Queries **verbatim**, × 3 repetitions, × every orchestrator model family in use. A router that only works on one

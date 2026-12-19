@@ -275,9 +275,7 @@
 }
 
 :global(.conversation-lineage) {
-    color: var(--color-text-muted);
     display: block;
-    font-size: var(--font-size-caption);
     margin-top: 2px;
     overflow: hidden;
     text-overflow: ellipsis;

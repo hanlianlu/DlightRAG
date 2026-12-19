@@ -24,22 +24,28 @@ import dlightrag.adapters.http.rest.routes.runs as rest_routes
 from dlightrag.adapters.http.streaming import answer_stream
 from dlightrag.adapters.http.streaming.answer_stream import follow_frames, resume_cursor
 from dlightrag.application.runs import RunEvent
+from dlightrag.engine.agent.skill_protection import ReaderView
 from tests.unit.web.answer_run_fixtures import stored_result
 
-_RENDERERS = {
-    "rest": partial(
-        rest_routes.run_frame,
+
+def _rest_frame(event: RunEvent) -> str:
+    """One frame, rendered as a subscription of its own, to the reader who is shown the record."""
+    return rest_routes.run_event_renderer(
         downloadable_workspaces=None,
         visual_workspaces=None,
         run_id="019893f4-0000-7000-8000-000000000001",
         run_kind="answer",
-        mask_reader_text=lambda text: text,
-    ),
+        reader=ReaderView.administrator(),
+    )(event)
+
+
+_RENDERERS = {
+    "rest": _rest_frame,
     "web": partial(
         web_events.browser_frame,
         downloadable_workspaces=None,
         visual_workspaces=None,
-        mask_reader_text=lambda text: text,
+        reader=ReaderView.administrator(),
     ),
 }
 
@@ -147,7 +153,7 @@ async def test_cancelling_a_waiting_subscriber_propagates_and_still_detaches(
 @pytest.mark.parametrize("render", list(_RENDERERS.values()), ids=list(_RENDERERS))
 async def test_the_stream_ends_when_the_run_committed_its_terminal_event(render: Any) -> None:
     async def _events() -> AsyncIterator[RunEvent]:
-        yield _event(1, "progress", {"phase": "planning"})
+        yield _event(1, "progress", {"phase": "preparing"})
         yield _event(2, "done", {"status": "cancelled"})
 
     frames = [frame async for frame in follow_frames(_events(), render)]
@@ -236,23 +242,3 @@ async def test_a_tool_event_without_facts_carries_none() -> None:
     for frame in frames:
         data = json.loads(frame.split("data: ", 1)[1].strip())
         assert "facts" not in data
-
-
-async def test_a_frame_without_a_content_gate_omits_facts() -> None:
-    """The canonical frame never ships a structured fact it could not mask (ADR 0061)."""
-    payload = {
-        "tool_name": "search_web",
-        "call_id": "call-1",
-        "source_index": 0,
-        "outcome": "succeeded",
-        "facts": {"query": "a query a reader's gate could not read"},
-    }
-    frame = rest_routes.run_frame(
-        _event(9, "tool_end", payload),
-        downloadable_workspaces=None,
-        visual_workspaces=None,
-        run_id="019893f4-0000-7000-8000-000000000001",
-        run_kind="answer",
-    )
-    data = json.loads(frame.split("data: ", 1)[1].strip())
-    assert "facts" not in data

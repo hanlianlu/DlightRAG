@@ -523,7 +523,7 @@ def _import_rules(config_path: Path) -> dict[str, tuple[ImportRule, ...]]:
         forbidden = tuple(contract.get("forbidden_modules") or ())
         ignored = tuple(
             tuple(part.strip() for part in value.split("->", maxsplit=1))
-            for value in contract.get("ignore_imports") or ()
+            for value in contract.get("ignored_imports") or ()
         )
         sources = contract.get("source_modules") or ()
         for source in sources:
@@ -1017,9 +1017,9 @@ def _smoke_root_interfaces(expected_examples: frozenset[str]) -> None:
     from dlightrag.application.access.principal import (
         DEPLOYMENT_OWNER_ID,
     )
+    from dlightrag.application.answer.context import ContextAssembler
+    from dlightrag.application.answer.execution.driver import AgentRunDriver
     from dlightrag.application.answer.execution.executor import AnswerExecutor
-    from dlightrag.application.answer.fast.effects import FastRuntimeEffects
-    from dlightrag.application.answer.research.context import ContextAssembler
     from dlightrag.application.config.sections import (
         DlightragConfig,
         LaneRuntimeConfig,
@@ -1295,8 +1295,8 @@ def _smoke_root_interfaces(expected_examples: frozenset[str]) -> None:
     answer_identities = {
         AnswerExecutor: "dlightrag.application.answer.execution.executor",
         RunOrchestrator: "dlightrag.engine.agent.run.orchestrator",
-        FastRuntimeEffects: "dlightrag.application.answer.fast.effects",
-        ContextAssembler: "dlightrag.application.answer.research.context",
+        AgentRunDriver: "dlightrag.application.answer.execution.driver",
+        ContextAssembler: "dlightrag.application.answer.context",
     }
     for answer_type, expected_module in answer_identities.items():
         if answer_type.__module__ != expected_module:

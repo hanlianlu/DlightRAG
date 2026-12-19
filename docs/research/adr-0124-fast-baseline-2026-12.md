@@ -1,13 +1,15 @@
 # ADR 0124 step 0b: the Fast Answer latency baseline (2026-12-04)
 
-What a Fast Answer costs today, measured before [ADR 0124](../adr/0124-the-agent-is-the-core-capabilities-join-a-run-as-modules-and-fast-is-a-plan.md)
+> The path this record measured, the Fast Answer, has been removed; it stays as a dated record of what that path cost.
+
+What a Fast Answer costs today, measured before [ADR 0124](../adr/0124-the-agent-is-the-core-one-kernel-runs-every-answer-capabilities-join-a-run-as-modules-and-evidence-is-typed-and-source-neutral.md)
 moves Fast onto the agent kernel. Step 3 of that ADR re-runs the same measurement and is held against these numbers.
 
 ## How it was measured
 
-- Script: [`scripts/measure_fast_latency.py`](../../scripts/measure_fast_latency.py), run in-process inside the local `dlightrag-api` container (Application facade, no REST credentials), owner `adr0124-baseline`, a dedicated Workspace deleted afterwards (`workspace_gone: true`).
+- A one-off script, not kept now that both measurements are made, run in-process inside the local `dlightrag-api` container (Application facade, no REST credentials), owner `adr0124-baseline`, a dedicated Workspace deleted afterwards (`workspace_gone: true`).
 - Running image built from `aa41b059` (package 0.5.0); run at 2026-12-04T02:56:41+00:00.
-- Corpus: `architecture.md`, `retrieval-answer.md`, `run-runtime.md`, `security.md` from `docs/`, 205,262 bytes, 43 chunks, ingested in 96.3 s by LightRAG's in-process legacy parser. File hashes (sha256, first 16): `architecture.md` 0c92b17bcdc69a7f, `retrieval-answer.md` f19e60e32ec2f557, `run-runtime.md` 05a2af80fe98ba59, `security.md` 74a5d31d2b5b9d9f. A re-run must use the same text.
+- Corpus: `architecture.md`, `retrieval-answer.md`, `run-runtime.md`, `security.md` from `docs/`, 205,262 bytes, 43 chunks, ingested in 96.3 s by LightRAG's in-process legacy parser. File hashes (sha256, first 16): `architecture.md` 0c92b17bcdc69a7f, `retrieval-answer.md` f19e60e32ec2f557, `run-runtime.md` 05a2af80fe98ba59, `security.md` 74a5d31d2b5b9d9f. Both runs used this text.
 - 20 fixed queries (10 short factual, 10 multi-part), run one after another with mode `fast`. Model calls are read off the telemetry seam, attributed to the Run whose span encloses them.
 - Models as deployed: embedding `voyage-multimodal-3.5`; llm `deepseek-flash` (reasoning off); rerank `rerank-3-lite`.
 

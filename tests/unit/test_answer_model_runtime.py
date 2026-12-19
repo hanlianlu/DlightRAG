@@ -40,7 +40,6 @@ def _runtime(*, vlm_profile: ModelProfile | None = None) -> AnswerModelRuntime:
         settings=AnswerModelRuntimeSettings(query_image_limit=3),
         scheduler=ModelScheduler(max_concurrency=1),
         telemetry=NOOP_TELEMETRY,
-        answer_image_policy=_policy,
         vlm_image_policy=_policy,
         vlm_profile=lambda _bindings: (
             vlm_profile or ModelProfile(context_window_tokens=10_000, supports_images=True)
@@ -57,7 +56,7 @@ def _bindings(revision: str = "sha256:a", key: str = "key-1", **roles: ModelSett
 
 
 async def _ask(completion: Any) -> Any:
-    """What the answer model answers: a call through the model its holder keeps."""
+    """What the model answers: a call through the model its holder keeps."""
     return await cast(Any, completion)()
 
 
@@ -84,8 +83,8 @@ async def test_a_client_is_reused_for_one_use_and_key() -> None:
 
     with patch("dlightrag.application.answer.model_runtime.CompletionModel", _Client):
         _Client.built.clear()
-        first = runtime.answer_completion(bindings)
-        second = runtime.answer_completion(bindings)
+        first = runtime.vlm_func(bindings)
+        second = runtime.vlm_func(bindings)
         assert await _ask(first) == await _ask(second) == "key-1"
 
     assert len(_Client.built) == 1
@@ -97,14 +96,14 @@ async def test_a_rotated_key_gets_the_next_call_a_new_client_and_a_revision_shar
     with patch("dlightrag.application.answer.model_runtime.CompletionModel", _Client):
         _Client.built.clear()
         used = [
-            await _ask(runtime.answer_completion(_bindings())),
+            await _ask(runtime.vlm_func(_bindings())),
             # The same revision, whose Connection was rotated: the registry hands out the new key.
-            await _ask(runtime.answer_completion(_bindings(key="key-2"))),
+            await _ask(runtime.vlm_func(_bindings(key="key-2"))),
             # Another revision that reads the same settings and key shares that client; a Run
             # pinned to it and a Run on the head call one.
-            await _ask(runtime.answer_completion(_bindings("sha256:b", key="key-2"))),
+            await _ask(runtime.vlm_func(_bindings("sha256:b", key="key-2"))),
             # A Run still on the old key's revision gets a client for it, which retires the new.
-            await _ask(runtime.answer_completion(_bindings())),
+            await _ask(runtime.vlm_func(_bindings())),
         ]
         await asyncio.sleep(0)
 

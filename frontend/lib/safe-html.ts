@@ -1,6 +1,6 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 
-import DOMPurify, {type Config} from 'dompurify';
+import DOMPurify, {type Config, type UponSanitizeAttributeHook} from 'dompurify';
 
 // Attributes shared by both profiles. Citation identities use data attributes;
 // server-created resource slots use ordinary span classes. Image and Artifact
@@ -45,17 +45,36 @@ export function setSanitizedLlmHtml(element: Element, html: string): void {
   element.innerHTML = DOMPurify.sanitize(html, LLM_SANITIZE_CONFIG) as string;
 }
 
-// Mermaid renders untrusted model output into SVG. We display it as an isolated
-// <img> (secure static mode already blocks scripts and external references) and
-// sanitize the markup first as defense in depth: strip scripting and HTML-in-SVG
-// (foreignObject) while keeping the scoped <style> Mermaid needs for its baked-in
-// theme colors.
+// Mermaid renders untrusted model output into SVG. We display it as an isolated <img> (secure static mode
+// already blocks scripts and external references) and sanitize the markup first as defense in depth.
+//
+// Mermaid 13 draws every label as SVG text, writes every color as an attribute and carries no stylesheet, so a
+// diagram needs none of: <foreignObject> (HTML inside SVG), <style> (a document-global rule if the SVG were ever
+// inlined) or <image> (a raster the diagram would fetch). And a diagram references nothing outside itself: an
+// href that is not a fragment of the same document is dropped. An image is not clickable, so a link in one could
+// only ever be followed if the SVG were opened on its own, and then without the `noopener` that links in an
+// answer get. Mermaid's own `securityLevel: 'stricter'` already removes absolute links; this pass does not
+// depend on it.
 const SVG_SANITIZE_CONFIG: Config = {
   USE_PROFILES: {svg: true, svgFilters: true},
-  FORBID_TAGS: ['foreignObject', 'script'],
+  FORBID_TAGS: ['foreignObject', 'script', 'style', 'image'],
   ALLOW_UNKNOWN_PROTOCOLS: false,
 };
 
+const SVG_REFERENCES = new Set(['href', 'xlink:href']);
+
+/** A reference survives only when it points into the same document: `#id`. */
+const keepFragmentReferencesOnly: UponSanitizeAttributeHook = (_node, event) => {
+  if (SVG_REFERENCES.has(event.attrName) && !event.attrValue.trim().startsWith('#')) {
+    event.keepAttr = false;
+  }
+};
+
 export function sanitizeSvg(svg: string): string {
-  return DOMPurify.sanitize(svg, SVG_SANITIZE_CONFIG) as string;
+  DOMPurify.addHook('uponSanitizeAttribute', keepFragmentReferencesOnly);
+  try {
+    return DOMPurify.sanitize(svg, SVG_SANITIZE_CONFIG) as string;
+  } finally {
+    DOMPurify.removeHook('uponSanitizeAttribute', keepFragmentReferencesOnly);
+  }
 }

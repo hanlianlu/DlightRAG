@@ -59,6 +59,7 @@ from dlightrag.engine.runtime.policy import (
 from dlightrag.engine.runtime.records import (
     ActiveRunLimitExceededError,
     DeletedRun,
+    DeletedSession,
     IdempotencyKeyConflict,
     PendingArtifact,
     PendingArtifactReference,
@@ -80,6 +81,9 @@ from tests.support.pg import (
     skip_without_postgres,
 )
 from tests.support.tool_helpers import tool_runtime
+
+#: A well-formed id nothing ever issued: fixed, so that the cases collect under the same ids every time.
+UNISSUED_ID = "0198a2c0-0000-7000-8000-000000000001"
 
 pytestmark = [
     pytest.mark.integration,
@@ -485,6 +489,7 @@ class TestSchema:
             "dlightrag_agent_account_settings",
             "dlightrag_corpus_mutation_windows",
             "dlightrag_runtime_policies",
+            "dlightrag_runtime_policy_changes",
             "dlightrag_privacy_settings",
             "dlightrag_schedules",
             "dlightrag_schedule_fires",
@@ -1095,13 +1100,17 @@ class TestClaiming:
 
     async def test_reclaims_an_expired_lease_with_a_new_epoch(self, store, pool) -> None:
         creation = await store.create_run(owner_id=_OWNER, request=_request())
-        await _claimed(store)
+        first = await _claimed(store)
         await _expire_lease(pool, creation.run.run_id)
         reclaim = await _claimed(store, worker_id="worker-2")
         assert reclaim.run.run_id == creation.run.run_id
         assert reclaim.run.fencing_epoch == 2
         assert reclaim.run.reclaims_without_progress == 1
         assert reclaim.run.lease_owner == "worker-2"
+        # A takeover is the same Run going on, not beginning again: the instant its request states
+        # as "when this Run began" is the first claim's, in every attempt.
+        assert first.run.started_at is not None
+        assert reclaim.run.started_at == first.run.started_at
 
     async def test_claimed_workspace_handoff_persists_agent_workspace_epoch(
         self, store, pool
@@ -1453,7 +1462,7 @@ class TestLeaseFencing:
                 run_id=creation.run.run_id,
                 worker_id=_WORKER,
                 fencing_epoch=claim.run.fencing_epoch,
-                phase="planning",
+                phase="preparing",
             )
             is None
         )
@@ -1473,16 +1482,16 @@ class TestEvents:
             run_id=creation.run.run_id,
             worker_id=_WORKER,
             fencing_epoch=claim.run.fencing_epoch,
-            phase="researching",
+            phase="working",
         )
         assert sequence == 1
         record = await store.get_run(owner_id=_OWNER, run_id=creation.run.run_id)
         assert record is not None
-        assert record.phase == "researching"
+        assert record.phase == "working"
         assert record.next_event_sequence == 2
         events = await store.read_event_page(owner_id=_OWNER, run_id=creation.run.run_id)
         assert [(event.sequence, event.event_type, event.payload) for event in events] == [
-            (1, "progress", {"phase": "researching"})
+            (1, "progress", {"phase": "working"})
         ]
 
     async def test_executor_owned_event_labels_round_trip_without_runtime_registration(
@@ -1681,7 +1690,7 @@ class TestEvents:
             worker_id=_WORKER,
             fencing_epoch=claim.run.fencing_epoch,
         )
-        await store.record_phase(**args, phase="planning")
+        await store.record_phase(**args, phase="preparing")
         await store.append_event(**args, phase=None, event_type="token", payload={"text": "one"})
         await store.append_event(**args, phase=None, event_type="reset", payload={})
         await store.append_event(**args, phase=None, event_type="token", payload={"text": "two"})
@@ -2567,6 +2576,62 @@ class TestRetention:
             )
         assert int(remaining) == 0
 
+    async def test_prune_names_the_sessions_it_removed_and_the_reclaimer_clears_only_those(
+        self, store, pool, tmp_path
+    ) -> None:
+        """A pruned Session's rows cascade away; its head trees on disk go with that report.
+
+        Three Sessions of one owner: one whose only Run expired (removed), one with an expired
+        Run and a fresh one (the fresh Run still routes to it: kept), and one that no Run of this
+        prune touched. Only the first loses its trees.
+        """
+        from dlightrag.engine.agent.run.agentspace import AgentspaceReclaimer, session_heads_root
+
+        gone, shared, untouched = (
+            "00000000-0000-7000-8000-00000000000a",
+            "00000000-0000-7000-8000-00000000000b",
+            "00000000-0000-7000-8000-00000000000c",
+        )
+        old_runs: list[str] = []
+        for session_id, age_days in ((gone, 370), (shared, 370), (shared, 0), (untouched, 0)):
+            creation = await store.create_run(
+                owner_id=_OWNER, request=_request(agent_session_id=session_id)
+            )
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO dlightrag_agent_sessions"
+                    " (owner_id, session_id, lease_run_id, fencing_epoch)"
+                    " VALUES ($1, $2, $3, 1) ON CONFLICT DO NOTHING",
+                    _OWNER,
+                    uuid.UUID(session_id),
+                    uuid.UUID(creation.run.run_id),
+                )
+            claim = await _claimed(store)
+            await store.finish_success(
+                owner_id=_OWNER,
+                run_id=creation.run.run_id,
+                worker_id=_WORKER,
+                fencing_epoch=claim.run.fencing_epoch,
+                result={"answer": "x"},
+            )
+            if age_days:
+                await _backdate_finish(pool, creation.run.run_id, days=age_days)
+                old_runs.append(creation.run.run_id)
+        for session_id in (gone, shared, untouched):
+            tree = session_heads_root(tmp_path, _OWNER, session_id) / "run-1" / "workspace"
+            tree.mkdir(parents=True)
+            (tree / "model.py").write_text("x", encoding="utf-8")
+
+        outcome = await store.prune_expired_runs()
+
+        assert outcome.runs == 2
+        assert outcome.sessions == (DeletedSession(owner_id=_OWNER, session_id=gone),)
+        await AgentspaceReclaimer(tmp_path).reclaim(outcome)
+        assert not session_heads_root(tmp_path, _OWNER, gone).exists()
+        for survivor in (shared, untouched):
+            tree = session_heads_root(tmp_path, _OWNER, survivor)
+            assert (tree / "run-1" / "workspace" / "model.py").is_file()
+
     async def test_prune_collects_fetched_resource_blobs(self, store, pool) -> None:
         creation = await store.create_run(owner_id=_OWNER, request=_request())
         digest = await _write_fetched_blob(pool, creation.run.run_id, b"fetched retention bytes")
@@ -2780,7 +2845,7 @@ def _fetched(
 
 @dataclass(frozen=True)
 class _LiveChild:
-    """A claimed research Run with one running Child Session and one pending ask."""
+    """A claimed Run with one running Child Session and one pending ask."""
 
     run_id: str
     fencing_epoch: int
@@ -2789,7 +2854,7 @@ class _LiveChild:
 
 
 async def _run_with_a_live_child(store: FingerprintingRunStore, query: str) -> _LiveChild:
-    creation = await store.create_run(owner_id=_OWNER, request=_request(query, mode="research"))
+    creation = await store.create_run(owner_id=_OWNER, request=_request(query))
     claim = await _claimed(store)
     run_id = creation.run.run_id
     assert claim.run.run_id == run_id
@@ -2863,7 +2928,7 @@ class TestAgentControlsAndChildren:
     async def test_controls_are_ordered_and_consumed_under_the_run_lease(self, store) -> None:
         creation = await store.create_run(
             owner_id=_OWNER,
-            request=_request(mode="research"),
+            request=_request(),
         )
         first = await store.enqueue_agent_control(
             owner_id=_OWNER,
@@ -2909,7 +2974,7 @@ class TestAgentControlsAndChildren:
         """The parent inbox has no enqueue cap, so one read locks a bounded batch."""
         from dlightrag.adapters.postgres.runtime._child import PENDING_CONTROL_READ_LIMIT
 
-        creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+        creation = await store.create_run(owner_id=_OWNER, request=_request())
         total = PENDING_CONTROL_READ_LIMIT + 5
         for index in range(total):
             queued = await store.enqueue_agent_control(
@@ -2948,7 +3013,7 @@ class TestAgentControlsAndChildren:
 
     @pytest.mark.parametrize("model_role", ["query", "extract", "keyword", "vlm", "default"])
     async def test_one_spawn_call_persists_multiple_child_lineages(self, store, model_role) -> None:
-        creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+        creation = await store.create_run(owner_id=_OWNER, request=_request())
         claim = await _claimed(store)
         parent_id = str(uuid.uuid7())
         children = (str(uuid.uuid7()), str(uuid.uuid7()))
@@ -3094,7 +3159,7 @@ class TestAgentControlsAndChildren:
     async def test_child_controls_continuation_and_correlated_guidance_are_durable(
         self, store
     ) -> None:
-        creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+        creation = await store.create_run(owner_id=_OWNER, request=_request())
         claim = await _claimed(store)
         run_id = creation.run.run_id
         parent_id = str(uuid.uuid7())
@@ -3433,7 +3498,7 @@ class TestAgentControlsAndChildren:
         assert allowed["outcome"] == "accepted"
 
     async def test_child_control_lease_expiry_and_terminal_run_races(self, store) -> None:
-        creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+        creation = await store.create_run(owner_id=_OWNER, request=_request())
         claim = await _claimed(store)
         run_id = creation.run.run_id
         parent_id = str(uuid.uuid7())
@@ -3600,7 +3665,7 @@ class TestAgentControlsAndChildren:
     async def test_sparse_precreate_promotes_to_full_reconstructible_child_envelope(
         self, store
     ) -> None:
-        creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+        creation = await store.create_run(owner_id=_OWNER, request=_request())
         claim = await _claimed(store)
         parent_id = str(uuid.uuid7())
         child_id = str(uuid.uuid7())
@@ -3686,7 +3751,7 @@ class TestAgentControlsAndChildren:
     async def test_child_cancel_request_preserves_writer_until_operation_closes(
         self, store
     ) -> None:
-        creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+        creation = await store.create_run(owner_id=_OWNER, request=_request())
         claim = await _claimed(store)
         parent_id = str(uuid.uuid7())
         child_id = str(uuid.uuid7())
@@ -3785,7 +3850,7 @@ class TestAgentControlsAndChildren:
         replies they wait for must use; the hub listens on a connection of its own, so
         a waiting child holds none.
         """
-        creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+        creation = await store.create_run(owner_id=_OWNER, request=_request())
         claim = await _claimed(store)
         run_id = creation.run.run_id
         parent_id = str(uuid.uuid7())
@@ -3907,7 +3972,7 @@ class TestAgentControlsAndChildren:
     async def test_expire_child_guidance_false_after_reply_or_cancel_is_not_lease_loss(
         self, store
     ) -> None:
-        creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+        creation = await store.create_run(owner_id=_OWNER, request=_request())
         claim = await _claimed(store)
         run_id = creation.run.run_id
         parent_id = str(uuid.uuid7())
@@ -4020,7 +4085,7 @@ class TestAgentControlsAndChildren:
         assert cancelled is not None and cancelled["status"] == "cancelled"
 
     async def test_finish_child_session_fences_the_child_epoch(self, store) -> None:
-        creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+        creation = await store.create_run(owner_id=_OWNER, request=_request())
         claim = await _claimed(store)
         run_id = creation.run.run_id
         child_id = str(uuid.uuid7())
@@ -4081,7 +4146,7 @@ class TestAgentControlsAndChildren:
         )
 
     async def test_parent_success_is_blocked_until_children_settle(self, store) -> None:
-        creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+        creation = await store.create_run(owner_id=_OWNER, request=_request())
         claim = await _claimed(store)
         child_id = str(uuid.uuid7())
         assert await store.upsert_child_session(
@@ -4130,7 +4195,7 @@ class TestAgentControlsAndChildren:
         assert committed.committed is True
 
     async def test_parent_failure_cancels_any_remaining_children(self, store) -> None:
-        creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+        creation = await store.create_run(owner_id=_OWNER, request=_request())
         claim = await _claimed(store)
         child_id = str(uuid.uuid7())
         assert await store.upsert_child_session(
@@ -4199,7 +4264,7 @@ class TestAgentControlsAndChildren:
     async def test_queued_parent_cancellation_atomically_cancels_accepted_children(
         self, store
     ) -> None:
-        creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+        creation = await store.create_run(owner_id=_OWNER, request=_request())
         claim = await _claimed(store)
         child_id = str(uuid.uuid7())
         assert await store.upsert_child_session(
@@ -4238,7 +4303,7 @@ class TestAgentControlsAndChildren:
     async def test_child_lease_heartbeat_survives_original_window_and_fences_takeover(
         self, store: FingerprintingRunStore, pool, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+        creation = await store.create_run(owner_id=_OWNER, request=_request())
         claim = await _claimed(store)
         parent_id = str(uuid.uuid7())
         child_id = str(uuid.uuid7())
@@ -4372,7 +4437,7 @@ class TestAgentControlsAndChildren:
         assert isinstance(stale_write, TransactionLeaseLost)
 
     async def test_child_observation_lists_are_owner_scoped(self, store) -> None:
-        creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+        creation = await store.create_run(owner_id=_OWNER, request=_request())
         claim = await _claimed(store)
         parent_id = str(uuid.uuid7())
         child_id = str(uuid.uuid7())
@@ -4697,7 +4762,7 @@ async def test_a_delivery_warning_reads_as_a_delivery_message_and_step(
 
 
 async def _interactive_terminal_child(store: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-    creation = await store.create_run(owner_id=_OWNER, request=_request(mode="research"))
+    creation = await store.create_run(owner_id=_OWNER, request=_request())
     claim = await _claimed(store)
     identity: dict[str, Any] = dict(
         owner_id=_OWNER, run_id=creation.run.run_id, child_session_id=str(uuid.uuid4())
@@ -4935,7 +5000,7 @@ class TestChildToolRefusals:
         return {tool.name: tool for tool in subagent_tools_of(host)}, parent_id
 
     @pytest.mark.parametrize("tool", ["steer_subagent", "continue_subagent"])
-    @pytest.mark.parametrize("unknown", [str(uuid.uuid7()), "not-a-uuid"])
+    @pytest.mark.parametrize("unknown", [UNISSUED_ID, "not-a-uuid"])
     async def test_a_child_id_the_run_never_issued_is_refused_not_raised(
         self, store, tool: str, unknown: str
     ) -> None:
@@ -4996,7 +5061,7 @@ class TestChildToolRefusals:
             f"Unknown child session {stranger}. This Run's children: {live.child_session_id}."
         )
 
-    @pytest.mark.parametrize("unknown", [str(uuid.uuid7()), "not-a-uuid"])
+    @pytest.mark.parametrize("unknown", [UNISSUED_ID, "not-a-uuid"])
     async def test_a_request_nobody_asked_is_refused_with_the_questions_waiting(
         self, store, unknown: str
     ) -> None:
@@ -5223,7 +5288,7 @@ async def test_a_failed_run_has_no_workspace_head_channel(
         run_id=creation.run.run_id,
         worker_id=_WORKER,
         fencing_epoch=claim.run.fencing_epoch,
-        error_kind="ANSWER_STREAM_FAILED",
+        error_kind="answer_stream_failed",
         error_message="failed",
     )
     async with pool.acquire() as conn:
@@ -5331,7 +5396,7 @@ async def test_a_fork_branches_its_lane_head_and_seeds_from_the_fork_point_snaps
         lease_owner=_WORKER,
         fencing_epoch=0,
     )
-    snapshot = await reader.load_run_agentspace_snapshot(run_id=first)
+    snapshot = await reader.load_settled_agentspace_snapshot(session_id=session_id, run_id=first)
     assert snapshot is not None
     assert (snapshot.run_id, snapshot.parent_run_id) == (first, None)
     fork_destination = tmp_path / "fork-epoch"
@@ -5380,6 +5445,127 @@ async def test_a_fork_branches_its_lane_head_and_seeds_from_the_fork_point_snaps
         str(row["run_id"]): (str(row["parent_run_id"]) if row["parent_run_id"] else None)
         for row in snapshots
     } == {first: None, second: first, fork_run: first}
+
+
+async def test_a_run_that_committed_no_snapshot_settled_at_the_one_its_chain_of_parents_left(
+    store: FingerprintingRunStore, pool: Any
+) -> None:
+    """A fork from a Run that failed, or changed nothing, carries what that Run started with.
+
+    Main: R1 commits a snapshot; R2 (parent R1) fails; R3 (parent R2) succeeds and leaves the
+    files as it found them, so commits none. A fork F1 of R3 changes nothing either, and F2
+    follows it. Every one of them settled at R1's snapshot, and the store says so; a Run with no
+    snapshot anywhere on its chain, another Session's, and one past a Run retention has deleted
+    are answered with none.
+    """
+    from dlightrag.adapters.postgres.answer.agentspace import PGAgentspaceStore
+    from dlightrag.engine.runtime.agentspace import AgentspaceHeadCommit
+
+    session_id = "00000000-0000-7000-8000-000000000001"
+    other_session = "00000000-0000-7000-8000-000000000002"
+
+    async def run(*, parent: str | None, fork: bool = False, session: str = session_id) -> str:
+        extra: dict[str, Any] = {"agent_session_id": session}
+        if parent is not None:
+            extra["parent_run_id"] = parent
+            extra["continuation_kind"] = "fork" if fork else "follow_up"
+        if fork:
+            extra.update(agent_lane_id="fork-1", source_lane_id="main")
+        creation = await store.create_run(owner_id=_OWNER, request=_request("phase", **extra))
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO dlightrag_agent_sessions"
+                " (owner_id, session_id, lease_run_id, fencing_epoch)"
+                " VALUES ($1, $2, $3, 1) ON CONFLICT DO NOTHING",
+                _OWNER,
+                uuid.UUID(session),
+                uuid.UUID(creation.run.run_id),
+            )
+        return creation.run.run_id
+
+    async def settle(
+        run_id: str, *, outcome: str, head: AgentspaceHeadCommit | None = None
+    ) -> None:
+        claim = await _claimed(store)
+        assert claim.run.run_id == run_id
+        if outcome == "failed":
+            await store.finish_failure(
+                owner_id=_OWNER,
+                run_id=run_id,
+                worker_id=_WORKER,
+                fencing_epoch=claim.run.fencing_epoch,
+                error_kind="answer_stream_failed",
+                error_message="failed",
+            )
+            return
+        done = await store.finish_success(
+            owner_id=_OWNER,
+            run_id=run_id,
+            worker_id=_WORKER,
+            fencing_epoch=claim.run.fencing_epoch,
+            result={"answer": "done"},
+            workspace_head=head,
+        )
+        assert done.committed
+
+    first = await run(parent=None)
+    await settle(
+        first,
+        outcome="succeeded",
+        head=AgentspaceHeadCommit(
+            session_id=session_id,
+            head_run_id=first,
+            manifest_digest="a" * 64,
+            expected_head_run_id=None,
+        ),
+    )
+    second = await run(parent=first)
+    await settle(second, outcome="failed")
+    third = await run(parent=second)
+    await settle(third, outcome="succeeded")
+    fork_one = await run(parent=third, fork=True)
+    await settle(fork_one, outcome="succeeded")
+    fork_two = await run(parent=fork_one)
+    await settle(fork_two, outcome="failed")
+    lonely = await run(parent=None, session=other_session)
+    await settle(lonely, outcome="failed")
+
+    reader = PGAgentspaceStore(
+        pool=pool,
+        owner_id=_OWNER,
+        run_id=uuid.UUID(first),
+        worker_id=_WORKER,
+        lease_owner=_WORKER,
+        fencing_epoch=0,
+    )
+
+    async def settled_at(run_id: str, *, session: str = session_id) -> str | None:
+        snapshot = await reader.load_settled_agentspace_snapshot(session_id=session, run_id=run_id)
+        return None if snapshot is None else snapshot.run_id
+
+    async with pool.acquire() as conn:
+        carried = await conn.fetch(
+            "SELECT run_id::text AS run_id FROM dlightrag_session_workspace_snapshots"
+            " WHERE owner_id = $1",
+            _OWNER,
+        )
+    # Only the first Run committed a snapshot: that is the defect's precondition.
+    assert [row["run_id"] for row in carried] == [first]
+
+    for run_id in (first, second, third, fork_one, fork_two):
+        assert await settled_at(run_id) == first, run_id
+    # No snapshot anywhere on the chain, and a snapshot of another Session is not this one's.
+    assert await settled_at(lonely, session=other_session) is None
+    assert await settled_at(first, session=other_session) is None
+    # The walk stops at a Run whose row retention deleted: it reads no further back than that.
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM dlightrag_runs WHERE owner_id = $1 AND run_id = $2::uuid",
+            _OWNER,
+            second,
+        )
+    assert await settled_at(third) is None
+    assert await settled_at(first) == first
 
 
 async def test_a_completed_goals_workspace_archive_is_published_as_a_resource(

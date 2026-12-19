@@ -2,7 +2,7 @@
 """Canonical typed ids for agent sessions, entries, effects, and projections.
 
 Every durable identity is a small immutable string value type wrapping one
-canonical UUID. Framework-issued ids use UUIDv7; deterministic Fast and stage
+canonical UUID. Framework-issued ids use UUIDv7; deterministic stage
 identities use UUIDv5 derived from the run id and a declared namespace, so the
 same identity is reconstructed identically across processes and replays.
 """
@@ -35,7 +35,7 @@ def deterministic_uuid(*, seed: str, name: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class SessionId:
-    """One agent session identity, pinned at acceptance for Research runs.
+    """One agent session identity, pinned at acceptance for every Run.
 
     ``deterministic`` exists for the callers that must be idempotent by
     construction: a child session derives its identity from the

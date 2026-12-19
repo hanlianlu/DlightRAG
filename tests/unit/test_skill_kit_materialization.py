@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The one-load Skill kit (ADR 0066 phase 2): a declared kit becomes workspace files in one call.
+"""The one-load Skill kit (ADR 0066 decision 3.1): a declared kit becomes workspace files in one call.
 
 The contract is a declaration, not a destination: a Skill's frontmatter names one kit directory,
 and ``materialize_skill`` writes exactly that directory's shipped files into the same workspace
@@ -10,7 +10,6 @@ refusing a kit it cannot honour, path confinement, and a packaged Skill's own ki
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from collections.abc import Mapping
@@ -78,7 +77,7 @@ def _materialize_tool(catalog: SkillCatalog, workspace: Path):
 
 @pytest.mark.asyncio
 async def test_one_call_materializes_the_whole_declared_kit(tmp_path: Path) -> None:
-    """The declaration is the destination and the receipt is every file with its sha256."""
+    """The declaration is the destination, below the Skill's own directory in the workspace."""
     global_root = tmp_path / "global"
     skill = _kit_skill(global_root)
     one, two = (
@@ -94,21 +93,22 @@ async def test_one_call_materializes_the_whole_declared_kit(tmp_path: Path) -> N
     )
 
     assert not result.is_error, result.text_content
-    assert (workspace / "scripts" / "one.py").read_bytes() == one
-    assert (workspace / "scripts" / "two.py").read_bytes() == two
+    laid = workspace / "skills" / "kit-skill" / "scripts"
+    assert (laid / "one.py").read_bytes() == one
+    assert (laid / "two.py").read_bytes() == two
     kit = catalog.read_kit("kit-skill")
-    assert kit.directory == "scripts"
+    assert kit.directory == "scripts" and kit.destination == "skills/kit-skill/scripts"
     assert [file.relative for file in kit.files] == ["scripts/one.py", "scripts/two.py"]
     assert kit.digest in result.text_content
-    for file in kit.files:
-        assert f"{file.relative} {len(file.content)} bytes sha256 {file.digest}" in (
-            result.text_content
-        )
+    # The receipt is the directory, the count and the size; it lists no file.
+    assert "into skills/kit-skill/scripts/: 2 files, 26 bytes" in result.text_content
+    assert "scripts/one.py" not in result.text_content
+    assert result.text_content.count("sha256") == 1  # the kit's, not one per file
     inventory = result.effects.workspace_inventory
     assert inventory is not None
     assert [record.relative_path for record in inventory.upserts] == [
-        "scripts/one.py",
-        "scripts/two.py",
+        "skills/kit-skill/scripts/one.py",
+        "skills/kit-skill/scripts/two.py",
     ]
 
 
@@ -158,8 +158,7 @@ async def test_a_kit_whose_sibling_cannot_be_read_is_refused_whole(
 
     assert result.is_error
     assert "kit_missing" in result.text_content and "two.py" in result.text_content
-    assert not (workspace / "scripts" / "one.py").exists()
-    assert not (workspace / "scripts" / "two.py").exists()
+    assert not (workspace / "skills").exists()
 
 
 @pytest.mark.asyncio
@@ -188,8 +187,7 @@ async def test_a_write_failure_rolls_the_kit_back_and_names_the_entry(tmp_path: 
 
     assert result.is_error
     assert "scripts/two.py" in result.text_content
-    assert not (workspace / "scripts" / "one.py").exists()
-    assert not (workspace / "scripts" / "two.py").exists()
+    assert not (workspace / "skills").exists()
 
 
 @pytest.mark.asyncio
@@ -206,7 +204,8 @@ async def test_a_symlinked_workspace_destination_is_refused_and_writes_nothing_o
     tool = _materialize_tool(catalog, workspace)
     # The environment scanned an empty workspace; the link appears after it, so the refusal is
     # the path rule (a link is never followed) and not the envelope latch.
-    os.symlink(outside, workspace / "scripts")
+    (workspace / "skills" / "kit-skill").mkdir(parents=True)
+    os.symlink(outside, workspace / "skills" / "kit-skill" / "scripts")
 
     result = await tool.execute(
         MaterializeSkillInput(name="kit-skill"), tool_runtime(tool_name="materialize_skill")
@@ -313,7 +312,7 @@ async def test_a_published_skill_kit_is_validated_with_its_payload(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_a_packaged_kit_materializes_every_script(tmp_path: Path) -> None:
-    """A packaged kit: every shipped script, byte for byte, in one call (ADR 0066 phase 2)."""
+    """A packaged kit: every shipped script, byte for byte, in one call (ADR 0066 decision 3.1)."""
     catalog = SkillCatalog.discover(builtin_root=sealed_skills_root())
     scripts = sealed_skills_root().joinpath(SEALED_SKILL, "scripts")
     shipped = {
@@ -331,9 +330,8 @@ async def test_a_packaged_kit_materializes_every_script(tmp_path: Path) -> None:
 
     assert not result.is_error, result.text_content
     for name, content in shipped.items():
-        written = (workspace / "scripts" / name).read_bytes()
+        written = (workspace / "skills" / SEALED_SKILL / "scripts" / name).read_bytes()
         assert written == content, name
-        assert hashlib.sha256(written).hexdigest() in result.text_content
     kit = catalog.read_kit(SEALED_SKILL)
     assert {file.name for file in kit.files} == set(shipped)
     assert kit.digest in result.text_content
@@ -372,7 +370,9 @@ class _Preparer:
 
     async def __call__(self, subject: Mapping[str, str]) -> SubjectPreparation:
         self.asked.append(dict(subject))
-        self.kit_present.append((self.workspace / "scripts" / "one.py").exists())
+        self.kit_present.append(
+            (self.workspace / "skills" / "widget-skill" / "scripts" / "one.py").exists()
+        )
         if self.error is not None:
             raise self.error
         return SubjectPreparation(status="ready", text="the widget is ready", detail={"seen": 3})
@@ -425,7 +425,7 @@ async def test_a_declared_subject_is_prepared_once_before_the_kit_and_recorded(
     inventory = result.effects.workspace_inventory
     assert inventory is not None
     assert [item.relative_path for item in inventory.upserts] == [
-        "scripts/one.py",
+        "skills/widget-skill/scripts/one.py",
         "artifacts/widget.json",
     ]
 
@@ -454,7 +454,7 @@ async def test_a_subject_is_asked_for_when_declared_and_refused_when_not_and_not
     assert extra.is_error and "subject_unexpected" in extra.text_content
     assert refused.is_error and "subject_invalid: id: it names no widget" in refused.text_content
     assert prepare.asked == [] and unusable.asked == [{"id": "?"}]
-    assert not (workspace / "scripts").exists() and not (workspace / "artifacts").exists()
+    assert not (workspace / "skills").exists() and not (workspace / "artifacts").exists()
 
 
 @pytest.mark.asyncio
@@ -476,7 +476,7 @@ async def test_a_run_without_the_preparation_or_with_a_broken_one_still_gets_its
     status = "not_offered" if held == "none" else "failed"
     assert not result.is_error and f"(get_ready: {status})" in result.text_content
     assert "state in the answer how old it is" in result.text_content
-    assert (workspace / "scripts" / "one.py").is_file()
+    assert (workspace / "skills" / "widget-skill" / "scripts" / "one.py").is_file()
     record = json.loads((workspace / "artifacts" / "widget.json").read_text(encoding="utf-8"))
     assert record["status"] == status
 

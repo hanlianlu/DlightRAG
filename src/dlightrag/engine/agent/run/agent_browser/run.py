@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""One Research Run's use of its Agent Browser: lease on first need, release when idle.
+"""One Run's use of its Agent Browser: lease on first need, release when idle.
 
 A Run leases its browser the first time a Rendered Read renders or an Agent Session
 opens its Agent Page, shares it between its Parent and Child Sessions, and gives it back
@@ -376,7 +376,7 @@ class RunAgentBrowser:
 
 @dataclass(frozen=True, slots=True)
 class RunBrowsing:
-    """What one Research Run browses with: its Agent Browser, and the Agent Accounts it signs in
+    """What one Run browses with: its Agent Browser, and the Agent Accounts it signs in
     with on the pages of that browser. A deployment that configures a browser composes both, so
     a Run has both or neither."""
 

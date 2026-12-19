@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.application.answer.context import ContextAssembler
 from dlightrag.engine.agent.run.children.runner import run_child_session
 from dlightrag.engine.agent.run.children.subagents import (
     AskParentInput,
@@ -25,20 +25,28 @@ from dlightrag.engine.agent.run.children.subagents import (
     child_session_id,
 )
 from dlightrag.engine.agent.run.composer import child_forbidden_tools
-from dlightrag.engine.agent.run.effects import FetchedResourceBuffer
+from dlightrag.engine.agent.run.contract import EvidenceBacking
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, _with_admitted_evidence
 from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
+from dlightrag.engine.agent.run.resources.models import ResourceInput
+from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
+from dlightrag.engine.agent.run.wrappers import ledger_backed
 from dlightrag.engine.agent.session.fold import PriorTurns, WorkingContextProjection
 from dlightrag.engine.agent.session.ids import EntryId, IntentId, OperationId, SessionId
+from dlightrag.engine.agent.tools.contracts import ToolResult
 from dlightrag.engine.ai.messages import AssistantTurn
 from dlightrag.engine.ai.scheduler import ModelScheduler, model_call_scope
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
-from dlightrag.engine.evidence.ledger import EvidenceLedger
+from dlightrag.engine.evidence.citations.finalization import finalize_answer
+from dlightrag.engine.evidence.ledger import ChildMerge, EvidenceDelta, EvidenceLedger
+from dlightrag.engine.public_http import PublicHttpFetch
 from dlightrag.engine.runtime.coordinator import LeaseLostError, RunCancellationObserved
+from tests.support.dns import public_dns
 from tests.support.evidence import add_rows
 from tests.support.in_memory_session_repository import InMemoryAgentSessionRepository
 from tests.support.modules import (
+    ACCEPTED,
     PORTLESS_MODULES,
-    RESEARCH_ACCEPTED,
     composed_tools,
     corpus_hosts,
     registry_of,
@@ -46,6 +54,7 @@ from tests.support.modules import (
     subagent_declarations_of,
     subagent_tools_of,
 )
+from tests.support.resources import call, tools
 from tests.support.tool_helpers import tool_runtime
 from tests.support.tool_shapes import EVERYTHING
 from tests.unit.conftest import answer_model_profile
@@ -729,7 +738,7 @@ def _reported(result: Any) -> list[tuple[str, str]]:
 
 
 async def test_wait_hands_over_what_a_sibling_settled_once_and_then_blocks_again() -> None:
-    merge_evidence = MagicMock(return_value=("[1] finding",))
+    merge_evidence = MagicMock(return_value=ChildMerge(EvidenceDelta(), ("[1] finding",), {}))
     fleet = _Fleet("main", "early", "late", merge_evidence=merge_evidence)
     await fleet.spawn()
     main, early, late = (fleet.ids[name] for name in fleet.names)
@@ -1327,7 +1336,7 @@ async def test_every_adoption_path_labels_child_evidence_with_the_dispatching_ca
         "status": "succeeded",
         "host_state": {"terminal_outcome": outcome.durable_payload()},
     }
-    merge_evidence = MagicMock(return_value=("[1] finding",))
+    merge_evidence = MagicMock(return_value=ChildMerge(EvidenceDelta(), ("[1] finding",), {}))
 
     async def load_child(**_kwargs: Any) -> dict[str, Any]:
         return row
@@ -1353,6 +1362,140 @@ async def test_every_adoption_path_labels_child_evidence_with_the_dispatching_ca
         )
 
     merge_evidence.assert_called_once_with(evidence_state, child_id, "call-dispatch")
+
+
+def _source_row(name: str, chunk: str, content: str = "finding") -> dict[str, Any]:
+    uri = f"file:///alpha/{name}"
+    return {
+        "chunk_id": chunk,
+        "reference_id": name,
+        "file_path": name,
+        "content": content,
+        "_workspace": "alpha",
+        "metadata": {"source_uri": uri, "source_download_locator": uri},
+    }
+
+
+async def _claim(
+    child: EvidenceLedger, report: str, own: list[dict[str, Any]]
+) -> tuple[ToolResult, EvidenceLedger]:
+    """What a parent holding ``own`` is told when it claims a Child that read ``child``'s sources."""
+    outcome = ChildOutcome(
+        status="succeeded",
+        summary=report,
+        child_session_id="child-1",
+        evidence_state=child.durable_state(),
+    )
+    row = {
+        "child_session_id": "child-1",
+        "parent_call_id": "call-dispatch",
+        "status": "succeeded",
+        "host_state": {"terminal_outcome": outcome.durable_payload()},
+    }
+
+    async def load_child(**_kwargs: Any) -> dict[str, Any]:
+        return row
+
+    host = SubagentHost(
+        parent_session_id=SessionId.new(), run_id="run", owner_id="owner", load_child=load_child
+    )
+    ledger = _parent_ledger(host)
+    add_rows(ledger, own)
+    claimed = await subagent_tools_of(host)[1].execute(
+        ChildControlInput(child_session_id="child-1"), tool_runtime(tool_name="subagent_status")
+    )
+    claimed = _with_admitted_evidence(
+        claimed, evidence=ledger, budget_tokens=1_000_000, intent_key="claim"
+    )
+    return claimed, ledger
+
+
+async def test_a_childs_sources_reach_its_parent_as_handles_in_the_result_that_claims_them() -> (
+    None
+):
+    """The parent's context gets the report and one handle per source, never the sources' text."""
+    sources = 20
+    child = EvidenceLedger()
+    add_rows(
+        child,
+        [
+            _source_row(f"report-{n}.pdf", f"c{n}", f"SOURCE-BODY-{n} " + "finding " * 1_000)
+            for n in range(sources)
+        ],
+    )
+    claimed, ledger = await _claim(child, "The reports agree [1-1].", own=[])
+
+    # The freeze every Tool result goes through renders nothing of the child's sources, and the
+    # claiming result stays the size of its report and its handles however long the sources are.
+    text = claimed.text_content
+    assert text.startswith("Child child-1 [succeeded]: The reports agree [1-1].")
+    assert [line for line in text.splitlines() if line.startswith("- merged [")] == [
+        f"- merged [{n + 1}] report-{n}.pdf" for n in range(sources)
+    ]
+    assert "SOURCE-BODY" not in text
+    assert len(text) < 2_000
+
+    # A later, unrelated Tool result carries none of it, and its sources stay citable.
+    later = _with_admitted_evidence(
+        ToolResult.text("Wrote 12 bytes."),
+        evidence=ledger,
+        budget_tokens=1_000_000,
+        intent_key="write",
+    )
+    assert later.text_content == "Wrote 12 bytes."
+    cited = finalize_answer("Reports [3-1] and [20].", ledger.items).sources
+    assert [source.cited_chunk_ids for source in cited] == [["c2"], ["c19"]]
+
+
+async def test_a_childs_read_documents_reach_its_parent_with_a_handle_it_can_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What a child read with `read_resource` is named by the handle the parent reads it by."""
+
+    async def fetch(url: str, **_kwargs: object) -> PublicHttpFetch:
+        return PublicHttpFetch(b"North site: water at the inlet.", url, "text/plain", 200)
+
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.fetch_public_http", fetch)
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    async with ResourceRegistry() as registry:
+        uploaded = registry.register(ResourceInput(filename="report-1.txt", content=b"Q1 up."))
+        read, _ = tools(registry)
+        child = EvidenceLedger()
+        child_read = ledger_backed(read, child, EvidenceBacking("read"))
+        await call(child_read, resource_id=uploaded)
+        await call(child_read, url="https://example.com/north")
+
+        claimed, _ = await _claim(child, "Both read [1-1][2-1].", own=[])
+
+        lines = [
+            line for line in claimed.text_content.splitlines() if line.startswith("- merged [")
+        ]
+        assert len(lines) == 2
+        assert lines[0].startswith("- merged [1] report-1.txt [resource: res-")
+        # The parent reads each source again by the handle on its line.
+        handles = [line.rsplit("[resource: ", 1)[1].removesuffix("]") for line in lines]
+        assert "Q1 up." in (await call(read, resource_id=handles[0])).text_content
+        assert "water at the inlet" in (await call(read, resource_id=handles[1])).text_content
+
+
+async def test_a_childs_report_is_read_under_its_parents_numbering_when_claimed() -> None:
+    """Both ledgers number what they hold from 1, so a child's own `[1-1]` would name the
+    parent's first source: the claimed report says what the child meant, or nothing."""
+    child = EvidenceLedger()
+    add_rows(child, [_source_row("a.pdf", "a1"), _source_row("b.pdf", "b1")])
+    own = [_source_row("own.pdf", "own-1"), _source_row("own.pdf", "own-2")]
+    report = "Up [1-1]. Done [2-1], per the survey [2]. Unsupported [1-2][9-1]."
+
+    claimed, ledger = await _claim(child, report, own=own)
+
+    text = claimed.text_content
+    claimed_report = "Up [2-1]. Done [3-1], per the survey [3]. Unsupported."
+    assert text.startswith(f"Child child-1 [succeeded]: {claimed_report}\n")
+    cited = finalize_answer(claimed_report, ledger.items).sources
+    assert [source.cited_chunk_ids for source in cited] == [["a1"], ["b1"]]
+    # What the child's `[1-2]` would have cited, had it stayed as written: the parent's own passage.
+    kept = finalize_answer("Unsupported [1-2].", ledger.items).sources
+    assert [source.cited_chunk_ids for source in kept] == [["own-2"]]
 
 
 async def test_wait_reports_child_outcome_and_usage() -> None:
@@ -1407,7 +1550,7 @@ async def test_wait_reports_child_outcome_and_usage() -> None:
 
 
 async def test_wait_adopts_child_evidence_into_the_parent() -> None:
-    adopted = MagicMock(return_value=("[2] child source",))
+    adopted = MagicMock(return_value=ChildMerge(EvidenceDelta(), ("[2] child source",), {}))
     child_state = {
         "contexts": {
             "chunks": [{"chunk_id": "c1", "content": "finding"}],
@@ -1554,7 +1697,7 @@ def _child_orchestrator(
 
     return RunOrchestrator(
         modules=PORTLESS_MODULES,
-        accepted=RESEARCH_ACCEPTED,
+        accepted=ACCEPTED,
         hosts=corpus_hosts(retrieve_func or retrieve),
         context_factory=ContextAssembler,
         model_func=model_func,
@@ -1865,10 +2008,12 @@ async def test_child_selects_parent_context_and_an_inherited_tool_subset() -> No
         ),
     )
 
-    messages = await child.context.control_turn(
-        evidence=child.evidence,
-        working=WorkingContextProjection(),
-    )
+    messages = (
+        await child.context.control_turn(
+            evidence=child.evidence,
+            working=WorkingContextProjection(),
+        )
+    ).messages
 
     assert [tool.name for tool in child.tools] == ["search_knowledge_base", "ask_parent"]
     assert any(message.get("content") == "older answer" for message in messages)

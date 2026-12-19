@@ -30,7 +30,7 @@ from dlightrag.application.access.principal import Principal, UserContext, owner
 from dlightrag.application.errors import ApplicationConflictError, ApplicationInputError
 from dlightrag.application.schedules.cadence import zone_of
 from dlightrag.application.schedules.errors import ScheduleLimitError
-from dlightrag.application.schedules.model import Schedule, Target
+from dlightrag.application.schedules.model import ConfirmedIdentity, Schedule, Target
 from dlightrag.application.schedules.service import ScheduleService
 from dlightrag.application.schedules.store import ScheduleStore
 
@@ -44,7 +44,7 @@ _GOAL_SCHEDULE = (
 class RunCallers(Protocol):
     """Who an owner's Agent acts as, for the Run that asks."""
 
-    async def caller_of(self, *, owner_id: str, run_id: str) -> UserContext | None: ...
+    async def caller_of(self, *, owner_id: str, run_id: str) -> ConfirmedIdentity | None: ...
 
 
 class OwnerCallers:
@@ -65,7 +65,7 @@ class OwnerCallers:
         if owner_id_from_user(user) == owner_id:
             await self._store.remember_principal(owner_id, user)
 
-    async def caller_of(self, *, owner_id: str, run_id: str) -> UserContext | None:
+    async def caller_of(self, *, owner_id: str, run_id: str) -> ConfirmedIdentity | None:
         del run_id  # the record is the owner's latest human turn, not this Run's
         return await self._store.principal_of(owner_id)
 
@@ -85,8 +85,8 @@ class AgentSchedules:
         self._schedules = schedules
 
     async def list(self, *, owner_id: str, run_id: str) -> tuple[ScheduleRecord, ...]:
-        service, user = await self._acting(owner_id, run_id)
-        return tuple(_record(schedule) for schedule in await service.list(user))
+        service, user, _ = await self._acting(owner_id, run_id)
+        return tuple(schedule_record(schedule) for schedule in await service.list(user))
 
     async def create(
         self,
@@ -99,22 +99,25 @@ class AgentSchedules:
         zone: str,
         cron: str | None,
         at: datetime | None,
-        mode: str,
         target: str,
+        check: str | None = None,
+        independent: bool = False,
     ) -> ScheduleRecord:
-        service, user = await self._acting(owner_id, run_id)
+        service, user, confirmed_at = await self._acting(owner_id, run_id)
         try:
-            return _record(
+            return schedule_record(
                 await service.create(
                     user,
+                    confirmed_at=confirmed_at,
                     name=name,
                     prompt=prompt,
                     workspaces=workspaces,
                     zone=zone,
-                    mode=mode,
                     target=Target(target),
                     cron=cron,
                     at=at,
+                    check=check,
+                    independent=independent,
                     changed_by="agent",
                 )
             )
@@ -130,24 +133,24 @@ class AgentSchedules:
         name: str | None,
         prompt: str | None,
         workspaces: Sequence[str] | None,
-        mode: str | None,
         zone: str | None,
         cron: str | None,
         at: datetime | None,
         paused: bool | None,
+        check: str | None = None,
     ) -> ScheduleRecord:
         """Edit the named parts, then pause or resume; an edit already made stays if that is refused.
 
         A Schedule that starts a goal is the owner's: the Agent may rename or pause it, nothing more.
         A time with no UTC offset is read on the zone named, or on the Schedule's own.
         """
-        service, user = await self._acting(owner_id, run_id)
+        service, user, confirmed_at = await self._acting(owner_id, run_id)
         current = await service.get(user, schedule_id)
         if current is None:
             raise ScheduleRefusal(SCHEDULE_NOT_FOUND, _NOT_YOURS)
         if current.goal_max_rounds is not None and (
             paused is False
-            or any(value is not None for value in (prompt, workspaces, mode, zone, cron, at))
+            or any(value is not None for value in (prompt, workspaces, zone, cron, at, check))
         ):
             raise ScheduleRefusal(SCHEDULE_STATE, _GOAL_SCHEDULE)
         saved = [
@@ -156,7 +159,7 @@ class AgentSchedules:
                 ("name", name is not None),
                 ("prompt", prompt is not None),
                 ("workspaces", workspaces is not None),
-                ("mode", mode is not None),
+                ("check", check is not None),
                 ("when", any(value is not None for value in (zone, cron, at))),
             )
             if named
@@ -172,11 +175,12 @@ class AgentSchedules:
                     name=name,
                     prompt=prompt,
                     workspaces=workspaces,
-                    mode=mode,
                     zone=zone,
                     cron=cron,
                     at=at,
+                    check=check,
                     changed_by="agent",
+                    confirmed_at=confirmed_at,
                 )
         except (ApplicationInputError, ApplicationConflictError) as error:
             raise _refusal(error) from error
@@ -185,7 +189,9 @@ class AgentSchedules:
                 schedule = await (
                     service.pause(user, schedule_id)
                     if paused
-                    else service.resume(user, schedule_id, changed_by="agent")
+                    else service.resume(
+                        user, schedule_id, changed_by="agent", confirmed_at=confirmed_at
+                    )
                 )
             except (ApplicationInputError, ApplicationConflictError) as error:
                 refusal = _refusal(error)
@@ -198,21 +204,27 @@ class AgentSchedules:
                 ) from error
         if schedule is None:
             raise ScheduleRefusal(SCHEDULE_NOT_FOUND, _NOT_YOURS)
-        return _record(schedule)
+        return schedule_record(schedule)
 
     async def delete(self, *, owner_id: str, run_id: str, schedule_id: str) -> ScheduleRecord:
-        service, user = await self._acting(owner_id, run_id)
+        service, user, _ = await self._acting(owner_id, run_id)
         schedule = await service.get(user, schedule_id)
         if schedule is None or not await service.delete(user, schedule_id):
             raise ScheduleRefusal(SCHEDULE_NOT_FOUND, _NOT_YOURS)
-        return _record(schedule)
+        return schedule_record(schedule)
 
-    async def _acting(self, owner_id: str, run_id: str) -> tuple[ScheduleService, UserContext]:
-        """The service and the Run's caller, who must be the owner the Run runs for."""
-        user = await self._callers.caller_of(owner_id=owner_id, run_id=run_id)
-        if self._schedules is None or user is None or owner_id_from_user(user) != owner_id:
+    async def _acting(
+        self, owner_id: str, run_id: str
+    ) -> tuple[ScheduleService, UserContext, datetime]:
+        """The service, the Run's caller (who must be the owner the Run runs for) and when they last presented it."""
+        identity = await self._callers.caller_of(owner_id=owner_id, run_id=run_id)
+        if (
+            self._schedules is None
+            or identity is None
+            or owner_id_from_user(identity.user) != owner_id
+        ):
             raise ScheduleRefusal(SCHEDULE_UNAVAILABLE, SCHEDULES_UNAVAILABLE)
-        return self._schedules, user
+        return self._schedules, identity.user, identity.confirmed_at
 
 
 def _refusal(error: ApplicationInputError | ApplicationConflictError) -> ScheduleRefusal:
@@ -223,13 +235,12 @@ def _refusal(error: ApplicationInputError | ApplicationConflictError) -> Schedul
     return ScheduleRefusal(SCHEDULE_INVALID, str(error))
 
 
-def _record(schedule: Schedule) -> ScheduleRecord:
+def schedule_record(schedule: Schedule) -> ScheduleRecord:
     cadence = schedule.cadence
     return ScheduleRecord(
         schedule_id=schedule.schedule_id,
         name=schedule.name,
         prompt=schedule.prompt,
-        mode=schedule.mode,
         target=schedule.target.value,
         workspaces=schedule.workspaces,
         zone=cadence.zone_name,
@@ -239,7 +250,9 @@ def _record(schedule: Schedule) -> ScheduleRecord:
         pause_reason=schedule.pause_reason,
         next_fire_at=schedule.next_fire_at,
         goal_max_rounds=schedule.goal_max_rounds,
+        check=schedule.check,
+        independent=schedule.independent,
     )
 
 
-__all__ = ["AgentSchedules", "OwnerCallers", "RunCallers"]
+__all__ = ["AgentSchedules", "OwnerCallers", "RunCallers", "schedule_record"]

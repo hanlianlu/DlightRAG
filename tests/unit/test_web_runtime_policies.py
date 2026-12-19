@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 
 from dlightrag.adapters.http.server import create_app
 from dlightrag.application.access.control import AccessAction
+from dlightrag.application.access.standing import STANDING
 from dlightrag.application.access.workspaces import WorkspaceRecord
 from dlightrag.application.answer.feedback import AnswerFeedback
 from dlightrag.application.answer.service.contracts import AgentEffortOffer
@@ -138,7 +139,8 @@ async def client(application):
 async def _send(client: AsyncClient, method: str, url: str, caller: str, **request: Any) -> Any:
     """One request as ``caller``, a scripted client that keeps no cookies between requests."""
     client.cookies.clear()
-    return await client.request(method, url, headers=_as(caller), **request)
+    headers = {**_as(caller), **request.pop("headers", {})}
+    return await client.request(method, url, headers=headers, **request)
 
 
 @pytest.mark.parametrize(
@@ -170,12 +172,10 @@ async def test_a_policy_nobody_wrote_reads_as_its_code_default(client: AsyncClie
     response = await _send(client, "GET", _POLICY_URL, _ADMIN)
 
     assert response.status_code == 200
-    assert response.json() == {
-        "key": ANSWER_FEEDBACK,
-        "policy": {"default": True, "rules": []},
-        "updated_at": None,
-        "updated_by": None,
-    }
+    held = response.json()
+    assert held["key"] == ANSWER_FEEDBACK
+    assert held["policy"] == held["default"] == {"default": True, "rules": []}
+    assert (held["version"], held["updated_at"], held["updated_by"]) == ("0", None, None)
 
 
 async def test_what_a_replacement_answers_is_what_a_read_then_finds(
@@ -190,13 +190,10 @@ async def test_what_a_replacement_answers_is_what_a_read_then_finds(
     read = await _send(client, "GET", _POLICY_URL, _ADMIN)
 
     assert replaced.status_code == 200
-    assert replaced.json() == {
-        "key": ANSWER_FEEDBACK,
-        "policy": _OFF_FOR_ALICE,
-        "updated_at": "2026-10-09T08:00:00Z",
-        "updated_by": _ADMIN,
-    }
-    assert read.json() == replaced.json()
+    answered = replaced.json()
+    assert answered["policy"] == _OFF_FOR_ALICE
+    assert (answered["updated_at"], answered["updated_by"]) == ("2026-10-09T08:00:00Z", _ADMIN)
+    assert read.json() == answered
     assert store.rows[ANSWER_FEEDBACK].value == _OFF_FOR_ALICE
 
 
@@ -324,14 +321,20 @@ async def test_a_kept_policy_that_no_longer_validates_is_unavailable_until_an_ad
     assert booted.status_code == 200
     assert booted.json()["answer_feedback_enabled"] is False
 
-    for response in (rated, read):
-        assert response.status_code == 503, "never the code default for a document unread"
-        assert response.json()["error_type"] == "unavailable"
-        detail = response.json()["detail"]
-        assert ANSWER_FEEDBACK in detail
-        assert "rules.0.then" in detail
-        assert _ALICE not in detail
-        assert "maybe" not in detail
+    assert rated.status_code == 503, "never the code default for a document unread"
+    assert rated.json()["error_type"] == "unavailable"
+    detail = rated.json()["detail"]
+    assert ANSWER_FEEDBACK in detail
+    assert "rules.0.then" in detail
+    assert _ALICE not in detail
+    assert "maybe" not in detail
+    # The administrator's page still shows the policy, with no document and the reason, so it can be replaced.
+    assert read.status_code == 200
+    assert read.json()["policy"] is None
+    reason = read.json()["unreadable"]
+    assert "rules.0.then" in reason
+    assert _ALICE not in reason
+    assert "maybe" not in reason
     application.answers.feedback.record.assert_not_awaited()
 
     replaced = await _send(client, "PUT", _POLICY_URL, _ADMIN, json=_OFF_FOR_ALICE)
@@ -343,12 +346,12 @@ async def test_a_kept_policy_that_no_longer_validates_is_unavailable_until_an_ad
 async def test_the_bootstrap_offers_each_reader_the_efforts_the_ceiling_leaves_them(
     client: AsyncClient, application: Any
 ) -> None:
-    from tests.unit.test_answer_service import _service
+    from tests.support.answer_service import build_answer_service
 
     # The real offer over the real policies, so what the page is told is what a Run is held to.
     delegate(
         application.answers.runs,
-        _service(policies=application.policies).runs,
+        build_answer_service(policies=application.policies).runs,
         "agent_effort_offer",
     )
     url = f"/web/api/runtime-policies/{AGENT_EFFORT_CEILING}"
@@ -376,11 +379,11 @@ async def test_the_bootstrap_offers_each_reader_the_efforts_the_ceiling_leaves_t
 async def test_the_bootstrap_still_loads_while_the_ceiling_cannot_be_read(
     client: AsyncClient, store: InMemoryPolicyStore, application: Any
 ) -> None:
-    from tests.unit.test_answer_service import _service
+    from tests.support.answer_service import build_answer_service
 
     delegate(
         application.answers.runs,
-        _service(policies=application.policies).runs,
+        build_answer_service(policies=application.policies).runs,
         "agent_effort_offer",
     )
     store.rows[AGENT_EFFORT_CEILING] = StoredPolicy({"default": "xhigh"}, NOW, _ADMIN)
@@ -391,3 +394,629 @@ async def test_the_bootstrap_still_loads_while_the_ceiling_cannot_be_read(
     # replaced, and the page, which does not depend on it, loads.
     assert booted.status_code == 200
     assert booted.json()["agent_effort"] == {"levels": [], "default": None}
+
+
+# ---------------------------------------------------------------------------
+# The policy `standing`: how long an identity kept with no one present is trusted
+# ---------------------------------------------------------------------------
+
+_STANDING_URL = f"/web/api/runtime-policies/{STANDING}"
+
+
+@pytest.mark.parametrize(
+    ("caller", "may"),
+    [(_ADMIN, True), (_OPERATOR, True), (_ALICE, False)],
+    ids=["an administrator", "an operator holding the action", "an editor"],
+)
+async def test_only_a_manager_reads_or_sets_how_long_an_identity_is_trusted(
+    client: AsyncClient, store: InMemoryPolicyStore, caller: str, may: bool
+) -> None:
+    read = await _send(client, "GET", _STANDING_URL, caller)
+    replaced = await _send(client, "PUT", _STANDING_URL, caller, json={"max_age_days": 7})
+
+    assert (read.status_code, replaced.status_code) == ((200, 200) if may else (403, 403))
+    assert (STANDING in store.rows) is may, "a caller who may not changes nothing"
+
+
+async def test_how_long_an_identity_is_trusted_is_thirty_days_until_an_administrator_writes_it(
+    client: AsyncClient, store: InMemoryPolicyStore
+) -> None:
+    unwritten = await _send(client, "GET", _STANDING_URL, _ADMIN)
+    replaced = await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": 7})
+    read = await _send(client, "GET", _STANDING_URL, _ADMIN)
+
+    assert unwritten.json()["policy"] == {"max_age_days": 30}
+    assert (unwritten.json()["updated_at"], unwritten.json()["updated_by"]) == (None, None)
+    assert replaced.json()["policy"] == {"max_age_days": 7}
+    # who changed it and when is what the policy keeps of the change
+    assert (replaced.json()["updated_at"], replaced.json()["updated_by"]) == (
+        "2026-10-09T08:00:00Z",
+        _ADMIN,
+    )
+    assert read.json() == replaced.json()
+    assert store.rows[STANDING].value == {"max_age_days": 7}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"max_age_days": 7, "rules": [{"claim": "email", "value": _ALICE, "then": 1}]},
+        {"max_age_days": 7, "rules": []},
+        {"default": 7, "rules": []},
+    ],
+    ids=["a rule for one person", "an empty list of rules", "the shape of a targeted policy"],
+)
+async def test_the_policy_takes_no_rules_and_says_why(
+    client: AsyncClient, store: InMemoryPolicyStore, body: Any
+) -> None:
+    await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": 14})
+
+    response = await _send(client, "PUT", _STANDING_URL, _ADMIN, json=body)
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert "takes no rules" in detail and "no caller to tell apart" in detail
+    assert _ALICE not in detail, "a refusal never repeats what was submitted"
+    assert store.rows[STANDING].value == {"max_age_days": 14}, "what was kept stays"
+
+
+@pytest.mark.parametrize(
+    "days", [0, -1, 3_651, "30", 30.5, True, None], ids=lambda value: repr(value)
+)
+async def test_a_number_of_days_the_policy_cannot_hold_is_refused_naming_the_field(
+    client: AsyncClient, store: InMemoryPolicyStore, days: Any
+) -> None:
+    response = await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": days})
+
+    assert response.status_code == 422
+    assert "max_age_days" in response.json()["detail"]
+    assert STANDING not in store.rows
+
+
+async def test_a_field_the_policy_does_not_have_is_refused(
+    client: AsyncClient, store: InMemoryPolicyStore
+) -> None:
+    response = await _send(
+        client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": 7, "days": 7}
+    )
+
+    assert response.status_code == 422 and "days" in response.json()["detail"]
+    assert STANDING not in store.rows
+
+
+# ---------------------------------------------------------------------------
+# The administrator's page: every policy listed, written on the version read, and its history
+# ---------------------------------------------------------------------------
+
+_LIST_URL = "/web/api/runtime-policies"
+_ALL = (
+    "answer_feedback",
+    "agent_effort_ceiling",
+    "active_answer_runs",
+    "sandbox_egress",
+    "standing",
+)
+
+
+def _versions(body: dict[str, Any]) -> dict[str, str]:
+    return {item["key"]: item["version"] for item in body["policies"]}
+
+
+@pytest.mark.parametrize(
+    ("caller", "status"),
+    [(_ADMIN, 200), (_OPERATOR, 200), (_ALICE, 403)],
+    ids=["an administrator", "an operator holding the action", "an editor"],
+)
+async def test_only_a_manager_lists_the_policies_or_reads_their_history(
+    client: AsyncClient, caller: str, status: int
+) -> None:
+    listed = await _send(client, "GET", _LIST_URL, caller)
+    history = await _send(client, "GET", f"{_POLICY_URL}/changes", caller)
+
+    assert (listed.status_code, history.status_code) == (status, status)
+    if status == 403:
+        assert "policies" not in listed.json()
+        assert "changes" not in history.json()
+
+
+async def test_a_caller_nobody_signed_in_lists_nothing(client: AsyncClient) -> None:
+    assert (await client.get(_LIST_URL)).status_code == 401
+    assert (await client.get(f"{_POLICY_URL}/changes")).status_code == 401
+
+
+async def test_the_list_holds_every_policy_the_application_registers_with_what_a_form_needs(
+    client: AsyncClient,
+) -> None:
+    from dlightrag.application.policies.service import POLICIES
+
+    response = await _send(client, "GET", _LIST_URL, _ADMIN)
+
+    assert response.status_code == 200
+    listed = {item["key"]: item for item in response.json()["policies"]}
+    assert list(listed) == list(POLICIES), "the page is drawn from the registry, in its order"
+    for key, item in listed.items():
+        assert item["title"] and item["description"], key
+        assert item["policy"] == item["default"], f"{key} is unwritten, so it holds its default"
+        assert (item["updated_at"], item["updated_by"], item["version"]) == (None, None, "0")
+        assert item["targeted"] is POLICIES[key].targeted
+        assert item["shape"]["kind"] == ("targeted" if item["targeted"] else "object")
+        assert item["unreadable"] is None
+    assert listed[STANDING]["shape"]["fields"][0]["shape"] == {
+        "kind": "integer",
+        "minimum": 1,
+        "maximum": 3650,
+    }
+    assert listed[ANSWER_FEEDBACK]["shape"]["value"] == {"kind": "boolean"}
+
+
+async def test_a_policy_the_application_adds_is_on_the_list_with_a_form_and_no_other_change(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import MappingProxyType
+
+    from pydantic import BaseModel, ConfigDict, Field
+
+    from dlightrag.application.policies import service
+
+    class _Fresh(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+        enabled: bool = Field(default=False, title="Enabled", description="A new switch.")
+        burst: int = Field(default=3, ge=1, le=9, title="Burst", description="A new number.")
+
+    fresh = service.Policy(
+        "a_fresh_policy",
+        _Fresh,
+        _Fresh(),
+        service._words(("A fresh policy", "It is new."), ("全新策略", "它是新的。")),
+    )
+    monkeypatch.setattr(
+        service, "POLICIES", MappingProxyType({**service.POLICIES, fresh.key: fresh})
+    )
+
+    listed = (await _send(client, "GET", _LIST_URL, _ADMIN)).json()["policies"]
+    in_chinese = (await _send(client, "GET", f"{_LIST_URL}?locale=zh", _ADMIN)).json()["policies"]
+    replaced = await _send(
+        client, "PUT", f"{_LIST_URL}/a_fresh_policy", _ADMIN, json={"enabled": True, "burst": 4}
+    )
+
+    item = next(item for item in listed if item["key"] == "a_fresh_policy")
+    assert (item["title"], item["policy"]) == ("A fresh policy", {"enabled": False, "burst": 3})
+    assert [field["shape"] for field in item["shape"]["fields"]] == [
+        {"kind": "boolean"},
+        {"kind": "integer", "minimum": 1, "maximum": 9},
+    ]
+    assert next(i for i in in_chinese if i["key"] == "a_fresh_policy")["title"] == "全新策略"
+    assert replaced.status_code == 200
+    assert replaced.json()["policy"] == {"enabled": True, "burst": 4}
+
+
+async def test_the_words_come_in_the_language_asked_for_and_in_english_otherwise(
+    client: AsyncClient,
+) -> None:
+    async def title(locale: str) -> str:
+        response = await _send(client, "GET", f"{_STANDING_URL}?locale={locale}", _ADMIN)
+        assert response.status_code == 200
+        return response.json()["title"]
+
+    english = await title("en")
+    assert await title("zh") != english
+    assert await title("zh-Hans") == await title("zh") != english
+    assert await title("fr") == english, "a language the web does not speak reads in English"
+
+
+async def test_what_a_change_does_at_once_is_said_by_the_policy_that_has_one(
+    client: AsyncClient,
+) -> None:
+    listed = {
+        item["key"]: item
+        for item in (await _send(client, "GET", f"{_LIST_URL}?locale=en", _ADMIN)).json()[
+            "policies"
+        ]
+    }
+
+    assert "Schedule" in listed[STANDING]["consequence"]
+    assert "stops" in listed[STANDING]["consequence"]
+    assert listed[ANSWER_FEEDBACK]["consequence"]
+
+
+async def test_a_write_on_the_version_read_succeeds_and_names_the_next_one(
+    client: AsyncClient, store: InMemoryPolicyStore
+) -> None:
+    read = (await _send(client, "GET", _STANDING_URL, _ADMIN)).json()
+    first = await _send(
+        client,
+        "PUT",
+        _STANDING_URL,
+        _ADMIN,
+        json={"max_age_days": 7},
+        headers={"If-Match": read["version"]},
+    )
+    second = await _send(
+        client,
+        "PUT",
+        _STANDING_URL,
+        _ADMIN,
+        json={"max_age_days": 9},
+        headers={"If-Match": first.json()["version"]},
+    )
+
+    assert (first.status_code, second.status_code) == (200, 200)
+    assert first.json()["version"] != "0" != second.json()["version"] != first.json()["version"]
+    assert store.rows[STANDING].value == {"max_age_days": 9}
+
+
+async def test_a_write_on_a_version_someone_has_written_since_is_refused_and_changes_nothing(
+    client: AsyncClient, store: InMemoryPolicyStore
+) -> None:
+    read = (await _send(client, "GET", _STANDING_URL, _ADMIN)).json()
+    # Another administrator writes first, from the same read.
+    other = await _send(
+        client,
+        "PUT",
+        _STANDING_URL,
+        _OPERATOR,
+        json={"max_age_days": 3},
+        headers={"If-Match": read["version"]},
+    )
+    late = await _send(
+        client,
+        "PUT",
+        _STANDING_URL,
+        _ADMIN,
+        json={"max_age_days": 90},
+        headers={"If-Match": read["version"]},
+    )
+
+    assert other.status_code == 200
+    assert late.status_code == 409
+    assert late.json()["error_type"] == "conflict"
+    assert _OPERATOR in late.json()["detail"], "it says who wrote since"
+    assert store.rows[STANDING].value == {"max_age_days": 3}, "the earlier write stands"
+    assert [change.changed_by for change in store.changes[STANDING]] == [_OPERATOR]
+    # What the page then shows of the policy is what the other wrote, on the version to write over.
+    now = (await _send(client, "GET", _STANDING_URL, _ADMIN)).json()
+    assert (now["policy"], now["updated_by"]) == ({"max_age_days": 3}, _OPERATOR)
+    retried = await _send(
+        client,
+        "PUT",
+        _STANDING_URL,
+        _ADMIN,
+        json={"max_age_days": 90},
+        headers={"If-Match": now["version"]},
+    )
+    assert retried.status_code == 200
+
+
+async def test_a_write_that_names_no_version_replaces_what_is_there(
+    client: AsyncClient, store: InMemoryPolicyStore
+) -> None:
+    await _send(client, "PUT", _STANDING_URL, _OPERATOR, json={"max_age_days": 3})
+
+    unconditional = await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": 90})
+
+    assert unconditional.status_code == 200
+    assert store.rows[STANDING].value == {"max_age_days": 90}
+
+
+async def test_a_policy_nobody_wrote_is_written_once_by_the_first_of_two_writers(
+    client: AsyncClient, store: InMemoryPolicyStore
+) -> None:
+    first = await _send(
+        client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": 7}, headers={"If-Match": "0"}
+    )
+    second = await _send(
+        client, "PUT", _STANDING_URL, _OPERATOR, json={"max_age_days": 8}, headers={"If-Match": "0"}
+    )
+
+    assert (first.status_code, second.status_code) == (200, 409)
+    assert store.rows[STANDING].value == {"max_age_days": 7}
+
+
+async def test_a_refused_document_keeps_no_change_and_leaves_the_version_where_it_was(
+    client: AsyncClient, store: InMemoryPolicyStore
+) -> None:
+    before = (await _send(client, "GET", _STANDING_URL, _ADMIN)).json()["version"]
+
+    refused = await _send(
+        client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": 0}, headers={"If-Match": before}
+    )
+
+    assert refused.status_code == 422
+    assert "max_age_days" in refused.json()["detail"], "the field it is about is named"
+    assert STANDING not in store.rows
+    assert STANDING not in store.changes
+    assert (await _send(client, "GET", _STANDING_URL, _ADMIN)).json()["version"] == before
+
+
+async def test_every_write_is_kept_with_who_when_and_the_documents_before_and_after(
+    client: AsyncClient,
+) -> None:
+    await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": 7})
+    await _send(client, "PUT", _STANDING_URL, _OPERATOR, json={"max_age_days": 14})
+
+    history = await _send(client, "GET", f"{_STANDING_URL}/changes", _ADMIN)
+
+    assert history.status_code == 200
+    assert history.json() == {
+        "changes": [
+            {
+                "change_id": 2,
+                "changed_at": "2026-10-09T08:01:00Z",
+                "changed_by": _OPERATOR,
+                "previous": {"max_age_days": 7},
+                "value": {"max_age_days": 14},
+            },
+            {
+                "change_id": 1,
+                "changed_at": "2026-10-09T08:00:00Z",
+                "changed_by": _ADMIN,
+                "previous": {"max_age_days": 30},  # the code default held until the first write
+                "value": {"max_age_days": 7},
+            },
+        ],
+        "next_before": None,
+    }
+
+
+async def test_the_history_answers_the_newest_changes_and_no_more_than_asked(
+    client: AsyncClient,
+) -> None:
+    for days in (2, 3, 4):
+        await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": days})
+
+    newest_two = await _send(client, "GET", f"{_STANDING_URL}/changes?limit=2", _ADMIN)
+    too_many = await _send(client, "GET", f"{_STANDING_URL}/changes?limit=101", _ADMIN)
+
+    assert [change["value"]["max_age_days"] for change in newest_two.json()["changes"]] == [4, 3]
+    assert too_many.status_code == 422
+
+
+async def test_the_history_of_a_policy_the_application_does_not_know_is_not_found(
+    client: AsyncClient,
+) -> None:
+    response = await _send(client, "GET", f"{_LIST_URL}/no_such_policy/changes", _ADMIN)
+
+    assert response.status_code == 404
+
+
+async def test_the_bootstrap_offers_the_policies_page_only_to_a_manager(
+    client: AsyncClient,
+) -> None:
+    async def offered(caller: str) -> bool:
+        response = await _send(client, "GET", _BOOTSTRAP_URL, caller)
+        assert response.status_code == 200
+        return response.json()["can_manage_runtime_policies"]
+
+    assert (await offered(_ADMIN), await offered(_OPERATOR), await offered(_ALICE)) == (
+        True,
+        True,
+        False,
+    )
+
+
+async def test_a_policy_with_a_word_for_nothing_gives_it_in_the_language_asked_for(
+    client: AsyncClient,
+) -> None:
+    async def shape_of_value(locale: str) -> dict[str, Any]:
+        response = await _send(
+            client, "GET", f"{_LIST_URL}/active_answer_runs?locale={locale}", _ADMIN
+        )
+        return response.json()["shape"]["value"]
+
+    assert (await shape_of_value("en"))["none_label"] == "no limit"
+    assert (await shape_of_value("zh"))["none_label"] == "不限"
+    ceiling = await _send(client, "GET", f"{_LIST_URL}/agent_effort_ceiling", _ADMIN)
+    assert "none_label" not in ceiling.json()["shape"]["value"], (
+        "a value that is never nothing has no word for it"
+    )
+
+
+async def test_a_write_answers_with_the_state_it_wrote_and_not_one_a_later_writer_made(
+    client: AsyncClient, store: InMemoryPolicyStore
+) -> None:
+    """The version in the answer is the one the page writes on next: it names what was saved, so a write
+    by someone else a moment later is met as a conflict and not silently written over."""
+
+    def someone_writes_after(key: str) -> None:
+        store.after_write = None
+        store.rows[key] = StoredPolicy({"max_age_days": 99}, NOW, _OPERATOR)
+
+    store.after_write = someone_writes_after
+
+    written = await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": 7})
+
+    assert written.json()["policy"] == {"max_age_days": 7}
+    assert written.json()["updated_by"] == _ADMIN
+    retried = await _send(
+        client,
+        "PUT",
+        _STANDING_URL,
+        _ADMIN,
+        json={"max_age_days": 8},
+        headers={"If-Match": written.json()["version"]},
+    )
+    assert retried.status_code == 409
+
+
+async def test_the_history_is_read_a_page_at_a_time_to_the_oldest_change_kept(
+    client: AsyncClient,
+) -> None:
+    for days in range(1, 6):
+        await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": days})
+    url = f"{_STANDING_URL}/changes"
+
+    async def page(**params: int) -> dict[str, Any]:
+        response = await _send(client, "GET", url, _ADMIN, params=params)
+        assert response.status_code == 200
+        return response.json()
+
+    first = await page(limit=2)
+    second = await page(limit=2, before=first["next_before"])
+    third = await page(limit=2, before=second["next_before"])
+
+    days = lambda body: [change["value"]["max_age_days"] for change in body["changes"]]  # noqa: E731
+    assert (days(first), days(second), days(third)) == ([5, 4], [3, 2], [1])
+    assert first["next_before"] == first["changes"][-1]["change_id"]
+    assert third["next_before"] is None, "the oldest change kept ends the walk"
+    assert (await page(limit=5))["next_before"] is None, "a page that holds all of it has no next"
+    assert (await _send(client, "GET", url, _ADMIN, params={"before": 0})).status_code == 422
+
+
+async def test_a_write_between_two_pages_shifts_neither(client: AsyncClient) -> None:
+    for days in range(1, 5):
+        await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": days})
+    url = f"{_STANDING_URL}/changes"
+    first = (await _send(client, "GET", url, _ADMIN, params={"limit": 2})).json()
+
+    await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": 99})
+    second = (
+        await _send(client, "GET", url, _ADMIN, params={"limit": 2, "before": first["next_before"]})
+    ).json()
+
+    assert [c["value"]["max_age_days"] for c in first["changes"]] == [4, 3]
+    assert [c["value"]["max_age_days"] for c in second["changes"]] == [2, 1], (
+        "no change shown twice, none skipped"
+    )
+
+
+async def test_restoring_the_default_deletes_the_stored_document_and_the_policy_follows_the_code(
+    client: AsyncClient, store: InMemoryPolicyStore
+) -> None:
+    await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": 7})
+    read = (await _send(client, "GET", _STANDING_URL, _ADMIN)).json()
+
+    restored = await _send(
+        client, "DELETE", _STANDING_URL, _OPERATOR, headers={"If-Match": read["version"]}
+    )
+
+    assert restored.status_code == 200
+    body = restored.json()
+    # Shown as the default it follows: never written, or restored, it is the same thing.
+    assert body["policy"] == body["default"] == {"max_age_days": 30}
+    assert (body["version"], body["updated_by"], body["updated_at"]) == ("0", None, None)
+    assert STANDING not in store.rows, (
+        "nothing is stored: a default the code changes later reaches it"
+    )
+    history = (await _send(client, "GET", f"{_STANDING_URL}/changes", _ADMIN)).json()["changes"]
+    assert history[0]["changed_by"] == _OPERATOR
+    assert history[0]["previous"] == {"max_age_days": 7} and history[0]["value"] is None
+
+
+async def test_restoring_a_policy_that_holds_nothing_changes_nothing_and_records_nothing(
+    client: AsyncClient, store: InMemoryPolicyStore
+) -> None:
+    restored = await _send(client, "DELETE", _STANDING_URL, _ADMIN, headers={"If-Match": "0"})
+
+    assert restored.status_code == 200 and restored.json()["version"] == "0"
+    assert store.changes.get(STANDING, []) == []
+
+
+async def test_a_restore_on_a_version_someone_has_written_since_is_refused_and_changes_nothing(
+    client: AsyncClient, store: InMemoryPolicyStore
+) -> None:
+    read = (await _send(client, "GET", _STANDING_URL, _ADMIN)).json()
+    await _send(client, "PUT", _STANDING_URL, _OPERATOR, json={"max_age_days": 3})
+
+    late = await _send(
+        client, "DELETE", _STANDING_URL, _ADMIN, headers={"If-Match": read["version"]}
+    )
+
+    assert late.status_code == 409
+    assert store.rows[STANDING].value == {"max_age_days": 3}
+
+
+async def test_only_a_manager_restores_a_policy(client: AsyncClient) -> None:
+    assert (await _send(client, "DELETE", _STANDING_URL, _ALICE)).status_code == 403
+
+
+async def test_the_first_write_after_a_restore_records_the_code_default_as_what_it_replaced(
+    client: AsyncClient,
+) -> None:
+    await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": 7})
+    await _send(client, "DELETE", _STANDING_URL, _ADMIN)
+    await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": 9})
+
+    history = (await _send(client, "GET", f"{_STANDING_URL}/changes", _ADMIN)).json()["changes"]
+
+    assert [(c["previous"], c["value"]) for c in history] == [
+        ({"max_age_days": 30}, {"max_age_days": 9}),
+        ({"max_age_days": 7}, None),
+        ({"max_age_days": 30}, {"max_age_days": 7}),
+    ]
+
+
+async def test_where_there_are_no_access_rules_the_list_says_every_signed_in_user_may_change_them(
+    client: AsyncClient, application: Any
+) -> None:
+    from dlightrag.application.access.control import AllowAllAccessControl
+
+    ruled = await _send(client, "GET", "/web/api/runtime-policies", _ADMIN)
+    assert ruled.json()["access_note"] is None
+
+    application.access_control = AllowAllAccessControl()
+    open_to_all_en = await _send(client, "GET", "/web/api/runtime-policies?locale=en", _ADMIN)
+    open_to_all_zh = await _send(client, "GET", "/web/api/runtime-policies?locale=zh", _ADMIN)
+
+    assert "no access rules" in open_to_all_en.json()["access_note"]
+    assert "every signed-in user" in open_to_all_en.json()["access_note"]
+    assert "没有配置访问规则" in open_to_all_zh.json()["access_note"]
+
+
+async def test_a_write_and_a_restore_answer_in_the_language_they_were_asked_in(
+    client: AsyncClient,
+) -> None:
+    written = await _send(
+        client, "PUT", f"{_STANDING_URL}?locale=zh", _ADMIN, json={"max_age_days": 7}
+    )
+    restored = await _send(client, "DELETE", f"{_STANDING_URL}?locale=zh", _ADMIN)
+    english = await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": 8})
+
+    assert written.json()["title"] == "人不在场时对已保存身份的信任期"
+    assert restored.json()["title"] == "人不在场时对已保存身份的信任期"
+    assert english.json()["title"] == "Trust in an identity kept while its person is away"
+
+
+async def test_the_version_is_taken_quoted_or_not_on_a_write_and_a_restore(
+    client: AsyncClient, store: InMemoryPolicyStore
+) -> None:
+    first = (await _send(client, "PUT", _STANDING_URL, _ADMIN, json={"max_age_days": 7})).json()
+
+    quoted = await _send(
+        client,
+        "PUT",
+        _STANDING_URL,
+        _ADMIN,
+        json={"max_age_days": 8},
+        headers={"If-Match": f'"{first["version"]}"'},
+    )
+    restored = await _send(
+        client,
+        "DELETE",
+        _STANDING_URL,
+        _ADMIN,
+        headers={"If-Match": f'  "{quoted.json()["version"]}"  '},
+    )
+
+    assert (quoted.status_code, restored.status_code) == (200, 200)
+    assert STANDING not in store.rows
+
+
+async def test_the_history_never_asks_the_store_for_more_than_a_page_of_the_most_it_keeps(
+    store: InMemoryPolicyStore,
+) -> None:
+    asked: list[int] = []
+    inner = store.read_runtime_policy_changes
+
+    async def spy(key: str, limit: int, before: int | None = None) -> Any:
+        asked.append(limit)
+        return await inner(key, limit, before)
+
+    store.read_runtime_policy_changes = spy  # type: ignore[method-assign]
+    policies = RuntimePolicies(store=store)
+
+    await policies.changes(STANDING, 100_000)
+    await policies.changes(STANDING, 0)
+
+    # The most it keeps, and one more to know there is a next page; and at least one.
+    assert asked == [101, 2]

@@ -183,7 +183,7 @@ export class DlArtifactCanvas extends LightElement {
       <div class="artifact-canvas-header">
         <div class="artifact-canvas-heading">
           <h2 class="artifact-canvas-title" id="artifact-canvas-title">${artifact?.label || msg('File', {id: 'artifactCanvas.fallbackTitle'})}</h2>
-          ${artifact ? html`<span class="artifact-canvas-filename">${artifact.filename}</span>` : nothing}
+          ${artifact ? html`<span class="dl-note artifact-canvas-filename">${artifact.filename}</span>` : nothing}
           ${artifactAttestationBadge(artifact?.attestation ?? null)}
         </div>
         <div class="artifact-canvas-actions">
@@ -214,7 +214,7 @@ export class DlArtifactCanvas extends LightElement {
     const artifact = this.artifact;
     if (!artifact) return html``;
     if (artifact.status === 'unavailable') {
-      return html`<div class="artifact-unavailable" role="alert">
+      return html`<div class="dl-callout artifact-unavailable" data-tone="alert" role="alert">
         <strong>${msg('File unavailable', {id: 'artifactCanvas.unavailableTitle'})}</strong>
         <p>${artifact.issue?.description || msg('This file could not be published.', {id: 'artifactCanvas.unavailableDescription'})}</p>
       </div>`;
@@ -223,7 +223,7 @@ export class DlArtifactCanvas extends LightElement {
       return html`<div class="artifact-loading" role="status">${msg('Loading file…', {id: 'artifactCanvas.loading'})}</div>`;
     }
     if (this.canvasState === 'error') {
-      return html`<div class="artifact-error" role="alert">
+      return html`<div class="dl-callout artifact-error" data-tone="alert" role="alert">
         <p>${this.#failureMessage()}</p>
         <button class="dl-btn" type="button" @click=${() => this.reload()}>${msg('Retry', {id: 'artifactCanvas.retry'})}</button>
         ${this.textPreview ? html`<pre>${this.textPreview}</pre>` : nothing}

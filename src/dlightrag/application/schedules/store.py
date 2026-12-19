@@ -11,17 +11,28 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from typing import Protocol
+from datetime import date, datetime, timedelta
+from typing import Final, Protocol
 
 from dlightrag.application.access.principal import UserContext
 from dlightrag.application.schedules.model import (
     ChangedBy,
+    CheckResult,
+    ConfirmedIdentity,
     DuePlan,
     Fire,
+    FireOrigin,
+    FirePlan,
     FireState,
     Schedule,
 )
+
+#: How long the identity of an owner's latest human turn is the one the Agent's Schedule tools and the
+#: deployment's own Schedules act under. It is not a setting: it says whose latest turn it was, which is
+#: someone who has just written, and it is shorter than any age an identity may be trusted for with no one
+#: present (the Runtime Policy ``standing``). Read and written by one rule, so the record is as old when
+#: it is dropped as when it stops being read.
+OWNER_IDENTITY_FRESH_FOR: Final = timedelta(days=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,10 +45,56 @@ class DueFire:
 
 @dataclass(frozen=True, slots=True)
 class Claim:
-    """What one claim transaction found: how many due Schedules, and the Fires to start."""
+    """What one claim transaction found: how many due Schedules, the Fires to start, and the
+    Schedules that carry a check command, whose slot is a check and no Fire."""
 
     schedules: int
     due: tuple[DueFire, ...]
+    checks: tuple[Schedule, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TriggerRate:
+    """How many times a Schedule may be triggered from outside within a window."""
+
+    limit: int
+    window: timedelta
+
+
+@dataclass(frozen=True, slots=True)
+class CheckEntry:
+    """What one check did, as the store keeps it with the Schedule it belongs to.
+
+    ``counted`` is whether the command ran (a check that was not run because a Run was working did
+    not). ``held`` is what is left waiting for a Run after this check, ``None`` when nothing is.
+    ``event`` is the output that starts a Run now: the Schedule's pending Fire for it is written
+    with this entry, so the output is never in neither place. ``day`` is the date, in the Schedule's
+    own zone, that ``at`` falls on. ``seconds`` is the sandbox time the check took, counted toward
+    the day's limit when it ran, and ``capped`` says the owner is being told, on ``day``, that the
+    limit was reached. Only a check that holds output (``held``) or starts a Run changes what waits
+    for a Run: any other leaves it as it is.
+    """
+
+    command: str
+    result: CheckResult
+    at: datetime
+    day: date
+    note: str | None = None
+    counted: bool = True
+    held: str | None = None
+    event: str | None = None
+    seconds: int = 0
+    capped: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CheckRecorded:
+    """The Schedule as a check left it, and the Fire it wrote: the pending one for an event, or the
+    ``check_failed`` one for a failure. ``paused`` says the failure was the one that paused it."""
+
+    schedule: Schedule
+    fire: Fire | None = None
+    paused: bool = False
 
 
 class ScheduleStore(Protocol):
@@ -59,8 +116,9 @@ class ScheduleStore(Protocol):
         """Keep ``principal`` as the identity of the owner's latest human turn: one record per owner."""
         ...
 
-    async def principal_of(self, owner_id: str) -> UserContext | None:
-        """The identity the owner's latest human turn kept, or ``None`` when none was or it is over a day old."""
+    async def principal_of(self, owner_id: str) -> ConfirmedIdentity | None:
+        """The identity the owner's latest human turn kept and when that turn presented it, or ``None``
+        when none was or it is older than ``OWNER_IDENTITY_FRESH_FOR``."""
         ...
 
     async def get(self, owner_id: str, schedule_id: str) -> Schedule | None: ...
@@ -72,12 +130,18 @@ class ScheduleStore(Protocol):
         ...
 
     async def pause(
-        self, owner_id: str, schedule_id: str, *, reason: str | None
+        self, owner_id: str, schedule_id: str, *, reason: str | None, note: str | None = None
     ) -> Schedule | None:
         """Pause an active Schedule; ``None`` when it is missing or not active.
 
-        ``reason`` says why the look paused it; an owner's own pause has none to give.
+        ``reason`` says why the look paused it; an owner's own pause has none to give. ``note`` is
+        the line its own Run gave when it paused itself (the Schedule keeps it as ``change_reason``).
         """
+        ...
+
+    async def end(self, owner_id: str, schedule_id: str, *, note: str) -> Schedule | None:
+        """Complete an active or paused Schedule, which then fires no more; ``None`` when it is
+        missing or already complete. ``note`` is the line its own Run gave."""
         ...
 
     async def resume(
@@ -88,8 +152,12 @@ class ScheduleStore(Protocol):
         principal: UserContext,
         max_active: int,
         changed_by: ChangedBy = "owner",
+        confirmed_at: datetime | None = None,
     ) -> Schedule | None:
-        """Resume a paused Schedule as ``principal``; ``None`` when missing or not paused."""
+        """Resume a paused Schedule as ``principal``; ``None`` when missing or not paused.
+
+        The identity is stamped confirmed now, or at ``confirmed_at`` when it was taken from a turn
+        that presented it earlier."""
         ...
 
     async def delete(self, owner_id: str, schedule_id: str) -> bool: ...
@@ -103,10 +171,24 @@ class ScheduleStore(Protocol):
         now: datetime,
         *,
         limit: int,
+        check_slots: int,
         fires_kept: int,
+        check_lease: timedelta,
         plan: Callable[[Schedule], DuePlan],
     ) -> Claim:
-        """Lock up to ``limit`` due Schedules, write the Fires ``plan`` names, and advance them."""
+        """Lock up to ``limit`` due Schedules, write the Fires ``plan`` names, and advance them.
+
+        Besides them, up to ``check_slots`` due Schedules that carry a check command are claimed for
+        a check: no Fire is written, and for ``check_lease`` no other look claims them. A Schedule
+        whose last check is still inside its lease is not claimed at all, and none is claimed
+        beyond the room the caller has to run a check in."""
+        ...
+
+    async def renew_check_lease(
+        self, owner_id: str, schedule_id: str, held: datetime, until: datetime
+    ) -> bool:
+        """Hold the Schedule until ``until`` instead of ``held`` (the lease its claim took), only if
+        it is still held until ``held``: a lease that ran out and was taken again is not renewed."""
         ...
 
     async def claim_pending(
@@ -115,10 +197,40 @@ class ScheduleStore(Protocol):
         """Take pending Fires nobody has touched for ``lease``, so one process retries each."""
         ...
 
-    async def insert_manual_fire(
-        self, schedule: Schedule, slot: datetime, *, fires_kept: int
+    async def insert_fire(
+        self,
+        schedule: Schedule,
+        slot: datetime,
+        *,
+        origin: FireOrigin,
+        input_text: str | None,
+        fires_kept: int,
+        rate: TriggerRate | None = None,
     ) -> DueFire | None:
-        """A pending manual Fire for ``slot``, trimming to ``fires_kept``; ``None`` if the slot has one."""
+        """A pending Fire of ``origin`` carrying ``input_text`` for ``slot``, trimming to ``fires_kept``;
+        ``None`` if the slot has one. With ``rate``, a Fire the Schedule already has that many of in
+        the window raises ``ScheduleTriggerLimitError`` and none is written: the count and the write
+        are one step, so two calls at once cannot both take the last place."""
+        ...
+
+    async def record_check(
+        self,
+        owner_id: str,
+        schedule_id: str,
+        entry: CheckEntry,
+        *,
+        fires_kept: int,
+        failure_streak: int,
+    ) -> CheckRecorded | None:
+        """Keep what one check did, and let the Schedule be claimed for the next.
+
+        A failed check writes a ``check_failed`` Fire and counts toward the streak, which pauses the
+        Schedule when it reaches ``failure_streak``; any other that ran ends the streak. An ``event``
+        writes the pending Fire its Run is started from. ``None`` when the Schedule is gone."""
+        ...
+
+    async def hold_event(self, owner_id: str, schedule_id: str, text: str, *, at: datetime) -> None:
+        """Put back what a check printed and no Run could take, to go with the next that may."""
         ...
 
     async def has_open_fire(self, owner_id: str, schedule_id: str) -> bool:
@@ -162,6 +274,18 @@ class ScheduleStore(Protocol):
 
     async def fire_for_run(self, owner_id: str, run_id: str) -> Fire | None: ...
 
+    async def get_fire(self, owner_id: str, fire_id: str) -> Fire | None:
+        """One Fire of the owner's by its id, or ``None`` when it is not theirs or is gone."""
+        ...
+
+    async def record_flag(self, owner_id: str, fire_id: str, message: str) -> None:
+        """Keep the line a Fire's Run told its owner on the Fire, the newest over an older one."""
+        ...
+
+    async def record_plan(self, owner_id: str, fire_id: str, plan: FirePlan) -> None:
+        """Keep what a Fire's Run decided about its Schedule's clock, the newest over an older one."""
+        ...
+
     async def previous_fire(self, owner_id: str, schedule_id: str, before: datetime) -> Fire | None:
         """The newest Fire before ``before`` that started a Run."""
         ...
@@ -171,9 +295,10 @@ class ScheduleStore(Protocol):
         ...
 
     async def list_fires(
-        self, owner_id: str, schedule_id: str, *, limit: int
+        self, owner_id: str, schedule_id: str, *, limit: int, before: datetime | None = None
     ) -> tuple[Fire, ...] | None:
-        """The Schedule's newest Fires first; ``None`` when it is not this owner's."""
+        """The Schedule's newest Fires first, at most ``limit``, only those whose slot is before ``before`` when
+        given; ``None`` when it is not this owner's."""
         ...
 
     async def spent_tokens(self, owner_id: str, schedule_id: str, *, since: datetime) -> int:
@@ -181,4 +306,12 @@ class ScheduleStore(Protocol):
         ...
 
 
-__all__ = ["Claim", "DueFire", "ScheduleStore"]
+__all__ = [
+    "OWNER_IDENTITY_FRESH_FOR",
+    "CheckEntry",
+    "CheckRecorded",
+    "Claim",
+    "DueFire",
+    "ScheduleStore",
+    "TriggerRate",
+]

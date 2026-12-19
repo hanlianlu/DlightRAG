@@ -26,6 +26,7 @@ from dlightrag.engine.agent.skill_protection import (
     MASK_PLACEHOLDER,
     ProtectedTextIndex,
 )
+from tests.support.reader_gate import reader_of
 from tests.unit.web.answer_run_fixtures import stored_result
 
 #: One protected document, long enough to be a passage a reader surface replaces.
@@ -117,7 +118,7 @@ async def test_no_token_frame_releases_a_fingerprint_window_of_the_passage() -> 
     masked = f"{PREFIX}{MASK_PLACEHOLDER}{SUFFIX}"
     rng = random.Random(SEED)
     for trial in range(50):
-        renderer = ReaderFrameRenderer(index, index.mask)
+        renderer = ReaderFrameRenderer(reader_of(index))
         released = await _stream(renderer, _chunks(answer, rng, largest=13))
         joined = "".join(released)
         for window in _fingerprint_windows(PROTECTED):
@@ -136,7 +137,7 @@ async def test_a_wrapped_passage_is_held_by_normalized_not_raw_length() -> None:
     masked = f"{PREFIX}{MASK_PLACEHOLDER}{SUFFIX}"
     rng = random.Random(SEED)
     for trial in range(50):
-        renderer = ReaderFrameRenderer(index, index.mask)
+        renderer = ReaderFrameRenderer(reader_of(index))
         released = await _stream(renderer, _chunks(answer, rng, largest=13))
         joined = "".join(released)
         for window in _fingerprint_windows(PROTECTED_WRAPPED):
@@ -152,7 +153,7 @@ async def test_every_two_way_split_of_the_answer_is_safe() -> None:
     index = _index()
     answer = f"{PREFIX}{PROTECTED}{SUFFIX}"
     for cut in range(1, len(answer)):
-        renderer = ReaderFrameRenderer(index, index.mask)
+        renderer = ReaderFrameRenderer(reader_of(index))
         joined = "".join(await _stream(renderer, [answer[:cut], answer[cut:]]))
         for window in _fingerprint_windows(PROTECTED):
             assert window not in joined, f"cut {cut}"
@@ -160,7 +161,7 @@ async def test_every_two_way_split_of_the_answer_is_safe() -> None:
 
 async def test_a_plain_answer_is_released_in_order_with_only_the_tail_delayed() -> None:
     index = ProtectedTextIndex.empty()
-    renderer = ReaderFrameRenderer(index, index.mask)
+    renderer = ReaderFrameRenderer(reader_of(index))
     text = "A plain answer with no protected document text in it at all, delivered in pieces."
     released = await _stream(renderer, _chunks(text, random.Random(SEED), largest=9))
     joined = "".join(released)
@@ -172,7 +173,7 @@ async def test_a_plain_answer_is_released_in_order_with_only_the_tail_delayed() 
 
 async def test_a_token_frame_is_an_sse_token_frame_whose_data_is_the_released_text() -> None:
     index = ProtectedTextIndex.empty()
-    renderer = ReaderFrameRenderer(index, index.mask)
+    renderer = ReaderFrameRenderer(reader_of(index))
     frame = await renderer(_event(7, "token", {"text": "x" * 100}))
     lines = frame.split("\n")
     assert lines[0] == "id: 7"
@@ -182,7 +183,7 @@ async def test_a_token_frame_is_an_sse_token_frame_whose_data_is_the_released_te
 
 async def test_a_reset_frame_discards_the_carry_and_restarts_the_stream() -> None:
     index = _index()
-    renderer = ReaderFrameRenderer(index, index.mask)
+    renderer = ReaderFrameRenderer(reader_of(index))
     await _stream(renderer, ["A" * 100])
     reset = await renderer(_event(2, "reset", {}))
     assert "event: reset" in reset
@@ -194,7 +195,7 @@ async def test_a_reset_frame_discards_the_carry_and_restarts_the_stream() -> Non
 async def test_a_terminal_frame_discards_the_carry() -> None:
     """A ``done`` frame cannot carry a tail; after it, nothing of the old draft remains."""
     index = _index()
-    renderer = ReaderFrameRenderer(index, index.mask)
+    renderer = ReaderFrameRenderer(reader_of(index))
     await _stream(renderer, ["A" * 100])
     done = await renderer(_event(2, "done", {"status": "succeeded", "result": stored_result()}))
     assert '"succeeded"' in done
@@ -206,7 +207,7 @@ async def test_the_done_frame_shows_the_same_masked_answer_the_stream_withheld()
     """The stream delays a protected passage; the terminal presentation must not reveal it."""
     index = _index()
     answer = f"{PREFIX}{PROTECTED}{SUFFIX}"
-    renderer = ReaderFrameRenderer(index, index.mask)
+    renderer = ReaderFrameRenderer(reader_of(index))
     released = await _stream(renderer, _chunks(answer, random.Random(SEED), largest=11))
     assert MASK_PLACEHOLDER in "".join(released)
     done = await renderer(
@@ -224,9 +225,9 @@ async def test_the_done_frame_shows_the_same_masked_answer_the_stream_withheld()
 async def test_an_unprotected_answer_is_rendered_by_browser_frame_unchanged() -> None:
     """The stateful renderer composes with the frame projection rather than replacing it."""
     index = ProtectedTextIndex.empty()
-    renderer = ReaderFrameRenderer(index, index.mask, run_id="run-1")
-    event = _event(4, "progress", {"phase": "planning"})
-    assert await renderer(event) == await browser_frame(event)
+    renderer = ReaderFrameRenderer(reader_of(index), run_id="run-1")
+    event = _event(4, "progress", {"phase": "preparing"})
+    assert await renderer(event) == await browser_frame(event, reader=reader_of())
 
 
 async def test_no_reasoning_frame_releases_a_fingerprint_window_of_the_passage() -> None:
@@ -236,7 +237,7 @@ async def test_no_reasoning_frame_releases_a_fingerprint_window_of_the_passage()
     masked = f"{PREFIX}{MASK_PLACEHOLDER}{SUFFIX}"
     rng = random.Random(SEED)
     for trial in range(50):
-        renderer = ReaderFrameRenderer(index, index.mask)
+        renderer = ReaderFrameRenderer(reader_of(index))
         released = await _stream_reasoning(renderer, _chunks(reasoning, rng, largest=13))
         joined = "".join(released)
         for window in _fingerprint_windows(PROTECTED):
@@ -248,7 +249,7 @@ async def test_no_reasoning_frame_releases_a_fingerprint_window_of_the_passage()
 
 async def test_a_reasoning_frame_is_an_sse_reasoning_frame_carrying_released_text() -> None:
     index = ProtectedTextIndex.empty()
-    renderer = ReaderFrameRenderer(index, index.mask)
+    renderer = ReaderFrameRenderer(reader_of(index))
     frame = await renderer(_event(8, "reasoning", {"text": "x" * 100}))
     lines = frame.split("\n")
     assert lines[0] == "id: 8"
@@ -258,7 +259,7 @@ async def test_a_reasoning_frame_is_an_sse_reasoning_frame_carrying_released_tex
 
 async def test_browser_frame_projects_a_reasoning_event_as_its_text() -> None:
     """The stateless projection names the payload a string, symmetric with ``token``."""
-    frame = await browser_frame(_event(5, "reasoning", {"text": "thinking"}))
+    frame = await browser_frame(_event(5, "reasoning", {"text": "thinking"}), reader=reader_of())
     assert "\nevent: reasoning\n" in frame
     assert _frame_data(frame) == "thinking"
 
@@ -266,7 +267,7 @@ async def test_browser_frame_projects_a_reasoning_event_as_its_text() -> None:
 async def test_reasoning_then_token_keep_arrival_order_with_independent_carries() -> None:
     """A reasoning→token switch keeps order and neither stream inherits the other's tail."""
     index = ProtectedTextIndex.empty()
-    renderer = ReaderFrameRenderer(index, index.mask)
+    renderer = ReaderFrameRenderer(reader_of(index))
     reasoning_frame = await renderer(_event(1, "reasoning", {"text": "a" * 100}))
     token_frame = await renderer(_event(2, "token", {"text": "b" * 100}))
 
@@ -290,7 +291,7 @@ async def test_a_forget_event_discards_the_reasoning_carry(
 ) -> None:
     """A reset or terminal frame forgets the reasoning block as well as the answer draft."""
     index = _index()
-    renderer = ReaderFrameRenderer(index, index.mask)
+    renderer = ReaderFrameRenderer(reader_of(index))
     await _stream_reasoning(renderer, ["A" * 100])
     forget = await renderer(_event(2, event_type, payload))
     assert f"event: {event_type}" in forget
@@ -304,7 +305,7 @@ async def test_a_forget_event_discards_the_reasoning_carry(
 async def test_a_tool_event_closes_the_reasoning_block_carry(tool_event: str) -> None:
     """A Tool call ends a thinking block, so its withheld tail cannot bleed into the next one."""
     index = ProtectedTextIndex.empty()
-    renderer = ReaderFrameRenderer(index, index.mask)
+    renderer = ReaderFrameRenderer(reader_of(index))
     first = await renderer(_event(1, "reasoning", {"text": "a" * 100}))
     assert _frame_data(first) == "a" * (100 - STREAM_HOLD_VISIBLE_CHARS)
 
@@ -320,7 +321,7 @@ async def test_a_tool_event_closes_the_reasoning_block_carry(tool_event: str) ->
 async def test_a_tool_event_does_not_reset_the_token_carry() -> None:
     """An Answer's text resumes after a Tool call, so its own carry must survive."""
     index = ProtectedTextIndex.empty()
-    renderer = ReaderFrameRenderer(index, index.mask)
+    renderer = ReaderFrameRenderer(reader_of(index))
     first = await renderer(_event(1, "token", {"text": "c" * 100}))
     assert _frame_data(first) == "c" * (100 - STREAM_HOLD_VISIBLE_CHARS)
 

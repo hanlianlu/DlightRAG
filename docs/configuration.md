@@ -30,8 +30,8 @@ DLIGHTRAG_STORAGE__POSTGRES__PASSWORD=...
 DLIGHTRAG_STORAGE__POSTGRES__HOST=postgres
 ```
 
-DlightRAG has ten top-level sections: `deployment`, `storage`, `models`,
-`corpus`, `answer`, `runtime`, `schedules`, `access`, `interfaces`, and `observability`.
+DlightRAG has eleven top-level sections: `deployment`, `storage`, `models`,
+`corpus`, `answer`, `runtime`, `schedules`, `notices`, `access`, `interfaces`, and `observability`.
 Unknown keys are rejected, whether they come from YAML or from `DLIGHTRAG_*`
 variables; the only `DLIGHTRAG_*` names that are not settings are the client
 variables `DLIGHTRAG_API_URL`, `DLIGHTRAG_API_TOKEN`, and
@@ -90,11 +90,15 @@ model catalogue's runtime overlay are.
 Unlike the overlay, which each process caches and refreshes when it is told of a change, a policy
 is read afresh by every request that needs it. Whether a reader is offered answer feedback, how
 high an Answer's agents may reason, and how many Answers one owner may have in progress at once,
-and for which people each is set, are three of the Runtime Policies there are; the fourth,
-`notices`, is one plain document for the whole deployment and is told in the next paragraph. None has a
+and for which people each is set, are three of the Runtime Policies there are; `notices`
+`conversation_messages` and `standing` are plain documents for the whole deployment, told next. None has a
 `config.yaml` key or a `DLIGHTRAG_*` variable, so a change needs neither a restart nor a
 rebuild, and every API process sharing the database meets it on its next request
-([Interfaces](interfaces.md#runtime-policies)). The limits that bound the machine, not a
+([Interfaces](interfaces.md#runtime-policies)). An administrator edits them in Settings, on the
+Runtime policies page, which only a caller who holds `runtime_policy.manage` is offered: it lists every policy the
+application registers with its words, what it holds, its default, and a form drawn from its document, and each
+change is kept with who made it ([Security](security.md#runtime-policies)). A deployment with no access rules offers the page to
+every signed-in user, and the page says so. The limits that bound the machine, not a
 person, stay configuration: the lane admission limits, worker and model concurrency, and how many
 children one Run runs at once
 ([RunRuntime](run-runtime.md#admission-limits)).
@@ -116,15 +120,47 @@ on the next look and a rejected document leaves the kept one in place:
 `config.yaml` adds `notices.push.endpoint_hosts` (a deployment security boundary, not a hot setting):
 by default `["fcm.googleapis.com", "updates.push.services.mozilla.com", "web.push.apple.com", "notify.windows.com"]`.
 A browser push subscription endpoint is accepted only on `https` default port whose host equals or is a
-subdomain of one of these; disallowed hosts are refused at registration and never contacted.
+subdomain of one of these; disallowed hosts are refused at registration and never contacted. In the environment
+(`DLIGHTRAG_NOTICES__PUSH__ENDPOINT_HOSTS`) it is a comma-separated list or a JSON array.
+
+**The limits on messages between conversations are a Runtime Policy as well**
+([ADR 0019](adr/0019-turn-accurate-forking-and-the-carry-point.md)). The policy `conversation_messages` is one document
+for the whole deployment, written by an administrator holding `runtime_policy.manage`, with a code default where nobody has
+written it. An Answer Run is accepted with what it said, so a change holds for the Runs accepted after it. It bounds only
+the messages that ask to wake a conversation; one that only waits is never limited:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `wake_chain_limit` | `20` (1 to 1000) | How many messages of one chain wake one another. A turn a person or a Schedule starts sends at step 1, a turn a message woke sends at the step after the one that woke it, and past the limit a message is delivered and wakes nothing, until a person speaks in any conversation |
+| `wake_per_hour` | `60` (1 to 10000) | How many messages an hour may wake a conversation, counted across the owner's conversations; past it a message is delivered and wakes nothing |
+| `wake_per_conversation_per_hour` | `12` (1 to 10000) | How many messages an hour may wake any one conversation, whoever sends them; past it a message is delivered and wakes nothing, so a loop cannot use up the owner's whole hour on one conversation while ordinary progress notes elsewhere still wake theirs |
+
+**How long an identity kept with no one present is trusted is a Runtime Policy too**
+([ADR 0042](adr/0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md)). The policy `standing` is one
+document for the whole deployment, written by an administrator holding `runtime_policy.manage` (`PUT
+/web/api/runtime-policies/standing`), with a code default where nobody has written it. It takes no rules that tell callers
+apart, and a document that has `rules` is refused with the reason: what it judges is an identity kept while its person is
+away, so there is no caller to tell apart. Nothing about it is in `config.yaml` or the environment: the key a Schedule's
+age had (`schedules.principal_max_age_days`) and the one this setting had in the access section
+(`access.standing_max_age_days`) are not keys, and a deployment that writes either is refused at start as it is for any
+unknown key.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `max_age_days` | `30` (1 to 3650) | How many days a signed-in identity the product goes on trusting while its person is away is trusted, counted from when the person last confirmed it. One rule for the three places it is kept: the identity a Schedule acts as (confirmed when its owner creates, edits or resumes the Schedule; for one the Agent or the deployment made, when the owner's turn it took the identity from presented it), what the access rules looked at of the person who last spoke in a conversation (`policies.standing` of its Runs; confirmed by their turn there), and the principal a Web Push subscription stored (confirmed each time the browser renews the subscription). Past it, a Schedule's Fire is skipped (`skipped_standing`, with its reason; not a failure, and the Schedule is not paused) and its owner is told once (`schedule.unconfirmed`), and a Run nobody submits (queued words, a goal's round, a message's wake) is not started: a goal is blocked, and the owner is told (`conversation.turn_refused`) to send a message in the conversation. What waits starts again by itself when the age is raised, or when the person confirms (edit or resume the Schedule, write in the conversation); only a blocked goal waits for its owner to resume it. A deployment with no `access.control.rules` has no cap on the age of what a conversation records, and every signed-in user holds `runtime_policy.manage` there, which the Runtime policies page says. A chain of such Runs keeps the time of the person's turn and does not renew it. Past it a subscription no longer receives the deployment's Notices (its owner's own Notices are not affected). An identity that is not signed in (`none` or `simple` authentication) never ages as a Schedule's or a conversation's, and neither does a deployment with no `access.control.rules`, which keeps nothing of anyone in a conversation; a subscription's principal ages in every authentication mode, as it did |
+
+It is read where an identity is judged and held nowhere, so a change holds for the next judgement of every process: lowering
+it makes an identity already past the new age untrusted from then on, and raising it trusts again what was recorded. A
+stored document that no longer fits is never read as the default: the Fire stays pending, the Run is not started and the
+subscription receives no deployment Notices until an administrator writes a valid one.
 
 ### Service URLs carry no credentials
 
 A configured service URL must not embed userinfo (`https://user:password@host`).
 URLs are logged, and some are returned or published: the model catalogue lists
 every entry's `base_url` to any authenticated caller, and OAuth metadata
-carries the callback URL. Startup therefore refuses userinfo in every URL
-setting, with an error that names the field and never repeats the value:
+carries the callback URL. Startup therefore refuses userinfo in each of these
+settings, with an error that names the field and never repeats the value:
 
 - `corpus.sidecars.mineru.official_endpoint`, `.local_endpoint`, and
   `corpus.sidecars.docling.endpoint`
@@ -132,8 +168,10 @@ setting, with an error that names the field and never repeats the value:
 - `access.jwt_issuer`, `access.jwt_jwks_url`, `access.web_identity.issuer`, and
   `access.web_identity.jwks_url`
 - `interfaces.mcp.resource_server_url` and `observability.otlp_endpoint`
+- `observability.browser_otlp_url`, which the page is sent, and `observability.telemetry_erasure.url`
 - `answer.agent.connections.oauth_callback_url`
-- `answer.agent.browser.endpoints[]` and `answer.agent.browser.egress_proxy`
+- `answer.agent.sandbox.url` and `answer.agent.mailbox.endpoint`
+- `answer.agent.browser.endpoints[]`, `.headed_endpoints[]`, and `.egress_proxy`
 
 Put the credential in the service's own secret setting instead (`api_key`,
 `api_token`, `milvus_token`, and so on). A model catalogue entry published at
@@ -338,22 +376,15 @@ models:
 ```
 
 A Connection's `base_url` is checked against it when the Connection is created and again before each
-check sends its key: the host is resolved, and one that leads to a private address (a `nip.io` name,
-`host.docker.internal`, a cloud metadata name), or is written as a number shorthand (`2130706433`,
-`127.1`, `0x7f000001`), is refused unless it is allow-listed. The `base_url` never carries credentials, in
-its authority, path or query ([above](#service-urls-carry-no-credentials)). No model client follows a
-redirect or reads a proxy from the environment, so a redirect cannot carry credential headers to another
-host; egress control beyond the policy is the deployment's network.
+check sends its key: a host that leads to a private address (a `nip.io` name, `host.docker.internal`, a
+cloud metadata name), or is written as a number shorthand (`2130706433`, `127.1`, `0x7f000001`), is
+refused unless it is allow-listed, and the URL never carries credentials, in its authority, path or
+query ([above](#service-urls-carry-no-credentials)). How the check resolves a host, and why no model
+client follows a redirect or reads a proxy from the environment, is in
+[Security](security.md#model-connections); egress control beyond the policy is the deployment's network.
 The allow-list matches a host name, never a port. For a local or `http` endpoint the setup wizard names
 what the policy needs (`host.docker.internal` for `localhost`, since the service runs in a container, and
 `require_https: false` only for `http`) and offers to write exactly that.
-
-**Retired.** `models.chat`, `models.embedding`, `models.rerank`, `models.catalogue` and
-`answer.web_sources` are not settings, and neither are the ten variables that set their keys
-(`DLIGHTRAG_MODELS__{CHAT__DEFAULT, CHAT__ROLES__*, EMBEDDING, RERANK}__API_KEY` and
-`DLIGHTRAG_ANSWER__WEB_SOURCES__{EXA, TAVILY, DEEPSEEK}__API_KEYS`): a deployment that still sets
-one fails at startup, naming it. [Moving to Model Connections](operations.md#moving-to-model-connections)
-maps each to the document that replaces it.
 
 ### The models document
 
@@ -495,16 +526,16 @@ rejected. Model IDs are endpoint-specific: DeepSeek's flash model is
 `deepseek-flash` on `api.deepseek.com` and `deepseek/deepseek-v4.1-flash` on
 OpenRouter.
 
-**Prompt caching.** A prefix cache belongs to the provider, and what a request must say to reach it
-differs by provider. DeepSeek caches every request automatically and reports what it reused as
-`prompt_cache_hit_tokens`; nothing is sent to ask for it, and what a deployment controls is the
-stability of the prefix ([ADR 0015](adr/0015-prompt-prefix-stability-and-cache-anchored-accounting.md)).
-Anthropic caches only what a request marks, so every request the native adapter sends carries three
-of the four breakpoints the API allows — the last Tool definition, the system block, and the last
-content block of the last message — which cover the same prefix that ADR composes. A prompt shorter
-than the model's own minimum (512 to 4,096 tokens, model by model) is served uncached: no error, and
-nothing charged for the marker. Either way the hit is billed back into the Run's trace, so a
-deployment can read its own hit ratio ([Observability](observability.md)).
+**Prompt caching** has no setting. A prefix cache belongs to the provider, and what a request must say
+to reach it differs by provider: DeepSeek caches every request automatically and nothing is sent to ask
+for it, while the Anthropic adapter marks the last Tool definition, the system block, and the
+transcript (where the Run's previous request ended and its own end) on every request. On Anthropic's
+own API, Claude Platform on AWS, Amazon Bedrock's `bedrock-mantle` endpoint and Microsoft Foundry it
+asks each of them for a one-hour lifetime, which no setting changes; at any other base URL it asks
+nothing and the entry lives the default five minutes. What a deployment controls is the stability of
+the prefix, and the hit is billed back into the Run's trace so a deployment can read its own hit ratio
+([ADR 0015](adr/0015-prompt-prefix-stability-and-cache-anchored-accounting.md);
+[Observability](observability.md)).
 
 ### Role Configuration
 
@@ -532,9 +563,9 @@ headers are its Connection's; a gateway's credential headers are not options):
 | `timeout` | `240` | Request timeout seconds |
 | `max_retries` | `3` | Provider SDK retries of a transient request failure; the retrieval planner adds none |
 | `reasoning` | unset | Typed reasoning level |
-| `agentic_reasoning` | inherits `reasoning` | Research-specific level; explicit `null` disables |
+| `agentic_reasoning` | inherits `reasoning` | The agent's own level; explicit `null` disables |
 | `model_kwargs` | `{}` | Provider-specific ordinary options; never a credential or a header container |
-| `agentic_model_kwargs` | `{}` | Shallow Research overlay |
+| `agentic_model_kwargs` | `{}` | Shallow overlay for the agent's calls |
 
 ### API Family
 
@@ -603,8 +634,10 @@ The Interactions API's `GenerationConfig` has no `temperature` or `top_p`, so a
 when it is left unset none is sent.
 
 Typed `reasoning` maps through the catalogue's `gemini` format to
-`generation_config.thinking_level`, one of `minimal`, `low`, `medium`, or `high`
-(`gemini-4-hydrogen` takes `low`, `medium`, and `high`). An unsupported level
+`generation_config.thinking_level`, one of `minimal`, `low`, `medium`, `high`, or
+`xhigh` (`gemini-4-hydrogen` takes `low`, `medium`, `high`, and `xhigh`; a Gemini
+model the catalogue does not list is asked for `minimal` to `high` only, since an
+older model answers `xhigh` with a 400). An unsupported level
 clamps to the nearest supported one, and `off` cannot be honored because Gemini
 cannot turn thinking off. A configured level also asks for
 `thinking_summaries: auto`, whose text becomes the turn's reasoning. Thoughts and
@@ -665,7 +698,7 @@ operations and revision rules are in
 [Interfaces](interfaces.md#model-catalogue-and-profile-memory).
 
 `agentic_reasoning` inherits `reasoning`, and `agentic_model_kwargs` is a
-shallow overlay for Research calls. When typed reasoning is configured, raw
+shallow overlay for the agent's calls. When typed reasoning is configured, raw
 provider reasoning keys in `model_kwargs` are rejected, so translation has one
 owner. A role that sets reasoning through raw keys in `model_kwargs` or
 `agentic_model_kwargs` instead ignores a caller-chosen agent effort and an
@@ -830,9 +863,9 @@ non-mutating reader attach for an external vector adapter.
 | Field | Default | Meaning |
 |---|---|---|
 | `deployment.service_role` | `writer` | `writer` or `reader`; see [Service roles](postgresql.md#service-roles-and-shared-artifacts) |
-| `deployment.workspace` | `default` | Default workspace's display name. Its canonical id strips surrounding whitespace, replaces each character that is not an ASCII letter, digit, or `_` with `_`, lowercases the result, and prefixes a leading digit with `_`; the id must be 1-64 characters, or startup fails |
+| `deployment.workspace` | `default` | Default workspace's display name. Its canonical id strips surrounding whitespace, replaces each character that is not an ASCII letter, digit, or `_` with `_`, lowercases the result, and prefixes a leading digit with `_`; the id must be 1-64 characters and not the reserved `_lightrag_config`, or startup fails |
 | `deployment.working_dir` | `./dlightrag_storage` | Corpus/input/artifact root; resolved absolute. Operators place local sources in `inputs/<workspace>`, which DlightRAG only reads; `corpus/` is DlightRAG's own |
-| `deployment.goal_recovery` | `true` | Whether this process runs Goal recovery — the startup scan and a scan about once a minute. Each pass continues every active Goal whose Session is idle, delivers a continuation a previous process left pending, and takes up a Goal with no answer Run to continue from through its Web conversation. The Web/API process keeps it on; a second process such as the MCP service sets `DLIGHTRAG_DEPLOYMENT__GOAL_RECOVERY=false` so only one process scans. Rounds stay fenced by the durable goal's compare-and-set revision and the pending-round row either way ([ADR 0077](adr/0077-goal-mode-continues-automatically-and-pause-stops-the-running-round.md)) |
+| `deployment.goal_recovery` | `true` | Whether this process runs Goal recovery — the startup scan and a scan about once a minute. Each pass continues every active Goal whose Session is idle, delivers a continuation a previous process left pending, and takes up a Goal with no answer Run to continue from through its Web conversation. It also starts the turns an owner's `active_answer_runs` limit held back (queued messages, a goal's round, a message's wake) once the owner has a place free. The Web/API process keeps it on; a second process such as the MCP service sets `DLIGHTRAG_DEPLOYMENT__GOAL_RECOVERY=false` so only one process scans. Rounds stay fenced by the durable goal's compare-and-set revision and the pending-round row either way ([ADR 0077](adr/0077-goal-mode-continues-automatically-and-pause-stops-the-running-round.md)) |
 | `deployment.schedules` | `true` | Whether this process looks for due Schedules about every `schedules.look_interval_seconds` and starts their Runs. It does not decide whether the Agent holds the Schedule tools: a Run is accepted with them or without them, whichever process accepts it, and any process executes it as accepted. A fire becomes a Web conversation turn, so only a process that hosts Web conversations looks even when this is on; the MCP-only service sets `DLIGHTRAG_DEPLOYMENT__SCHEDULES=false`, as it does for goal recovery. Any number of processes may look: the database gives each slot to one of them ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md)) |
 | `storage.lightrag.vector_storage` | `PGVectorStorage` | `PGVectorStorage` or explicit `MilvusVectorDBStorage` |
 | `storage.lightrag.milvus_uri` | unset | Optional `MILVUS_URI` bridge; may be a Milvus-compatible Zilliz URI |
@@ -899,8 +932,10 @@ corpus:
 ```
 
 `top_k` controls graph/entity breadth; `chunk_top_k` controls text/visual chunk
-candidates. BM25 candidate breadth follows the chunk budget. `/answer` packs
-evidence against the query model's remaining input capacity.
+candidates. BM25 candidate breadth follows the chunk budget. In an Answer Run,
+a `search_knowledge_base` result shows its passages up to the query model's remaining
+input capacity and returns the rest as handles to read again
+([Evidence](retrieval-answer.md#evidence-and-images-in-context)).
 
 Advanced fields:
 
@@ -936,7 +971,6 @@ Workspace partition promotion is off unless `corpus.promotion.doc_threshold` or
 | `runtime.query.max_nonterminal_runs` | `30000` | Query Lane admission limit across the deployment |
 | `runtime.corpus_mutation.worker_concurrency` | `2` | Corpus Mutation Runs one writer process executes at once |
 | `runtime.corpus_mutation.max_nonterminal_runs` | `1000` | Corpus Mutation Lane admission limit across the deployment |
-| `observability.telemetry_erasure.url` / `.user` / `.password` | unset | The deployment's own ClickHouse endpoint and a delete-capable user, used by `dlightrag-owner-data erase` to remove one owner's spans and log records at once instead of leaving them to the seven-day TTL. Unset, the command refuses rather than writing a receipt for a partial erase ([ADR 0049](adr/0049-owner-export-and-erasure.md)) |
 | `runtime.run_retention_days` | `365` | Days a terminal Answer Run is kept; superseded Profile Memory history is kept as long. Its Agentspace tree is removed after seven days regardless; its published Artifacts are Blobs and stay with the row ([Retention](run-runtime.md#retention)) |
 
 Every value is at least 1. What each lane carries and how its limit admits Runs
@@ -956,12 +990,15 @@ that decides whether a process looks is in [PostgreSQL And Process Role](#postgr
 
 | Field | Default | Meaning |
 |---|---|---|
-| `schedules.min_interval_minutes` | `60` | The closest two slots of a recurrence may be. A recurrence with two consecutive slots closer than this in the next 400 days is refused when a Schedule is created or edited. It is a spend guard, not a technical limit |
+| `schedules.min_interval_minutes` | `60` | The closest two slots of a recurrence may be. A recurrence with two consecutive slots closer than this in the next 400 days is refused when a Schedule is created or edited. It is a spend guard, not a technical limit. It also spaces the Runs a check command starts (below): a Run starts no sooner than this after the Schedule's last one, whatever started it |
+| `schedules.min_check_interval_minutes` | `5` | The closest two slots of a Schedule that carries a check command may be, in place of `schedules.min_interval_minutes` (a check spends no model tokens, so it may come oftener than a Run may start; the Runs it starts stay under the Run interval, the daily token ceiling and the cap on active Schedules). A command taken off a Schedule puts the Run interval back. Each check holds a sandbox for as long as it runs, so this is also the bound on how often one does |
+| `schedules.check_timeout_seconds` | `120` (1 to 3600) | How long one check command may run before it is ended and counted as a failed check. The look holds the Schedule for this and a margin of 90 seconds, so two checks of one Schedule do not run together |
+| `schedules.max_check_minutes_per_day` | `60` (1 to 1440) | The sandbox time one Schedule's check commands may use in a day, counted on the Schedule's own clock. Once they have, its other checks that day are skipped (a skip, not a failure), its owner is told once that day, and the Schedules dialog shows the minutes used; the next day starts again. The time counted is the time the command ran, so a check that runs a minute every five minutes uses twelve minutes an hour |
 | `schedules.max_active_per_owner` | `20` | Active Schedules one owner may hold. A paused Schedule is not counted until it is resumed |
 | `schedules.default_max_tokens_per_day` | `2000000` (at most 2^63-1) | The ceiling a new Schedule starts with, including every Schedule the Agent creates: the tokens its Runs, their Children and the goal rounds they led to may use in a rolling 24 hours. It is read before a Run starts, so one Run can overshoot it by its own cost; a Schedule at its ceiling is paused with the reason |
-| `schedules.principal_max_age_days` | `30` | How long the signed-in identity a Schedule acts as is trusted without its owner creating, editing or resuming the Schedule again. Past it, a Fire is refused and the Schedule paused with a reason that tells the owner to open and resume it; an identity that is not signed in (`none` or `simple` authentication) never ages |
-| `schedules.failure_streak` | `3` | Consecutive Fires that end `failed` or `refused`, counted from the last resume, that pause a Schedule with the last reason. A Fire missed after an error that kept it from starting counts as failed; a skipped Fire, or a missed gap with no error behind it, is neither; a success or a cancellation ends the streak |
+| `schedules.failure_streak` | `3` | Consecutive Fires that end `failed` or `refused`, counted from the last resume, that pause a Schedule with the last reason. A Fire missed after an error that kept it from starting counts as failed; a skipped Fire, or a missed gap with no error behind it, is neither; a success or a cancellation ends the streak. The same number of consecutive failed check commands (a timeout, a non-zero exit with nothing printed, unsafe entries left in the workspace) pauses a Schedule that carries one, and its owner is told in words of their own that it was the checks; a check that ran to the end (quiet, started a Run or held output) ends that streak, and one that was skipped leaves it as it was. A command that exits cleanly and prints nothing never counts as failed |
 | `schedules.fires_kept` | `200` | Fires one Schedule keeps; older ones are trimmed when a slot is claimed |
+| `schedules.external_triggers_per_hour` | `12` (1 to 100) | How many times an authenticated call from outside the product (`POST /schedules/{schedule_id}/run` on the REST interface) may trigger one Schedule in an hour. The next is refused with 429 and a `Retry-After`; the owner's own Run now in the Web and the Runs a check command starts are not counted. The count is the Schedule's own record of its outside triggers in the hour (not a count of its Fires, so `schedules.fires_kept` does not change it), which holds at most 100, which is why it stops there |
 | `schedules.look_interval_seconds` | `30` | Seconds between looks; any positive number, fractions included. A slot fires up to about this late, plus admission time |
 
 Every value is at least 1 (the interval may be fractional).
@@ -985,6 +1022,17 @@ answer:
     image_min_quality: 79
 ```
 
+| Field | Meaning |
+|---|---|
+| `max_images` | Most current and retrieved image blocks sent to the query model, at least 0; `0` sends none |
+| `max_attachments` | Attachments one request admits, at least 0 |
+| `max_attachment_bytes`, `max_total_attachment_bytes` | Bytes of one attachment, and of all of a request's together (100 MiB and 128 MiB); at least 1 |
+| `lineage_adoption` | Below |
+| `image_max_bytes`, `image_max_total_bytes` | Compressed bytes of one image, and of all of a request's images; at least 1 |
+| `image_max_px`, `image_min_px` | The longest edge sent to the model, and the shortest long edge compression may reduce an image to before an oversized one is skipped; at least 1 |
+| `image_max_pixels` | Decoded source pixels accepted for an Answer image or a Web image; at least 1 |
+| `image_quality`, `image_min_quality` | The JPEG quality a preview starts at, and the lowest before an oversized image is skipped; 1 to 95 |
+
 Attachments are run-scoped Resources whose full bytes never enter model context;
 which uploads a Run admits is decided by type and content, not configuration
 ([Resource Reading](resource-reading.md#registration-and-acquisition)).
@@ -993,23 +1041,14 @@ images. The final answer image count is clamped to the query model's discovered
 capability. `lineage_adoption` lets a Run adopt a Resource an earlier Run on the
 same Agent Session registered ([Earlier Runs](resource-reading.md#earlier-runs)).
 The artifact attestation record is not configurable: what a reader is told about whether an Agent
-Skill stood behind a published Artifact is derived from the Run's own durable records and published
-beside every Artifact, and nothing withholds a file because of it
-([ADR 0058](adr/0058-a-skill-declares-the-verifier-of-its-delivery.md)). A verdict that names no verifier (no Skill loaded, a Skill that declares
-none, an unreadable declaration, a log that cannot name the Skill) carries no claim, and an
-unattested verdict is a finding the reader sees rather than a delivery refusal: errors belong to
-the Skill's own gate, which the Agent sees while it can still correct them.
-A Skill that declares no verifier also draws no *label*: it promises no gate over
-what it produces, so its Artifacts carry no record to publish, unless the Run also
-left unread a document that Skill declares (below).
-The record also lists `required_reads_missing`: the documents a loaded Skill declares
-in its frontmatter (`required_reads`) that the Run did not read to the end, derived from
-the `load_skill` calls the Run's events record ([ADR 0057](adr/0057-a-skill-names-what-a-run-must-read.md)).
-It is evidence beside the verdict, not part of it, so neither policy treats it as a gate.
-A Run is never failed for being unattested, and the
-file it wrote is always handed over with its record ([ADR 0058](adr/0058-a-skill-declares-the-verifier-of-its-delivery.md)).
+Skill stood behind a published Artifact, and which documents a loaded Skill declared that the Session
+did not read, is derived from the Run's own durable records and published beside every Artifact. It is
+evidence and never a gate: nothing withholds a file, and a Run is never failed for being unattested
+([Interfaces](interfaces.md#common-answer-terms);
+[ADR 0057](adr/0057-a-skill-names-what-a-run-must-read.md);
+[ADR 0058](adr/0058-a-skill-declares-the-verifier-of-its-delivery.md)).
 
-## Research Agent
+## Agent
 
 ```yaml
 answer:
@@ -1024,10 +1063,8 @@ answer:
       secure_runtime: null         # kata | null; what /health reports, as the server is configured
       storage:
         backend: host              # volume (Compose, Kubernetes) | host (an application running natively)
-        agentspaces_volume: dlightrag-agentspaces        # volume backend: the volume or PVC mounted at workspace_root
-        owner_skills_volume: dlightrag-owner-skills      # volume backend: the volume or PVC mounted at owner_skills_root
-        global_skills_host_path: null  # volume backend: the Docker host's path of skills_root
-      egress_allow: []             # domains the allowlist egress profile reaches
+        agentspaces_volume: dlightrag-agentspaces        # volume backend: the volume or PVC mounted at workspace_root; lowercase letters, digits and hyphens
+      egress_allow: []             # domains the allowlist egress profile reaches; in the environment a comma-separated list
       cpu: "1"                     # one sandbox's CPU limit
       memory: 2Gi                  # one sandbox's memory limit
       ttl_seconds: 3600            # 60-86400; not above the server's max_sandbox_timeout_seconds
@@ -1037,7 +1074,7 @@ answer:
       max_count: 64                # 1–1024 notes
       max_bytes: 262144            # 1024–16 MiB total
     memory_consolidation:          # Session Memory Pass (ADR 0045)
-      enabled: true
+      enabled: true                # false: this deployment consolidates no Session into Profile Memory
       max_batch_tokens: 40000      # most estimated tokens one model call is fed
       session_record_limit: 5      # most records one model call may add, every kind; 1–50
       reasoning: low               # the pass's own reasoning level on the query role's model
@@ -1095,32 +1132,30 @@ does not fit is refused, never truncated or evicted
 on the Run's first process and killed when the Run settles
 ([ADR 0122](adr/0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)).
 File tools stay in the application, on the Agentspace the sandbox mounts. There is
-no mode that runs an Agent process beside the application: a configuration that
-names `trust` fails validation, and a Run that cannot reach the sandbox service
+no mode that runs an Agent process beside the application: any value but `disabled` and
+`sandbox` fails validation, and a Run that cannot reach the sandbox service
 defers as a dependency outage. `GET /health` and the Run trace report
 `opensandbox:docker` or `opensandbox:kubernetes`, with `+kata` when
 `secure_runtime` is set. What the boundary admits is in
 [Security](security.md#answer-resources-and-execution). `disabled`
-means no Agentspace root for any mode: no path tools, no artifacts, and no
-Session notes. Reclamation follows a configured root rather than the mode, so a
-deployment that turns execution off still deletes trees earlier Runs left.
+means no Agentspace root: no path tools, no artifacts, and no
+Session notes. Reclamation follows a configured root rather than the execution
+environment, so a deployment that turns execution off still deletes trees earlier Runs left.
 
 A sandbox is the application's own image (`sandbox.image`), so the interpreter,
 the packages the built-in Skills call and `rg`/`fd` are the application's: `grep` and
-`find` run the `rg` and `fd` the image's `PATH` finds, and the Dockerfile pins them
-(ripgrep 15.2.0 and fd 10.5.0 at least, checked when the image is built). There are no
+`find` run the `rg` and `fd` the image's `PATH` finds, and the Dockerfile pins them and
+fails the build below ripgrep 15.2.0 or fd 10.5.0
+([Agent Sandbox Service](operations.md#agent-sandbox-service)). There are no
 settings for their paths, versions or downloads.
-It mounts the Run's Agentspace read-write and each declared layer read-only (the
-operator-global Skills, the binding owner's Skill shard, and any shared data a
-capability declares), every one at the absolute path the application uses. `storage.backend:
-volume` takes each tree as a `subPath` of the named volume the application mounts
-there (on Kubernetes, of the `ReadWriteMany` claim of that name in the sandbox
-namespace); `host` binds the tree at its own path, which suits an application running
-natively on the Docker host, and needs the server's `[storage] allowed_host_paths`
-to allow it. The operator-global Skills are a host directory in Compose and on Kubernetes, so
-`global_skills_host_path` is the host's path of `skills_root` (on Kubernetes, the
-same path on every node); unset, they are not mounted. `api_key` is a secret and stays in `.env`; Compose reads the same
-variable for the service.
+It mounts the Run's Agentspace read-write and each declared layer read-only (shared data a
+capability declares), every one at the absolute path the application uses. A Run's Skills are not
+layers: `load_skill` copies the Skill's files into the Agentspace under `skills/<name>/`, so no
+Skill root has a sandbox setting. `storage.backend: volume` takes each tree as a `subPath` of the
+named volume the application mounts there (on Kubernetes, of the `ReadWriteMany` claim of that
+name in the sandbox namespace); `host` binds the tree at its own path, which suits an application
+running natively on the Docker host, and needs the server's `[storage] allowed_host_paths` to allow
+it. `api_key` is a secret and stays in `.env`; Compose reads the same variable for the service.
 
 
 Egress is the `sandbox_egress` [Runtime Policy](interfaces.md#runtime-policies), read
@@ -1130,8 +1165,7 @@ non-public ranges (RFC 1918, link-local including the metadata address, loopback
 CGNAT, documentation, multicast and IPv6 unique-local), which is a constant in the
 code and no setting. `cpu`, `memory` and `ttl_seconds` bound each sandbox; its TTL is
 renewed while a process runs or is called (every half TTL, so a command may outlast it) and
-is the backstop for a worker that dies, with a periodic sweep killing the sandboxes of Runs that
-no longer hold a live lease.
+is the backstop for a worker that dies ([what else ends a sandbox](operations.md#agent-sandbox-service)).
 
 The same fields serve both deployment shapes. The single-operator stack is the Compose file
 ([Agent Sandbox Service](operations.md#agent-sandbox-service)); for many owners,
@@ -1141,8 +1175,10 @@ The same fields serve both deployment shapes. The single-operator stack is the C
 An explicit Agentspace root must be absolute, must not overlap
 `deployment.working_dir`, and must be the same shared RWX path on every worker.
 Published artifacts fail whole when over budget; they are not truncated.
-Interactive HTML is separately opt-in and isolated by the Web artifact boundary
-([Security](security.md#answer-artifact-browser-boundary)).
+A self-contained HTML Artifact over `publication.active_html_max_bytes` is refused as
+`active_preview_too_large`. A reader runs one only after explicit consent, in the frame
+the Web artifact boundary isolates ([Security](security.md#answer-artifact-browser-boundary)),
+and only while `answer.conversations.active_html_preview_enabled` is `true`.
 
 ### Personal MCP Connections
 
@@ -1175,24 +1211,24 @@ answer:
       require_https: true            # reject plain HTTP endpoints
 ```
 
-Research reaches external tools only through its owner's Personal MCP
+The agent reaches external tools only through its owner's Personal MCP
 Connections and the deployment's [Agent Browser](#agent-browser);
 `answer.agent.connections` is the non-secret policy every Connection is admitted
 under, and exceeding a size or count limit fails the request, call, or discovery
 candidate rather than truncating it. `max_instruction_bytes` also bounds the
 `initialize` instructions a server publishes; the text is stored with the
-Connection's generation and rides in each Research Run's prompt as attributed
+Connection's generation and rides in each Answer Run's prompt as attributed
 external guidance
 ([Resources and server instructions](personal-mcp-connections.md#resources-and-server-instructions)).
 What each field admits and bounds, and the
 owner-facing rules around credentials, are in
 [Personal MCP Connections](personal-mcp-connections.md#streamable-http-security-and-limits);
 credentials, stated headers, and OAuth grants are owner state in PostgreSQL, not
-settings. No owner authorizes the Agent Browser: `read` uses it to render public
+settings. No owner authorizes the Agent Browser: `read_resource` uses it to render public
 pages, and the `browser` tool drives one.
 
-Research discovers Skills from packaged built-ins, an operator-global root, and
-owner roots ([Architecture](architecture.md#agent-execution) gives the
+The agent discovers Skills from packaged built-ins, an operator-global root, and
+owner roots ([Architecture](architecture.md#where-the-agents-code-runs) gives the
 precedence). `disabled_builtin_skills` hides named built-ins, not a same-named
 global or owner Skill. The global root, `skills_root`, is operator-provisioned
 and read-only for the answer agent. The bundled Compose stack keeps
@@ -1212,7 +1248,8 @@ worker must see the same skill roots.
 answer:
   agent:
     browser:
-      endpoints: []                   # DLIGHTRAG_ANSWER__AGENT__BROWSER__ENDPOINTS
+      endpoints: []                   # DLIGHTRAG_ANSWER__AGENT__BROWSER__ENDPOINTS, a JSON array
+      headed_endpoints: []            # DLIGHTRAG_ANSWER__AGENT__BROWSER__HEADED_ENDPOINTS, a JSON array
       egress_proxy: null              # DLIGHTRAG_ANSWER__AGENT__BROWSER__EGRESS_PROXY
       chromium_sandbox: true
       lease_wait_seconds: 10          # 0–120
@@ -1232,12 +1269,12 @@ answer:
         control_idle_seconds: 90      # above 0, at most 3600
 ```
 
-The Agent Browser lets Research read a page as a browser renders it and drive one with
+The Agent Browser lets the agent read a page as a browser renders it and drive one with
 the `browser` tool, in a pool of Playwright containers the deployment runs
 ([ADR 0032](adr/0032-the-agent-browser.md); the pool's topology and boundary are in
 [Security](security.md#agent-browser-boundary)). No endpoint means no Agent
-Browser: `read` declares no `rendered` argument, the Extract chain has no browser step,
-and Research has no `browser` tool.
+Browser: `read_resource` declares no `rendered` argument, the Extract chain has no browser step,
+and the agent has no `browser` tool.
 
 - `endpoints` lists one Playwright run-server WebSocket URL (`ws://` or `wss://`) per
   pool container; each serves one Run at a time. They must be unique, hold no query,
@@ -1249,13 +1286,17 @@ and Research has no `browser` tool.
 - `headed_endpoints` lists the members that run a **headed** browser under a display
   server: the same image and the same Playwright run-server, launched with `headless` off,
   so a site that refuses an automated browser may read. Every URL here must also be in
-  `endpoints` — startup refuses one that is not, naming it — while a headless lease claims
-  `endpoints` alone, so a headed member is never leased headless. Empty means the
-  deployment leases no headed browser, and a Run may then ask for none: the `browser`
-  tool's `navigate` still takes `headed`, and the call is refused as not configured. Once a
-  Run asks for a headed member it keeps it for the rest of the Run: the lease is the state,
-  and nothing counts how often it asked. The bundled stack binds one such member
-  (`agent-browser-headed`, port 3001).
+  `endpoints` — startup refuses one that is not, naming it — and they must not be all of
+  them, because a headless lease never takes a headed member. A headed lease claims from
+  `headed_endpoints` alone and a headless lease from the other members of `endpoints`, so a
+  headed member is free for the Run that asks for a display however many headless leases
+  wait, and it serves no Run that never asked for one. Every member serves one Run at a
+  time. Empty means the deployment leases no headed browser, and a Run may then ask for
+  none: the `browser` tool's `navigate` still takes `headed`, and the call is refused as not
+  configured. A Run that holds a headed member keeps it until the lease ends
+  (`idle_release_seconds` below, or settlement): the lease is the state, and nothing counts
+  how often it asked. The bundled stack binds one such member (`agent-browser-headed`,
+  port 3001), listed in both settings.
 - `endpoints`, `headed_endpoints`, and `egress_proxy` are Compose Service names, so
   `docker-compose.yml` binds them
   ([ADR 0006](adr/0006-configuration-ownership-and-deployment-bindings.md)) and
@@ -1420,24 +1461,14 @@ as the last fallback of both chains, offering to reuse the key of a chat model t
 
 A Connection's keys are its interchangeable credentials, in rotation order, so a second account
 multiplies a provider's quota and spreads a per-key rate limit instead of sitting idle. The provider
-rotates over the pool on every call, asking the key leased longest ago first. Search and Extract rotate
-independently, as their chains are independent. A key that answers `401`, `402`, or `429` is left alone
-for a minute, while a timeout, an unreachable host, or one malformed body is about the call and leaves
-the key eligible; when every key of an operation is cooling, one probe goes out to the key that
-recovers first. The ordered chain falls through to the next provider only once every key
-of this provider has refused: that is reported as `exhausted`, and the whole provider is
-then left alone for a minute. Every failed attempt is logged once with the provider,
-operation, reason, status, and the credential's position — `exa#2` — never its secret; a
-rotation that another key answers is transparent to the model, while a chain fallback
-still names the provider and its normalized reason. Cooling is the process's, kept for the Connection
-and its keys, so a rotated or added key starts fresh.
-
-At the chain level a provider that is out of reach is reported as cooling, per operation,
-so Exa's search credit says nothing about its `contents` calls; when every provider of an
-operation is cooling, one probe goes out to the one that recovers first, so a top-up is
-noticed without a restart. DeepSeek's `429` is a per-second limit, so its adapter waits a
-second and asks once more; if that is also refused, the call fails as `throttled` and the
-chain moves on without cooling DeepSeek.
+rotates over the pool on every call, asking the key leased longest ago first. Search and
+Extract rotate independently, as their chains are independent. A key that answers `401`, `402`, or
+`429` is left alone for a minute, and the chain falls through to the next provider only once every
+key of this provider has refused (`exhausted`). Cooling is the process's, kept for the Connection and
+its keys, so a rotated or added key starts fresh. The rotation, the cooling and the probe, and what
+an operator reads in the log, are in
+[ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md);
+how the agent meets a cooling provider is in [Web Search](retrieval-answer.md#web-search).
 
 A Run walks the chains of the revision it pinned, each position opened when the walk reaches it. A
 position whose Connection was revoked, or whose keys the key ring cannot open, is unavailable like a
@@ -1448,12 +1479,11 @@ browser is a position only where the chain names it: none is added for a configu
 naming it positions it (`[browser, exa]` renders before it asks Exa). Publishing a chain that names
 `browser` while `answer.agent.browser` has no endpoints is refused, and a pinned chain whose browser the
 deployment has since turned off finds that position unavailable (the step's note says
-`browser (unavailable)`) and goes on to the next. Fast has no browser by design and skips the position
-without a note.
+`browser (unavailable)`) and goes on to the next.
 
-How Research uses the chains is in [Web Search](retrieval-answer.md#web-search):
+How the agent uses the chains is in [Web Search](retrieval-answer.md#web-search):
 `search_web` takes result count, domains, date range, and
-`fast`/`balanced` effort, and `read` uses the Extract chain only when a
+`fast`/`balanced` effort, and `read_resource` uses the Extract chain only when a
 direct anonymous fetch fails or yields no usable text; a browser step renders the
 page ([Rendered reads](resource-reading.md#rendered-reads)).
 
@@ -1499,8 +1529,8 @@ The checked-in Compose stack selects `streamable-http` on port 8101.
 | `access.jwt_jwks_url` | from discovery | Key set of an issuer without OpenID discovery |
 | `access.jwt_algorithm` | the key's | Pins one algorithm; a static key is `HS256` |
 | `access.cors_allow_origins` | `[]` | Cross-origin browser clients; the Web is same-origin |
-| `access.web_identity` | disabled | Edge identity; its issuer and audience default to the API's, and its keys always come from published keys |
-| `access.control.rules` | `[]` | Claim/workspace/action mappings; any rule puts every action under rules |
+| `access.web_identity` | disabled | Edge identity for the Web, which needs `jwt`: `edge` (`cloudflare`, `azure`, or `aws`; unset leaves it disabled), and `issuer`, `audience`, and `jwks_url`, each defaulting to the API's. Its keys always come from published keys, never a static key ([Security](security.md#edge-asserted-web-identity)) |
+| `access.control.rules` | `[]` | Claim/workspace/action mappings (`claim`, `value`, `workspaces` default `["*"]`, `actions`); they require `jwt`, and any rule puts every action under rules ([Security](security.md#authorization-model)) |
 
 Do not expose listeners without auth and ingress protection. Security semantics
 are in [Security](security.md); payload contracts are in
@@ -1513,8 +1543,9 @@ The CLI reads `DLIGHTRAG_API_URL` (default `http://localhost:8100`), optional
 
 Monitoring has no off state: there is no key that decides whether content exists
 ([ADR 0039](adr/0039-observability-is-always-on-and-the-seam-masks-private-data.md)),
-and the keys below are operational. The non-secret ones belong in `config.yaml`;
-the ingestion key belongs in `.env`.
+and the keys below, all under `observability:`, are operational. The non-secret ones belong in
+`config.yaml`; the ingestion key belongs in `.env` (`DLIGHTRAG_OBSERVABILITY__OTLP_HEADERS`, a JSON
+object).
 
 | Field | Default | Meaning |
 |---|---|---|
@@ -1526,6 +1557,7 @@ the ingestion key belongs in `.env`.
 | `release` | running package version | `service.version`, so two releases never share a bucket |
 | `sample_rate` | `1.0` | Trace-id ratio exported; `0` exports none |
 | `timeout` | exporter default | OTLP/HTTP request timeout in seconds (1–300) |
+| `telemetry_erasure.url`, `.user`, `.password` | unset | The deployment's own ClickHouse endpoint and a delete-capable user, used by `dlightrag-owner-data erase` to remove one owner's spans and log records at once instead of leaving them to the seven-day TTL. Unset, the command refuses rather than writing a receipt for a partial erase ([ADR 0049](adr/0049-owner-export-and-erasure.md); [the user](operations.md#the-telemetry-erasure-user)) |
 | `browser_otlp_url` | unset | OTLP/HTTP address the **browser** sends its errors, RUM interactions, and session replay to, such as `http://localhost:4318` (from the host) or `http://otel-collector:4318` (inside the stack's network) |
 | `browser_api_key` | unset | ClickStack team's ingestion API key the browser presents; the page receives it, so it is readable by the page's users |
 | `browser_replay_sample_rate` | `1.0` | Share of browser sessions whose **replay** is recorded (0–1). The page flips one coin per session and remembers it, so a session is recorded whole or not at all; an unsampled session still reports its errors and its RUM, which are never sampled |
@@ -1564,11 +1596,9 @@ reach and defaults to seven days when neither the environment nor `stack/.env`
 states one, so the collector and the CLI cannot come to different answers
 ([Retention](operations.md#retention)).
 
-Monitoring has no off state
-([ADR 0039](adr/0039-observability-is-always-on-and-the-seam-masks-private-data.md),
-[ADR 0040](adr/0040-observability-lands-in-clickstack.md)): the seam classifies what
-leaves instead of switching content off, and the export is one OTLP seam into
-ClickStack. Run the bundled stack with the
+The seam classifies what leaves instead of switching content off, and the export is one
+OTLP seam into ClickStack
+([ADR 0040](adr/0040-observability-lands-in-clickstack.md)). Run the bundled stack with the
 [ClickStack runbook](operations.md#local-clickstack-observability).
 
 ## Vector Index Fields

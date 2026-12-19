@@ -36,7 +36,7 @@ function serveConversations(reads: string[] = []): void {
     }
     const history = /^\/web\/api\/conversations\/([^/]+)\/history$/.exec(url);
     if (history && ['a', 'b'].includes(history[1]!)) {
-      return Response.json({conversation: wire(history[1]!), turns: [], commands: [], next_cursor: null});
+      return Response.json({conversation: wire(history[1]!), turns: [], commands: [], messages: [], independent: false, next_cursor: null});
     }
     return Response.json({detail: 'not found'}, {status: 404});
   };
@@ -412,7 +412,7 @@ async function showStreamingAnswer(): Promise<{app: DlApp; chat: DlChatFeature}>
     turn_id: 'turn-x', turn_number: 1, answer_run_id: 'run-x', submission_id: 'sub-x', status: 'running',
     cancel_requested: false, user_text: 'First question', assistant_text: '', user_attachments: [],
     steering_messages: [], presentation: null, usage: {}, error_kind: null, error_message: null,
-    created_at: '2026-01-01T00:00:00Z',
+    quiet: false, created_at: '2026-01-01T00:00:00Z',
   };
   window.fetch = async (input, init) => {
     const url = String(input);

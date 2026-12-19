@@ -12,6 +12,8 @@ from dlightrag.application.access.workspaces import (
     AccessGate,
     WorkspaceRecord,
 )
+from dlightrag.application.skills import reader_view
+from dlightrag.engine.agent.skill_protection import ReaderView
 
 if TYPE_CHECKING:
     from dlightrag.application.live_browser.service import LiveBrowserService
@@ -62,6 +64,20 @@ def web_actor(request: Request) -> str:
 def get_web_access_gate(request: Request) -> AccessGate:
     return AccessGate(
         get_application(request).access_control,
+        getattr(request.state, "user_context", None),
+    )
+
+
+async def request_reader(request: Request) -> ReaderView:
+    """What the signed-in caller is shown of a protected Skill's text (ADR 0046, ADR 0061).
+
+    The one place a browser surface asks, so a page, a stream and an Inspector read of one caller
+    agree: an administrator is shown the record as it stands, anyone else the placeholders.
+    """
+    application = get_application(request)
+    return await reader_view(
+        application.skill_protection,
+        application.access_control,
         getattr(request.state, "user_context", None),
     )
 

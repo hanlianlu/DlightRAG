@@ -25,7 +25,7 @@ def _catalog() -> SkillCatalog:
 def test_council_skill_is_packaged_builtin_with_autonomous_metadata() -> None:
     catalog = _catalog()
     council = next(skill for skill in catalog.metadata if skill.name == "council")
-    contribution = catalog.contribution()
+    contribution = catalog.contribution(workspace=True)
 
     assert council.source == "builtin"
     assert council.description.startswith("Use when")

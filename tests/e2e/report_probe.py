@@ -103,10 +103,23 @@ _FACTS = """
 _FOCUS = (
     "() => {\n"
     + _COLOUR_JS
-    + """
+    + r"""
   const el = document.activeElement;
   if (!el || el === document.body) return null;
-  const style = getComputedStyle(el);
+  let style = getComputedStyle(el);
+  if (el.type === 'range') {
+    // A slider's ring is round its handle, a part of the control the browser draws and does not report styles of: read what
+    // the stylesheet says of it.
+    const rule = [...document.styleSheets]
+      .flatMap((sheet) => [...sheet.cssRules])
+      .find((r) => r.selectorText && r.selectorText.includes('::-webkit-slider-thumb') && r.selectorText.includes(':focus-visible'));
+    const [width, kind, colour] = rule.style.getPropertyValue('outline').split(' ');
+    const token = colour.match(/var\((--[\w-]+)\)/);
+    style = {
+      outlineStyle: kind, outlineWidth: width, outlineOffset: rule.style.getPropertyValue('outline-offset'),
+      outlineColor: token ? getComputedStyle(document.documentElement).getPropertyValue(token[1]).trim() : colour,
+    };
+  }
   return {
     behind: behind(el.parentElement || el),
     index: [...document.querySelectorAll('button, select, input, a[href], [tabindex]')].indexOf(el),
@@ -127,7 +140,9 @@ _SPILLS = """
 () => {
   const vw = document.documentElement.clientWidth;
   const scrolls = (el) => ['auto', 'scroll'].includes(getComputedStyle(el).overflowX);
-  const inScroller = (el) => { for (let n = el.parentElement; n; n = n.parentElement) if (scrolls(n)) return true; return false; };
+  // Visually hidden on purpose (a stacked table's header row stays for a screen reader and leaves the screen).
+  const clipped = (n) => getComputedStyle(n).clipPath !== 'none' && n.getBoundingClientRect().width <= 1;
+  const inScroller = (el) => { for (let n = el.parentElement; n; n = n.parentElement) if (scrolls(n) || clipped(n)) return true; return false; };
   const name = (el) => el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (typeof el.className === 'string' && el.className ? '.' + el.className.trim().split(/\\s+/)[0] : '');
   const found = [];
   const root = document.documentElement;
@@ -141,12 +156,12 @@ _SPILLS = """
     if (box.width === 0 && box.height === 0) continue;
     const parent = el.parentElement;
     const own = getComputedStyle(parent);
-    const edge = el.matches('.tabs, .slicer-bar')
+    const edge = el.matches('.tabs, .slicer-bar, .page-index')
       ? vw
       : parent.getBoundingClientRect().right - parseFloat(own.paddingRight) - parseFloat(own.borderRightWidth);
     if (box.right > edge + 1) found.push(`${name(el)} ends at ${Math.round(box.right)}, past its container's ${Math.round(edge)}`);
-    // The sticky bars bleed to the screen's edges on purpose, and widen what holds them by the gutter.
-    const bleeds = el.querySelector(':scope > .tabs, :scope > .slicer-bar');
+    // The sticky bars (and a page's index strip) bleed to the screen's edges on purpose, and widen what holds them by the gutter.
+    const bleeds = el.querySelector(':scope > .tabs, :scope > .slicer-bar, :scope > .page-index');
     if (!bleeds && !scrolls(el) && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1) {
       found.push(`${name(el)} holds text ${el.scrollWidth}px wide in ${el.clientWidth}px`);
     }

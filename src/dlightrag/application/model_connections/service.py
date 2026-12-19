@@ -347,8 +347,8 @@ class ModelConnections:
         return ModelConnectionView.of(checked, key_tags=secret.key_tags)
 
     async def retire(self, connection_id: str, *, actor: str) -> ModelConnectionView:
-        """Retire a Connection no published Model Bindings call. Its secret stays; erasing it once
-        no Run pins the Connection is a later slice of ADR 0127 (Decision 1)."""
+        """Retire a Connection no published Model Bindings call. Its secret stays, so a Run pinned to a
+        revision that names it keeps calling; only :meth:`revoke` erases it (ADR 0127 Decision 1)."""
         self._require_writable()
         stored = await self._require_active(connection_id)
         if self._head_uses(stored.connection_id):
@@ -364,8 +364,8 @@ class ModelConnections:
     async def revoke(self, connection_id: str, *, actor: str) -> ModelConnectionView:
         """Erase the Connection's secret now.
 
-        Only a check reads a Connection in this slice of ADR 0127; once Runs resolve their keys
-        from Connections, one in flight on a revoked Connection fails at its next call.
+        Runs resolve their keys from Connections, so one in flight on a revoked Connection fails at its
+        next call with ``model_connection_revoked`` (ADR 0127).
         """
         self._require_writable()
         stored = await self._require(connection_id)

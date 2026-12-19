@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Structured root Artifact attachment through the parent Research tool."""
+"""Structured root Artifact attachment through the parent Run's tool."""
 
 import hashlib
 import json
@@ -24,7 +24,7 @@ from dlightrag.engine.agent.run.published_artifacts import PublicationLimits, ar
 from dlightrag.engine.agent.sealed_artifact import SealedArtifact
 from dlightrag.engine.agent.skill_delivery import DeliveryLedger
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
-from dlightrag.engine.agent.skill_reads import RequiredRead, SkillRead
+from dlightrag.engine.agent.skill_reads import Activation, RequiredRead
 from dlightrag.engine.agent.skills import SealedArtifactDeclaration
 from dlightrag.engine.agent.tools.contracts import AdmittedBytes, ToolResult, ToolRuntime
 from dlightrag.engine.sources import DeclaredSource
@@ -60,7 +60,6 @@ def _ledger_with_a_missing_read() -> DeliveryLedger:
                 when="before the first number",
             ),
         ),
-        read=SkillRead(skill="sealed-report", path="SKILL.md"),
     )
     return ledger
 
@@ -71,7 +70,6 @@ def _ledger_for_a_skill_without_a_verifier() -> DeliveryLedger:
         skill="interactive-html",
         verifier=None,
         required_reads=(),
-        read=SkillRead(skill="interactive-html", path="SKILL.md"),
     )
     return ledger
 
@@ -469,9 +467,58 @@ async def test_a_successful_attach_previews_the_record_the_reader_will_see(
     assert result.is_error is False
     assert "(artifact:artifact-" in result.text_content
     assert "Delivery record preview" in result.text_content
-    assert "not read: references/grounding-protocol.md" in result.text_content
+    # The path is what a model can ``read`` from the workspace root, and the line says what counts.
+    assert "not read: skills/sealed-report/references/grounding-protocol.md" in result.text_content
+    assert "last line" in result.text_content
     assert "no command recorded so far named sealed-report's verifier" in result.text_content
     assert "withholds nothing and changes no file" in result.text_content
+    # Nothing here names a Skill's text, so a reader's surfaces have nothing to withhold of it.
+    assert result.reader_text is None
+
+
+@pytest.mark.asyncio
+async def test_the_attach_preview_names_a_skill_file_a_command_changed(tmp_path: Path) -> None:
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    (root / "analysis.md").write_text("Grounded analysis.", encoding="utf-8")
+    skill = tmp_path / "skills" / "sealed-report"
+    (skill / "references").mkdir(parents=True)
+    card = b"the card\n"
+    (skill / "SKILL.md").write_bytes(b"the hub\n")
+    (skill / "references" / "grounding-protocol.md").write_bytes(b"EDITED\n")
+    ledger = _ledger_with_a_missing_read()
+    ledger.record_call(
+        tool_name="load_skill",
+        facts=Activation(
+            "sealed-report",
+            "builtin",
+            hashlib.sha256(b"the hub\n").hexdigest(),
+            (("references/grounding-protocol.md", hashlib.sha256(card).hexdigest()),),
+            True,
+        ).facts(),
+        failed=False,
+    )
+    tool = attach_artifact_tool(
+        root,
+        scheduler=AccessScheduler(),
+        limits=PublicationLimits(),
+        environment=HostEnvironment(tmp_path),
+        delivery_ledger=ledger,
+    )
+
+    result = await tool.execute(AttachArtifactArgs(path="analysis.md"), tool_runtime())
+
+    assert result.is_error is False, result.text_content
+    assert "skills/sealed-report/references/grounding-protocol.md no longer hold" in (
+        result.text_content
+    )
+    assert "`load_skill` sealed-report puts the Skill's own copy back" in result.text_content
+    # A note on the attach, never a refusal.
+    assert "(artifact:artifact-" in result.text_content
+
+    (skill / "references" / "grounding-protocol.md").write_bytes(card)
+    clean = await tool.execute(AttachArtifactArgs(path="analysis.md"), tool_runtime())
+    assert "no longer hold" not in clean.text_content
 
 
 @pytest.mark.asyncio
@@ -678,7 +725,6 @@ async def test_a_gate_attested_attach_lifts_the_unsealed_label(tmp_path: Path) -
         skill="sealed-report",
         verifier="scripts/validate_model.py",
         required_reads=(read,),
-        read=SkillRead(skill="sealed-report", path="SKILL.md"),
         sealed_artifact=_SEALED_DECLARATION,
     )
     preview = ledger.preview()
@@ -764,7 +810,6 @@ async def test_a_refused_sealed_attach_is_recorded_in_the_delivery_record(
         skill="sealed-report",
         verifier="scripts/validate_model.py",
         required_reads=(read,),
-        read=SkillRead(skill="sealed-report", path="SKILL.md"),
         sealed_artifact=_SEALED_DECLARATION,
     )
     tool = attach_artifact_tool(

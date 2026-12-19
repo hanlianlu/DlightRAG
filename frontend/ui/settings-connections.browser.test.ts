@@ -73,12 +73,12 @@ it('shows every card at once, reports the inventory, and never projects the cata
   // the page -- only the inventory and, when published, what the declarations would add.
   expect(feature.textContent).not.to.contain('≈');
   // There is no group to open first: the page is the open state.
-  expect(feature.querySelectorAll('[data-switch]')).to.have.length(2);
+  expect(feature.querySelectorAll('[data-switch]').length).to.equal(2);
   expect(feature.querySelector('[aria-expanded]')?.getAttribute('aria-expanded')).to.equal('false');
   expect(feature.textContent).to.contain('MCP');
 });
 
-it('states what a published catalogue adds to every Research request', async () => {
+it('states what a published catalogue adds to every request', async () => {
   const oneTool = {...published, connection_id: 'single', label: 'Single', enabled: false, status: 'disabled',
     tool_count: 1, declaration_tokens: 2_000};
   window.fetch = replies([published, oneTool]);
@@ -299,7 +299,7 @@ it('distinguishes revoked and refreshing from a plain disabled Connection', asyn
   ]);
   const feature = mount();
   await loaded(feature);
-  const metas = [...feature.querySelectorAll('[class*=rowMeta]')].map((node) => node.textContent!.trim());
+  const metas = [...feature.querySelectorAll('[data-row-meta]')].map((node) => node.textContent!.trim());
   expect(metas).to.deep.equal(['OAuth · Revoked', 'None · Refreshing']);
 });
 
@@ -327,7 +327,7 @@ it('asks before deleting, names the Connection, and offers no revoke control', a
 
   // Deleting already destroys the stored credential, so a second destroy action must not exist.
   expect(feature.textContent).to.not.contain('Revoke credentials');
-  expect(feature.querySelector('[data-revoke]')).to.equal(null);
+  expect(feature.querySelector('[data-revoke]') === null).to.equal(true);
 
   const trigger = feature.querySelector<HTMLButtonElement>('[data-delete="fixture"]')!;
   expect(trigger.textContent!.trim()).to.equal('Delete…');
@@ -376,8 +376,8 @@ it('begins authorization against the stored endpoint and sends the browser to th
   });
   // One click is the whole gesture: nothing else on the card asks to be clicked, and a reader
   // the browser brings back sets off again from this same control.
-  expect(linkNamed(feature, 'Continue to provider authorization')).to.equal(null);
-  expect(buttonNamed(feature, 'Authorize with OAuth')).not.to.equal(null);
+  expect(linkNamed(feature, 'Continue to provider authorization') === null).to.equal(true);
+  expect(buttonNamed(feature, 'Authorize with OAuth') !== null).to.equal(true);
   expect(feature.textContent).not.to.contain('Continue to provider');
 });
 
@@ -395,7 +395,7 @@ it('shows a Connection whose authorization is in flight as the OAuth one it is',
 
   await openCard(feature, 'fixture');
   expect(feature.textContent).to.contain('Authorization pending.');
-  expect(buttonNamed(feature, 'Authorize with OAuth')).not.to.equal(null);
+  expect(buttonNamed(feature, 'Authorize with OAuth') !== null).to.equal(true);
   expect(feature.textContent).not.to.contain('No credential');
   expect(chosenCredentialTypes(feature)).to.deep.equal(['OAuth']);
 });
@@ -409,7 +409,7 @@ it('says a refused authorization on the row, with the light that belongs to a fa
 
   const row = feature.querySelector('[data-card="fixture"]')!.parentElement!;
   expect(row.textContent).to.contain('OAuth · Authorization failed');
-  expect(row.querySelector('[class*="dotProblem"]')).not.to.equal(null);
+  expect(row.querySelector('[class*="dotProblem"]') !== null).to.equal(true);
 
   await openCard(feature, 'fixture');
   expect(feature.textContent).to.contain('Authorization failed or expired. Authorize again');
@@ -442,7 +442,7 @@ it('localizes the summary and the gate copy, and restores focus on cancel', asyn
     expect(consent.textContent).to.contain('我已了解');
     consent.querySelector<HTMLButtonElement>('button[value=cancel]')!.click();
     await waitFor(() => !consent.open);
-    expect(document.activeElement).to.equal(toggle);
+    expect(document.activeElement === toggle).to.equal(true);
   } finally {
     await setLanguagePreference('en');
   }
@@ -626,7 +626,7 @@ it('fills the header a Feishu preset needs and opens the Header tab on the new C
   await feature.updateComplete;
   const names = feature.querySelectorAll<HTMLInputElement>('[data-header-name="new"]');
   const values = feature.querySelectorAll<HTMLInputElement>('[data-header-value="new"]');
-  expect(names).to.have.length(1);
+  expect(names.length).to.equal(1);
   expect(names[0]!.value).to.equal('X-Lark-MCP-Allowed-Tools');
   expect(values[0]!.value).to.equal('create-doc,fetch-doc');
 
@@ -701,7 +701,7 @@ it('edits the headers a Connection states, dropping a row that names nothing', a
   await feature.updateComplete;
   const names = card.querySelectorAll<HTMLInputElement>('[data-header-name="fixture"]');
   const values = card.querySelectorAll<HTMLInputElement>('[data-header-value="fixture"]');
-  expect(names).to.have.length(2);
+  expect(names.length).to.equal(2);
   names[1]!.value = 'X-Api-Version';
   names[1]!.dispatchEvent(new Event('input', {bubbles: true}));
   await feature.updateComplete;
@@ -826,7 +826,7 @@ it('names the header a bearer travels in, and offers no link to a transport it h
   // `bearer` is the default instance: it names itself instead of claiming to be unreadable.
   expect(card.textContent).to.contain('Authorization:');
   expect(card.textContent).not.to.contain('cannot read');
-  expect(card.querySelector('[data-transport]')).not.to.equal(null);
+  expect(card.querySelector('[data-transport]') !== null).to.equal(true);
 });
 
 it('says what to try next when a credential is refused, by what the Connection holds', async () => {
@@ -904,7 +904,7 @@ it('exposes an explicit Probe button for enabled or problem cards, shows busy st
   await openCard(feature, 'fixture');
 
   const probe = feature.querySelector<HTMLButtonElement>('[data-probe="fixture"]')!;
-  expect(probe).not.to.equal(null);
+  expect(probe !== null).to.equal(true);
   expect(probe.classList.contains('dl-btn')).to.equal(true);
   expect(probe.textContent!.trim()).to.equal('Probe');
 
@@ -938,11 +938,11 @@ it('hides Probe on plain disabled connections and shows an error toast when a pr
   });
 
   await openCard(feature, 'off');
-  expect(feature.querySelector('[data-probe="off"]')).to.equal(null);
+  expect(feature.querySelector('[data-probe="off"]') === null).to.equal(true);
 
   await openCard(feature, 'bad');
   const probe = feature.querySelector<HTMLButtonElement>('[data-probe="bad"]')!;
-  expect(probe).not.to.equal(null);
+  expect(probe !== null).to.equal(true);
   probe.click();
   await waitFor(() => toasts.length === 1);
   expect(toasts[0]).to.deep.equal({tone: 'error', message: 'Probe for Broken: Not responding.'});
@@ -970,7 +970,7 @@ it('confirms and revokes an active OAuth authorization without showing Revoke wh
   await openCard(feature, 'fixture');
 
   const revokeBtn = feature.querySelector<HTMLButtonElement>('[data-revoke="fixture"]')!;
-  expect(revokeBtn).not.to.equal(null);
+  expect(revokeBtn !== null).to.equal(true);
   expect(revokeBtn.classList.contains('dl-btn')).to.equal(true);
   expect(revokeBtn.classList.contains('dl-btn-danger-text')).to.equal(true);
 
@@ -990,7 +990,7 @@ it('confirms and revokes an active OAuth authorization without showing Revoke wh
   expect(commands[0]!.url).to.equal('/web/api/connections/mcp/fixture/revoke');
   expect(commands[0]!.method).to.equal('POST');
   expect(commands[0]!.body).to.deep.equal({expected_revision: '1'});
-  expect(feature.querySelector('[data-revoke="fixture"]')).to.equal(null);
+  expect(feature.querySelector('[data-revoke="fixture"]') === null).to.equal(true);
   expect(feature.querySelector('[data-card="fixture"]')!.textContent).to.contain('Revoked');
   expect(toasts).to.deep.equal([{message: 'Revoked authorization for External.'}]);
 });

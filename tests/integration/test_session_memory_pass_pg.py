@@ -96,11 +96,14 @@ async def _append(
     session_id: str,
     *entries: tuple[str, str] | tuple[str, str, dict[str, Any]],
     owner: str = OWNER,
+    after: uuid.UUID | None = None,
 ) -> None:
     """Entries written after the Session's last one, in order, and its counter with them.
 
     The Session's `last_sequence` is bumped in the same breath as the entries are written, as the
-    session repository does in one transaction, so it is always the latest entry's sequence.
+    session repository does in one transaction, so it is always the latest entry's sequence. Each
+    entry's parent is the one before it; the first's is the Session's latest entry, or ``after`` when
+    the entries open a branch at an earlier one.
     """
     async with pool.acquire() as conn:
         last = await conn.fetchval(
@@ -109,20 +112,30 @@ async def _append(
             owner,
             uuid.UUID(session_id),
         )
+        parent = after or await conn.fetchval(
+            "SELECT entry_id FROM dlightrag_agent_session_entries "
+            "WHERE owner_id = $1 AND session_id = $2 AND sequence = $3",
+            owner,
+            uuid.UUID(session_id),
+            last,
+        )
         for sequence, entry in enumerate(entries, start=last + 1):
             payload = {"content": entry[1], **(entry[2] if len(entry) == 3 else {})}
+            entry_id = uuid.uuid4()
             await conn.execute(
                 "INSERT INTO dlightrag_agent_session_entries (owner_id, session_id, sequence, "
-                "entry_id, entry_type, schema_version, timestamp, payload_json) "
-                "VALUES ($1, $2, $3, $4, $5, 1, $6, $7::jsonb)",
+                "entry_id, parent_entry_id, entry_type, schema_version, timestamp, payload_json) "
+                "VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8::jsonb)",
                 owner,
                 uuid.UUID(session_id),
                 sequence,
-                uuid.uuid4(),
+                entry_id,
+                parent,
                 entry[0],
                 datetime.now(UTC),
                 json.dumps(payload),
             )
+            parent = entry_id
         await conn.execute(
             "UPDATE dlightrag_agent_sessions SET last_sequence = $3 "
             "WHERE owner_id = $1 AND session_id = $2",
@@ -130,6 +143,19 @@ async def _append(
             uuid.UUID(session_id),
             last + len(entries),
         )
+
+
+async def _entry_id(pool: Any, session_id: str, sequence: int) -> uuid.UUID:
+    async with pool.acquire() as conn:
+        found = await conn.fetchval(
+            "SELECT entry_id FROM dlightrag_agent_session_entries "
+            "WHERE owner_id = $1 AND session_id = $2 AND sequence = $3",
+            OWNER,
+            uuid.UUID(session_id),
+            sequence,
+        )
+    assert isinstance(found, uuid.UUID)
+    return found
 
 
 async def _memory(pool: Any) -> tuple[Memory, MemoryService]:
@@ -1401,10 +1427,9 @@ async def _answered(
             await conn.execute(
                 """
                 INSERT INTO dlightrag_answer_run_routing (
-                    owner_id, run_id, requested_mode, valid_modes, context_policy_revision,
-                    agent_session_id, agent_lane_id
+                    owner_id, run_id, context_policy_revision, agent_session_id, agent_lane_id
                 )
-                VALUES ($1, $2, 'auto', ARRAY['fast', 'research']::text[], 'revision', $3, 'default')
+                VALUES ($1, $2, 'revision', $3, 'default')
                 """,
                 owner,
                 run_id,
@@ -1842,11 +1867,9 @@ FROM generate_series(1, $2) AS n
 """
 _SEED_ROUTING = """
 INSERT INTO dlightrag_answer_run_routing (
-    owner_id, run_id, requested_mode, valid_modes, context_policy_revision, agent_session_id,
-    agent_lane_id
+    owner_id, run_id, context_policy_revision, agent_session_id, agent_lane_id
 )
-SELECT $1, md5('run-' || $3 || n)::uuid, 'auto', ARRAY['fast', 'research']::text[], 'revision',
-       md5($3 || n)::uuid, 'default'
+SELECT $1, md5('run-' || $3 || n)::uuid, 'revision', md5($3 || n)::uuid, 'default'
 FROM generate_series(1, $2) AS n
 """
 
@@ -2014,3 +2037,427 @@ async def test_the_owners_words_a_verdict_quotes_are_checked_stored_recalled_and
     )
     assert quotes["The owner wants a dark theme everywhere."] is None
     assert "The owner dislikes pie charts." not in quotes  # superseded by the refinement
+
+
+async def _run_that_loaded(
+    pool: Any, session_id: str, sequences: tuple[int, ...], *loads: tuple[str, str]
+) -> None:
+    """A Run that wrote the Session's entries at ``sequences`` and loaded Skills, as (name, outcome).
+
+    Each load leaves what the Run's tool events do: a start, a progress that names the Skill, and
+    the settlement that says how it ended.
+    """
+    store = PGRunStore(pool=pool)
+    run_id = str(uuid.uuid7())
+    await store.accept_run(
+        envelope=run_envelope("answer", key=f"loads-{run_id}", owner=OWNER), run_id=run_id
+    )
+    claimed = await store.claim_next(worker_id="worker-1")
+    assert claimed is not None and claimed.run.run_id == run_id
+    for index, (skill, outcome) in enumerate(loads):
+        call = {"tool_name": "load_skill", "call_id": f"{run_id}-{index}"}
+        for event_type, extra in (
+            ("tool_start", {}),
+            ("tool_progress", {"object_label": skill}),
+            ("tool_end", {"outcome": outcome}),
+        ):
+            await store.append_event(
+                owner_id=OWNER,
+                run_id=run_id,
+                worker_id=str(claimed.run.lease_owner),
+                fencing_epoch=int(claimed.run.fencing_epoch),
+                phase=None,
+                event_type=event_type,
+                payload={**call, **extra},
+            )
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE dlightrag_agent_session_entries SET run_id = $3 "
+            "WHERE owner_id = $1 AND session_id = $2 AND sequence = ANY($4::bigint[])",
+            OWNER,
+            uuid.UUID(session_id),
+            uuid.UUID(run_id),
+            list(sequences),
+        )
+
+
+async def test_a_session_reports_the_skills_its_runs_loaded_latest_last(pool: Any) -> None:
+    store = PGRunStore(pool=pool)
+    session_id = await _session(
+        pool,
+        ("user_message", "one"),
+        ("assistant_message", "two"),
+        ("user_message", "three"),
+        ("assistant_message", "four"),
+    )
+    other = await _session(pool, ("user_message", "elsewhere"))
+    await _run_that_loaded(
+        pool, session_id, (1, 2), ("report-writing", "ok"), ("missing-skill", "failed")
+    )
+    await _run_that_loaded(
+        pool, session_id, (3, 4), ("source-research", "ok"), ("report-writing", "ok")
+    )
+    await _run_that_loaded(pool, other, (1,), ("another-skill", "ok"))
+
+    assert await store.session_loaded_skills(owner_id=OWNER, session_id=session_id) == (
+        "source-research",
+        "report-writing",
+    )
+    # A failed load handed over nothing, and another Session's loads are not this one's.
+    assert "missing-skill" not in await store.session_loaded_skills(
+        owner_id=OWNER, session_id=session_id
+    )
+    assert await store.session_loaded_skills(owner_id=OWNER, session_id=other) == ("another-skill",)
+    # Read through an earlier entry, only the Runs that had written by then count.
+    assert await store.session_loaded_skills(owner_id=OWNER, session_id=session_id, through=2) == (
+        "report-writing",
+    )
+    assert await store.session_loaded_skills(owner_id=OWNER, session_id=session_id, through=0) == ()
+    # The owner's name is part of the key: nobody else reads this Session's loads.
+    assert await store.session_loaded_skills(owner_id="someone-else", session_id=session_id) == ()
+
+
+async def _run_that_recorded(
+    pool: Any,
+    session_id: str,
+    sequences: tuple[int, ...],
+    *settlements: tuple[str, dict[str, Any]],
+    run_id: str | None = None,
+) -> str:
+    """A Run that wrote the Session's entries at ``sequences`` and settled these tool calls.
+
+    Each settlement is ``(event_type, payload)`` as the Run's event log holds it; the Run's id is
+    returned (a UUIDv7 made now, so a later call's Run is a later Run).
+    """
+    store = PGRunStore(pool=pool)
+    run_id = run_id or str(uuid.uuid7())
+    await store.accept_run(
+        envelope=run_envelope("answer", key=f"records-{run_id}", owner=OWNER), run_id=run_id
+    )
+    claimed = await store.claim_next(worker_id="worker-1")
+    assert claimed is not None and claimed.run.run_id == run_id
+    for event_type, payload in settlements:
+        await store.append_event(
+            owner_id=OWNER,
+            run_id=run_id,
+            worker_id=str(claimed.run.lease_owner),
+            fencing_epoch=int(claimed.run.fencing_epoch),
+            phase=None,
+            event_type=event_type,
+            payload=payload,
+        )
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE dlightrag_agent_session_entries SET run_id = $3 "
+            "WHERE owner_id = $1 AND session_id = $2 AND sequence = ANY($4::bigint[])",
+            OWNER,
+            uuid.UUID(session_id),
+            uuid.UUID(run_id),
+            list(sequences),
+        )
+    return run_id
+
+
+def _settled(call_id: str, tool: str, **facts: Any) -> tuple[str, dict[str, Any]]:
+    payload: dict[str, Any] = {"call_id": call_id, "tool_name": tool, "outcome": "succeeded"}
+    return "tool_end", {**payload, **({"facts": facts} if facts else {})}
+
+
+async def test_a_run_reads_back_the_activations_and_skill_reads_of_its_sessions_earlier_runs(
+    pool: Any,
+) -> None:
+    store = PGRunStore(pool=pool)
+    session_id = await _session(
+        pool,
+        ("user_message", "one"),
+        ("assistant_message", "two"),
+        ("user_message", "three"),
+        ("assistant_message", "four"),
+        ("user_message", "five"),
+        ("assistant_message", "six"),
+    )
+    elsewhere = await _session(pool, ("user_message", "elsewhere"), ("assistant_message", "reply"))
+    activation = {"skill": "report-writing", "tier": "builtin", "skill_md": "c" * 64}
+    page = {"line_start": 1, "line_end": 4, "total_lines": 4, "sha256": "a" * 64}
+    first = await _run_that_recorded(
+        pool,
+        session_id,
+        (1, 2),
+        # What the record reads: an activation, and a read of a file under skills/.
+        _settled("a1", "load_skill", **activation, required={}, body=True),
+        _settled("a2", "read", path="skills/report-writing/references/card.md", **page),
+        # What it passes over: a read of the user's own file, another tool, and the call's other events.
+        _settled("a3", "read", path="notes/plan.md", **page),
+        _settled("a4", "bash"),
+        ("tool_progress", {"call_id": "a1", "tool_name": "load_skill", "object_label": "x"}),
+    )
+    second = await _run_that_recorded(
+        pool,
+        session_id,
+        (3, 4),
+        # A call id is only unique inside its Run: this one repeats the first Run's.
+        _settled("a1", "read", path="skills/report-writing/references/card.md", **page),
+    )
+    third = await _run_that_recorded(pool, session_id, (5, 6), _settled("a1", "bash"))
+    other = await _run_that_recorded(
+        pool, elsewhere, (1, 2), _settled("a1", "load_skill", **activation, required={}, body=True)
+    )
+
+    async def before(run_id: str, session: str = session_id) -> list[list[tuple[str, str]]]:
+        runs = await store.session_skill_records(owner_id=OWNER, run_id=run_id, session_id=session)
+        return [[(payload["call_id"], payload["tool_name"]) for _, payload in run] for run in runs]
+
+    # The Session's earlier Runs, oldest first, each in its own order, as the third Run reads them.
+    assert await before(third) == [
+        [("a1", "load_skill"), ("a2", "read")],
+        [("a1", "read")],
+    ]
+    assert await before(second) == [[("a1", "load_skill"), ("a2", "read")]]
+    assert await before(first) == []
+    # Another Session's Runs are not this one's, and the owner's name is part of the key.
+    assert await before(other, elsewhere) == []
+    assert await before(third, elsewhere) == []
+    assert (
+        await store.session_skill_records(
+            owner_id="someone-else", run_id=third, session_id=session_id
+        )
+        == ()
+    )
+    # (A Run that settled no activation and no Skill read has nothing to read back, so it has no list.)
+    fresh = str(uuid.uuid7())
+    assert await before(fresh) == []
+
+
+async def _routed(pool: Any, run_id: str, session_id: str, lane: str, head: uuid.UUID) -> None:
+    """Place a Run on a Lane of the Session, whose head is where a Run on it begins."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE dlightrag_answer_run_routing SET agent_session_id = $3, agent_lane_id = $4 "
+            "WHERE owner_id = $1 AND run_id = $2",
+            OWNER,
+            uuid.UUID(run_id),
+            uuid.UUID(session_id),
+            lane,
+        )
+        await conn.execute(
+            "INSERT INTO dlightrag_agent_session_registers (owner_id, session_id, "
+            "register_kind, register_key, sequence, payload_json) "
+            "VALUES ($1, $2, 'lane_head', $3, 1, $4::jsonb) ON CONFLICT (owner_id, session_id, "
+            "register_kind, register_key) DO UPDATE SET payload_json = EXCLUDED.payload_json",
+            OWNER,
+            uuid.UUID(session_id),
+            lane,
+            json.dumps({"lane_id": lane, "entry_id": str(head)}),
+        )
+
+
+async def test_a_run_reads_back_only_the_records_of_the_branch_it_continues(pool: Any) -> None:
+    """A fork shares its Session with the branch it left, and sees none of what that branch went on to do."""
+    store = PGRunStore(pool=pool)
+    session_id = await _session(pool, ("user_message", "plain"), ("assistant_message", "answer"))
+    fork_point = await _entry_id(pool, session_id, 2)
+    activation = {"skill": "report-writing", "tier": "builtin", "skill_md": "c" * 64}
+    page = {"line_start": 1, "line_end": 4, "total_lines": 4, "sha256": "a" * 64}
+    plain = await _run_that_recorded(pool, session_id, (1, 2))
+    # The main branch goes on to load a Skill and read its card.
+    await _append(pool, session_id, ("user_message", "use it"), ("assistant_message", "done"))
+    await _run_that_recorded(
+        pool,
+        session_id,
+        (3, 4),
+        _settled("m1", "load_skill", **activation, required={}, body=True),
+        _settled("m2", "read", path="skills/report-writing/references/card.md", **page),
+    )
+    # A fork opens a second branch at the plain Run's head and loads another Skill there.
+    await _append(
+        pool,
+        session_id,
+        ("user_message", "fork"),
+        ("assistant_message", "branch"),
+        after=fork_point,
+    )
+    forked = await _run_that_recorded(
+        pool,
+        session_id,
+        (5, 6),
+        _settled(
+            "f1", "load_skill", **{**activation, "skill": "ledger-review"}, required={}, body=True
+        ),
+    )
+    # Each branch then goes on: the main branch after its own head, the fork after its own.
+    await _append(
+        pool,
+        session_id,
+        ("user_message", "main again"),
+        ("assistant_message", "ok"),
+        after=await _entry_id(pool, session_id, 4),
+    )
+    main_next = await _run_that_recorded(pool, session_id, (7, 8))
+    await _append(
+        pool,
+        session_id,
+        ("user_message", "fork again"),
+        ("assistant_message", "ok"),
+        after=await _entry_id(pool, session_id, 6),
+    )
+    fork_next = await _run_that_recorded(pool, session_id, (9, 10))
+
+    async def before(run_id: str) -> list[list[str]]:
+        runs = await store.session_skill_records(
+            owner_id=OWNER, run_id=run_id, session_id=session_id
+        )
+        return [[payload["call_id"] for _, payload in run] for run in runs]
+
+    assert await before(plain) == []
+    assert await before(forked) == [], "the fork never saw the Skill its sibling branch loaded"
+    assert await before(main_next) == [["m1", "m2"]]
+    assert await before(fork_next) == [["f1"]], "and the branch after the fork sees only its own"
+
+    # A Run that has written nothing yet is placed by its Lane's head, which is where it will begin.
+    fresh_fork = await _run_that_recorded(pool, session_id, ())
+    await _routed(pool, fresh_fork, session_id, "fork-lane", await _entry_id(pool, session_id, 6))
+    fresh_main = await _run_that_recorded(pool, session_id, ())
+    await _routed(pool, fresh_main, session_id, "main", await _entry_id(pool, session_id, 4))
+    assert await before(fresh_fork) == [["f1"]]
+    assert await before(fresh_main) == [["m1", "m2"]]
+
+
+def _load_events(call_id: str, skill: str) -> tuple[tuple[str, dict[str, Any]], ...]:
+    """The three events of a ``load_skill`` call that handed the Skill over."""
+    call = {"tool_name": "load_skill", "call_id": call_id}
+    return (
+        ("tool_start", call),
+        ("tool_progress", {**call, "object_label": skill}),
+        ("tool_end", {**call, "outcome": "succeeded"}),
+    )
+
+
+async def test_a_run_recalls_only_for_the_skills_its_own_branch_loaded(pool: Any) -> None:
+    """A fork shares its Session with the branch it left; what that branch went on to load is not
+    what the fork's conversation did, so it is not a scope in effect there."""
+    store = PGRunStore(pool=pool)
+    session_id = await _session(pool, ("user_message", "plain"), ("assistant_message", "answer"))
+    fork_point = await _entry_id(pool, session_id, 2)
+    plain = await _run_that_recorded(pool, session_id, (1, 2), *_load_events("p1", "intake"))
+    # The main branch goes on to load a Skill.
+    await _append(pool, session_id, ("user_message", "use it"), ("assistant_message", "done"))
+    await _run_that_recorded(pool, session_id, (3, 4), *_load_events("m1", "report-writing"))
+    # A fork opens a second branch at the plain Run's head and loads another Skill there.
+    await _append(
+        pool,
+        session_id,
+        ("user_message", "fork"),
+        ("assistant_message", "branch"),
+        after=fork_point,
+    )
+    forked = await _run_that_recorded(
+        pool, session_id, (5, 6), *_load_events("f1", "ledger-review")
+    )
+    # Each branch then goes on: the main branch after its own head, the fork after its own.
+    await _append(
+        pool,
+        session_id,
+        ("user_message", "main again"),
+        ("assistant_message", "ok"),
+        after=await _entry_id(pool, session_id, 4),
+    )
+    main_next = await _run_that_recorded(pool, session_id, (7, 8))
+    await _append(
+        pool,
+        session_id,
+        ("user_message", "fork again"),
+        ("assistant_message", "ok"),
+        after=await _entry_id(pool, session_id, 6),
+    )
+    fork_next = await _run_that_recorded(pool, session_id, (9, 10))
+
+    async def scopes(run_id: str) -> tuple[str, ...]:
+        return await store.branch_loaded_skills(
+            owner_id=OWNER, session_id=session_id, run_id=run_id
+        )
+
+    assert await scopes(plain) == ()
+    assert await scopes(forked) == ("intake",), "the fork never saw what its sibling branch loaded"
+    assert await scopes(main_next) == ("intake", "report-writing")
+    assert await scopes(fork_next) == ("intake", "ledger-review")
+    # The pass reads the Session's entries whichever branch wrote them, and so does what scopes it.
+    assert await store.session_loaded_skills(owner_id=OWNER, session_id=session_id) == (
+        "intake",
+        "report-writing",
+        "ledger-review",
+    )
+
+    # A Run that has written nothing yet is placed by its Lane's head, which is where it will begin.
+    fresh_fork = await _run_that_recorded(pool, session_id, ())
+    await _routed(pool, fresh_fork, session_id, "fork-lane", await _entry_id(pool, session_id, 6))
+    fresh_main = await _run_that_recorded(pool, session_id, ())
+    await _routed(pool, fresh_main, session_id, "main", await _entry_id(pool, session_id, 4))
+    assert await scopes(fresh_fork) == ("intake", "ledger-review")
+    assert await scopes(fresh_main) == ("intake", "report-writing")
+    # Another owner's name opens nothing.
+    assert (
+        await store.branch_loaded_skills(
+            owner_id="someone-else", session_id=session_id, run_id=main_next
+        )
+        == ()
+    )
+
+
+async def test_a_session_that_loaded_nothing_has_no_skills(pool: Any) -> None:
+    store = PGRunStore(pool=pool)
+    session_id = await _session(pool, ("user_message", "one"), ("assistant_message", "two"))
+    await _run_that_loaded(pool, session_id, (1, 2))
+
+    assert await store.session_loaded_skills(owner_id=OWNER, session_id=session_id) == ()
+
+
+async def test_a_pass_gives_an_experience_the_skill_its_session_loaded_and_recall_waits_for_it(
+    pool: Any,
+) -> None:
+    memory, service = await _memory(pool)
+    session_id = await _session(
+        pool,
+        ("user_message", "Write the report."),
+        ("assistant_message", "Here is the report."),
+    )
+    await _run_that_loaded(pool, session_id, (1, 2), ("report-writing", "ok"))
+    model = _Model(
+        ConsolidationVerdict(
+            writes=[
+                VerdictWrite(
+                    action="add",
+                    kind="experience",
+                    body="A report is checked against its header.",
+                    scope="report-writing",
+                ),
+                VerdictWrite(
+                    action="add", kind="experience", body="Any answer needs a source.", scope="*"
+                ),
+            ]
+        )
+    )
+
+    assert (
+        await _pass(pool, memory, service, model).run(
+            owner_id=OWNER, session_id=session_id, run_id=RUN
+        )
+        == "applied"
+    )
+
+    assert "- report-writing" in model.asked[0][1]["content"]
+    stored = {
+        record.body: record.scope
+        for record in await memory.session_records(
+            owner_id=OWNER, session_id=session_id, origin_kind="session_pass"
+        )
+    }
+    assert stored == {
+        "A report is checked against its header.": "report-writing",
+        "Any answer needs a source.": None,
+    }
+    # Recalled where the Skill is loaded and nowhere else.
+    assert {r.body for r in (await memory.recall(owner_id=OWNER, query="x")).standing} == {
+        "Any answer needs a source."
+    }
+    loaded = await memory.recall(owner_id=OWNER, query="x", scopes=("report-writing",))
+    assert len(loaded.standing) == 2

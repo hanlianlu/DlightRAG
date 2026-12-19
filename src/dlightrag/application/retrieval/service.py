@@ -10,7 +10,7 @@ import time
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from dlightrag.application.errors import (
@@ -388,7 +388,7 @@ class RetrievalService:
         idempotency_key: str | None = None,
     ) -> RunCreation:
         """Accept one durable Retrieval and return without waiting for execution."""
-        unpinned, fingerprint, accepted_input = self._normalized_run_input(request)
+        pin, fingerprint, accepted_input = self._normalized_run_input(request)
         store, coordinator = self._runtime()
         admission = RunAdmission(
             run_kind="retrieval",
@@ -404,7 +404,7 @@ class RetrievalService:
         if creation is None:
             # As Answer does, an unavailable runtime refuses before the input is bounded.
             admission.require_runtime()
-            run_input = self._pin(unpinned, require_head(self._bindings))
+            run_input = pin(require_head(self._bindings))
             creation = await admission.admit(
                 store.accept_run,
                 submitted_by=owner_id,
@@ -418,7 +418,10 @@ class RetrievalService:
 
     def _normalized_run_input(
         self, request: RetrieveRequest
-    ) -> tuple[RetrievalRunInput, str, dict[str, Any]]:
+    ) -> tuple[Callable[[Bindings], RetrievalRunInput], str, dict[str, Any]]:
+        """What a request asks for, bounded, with the fingerprint that names it and a function
+        that pins it: the input exists only with the models and the revision it will run on, all
+        taken from the one snapshot of the head the door reads."""
         if self._closed:
             raise CorpusUnavailableError("Retrieval service is closed")
         if not request.workspaces:
@@ -460,21 +463,33 @@ class RetrievalService:
             "query_images": [dict(image) for image in images],
         }
         fingerprint = run_request_fingerprint(normalized_request)
-        run_input = RetrievalRunInput(
-            query=request.query,
-            workspaces=workspaces,
-            retrieval=RetrievalOptions(
-                top_k=top_k,
-                chunk_top_k=chunk_top_k,
-                federated_rerank=bool(request.federated_rerank),
-            ),
-            bm25_query=normalized_request["bm25_query"],
-            filters=filters,
-            query_images=images,
-            pinned_models=(),
-            context_policy_revision=CONTEXT_POLICY_REVISION,
-            idempotency_fingerprint=fingerprint,
-        )
+        roles: tuple[ModelRole, ...] = ("extract", "vlm") if images else ("extract",)
+
+        def pin(bindings: Bindings) -> RetrievalRunInput:
+            return RetrievalRunInput(
+                query=request.query,
+                workspaces=workspaces,
+                retrieval=RetrievalOptions(
+                    top_k=top_k,
+                    chunk_top_k=chunk_top_k,
+                    federated_rerank=bool(request.federated_rerank),
+                ),
+                bm25_query=normalized_request["bm25_query"],
+                filters=filters,
+                query_images=images,
+                pinned_models=tuple(
+                    PinnedRetrievalModel(
+                        role=role,
+                        fingerprint=model_invocation_fingerprint(bindings.options(role)),
+                        profile=self._model_profile_for_role(bindings, role),
+                    )
+                    for role in roles
+                ),
+                context_policy_revision=CONTEXT_POLICY_REVISION,
+                model_bindings_revision=bindings.revision,
+                idempotency_fingerprint=fingerprint,
+            )
+
         accepted_input = {
             **{key: value for key, value in normalized_request.items() if key != "query_images"},
             "query_image_count": len(images),
@@ -482,26 +497,7 @@ class RetrievalService:
             "result_projection": "retrieval_v1",
             "retention_seconds": self._run_retention_seconds,
         }
-        return run_input, fingerprint, accepted_input
-
-    def _pin(self, run_input: RetrievalRunInput, bindings: Bindings) -> RetrievalRunInput:
-        """The input with the models and the revision it will run on, all taken from the one
-        snapshot of the head the door read."""
-        roles: tuple[ModelRole, ...] = (
-            ("extract", "vlm") if run_input.query_images else ("extract",)
-        )
-        return replace(
-            run_input,
-            pinned_models=tuple(
-                PinnedRetrievalModel(
-                    role=role,
-                    fingerprint=model_invocation_fingerprint(bindings.options(role)),
-                    profile=self._model_profile_for_role(bindings, role),
-                )
-                for role in roles
-            ),
-            model_bindings_revision=bindings.revision,
-        )
+        return pin, fingerprint, accepted_input
 
     async def wait(
         self,
@@ -619,7 +615,6 @@ class RetrievalService:
         filters: MetadataFilter | None = None,
         query_images: Sequence[Mapping[str, Any]] = (),
         image_descriptions: Sequence[str] = (),
-        preserve_query: bool | None = None,
         model_profile: ModelProfile | None = None,
         planner: RetrievalPlanner | None = None,
     ) -> RetrievalResult:
@@ -649,7 +644,6 @@ class RetrievalService:
                     conversation_history=conversation_history,
                     schema=schema,
                     current_image_descriptions=list(image_descriptions) or None,
-                    preserve_query=preserve_query,
                 )
                 planning_observation.update(
                     output={

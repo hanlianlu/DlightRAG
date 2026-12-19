@@ -2,7 +2,8 @@
 
 This page is for operators deploying or tuning DlightRAG's database layer. It
 owns PostgreSQL version requirements, extensions, pool sizing, HNSW tuning,
-schema ownership and migrations, and the service roles. Runtime ownership lives
+schema ownership and migrations, the tables DlightRAG creates, the NOTIFY
+channels, and the service roles. Runtime ownership lives
 in [architecture.md](architecture.md); config fields live in
 [configuration.md](configuration.md); rebuild procedures live in
 [operations.md](operations.md).
@@ -23,8 +24,15 @@ columns and over any key of the `custom_metadata` JSONB column.
 Startup requires PostgreSQL 19 or newer and checks the LightRAG API surface that
 DlightRAG uses; the dependency floor is `lightrag-hku>=1.5.8`. DlightRAG carries
 no patches against LightRAG's PostgreSQL layer. Workspaces should not mix
-embedding models or dimensions after indexing; changing the embedding's model or `dim`
-requires rebuilding vectors, and a publication that does so is refused until it has.
+embedding models or dimensions after indexing. Publishing Model Bindings that move the
+embedding to another model or `dim` than the stored vectors hold is refused, because a
+query vector from another model retrieves the wrong chunks without an error: the guard
+compares each workspace's embedding baseline, as LightRAG records it in its configuration
+storage (`dlightrag_workspace_meta.embedding_model` is display metadata and is not
+consulted), and the dimension of Profile Memory's vector column, which is created once.
+Profile Memory may change model at its dimension. Changing either is a vector rebuild
+([Offline Vector Storage Rebuild](operations.md#offline-vector-storage-rebuild)), not a
+publication.
 
 The checked-in Docker Compose stack builds `dlightrag-postgres:pg19` from the
 local `postgres/` image definition: the official `postgres:19` image plus pinned
@@ -279,15 +287,19 @@ partial index over visible documents. A trigger keeps
 visible rows only through every insert, update, marker change, and delete.
 
 Each scope (`runs`, `web_conversations`, `connections`, `doc_metadata`,
-`promotion_jobs`, `workspace_registry`, `model_catalogue`, `model_connections`, `notices`) declares one `baseline`
-version: the whole current schema as idempotent DDL. A writer ensures it on startup
+`promotion_jobs`, `workspace_registry`, `model_catalogue`, `model_bindings`,
+`model_connections`, `notices`) declares one `baseline`
+version: the whole current schema as idempotent DDL. The tables of each are in
+[Durable Run State](#durable-run-state) and
+[Schema Scopes And Their Tables](#schema-scopes-and-their-tables).
+A writer ensures each baseline on startup
 and records it in the ledger; readers validate the same version without issuing
 DDL. There is no upgrade path. A ledger version the running revision does not
 declare, which is every database an earlier revision created, is incompatible
 before any DDL runs: both roles refuse to start, and the remedy is a full
 development reset. A ledger version alone does not prove a schema, since it
 survives an object dropped afterwards, so each scope also declares the objects its
-revision needs (columns, keys, foreign keys, checks, indexes, and guard triggers).
+revision needs (columns, keys, foreign keys, checks, indexes, guard triggers, and the partitioning of a partitioned table).
 Readers read each one back from the catalog, and writers do the same after
 applying the baseline, refusing a database that lacks one. Run
 `uv run scripts/reset_development.py --mode docker` (or `--mode native`) to
@@ -295,13 +307,573 @@ perform that reset; it also recreates the required PostgreSQL extensions and
 verifies the empty database. See
 [operations.md](operations.md#full-development-reset).
 
+### Altering a live database by hand for an edited baseline
+
+A baseline is edited in place, so a database an earlier revision created carries the same ledger version: the baseline's
+DDL is not run again. The start-up check refuses such a database in two ways, and the writer and the readers both name what
+they found: an object the revision requires is missing (a column, a key, a check, an index, a table), or a table that
+declares its columns holds one the revision does not declare, which is `NOT NULL` with no default, so that no insert of the
+revision could fill it (a column an edited baseline dropped). A deployment that keeps its data alters the database by hand,
+once, before it starts the new revision, with every process of the earlier revision stopped first, since a column dropped under a
+running earlier revision makes its next insert fail; a development deployment may reset instead
+([Full development reset](operations.md#full-development-reset)). Each section below is for a database that lacks what its
+statements add, and the sections run in the order given: a statement that says it follows others needs them first.
+
+
+#### Profile Memory's `scope` column
+
+Profile Memory's two tables are the memory package's own: it creates them and never upgrades them in place, and both
+roles refuse a database that lacks a column the revision needs.
+[ADR 0133](adr/0133-an-experience-carries-the-skill-it-was-learned-in-and-stands-only-where-that-skill-is-loaded.md)
+adds `scope` to `dlightrag_memory_records`. A deployment that keeps its memories runs this once, before it starts
+the new revision; every existing record then has no scope and is recalled as before:
+
+```sql
+ALTER TABLE dlightrag_memory_records ADD COLUMN IF NOT EXISTS scope TEXT;
+```
+
+#### What a Schedule's Fires keep of their Runs
+
+[ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md) Decisions 14 and 15 and
+[ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)
+Decision 16 have a Fire keep the line its Run told its owner (`dlightrag_schedule_fires.flag_message`). A database an
+earlier revision created is refused at start until the columns exist; a deployment that keeps its data runs this once, before
+it starts the new revision (the Fires that exist read no line):
+
+```sql
+BEGIN;
+ALTER TABLE dlightrag_schedule_fires ADD COLUMN IF NOT EXISTS flag_message TEXT;
+ALTER TABLE dlightrag_schedule_fires
+    ADD CONSTRAINT dlightrag_schedule_fires_flag_check
+    CHECK (flag_message IS NULL OR char_length(flag_message) BETWEEN 1 AND 200);
+ALTER TABLE dlightrag_schedules ADD COLUMN IF NOT EXISTS change_reason TEXT;
+ALTER TABLE dlightrag_schedules
+    ADD CONSTRAINT dlightrag_schedules_change_reason_check
+    CHECK (change_reason IS NULL OR char_length(change_reason) BETWEEN 1 AND 200);
+ALTER TABLE dlightrag_schedule_fires
+    ADD COLUMN IF NOT EXISTS plan_kind   TEXT,
+    ADD COLUMN IF NOT EXISTS plan_at     TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS plan_reason TEXT;
+ALTER TABLE dlightrag_schedule_fires
+    ADD CONSTRAINT dlightrag_schedule_fires_plan_check
+    CHECK ((plan_kind IS NULL) = (plan_reason IS NULL)
+           AND (plan_kind IS NULL OR plan_kind IN ('next', 'recurrence', 'paused', 'ended'))
+           AND (plan_reason IS NULL OR char_length(plan_reason) BETWEEN 1 AND 200));
+COMMIT;
+```
+
+The second half is ADR 0103 Decision 15: the line a Fire's own Run gave for moving its Schedule's next look, pausing it or ending
+it, kept on the Schedule (`change_reason`) and on the Fire (`plan_*`).
+
+ADR 0103 Decisions 17 and 18 give a Schedule a check command and the record of its checks (`check_*` on `dlightrag_schedules`),
+and a Fire what started it (the clock, the owner's hand, an external call or a check) and the text a check printed or an external
+call carried (`origin` and `input_text`, in place of the boolean `manual`), a state of its own for
+a check that failed (`check_failed`), and a kind of plan for a change of the command (`check`). A deployment that keeps its data runs
+this once, after the statements above and before it starts the revision (a Fire the owner asked for becomes origin `manual`, every
+other `clock`; no Schedule carries a command yet; a Fire an earlier revision made from the REST route stays `manual`):
+
+```sql
+BEGIN;
+ALTER TABLE dlightrag_schedules
+    ADD COLUMN IF NOT EXISTS check_command     TEXT,
+    ADD COLUMN IF NOT EXISTS check_failures    INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS check_at          TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS check_result      TEXT,
+    ADD COLUMN IF NOT EXISTS check_note        TEXT,
+    ADD COLUMN IF NOT EXISTS check_day         DATE,
+    ADD COLUMN IF NOT EXISTS check_count       INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS check_held        TEXT,
+    ADD COLUMN IF NOT EXISTS check_held_at     TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS check_lease_until TIMESTAMPTZ;
+ALTER TABLE dlightrag_schedules
+    ADD CONSTRAINT dlightrag_schedules_check_command_check
+    CHECK (check_command IS NULL
+           OR (char_length(check_command) BETWEEN 1 AND 2000
+               AND target = 'same_conversation' AND mode = 'research'
+               AND cron IS NOT NULL AND goal_max_rounds IS NULL));
+ALTER TABLE dlightrag_schedules
+    ADD CONSTRAINT dlightrag_schedules_check_log_check
+    CHECK (check_failures >= 0 AND check_count >= 0
+           AND (check_result IS NULL
+                OR check_result IN ('quiet', 'started', 'held', 'failed', 'skipped'))
+           AND (check_note IS NULL OR char_length(check_note) <= 2000)
+           AND (check_held IS NULL OR char_length(check_held) <= 16000));
+ALTER TABLE dlightrag_schedule_fires
+    ADD COLUMN IF NOT EXISTS origin     TEXT NOT NULL DEFAULT 'clock',
+    ADD COLUMN IF NOT EXISTS input_text TEXT;
+UPDATE dlightrag_schedule_fires SET origin = 'manual' WHERE manual;
+ALTER TABLE dlightrag_schedule_fires DROP COLUMN manual;
+ALTER TABLE dlightrag_schedule_fires
+    ADD CONSTRAINT dlightrag_schedule_fires_origin_check
+    CHECK (origin IN ('clock', 'manual', 'external', 'check')),
+    ADD CONSTRAINT dlightrag_schedule_fires_input_check
+    CHECK (input_text IS NULL OR char_length(input_text) BETWEEN 1 AND 16000);
+ALTER TABLE dlightrag_schedule_fires DROP CONSTRAINT dlightrag_schedule_fires_state_check;
+ALTER TABLE dlightrag_schedule_fires
+    ADD CONSTRAINT dlightrag_schedule_fires_state_check
+    CHECK (state IN ('pending', 'started', 'succeeded', 'failed', 'cancelled', 'refused',
+                     'skipped_busy', 'skipped_limit', 'missed', 'check_failed'));
+ALTER TABLE dlightrag_schedule_fires DROP CONSTRAINT dlightrag_schedule_fires_plan_check;
+ALTER TABLE dlightrag_schedule_fires
+    ADD CONSTRAINT dlightrag_schedule_fires_plan_check
+    CHECK ((plan_kind IS NULL) = (plan_reason IS NULL)
+           AND (plan_kind IS NULL
+                OR plan_kind IN ('next', 'recurrence', 'paused', 'ended', 'check'))
+           AND (plan_reason IS NULL OR char_length(plan_reason) BETWEEN 1 AND 200));
+COMMIT;
+```
+
+The same Decisions give the Schedule the sandbox time its checks use (`check_seconds`, with the day it counts
+in `check_day`), the day its owner was told the daily limit was reached (`check_capped_day`), whether the check streak is what
+paused it (`check_paused`, so the owner is told in the right words), the Schedule's own record of when it was last triggered
+from outside (`external_triggers`, an array kept to the last hour, which the limit on outside calls counts, since Fires are
+trimmed), a bound on the reason a platform pause keeps, and a kind of plan for a recurrence and a check command set in one call
+(`watch`). A deployment that keeps its data runs this once, after the statements above and before it starts the revision (a
+pause reason longer than the bound is cut to it; nothing else is rewritten):
+
+```sql
+BEGIN;
+ALTER TABLE dlightrag_schedules
+    ADD COLUMN IF NOT EXISTS check_seconds     INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS check_capped_day  DATE,
+    ADD COLUMN IF NOT EXISTS check_paused      BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS external_triggers TIMESTAMPTZ[] NOT NULL DEFAULT '{}';
+ALTER TABLE dlightrag_schedules DROP CONSTRAINT dlightrag_schedules_check_log_check;
+ALTER TABLE dlightrag_schedules
+    ADD CONSTRAINT dlightrag_schedules_check_log_check
+    CHECK (check_failures >= 0 AND check_count >= 0 AND check_seconds >= 0
+           AND (check_result IS NULL
+                OR check_result IN ('quiet', 'started', 'held', 'failed', 'skipped'))
+           AND (check_note IS NULL OR char_length(check_note) <= 2000)
+           AND (check_held IS NULL OR char_length(check_held) <= 16000));
+UPDATE dlightrag_schedules SET pause_reason = left(pause_reason, 500)
+    WHERE char_length(pause_reason) > 500;
+ALTER TABLE dlightrag_schedules
+    ADD CONSTRAINT dlightrag_schedules_pause_reason_check
+    CHECK (pause_reason IS NULL OR char_length(pause_reason) <= 500),
+    ADD CONSTRAINT dlightrag_schedules_triggers_check
+    CHECK (cardinality(external_triggers) <= 100);
+ALTER TABLE dlightrag_schedule_fires DROP CONSTRAINT dlightrag_schedule_fires_plan_check;
+ALTER TABLE dlightrag_schedule_fires
+    ADD CONSTRAINT dlightrag_schedule_fires_plan_check
+    CHECK ((plan_kind IS NULL) = (plan_reason IS NULL)
+           AND (plan_kind IS NULL
+                OR plan_kind IN ('next', 'recurrence', 'paused', 'ended', 'check', 'watch'))
+           AND (plan_reason IS NULL OR char_length(plan_reason) BETWEEN 1 AND 200));
+COMMIT;
+```
+
+#### Messages between an owner's conversations
+
+[ADR 0019](adr/0019-turn-accurate-forking-and-the-carry-point.md) keeps each message one conversation's Agent sends another of the
+same owner in `web_conversation_messages`, two rows to a message (one in each record), ordered by the counter turns and commands
+share. A database an earlier revision created is refused at start until the table exists; a deployment that keeps its data
+runs this once, before it starts the new revision (the statements are the baseline's own DDL, in
+`adapters/postgres/web/conversation_messages.py`):
+
+```sql
+BEGIN;
+CREATE TABLE IF NOT EXISTS web_conversation_messages (
+    principal_id TEXT NOT NULL,
+    conversation_id UUID NOT NULL,
+    message_id UUID NOT NULL,
+    sequence BIGINT NOT NULL,
+    direction TEXT NOT NULL,
+    other_conversation_id UUID,
+    other_title TEXT,
+    sender_run_id UUID,
+    body TEXT NOT NULL,
+    wake BOOLEAN NOT NULL,
+    chain_step INTEGER NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (principal_id, conversation_id, message_id),
+    UNIQUE (principal_id, conversation_id, sequence),
+    FOREIGN KEY (principal_id, conversation_id)
+      REFERENCES web_conversations (principal_id, conversation_id)
+      ON DELETE CASCADE,
+    CONSTRAINT web_conversation_messages_direction_check
+      CHECK (direction IN ('received', 'sent')),
+    CONSTRAINT web_conversation_messages_body_check
+      CHECK (char_length(body) BETWEEN 1 AND 20000),
+    CONSTRAINT web_conversation_messages_step_check CHECK (chain_step >= 0)
+);
+CREATE INDEX IF NOT EXISTS idx_web_conversation_messages_wake
+    ON web_conversation_messages (principal_id, created_at DESC)
+    WHERE wake AND direction = 'received';
+COMMIT;
+```
+
+No other conversation is changed: no existing conversation has a message, and a turn reads none until one arrives (the column that keeps how far a turn read is added just below).
+
+#### What a Run's accepted input keeps of the Runtime Policies
+
+[ADR 0042](adr/0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md) has every acceptance keep the three
+Runtime Policy values it was accepted under (`policies`: `effort_ceiling`, `active_run_limit`, `sandbox_egress`) in the
+Run's accepted input, which outlives its execution, and has a Run nobody submits (a queued message, a goal's next round, a
+turn a message woke) take the values of the newest Run of its conversation. `policies.standing` is what the access rules
+looked at of the person the Run was accepted for (the claims the rules name and when the person confirmed them, as
+`{"auth_mode": "jwt", "claims": {...}, "confirmed_at": "<ISO 8601 time>"}`; `{}` where the deployment has no access
+rules), so that such a Run asks the rules again with no one present; it is trusted on them for
+`standing.max_age_days` after `confirmed_at`, and a standing that says no time is read as too old. This changes
+the contents of a JSON column and no structure, so no statement is needed. Runs an earlier revision accepted have no
+`policies` (or have it without `standing`), and a conversation whose newest Run is one starts nothing on its own until a
+person's turn is accepted in it: the reader's queued words stay queued, a goal's round stays pending and a message is
+delivered without waking. A deployment that would rather not wait for the first turn can give such a conversation's newest
+Run the values it wants by hand (its owner's own rules read for them, which only an administrator can know), for example:
+
+```sql
+UPDATE dlightrag_runs SET accepted_input_json = jsonb_set(
+    accepted_input_json, '{policies}',
+    '{"effort_ceiling": "max", "active_run_limit": null, "sandbox_egress": "open",
+      "standing": {"auth_mode": "jwt", "claims": {"groups": ["finance"]},
+                   "confirmed_at": "2026-12-19T09:00:00+00:00"}}'::jsonb)
+WHERE owner_id = '<owner id>' AND run_id = '<the conversation''s newest Run>';
+```
+
+A deployment whose three policies have no rules (only their defaults) and which has no access rules can give every such
+conversation the defaults at once, writing the values its defaults state (the ones below are the built-in defaults). The
+statement touches only the newest Run of a conversation that has no complete record, and keeps what an old record has:
+
+```sql
+UPDATE dlightrag_runs AS run SET accepted_input_json = jsonb_set(
+    run.accepted_input_json, '{policies}',
+    COALESCE(run.accepted_input_json -> 'policies',
+             '{"effort_ceiling": "max", "active_run_limit": null, "sandbox_egress": "open"}'::jsonb)
+    || '{"standing": {}}'::jsonb)
+FROM web_conversation_turns AS turn
+WHERE turn.principal_id = run.owner_id AND turn.answer_run_id = run.run_id
+  AND turn.turn_number = (
+      SELECT max(newest.turn_number) FROM web_conversation_turns AS newest
+      WHERE newest.principal_id = turn.principal_id AND newest.conversation_id = turn.conversation_id
+  )
+  AND run.accepted_input_json IS NOT NULL
+  AND jsonb_typeof(run.accepted_input_json #> '{policies,standing}') IS DISTINCT FROM 'object';
+```
+
+Where a policy has rules, or the deployment has access rules, the same statement would give the group the default or an
+empty standing, which no rule would then read: leave those conversations to their next person's turn, or write each one's
+values by hand.
+
+#### Which messages a turn read
+
+[ADR 0019](adr/0019-turn-accurate-forking-and-the-carry-point.md) has a Run take in the messages that came to its conversation
+after the last Run of it that read some and finished, and keeps how far each Run read on its own turn
+(`web_conversation_turns.messages_read_through`, the largest `sequence` of the block it was given, null where a turn read none),
+so a Run that failed or was cancelled does not use messages up and no message is read by two Runs. A deployment that keeps its data
+runs this once, before it starts the revision. The second statement gives every turn the window of received messages between
+the turn before it and itself, so a conversation's next Run reads what arrived after its newest turn and no message a
+turn has already been shown is shown again:
+
+```sql
+BEGIN;
+ALTER TABLE web_conversation_turns ADD COLUMN IF NOT EXISTS messages_read_through BIGINT;
+UPDATE web_conversation_turns AS turn SET messages_read_through = window_of.through
+FROM (
+    SELECT t.principal_id, t.conversation_id, t.turn_number, max(m.sequence) AS through
+    FROM web_conversation_turns AS t
+    JOIN web_conversation_messages AS m
+      ON m.principal_id = t.principal_id AND m.conversation_id = t.conversation_id
+     AND m.direction = 'received' AND m.sequence < t.turn_number
+     AND m.sequence > COALESCE((
+         SELECT max(earlier.turn_number) FROM web_conversation_turns AS earlier
+         WHERE earlier.principal_id = t.principal_id AND earlier.conversation_id = t.conversation_id
+           AND earlier.turn_number < t.turn_number), 0)
+    GROUP BY t.principal_id, t.conversation_id, t.turn_number
+) AS window_of
+WHERE turn.principal_id = window_of.principal_id AND turn.conversation_id = window_of.conversation_id
+  AND turn.turn_number = window_of.turn_number AND turn.messages_read_through IS NULL;
+COMMIT;
+```
+
+A new hourly limit needs no statement: `conversation_messages.wake_per_conversation_per_hour` is a field of a Runtime Policy document
+that falls back to its default of 12 where the stored one does not name it.
+
+#### Whether a Schedule's Runs are independent
+
+[ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md) Decision 19 lets a Schedule be made
+independent of its owner's other conversations, which is fixed when it is made (`dlightrag_schedules.independent`, written only
+by the insert). A deployment that keeps its data runs this once, before it starts the revision; every Schedule it holds keeps
+starting Runs that are not independent:
+
+```sql
+BEGIN;
+ALTER TABLE dlightrag_schedules ADD COLUMN IF NOT EXISTS independent BOOLEAN NOT NULL DEFAULT FALSE;
+COMMIT;
+```
+
+#### Whether a turn told its owner nothing
+
+[ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md) Decision 16 keeps on a turn that
+the Schedule's Run which it holds told its owner nothing (`web_conversation_turns.quiet`), decided when the Run settles, so it
+does not change when the Schedule's Fires are trimmed. A deployment that keeps its data runs this once, before it starts the
+revision; the second statement marks the turns of the Runs the clock started whose Fire carries no line for the owner, so a
+conversation's history reads as it did:
+
+```sql
+BEGIN;
+ALTER TABLE web_conversation_turns ADD COLUMN IF NOT EXISTS quiet BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE web_conversation_turns AS turn SET quiet = TRUE
+FROM dlightrag_runs AS run, dlightrag_schedule_fires AS fire, dlightrag_schedules AS schedule
+WHERE run.owner_id = turn.principal_id AND run.run_id = turn.answer_run_id AND run.status = 'succeeded'
+  AND fire.owner_id = turn.principal_id AND fire.run_id = turn.answer_run_id
+  AND fire.origin = 'clock' AND fire.flag_message IS NULL
+  AND schedule.owner_id = fire.owner_id AND schedule.schedule_id = fire.schedule_id
+  AND schedule.target = 'same_conversation' AND schedule.mode = 'research'
+  AND schedule.goal_max_rounds IS NULL;
+COMMIT;
+```
+
+#### The routing row and the Schedule hold no mode
+
+There is one kind of Answer Run: the routing row of `dlightrag_answer_run_routing` holds no mode (`requested_mode`,
+`valid_modes` and `resolved_mode` are not columns), and `dlightrag_schedules` has no `mode`
+([ADR 0124](adr/0124-the-agent-is-the-core-one-kernel-runs-every-answer-capabilities-join-a-run-as-modules-and-evidence-is-typed-and-source-neutral.md),
+[ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md)). A database an earlier revision created
+still holds those columns, `NOT NULL` with no default, so it is refused at start (the writer and the readers name
+`dlightrag_schedules.mode`, `dlightrag_answer_run_routing.requested_mode` and `valid_modes`) until it is altered. A deployment that
+keeps its data stops every process of the earlier revision first (a column dropped under one makes its next acceptance and its next
+Schedule insert fail), and runs this once, after the statements above that it lacks and before it starts the new revision. The
+statements drop the three columns of the
+routing row with their checks, and the Schedule's `mode` with its check and the two checks that named it, stating those two
+without it; a Schedule that ran in the removed mode is an ordinary Schedule from then on:
+
+```sql
+BEGIN;
+
+-- What an Answer Run records of where it runs holds no mode: not the one it was asked for, the ones
+-- it might resolve to, or the one it did.
+ALTER TABLE dlightrag_answer_run_routing
+    DROP CONSTRAINT dlightrag_answer_run_routing_requested_check,
+    DROP CONSTRAINT dlightrag_answer_run_routing_valid_check,
+    DROP CONSTRAINT dlightrag_answer_run_routing_resolved_check,
+    DROP COLUMN requested_mode,
+    DROP COLUMN valid_modes,
+    DROP COLUMN resolved_mode;
+
+-- A Schedule has no mode: the two checks that named it are stated without it. A Schedule that ran in
+-- the removed mode is an ordinary Schedule from here on.
+ALTER TABLE dlightrag_schedules
+    DROP CONSTRAINT dlightrag_schedules_mode_check,
+    DROP CONSTRAINT dlightrag_schedules_goal_check,
+    DROP CONSTRAINT dlightrag_schedules_check_command_check,
+    DROP COLUMN mode;
+ALTER TABLE dlightrag_schedules
+    ADD CONSTRAINT dlightrag_schedules_goal_check
+        CHECK (goal_max_rounds IS NULL OR goal_max_rounds >= 1),
+    ADD CONSTRAINT dlightrag_schedules_check_command_check
+        CHECK (check_command IS NULL
+               OR (char_length(check_command) BETWEEN 1 AND 2000
+                   AND target = 'same_conversation'
+                   AND cron IS NOT NULL AND goal_max_rounds IS NULL));
+
+COMMIT;
+```
+
+#### The error kinds are lower case
+
+Every error kind is `lower_snake_case`; the ten Answer kinds the previous release sent in upper case changed, and
+[Operations](operations.md#upgrading-from-the-previous-release) lists them. This changes the contents of text columns and one
+JSON column and no structure. The places that stored a kind are:
+
+- `dlightrag_runs.error_kind`, and beside it the `kind` in the `payload` of the failed Run's terminal `error` event in
+  `dlightrag_run_events`. A trigger refuses an `error` event whose kind is not its Run's, so the Run is converted first, in the
+  same transaction as its events;
+- `error_kind` in the `params` of a `schedule.fire_failed` Notice, which the Web shows as written;
+- two text columns that name a kind in a sentence: a failed Fire's `reason` in `dlightrag_schedule_fires`, which begins with
+  it (`<kind> <message>`), and the `blocked_reason` in `dlightrag_answer_goals` of a goal a failed round stopped (`the goal
+  round failed (<kind>); resume to retry`).
+
+The statements convert the old names exactly, the ten and `UNSUPPORTED_RESOURCE_CAPABILITY`, which a development build of this
+release spelled so, and nothing else; run again they change nothing. The lower-case kinds the previous release sent stay as
+they are:
+
+```sql
+BEGIN;
+
+CREATE TEMPORARY TABLE error_kind_respelling (
+    old_kind TEXT PRIMARY KEY,
+    new_kind TEXT NOT NULL
+) ON COMMIT DROP;
+INSERT INTO error_kind_respelling (old_kind, new_kind) VALUES
+    ('CURRENT_IMAGES_UNSUPPORTED', 'current_images_unsupported'),
+    ('CURRENT_IMAGE_LIMIT_EXCEEDED', 'current_image_limit_exceeded'),
+    ('ANSWER_IMAGE_CAPABILITY_UNKNOWN', 'answer_image_capability_unknown'),
+    ('ANSWER_INPUT_OVERFLOW', 'answer_input_overflow'),
+    ('UNSUPPORTED_RESOURCE_CAPABILITY', 'unsupported_resource_capability'),
+    ('ANSWER_RESOURCE_INVALID', 'answer_resource_invalid'),
+    ('UNSUPPORTED_ATTACHMENT_TYPE', 'unsupported_attachment_type'),
+    ('ANSWER_OUTPUT_TRUNCATED', 'answer_output_truncated'),
+    ('ANSWER_CONTEXT_OVERFLOW', 'answer_context_overflow'),
+    ('ANSWER_COMPACTION_FAILED', 'answer_compaction_failed'),
+    ('ANSWER_STREAM_FAILED', 'answer_stream_failed');
+
+-- The Run first: the trigger on its events compares an error event with it.
+UPDATE dlightrag_runs AS run
+SET error_kind = respelled.new_kind
+FROM error_kind_respelling AS respelled
+WHERE run.error_kind = respelled.old_kind;
+
+UPDATE dlightrag_run_events AS event
+SET payload = jsonb_set(event.payload, '{kind}', to_jsonb(respelled.new_kind))
+FROM error_kind_respelling AS respelled
+WHERE event.event_type = 'error' AND event.payload ->> 'kind' = respelled.old_kind;
+
+UPDATE dlightrag_notices AS notice
+SET params = jsonb_set(notice.params, '{error_kind}', to_jsonb(respelled.new_kind))
+FROM error_kind_respelling AS respelled
+WHERE notice.type = 'schedule.fire_failed' AND notice.params ->> 'error_kind' = respelled.old_kind;
+
+UPDATE dlightrag_schedule_fires AS fire
+SET reason = respelled.new_kind || substr(fire.reason, length(respelled.old_kind) + 1)
+FROM error_kind_respelling AS respelled
+WHERE fire.state = 'failed'
+  AND (fire.reason = respelled.old_kind OR starts_with(fire.reason, respelled.old_kind || ' '));
+
+UPDATE dlightrag_answer_goals AS goal
+SET blocked_reason = 'the goal round failed (' || respelled.new_kind || ')'
+        || substr(goal.blocked_reason, length('the goal round failed (' || respelled.old_kind || ')') + 1)
+FROM error_kind_respelling AS respelled
+WHERE starts_with(goal.blocked_reason, 'the goal round failed (' || respelled.old_kind || ')');
+
+COMMIT;
+```
+
+What the statements leave as it was written, and how it is read:
+
+- The Entries of a Session: a Tool result that quoted a blocked goal's reason, or the conversation that read it, is immutable
+  and nothing rewrites it. No code parses the sentence, and a model reads it as prose.
+- A failed Run's `error_message` (and the same `message` in its `error` event, which the trigger holds equal to it): the two image
+  refusals' messages began with a bracketed tag, `[ANSWER_IMAGE_CAPABILITY_UNKNOWN]` or `[IMAGES_NOT_SUPPORTED_BY_MODEL]`, which
+  are now `[answer_image_capability_unknown]` and `[images_not_supported_by_model]`. A message is shown as it was stored, and no
+  client reads the tag: it reads `error_kind`.
+- The observing stack's spans and log records, in which the same kinds are the `dlightrag.error.kind` attribute and
+  `error.type`. They age out with the stack's TTL (seven days as shipped), and an alert or a saved filter there that names an
+  old kind must follow.
+
+#### The history of a Runtime Policy's changes
+
+[ADR 0042](adr/0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md) keeps every write of a Runtime Policy in
+`dlightrag_runtime_policy_changes`. The baseline of the `runs` scope is edited in place, so a database an earlier revision
+created is refused at start until the table exists; a deployment that keeps its data runs this once, before it starts the new
+revision (the statement is the baseline's own DDL, in `adapters/postgres/runtime/run_store.py`). `previous` is the document the
+change replaced: the stored one, or the code default where the policy held none (never written, or restored to its default).
+A policy that already holds a document keeps it, so the first change recorded of it has that document as its `previous`; one that
+holds none records the code default. `value` is the document the change wrote, or `NULL` where it restored the default, which
+deletes the stored document so the policy follows the code from then on:
+
+```sql
+CREATE TABLE IF NOT EXISTS dlightrag_runtime_policy_changes (
+    change_id  BIGINT      GENERATED ALWAYS AS IDENTITY,
+    key        TEXT        NOT NULL,
+    changed_at TIMESTAMPTZ NOT NULL,
+    changed_by TEXT        NOT NULL,
+    previous   JSONB,
+    value      JSONB,
+    PRIMARY KEY (change_id),
+    CONSTRAINT dlightrag_runtime_policy_changes_key_check CHECK (length(key) BETWEEN 1 AND 64),
+    CONSTRAINT dlightrag_runtime_policy_changes_previous_check
+        CHECK (previous IS NULL OR jsonb_typeof(previous) = 'object'),
+    CONSTRAINT dlightrag_runtime_policy_changes_value_check
+        CHECK (value IS NULL OR jsonb_typeof(value) = 'object')
+);
+```
+
+A database that already has the table from an earlier revision of this release (its `value` column not null) is altered:
+
+```sql
+BEGIN;
+ALTER TABLE dlightrag_runtime_policy_changes ALTER COLUMN value DROP NOT NULL;
+ALTER TABLE dlightrag_runtime_policy_changes DROP CONSTRAINT dlightrag_runtime_policy_changes_value_check;
+ALTER TABLE dlightrag_runtime_policy_changes
+    ADD CONSTRAINT dlightrag_runtime_policy_changes_value_check
+    CHECK (value IS NULL OR jsonb_typeof(value) = 'object');
+COMMIT;
+```
+
+Nothing else is altered: `dlightrag_runtime_policies` keeps its columns, and a policy that holds a document keeps it. The table is the
+deployment's record and not an owner's (no `owner_id`), so an owner export and erase do not touch it.
+
+#### What waits in a conversation, and what was refused
+
+[ADR 0042](adr/0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md) accepts a turn nobody submits under the
+narrower of what its conversation recorded and what the person or Run that triggered it is now. What a person was under when
+they queued words, or made a goal's round, is kept with it (`policies`), and the zone of the browser that made the round
+(`timezone`). The conversation row keeps when its oldest wake began to wait (`wake_since`, set by the message that asks for a turn
+and cleared by the turn that follows it, so the sweep reads an index of the conversations that have one instead of every wake
+message ever sent), and what the access rules refused of what waits there (`refused_under`, the rules and the age in force, and
+`refused_run_id`, the newest Run then), which a look skips until the rules, the newest Run or what waits changes and which says
+the owner was told. A database that has these tables from an earlier revision runs this once, before it starts the new revision
+with every process of the earlier one stopped; the backfill sets `wake_since` from the messages that are waiting:
+
+```sql
+BEGIN;
+ALTER TABLE web_conversations
+    ADD COLUMN IF NOT EXISTS wake_since TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS refused_run_id UUID,
+    ADD COLUMN IF NOT EXISTS refused_under TEXT;
+CREATE INDEX IF NOT EXISTS idx_web_conversations_wake_waiting
+    ON web_conversations (principal_id, wake_since, conversation_id) WHERE wake_since IS NOT NULL;
+ALTER TABLE web_conversation_queue
+    ADD COLUMN IF NOT EXISTS policies JSONB,
+    ADD CONSTRAINT web_conversation_queue_policies_check
+    CHECK (policies IS NULL OR jsonb_typeof(policies) = 'object');
+ALTER TABLE web_conversation_goal_rounds
+    ADD COLUMN IF NOT EXISTS policies JSONB,
+    ADD COLUMN IF NOT EXISTS timezone TEXT,
+    ADD CONSTRAINT web_conversation_goal_rounds_policies_check
+    CHECK (policies IS NULL OR jsonb_typeof(policies) = 'object');
+UPDATE web_conversations AS c
+SET wake_since = pending.since
+FROM (
+    SELECT m.principal_id, m.conversation_id, min(m.created_at) AS since
+    FROM web_conversation_messages AS m
+    WHERE m.direction = 'received' AND m.wake
+      AND m.sequence > COALESCE((
+          SELECT max(t.turn_number) FROM web_conversation_turns AS t
+          WHERE t.principal_id = m.principal_id AND t.conversation_id = m.conversation_id
+      ), 0)
+      AND NOT COALESCE((
+          SELECT COALESCE(run.accepted_input_json, run.prepared_input_json) ->> 'independent' = 'true'
+          FROM web_conversation_turns AS turn
+          JOIN dlightrag_runs AS run
+            ON run.owner_id = turn.principal_id AND run.run_id = turn.answer_run_id
+          WHERE turn.principal_id = m.principal_id AND turn.conversation_id = m.conversation_id
+          ORDER BY turn.turn_number DESC
+          LIMIT 1
+      ), FALSE)
+    GROUP BY m.principal_id, m.conversation_id
+) AS pending
+WHERE c.principal_id = pending.principal_id AND c.conversation_id = pending.conversation_id;
+COMMIT;
+```
+
+Words queued and rounds held before the statement have no `policies`: they are accepted under the conversation's record alone, as before.
+A conversation begun independent reads no message and is never woken by one, so it has no `wake_since`, and the backfill leaves it out.
+
+#### A Fire skipped for an identity nobody confirmed
+
+A Fire a stale identity keeps from starting ends `skipped_standing` and pauses nothing ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md)). A
+database that has the Fires table from an earlier revision allows the state before it starts the new revision:
+
+```sql
+BEGIN;
+ALTER TABLE dlightrag_schedule_fires DROP CONSTRAINT dlightrag_schedule_fires_state_check;
+ALTER TABLE dlightrag_schedule_fires
+    ADD CONSTRAINT dlightrag_schedule_fires_state_check
+    CHECK (state IN ('pending', 'started', 'succeeded', 'failed', 'cancelled', 'refused',
+                     'skipped_busy', 'skipped_limit', 'skipped_standing', 'missed', 'check_failed'));
+COMMIT;
+```
 
 ## Durable Run State
 
 Every top-level Retrieval, Answer, and Corpus Mutation is one durable Run
-([RunRuntime](run-runtime.md)). DlightRAG-owned tables under the `runs`
-migration scope separate common lifecycle from Answer-owned routing, Session,
-control, child, and blob-reference state:
+([RunRuntime](run-runtime.md)). The `runs` migration scope holds the common Run lifecycle
+and what an Answer Run's agent keeps, separated from it: routing, Sessions and their
+transcripts, control, children, Evidence and resources, blob references, Goals, Schedules
+and their Fires, Agent Accounts, and the settings of Runtime Policies, privacy and Profile
+Memory. The tables of the other scopes are in
+[Schema Scopes And Their Tables](#schema-scopes-and-their-tables).
 
 | Table | Key | Holds |
 | --- | --- | --- |
@@ -312,31 +884,34 @@ control, child, and blob-reference state:
 | `dlightrag_blob_chunks` | `(owner_id, digest, chunk_index)` | the blob's bytes, in ordered chunks |
 | `dlightrag_answer_run_artifacts` | `(owner_id, run_id, resource_id)` | ordered request attachments and Published Artifact bytes |
 | `dlightrag_answer_artifact_attachments` | `(owner_id, run_id, relative_path)` | settled Root Artifact Attachment authority: label, raw digest/size, presentation, the files the root was built from, Effect provenance, and settlement order |
-| `dlightrag_answer_run_routing` | `(owner_id, run_id)` | requested/valid/resolved mode and canonical Agent Session/Lane mapping |
+| `dlightrag_answer_run_routing` | `(owner_id, run_id)` | the Run's canonical Agent Session/Lane mapping, its fork point, the fingerprints of the models it was accepted with and its context policy revision |
 | `dlightrag_agent_sessions` | `(owner_id, session_id)` | Session commit sequence, Entry sequence, current run owner and fencing epoch |
 | `dlightrag_agent_session_entries` | `(owner_id, session_id, sequence)` | immutable parent-linked User/Assistant/ToolResult/Control/Compaction Entries, each naming the Run that wrote it, which the writer states. An Assistant or Compaction Entry's payload also holds a `call`, written in the same transaction: the model, parameters, prompt digests and timings (how long it waited for a model slot and how long it took) of the model call that made it, and no prompt text, option, header, credential or URL ([ADR 0043](adr/0043-a-step-records-the-model-parameters-and-prompt-digests-it-ran-on.md)). A User Entry's payload names its `origin` when the owner did not write it: `child_notification` marks a Child's settled result or guidance question that the Run handed its agent as the next input |
-| `dlightrag_agent_session_registers` | `(owner_id, session_id, register_kind, register_key)` | exact-CAS Lane heads/state, total OperationState, Plan metadata, request/tool snapshots, bounded inputs |
-| `dlightrag_answer_goals` | `(owner_id, session_id)` | the Agent Session's one current Goal: objective, phase, a positive-integer round cap with no product ceiling, and rounds started, and the Run that last changed it (empty when a human goal command wrote the row). Every write moves the revision it read, so a round driver and a human turn cannot overwrite each other; the row cascades with its Session ([ADR 0060](adr/0060-goal-mode-is-a-harness-feature-skills-declare-checkpoints.md)) |
-| `dlightrag_schedules` | `(owner_id, schedule_id)` | one owner's Schedule ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md)): its prompt, mode, workspaces, target and conversation, cadence (a five-field recurrence or one instant, with its IANA zone), daily token ceiling, the round cap of a goal Schedule (null for any other), `active` / `paused` / `completed` state with the pause reason, and `next_fire_at`; whether the owner, the Agent or the deployment itself (`system`) last made, edited or resumed it (`changed_by`, a check allows only those three); and the identity (user id, auth mode, claims) it acts as, which is its owner when a Run starts or the Fire is refused, with when its owner last confirmed it and when the Schedule last resumed. A partial index over the active rows is the look's claim |
-| `dlightrag_schedule_fires` | `(owner_id, fire_id)`, unique `(schedule_id, slot)` | what one slot did: its state and reason, whether the owner asked for it, the last error that stopped an attempt to start it, the Run and conversation it started, and for a gap of missed slots their count and last one. The unique slot is what lets any number of processes look and take a slot once. Fires cascade with their Schedule and are trimmed to `schedules.fires_kept`; the Run is linked by id with no foreign key, since a Run is pruned by its own retention |
-| `dlightrag_owner_principals` | `(owner_id)` | the identity the Agent's Schedules act under ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md) Decision 12): the user id, auth mode and claims of the caller of the owner's latest human turn, with when it was last kept (`updated_at`). One row per owner, replaced by each such turn rather than appended. Acceptance writes it for a turn the Agent's Schedule tools are offered in, never into a Run's input; a scheduled fire, a goal round and a turn with no caller leave it as it was. A record older than a day is not read, so the Agent acts under none, and each write also deletes every other owner's record older than a day in the same statement: the table holds the day's latest turns and no more |
+| `dlightrag_agent_session_registers` | `(owner_id, session_id, register_kind, register_key)` | exact-CAS Lane heads/state, total OperationState, Plan metadata, request/tool snapshots, bounded inputs, Context Projection, and the Session fault |
+| `dlightrag_answer_goals` | `(owner_id, session_id)` | the Agent Session's one current Goal: objective, phase (`active`, `paused`, `blocked` with its reason, or `complete`), a positive-integer round cap with no product ceiling, and rounds started, and the Run that last changed it (empty when a human goal command wrote the row). Every write moves the revision it read, so a round driver and a human turn cannot overwrite each other; the row cascades with its Session ([ADR 0077](adr/0077-goal-mode-continues-automatically-and-pause-stops-the-running-round.md)) |
+| `dlightrag_schedules` | `(owner_id, schedule_id)` | one owner's Schedule ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md)): its prompt, workspaces, target and conversation, cadence (a five-field recurrence or one instant, with its IANA zone), daily token ceiling, the round cap of a goal Schedule (null for any other), `active` / `paused` / `completed` state with the pause reason, and `next_fire_at`; whether the owner, the Agent or the deployment itself (`system`) last made, edited or resumed it (`changed_by`, a check allows only those three); and the identity (user id, auth mode, claims) it acts as, which is its owner when a Run starts or the Fire is refused, with when its owner last confirmed it and when the Schedule last resumed. A Schedule that carries a check command also holds it (`check_command`, which the table's own check allows only on a recurring, `same_conversation` Schedule that starts no goal), the record of its checks (the latest one's time, result and note, the day's count and sandbox seconds, the day the owner was told the limit was reached, the failures in a row and whether they paused it), the output waiting for a Run to be allowed to start, and the lease (`check_lease_until`) that keeps the look from claiming it while a check runs, taken again by the check it was handed. It also keeps when it was last triggered from outside (`external_triggers`, the last hour), which the limit on outside calls counts. Whether every Run it starts is independent of the owner's other conversations (`independent`) is fixed when it is made, and no statement of the table changes it. A partial index over the active rows is the look's claim |
+| `dlightrag_schedule_fires` | `(owner_id, fire_id)`, unique `(schedule_id, slot)` | what one slot did: its state and reason, what started it (`origin`: the clock, the owner's hand, an external call or a check command, whose printed text or the call's text it keeps as `input_text`), the line its Run told its owner (`flag_message`) and what its Run decided about the Schedule's clock (`plan_kind`, `plan_at`, `plan_reason`), the last error that stopped an attempt to start it, the Run and conversation it started, and for a gap of missed slots their count and last one. The unique slot is what lets any number of processes look and take a slot once. Fires cascade with their Schedule and are trimmed to `schedules.fires_kept`; the Run is linked by id with no foreign key, since a Run is pruned by its own retention |
+| `dlightrag_owner_principals` | `(owner_id)` | the identity the Agent's Schedules act under ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md) Decision 12): the user id, auth mode and claims of the caller of the owner's latest human turn, with when it was last kept (`updated_at`), which is when that turn presented the identity and is the time a Schedule the Agent or the deployment makes on it carries as its own confirmation (`principal_stamped_at`). One row per owner, replaced by each such turn rather than appended. Acceptance writes it for a turn the Agent's Schedule tools are offered in, never into a Run's input; a scheduled fire, a goal round and a turn with no caller leave it as it was. A record older than a day (one constant, not a setting, for both) is not read, so the Agent acts under none, and each write also deletes every other owner's record older than a day in the same statement: the table holds the day's latest turns and no more |
 | `dlightrag_answer_session_notes` | `(owner_id, session_id, relative_path)` | the Agent Session's notes, attributed to the Run that wrote each |
+| `dlightrag_answer_memory_settings` | `(owner_id)` | the owner's Profile Memory switch (`enabled`, which an owner with no row has on) and the invalidation `epoch`, which turning the switch off and the owner's clearing of their memories move; a pass reads both before every batch ([ADR 0045](adr/0045-profile-memory-is-maintained-per-session-and-owned-across-them.md)) |
+| `dlightrag_session_memory_progress` | `(owner_id, session_id)` | one Session's Profile Memory pass: the watermark it has read through, the claim that holds it (holder and expiry), the planned writes it resumes from (`plan_from`, `plan_through`, `plan_writes`, the Run that planned them), the context floor, and the failure count with `retry_after` that back it off. Cascades with the Session ([ADR 0045](adr/0045-profile-memory-is-maintained-per-session-and-owned-across-them.md)) |
 | `dlightrag_answer_feedback` | `(owner_id, run_id, agent, sequence)` | one owner's judgement of one answered message: `up` or `down`, and for a `down` the reasons it gives (from a closed set) or the words of its note — at least one of the two, which the table's own check holds it to — the note being up to 2000 characters, with when it was first given and last changed. `agent` is `main` or a Child Session id and `sequence` the message's own place in that Session, which never moves, so judging again replaces the row. A row is written only for an assistant message the Run itself wrote, checked in the statement that writes it, and cascades with its Run |
 | `dlightrag_runtime_policies` | `(key)` | one JSON document per [Runtime Policy](interfaces.md#runtime-policies), replaced whole by the administrator's last write, with who wrote it and when. The key is one the application registers and the table only requires an object under a key of 1-64 characters; the application owns what each document holds. A policy with no row holds its code default. A request reads its row by key every time, so no process caches one and none is told of a change |
-| `dlightrag_answer_evidence` / resource tables | run/session/intent/result identity | atomic durable Evidence, fetched resources, Agentspace Inventory, spills, and blobs; a Fast request stores the packed Evidence it was built from, with the traces retrieval and packing reported, in the transaction that commits the request, and its Run reads that row back to finalize the answer; a Tool settlement stores the Session's Evidence ledger only when it changed, and recovery reads the latest snapshot; an Agentspace rescan writes its inventory in two statements that delete removed paths and rewrite only changed rows. The maintenance loop compacts a finished Run's Evidence in place: the newest row of each Session stays whole, and every other row keeps its chunk ids, source metadata and digests while dropping the passage text of chunks the answer did not cite (what it cited is what its stored result records: the chunk ids in each source's and each Artifact source's `cited_chunk_ids`), and `content_slimmed` names the rows that lost it. A slimmed passage keeps its place with its `text` set to the empty string, so the payload a reader loads stays a document of its revision that the Evidence codec reads. A row is a document of one Evidence schema revision (its `revision` key, pinned into every accepted Answer Run); the sweep reads only rows of the current revision, so a Run accepted under another is never a candidate, is left whole, and goes with its Run |
+| `dlightrag_runtime_policy_changes` | `(change_id)` | one row per write of a Runtime Policy: its `key`, `changed_at` (equal to the row's `updated_at` after it), `changed_by` (the caller's user id), `previous` (the document the write replaced, the code default for the first write; null if none was given) and `value` (the document it left). Written in the transaction of the write it records, and pruned by it to the policy's newest 100 changes and none older than 365 days. It has no `owner_id`: the deployment's record |
+| `dlightrag_answer_evidence` | `(owner_id, run_id, session_id, intent_id, result_ordinal)` | atomic durable Evidence: each result's content and locator with their digests; a Tool settlement stores the Session's Evidence ledger only when it changed, and recovery reads the latest snapshot. The maintenance loop compacts a finished Run's Evidence in place: the newest row of each Session stays whole, and every other row keeps its chunk ids, source metadata and digests while dropping the passage text of chunks the answer did not cite (what it cited is what its stored result records: the chunk ids in each source's and each Artifact source's `cited_chunk_ids`), and `content_slimmed` names the rows that lost it. A slimmed passage keeps its place with its `text` set to the empty string, so the payload a reader loads stays a document of its revision that the Evidence codec reads. A row is a document of one Evidence schema revision (its `revision` key, pinned into every accepted Answer Run); the sweep reads only rows of the current revision, so a Run accepted under another is never a candidate, is left whole, and goes with its Run |
+| `dlightrag_answer_resources` | `(owner_id, run_id, resource_id)` | the resources a Run holds, by `kind`: `evidence`, `fetched_blob`, `committed_spill`, or `published_artifact`, with the safe name, media type and capabilities each states, the blob and locator digests the kind needs, and the Session, intent and result that produced it; a `fetched_blob` row whose `resource_kind` capability is `attachment_occurrence` is a retained exact attachment occurrence (`idx_answer_attachment_occurrence`). Cascades with the Run |
+| `dlightrag_answer_committed_spills` | `(owner_id, run_id, resource_id)` | the digest and size of a tool output spilled to the Agentspace and committed, with the Session and intent that wrote it; the resource row of kind `committed_spill` names it. Cascades with the Run |
+| `dlightrag_answer_workspace_inventory` | `(owner_id, run_id, relative_path)` | the Agentspace Inventory: each path's entry type, mode, size and content digest. A rescan writes it in two statements that delete removed paths and rewrite only changed rows. Cascades with the Run |
+| `dlightrag_session_workspace_heads` | `(owner_id, session_id, lane_id)` | which Run's committed tree is the head of each Lane of a Session: the head Run, the manifest digest and a revision. The terminal transaction of a succeeded Run moves it by compare-and-set on the head that Run read, so a failed or cancelled Run never moves it. Cascades with the Session |
+| `dlightrag_session_workspace_snapshots` | `(owner_id, session_id, run_id)` | the manifest of the tree each settled Run left, with its parent Run, written in that Run's terminal transaction. A Session keeps its newest 32 and the ones its heads name: history enough to fork from, not a backup. The trees themselves are files under `answer.agent.workspace_root`, not rows. Cascades with the Session |
+| `dlightrag_session_work_heads` | `(owner_id, session_id)` | the Session's one live Run (`active_run_id`, null when none) and a revision. The Run is admitted in the transaction that links its conversation turn and released by its terminal transition, so a Session admits one live Run at a time and a settlement and an acceptance cannot both believe the Session is theirs |
 | `dlightrag_answer_child_sessions` | parent run + child Session id | parent/call/intent lineage, ContextSnapshot, depth, independent lease/epoch, pinned plan/budget/tools/Host state, status and usage; the maintenance loop clears a finished Run's Host state, which no reader surfaces and no control can reach once the Run is over |
 | `dlightrag_answer_child_operations` | parent run + child Session + operation sequence | same-Session continuation Operations, idempotency, origin, status, cancellation origin, usage/outcome; the maintenance loop clears a finished Run's operation outcomes the same way, since a retry cannot reach them |
 | `dlightrag_answer_child_guidance` | parent run + request id | correlated `ask_parent` questions, expiry, reply origin, and status `pending` / `replied` / `expired` / `cancelled` |
-| `dlightrag_agent_browser_leases` | `endpoint` | one row per configured Agent Browser endpoint, registered at first use, with the Run (owner, run, lease owner, fencing epoch) that holds it or none, and no expiry of its own; whether a held row is live follows the Run's lease ([Agent Browser](architecture.md#agent-browser)) |
+| `dlightrag_agent_browser_leases` | `endpoint` | one row per configured Agent Browser endpoint, registered at first use, with the Run (owner, run, lease owner, fencing epoch) that holds it or none, and no expiry of its own; whether a held row is live follows the Run's lease ([Agent Browser](architecture.md#agent-browser)). `control_state` (`agent` or `human`) and `control_changed_at` say who drives the leased browser and since when, written on a handover only |
 | `dlightrag_agent_accounts` | `(owner_id, site)` | one row per owner and site: the account id its envelope is bound to, its email and username (one of them at least), and the password's envelope with the id of the key ring key that sealed it, so a retired key's count shows what is left to re-seal, with when it was registered (kept by a reset), when its credentials last changed, and when a login last filled its password; no password in clear and no Run's Child account ([Agent Accounts](security.md#agent-accounts)) |
-| `dlightrag_model_connections` | `(connection_id)` | one row per [Model Connection](security.md#model-connections) (scope `model_connections`): its name, its `base_url` (null for an SDK's own endpoint, and never changed), its state (`active`, `retired`, `revoked`), the digits of its first key that tell keys apart (`key_tag`), and its secret as one envelope with the id of the key ring key that sealed it and the `secret_version` it is bound to, so a retired key's count shows what is left to re-seal. Checks hold that the three secret columns are all null or none is, and that a revoked row holds none and an active one holds one. Rotation and revocation move the version and wake every process (`dlightrag_model_connections_changed`, payload the id); `last_check` holds the time, outcome, latency and failure class of the last test call, never a response |
-| `dlightrag_model_config_audit` | `(audit_id)` | who created, renamed, rotated, retired, revoked or checked a Model Connection, and when: `action`, `subject` (the Connection's id), the `secret_version` it left, the outcome of any check, and the bindings revisions a later change moves between. It holds no secret, key tag or response, and each row is written in the transaction of the change it records |
 | `dlightrag_agent_account_settings` | `(owner_id)` | the owner's switch for the Agent's new sign-ups, which an owner with no row has on ([Agent Accounts](retrieval-answer.md#agent-accounts-and-the-agent-mailbox)) |
 | `dlightrag_privacy_settings` | `(owner_id)` | the owner's Conversation Contribution ([ADR 0041](adr/0041-a-conversation-improves-the-product-only-when-its-owner-asked.md)): whether their conversations may be used to evaluate and train models, and the moment that permission began. An owner with no row has never chosen and contributes nothing. A check refuses a row whose flag and moment disagree, so turning it off clears the moment and turning it on again begins a new one. One statement decides the moment from the stored row, reading the database's clock as it writes (`clock_timestamp()`, not the start of its transaction, so a turn-on that waited behind a turn-off is dated after it). The trace export compares it with the start of a Run's Agent Session: the earlier of `dlightrag_agent_sessions.created_at` and the earliest `created_at` among the Runs whose `dlightrag_answer_run_routing.agent_session_id` is that Session |
-| `dlightrag_notices` | `(notice_id)`; one open Notice per `(audience, owner_id, key)` (partial unique index `idx_dlightrag_notices_open_key`, `NULLS NOT DISTINCT`) | one [Notice](interfaces.md#notices) ([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md), scope `notices`): its `audience` (`owner`, with `owner_id`, or `deployment`, with none), registered `type`, dedupe `key`, `severity` (`info`, `action`, `alert`), the typed `params` and internal `target` as JSON, `opened_seq` (from the sequence `dlightrag_notices_opened_seq`; it orders the inbox and moves only when a Notice opens or reopens), `opened_at`, `first_raised_at`, `last_raised_at`, the count of `occurrences`, and, once resolved, `resolved_at` and `resolved_by` (null where the producer resolved it, the reader's id where they marked it Done). It holds ids and parameters only, never model text or secrets. The sweep deletes resolved rows older than the Runtime Policy's `retention_days` and rows of types the revision no longer registers |
-| `dlightrag_notice_reads` | `(notice_id, reader_owner_id)`, cascading from the Notice | one reader's receipt for one Notice: `read_at`, which counts only while it is not before the Notice's `opened_at`, so a reopened Notice is unread again. A reader of a deployment Notice keeps a receipt of their own; an owner's erasure removes the receipts they hold on anyone's Notices (index `idx_dlightrag_notice_reads_reader`) |
-| `dlightrag_push_vapid_key` | `(singleton)` (`CHECK (singleton)`) | one-row VAPID P-256 key pair for Web Push ([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md), scope `notices`): the private PEM is sealed under `CredentialCipher` with label `web-push-vapid` and re-sealed by key ring maintenance; the URL-safe base64 `public_key` is plain and exposed in Web bootstrap while push is enabled |
-| `dlightrag_push_subscriptions` | `(subscription_id)`; unique `(owner_id, endpoint_hash)` | one browser Web Push subscription per device (scope `notices`): endpoint and `p256dh`/`auth` keys sealed under label `web-push-subscription` bound to `subscription_id`, with plain SHA-256 `endpoint_hash` for owner-scoped uniqueness, stored `principal`, `locale`, `origin`, `delivered_seq`, hourly cap window (`window_started_at`, `sent_in_window`), and retry state (`failures`, `next_attempt_at`). Claimed by writers every 15s with `FOR UPDATE SKIP LOCKED`, swept after 90 days without renewal, and covered by ADR 0049 owner export (with `envelope` withheld) and erasure |
 | `dlightrag_agent_controls` | run + control sequence | ordered steer inbox for the parent Run or a targeted child Session/Operation; origin `user` or `parent`; append-before-ack; a worker locks and reads at most 100 pending controls at a time, in sequence order |
 
 Every pass of the maintenance loop is a bounded SQL batch that a finished
@@ -383,6 +958,82 @@ cascades, Session reference checks, and the run-artifact/blob foreign key
 serialize pruning against new references, and conversation deletion follows the
 same Run-first lock order. What retention selects, and when, is in
 [RunRuntime](run-runtime.md#retention).
+
+## Schema Scopes And Their Tables
+
+Every table DlightRAG creates belongs to one migration scope of the
+[ledger](#dlightrag-schema-migrations); the `runs` scope's tables are in
+[Durable Run State](#durable-run-state). The tables of the others follow, by scope.
+LightRAG's own tables (`lightrag_*`, `LIGHTRAG_DOC_*`) and its graph tables
+([Graph Storage](#graph-storage)) are LightRAG's. [Data Map](trust/data-map.md#postgresql-tables-by-data-class)
+lists the tables by the class of data they hold.
+
+### Web conversations (scope `web_conversations`)
+
+Every table cascades from `web_conversations`, and a turn cascades from its Run.
+
+| Table | Key | Holds |
+| --- | --- | --- |
+| `web_conversations` | `(principal_id, conversation_id)` | one conversation of one owner: its title, the Agent Session and Lane it is (`agent_session_id`, `agent_lane_id`: a conversation is its Session from creation), the `content_revision` counter that orders its turns, commands and messages, and the conversation it was forked from. `wake_since` is when the oldest message that asked for a turn began to wait (null when none does), and `refused_under` and `refused_run_id` say what the access rules refused of what waits there, under which rules and with which newest Run |
+| `web_conversation_turns` | `(principal_id, conversation_id, turn_id)`; unique `(principal_id, conversation_id, turn_number)`, `(principal_id, submission_id)` and `(principal_id, answer_run_id)` | conversation order and the link to the Run, and nothing else: request content, answer text, sources and uploaded bytes live in the Run. `quiet` marks the turn of a Schedule's Run that told its owner nothing, and `messages_read_through` is the largest message `sequence` the turn's Run took into its context |
+| `web_conversation_commands` | `(principal_id, conversation_id, command_id)`; unique `(principal_id, conversation_id, sequence)` | a command a person ran in the conversation, with no Run behind it: its name, its input, the server's canonical result with its `tone` (`success` or `error`) and the result's structured `result_data`. Its `sequence` comes from the `content_revision` counter, as a turn's `turn_number` does |
+| `web_conversation_messages` | `(principal_id, conversation_id, message_id)`; unique `(principal_id, conversation_id, sequence)` | the messages one conversation's Agent sends another of the same owner ([ADR 0019](adr/0019-turn-accurate-forking-and-the-carry-point.md)): two rows to a message, one `received` in the target's record and one `sent` in the sender's, with the other conversation, the sending Run, the body, whether it asks for a turn (`wake`) and its `chain_step` in a chain of wakes. A partial index over received wakes finds the conversations a message woke |
+| `web_conversation_queue` | `(principal_id, conversation_id, message_id)`; unique `(principal_id, conversation_id, position)` | the words a reader sent while a Run was live. A queued message is not a transcript event and starts no Run: the live Run's settlement coerces the queue into one next-turn prompt. The unique `position` is what makes a reorder a permutation rather than a duplicate or a loss. `policies` is what the reader was under when they queued it |
+| `web_conversation_goal_rounds` | `(principal_id, conversation_id)` | a goal's next round, reserved and not yet started: the request id, the prompt and its digest, the workspaces, and the goal's id, revision and round it was reserved at. A round a person's command made (a resume, a first round the limit held) also keeps what they were under (`policies`) and their browser's zone (`timezone`). The delivery that starts the Run deletes exactly the row it read, in the transaction that creates the Run and its turn |
+
+### Connections (scope `connections`)
+
+[Personal MCP Connections](personal-mcp-connections.md#durable-state) states what each holds.
+
+| Table | Key | Holds |
+| --- | --- | --- |
+| `dlightrag_connection_heads` | `(owner_id, connection_id)` | the mutable head of a Connection: label, enabled state, `activation_epoch`, consent version, tombstone, stated endpoint headers, the refresh claim and due time, and the last observed status |
+| `dlightrag_connection_generations` | `(owner_id, connection_id, generation)` | an immutable published generation: endpoint, Grant, catalogue and their digests, and the server's instructions |
+| `dlightrag_connection_grants` | `(owner_id, grant_id)`; unique `(owner_id, connection_id, grant_id)` | a Credential Grant: its kind (`bearer`, `header`, `oauth`), audience digest, consented scopes, status, `secret_version`, and the credential's envelope with the id of the key ring key that sealed it |
+| `dlightrag_answer_connection_pins` | `(owner_id, run_id, connection_id)` | the generation, activation epoch and catalogue digest a Run pinned; cascades with the Run and keeps collection from deleting a pinned generation |
+| `dlightrag_connection_oauth_flows` | `(flow_id)`; unique `state_hash` | a short-lived OAuth callback inbox, with the encrypted callback result and credentials |
+
+### Corpus metadata (scopes `doc_metadata`, `workspace_registry`, `promotion_jobs`)
+
+| Table | Key | Holds |
+| --- | --- | --- |
+| `dlightrag_doc_metadata` | `(workspace, doc_id)`; LIST-partitioned by `workspace`, with a shared DEFAULT child | one Product Document's metadata: the built-in filterable columns, `custom_metadata` with its canonical search form `custom_metadata_search` (GIN `jsonb_path_ops`), the publication marker `_dlightrag_finalization_complete`, the source retrieval options and the parser input hash. A trigram index serves the filename-substring filter, and a partial index covers visible documents |
+| `dlightrag_metadata_field_stats` | `(workspace, field_id)` | how many visible documents carry each field, kept by the trigger on `dlightrag_doc_metadata`; the planner's field statistics |
+| `dlightrag_workspace_meta` | `(workspace)` | one row per registered workspace: display name, the embedding model it was created with (display metadata), ingest totals counted once per window, its storage tier (`shared` or `hot`), the promotion state with its last error, retry count and next retry, and the write fence (owner and expiry) |
+| `dlightrag_promotion_jobs` | `(job_id)`; one live job per workspace | the promotion of a workspace out of the shared DEFAULT partitions into dedicated partitions of every retrieval-critical parent (`corpus.promotion`): state (`pending`, `promoting`, `done`, `failed`), attempts, the lease (owner, generation, expiry), the last error and the next retry. A failed job stays live, so a fresh row cannot bypass its backoff |
+
+### Models (scopes `model_catalogue`, `model_bindings`, `model_connections`)
+
+| Table | Key | Holds |
+| --- | --- | --- |
+| `dlightrag_model_catalogue` | `(singleton)` | the one active runtime model-catalogue overlay (a JSON array) with its `sha256:` revision and who published it; a publication wakes every process (`dlightrag_model_catalogue_changed`) |
+| `dlightrag_model_bindings_revisions` | `(revision)` | one immutable Model Bindings document per `sha256:` revision, with its parent revision, who published it and when. A restore publishes a revision that exists and leaves it as it was written |
+| `dlightrag_model_bindings_head` | `(singleton)` | the revision in force, referencing the revisions table, with who moved it and when. A fresh deployment has no row until its first publication, and a publication wakes every process (`dlightrag_model_bindings_changed`). A Run pins the head it was accepted with ([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)) |
+| `dlightrag_model_connections` | `(connection_id)` | one row per [Model Connection](security.md#model-connections): its name, its `base_url` (null for an SDK's own endpoint, and never changed), its state (`active`, `retired`, `revoked`), the digits of its first key that tell keys apart (`key_tag`), and its secret as one envelope with the id of the key ring key that sealed it and the `secret_version` it is bound to, so a retired key's count shows what is left to re-seal. Checks hold that the three secret columns are all null or none is, and that a revoked row holds none and an active one holds one. Rotation and revocation move the version and wake every process (`dlightrag_model_connections_changed`, payload the id); `last_check` holds the time, outcome, latency and failure class of the last test call, never a response |
+| `dlightrag_model_config_audit` | `(audit_id)` | who created, renamed, rotated, retired, revoked or checked a Model Connection, and when: `action`, `subject` (the Connection's id), the `secret_version` it left, the outcome of any check, and the bindings revisions a later change moves between. It holds no secret, key tag or response, and each row is written in the transaction of the change it records |
+
+### Notices and Web Push (scope `notices`)
+
+| Table | Key | Holds |
+| --- | --- | --- |
+| `dlightrag_notices` | `(notice_id)`; one open Notice per `(audience, owner_id, key)` (partial unique index `idx_dlightrag_notices_open_key`, `NULLS NOT DISTINCT`) | one [Notice](interfaces.md#notices) ([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)): its `audience` (`owner`, with `owner_id`, or `deployment`, with none), registered `type`, dedupe `key`, `severity` (`info`, `action`, `alert`), the typed `params` and internal `target` as JSON, `opened_seq` (from the sequence `dlightrag_notices_opened_seq`; it orders the inbox and moves only when a Notice opens or reopens), `opened_at`, `first_raised_at`, `last_raised_at`, the count of `occurrences`, and, once resolved, `resolved_at` and `resolved_by` (null where the producer resolved it, the reader's id where they marked it Done). It holds ids and parameters only, never model text or secrets. The sweep deletes resolved rows older than the Runtime Policy's `retention_days` and rows of types the revision does not register |
+| `dlightrag_notice_reads` | `(notice_id, reader_owner_id)`, cascading from the Notice | one reader's receipt for one Notice: `read_at`, which counts only while it is not before the Notice's `opened_at`, so a reopened Notice is unread again. A reader of a deployment Notice keeps a receipt of their own; an owner's erasure removes the receipts they hold on anyone's Notices (index `idx_dlightrag_notice_reads_reader`) |
+| `dlightrag_push_vapid_key` | `(singleton)` (`CHECK (singleton)`) | one-row VAPID P-256 key pair for Web Push ([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)): the private PEM is sealed under `CredentialCipher` with label `web-push-vapid` and re-sealed by key ring maintenance; the URL-safe base64 `public_key` is plain and exposed in Web bootstrap while push is enabled |
+| `dlightrag_push_subscriptions` | `(subscription_id)`; unique `(owner_id, endpoint_hash)` | one browser Web Push subscription per device: endpoint and `p256dh`/`auth` keys sealed under label `web-push-subscription` bound to `subscription_id`, with plain SHA-256 `endpoint_hash` for owner-scoped uniqueness, stored `principal`, `locale`, `origin`, `delivered_seq`, hourly cap window (`window_started_at`, `sent_in_window`), and retry state (`failures`, `next_attempt_at`). Claimed by writers every 15s with `FOR UPDATE SKIP LOCKED`, swept after 90 days without renewal, and covered by ADR 0049 owner export (with `envelope` withheld) and erasure |
+
+
+
+### Tables outside the ledger
+
+| Table | Key | Holds |
+| --- | --- | --- |
+| `dlightrag_memory_records` | `(owner_id, memory_id)` | the owner's Profile Memory records: kind, body and its normalized form (one active record per normalized body), origin, status (`active`, `superseded`, `forgotten`), the Skill a record was learned in (`scope`), where it alone stands; a record with none stands everywhere, its BM25 language, and the `embedding` and its fingerprint when an embedding is bound |
+| `dlightrag_memory_operations` | `(owner_id, change_id)`; unique `(owner_id, idempotency_key)` | Profile Memory's operation journal: each change's receipt, outcome (`changed`, `unchanged`, `conflict`) and the records it replaced, which Undo reads |
+| `dlightrag_owner_data_requests` | `(request_id)` | the receipt of each owner export, erasure and sweep: the owner, the operation, who ran it, its outcome (`completed`, `refused`, `failed`), what it counted and what it left in place ([ADR 0049](adr/0049-owner-export-and-erasure.md)) |
+
+Profile Memory's two tables are the memory package's own: it creates them on a writer
+(the `embedding` column and its HNSW index only once an embedding is bound), and a reader
+only verifies them. The receipts table is created by the first owner-data operation.
 
 ## Graph Storage
 
@@ -435,10 +1086,21 @@ Cross-process wake-ups use LISTEN/NOTIFY through one notification hub per
 process. The hub holds one connection of its own, outside `pg_pool` but with its
 session settings, LISTENs every channel declared in
 `adapters/postgres/core/_channels.py` on it once, and fans each channel out to
-its subscribers (the Connections scheduler and OAuth inbox, the model catalogue
-reload, the run-cancellation rescan, and Answer child-guidance waits, however
-many are waiting); joining and leaving never touch the connection. A
-notification is only a wake hint: after every (re)connect, and after each
+its subscribers (however many are waiting); joining and leaving never touch the
+connection. A payload is a wake hint, never authority: whoever it wakes re-reads
+the rows it names. The channels are:
+
+| Channel | Payload | Wakes |
+| --- | --- | --- |
+| `dlightrag_run_activity` | a digest of the Run | what waits on that Run's children, such as Answer child-guidance waits |
+| `dlightrag_run_cancel` | a digest of the Run | every worker's cancel-pending rescan |
+| `dlightrag_connections_changed` | the owner | the Connections refresh loops and the in-flight dispatch watchers |
+| `dlightrag_connection_oauth` | the flow owner's worker id | that worker's OAuth callback wait |
+| `dlightrag_model_catalogue_changed` | the published revision | every process's model catalogue reload |
+| `dlightrag_model_bindings_changed` | the published bindings revision | every process's reading of the Model Bindings head |
+| `dlightrag_model_connections_changed` | the Model Connection's id | every process's reading of that Connection's secret |
+
+After every (re)connect, and after each
 30-second keepalive passes, the hub tells every subscriber to re-read its
 authoritative rows, and it tells a subscriber that joins a live hub once on its
 own. A connection that is lost, or whose LISTENs or keepalive fail or outlast
@@ -480,7 +1142,8 @@ A reader:
   corpus-mutation executor, so an upload, retry, delete, or reset is answered
   immediately with HTTP 503 and the remedy (send it to a writer) instead of a Run
   no process here can execute. Workspace creation, metadata updates, and
-  runtime model-catalogue changes are refused the same way. Web's Files panel
+  runtime model-catalogue, Model Connection, and Model Bindings changes are refused the
+  same way; a reader writes no first-start model seed and creates no key ring. Web's Files panel
   keeps its read surface: the file list, the failed list, and source download
   where the corpus root is mounted.
 

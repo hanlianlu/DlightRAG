@@ -278,7 +278,7 @@ async def test_activity_reads_newest_first_and_joins_the_conversation_title(
         newest,
         created_at=_T0 + datetime.timedelta(hours=2),
         status="running",
-        phase="researching",
+        phase="working",
         started_at=started,
     )
 
@@ -293,7 +293,7 @@ async def test_activity_reads_newest_first_and_joins_the_conversation_title(
     ]
     assert isinstance(activity[0], WebRunActivity)
     assert activity[0].status == "running"
-    assert activity[0].phase == "researching"
+    assert activity[0].phase == "working"
     assert activity[0].created_at == _T0 + datetime.timedelta(hours=2)
     assert activity[0].started_at == started
     assert activity[0].finished_at is None

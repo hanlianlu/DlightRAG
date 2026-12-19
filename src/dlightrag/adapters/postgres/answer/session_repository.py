@@ -128,10 +128,12 @@ INSERT INTO dlightrag_agent_session_entries (
 SELECT $1, $2, input.sequence, input.entry_id, input.parent_entry_id,
        input.entry_type, input.schema_version, input.entry_timestamp, input.payload_json,
        -- The words of one entry as a reader sees them: a message keeps its own text, and a Tool
-       -- result keeps content parts, so its own text parts are what a search reads. It is stored
+       -- result keeps content parts, so its own text parts are what a search reads, or the text
+       -- a reader is shown in their place where they are a protected Skill's (ADR 0061): an
+       -- index over the words themselves would let a phrase search find them. It is stored
        -- rather than derived on every read, so a search can be served by an index.
        CASE WHEN input.entry_type = 'tool_result'
-            THEN coalesce((
+            THEN coalesce(input.payload_json->>'reader_text', (
                    SELECT string_agg(part->>'text', E'\n')
                    FROM jsonb_array_elements(input.payload_json->'content') AS part
                    WHERE part ? 'text'

@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The single citation syntax shared by validation and all projections."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from html import escape
@@ -41,6 +41,24 @@ class CitationDocument:
         cursor = 0
         for citation in self.citations:
             parts.extend((self.text[cursor : citation.start], replacement(citation)))
+            cursor = citation.end
+        parts.append(self.text[cursor:])
+        return "".join(parts)
+
+    def retag(self, tags: Mapping[str, str]) -> str:
+        """The text with each marker read under another numbering, ``tags`` mapping old to new.
+
+        A marker the map lacks is removed, with the space before it: left as written it
+        could resolve to a different source of the new numbering.
+        """
+        parts: list[str] = []
+        cursor = 0
+        for citation in self.citations:
+            tag = tags.get(citation.key)
+            start = citation.start
+            if tag is None and start > cursor and self.text[start - 1] == " ":
+                start -= 1
+            parts += (self.text[cursor:start], "" if tag is None else f"[{tag}]")
             cursor = citation.end
         parts.append(self.text[cursor:])
         return "".join(parts)

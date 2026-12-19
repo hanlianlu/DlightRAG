@@ -7,17 +7,12 @@ application's registry satisfies these protocols; the engine states what it need
 and imports nothing from the application.
 """
 
-import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import ClassVar, Protocol
 
-from dlightrag.engine.ai.fingerprints import (
-    ModelInvocationFingerprint,
-    model_invocation_fingerprint,
-)
 from dlightrag.engine.ai.settings import (
     ChatModelSelector,
     EmbeddingSettings,
@@ -25,8 +20,6 @@ from dlightrag.engine.ai.settings import (
     RerankSettings,
 )
 from dlightrag.engine.dependencies import TransientDependencyError
-
-logger = logging.getLogger(__name__)
 
 #: The error kind of a Run whose Model Connection was revoked.
 MODEL_CONNECTION_REVOKED = "model_connection_revoked"
@@ -82,11 +75,6 @@ MODEL_CALL_REFUSALS: tuple[type[Exception], ...] = (
     ModelCredentialsUnreadableError,
     UnpinnedModelCallError,
 )
-
-
-class ModelsChangedError(RuntimeError):
-    """A Run accepted before the pin existed resolves at the head, and the head's models are not
-    the ones it was accepted with."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,33 +208,6 @@ def require_pin() -> str:
     return revision
 
 
-async def pinned_bindings(
-    source: BindingsSource,
-    revision: str | None,
-    *,
-    accepted_with: Iterable[tuple[ChatModelSelector, ModelInvocationFingerprint]] = (),
-) -> Bindings:
-    """The revision a Run was accepted with. A Run accepted before the pin existed has none: it
-    resolves at the head, and says so; where there is no head either, the Run defers as for any
-    dependency outage. Only such a Run compares ``accepted_with``, the models it was accepted
-    with, against the head's and refuses to run on others (:class:`ModelsChangedError`); a Run
-    with a pin never does."""
-    if revision is not None:
-        return await source.at(revision)
-    head = source.head()
-    if head is None:
-        raise NoModelConfiguredError
-    logger.info(
-        "A Run accepted before the Model Bindings pin resolves at the head %s", head.revision
-    )
-    for selector, fingerprint in accepted_with:
-        if model_invocation_fingerprint(head.options(selector)) != fingerprint:
-            raise ModelsChangedError(
-                f"the head's {selector} model is not the one it was accepted with"
-            )
-    return head
-
-
 __all__ = [
     "MODEL_CONNECTION_REVOKED",
     "NO_MODEL_CONFIGURED",
@@ -257,14 +218,12 @@ __all__ = [
     "ConnectionRevokedError",
     "EmbeddingSpaceChangedError",
     "ModelCredentialsUnreadableError",
-    "ModelsChangedError",
     "NoModelConfiguredError",
     "UnpinnedModelCallError",
     "WebAccount",
     "WebPosition",
     "WebStep",
     "current_pin",
-    "pinned_bindings",
     "pinned_to",
     "require_pin",
 ]

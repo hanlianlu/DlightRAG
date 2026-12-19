@@ -80,7 +80,7 @@ PROVIDERS_LLM: dict[str, ProviderSpec] = {
     "OpenRouter": ProviderSpec(
         "openai", "https://openrouter.ai/api/v1", default_model="google/gemini-4-hydrogen"
     ),
-    "Anthropic": ProviderSpec("anthropic", None, default_model="claude-sonnet-5"),
+    "Anthropic": ProviderSpec("anthropic", None, default_model="claude-sonnet-5-5"),
     "Gemini": ProviderSpec("gemini", None, default_model="gemini-4-hydrogen"),
     "Azure OpenAI": ProviderSpec("openai", None, requires_url=True),
     "Other (OpenAI-compatible)": ProviderSpec(
@@ -654,7 +654,8 @@ def _ask_web_keys(prompter: Prompter, label: str) -> list[str]:
     """One provider's interchangeable keys as a comma-separated run; at least one is required.
 
     The pool is what the provider rotates over; the ordered chain falls through to the next
-    provider only once every key in it has refused.
+    provider once every key the pool will try for the call has failed (a key cooling after a
+    refusal on credentials, credit or rate is not tried; when all are cooling, one is probed).
     """
     while True:
         raw = prompter.password(
@@ -1154,7 +1155,7 @@ OPTIONAL_FEATURES = (
     "  • Observability (OTLP): docs/configuration.md#observability, "
     "docs/operations.md#local-clickstack-observability\n"
     "  • Blob and AWS sources: docs/configuration.md#remote-sources\n"
-    "  • The global skills directory: docs/configuration.md#research-agent"
+    "  • The global skills directory: docs/configuration.md#agent"
 )
 
 
@@ -1638,30 +1639,6 @@ def run_home(console, prompter: Prompter, info: PlatformInfo) -> int:
             render_summary(console, summary)
 
 
-def retired_settings(env_path: Path | None = None, config_path: Path | None = None) -> list[str]:
-    """The settings ADR 0127 retired that .env or config.yaml still carries, by name."""
-    from dlightrag.application.config.sections import retired_variable_names
-
-    env_path = ENV_PATH if env_path is None else env_path
-    config_path = CONFIG_PATH if config_path is None else config_path
-    found: list[str] = []
-    if env_path.exists():
-        names = [
-            line.split("=", 1)[0].strip()
-            for line in env_path.read_text(encoding="utf-8").splitlines()
-            if "=" in line and not line.lstrip().startswith("#")
-        ]
-        found += retired_variable_names(names)
-    if config_path.exists():
-        data = _load_yaml12(_yaml(), config_path) or {}
-        models, answer = data.get("models") or {}, data.get("answer") or {}
-        found += [
-            f"models.{key}" for key in ("chat", "embedding", "rerank", "catalogue") if key in models
-        ]
-        found += ["answer.web_sources"] if "web_sources" in answer else []
-    return found
-
-
 def main(prompter: Prompter | None = None) -> int:
     from rich.console import Console
 
@@ -1680,14 +1657,6 @@ def main(prompter: Prompter | None = None) -> int:
     if failed:
         return 1
 
-    if retired := retired_settings():
-        console.print(
-            f"[red]This configuration still sets {', '.join(retired)}.[/red] Model and Web search "
-            "keys and roles live in the database now: move them with one `dlightrag-models apply` "
-            "document (docs/operations.md, Moving To Model Connections), then remove these. · "
-            "模型与网络搜索的密钥和角色已迁入数据库，请先迁移再删除这些设置"
-        )
-        return 1
     prompter = prompter or _questionary_prompter()
     info = detect_platform()
     try:

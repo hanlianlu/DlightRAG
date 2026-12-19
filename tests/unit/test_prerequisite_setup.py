@@ -205,6 +205,17 @@ def test_ask_model_accepts_provider_default_model_and_url(wiz):
     )
 
 
+def test_every_chat_default_is_a_model_of_the_catalogue(wiz):
+    catalogue = json.loads(
+        (_ROOT / "src/dlightrag/engine/ai/model_catalog.json").read_text(encoding="utf-8")
+    )
+    models = {entry["model"] for entry in catalogue["models"]}
+
+    defaults = {name: spec.default_model for name, spec in wiz.PROVIDERS_LLM.items()}
+
+    assert {name: model for name, model in defaults.items() if model and model not in models} == {}
+
+
 def test_embedding_defaults_are_first_class_models_with_known_dimensions(wiz):
     defaults = {
         name: spec.default_model for name, spec in wiz.PROVIDERS_EMBED.items() if spec.default_model
@@ -2057,42 +2068,7 @@ def test_start_over_stops_where_declined_or_where_the_setup_fails(
     assert wiz.run_start_over(_NullConsole(), _ScriptedPrompter(answers), _info(wiz)) == expected
 
 
-# --- retired settings, and a configuration that does not load ---------------
-def test_retired_settings_names_what_env_and_config_still_carry(wiz, tmp_path):
-    env, cfg = tmp_path / ".env", tmp_path / "config.yaml"
-    env.write_text(
-        "# DLIGHTRAG_MODELS__RERANK__X=1\nDLIGHTRAG_MODELS__CHAT=\n"
-        "DLIGHTRAG_ANSWER__WEB_SOURCES__EXA__API_KEYS=k\nDLIGHTRAG_MODELS__CHATTER=1\nKEEP=1\n",
-        encoding="utf-8",
-    )
-    cfg.write_text(
-        "models:\n  chat: {}\n  endpoint_policy: {}\nanswer:\n  web_sources: {}\n", encoding="utf-8"
-    )
-
-    assert wiz.retired_settings(env, cfg) == [
-        "DLIGHTRAG_ANSWER__WEB_SOURCES__EXA__API_KEYS",
-        "DLIGHTRAG_MODELS__CHAT",
-        "models.chat",
-        "answer.web_sources",
-    ]
-
-    env.write_text("KEEP=1\n", encoding="utf-8")
-    cfg.write_text("models:\n  endpoint_policy: {}\n", encoding="utf-8")
-    assert wiz.retired_settings(env, cfg) == []
-    assert wiz.retired_settings(tmp_path / "none.env", tmp_path / "none.yaml") == []
-
-
-def test_main_names_the_retired_settings_before_asking_anything(wiz, monkeypatch, capsys):
-    monkeypatch.setattr(wiz, "run_preflight", lambda: [])
-    monkeypatch.setattr(wiz, "models_status", lambda: pytest.fail("nothing is asked of the stack"))
-    wiz.ENV_PATH.write_text("DLIGHTRAG_MODELS__CHAT=\n", encoding="utf-8")
-
-    assert wiz.main(prompter=_ScriptedPrompter([])) == 1  # asked anything, it would run dry
-
-    said = " ".join(capsys.readouterr().out.split())
-    assert "DLIGHTRAG_MODELS__CHAT" in said and "Moving To Model Connections" in said
-
-
+# --- a configuration that does not load -------------------------------------
 def test_show_settings_prints_a_configuration_that_does_not_load_instead_of_raising(
     wiz, monkeypatch
 ):

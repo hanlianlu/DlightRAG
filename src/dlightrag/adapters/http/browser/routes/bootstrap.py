@@ -98,6 +98,9 @@ class WebBootstrap(ClientContractModel):
     # Whether this caller holds `models.manage`, so Settings offers them the Models page. A hint
     # for the page only: every Model Connections and Model Bindings route checks the action itself.
     can_manage_models: bool
+    # Whether this caller holds `runtime_policy.manage`, so Settings offers them the Runtime policies page.
+    # A hint for the page only: every Runtime Policy route checks the action itself.
+    can_manage_runtime_policies: bool
     # Web Push (ADR 0131 Decision 12): offered only when the deployment has a key ring, a VAPID
     # key pair, and the `notices` policy has `push` enabled.
     push_enabled: bool = False
@@ -250,6 +253,18 @@ async def build_web_bootstrap(
             exc_info=True,
         )
         can_manage_models = False
+    try:
+        await get_web_access_gate(request).check(AccessAction.RUNTIME_POLICY_MANAGE)
+        can_manage_runtime_policies = True
+    except AccessDeniedError:
+        can_manage_runtime_policies = False
+    except Exception:
+        logger.warning(
+            "The %s access check failed; the Runtime policies page is not offered",
+            AccessAction.RUNTIME_POLICY_MANAGE,
+            exc_info=True,
+        )
+        can_manage_runtime_policies = False
     push_vapid_public_key: str | None = None
     try:
         push_service = application.push
@@ -283,6 +298,7 @@ async def build_web_bootstrap(
         agent_effort=agent_effort,
         answer_feedback_enabled=feedback_offered,
         can_manage_models=can_manage_models,
+        can_manage_runtime_policies=can_manage_runtime_policies,
         push_enabled=push_vapid_public_key is not None,
         push_vapid_public_key=push_vapid_public_key,
         observability=observability,

@@ -7,11 +7,10 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any
 
-from dlightrag.application.answer.fast.composer import FastComposer
 from dlightrag.application.answer.resources.images import QueryImageDescriber
 from dlightrag.engine.agent.run.images import RunImagePolicy
 from dlightrag.engine.ai.bindings import Bindings, BrowserStep
-from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
+from dlightrag.engine.ai.capacity import ModelProfile
 from dlightrag.engine.ai.client_cache import ClientCache, ClientKey, Lease, Leased
 from dlightrag.engine.ai.completion import CompletionModel
 from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
@@ -82,14 +81,12 @@ class AnswerModelRuntime:
         settings: AnswerModelRuntimeSettings,
         scheduler: ModelScheduler,
         telemetry: Telemetry,
-        answer_image_policy: Callable[[ModelProfile], RunImagePolicy],
         vlm_image_policy: Callable[[ModelProfile], RunImagePolicy],
         vlm_profile: Callable[[Bindings], ModelProfile],
     ) -> None:
         self._settings = settings
         self._scheduler = scheduler
         self._telemetry = telemetry
-        self._answer_image_policy = answer_image_policy
         self._vlm_image_policy = vlm_image_policy
         self._vlm_profile = vlm_profile
         self._completions: ClientCache[CompletionModel] = ClientCache()
@@ -116,17 +113,6 @@ class AnswerModelRuntime:
             )
 
         return Leased(lease)
-
-    def fast_composer(self, profile: ModelProfile) -> FastComposer:
-        return FastComposer(
-            image_policy=self._answer_image_policy(profile),
-            model_profile=profile,
-            context_policy=CONTEXT_POLICY,
-        )
-
-    def answer_completion(self, bindings: Bindings) -> Leased[CompletionModel]:
-        """The model Fast answers with, which leases its client for each call."""
-        return self._completion(bindings, "query")
 
     def lease_tool_model(
         self,

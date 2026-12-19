@@ -68,6 +68,7 @@ from dlightrag.application.settings.projections import access_settings
 from dlightrag.application.skills import SkillProtection
 from dlightrag.application.web_conversations.service import WebConversationService
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
+from tests.support.standing import age_of, utc_now
 
 # Application imports its service types under TYPE_CHECKING only, so its property
 # annotations resolve against these names. A new service type fails loudly here.
@@ -218,7 +219,12 @@ class _ApplicationDouble(NonCallableMagicMock):
         assigned = self.__dict__.get("_assigned_access_control")
         if assigned is not None:
             return assigned
-        return access_control_from_settings(access_settings(self.config), creators=_NoCreators())
+        return access_control_from_settings(
+            access_settings(self.config),
+            creators=_NoCreators(),
+            standing_age=age_of(),
+            clock=utc_now,
+        )
 
     @access_control.setter
     def access_control(self, policy: AccessControl) -> None:

@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Parent Research tools for owner Profile Memory."""
+"""Parent agent tools for owner Profile Memory."""
 
 from __future__ import annotations
 

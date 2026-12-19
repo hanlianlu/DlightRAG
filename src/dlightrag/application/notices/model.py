@@ -89,6 +89,7 @@ SETTINGS_SECTIONS = (
     "language",
     "notifications",
     "models",
+    "policies",
 )
 
 

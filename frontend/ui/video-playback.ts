@@ -80,7 +80,7 @@ class DlVideoPlayback extends LightElement {
         <span class=${styles.body}>
           <span class=${styles.label}>${this.preview}</span>
           <span class=${styles.footer}>
-            <span class=${styles.provider}>${link.provider}</span>
+            <span class="dl-note">${link.provider}</span>
             ${awaiting || playing ? html`
               <button class="dl-btn" type="button" data-video-stop @click=${this.#stop}>
                 ${msg('Stop playback', {id: 'videoPlayback.stop'})}

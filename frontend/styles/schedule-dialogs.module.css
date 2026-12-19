@@ -235,9 +235,6 @@
   }
 
   .emptyBody {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
     margin: 0;
     max-width: 24rem;
   }
@@ -318,12 +315,9 @@
   /* One line that reads the choice back: its words, its zone, and what the server says of it. */
   .summary {
     align-items: center;
-    color: var(--color-text-muted);
     display: flex;
     flex-wrap: wrap;
-    font-size: var(--font-size-caption);
     gap: 0 var(--space-tight);
-    line-height: var(--line-height-control);
     margin: 0;
   }
 
@@ -347,12 +341,6 @@
 
   .advancedBody[hidden] {
     display: none;
-  }
-
-  .pair {
-    display: grid;
-    gap: var(--space-component);
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   /* A choice sits in the form's own rhythm: the primitive's face without its block margins. Its inline
@@ -401,6 +389,17 @@
     font-size: var(--font-size-detail);
     margin: 0;
     overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  /* A check command is the Agent's own line of shell, shown whole and as text: the family is the reset's. */
+  .command {
+    background: var(--color-bg-elevated);
+    border-radius: var(--radius-control);
+    color: var(--color-text-secondary);
+    font-size: var(--font-size-detail);
+    overflow-wrap: anywhere;
+    padding: var(--space-inline) var(--space-tight);
     white-space: pre-wrap;
   }
 
@@ -465,10 +464,27 @@
   }
 
   .reason {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
+    grid-column: 1 / -1;
+  }
+
+  /* What the run said of its result, and what it decided about the clock: each a line of the run's own
+   * words, shown as text, across the row under the slot, the state and the way into the conversation. */
+  .outcome,
+  .plan {
     grid-column: 1 / -1;
     overflow-wrap: anywhere;
+  }
+
+  .outcome {
+    align-items: baseline;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-inline) var(--space-tight);
+  }
+
+  .outcome[data-outcome='told'] {
+    color: var(--color-text-primary);
+    font-size: var(--font-size-detail);
   }
 
   .older {
@@ -544,10 +560,6 @@
     .frame[data-level='list'] .pane,
     .frame[data-level='pane'] .listCol {
       display: none;
-    }
-
-    .pair {
-      grid-template-columns: minmax(0, 1fr);
     }
   }
 }

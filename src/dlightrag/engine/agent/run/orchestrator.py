@@ -1,12 +1,13 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Capability-driven Research orchestrator.
+"""Capability-driven Agent orchestrator.
 
-A Research Run enters the agent loop: the model selects from the tools its Modules gave the Run
-and writes the answer when it stops calling tools. Fast has no tools and no loop, and is
-``fast/effects``.
+A Run enters the agent loop: the model selects from the tools its Modules gave the Run and
+writes the answer when it stops calling tools.
 """
 
+import asyncio
 import base64
+import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -50,7 +51,11 @@ from dlightrag.engine.agent.run.children.subagents import (
     ChildRequest,
     SubagentHost,
 )
-from dlightrag.engine.agent.run.compaction import CompactionCoordinator, CompactionUnavailable
+from dlightrag.engine.agent.run.compaction import (
+    CompactionCoordinator,
+    CompactionUnavailable,
+    RetainedTailHoldsEverything,
+)
 from dlightrag.engine.agent.run.composer import (
     Composition,
     Registry,
@@ -96,6 +101,7 @@ from dlightrag.engine.agent.session.fold import (
     project_session_messages,
 )
 from dlightrag.engine.agent.session.ids import EntryId, SessionId
+from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.session.projection import (
     AgentInputOverflowError,
     ContextProjection,
@@ -112,7 +118,10 @@ from dlightrag.engine.agent.session.runtime import (
 )
 from dlightrag.engine.agent.skill_delivery import DeliveryFindings, DeliveryLedger
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
-from dlightrag.engine.agent.skill_reads import sealed_skills_from_events, skill_reads_from_events
+from dlightrag.engine.agent.skill_reads import (
+    sealed_skills_from_events,
+    skill_loads_from_events,
+)
 from dlightrag.engine.agent.skills import SkillsBundle
 from dlightrag.engine.agent.tools.contracts import (
     AdmittedBytesReader,
@@ -138,7 +147,7 @@ from dlightrag.engine.ai.media import decode_image_base64, detect_image_mime
 from dlightrag.engine.ai.messages import AssistantTurn, ToolDefinition
 from dlightrag.engine.ai.providers.base import provider_input_tokens, usage_counters
 from dlightrag.engine.ai.telemetry import Telemetry
-from dlightrag.engine.evidence.ledger import EvidenceLedger
+from dlightrag.engine.evidence.ledger import ChildMerge, EvidenceLedger
 from dlightrag.engine.evidence.model import EvidenceItem
 from dlightrag.engine.runtime.agentspace import AgentspaceStore, SessionNoteRecord
 from dlightrag.engine.web_sources.service import WebChains
@@ -148,6 +157,9 @@ logger = logging.getLogger(__name__)
 ToolModel = ToolModelFunc
 StreamModel = Callable[..., AsyncIterator[str]]
 ProviderTextSink = Callable[[str], Awaitable[None]]
+#: The non-citable memory block for a Run in which these Skills are loaded: the harness knows
+#: memory only as the text this makes, and asks again when the Run loads another Skill.
+type RecallBlock = Callable[[tuple[str, ...]], Awaitable[str]]
 
 
 @dataclass(slots=True)
@@ -215,10 +227,9 @@ def _pending_repair(context: RuntimeContext) -> tuple[str, ...]:
 class RunOrchestrator:
     """The live wiring of one Run over the Modules it holds.
 
-    For a Research Run it composes the session's tools and context, answers the Agent Runtime's
-    calls to assemble, send and compact a request, and spawns Child Sessions. Every Run, Fast
-    included, admits its durable attachments to the image budget through it and has its Modules
-    closed by it.
+    It composes the session's tools and context, answers the Agent Runtime's calls to assemble,
+    send and compact a request, and spawns Child Sessions. Every Run admits its durable
+    attachments to the image budget through it and has its Modules closed by it.
     """
 
     def __init__(
@@ -287,8 +298,14 @@ class RunOrchestrator:
         #: rather than failing a Run that could still answer without its notes.
         self._memory_degradation: str | None = None
         self._subagent_host = subagent_host
+        #: The recall block the Run's requests carry, how it is made, and the Skills it was last made
+        #: for (None until the first request asks).
         self._memory_text = ""
+        self._recall: RecallBlock | None = None
+        self._recalled_for: tuple[str, ...] | None = None
+        self._recall_lock = asyncio.Lock()
         self._skills = skills
+        self._skill_digests: frozenset[str] | None = None
         # The reader's content gate for a published deliverable (ADR 0061); asked for the
         # process index only when an attach actually validates a file.
         self._protected_index = protected_index
@@ -412,8 +429,8 @@ class RunOrchestrator:
         """Why this Run may not mark its goal complete, from the attempt's own delivery evidence.
 
         A goal that loaded a Skill declaring a sealed artifact may not call complete while that
-        delivery is unattested: a skipped required read, a verifier that did not pass, or a refused
-        seal is evidence the objective is not finished. The refusal leaves the goal active so the
+        delivery is unattested: a refused seal, or none attested at all, is evidence the objective
+        is not finished (the gate reads the seal's state, not the reads or the verifier behind it). The refusal leaves the goal active so the
         next round can finish it; ``blocked`` remains the honest early exit. No Skill was loaded,
         or no sealed claim is implicated: completion is the model's call as before.
         """
@@ -465,9 +482,27 @@ class RunOrchestrator:
         lines = ledger.no_skill_delivery() if preview is None else preview.lines()
         return DeliveryFindings(lines=lines, unsealed_labels=labels)
 
-    def bind_recall(self, text: str) -> None:
-        """Attach the non-citable auto-recall block for this run."""
-        self._memory_text = text
+    def bind_recall(self, recall: RecallBlock) -> None:
+        """Attach how this Run's non-citable recall block is made for the Skills it has loaded."""
+        self._recall = recall
+
+    async def _refresh_recall(self) -> None:
+        """Recall the block again when the Run has loaded a Skill it has not recalled for.
+
+        A Skill's load is a recorded fact of the attempt's ledger, and what a Run remembers
+        depends on the kind of work it is doing, so the block follows the ledger. The compare
+        keeps a Run that loads nothing, or a request that loads nothing new, to the one recall.
+        """
+        if self._recall is None:
+            return
+        # One at a time: the Run's Children compose through this orchestrator too, and a recall
+        # that finished late must not put back the block of a set the ledger has already left.
+        async with self._recall_lock:
+            ledger = self._delivery_ledger
+            loaded = () if ledger is None else ledger.loaded_skills()
+            if loaded != self._recalled_for:
+                self._memory_text = await self._recall(loaded)
+                self._recalled_for = loaded
 
     def bind_agentspace(
         self,
@@ -493,11 +528,11 @@ class RunOrchestrator:
         return self._subagent_host
 
     # ------------------------------------------------------------------
-    # Research path
+    # Agent path
     # ------------------------------------------------------------------
 
     def runtime_answer(self, run: PreparedRun) -> tuple[tuple[EvidenceItem, ...], str, bool]:
-        """Return a completed Research answer and whether it is already visible."""
+        """Return a completed answer and whether it is already visible."""
         run.trace["agent_stop_reason"] = run.stop_reason
         text = run.last_turn.assistant.text if run.last_turn is not None else ""
         return run.evidence.items, text, run.streamed_terminal_text == text
@@ -515,6 +550,7 @@ class RunOrchestrator:
         told the projection cannot advance: the request is built against the projection
         the Run holds instead of asking for the same compaction again.
         """
+        await self._refresh_recall()
         self._record_working_fold(run, runtime_context.snapshot)
         tool_schema_tokens = declaration_tokens(tool.definition for tool in run.tools)
         # Anchor on what the provider billed for the previous request before
@@ -535,12 +571,15 @@ class RunOrchestrator:
         ):
             self._require_compactable_floor(run, tool_schema_tokens)
             return CompactionRequired()
-        messages = await run.context.control_turn(
+        composed = await run.context.control_turn(
             evidence=run.evidence,
             working=run.working,
         )
+        messages = composed.messages
         repair = _pending_repair(runtime_context)
         if repair:
+            # The repair envelope is this request's alone, after the tail: it is no part of the
+            # prefix the next request repeats.
             messages = [*messages, *run.context.repair_messages(repair)]
         max_tokens = run.context.output_allowance(
             messages,
@@ -555,6 +594,7 @@ class RunOrchestrator:
             tools=[asdict(tool.definition) for tool in run.tools],
             tool_choice="auto",
             max_tokens=max_tokens,
+            stable_prefix=composed.stable_prefix,
         )
 
     async def call_runtime_provider(
@@ -575,6 +615,8 @@ class RunOrchestrator:
         }
         if request.max_tokens is not None:
             kwargs["max_tokens"] = request.max_tokens
+        if request.stable_prefix is not None:
+            kwargs["stable_prefix"] = request.stable_prefix
         kwargs["model_profile"] = model_profile or self._model_profile
         selected_model = model_func if model_func is not None else self._model_func
         stream_turn = getattr(selected_model, "stream_turn", None)
@@ -592,6 +634,8 @@ class RunOrchestrator:
         attempt: int,
     ) -> CompactionResult:
         """Prepare one automatic checkpoint compaction for Runtime settlement."""
+        # A Run resumed while compacting reaches this before its first request is assembled.
+        await self._refresh_recall()
         snapshot = runtime_context.snapshot
         coordinator = self._compaction_coordinator(run)
         tail = self._context_policy.retained_tail_target(run.model_profile) // (
@@ -615,6 +659,17 @@ class RunOrchestrator:
             # within its hard limit for no reason a reader could act on.
             run.trace["compaction_declined"] = str(unavailable)
             return CompactionResult(declined=str(unavailable))
+        except RetainedTailHoldsEverything as kept:
+            if attempt < _compaction_attempt_limit(runtime_context):
+                raise
+            # The shortest tail the policy asks for still keeps all of it: as for a history that
+            # cannot shrink, the Run goes on with what it has.
+            run.trace["compaction_declined"] = str(kept)
+            return CompactionResult(declined=str(kept))
+        if self._delivery_ledger is not None:
+            # The turns before the boundary become a summary: a SKILL.md handed over there is no
+            # longer in front of the model, and a load after this one hands it over again.
+            self._delivery_ledger.record.void_shown()
         return CompactionResult(
             projection=projection,
             entry=CompactionEntry(
@@ -632,7 +687,6 @@ class RunOrchestrator:
                     outcome.call.payload(
                         role=run.model_role,
                         plan_digest=runtime_context.meta.plan_digest,
-                        answer_shape=runtime_context.meta.answer_shape,
                     )
                     if outcome.call is not None
                     else None
@@ -713,23 +767,69 @@ class RunOrchestrator:
         )
         run.stop_reason = provider_stop_reason or "model_stop"
 
-    def restore_delivery_record(self, events: Iterable[tuple[str, Mapping[str, Any]]]) -> None:
-        """Give a continued attempt's fresh ledger what the Run's earlier attempts recorded.
+    def record_settlement(
+        self,
+        tool_name: str,
+        *,
+        facts: Mapping[str, Any] | None,
+        failed: bool,
+        truncated: bool,
+        child: bool,
+    ) -> None:
+        """One Tool call settled: the delivery ledger records what it states of Skills and reads.
 
-        ``events`` are the Run's durable ``(event_type, payload)`` pairs: the Skill loads, and the
-        sealed artifacts a Skill's gate attested. A Run that loaded a Skill and was deferred must
-        still label its answer after the resume, and one whose sealed artifact the gate already
-        attested must not be labelled unsealed, so both are read back from the one record that
-        outlives an attempt, the way the reader's derivation reads them.
+        This is the settlement of a result the Runtime already fitted to the model's residual
+        capacity, so ``truncated`` says whether the model saw a prefix of the page the facts state,
+        which makes it neither a read nor a SKILL.md handed over, as the durable event says. ``child``
+        is a call of a Child Session, whose reads count in the Session and whose SKILL.md is not the
+        Session's own model's.
+        """
+        if self._delivery_ledger is not None:
+            self._delivery_ledger.record_call(
+                tool_name=tool_name, facts=facts, failed=failed, truncated=truncated, child=child
+            )
+
+    def restore_delivery_record(
+        self,
+        events: Iterable[tuple[str, Mapping[str, Any]]],
+        *,
+        session_runs: Iterable[Iterable[tuple[str, Mapping[str, Any]]]] = (),
+        retained_from: int | None = None,
+    ) -> None:
+        """Give a new attempt's fresh ledger what the Session's earlier records hold.
+
+        ``events`` are the Run's own durable ``(event_type, payload)`` pairs: the Skill loads, the
+        activations and the Skill documents read, and the sealed artifacts a Skill's gate attested. A
+        Run that loaded a Skill and was deferred must still label its answer after the resume, and one
+        whose sealed artifact the gate already attested must not be labelled unsealed, so all are read
+        back from the one record that outlives an attempt, the way the reader's derivation reads them.
+        ``session_runs`` are the same events of the Session's earlier Runs, oldest first: a required
+        read counts in the Session (ADR 0057), and a SKILL.md the Session was handed is not handed
+        again, so both are restored here and before the Run's own. ``retained_from`` is the first
+        entry of the Session the branch the Run continues still holds verbatim after a compaction, or
+        ``None`` where it was never compacted: a body given before it is summarized away, so the model
+        is handed the SKILL.md again if it loads the Skill again, and one given from it on is still in
+        front of the model and is not repeated.
         """
         if self._delivery_ledger is not None and self._skills is not None:
             recorded = tuple(events)
-            self._skills.restore_loads(self._delivery_ledger, skill_reads_from_events(recorded))
+            earlier = tuple(tuple(run) for run in session_runs)
+            self._delivery_ledger.restore_session(earlier)
+            # The file a Skill keeps the Session's source access in is the Session's, so a Skill an
+            # earlier Run activated has it kept here without a second load.
+            self._skills.restore_session_source_access(
+                self._delivery_ledger,
+                (call for run in earlier for call in skill_loads_from_events(run)),
+            )
+            self._skills.restore_loads(self._delivery_ledger, skill_loads_from_events(recorded))
+            self._delivery_ledger.restore_run(recorded)
             for skill in sealed_skills_from_events(recorded):
                 self._delivery_ledger.record_sealed_attestation(skill)
+            if retained_from is not None:
+                self._delivery_ledger.record.void_shown(retained_from=retained_from)
 
     # ------------------------------------------------------------------
-    # Research helpers
+    # Agent helpers
     # ------------------------------------------------------------------
 
     def prepare_run(
@@ -744,10 +844,10 @@ class RunOrchestrator:
     ) -> PreparedRun:
         """Build one run's memory and the tools bound to it, before any restore."""
         if self._model_func is None:
-            raise RuntimeError("Research answer requires a tool-capable model")
+            raise RuntimeError("Agent answer requires a tool-capable model")
         self._attachment_snapshots = dict(attachment_snapshots or {})
         evidence = EvidenceLedger(image_budget=self._image_budget)
-        trace = _fresh_research_trace()
+        trace = _fresh_trace()
         if self._memory_degradation is not None:
             # The Run proceeds without its notes; the trace is what says so.
             trace[SESSION_NOTES_DEGRADED_KEY] = self._memory_degradation
@@ -762,8 +862,12 @@ class RunOrchestrator:
                 history=conversation_history or PriorTurns(),
                 query_images=query_images,
                 resource_manifest=self._resource_manifest,
-                memory_text=self._memory_text,
-                contributions=() if skills is None else skills.context_contributions(child=False),
+                memory_text=lambda: self._memory_text,
+                contributions=()
+                if skills is None
+                else skills.context_contributions(
+                    child=False, workspace=self._workspace is not None
+                ),
                 system_sections=composition.system_sections(),
                 # Writing notes needs a workspace, so the habit rides the same composed-tool
                 # fact the guidance does: a read-only Child Session is told nothing about a
@@ -847,7 +951,7 @@ class RunOrchestrator:
         evidence = EvidenceLedger(image_budget=self._image_budget)
         if request.context == "parent" and context_snapshot.evidence_state:
             evidence.restore_ledger_state(context_snapshot.evidence_state)
-        trace = _fresh_research_trace()
+        trace = _fresh_trace()
         trace["child_context"] = request.context
         trace["child_model_role"] = request.model_role
         skills = self._skills
@@ -874,11 +978,11 @@ class RunOrchestrator:
                 history=history,
                 query_images=None,
                 resource_manifest=self._resource_manifest,
-                memory_text=self._memory_text,
+                memory_text=lambda: self._memory_text,
                 # The catalog is guidance for load_skill, so a Child narrowed away from
                 # it is not shown Skills it cannot load.
                 contributions=(
-                    skills.context_contributions(child=True)
+                    skills.context_contributions(child=True, workspace=self._workspace is not None)
                     if skills is not None and any(tool.name == "load_skill" for tool in tools)
                     else ()
                 ),
@@ -973,21 +1077,17 @@ class RunOrchestrator:
         subagent_host = self._subagent_host
         if subagent_host is not None and not child:
 
-            def merge_child(state: Any, child_id: str, call_id: str) -> tuple[str, ...]:
+            def merge_child(state: Any, child_id: str, call_id: str) -> ChildMerge:
                 # Replay must describe all admitted outcome sources, not only
                 # the chunks newly added in this process.
                 return evidence.merge_child_state(
                     state,
                     child_session_id=child_id,
                     parent_call_id=call_id,
-                ).handles
+                )
 
             subagent_host.merge_evidence = merge_child
         profile = model_profile or self._model_profile
-        # One read of the catalog the Run's Skills came from: what a Skill lets a Run publish is
-        # decided by the Skill, and publication is where it is enforced. A Child never attaches,
-        # and its composition shares the parent's, so it reads nothing here.
-        skills_catalog = None if child or self._skills is None else self._skills.catalog()
         run = RunServices(
             facts=self._facts,
             evidence=evidence,
@@ -1016,9 +1116,7 @@ class RunOrchestrator:
             else output_stage_factory(self._workspace),
             artifacts_root=self.artifact_root(),
             publication_limits=self._publication_limits,
-            protected_digests=(
-                frozenset() if skills_catalog is None else skills_catalog.protected_digests()
-            ),
+            protected_digests=self._protected_digests(),
             protected_index=self._protected_index,
             sealed_artifacts=(
                 () if child or self._skills is None else self._skills.sealed_artifact_contracts()
@@ -1034,6 +1132,14 @@ class RunOrchestrator:
             self._held = (pins, run)
         composition = compose(self._modules, pins, child=child, tool_names=tool_names)
         return bind(self._modules, pins, composition, run), composition
+
+    def _protected_digests(self) -> frozenset[str]:
+        """The Skill documents the Run may not hand over, read once per Run: a Child, which never
+        attaches but may upload, is held to them too."""
+        if self._skill_digests is None:
+            catalog = None if self._skills is None else self._skills.catalog()
+            self._skill_digests = frozenset() if catalog is None else catalog.protected_digests()
+        return self._skill_digests
 
     async def close_modules(self, end: RunEnd) -> None:
         """Close what the Run's Modules did, in the reverse of registry order."""
@@ -1076,6 +1182,15 @@ class RunOrchestrator:
             if workspace is not None and resource_id.startswith("spill_"):
                 if request.rendered:
                     return ToolResult.text(str(RenderedReadTargetError(resource_id)), is_error=True)
+                if (
+                    request.find is not None
+                    or request.offset is not None
+                    or request.limit is not None
+                ):
+                    return ToolResult.text(
+                        "a spilled output is read in order: continue it with its cursor",
+                        is_error=True,
+                    )
                 return read_committed_spill(workspace.spill_dir, resource_id, request.cursor)
             if base_reader is None:
                 return ToolResult.text("resource read is not available", is_error=True)
@@ -1086,7 +1201,7 @@ class RunOrchestrator:
     def _compaction_coordinator(self, run: PreparedRun) -> CompactionCoordinator:
         if run.model_role not in self._compaction:
             if run.stream_model_func is None:
-                raise RuntimeError("Research compaction requires a streaming model")
+                raise RuntimeError("Agent compaction requires a streaming model")
             self._compaction[run.model_role] = CompactionCoordinator(
                 model_profile=run.model_profile,
                 context_policy=self._context_policy,
@@ -1115,17 +1230,30 @@ class RunOrchestrator:
             raise RunInputOverflowError(str(exc)) from exc
 
 
-def _fresh_research_trace() -> dict[str, Any]:
+def _compaction_attempt_limit(runtime_context: RuntimeContext) -> int:
+    """The attempts the Run's pinned Plan allows one compaction."""
+    return AgentRunPlan.from_payload(
+        json.loads(runtime_context.meta.plan_json)
+    ).compaction_attempt_limit
+
+
+def fresh_prompt_cache() -> dict[str, int]:
+    """The Run trace's prompt-cache counters before any turn: ``_record_prompt_cache`` adds to them."""
+    return {
+        "turns": 0,
+        "prompt_tokens": 0,
+        "cache_hit_tokens": 0,
+        "cache_write_tokens": 0,
+        "cold_turns": 0,
+    }
+
+
+def _fresh_trace() -> dict[str, Any]:
     return {
         "agent_turns": 0,
         "web_search_cost_dollars": 0.0,
         "tool_observations": [],
-        "prompt_cache": {
-            "turns": 0,
-            "prompt_tokens": 0,
-            "cache_hit_tokens": 0,
-            "cold_turns": 0,
-        },
+        "prompt_cache": fresh_prompt_cache(),
     }
 
 

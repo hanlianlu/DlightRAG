@@ -87,7 +87,7 @@ it('owns Sources state, selection, commands, and focus restoration through its p
   expect(inspector.querySelector('#panel-title')?.textContent).to.equal('Sources');
   expect(panel.hasAttribute('aria-label')).to.equal(false);
   expect(panel.hasAttribute('aria-modal')).to.equal(false);
-  expect(panel.querySelector('[aria-expanded="true"]')).not.to.equal(null);
+  expect(panel.querySelector('[aria-expanded="true"]') !== null).to.equal(true);
 
   buttonNamed(inspector, 'Show all')?.click();
   await waitFor(() => buttonNamed(inspector, 'Collapse all') !== null);
@@ -96,7 +96,7 @@ it('owns Sources state, selection, commands, and focus restoration through its p
   buttonNamed(inspector, 'Close panel')?.click();
   await new Promise((resolve) => requestAnimationFrame(resolve));
   expect(inspector.open).to.equal(false);
-  expect(document.activeElement).to.equal(returnFocus);
+  expect(document.activeElement === returnFocus).to.equal(true);
 });
 
 async function scrollableSources(): Promise<{
@@ -140,7 +140,7 @@ for (const chunkId of [undefined, '1']) {
       await inspector.openSources(answer, '12', chunkId);
       await sources.updateComplete;
 
-      expect(sources.querySelector('[data-ref="12"][data-expanded]')).not.to.equal(null);
+      expect(sources.querySelector('[data-ref="12"][data-expanded]') !== null).to.equal(true);
       if (chunkId) expect(sources.activeChunk).to.equal(chunkId);
       const target = sources.querySelector<HTMLElement>(selector)!;
       const viewport = content.getBoundingClientRect();
@@ -186,7 +186,7 @@ it('owns compact dialog semantics, entry focus, Escape, and typed state', async 
   const panel = inspector.querySelector<HTMLElement>('aside[aria-labelledby="panel-title"]')!;
   expect(panel.getAttribute('role')).to.equal('dialog');
   expect(panel.getAttribute('aria-modal')).to.equal('true');
-  expect(document.activeElement).to.equal(buttonNamed(inspector, 'Close panel'));
+  expect(document.activeElement === buttonNamed(inspector, 'Close panel')).to.equal(true);
 
   document.dispatchEvent(new KeyboardEvent('keydown', {
     key: 'Escape', bubbles: true, cancelable: true,
@@ -218,9 +218,9 @@ it('keeps the compact Files drawer trap on its Workspace actions disclosure', as
   // The collapsed disclosure is the drawer's last Tab stop: its hidden actions are not.
   summary.focus();
   tab(false);
-  expect(document.activeElement).to.equal(first);
+  expect(document.activeElement === first).to.equal(true);
   tab(true);
-  expect(document.activeElement).to.equal(summary);
+  expect(document.activeElement === summary).to.equal(true);
 });
 
 it('activates and pauses Files content with the panel', async () => {
@@ -246,7 +246,7 @@ it('activates and pauses Files content with the panel', async () => {
   expect(panel.getAttribute('aria-labelledby')).to.equal(title.id);
   expect(panel.hasAttribute('aria-label')).to.equal(false);
   expect(files.active).to.equal(true);
-  expect(inspector.querySelector('[data-upload-file-action]')).not.to.equal(null);
+  expect(inspector.querySelector('[data-upload-file-action]') !== null).to.equal(true);
 
   ingestStore.set('secondary');
   await inspector.openFiles();
@@ -373,7 +373,7 @@ it('keeps what the reader has open when the Run on show has its Child agents ope
   expect(dock().source).to.equal(second);
   await waitFor(() => dock().textContent!.includes('Main agent'));
   await waitFor(() => dock().querySelector('[data-agent-session="main"]')?.getAttribute('aria-current') === 'true');
-  expect(dock().querySelector('dl-agent-session textarea, dl-agent-session form'), 'the Inspector only reads').to.equal(null);
+  expect(dock().querySelector('dl-agent-session textarea, dl-agent-session form') === null, 'the Inspector only reads').to.equal(true);
 });
 
 it('closes Child agents with their conversation and leaves workspace Files open', async () => {

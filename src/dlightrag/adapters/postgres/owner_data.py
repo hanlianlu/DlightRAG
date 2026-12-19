@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import shutil
@@ -47,10 +48,17 @@ from dlightrag.adapters.postgres.owner_data_corpora import (
     corpus_deletion_deliverer,
 )
 from dlightrag.adapters.postgres.owner_data_sweep import SweptPackage, sweep_expired_exports
-from dlightrag.application.access.principal import owner_id_from_principal
+from dlightrag.application.access.principal import is_owner_id, owner_id_from_principal
 from dlightrag.application.config.loading import get_config, load_config, set_config
 from dlightrag.application.config.sections import DlightragConfig
-from dlightrag.engine.agent.run.agentspace import owner_shard, resolve_agentspace_root, run_root
+from dlightrag.application.settings.projections import owner_skills_root
+from dlightrag.engine.agent.run.agentspace import (
+    AgentspaceIntegrityError,
+    owner_shard,
+    reclaim_owner_session_heads,
+    resolve_agentspace_root,
+    run_root,
+)
 from dlightrag.engine.agent.skills import owner_skill_root
 
 logger = logging.getLogger(__name__)
@@ -60,6 +68,7 @@ _OWNER_COLUMN_BY_TABLE: dict[str, str] = {
     "web_conversations": "principal_id",
     "web_conversation_turns": "principal_id",
     "web_conversation_commands": "principal_id",
+    "web_conversation_messages": "principal_id",
     # A reader's receipts for Notices (ADR 0131): theirs even where the Notice is the deployment's.
     "dlightrag_notice_reads": "reader_owner_id",
 }
@@ -160,6 +169,7 @@ class ExportOutcome:
     left_in_place: tuple[str, ...]
     blob_count: int
     expires_at: datetime
+    skill_files: int = 0
 
 
 @dataclass(frozen=True)
@@ -180,6 +190,8 @@ class EraseOutcome:
     left_in_place: tuple[str, ...]
     corpora_deletion_runs: tuple[str, ...] = ()
     corpora_already_gone: tuple[str, ...] = ()
+    #: The Sessions' committed head trees (the files a Session carries between Runs) removed.
+    session_head_trees: int = 0
 
 
 #: The ledger's operations, in one tuple, which the table's check reads. A sweep is
@@ -376,7 +388,7 @@ async def record_sweep_receipts(
 
 
 async def export_owner(
-    conn: Any, *, owner_id: str, out_dir: Path, owner_skills_root: Path | None = None
+    conn: Any, *, owner_id: str, out_dir: Path, owner_skills_root: Path
 ) -> ExportOutcome:
     """Write everything one owner holds, minus the credentials, and receipt it.
 
@@ -384,6 +396,9 @@ async def export_owner(
     their files as they are; the key ring and the sealed columns it opens are the
     one class an export states and refuses.
     """
+    # The owner's Skills directory is named by the id, so it is resolved (and the id refused if it
+    # is not one name) before the package is begun.
+    skills_dir = owner_skill_root(owner_skills_root, owner_id)
     request_id = uuid.uuid4()
     requested_at = datetime.now(UTC)
     expires_at = requested_at + timedelta(days=_EXPORT_TTL_DAYS)
@@ -410,7 +425,7 @@ async def export_owner(
             for row in rows:
                 handle.write(json.dumps(dict(row), default=str, ensure_ascii=False) + "\n")
     blob_count = await _export_blobs(conn, owner_id=owner_id, target=target)
-    skill_files = _export_owner_skills(owner_skills_root, owner_id=owner_id, target=target)
+    skill_files = _export_owner_skills(skills_dir, target=target)
     manifest = {
         "owner_id": owner_id,
         "request_id": str(request_id),
@@ -442,7 +457,8 @@ async def export_owner(
         line=None,
         region=None,
         outcome="completed",
-        counts=counts | {"blobs": blob_count, "expires_at": expires_at.isoformat()},
+        counts=counts
+        | {"blobs": blob_count, "skill_files": skill_files, "expires_at": expires_at.isoformat()},
         left_in_place=_CORPUS_TABLES,
         requested_at=requested_at,
     )
@@ -455,14 +471,16 @@ async def export_owner(
         left_in_place=_CORPUS_TABLES,
         blob_count=blob_count,
         expires_at=expires_at,
+        skill_files=skill_files,
     )
 
 
-def _export_owner_skills(root: Path | None, *, owner_id: str, target: Path) -> int:
-    """Copy the owner's own Skills shard into the package, path for path."""
-    if root is None:
-        return 0
-    shard = owner_skill_root(root, owner_id)
+def _export_owner_skills(shard: Path, *, target: Path) -> int:
+    """Copy the owner's own Skills directory into the package, path for path.
+
+    An owner who never published a Skill has no such directory, and the package carries none:
+    the count says so, 0.
+    """
     if not shard.is_dir():
         return 0
     written = 0
@@ -525,7 +543,7 @@ async def erase_owner(
     owner_id: str,
     telemetry: TelemetryEraser | None,
     workspace_root: Path | None,
-    owner_skills_root: Path | None,
+    owner_skills_root: Path,
     line: str | None = None,
     region: str | None = None,
     executor: str = "operator",
@@ -536,9 +554,11 @@ async def erase_owner(
     """Remove everything one owner holds, then say what was left for the customer.
 
     The order is deliberate: rows first so no reader can resolve the owner, and
-    the filesystem after, which leaves an interrupted erase as orphaned trees
-    the reclaimer already knows how to sweep rather than as rows pointing at
-    content that is gone.
+    the filesystem after, which leaves an interrupted erase as orphaned Run trees
+    and head trees the reclaimer's sweep already knows how to collect (the head
+    trees of a Session whose row is gone, once they have been untouched for the
+    tree clock) rather than as rows pointing at content that is gone. A second
+    run of the erase removes what an interrupted one left at once.
 
     The Corpus Workspaces the requester created are covered by default — on B2C
     the creator is the data subject, and "delete everything about me" includes
@@ -548,6 +568,9 @@ async def erase_owner(
     the Corpus Mutation lane (`corpora`), whose id goes in the receipt.
     """
     approval = require_customer_approval(line=line, customer_approval=customer_approval)
+    # Resolved before anything is removed: the id names a directory, and one that is not a single
+    # name must stop the erase here, not after the rows are gone.
+    skills_dir = owner_skill_root(owner_skills_root, owner_id)
     request_id = uuid.uuid4()
     requested_at = datetime.now(UTC)
     busy = await conn.fetchval(
@@ -601,15 +624,21 @@ async def erase_owner(
             )
         ]
         deleted = await _delete_owner_rows(conn, owner_id=owner_id)
-        workspace_roots, orphans = _remove_workspace_roots(
+        session_head_trees, heads_left = _remove_session_head_trees(
+            workspace_root, owner_id=owner_id
+        )
+        workspace_roots, roots_left = _remove_workspace_roots(
             workspace_root, owner_id=owner_id, run_ids=run_ids
         )
-        skills_removed = _remove_owner_skills(owner_skills_root, owner_id=owner_id)
-        if orphans:
-            # An orphan tree carries no Run row, so it cannot be attributed to this
-            # owner: a shard is a hash prefix two owners can share. It is named
-            # rather than deleted, and the reclaimer sweeps it on its own clock.
-            left_in_place.append(f"{orphans} orphan tree(s) under the owner's shard")
+        skills_removed = _remove_owner_skills(skills_dir)
+        if heads_left:
+            # Said, not swallowed: these are the owner's own files, and a second run finishes them.
+            left_in_place.append("the owner's Session head trees (they could not be removed)")
+        if roots_left:
+            # Said, not swallowed: these are the owner's own Run trees, and a second run finishes them.
+            left_in_place.append(
+                f"{roots_left} of the owner's Agent Workspace tree(s) (they could not be removed)"
+            )
         if telemetry is not None:
             telemetry_rows = await telemetry(owner_id=owner_id)
         # Last, so the delivery cannot be undone by the erase that asked for it:
@@ -651,11 +680,12 @@ async def erase_owner(
         counts=deleted
         | {
             "workspace_roots": workspace_roots,
+            "session_head_trees": session_head_trees,
             "owner_skill_trees": skills_removed,
             "telemetry_rows": telemetry_rows,
             # "skipped" is not "nothing to erase": the ledger says which it was.
             "telemetry": "skipped" if telemetry is None else "erased",
-            "orphan_trees_left": orphans,
+            "workspace_roots_left": roots_left,
             "erase_due_at": (requested_at + timedelta(days=_ERASE_PROMISE_DAYS)).isoformat(),
             # The corpus deletions are delivered, not done: these Run ids are what
             # the 30-day promise is checked against once they reach a terminal state.
@@ -675,6 +705,7 @@ async def erase_owner(
         left_in_place=tuple(left_in_place),
         corpora_deletion_runs=tuple(deletion_runs),
         corpora_already_gone=tuple(already_gone),
+        session_head_trees=session_head_trees,
     )
 
 
@@ -791,14 +822,19 @@ async def created_corpus_workspaces(conn: Any, *, owner_id: str) -> tuple[Corpus
 def _remove_workspace_roots(
     root: Path | None, *, owner_id: str, run_ids: Sequence[str]
 ) -> tuple[int, int]:
-    """Remove the owner's Agent Workspace trees, and count the trees that stayed.
+    """Remove the owner's Agent Workspace trees: how many went, and how many stayed.
 
-    A tree counts as removed only when it is gone afterwards: a sweep that quietly
-    failed must not end up in a receipt that says the filesystem is clean.
+    The trees are named by the Run ids the owner's own rows held, so only the owner's are
+    counted. A tree whose Run row was already gone has nothing that attributes it to this owner
+    (a shard is a hash prefix owners share, and a Run tree carries no owner): it is neither
+    removed nor counted here, and the orphan sweep finds it. A tree counts as removed only when it
+    is gone afterwards, so a sweep that quietly failed does not end up in a receipt that says the
+    filesystem is clean.
     """
     if root is None:
         return 0, 0
     removed = 0
+    left = 0
     for run_id in run_ids:
         path = run_root(root, owner_id, run_id)
         if not path.exists():
@@ -807,26 +843,37 @@ def _remove_workspace_roots(
             shutil.rmtree(path)
         except OSError:
             logger.warning("Failed to remove Agent Workspace %s", path, exc_info=True)
-        if not path.exists():
+        if path.exists():
+            left += 1
+        else:
             removed += 1
-    shard = root / owner_shard(owner_id)
-    orphans = 0
-    if shard.exists():
-        known = set(run_ids)
-        orphans = sum(1 for entry in shard.iterdir() if entry.is_dir() and entry.name not in known)
-        if not orphans:
-            try:
-                shard.rmdir()
-            except OSError:
-                logger.warning("Failed to remove an empty Workspace shard %s", shard)
-    return removed, orphans
+    # The shard goes only when nothing of any owner is left in it.
+    with contextlib.suppress(OSError):
+        (root / owner_shard(owner_id)).rmdir()
+    return removed, left
 
 
-def _remove_owner_skills(root: Path | None, *, owner_id: str) -> int:
-    """Remove the owner's Skills shard, and report whether it is gone."""
+def _remove_session_head_trees(root: Path | None, *, owner_id: str) -> tuple[int, bool]:
+    """Remove the owner's Session head trees: how many went, and whether any stayed.
+
+    The path is the owner's own (`<shard>/<owner tag>/_session-heads`), built from the id and
+    checked to lie under the root; no Run row or Session row is needed to find it, which is why
+    an erase can run again for an owner whose rows are long gone. A removal that failed is
+    reported as left rather than counted.
+    """
     if root is None:
-        return 0
-    path = owner_skill_root(root, owner_id)
+        return 0, False
+    try:
+        return reclaim_owner_session_heads(root, owner_id), False
+    except OSError, AgentspaceIntegrityError:
+        logger.warning("Failed to remove the owner's Session head trees", exc_info=True)
+        return 0, True
+
+
+def _remove_owner_skills(path: Path) -> int:
+    """Remove the owner's Skills directory: 1 when one was there and is gone, 0 when there was none
+    or it stayed (the failure is logged).
+    """
     if not path.exists():
         return 0
     try:
@@ -905,8 +952,12 @@ async def _on_domain_pool[T](
 async def _run_export(args: argparse.Namespace, config: DlightragConfig) -> None:
     out_dir = Path(args.out).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    skills_root = owner_skills_root(config)
     outcome = await _on_domain_pool(
-        config, lambda conn: export_owner(conn, owner_id=args.owner, out_dir=out_dir)
+        config,
+        lambda conn: export_owner(
+            conn, owner_id=args.owner, out_dir=out_dir, owner_skills_root=skills_root
+        ),
     )
     total = sum(outcome.rows.values())
     print(f"Exported owner {outcome.owner_id} to {outcome.path}: {total} row(s).")
@@ -914,6 +965,7 @@ async def _run_export(args: argparse.Namespace, config: DlightragConfig) -> None
         if count:
             print(f"  {table}: {count}")
     print(f"  blobs: {outcome.blob_count}")
+    print(f"  skill files: {outcome.skill_files}")
     for table, columns in sorted(outcome.withheld_columns.items()):
         print(f"  withheld from {table}: {', '.join(columns)}")
     print(f"Receipt: {outcome.request_id}")
@@ -928,8 +980,7 @@ async def _run_erase(args: argparse.Namespace, config: DlightragConfig) -> None:
         execution_environment=config.answer.agent.execution_environment,
         workspace_root=config.answer.agent.workspace_root,
     )
-    skills_root_value = config.answer.agent.owner_skills_root
-    skills_root = Path(skills_root_value).expanduser().resolve() if skills_root_value else None
+    skills_root = owner_skills_root(config)
     telemetry: TelemetryEraser | None = None
     if not args.no_telemetry:
         settings = config.observability.telemetry_erasure
@@ -972,7 +1023,8 @@ async def _run_erase(args: argparse.Namespace, config: DlightragConfig) -> None:
         await pg_pool.close()
     removed = sum(outcome.deleted.values())
     print(
-        f"Erased owner {outcome.owner_id}: {removed} row(s), {outcome.workspace_roots} workspace root(s)."
+        f"Erased owner {outcome.owner_id}: {removed} row(s), {outcome.workspace_roots} workspace "
+        f"root(s), {outcome.session_head_trees} Session head tree(s)."
     )
     for table, count in sorted(outcome.deleted.items()):
         if count:
@@ -1104,10 +1156,18 @@ def resolve_owner(args: argparse.Namespace) -> str:
     """The owner id from `--owner`, or derived from `--principal` and `--issuer`."""
     if bool(args.principal) != bool(args.issuer):
         raise SystemExit("--principal and --issuer are given together")
-    if args.owner and args.principal:
+    if args.owner is not None and args.principal:
         raise SystemExit("give --owner or --principal/--issuer, not both")
-    if args.owner:
-        return str(args.owner)
+    if args.owner is not None:
+        owner = str(args.owner)
+        if not is_owner_id(owner):
+            # The id names directories on disk (the owner's Skills shard), so a value that is not
+            # the form the runtime projects is refused before anything is looked for with it.
+            raise SystemExit(
+                "--owner must be an owner id as the runtime projects it: 64 lowercase hex "
+                "digits. Give --principal with --issuer to derive it from a jwt subject."
+            )
+        return owner
     if args.principal:
         return owner_id_from_principal(
             auth_mode="jwt", user_id=str(args.principal), issuer=str(args.issuer)

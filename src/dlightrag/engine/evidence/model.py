@@ -136,8 +136,6 @@ class VisualRef:
     recorded: bool = False
     sidecar_type: str | None = None
     sidecar_id: str | None = None
-    #: Fast only: whether the answer model was sent the picture.
-    sent: bool | None = None
 
     @property
     def has_asset(self) -> bool:
@@ -174,15 +172,9 @@ class PassageItem:
         return self.visual is not None and self.visual.pixels
 
     @property
-    def pictured(self) -> bool:
-        """A picture backs the passage: this process holds its pixels, or the answer model was
-        sent them. A restored ledger holds no pixels and still knows what its model saw."""
-        return self.visual is not None and (self.visual.pixels or self.visual.sent is True)
-
-    @property
     def claimless(self) -> bool:
         """The text is only Markdown headings and no picture backs it, so no claim stands on it."""
-        if not self.chunk_id or self.pictured:
+        if not self.chunk_id or self.pixels:
             return False
         lines = [line.strip() for line in self.text.split("\n") if line.strip()]
         return bool(lines) and all(_HEADING_LINE.match(line) for line in lines)

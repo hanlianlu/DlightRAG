@@ -111,8 +111,7 @@
           "source_ref": "",
           "url": "/images/shot.png",
           "thumbnail_url": "/images/shot.png",
-          "label": "Evidence",
-          "answer_image_sent": true
+          "label": "Evidence"
         },
         "inline": true,
         "slot": 2

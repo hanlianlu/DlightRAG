@@ -8,7 +8,9 @@ from dlightrag.application.answer.results import (
     store_answer_result,
 )
 from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER, ProtectedTextIndex
+from dlightrag.engine.evidence.access import SourceAccess
 from dlightrag.engine.evidence.citations.contracts import ChunkSnippet, SourceReference
+from tests.support.reader_gate import reader_of
 
 
 def test_settled_bindings_round_trip_and_place_only_real_references() -> None:
@@ -40,7 +42,7 @@ def test_settled_bindings_round_trip_and_place_only_real_references() -> None:
         artifact_outcome={"status": "failed", "issues": []},
     )
 
-    projected = project_answer_result(stored, run_id="run-1")
+    projected = project_answer_result(stored, run_id="run-1", reader=reader_of())
     assert projected["answer"] == answer
     assert projected["artifact_bindings"] == binding
     assert projected["parts"][0] == {"type": "markdown", "text": answer}
@@ -55,7 +57,11 @@ def test_settled_bindings_round_trip_and_place_only_real_references() -> None:
     assert AnswerResponse.model_validate(projected).artifact_bindings == binding
 
     done = render_done_event(
-        {"result": stored}, downloadable_workspaces=None, visual_workspaces=None, run_id="run-1"
+        {"result": stored},
+        downloadable_workspaces=None,
+        visual_workspaces=None,
+        run_id="run-1",
+        reader=reader_of(),
     )
     assert done.presentation is not None
     assert done.presentation.answer_text == answer
@@ -90,7 +96,7 @@ def test_usage_and_evidence_round_trip_on_every_projection() -> None:
         "sources": 0,
     }
     restored = restore_answer_result(stored)
-    projected = project_answer_result(stored)
+    projected = project_answer_result(stored, reader=reader_of())
     assert restored.usage == stored["usage"]
     assert restored.evidence == stored["evidence"]
     assert projected["usage"] == stored["usage"]
@@ -129,21 +135,14 @@ def test_artifact_source_snapshots_round_trip_by_resource_id() -> None:
     )
 
     projected = project_artifact_sources(
-        stored,
-        resource_id="artifact-appendix",
+        stored, resource_id="artifact-appendix", reader=reader_of()
     )
 
     assert list(stored["artifact_sources"]) == ["artifact-appendix"]
     assert [value.id for value in projected] == ["2"]
     assert projected[0].chunks is not None
     assert projected[0].chunks[0].content == "Appendix evidence."
-    assert (
-        project_artifact_sources(
-            stored,
-            resource_id="other-artifact",
-        )
-        == []
-    )
+    assert project_artifact_sources(stored, resource_id="other-artifact", reader=reader_of()) == []
 
 
 def test_parts_derive_artifact_and_inline_evidence_placements() -> None:
@@ -177,9 +176,7 @@ def test_parts_derive_artifact_and_inline_evidence_placements() -> None:
     }
 
     projected = project_answer_result(
-        stored,
-        run_id="run-1",
-        artifact_url_prefix="/answer",
+        stored, run_id="run-1", artifact_url_prefix="/answer", reader=reader_of()
     )
 
     assert [part["type"] for part in projected["parts"]] == [
@@ -260,7 +257,7 @@ def test_a_reader_projection_masks_a_protected_document_in_the_answer_and_contex
         image_descriptions=[],
     )
 
-    projected = project_answer_result(stored, mask_reader_text=index.mask)
+    projected = project_answer_result(stored, reader=reader_of(index))
 
     assert _PROTECTED_DOCUMENT not in projected["answer"]
     assert MASK_PLACEHOLDER in projected["answer"]
@@ -317,7 +314,7 @@ def test_a_projection_without_contexts_does_not_pay_the_gate_for_them() -> None:
         image_descriptions=[],
     )
 
-    projected = project_answer_result(stored, mask_reader_text=index.mask, include_contexts=False)
+    projected = project_answer_result(stored, include_contexts=False, reader=reader_of(index))
 
     assert projected["contexts"] == {}
     assert MASK_PLACEHOLDER in projected["answer"]
@@ -360,9 +357,7 @@ def test_artifact_source_citations_pass_the_reader_content_gate() -> None:
     )
 
     projected = project_artifact_sources(
-        stored,
-        resource_id="artifact-report",
-        mask_reader_text=index.mask,
+        stored, resource_id="artifact-report", reader=reader_of(index)
     )
 
     assert projected[0].id == "1"
@@ -372,7 +367,7 @@ def test_artifact_source_citations_pass_the_reader_content_gate() -> None:
     assert projected[1].chunks is not None
     assert projected[1].chunks[0].content == "Revenue of twelve million."
     # A caller that does not pass a gate -- the model's own reads -- still gets the record.
-    ungated = project_artifact_sources(stored, resource_id="artifact-report")
+    ungated = project_artifact_sources(stored, resource_id="artifact-report", reader=reader_of())
     assert ungated[0].chunks is not None
     assert ungated[0].chunks[0].content == _PROTECTED_DOCUMENT
 
@@ -388,6 +383,146 @@ def test_a_reproduction_split_into_markdown_links_is_withheld() -> None:
     linked = "".join(f"[{document[offset : offset + 40]}](#)" for offset in range(0, 400, 40))
     stored = {"answer": linked, "sources": [], "contexts": {"chunks": []}}
 
-    projected = project_answer_result(stored, mask_reader_text=index.mask)
+    projected = project_answer_result(stored, reader=reader_of(index))
 
     assert projected["answer"] == MASK_PLACEHOLDER
+
+
+def _cited(source_id: str, uri: str) -> SourceReference:
+    return SourceReference(
+        id=source_id,
+        title=f"Source {source_id}",
+        type="web",
+        source_uri=uri,
+        workspace="__web_search__",
+        download_locator="",
+        cited_chunk_ids=[f"chunk-{source_id}"],
+        chunks=[ChunkSnippet(chunk_id=f"chunk-{source_id}", content="Cited.")],
+    )
+
+
+FILING = "https://filings.example.org/annual"
+RELEASE = "https://press.example.org/release"
+AT_HOME = "local://default/notes.pdf"
+
+
+def test_how_far_a_run_reached_each_source_is_kept_and_stated_beside_the_source() -> None:
+    stored = store_answer_result(
+        answer="Answer [1] [2] [3].",
+        contexts={},
+        sources=[_cited("1", FILING), _cited("2", RELEASE), _cited("3", AT_HOME)],
+        evidence_images=[],
+        trace={},
+        image_descriptions=[],
+        source_access=[
+            # The filing was opened under its own address and cited under one it was given.
+            SourceAccess(
+                "https://cdn.example.org/annual.pdf",
+                "res-1",
+                "read",
+                given_urls=(FILING,),
+            ),
+            SourceAccess(RELEASE, None, "excerpt"),
+        ],
+    )
+
+    projected = project_answer_result(stored, reader=reader_of())
+
+    assert stored["source_access"] == [
+        {
+            "url": "https://cdn.example.org/annual.pdf",
+            "resource_id": "res-1",
+            "access": "read",
+            "given_urls": [FILING],
+        },
+        {"url": RELEASE, "resource_id": None, "access": "excerpt"},
+    ]
+    assert [source.get("access") for source in projected["sources"]] == ["read", "excerpt", None]
+    # A source the record does not name states none, and says so by leaving the key out.
+    assert "access" not in projected["sources"][2]
+    assert restore_answer_result(stored).sources[0].source_uri == FILING
+
+
+def test_a_result_settled_before_the_record_was_kept_states_no_access_for_any_source() -> None:
+    stored = store_answer_result(
+        answer="Answer [1].",
+        contexts={},
+        sources=[_cited("1", FILING)],
+        evidence_images=[],
+        trace={},
+        image_descriptions=[],
+    )
+    older = {key: value for key, value in stored.items() if key != "source_access"}
+
+    projected = project_answer_result(older, reader=reader_of())
+
+    assert stored["source_access"] == []
+    assert "access" not in projected["sources"][0]
+    assert project_answer_result(stored, reader=reader_of())["sources"][0].keys() == (
+        projected["sources"][0].keys()
+    )
+
+
+def test_a_source_named_by_two_entries_is_as_far_reached_as_the_furthest_and_a_damaged_record_names_none() -> (
+    None
+):
+    from dlightrag.engine.evidence.access import access_by_address
+
+    assert access_by_address(
+        [
+            {"url": FILING, "access": "excerpt"},
+            {"url": "https://other.example.org/x", "access": "copied", "given_urls": [FILING]},
+            {"url": FILING, "access": "read"},
+        ]
+    ) == {FILING: "read", "https://other.example.org/x": "copied"}
+    for damaged in (None, "read", {"url": FILING, "access": "read"}, [1, "x", {"access": "read"}]):
+        assert access_by_address(damaged) == {}
+    assert access_by_address([{"url": FILING, "access": "skimmed"}]) == {}
+
+
+def test_an_artifacts_citations_state_how_far_their_sources_were_reached_too() -> None:
+    stored = store_answer_result(
+        answer="Artifact ready.",
+        contexts={},
+        sources=[],
+        evidence_images=[],
+        trace={},
+        image_descriptions=[],
+        artifact_sources={"artifact-report": [_cited("1", FILING)]},
+        source_access=[SourceAccess(FILING, "res-1", "copied")],
+    )
+
+    (source,) = project_artifact_sources(stored, resource_id="artifact-report", reader=reader_of())
+
+    assert source.access == "copied"
+
+
+def test_the_web_states_how_far_each_source_was_reached_and_leaves_the_key_out_when_it_cannot() -> (
+    None
+):
+    from dlightrag.adapters.http.browser.presentation import build_answer_presentation
+
+    def presented(access: list[SourceAccess]) -> list[dict[str, object]]:
+        stored = store_answer_result(
+            answer="Answer [1] [2].",
+            contexts={},
+            sources=[_cited("1", FILING), _cited("2", AT_HOME)],
+            evidence_images=[],
+            trace={},
+            image_descriptions=[],
+            source_access=access,
+        )
+        projected = project_answer_result(stored, reader=reader_of())
+        presentation = build_answer_presentation(
+            answer=projected["answer"],
+            sources=projected["sources"],
+            evidence_images=projected["evidence_images"],
+        )
+        return [source.model_dump() for source in presentation.sources]
+
+    recorded = presented([SourceAccess(FILING, "res-1", "copied")])
+    unrecorded = presented([])
+
+    assert [source.get("access") for source in recorded] == ["copied", None]
+    assert all("access" not in source for source in unrecorded)
+    assert "access" not in recorded[1]

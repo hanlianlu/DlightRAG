@@ -294,11 +294,10 @@ async def test_a_stale_binding_asks_again_only_the_modules_that_read_what_can_ch
     door = Door(
         owner_id="owner",
         caller=None,
-        requested_mode="research",
-        allowed_modes=frozenset({"research"}),
         person_started=True,
         web_search=False,
         model_guidance="",
+        egress="allowlist",
     )
     first = await admit([steady, reading], door)
 

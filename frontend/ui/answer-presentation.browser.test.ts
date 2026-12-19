@@ -51,9 +51,9 @@ it('sanitizes rich answer HTML while Lit escapes structured references', async (
   await element.updateComplete;
 
   expect(element.querySelector('.answer-rich-content')?.textContent).to.contain('Safe 1');
-  expect(element.querySelector('script')).to.equal(null);
+  expect(element.querySelector('script') === null).to.equal(true);
   expect(element.querySelector('.answer-ref-title')?.textContent).to.equal('<img src=x>');
-  expect(element.querySelector('.answer-ref-title img')).to.equal(null);
+  expect(element.querySelector('.answer-ref-title img') === null).to.equal(true);
 
   let referenceId = '';
   let eventPresentation: AnswerPresentation | null = null;
@@ -85,8 +85,8 @@ it('expands and collapses long References lists locally per Answer', async () =>
   expect(toggle.getAttribute('aria-expanded')).to.equal('false');
   // The caption itself is the control, in words: no glyph rides with it, and the
   // bar the reader lights is the whole line.
-  expect(toggle.closest('h3.answer-section-title')).to.not.equal(null);
-  expect(toggle.querySelector('svg')).to.equal(null);
+  expect(toggle.closest('h3.answer-section-title') !== null).to.equal(true);
+  expect(toggle.querySelector('svg') === null).to.equal(true);
   toggle.click();
   await element.updateComplete;
 
@@ -181,7 +181,7 @@ it('opens the References on the source a trace names, lights that row, and ignor
 
   // A reader who was in the trace lands on the row the trace pointed at, and a screen reader
   // hears that the answer moved them there rather than being left on the Inspector.
-  expect(document.activeElement).to.equal(referenceCard(element, '2'));
+  expect(document.activeElement === referenceCard(element, '2')).to.equal(true);
   expect(element.querySelector('[data-reference-announcer]')!.textContent)
     .to.contain('Reference 2 shown');
 });
@@ -254,7 +254,7 @@ it('renders Artifact intent and semantic Visual Evidence in approved order', asy
       id: 'image-1', chunkId: 'chunk-1', sourceRef: '1',
       url: '/web/api/images/default/chunk-1?size=full',
       thumbnailUrl: '/web/api/images/default/chunk-1?size=thumb',
-      label: 'Chart', answerImageSent: true,
+      label: 'Chart',
     }],
   };
   const element = document.createElement('dl-answer-presentation') as AnswerPresentationElement;
@@ -319,7 +319,7 @@ it('plays an inline video Artifact and keeps the card for a non-inline placement
   );
   expect(player?.hasAttribute('controls')).to.equal(true);
   expect(player?.getAttribute('preload')).to.equal('metadata');
-  expect(element.querySelector('.answer-artifact-card')).to.equal(null);
+  expect(element.querySelector('.answer-artifact-card') === null).to.equal(true);
   // The escape hatch a browser that cannot decode the container needs.
   const captionLinks = Array.from(element.querySelectorAll<HTMLAnchorElement>('figcaption a'));
   expect(captionLinks.map((link) => link.textContent?.trim()))
@@ -339,8 +339,8 @@ it('plays an inline video Artifact and keeps the card for a non-inline placement
   };
   await element.updateComplete;
 
-  expect(element.querySelector('video')).to.equal(null);
-  expect(element.querySelector('.answer-artifact-card')).not.to.equal(null);
+  expect(element.querySelector('video') === null).to.equal(true);
+  expect(element.querySelector('.answer-artifact-card') !== null).to.equal(true);
 });
 
 it('upgrades a linked page with card metadata into a card that leaves for its source', async () => {
@@ -376,7 +376,7 @@ it('upgrades a linked page with card metadata into a card that leaves for its so
   expect(anchor?.textContent).to.contain('A short film.');
   expect(anchor?.textContent).to.contain('YouTube');
   // A card is a link out: the platform is never embedded.
-  expect(element.querySelector('iframe')).to.equal(null);
+  expect(element.querySelector('iframe') === null).to.equal(true);
 });
 
 it('includes typed Answer images in previous and next gallery navigation', async () => {
@@ -387,12 +387,12 @@ it('includes typed Answer images in previous and next gallery navigation', async
       {
         id: 'image-1', chunkId: 'chunk-1', sourceRef: '1',
         url: '/web/api/images/default/chunk-1?size=full', thumbnailUrl: '',
-        label: 'First', answerImageSent: true,
+        label: 'First',
       },
       {
         id: 'image-2', chunkId: 'chunk-2', sourceRef: '1',
         url: '/web/api/images/default/chunk-2?size=full', thumbnailUrl: '',
-        label: 'Second', answerImageSent: true,
+        label: 'Second',
       },
     ],
   };
@@ -426,8 +426,8 @@ it('renders sanitized source chunks and rejects cross-origin download links', as
 
   expect(view.querySelector('.source-doc')?.classList.contains('expanded')).to.equal(true);
   expect(view.querySelector('.source-chunk-content')?.textContent).to.equal('Evidence');
-  expect(view.querySelector('script')).to.equal(null);
-  expect(view.querySelector('a[download]')).to.equal(null);
+  expect(view.querySelector('script') === null).to.equal(true);
+  expect(view.querySelector('a[download]') === null).to.equal(true);
   expect(view.querySelector<HTMLAnchorElement>('a[aria-label="Open source"]')?.href).to.equal(
     'https://example.com/report',
   );
@@ -493,7 +493,7 @@ it('answer and source surfaces typeset through the one rich-content pipeline', a
 
     const answerHost = element.querySelector<HTMLElement>('[data-answer-part]')!;
     expect(typesetContainers.flat().includes(answerHost)).to.equal(true);
-    expect(element.querySelector('pre.mermaid-source')).to.not.equal(null);
+    expect(element.querySelector('pre.mermaid-source') !== null).to.equal(true);
 
     const view = document.createElement('dl-inspector-sources') as DlInspectorSources;
     view.sources = [{
@@ -600,7 +600,7 @@ it('typesets an answer again at a redraw while a diagram in it is still its sour
 
     // The Mermaid chunk has not come, or never will: the fence is still its source. A redraw for anything
     // else (here, opening the References) is another try, which is how a failed load is made good.
-    expect(element.querySelector('pre.mermaid-source')).not.to.equal(null);
+    expect(element.querySelector('pre.mermaid-source') !== null).to.equal(true);
     element.querySelector<HTMLButtonElement>('button[aria-expanded]')!.click();
     await element.updateComplete;
     expect(typeset, 'the redraw typeset it again').to.have.length(2);
@@ -667,8 +667,8 @@ it('draws the Run\'s delivery record once under the files, and nothing when the 
   // No record: the cards are the cards they were before the record existed, and nothing reads as a
   // problem. `null` is "the server did not derive one", never "the Run loaded no Skill".
   const none = await placedArtifact(null);
-  expect(none.querySelector('.answer-artifact-record')).to.equal(null);
-  expect(none.querySelector('.artifact-attestation')).to.equal(null);
+  expect(none.querySelector('.answer-artifact-record') === null).to.equal(true);
+  expect(none.querySelector('.artifact-attestation') === null).to.equal(true);
   expect(none.querySelector('.answer-artifact-card')?.textContent?.replace(/\s+/g, ' ').trim())
     .to.equal('Report report.md Open file');
 
@@ -681,7 +681,7 @@ it('draws the Run\'s delivery record once under the files, and nothing when the 
     requiredReadsMissing: null,
   });
   // The record is the Answer's, not a line inside a card: the card names what it opens.
-  expect(attested.querySelector('.answer-artifact-card .artifact-attestation')).to.equal(null);
+  expect(attested.querySelector('.answer-artifact-card .artifact-attestation') === null).to.equal(true);
   expect(attested.querySelector('.answer-artifact-record .artifact-attestation')?.getAttribute('data-attestation'))
     .to.equal('attested');
   // The verdict is the line under the files; what the claim rests on travels with it as evidence,
@@ -712,7 +712,7 @@ it('draws the Run\'s delivery record once under the files, and nothing when the 
     .to.equal('unknown');
   expect(recordLine(unknown)).to.equal('Attestation unknown Details');
   expect(recordEvidence(unknown)).to.contain('not the whole Run');
-  expect(unknown.querySelector('.answer-artifact-record')?.closest('[role="alert"]')).to.equal(null);
+  expect(unknown.querySelector('.answer-artifact-record')?.closest('[role="alert"]') === null).to.equal(true);
 
   // A reason this client has not met is named as the server gave it, and takes nothing down.
   const future = await placedArtifact({
@@ -765,8 +765,8 @@ it('folds the reason and one neutral line for each declared read the Run did not
   expect(toggle.getAttribute('aria-expanded'), 'folded again on the second ask').to.equal('false');
   expect(evidence.hidden).to.equal(true);
   // Evidence beside the verdict, never an alarm: neutral tone, no alert role anywhere above it.
-  expect(record.closest('[role="alert"]')).to.equal(null);
-  expect(record.querySelector('[role]')).to.equal(null);
+  expect(record.closest('[role="alert"]') === null).to.equal(true);
+  expect(record.querySelector('[role]') === null).to.equal(true);
 
   // A Skill that declares no verifier made no claim, so the lines are the whole record: no status,
   // no "Not attested", and no reason -- the count is what the record says.
@@ -774,7 +774,7 @@ it('folds the reason and one neutral line for each declared read the Run did not
     status: 'unattested', skill: 'interactive-html', verifier: null,
     reason: 'skill_has_no_verifier_contract', basis: null, requiredReadsMissing: [dashboard],
   });
-  expect(claimless.querySelector('.artifact-attestation-status')).to.equal(null);
+  expect(claimless.querySelector('.artifact-attestation-status') === null).to.equal(true);
   expect(recordLine(claimless)).to.equal('1 read skipped');
   const claimlessToggle = claimless.querySelector<HTMLButtonElement>('.answer-artifact-record-toggle')!;
   expect(claimlessToggle.textContent?.replace(/\s+/g, ' ').trim()).to.equal('1 read skipped');
@@ -786,14 +786,42 @@ it('folds the reason and one neutral line for each declared read the Run did not
     status: 'attested', skill: 'interactive-html', verifier: null, reason: null,
     basis: 'named_in_a_recorded_command', requiredReadsMissing: [],
   });
-  expect(complete.querySelector('.artifact-attestation-unread')).to.equal(null);
-  expect(complete.querySelector('.answer-artifact-record-toggle')).to.equal(null);
-  expect(complete.querySelector('.answer-artifact-record-evidence')).to.equal(null);
+  expect(complete.querySelector('.artifact-attestation-unread') === null).to.equal(true);
+  expect(complete.querySelector('.answer-artifact-record-toggle') === null).to.equal(true);
+  expect(complete.querySelector('.answer-artifact-record-evidence') === null).to.equal(true);
   const claimlessAndComplete = await placedArtifact({
     status: 'unattested', skill: 'interactive-html', verifier: null,
     reason: 'skill_has_no_verifier_contract', basis: null, requiredReadsMissing: null,
   });
-  expect(claimlessAndComplete.querySelector('.answer-artifact-record')).to.equal(null);
+  expect(claimlessAndComplete.querySelector('.answer-artifact-record') === null).to.equal(true);
+});
+
+it('draws no "not read" line for a Run whose reads the server could not settle', async () => {
+  // A Run recorded before activations were stated cannot say what its Skill was activated with, so
+  // the server answers `null` for its reads and never "nothing was read": a reader opening an old
+  // Answer is not told the Run skipped a card it may have read.
+  const unsettled = await placedArtifact({
+    status: 'unattested', skill: 'interactive-html', verifier: 'scripts/validate_model.py',
+    reason: 'skill_loaded_without_verifier', basis: null, requiredReadsMissing: null,
+  });
+  expect(unsettled.querySelector('.artifact-attestation-unread') === null).to.equal(true);
+  expect(recordLine(unsettled)).to.equal('Not attested Details');
+  // What it does say is the verdict and its reason, folded behind the one control as before.
+  const toggle = unsettled.querySelector<HTMLButtonElement>('.answer-artifact-record-toggle')!;
+  expect(toggle.textContent?.replace(/\s+/g, ' ').trim()).to.equal('Details');
+  toggle.click();
+  await unsettled.updateComplete;
+  expect(recordEvidence(unsettled)).to.contain('no command recorded in this Run named the verifier');
+  expect(recordEvidence(unsettled)).to.not.contain('not read');
+
+  // An attested verdict alone is one line with nothing folded under it, and no mention of reads.
+  const attested = await placedArtifact({
+    status: 'attested', skill: 'interactive-html', verifier: null, reason: null,
+    basis: 'named_in_a_recorded_command', requiredReadsMissing: null,
+  });
+  expect(recordLine(attested)).to.equal('Attested by interactive-html');
+  expect(attested.querySelector('.answer-artifact-record-toggle') === null).to.equal(true);
+  expect(attested.textContent).to.not.contain('read');
 });
 
 it('draws one record for a Run\'s files, not one per card', async () => {
@@ -826,9 +854,9 @@ it('draws one record for a Run\'s files, not one per card', async () => {
   await element.updateComplete;
 
   // One Run-level record for two cards, and neither card carries a copy of it.
-  expect(element.querySelectorAll('.answer-artifact-record')).to.have.length(1);
+  expect(element.querySelectorAll('.answer-artifact-record').length).to.equal(1);
   for (const card of element.querySelectorAll('.answer-artifact-card')) {
-    expect(card.querySelector('.artifact-attestation')).to.equal(null);
+    expect(card.querySelector('.artifact-attestation') === null).to.equal(true);
   }
   // It follows the files it covers rather than sitting inside one of them.
   const parts = element.querySelector('.answer-parts')!;
@@ -871,11 +899,14 @@ it('names a publication issue on an unavailable card, and invents no Run-level r
   expect(element.querySelector('.answer-artifact-card')?.textContent).to.contain(description);
   // The delivery record speaks for the files the server handed over, and this one was not among
   // them: the card's own issue is the finding, and no record is invented to repeat it.
-  expect(element.querySelector('.answer-artifact-card .artifact-attestation')).to.equal(null);
-  expect(element.querySelector('.answer-artifact-record')).to.equal(null);
+  expect(element.querySelector('.answer-artifact-card .artifact-attestation') === null).to.equal(true);
+  expect(element.querySelector('.answer-artifact-record') === null).to.equal(true);
   // The Run still says that not everything it was asked to publish made it through.
   expect(element.querySelector('.artifact-publication-warning')?.textContent?.trim())
     .to.equal('Some requested files could not be published.');
+  const warning = element.querySelector('.artifact-publication-warning')!;
+  expect([warning.classList.contains('dl-callout'), warning.getAttribute('data-tone'), warning.getAttribute('role')])
+    .to.deep.equal([true, 'alert', 'alert']);
 });
 
 it('draws one delivery record for a Run, with the attestation reason behind its disclosure', async () => {
@@ -889,8 +920,8 @@ it('draws one delivery record for a Run, with the attestation reason behind its 
   });
 
   // One Run-level record under the files, and the card that opens the file carries no copy of it.
-  expect(element.querySelectorAll('.answer-artifact-record')).to.have.length(1);
-  expect(element.querySelector('.answer-artifact-card .artifact-attestation')).to.equal(null);
+  expect(element.querySelectorAll('.answer-artifact-record').length).to.equal(1);
+  expect(element.querySelector('.answer-artifact-card .artifact-attestation') === null).to.equal(true);
   expect(
     element.querySelector('.answer-artifact-record .artifact-attestation')?.getAttribute('data-attestation'),
   ).to.equal('unknown');
@@ -937,8 +968,8 @@ it('carries the record once in the Answer when the Artifact is placed inline', a
   await element.updateComplete;
 
   // The figure keeps the picture and its caption; the record is drawn once for the Answer.
-  expect(element.querySelector('.answer-artifact-image .artifact-attestation')).to.equal(null);
-  expect(element.querySelectorAll('.answer-artifact-record')).to.have.length(1);
+  expect(element.querySelector('.answer-artifact-image .artifact-attestation') === null).to.equal(true);
+  expect(element.querySelectorAll('.answer-artifact-record').length).to.equal(1);
   expect(recordLine(element)).to.equal('Attested by chart-craft');
 });
 
@@ -980,8 +1011,8 @@ it('captions an inline image with the Model sentence and names the file in its a
   expect(control?.getAttribute('title')).to.equal(null);
   expect(control?.getAttribute('aria-label')).to.contain(description);
   // A Skill that declares no verifier publishes no record, so no record is drawn for this Answer.
-  expect(element.querySelector('.answer-artifact-image .artifact-attestation')).to.equal(null);
-  expect(element.querySelector('.answer-artifact-record')).to.equal(null);
+  expect(element.querySelector('.answer-artifact-image .artifact-attestation') === null).to.equal(true);
+  expect(element.querySelector('.answer-artifact-record') === null).to.equal(true);
 });
 
 

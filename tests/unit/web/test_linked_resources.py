@@ -13,6 +13,7 @@ from dlightrag.agent_modules.artifacts.publication import (
     validate_publication,
 )
 from dlightrag.application.answer.results import project_answer_result
+from tests.support.reader_gate import reader_of
 
 
 def _present(plan: PublicationPlan):
@@ -25,6 +26,7 @@ def _present(plan: PublicationPlan):
         },
         run_id="run",
         artifact_url_prefix="/web/api/answer",
+        reader=reader_of(),
     )
     return build_answer_presentation(
         answer=projected["answer"],

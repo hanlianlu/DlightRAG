@@ -351,7 +351,7 @@ class ChildSessionAccounts(SessionAccounts):
 
 
 class RunAgentAccounts:
-    """One Research Run's Agent Accounts, as each of its Agent Sessions sees them.
+    """One Run's Agent Accounts, as each of its Agent Sessions sees them.
 
     ``may_register`` is whether the Run may register: it logs in with the accounts its owner
     has either way, and no other fact of the Run depends on it.

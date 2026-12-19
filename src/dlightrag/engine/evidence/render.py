@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Citation-labelled rendering of Evidence, as the model reads it."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -50,12 +50,11 @@ def build_excerpt_lane_blocks(
     chunks: Sequence[PassageItem],
     *,
     indexer: CitationIndexer,
-    image_blocks_by_key: Mapping[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Render one evidence lane without changing chunk order.
+    """Render one evidence lane's text without changing chunk order.
 
-    A chunk's image is sent only as the block an image budget admitted for it, so a
-    row's raw pixels never reach a request unbounded.
+    A picture is never in this rendering: the Run's visual lane carries the pictures its image
+    budget admitted, after the transcript, with a label of their own (``build_image_label``).
     """
     doc_groups: dict[str, list[PassageItem]] = {}
     doc_order: list[str] = []
@@ -80,21 +79,6 @@ def build_excerpt_lane_blocks(
                 chunk_index = indexer.get_chunk_idx(ref_id, chunk.chunk_id)
                 if chunk_index is not None:
                     cite_tag = f"[{ref_id}-{chunk_index}]"
-
-            if chunk.pixels:
-                image_block = image_blocks_by_key.get(chunk.key)
-                if image_block is not None:
-                    blocks.append(
-                        {
-                            "type": "text",
-                            "text": build_image_label(
-                                cite_tag=cite_tag,
-                                chunk=chunk,
-                                filename=filename,
-                            ),
-                        }
-                    )
-                    blocks.append(image_block)
 
             if content:
                 label = chunk_label(cite_tag=cite_tag, chunk=chunk, filename=filename)

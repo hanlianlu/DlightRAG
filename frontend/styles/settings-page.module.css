@@ -50,14 +50,6 @@
     color: var(--color-text-muted);
   }
 
-  .rowCaption,
-  .hint {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
-    overflow-wrap: anywhere;
-  }
-
   /* A destructive action beside the sentence that says what it will do; on a phone the button
    * stacks under the sentence at full width. A card's danger row also wears `.row` for its padding. */
   .dangerRow {
@@ -79,16 +71,6 @@
 
   .iconAction:hover {
     color: var(--color-text-tertiary);
-  }
-
-  /* The danger colour leans toward the text colour until it reads at 4.5 to 1 on its own tint. */
-  .note {
-    background: var(--color-danger-surface);
-    border-radius: var(--radius-control);
-    color: color-mix(in srgb, var(--color-danger) 70%, var(--color-text-primary));
-    font-size: var(--font-size-detail);
-    line-height: var(--line-height-control);
-    padding: var(--space-tight) var(--space-component);
   }
 
   /* A page with nothing to list says so on a card: what is missing and what makes it appear. */
@@ -121,9 +103,6 @@
   }
 
   .emptyBody {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
     max-width: 24rem;
   }
 

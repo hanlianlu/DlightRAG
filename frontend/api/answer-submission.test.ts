@@ -11,7 +11,6 @@ const intent: AnswerSubmissionIntent = {
   conversationId: 'conversation/1',
   query: 'Original question',
   workspaces: ['alpha', 'beta'],
-  mode: 'research',
 };
 
 const originalFetch = globalThis.fetch;
@@ -58,7 +57,6 @@ const accepted: AcceptedAnswer = {
     usage: {},
     errorKind: null,
     errorMessage: null,
-    childCount: 0,
     answerSequence: null,
     feedback: null,
     createdAt: '2026-01-01T00:00:00Z',
@@ -89,13 +87,14 @@ const acceptedWire = {
     usage: {},
     error_kind: null,
     error_message: null,
+    quiet: false,
     created_at: '2026-01-01T00:00:00Z',
   },
 };
 
 test('browser answer command posts the immutable intent and leased files', async () => {
   let request!: Request;
-  const adapter = new BrowserAnswerSubmissionAdapter();
+  const adapter = new BrowserAnswerSubmissionAdapter(() => 'Asia/Shanghai');
   globalThis.fetch = async (input, init) => {
     request = new Request(new URL(String(input), 'http://localhost'), init);
     return new Response(JSON.stringify(acceptedWire), {
@@ -118,14 +117,39 @@ test('browser answer command posts the immutable intent and leased files', async
   assert.equal(body.get('workspaces'), JSON.stringify(intent.workspaces));
   assert.equal(body.get('conversation_id'), intent.conversationId);
   assert.equal(body.get('submission_id'), intent.submissionId);
-  assert.equal(body.get('mode'), intent.mode);
   assert.equal((body.get('attachments') as File).name, 'notes.md');
   assert.equal(body.get('delivery'), null);
+  // The zone the browser is in rides the form too, so the Run's clock states the reader's own time.
+  assert.equal(body.get('timezone'), 'Asia/Shanghai');
+});
+
+test('every submission carries the zone the browser reports, and omits it where none is stated', async () => {
+  const posted: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (_input, init) => {
+    posted.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    return new Response(JSON.stringify(acceptedWire), {
+      status: 202,
+      headers: {'Content-Type': 'application/json'},
+    });
+  };
+
+  await new BrowserAnswerSubmissionAdapter().submit(intent, [], new AbortController().signal);
+  await new BrowserAnswerSubmissionAdapter(() => 'America/New_York').submit(
+    intent, [], new AbortController().signal,
+  );
+  await new BrowserAnswerSubmissionAdapter(() => undefined).submit(
+    intent, [], new AbortController().signal,
+  );
+
+  // The default is the browser's own: whatever Intl resolves in this environment.
+  assert.equal(posted[0]?.timezone, Intl.DateTimeFormat().resolvedOptions().timeZone);
+  assert.equal(posted[1]?.timezone, 'America/New_York');
+  assert.ok(!('timezone' in (posted[2] ?? {})));
 });
 
 test('a send that arrives while a Run is live carries its delivery and reads the receipt', async () => {
   let payload: string | null = null;
-  const adapter = new BrowserAnswerSubmissionAdapter();
+  const adapter = new BrowserAnswerSubmissionAdapter(() => undefined);
   globalThis.fetch = async (_input, init) => {
     payload = typeof init?.body === 'string' ? init.body : null;
     return new Response(JSON.stringify({
@@ -162,7 +186,6 @@ test('a send that arrives while a Run is live carries its delivery and reads the
     workspaces: intent.workspaces,
     conversation_id: intent.conversationId,
     submission_id: intent.submissionId,
-    mode: intent.mode,
     delivery: 'queue',
   });
 
@@ -210,7 +233,7 @@ test('a rejected input keeps the server reason and its stable error kind', async
   const adapter = new BrowserAnswerSubmissionAdapter();
   globalThis.fetch = async () => new Response(JSON.stringify({
     kind: 'invalid_request',
-    message: 'This request needs a resource capability that no answer mode can provide.',
+    message: 'This request needs a resource capability the answering model does not have.',
     error_kind: 'unsupported_resource_capability',
   }), {
     status: 422,

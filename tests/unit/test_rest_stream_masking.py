@@ -25,7 +25,7 @@ from dlightrag.adapters.http.browser.answer_events import (
     browser_frame,
 )
 from dlightrag.adapters.http.rest.routes import runs as runs_route
-from dlightrag.adapters.http.rest.routes.runs import run_event_renderer, run_frame
+from dlightrag.adapters.http.rest.routes.runs import run_event_renderer
 from dlightrag.adapters.http.streaming.answer_stream import follow_frames
 from dlightrag.adapters.http.streaming.token_masking import (
     STREAM_HOLD_VISIBLE_CHARS,
@@ -38,6 +38,7 @@ from dlightrag.engine.agent.skill_protection import (
     MIN_MASK_CHARS,
     ProtectedTextIndex,
 )
+from tests.support.reader_gate import OrdinaryReaders, protection_of, reader_of
 
 #: One protected document, long enough that a quoted sentence of it is a verified run.
 PROTECTED = (
@@ -104,8 +105,7 @@ def _rest_renderer(index: ProtectedTextIndex) -> Any:
         visual_workspaces=None,
         run_id=RUN_ID,
         run_kind="answer",
-        mask_reader_text=index.mask,
-        protected_index=index,
+        reader=reader_of(index),
     )
 
 
@@ -222,7 +222,7 @@ async def test_both_transports_release_the_same_token_text() -> None:
     index = _index()
     answer = f"{PREFIX}{PROTECTED}{SUFFIX}"
     chunks = _chunks(answer, random.Random(SEED), largest=13)
-    browser = ReaderFrameRenderer(index, index.mask)
+    browser = ReaderFrameRenderer(reader_of(index))
     browser_texts = [
         _frame_data(await browser(_event(offset + 1, "token", {"text": chunk})))
         for offset, chunk in enumerate(chunks)
@@ -251,20 +251,6 @@ def test_rest_token_frames_never_carry_a_fingerprint_window() -> None:
         assert joined.count(MASK_PLACEHOLDER) == 1, f"trial {trial}"
         assert masked.startswith(joined), f"trial {trial}"
         assert len(masked) - len(joined) <= len(SUFFIX), f"trial {trial}"
-
-
-def test_a_rest_token_frame_rendered_without_a_masker_still_passes_the_gate() -> None:
-    """A caller with no subscription carry gets the stateless gate rather than raw text."""
-    index = _index()
-    frame = run_frame(
-        _event(5, "token", {"text": PROTECTED}),
-        downloadable_workspaces=None,
-        visual_workspaces=None,
-        run_id=RUN_ID,
-        run_kind="answer",
-        mask_reader_text=index.mask,
-    )
-    assert _frame_data(frame)["text"] == MASK_PLACEHOLDER
 
 
 def test_rest_reset_restarts_the_stream_from_an_empty_carry() -> None:
@@ -351,7 +337,8 @@ async def test_the_rest_events_route_serves_the_masked_frames(
 
     application = SimpleNamespace(
         runs=SimpleNamespace(subscribe=lambda **_kwargs: subscribed()),
-        skill_protection=SimpleNamespace(index=index, mask=index.mask),
+        skill_protection=protection_of(index.mask, index=index),
+        access_control=OrdinaryReaders(),
         retrieval=SimpleNamespace(),
     )
     record = SimpleNamespace(
@@ -402,17 +389,8 @@ async def test_the_settled_memory_body_passes_the_content_gate_on_both_streams()
     }
     event = _event(9, "memory_operation_settled", payload)
 
-    browser = _frame_data(await browser_frame(event, mask_reader_text=index.mask))
-    rest = _frame_data(
-        run_frame(
-            event,
-            downloadable_workspaces=None,
-            visual_workspaces=None,
-            run_id=RUN_ID,
-            run_kind="answer",
-            mask_reader_text=index.mask,
-        )
-    )
+    browser = _frame_data(await browser_frame(event, reader=reader_of(index)))
+    rest = _frame_data(_rest_renderer(index)(event))
 
     assert browser["body"] == MASK_PLACEHOLDER
     assert rest["body"] == MASK_PLACEHOLDER
@@ -430,7 +408,7 @@ async def test_both_transports_release_the_same_reasoning_text() -> None:
     index = _index()
     reasoning = f"{PREFIX}{PROTECTED}{SUFFIX}"
     chunks = _chunks(reasoning, random.Random(SEED), largest=13)
-    browser = ReaderFrameRenderer(index, index.mask)
+    browser = ReaderFrameRenderer(reader_of(index))
     browser_texts = [
         _frame_data(await browser(_event(offset + 1, "reasoning", {"text": chunk})))
         for offset, chunk in enumerate(chunks)
@@ -453,20 +431,6 @@ def test_rest_reasoning_frames_never_carry_a_fingerprint_window() -> None:
             assert window not in joined, f"trial {trial}"
         assert joined.count(MASK_PLACEHOLDER) == 1, f"trial {trial}"
         assert masked.startswith(joined), f"trial {trial}"
-
-
-def test_a_rest_reasoning_frame_rendered_without_a_masker_still_passes_the_gate() -> None:
-    """A caller with no subscription carry gets the stateless gate rather than raw text."""
-    index = _index()
-    frame = run_frame(
-        _event(5, "reasoning", {"text": PROTECTED}),
-        downloadable_workspaces=None,
-        visual_workspaces=None,
-        run_id=RUN_ID,
-        run_kind="answer",
-        mask_reader_text=index.mask,
-    )
-    assert _frame_data(frame)["text"] == MASK_PLACEHOLDER
 
 
 def test_rest_reset_restarts_the_reasoning_carry() -> None:

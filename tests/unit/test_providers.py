@@ -3,6 +3,7 @@
 
 import ast
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,14 +20,20 @@ from dlightrag.engine.ai.providers import (
     get_provider,
     provider_for,
 )
+from dlightrag.engine.ai.providers.anthropic_native import AnthropicProvider
 from dlightrag.engine.ai.providers.base import (
+    CACHE_LIFETIME,
+    CACHE_LIFETIME_HOUR,
     CompletionOutput,
     CompletionProvider,
     provider_cache_hit_tokens,
+    provider_cache_lifetime,
+    provider_cache_write_tokens,
     provider_input_tokens,
     provider_status_code,
     provider_usage_buckets,
     usage_counters,
+    usage_to_dict,
 )
 from dlightrag.engine.ai.providers.base import (
     is_provider_reasoning_rejection as provider_reasoning_rejection,
@@ -37,6 +44,10 @@ from dlightrag.engine.ai.providers.openai_compatible import (
 from dlightrag.engine.ai.providers.openai_response import ResponseStatusError
 from dlightrag.engine.ai.settings import ModelSettings
 from tests.support.source_tree import python_files, syntax_tree
+
+#: What a tool turn's breakpoint says on an endpoint that keeps an entry an hour; the other
+#: requests an adapter sends keep the default five minutes, which is the bare ``ephemeral``.
+_HOUR_MARKER = {"type": "ephemeral", "ttl": "1h"}
 
 
 def _openai_error_response(status_code: int) -> httpx2.Response:
@@ -216,7 +227,7 @@ class TestAnthropicProvider:
             )
 
         request = MockSDK.return_value.messages.create.call_args[1]
-        marker = {"type": "ephemeral"}
+        marker = _HOUR_MARKER
         # The system breakpoint covers the Tools as well, so it outlives the transcript beneath it.
         assert request["system"] == [
             {"type": "text", "text": "You are helpful.", "cache_control": marker}
@@ -245,6 +256,165 @@ class TestAnthropicProvider:
         assert "system" not in request
         assert "tools" not in request
         assert request["messages"][-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+
+    @staticmethod
+    def _a_run_request() -> tuple[list[dict[str, Any]], int]:
+        """What a Run sends: the system prompt, the question, two tool calls and their results (the
+        transcript), then the tail it composes for this request alone. The prefix is the first five."""
+        call = {"type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": "You are DlightRAG."},
+            {"role": "user", "content": "What changed?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", **call}, {"id": "c2", **call}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "first result"},
+            {"role": "tool", "tool_call_id": "c2", "content": "second result"},
+            {"role": "user", "content": "Notes this Run holds."},
+            {"role": "user", "content": "Remembered about this owner."},
+            {"role": "user", "content": "Current date and time, when this Run began: Monday."},
+        ]
+        return messages, 5
+
+    @pytest.mark.asyncio
+    async def test_a_tool_turn_marks_the_end_of_the_stable_prefix_and_nothing_after_it(self):
+        """The breakpoint goes on the last block that stays the same from one request to the next
+        (Anthropic's guidance for a prompt with a varying suffix): the transcript's last tool
+        result. The tail a Run composes for one request alone stands after it, unmarked, so the next
+        request reads the transcript back instead of writing the tail again. The earlier one is
+        where the previous request ended: the question, before the assistant turn that called."""
+        p = cast(AnthropicProvider, get_provider("anthropic", api_key="test-key"))
+        assert p.marks_cache_prefix is True
+        tool = ToolDefinition(
+            name="lookup",
+            description="Look it up.",
+            parameters={"type": "object", "properties": {}, "additionalProperties": False},
+        )
+        response = SimpleNamespace(
+            content=[],
+            stop_reason="end_turn",
+            usage=SimpleNamespace(input_tokens=8, output_tokens=3),
+        )
+        messages, stable_prefix = self._a_run_request()
+        with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
+            sdk.return_value.messages.create = AsyncMock(return_value=response)
+            cast(Any, p)._client = None
+            await p.complete_tool_turn(
+                messages, "claude-sonnet-5-5", tools=[tool], stable_prefix=stable_prefix
+            )
+
+        request = sdk.return_value.messages.create.call_args[1]
+        marker = _HOUR_MARKER
+        sent = request["messages"]
+        # The two results are one user message; its last block, the second result, is the mark.
+        assert sent[2]["content"][0]["tool_use_id"] == "c1"
+        assert "cache_control" not in sent[2]["content"][0]
+        assert sent[2]["content"][1]["tool_use_id"] == "c2"
+        assert sent[2]["content"][1]["cache_control"] == marker
+        assert [message["role"] for message in sent] == [
+            "user",
+            "assistant",
+            "user",
+            "user",
+            "user",
+            "user",
+        ]
+        # The question stands before the assistant turn and carries the earlier breakpoint; the
+        # turn itself and the three messages of the tail carry none.
+        assert sent[0]["content"][-1]["cache_control"] == marker
+        for message in [sent[1], *sent[3:]]:
+            assert "cache_control" not in json.dumps(message)
+        # With the Tool set and the system block, the four the API allows.
+        assert request["system"][0]["cache_control"] == marker
+        assert request["tools"][-1]["cache_control"] == marker
+        assert json.dumps(request).count("cache_control") == 4
+
+    @pytest.mark.asyncio
+    async def test_a_streaming_tool_turn_marks_the_stable_prefix_too(self):
+        p = cast(AnthropicProvider, get_provider("anthropic", api_key="test-key"))
+
+        async def fake_stream():
+            yield SimpleNamespace(
+                type="message_start", message=SimpleNamespace(usage=SimpleNamespace(input_tokens=5))
+            )
+            yield SimpleNamespace(
+                type="message_delta",
+                delta=SimpleNamespace(stop_reason="end_turn"),
+                usage=SimpleNamespace(output_tokens=1),
+            )
+
+        async def emit_text(_text: str) -> None:
+            return None
+
+        messages, stable_prefix = self._a_run_request()
+        with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
+            sdk.return_value.messages.create = AsyncMock(return_value=fake_stream())
+            cast(Any, p)._client = None
+            await p.complete_tool_turn_streaming(
+                messages,
+                "claude-sonnet-5-5",
+                tools=[],
+                emit_text=emit_text,
+                stable_prefix=stable_prefix,
+            )
+
+        sent = sdk.return_value.messages.create.call_args[1]["messages"]
+        assert sent[0]["content"][-1]["cache_control"] == _HOUR_MARKER
+        assert sent[2]["content"][-1]["cache_control"] == _HOUR_MARKER
+        assert "cache_control" not in json.dumps([sent[1], *sent[3:]])
+
+    @pytest.mark.asyncio
+    async def test_a_prefix_that_ends_where_no_breakpoint_can_sit_is_marked_at_the_block_before(
+        self,
+    ):
+        """An assistant turn that is only thinking holds nothing Anthropic accepts a marker on."""
+        p = cast(AnthropicProvider, get_provider("anthropic", api_key="test-key"))
+        response = SimpleNamespace(
+            content=[],
+            stop_reason="end_turn",
+            usage=SimpleNamespace(input_tokens=8, output_tokens=3),
+        )
+        messages = [
+            {"role": "user", "content": "Question."},
+            {
+                "role": "assistant",
+                "content": "",
+                "provider_state": {
+                    "thinking_blocks": [
+                        {"type": "thinking", "thinking": "Hm.", "signature": "signed"}
+                    ]
+                },
+            },
+            {"role": "user", "content": "The tail."},
+        ]
+        with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
+            sdk.return_value.messages.create = AsyncMock(return_value=response)
+            cast(Any, p)._client = None
+            await p.complete_tool_turn(messages, "claude-sonnet-5-5", tools=[], stable_prefix=2)
+
+        sent = sdk.return_value.messages.create.call_args[1]["messages"]
+        assert sent[0]["content"][-1]["cache_control"] == _HOUR_MARKER
+        assert "cache_control" not in json.dumps(sent[1:])
+
+    @pytest.mark.asyncio
+    async def test_a_request_that_states_no_prefix_is_marked_on_its_last_message(self):
+        p = cast(AnthropicProvider, get_provider("anthropic", api_key="test-key"))
+        response = SimpleNamespace(
+            content=[],
+            stop_reason="end_turn",
+            usage=SimpleNamespace(input_tokens=8, output_tokens=3),
+        )
+        messages, _ = self._a_run_request()
+        with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
+            sdk.return_value.messages.create = AsyncMock(return_value=response)
+            cast(Any, p)._client = None
+            await p.complete_tool_turn(messages, "claude-sonnet-5-5", tools=[])
+
+        sent = sdk.return_value.messages.create.call_args[1]["messages"]
+        assert sent[-1]["content"][-1]["cache_control"] == _HOUR_MARKER
+        assert "cache_control" not in json.dumps(sent[:-1])
 
     @pytest.mark.asyncio
     async def test_complete_preserves_token_limit_stop_reason(self):
@@ -393,7 +563,7 @@ class TestAnthropicProvider:
                 "name": "search_web",
                 "description": "Search the open web.",
                 "input_schema": tool.parameters,
-                "cache_control": {"type": "ephemeral"},
+                "cache_control": _HOUR_MARKER,
             }
         ]
         assert request["tool_choice"] == {"type": "any"}
@@ -422,7 +592,7 @@ class TestAnthropicProvider:
                         "tool_use_id": "call-1",
                         "content": "price evidence",
                         "is_error": False,
-                        "cache_control": {"type": "ephemeral"},
+                        "cache_control": _HOUR_MARKER,
                     }
                 ],
             },
@@ -523,7 +693,7 @@ class TestAnthropicProvider:
         assert turn.usage_details == {"input_tokens": 5, "output_tokens": 7}
         # A streaming turn marks its prefix like any other.
         streamed = sdk.return_value.messages.create.call_args[1]
-        assert streamed["messages"][-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+        assert streamed["messages"][-1]["content"][-1]["cache_control"] == _HOUR_MARKER
 
     @pytest.mark.asyncio
     async def test_complete_tool_turn_streaming_publishes_thinking_deltas(self):
@@ -2238,8 +2408,8 @@ class TestProviderUsageDialects:
         """A Run's usage record is not the provider's payload, but it is a usage shape.
 
         The record nests the counters under ``usage_details`` with child and inclusive
-        breakdowns beside them; a Session Entry has recorded one since Fast turns began
-        committing, and a reader that took it for provider counters failed the Run.
+        breakdowns beside them; a Session Entry can hold one, and a reader that took it for provider
+        counters failed the Run.
         """
         record = {
             "usage_details": {"prompt_tokens": 18_211, "prompt_cache_hit_tokens": 384},
@@ -2265,7 +2435,7 @@ class TestProviderUsageDialects:
                 {"input": 673, "cache_read_input_tokens": 512, "output": 39, "total": 712},
             ),
             # Anthropic states its cache siblings beside input_tokens, so the
-            # prompt is the sum and the cache read is a named subset of it.
+            # prompt is the sum and the cache read and write are named subsets of it.
             (
                 {
                     "input_tokens": 100,
@@ -2273,7 +2443,46 @@ class TestProviderUsageDialects:
                     "cache_read_input_tokens": 512,
                     "output_tokens": 39,
                 },
-                {"input": 673, "cache_read_input_tokens": 512, "output": 39, "total": 712},
+                {
+                    "input": 673,
+                    "cache_read_input_tokens": 512,
+                    "cache_write_input_tokens": 61,
+                    "output": 39,
+                    "total": 712,
+                },
+            ),
+            # OpenAI states its write inside the prompt it counts, on either of its wires.
+            (
+                {
+                    "prompt_tokens": 673,
+                    "completion_tokens": 39,
+                    "total_tokens": 712,
+                    "prompt_tokens_details.cached_tokens": 512,
+                    "prompt_tokens_details.cache_write_tokens": 61,
+                },
+                {
+                    "input": 673,
+                    "cache_read_input_tokens": 512,
+                    "cache_write_input_tokens": 61,
+                    "output": 39,
+                    "total": 712,
+                },
+            ),
+            (
+                {
+                    "input_tokens": 673,
+                    "output_tokens": 39,
+                    "total_tokens": 712,
+                    "input_tokens_details.cached_tokens": 512,
+                    "input_tokens_details.cache_write_tokens": 61,
+                },
+                {
+                    "input": 673,
+                    "cache_read_input_tokens": 512,
+                    "cache_write_input_tokens": 61,
+                    "output": 39,
+                    "total": 712,
+                },
             ),
         ],
     )
@@ -2292,7 +2501,45 @@ class TestProviderUsageDialects:
         assert buckets == expected
         assert buckets["cache_read_input_tokens"] < buckets["input"]
         assert buckets["input"] - buckets["cache_read_input_tokens"] == 161
+        # The write is a subset of the prompt too, so it joins neither sum.
+        assert buckets.get("cache_write_input_tokens", 0) <= buckets["input"]
         assert buckets["total"] == buckets["input"] + buckets["output"]
+
+    def test_the_lifetime_of_a_cached_prefix_is_what_the_calls_own_writes_say(self) -> None:
+        """An hour only where the call was billed for a write at one."""
+        hour = {"cache_creation_input_tokens": 9, "cache_creation.ephemeral_1h_input_tokens": 9}
+        assert provider_cache_lifetime(hour) == CACHE_LIFETIME_HOUR
+        assert provider_cache_lifetime({"cache_creation.ephemeral_1h_input_tokens": 0}) == (
+            CACHE_LIFETIME
+        )
+        assert provider_cache_lifetime({"cache_creation.ephemeral_5m_input_tokens": 9}) == (
+            CACHE_LIFETIME
+        )
+        assert provider_cache_lifetime({"prompt_tokens": 9}) == CACHE_LIFETIME
+        assert provider_cache_lifetime(None) == CACHE_LIFETIME
+
+    def test_a_usage_record_flattens_the_lifetimes_the_writes_were_given(self) -> None:
+        """What Anthropic reports of a call whose breakpoints asked for an hour."""
+        usage = SimpleNamespace(
+            input_tokens=20,
+            cache_read_input_tokens=0,
+            cache_creation_input_tokens=100,
+            cache_creation=SimpleNamespace(
+                ephemeral_5m_input_tokens=0, ephemeral_1h_input_tokens=100
+            ),
+            output_tokens=3,
+        )
+        counters = usage_to_dict(usage)
+        assert counters is not None
+        assert provider_cache_write_tokens(counters) == 100
+        assert provider_cache_lifetime(counters) == CACHE_LIFETIME_HOUR
+
+    def test_a_provider_that_states_no_write_or_a_zero_one_carries_no_write_key(self) -> None:
+        assert provider_cache_write_tokens({"prompt_tokens": 100}) is None
+        assert provider_cache_write_tokens(None) is None
+        assert "cache_write_input_tokens" not in provider_usage_buckets(
+            {"input_tokens": 10, "cache_creation_input_tokens": 0, "output_tokens": 1}
+        )
 
     def test_a_measured_miss_carries_no_cache_read_key(self) -> None:
         buckets = provider_usage_buckets(

@@ -17,8 +17,8 @@ from dlightrag.application.connections.models import (
 from dlightrag.application.connections.policy import ConnectionPolicy
 from dlightrag.application.connections.service import Connections
 from dlightrag.engine.agent.run.bindings import (
-    ResearchToolClaim,
     RunConnectionBinding,
+    RunToolClaim,
 )
 from dlightrag.engine.agent.tools.contracts import ToolResult, declaration_tokens
 from dlightrag.engine.ai.messages import ToolDefinition
@@ -41,7 +41,7 @@ class _CatalogueStore:
     def __init__(self, rows: tuple[Any, ...] = ()) -> None:
         self.rows = rows
 
-    async def research_catalogues(self, owner_id: str) -> tuple[Any, ...]:
+    async def run_catalogues(self, owner_id: str) -> tuple[Any, ...]:
         assert owner_id == "owner-1"
         return self.rows
 
@@ -75,7 +75,7 @@ def _connections(store: Any, *, resources: _Resources | None = None) -> Connecti
 
 async def test_binding_pins_a_secret_free_surface_with_server_instructions() -> None:
     store = _CatalogueStore((PinnedCatalogue(_BINDING, _CATALOGUE, "Notion", "Use page bodies."),))
-    bindings = await _connections(store, resources=_Resources()).bind_research(owner_id="owner-1")
+    bindings = await _connections(store, resources=_Resources()).bind_run(owner_id="owner-1")
 
     assert bindings.bindings == (_BINDING,)
     assert bindings.surface == (
@@ -89,7 +89,7 @@ async def test_binding_pins_a_secret_free_surface_with_server_instructions() -> 
 
     # The pinned surface carries the instructions whether or not the deployment also
     # serves the resource transport; the shipped composition always serves both.
-    no_resources = await _connections(store).bind_research(owner_id="owner-1")
+    no_resources = await _connections(store).bind_run(owner_id="owner-1")
     assert no_resources.surface == bindings.surface
 
 
@@ -101,7 +101,7 @@ async def test_duplicate_labels_stay_unambiguous_and_bounded() -> None:
             RunConnectionBinding("owner-1", "c" * 32, 2, 1, "d" * 64), _CATALOGUE, long_label
         ),
     )
-    bindings = await _connections(_CatalogueStore(rows), resources=_Resources()).bind_research(
+    bindings = await _connections(_CatalogueStore(rows), resources=_Resources()).bind_run(
         owner_id="owner-1"
     )
 
@@ -155,7 +155,7 @@ async def test_settings_projection_names_the_declaration_cost_of_a_published_cat
     from dlightrag.engine.agent.session.plan import AgentRunPlan
 
     catalogues = _CatalogueStore((PinnedCatalogue(_BINDING, _CATALOGUE, "Notion"),))
-    bound = await _connections(catalogues, resources=_Resources()).bind_research(owner_id="owner-1")
+    bound = await _connections(catalogues, resources=_Resources()).bind_run(owner_id="owner-1")
     plan = AgentRunPlan.from_tools(
         list(bound.tools), model_role="query", context_policy_revision="test-policy"
     )
@@ -174,7 +174,7 @@ async def test_settings_projection_names_the_declaration_cost_of_a_published_cat
 
 class _GateStore:
     async def resource_gate(
-        self, *, claim: ResearchToolClaim, runtime: Any, connection_id: str
+        self, *, claim: RunToolClaim, runtime: Any, connection_id: str
     ) -> DispatchCredentials:
         assert connection_id == "a" * 32
         return DispatchCredentials(
@@ -193,7 +193,7 @@ class _GateStore:
 async def test_resource_reads_forward_to_the_transport_only_after_the_gate() -> None:
     resources = _Resources()
     connections = _connections(_GateStore(), resources=resources)
-    claim = ResearchToolClaim("owner-1", "run-1", "worker-1", 1, _cancelled_nothing)
+    claim = RunToolClaim("owner-1", "run-1", "worker-1", 1, _cancelled_nothing)
     runtime = tool_runtime(tool_name="mcp_list_resources")
 
     listed = await connections.list_resources(
@@ -213,7 +213,7 @@ async def test_resource_reads_forward_to_the_transport_only_after_the_gate() -> 
 
 async def test_resource_reads_refuse_a_deployment_without_the_transport() -> None:
     connections = _connections(_GateStore())
-    claim = ResearchToolClaim("owner-1", "run-1", "worker-1", 1, _cancelled_nothing)
+    claim = RunToolClaim("owner-1", "run-1", "worker-1", 1, _cancelled_nothing)
 
     with pytest.raises(ConnectionsError, match="resources unavailable"):
         await connections.list_resources(
@@ -244,7 +244,7 @@ async def test_whitespace_and_long_prefix_labels_never_share_a_token() -> None:
         )
         for generation, (connection_id, label) in enumerate(bindings_by_id, start=1)
     )
-    bindings = await _connections(_CatalogueStore(rows), resources=_Resources()).bind_research(
+    bindings = await _connections(_CatalogueStore(rows), resources=_Resources()).bind_run(
         owner_id="owner-1"
     )
 

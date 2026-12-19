@@ -14,6 +14,7 @@ from dlightrag.application.retrieval.execution import (
     PinnedRetrievalModel,
     RetrievalExecutor,
     RetrievalRunInput,
+    validate_active_retrieval_input,
 )
 from dlightrag.application.retrieval.service import (
     ProjectedRetrieval,
@@ -32,7 +33,7 @@ from dlightrag.engine.dependencies import DependencyRetriesExhausted, ProviderUn
 from dlightrag.engine.rag.retrieval.results import (
     RetrievalResult,
 )
-from dlightrag.engine.runtime.errors import RunExecutionError
+from dlightrag.engine.runtime.errors import IncompatibleActiveRunError, RunExecutionError
 from dlightrag.engine.runtime.records import (
     Deferred,
     Failed,
@@ -63,7 +64,7 @@ _PROFILE = ModelProfile(context_window_tokens=128_000, supports_images=True)
 
 
 def _pinned_head() -> Any:
-    """A head whose models are the ones `_prepared` pins: a Run with no pin resolves at it."""
+    """The revision `_prepared` pins, with the models it pins."""
     return static_source(ModelSettings(model="query-model"))
 
 
@@ -290,7 +291,9 @@ async def test_create_is_refused_without_a_readable_head_and_a_replay_is_not() -
     assert store.envelope is None
 
 
-async def test_a_retrieval_input_accepted_before_the_pin_existed_still_loads() -> None:
+async def test_a_retrieval_input_carries_the_pin_it_was_accepted_with_and_loads_nowhere_without_it() -> (
+    None
+):
     store = _Store()
     await _service(store=store, coordinator=_Coordinator()).create(
         request=RetrieveRequest(query="report", workspaces=("finance",)), owner_id=_OWNER
@@ -299,8 +302,17 @@ async def test_a_retrieval_input_accepted_before_the_pin_existed_still_loads() -
     prepared = dict(store.envelope.payload)
 
     assert RetrievalRunInput.from_prepared_input(prepared).model_bindings_revision == "sha256:test"
-    prepared.pop("model_bindings_revision")
-    assert RetrievalRunInput.from_prepared_input(prepared).model_bindings_revision is None
+    validate_active_retrieval_input(prepared)
+    # There is no head for a Run without a pin to fall back to: its input is not one this release
+    # can execute, whether the pin is absent, null or empty.
+    for unpinned in (
+        {k: v for k, v in prepared.items() if k != "model_bindings_revision"},
+    ) + tuple({**prepared, "model_bindings_revision": value} for value in (None, "")):
+        with pytest.raises(RunExecutionError) as refused:
+            RetrievalRunInput.from_prepared_input(unpinned)
+        assert refused.value.kind == "retrieval_input_incompatible"
+        with pytest.raises(IncompatibleActiveRunError):
+            validate_active_retrieval_input(unpinned)
 
 
 @pytest.mark.parametrize(
@@ -406,6 +418,7 @@ def _prepared(*, query_images: list[dict[str, Any]] | None = None) -> dict[str, 
         "query_images": query_images or [],
         "pinned_models": pins,
         "context_policy_revision": CONTEXT_POLICY_REVISION,
+        "model_bindings_revision": "sha256:test",
         "idempotency_fingerprint": "fingerprint",
     }
 
@@ -488,42 +501,6 @@ async def test_a_run_continues_on_its_pinned_revision_after_a_publication() -> N
 
     assert isinstance(outcome, Succeeded)
     assert operation.retrieve_result.await_args.kwargs["bindings"].revision == "sha256:old"
-
-
-async def test_a_run_accepted_before_the_pin_resolves_at_the_head_or_defers_without_one() -> None:
-    operation = _operation()
-    source = StaticBindingsSource(
-        StaticBindings(ModelSettings(model="query-model"), revision="sha256:head")
-    )
-
-    await _executor_over(operation, source).execute(_Session(_prepared()))  # type: ignore[arg-type]
-    assert operation.retrieve_result.await_args.kwargs["bindings"].revision == "sha256:head"
-
-    source.unconfigure()
-    outcome = await _executor_over(operation, source, now=lambda: _NOW).execute(
-        _Session(_prepared())  # type: ignore[arg-type]
-    )
-    assert isinstance(outcome, Deferred)
-    assert outcome.checkpoint["dependency_deferrals"] == 1
-
-
-async def test_a_run_accepted_before_the_pin_is_incompatible_where_the_head_runs_other_models() -> (
-    None
-):
-    """Only a Run that has no pin compares what it was accepted with against the head, and the
-    old terminal "start a new one" answers a difference; a pinned Run never compares."""
-    operation = _operation()
-    other = StaticBindings(ModelSettings(model="another-model"), revision="sha256:other")
-    source = StaticBindingsSource(other)
-
-    with pytest.raises(RunExecutionError) as refused:
-        await _executor_over(operation, source).execute(_Session(_prepared()))  # type: ignore[arg-type]
-    assert refused.value.kind == "retrieval_input_incompatible"
-    operation.retrieve_result.assert_not_awaited()
-
-    pinned = {**_prepared(), "model_bindings_revision": "sha256:other"}
-    outcome = await _executor_over(operation, source).execute(_Session(pinned))  # type: ignore[arg-type]
-    assert isinstance(outcome, Succeeded)
 
 
 async def test_a_revoked_connection_is_a_terminal_failure_with_its_kind() -> None:

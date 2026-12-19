@@ -113,9 +113,10 @@ pinned: `tests/unit/test_mineru_package.py` for the derivation,
 
 One service, dispatched per OS: launchd (`com.hanlianlyu.dlightrag.mineru-api`) on
 macOS, `systemd --user` (`dlightrag-mineru-api.service`) on Linux and WSL2. The
-Gradio WebUI that used to run beside it is gone (ADR 0054 §5); for one release the
-lifecycle commands still remove an agent or unit an older install left behind. macOS
-logs land in `~/Library/Logs/dlightrag/`; Linux logs go to the journal.
+Gradio WebUI that used to run beside it is gone (ADR 0054 §6): the lifecycle commands manage
+the API service alone and do not touch an agent or unit of the WebUI that an older install left
+behind, which an operator removes by hand. macOS logs land in `~/Library/Logs/dlightrag/`;
+Linux logs go to the journal.
 `make mineru-service-logs` follows whichever applies.
 
 Real launchd/systemd behaviour is smoke-tested by hand; the artifacts and the command

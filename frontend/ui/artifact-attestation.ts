@@ -118,7 +118,7 @@ export function artifactAttestationBadge(
 ): TemplateResult | typeof nothing {
   if (attestation === null || isClaimlessRecord(attestation)) return nothing;
   return html`
-    <p class="artifact-attestation" data-attestation=${attestation.status}>
+    <p class="dl-note artifact-attestation" data-attestation=${attestation.status}>
       <span class="artifact-attestation-status">${statusText(attestation)}</span>
     </p>
   `;
@@ -175,7 +175,7 @@ export function artifactDeliveryRecord(
   ].join(' ');
   return html`
     <div class="answer-artifact-record">
-      <p class="artifact-attestation" data-attestation=${attestation.status}>
+      <p class="dl-note artifact-attestation" data-attestation=${attestation.status}>
         <span class="answer-artifact-record-mark" aria-hidden="true"></span>
         ${status === null ? nothing : html`<span class="artifact-attestation-status">${status}</span>`}
         ${folded ? html`
@@ -187,7 +187,7 @@ export function artifactDeliveryRecord(
           </button>` : nothing}
       </p>
       ${folded ? html`
-        <div class="answer-artifact-record-evidence" id=${options.evidenceId} ?hidden=${!options.expanded}>
+        <div class="dl-note answer-artifact-record-evidence" id=${options.evidenceId} ?hidden=${!options.expanded}>
           ${detail === null ? nothing : html`<p class="answer-artifact-record-reason">${detail}</p>`}
           ${unread}
         </div>` : nothing}

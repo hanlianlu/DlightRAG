@@ -9,11 +9,11 @@ writes carry the Web's double-submit CSRF token enforced by ``WebAuthMiddleware`
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request, status
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from dlightrag.adapters.http.browser.app_shell import app_html_response
 from dlightrag.adapters.http.browser.deps import get_application
@@ -31,22 +31,7 @@ class MarkAllReadInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    up_to_opened_seq: int | None = Field(default=None, ge=0)
-    opened_seq: int | None = Field(default=None, ge=0)
-
-    @model_validator(mode="after")
-    def _one_seq(self) -> Self:
-        if (self.up_to_opened_seq is None) == (self.opened_seq is None):
-            raise ValueError("Provide up_to_opened_seq or opened_seq")
-        return self
-
-    @property
-    def seq(self) -> int:
-        if self.up_to_opened_seq is not None:
-            return self.up_to_opened_seq
-        if self.opened_seq is None:
-            raise ValueError("Provide up_to_opened_seq or opened_seq")
-        return self.opened_seq
+    up_to_opened_seq: int = Field(ge=0)
 
 
 def _user(request: Request) -> AccessSubject:
@@ -143,7 +128,7 @@ async def mark_all_notices_read(request: Request, body: MarkAllReadInput) -> Non
     """Mark every open Notice up to the newest opening the listing showed as read."""
     notices_service = get_application(request).notices
     reader = await notices_service.reader(_user(request))
-    await notices_service.mark_all_read(reader, up_to_seq=body.seq)
+    await notices_service.mark_all_read(reader, up_to_seq=body.up_to_opened_seq)
 
 
 @router.post("/{notice_id}/read", status_code=status.HTTP_204_NO_CONTENT)

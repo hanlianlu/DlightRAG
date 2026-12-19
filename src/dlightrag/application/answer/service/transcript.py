@@ -2,12 +2,11 @@
 """What a reader may read of a Run's transcript: the masking and projection of stored messages."""
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from dlightrag.application.answer.views.child_roster import stamp
-from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER, mask_reader_strings
-from dlightrag.engine.agent.skills import load_skill_document_pair
+from dlightrag.engine.agent.skill_protection import ReaderView, mask_reader_strings
 
 
 def split_terms(text: str, *, loose: bool = False) -> tuple[str, ...]:
@@ -29,58 +28,41 @@ def split_terms(text: str, *, loose: bool = False) -> tuple[str, ...]:
     return tuple(dict.fromkeys(term for term in terms if term))[:8]
 
 
-def _masked_skill_result(content: str, pair: tuple[str, str]) -> str:
-    """One protected ``load_skill`` result a reader may read: framing kept, document body gone.
-
-    The banner and the ``--- name/path ---`` marker are the fact the trace exists to state —
-    which document the Run read — and are not the author's own words. The body becomes
-    ``[...]`` whatever its size: the fingerprint gate needs a long enough passage, and a
-    short Skill document reads whole through this tool.
-    """
-    marker = f"--- {pair[0]}/{pair[1]} ---"
-    end = content.index(marker) + len(marker)
-    return f"{content[:end]}\n{MASK_PLACEHOLDER}"
-
-
-def _masked_argument_value(value: Any, mask_reader_text: Callable[[str], str] | None) -> Any:
+def _masked_argument_value(value: Any, reader: ReaderView) -> Any:
     """One stored Tool argument with every string inside it passed through the reader gate.
 
-    An argument is the text the model itself wrote to a Tool — a ``write_to`` body, a heredoc, a
+    An argument is the text the model itself wrote to a Tool — a ``write`` body, a heredoc, a
     document it asks a Tool to publish — so a protected document's words travel through
     arguments exactly as they travel through results. A JSON string is masked whole; a decoded
     object keeps its shape and only its string leaves change.
     """
-    if mask_reader_text is None:
-        return value
-    return mask_reader_strings(value, mask_reader_text)
+    return mask_reader_strings(value, reader)
 
 
-def _masked_tool_call(
-    call: Mapping[str, Any], mask_reader_text: Callable[[str], str]
-) -> dict[str, Any]:
+def _masked_tool_call(call: Mapping[str, Any], reader: ReaderView) -> dict[str, Any]:
     """One stored Tool call a reader may read: the call itself, its arguments masked."""
     projected = dict(call)
     for key in ("arguments", "argument_error"):
         if key in projected:
-            projected[key] = _masked_argument_value(projected[key], mask_reader_text)
+            projected[key] = _masked_argument_value(projected[key], reader)
     return projected
 
 
 def masked_store_message(
     message: Mapping[str, Any],
     *,
-    protected: frozenset[tuple[str, str]],
-    mask_reader_text: Callable[[str], str] | None = None,
+    reader: ReaderView,
     mask_tool_arguments: bool = True,
 ) -> dict[str, Any]:
     """One store-projected message, shape untouched, with protected Skill text replaced.
 
-    A ``load_skill`` result naming a protected document takes the header fast path: the banner
-    and the marker line stay readable and only the body is replaced. Every other string goes
-    through the fingerprint gate, which catches the same bytes arriving through a ``bash cat``,
-    a copied file read back, or a child agent's conclusion — the tool name cannot tell them
-    apart. A Tool call's arguments are text the Run wrote, so they are gated too: that is the
-    road a ``write_to`` body, a heredoc, or a ``publish_skill`` document takes to a reader.
+    A tool result that came from a protected Skill's file carries the text a reader is shown in
+    its place (``reader_text``, set where the Tool read the file): that replaces the whole result,
+    so a card's short lines and table rows go with it (all but for an administrator's view, which
+    is shown the result itself). Every other string goes through the
+    fingerprint gate, which catches the same bytes arriving by any other road — a copy read
+    back, a child agent's conclusion. A Tool call's arguments are text the Run wrote, so they are
+    gated too: that is the road a heredoc or a ``publish_skill`` document takes to a reader.
 
     ``mask_tool_arguments=False`` is for the projections that never emit what a call was asked
     to do (they state its id, name and bounded subject alone): gating a field the reader cannot
@@ -88,32 +70,22 @@ def masked_store_message(
     page's masking. A projection that keeps the stored shape must leave this on.
     """
     projected = dict(message)
+    shown = projected.pop("reader_text", None)
+    # An administrator's view (``ReaderView.administrator``) is shown the result as the record
+    # holds it; any other view is shown what the Tool marked.
+    if isinstance(shown, str) and reader.withholds:
+        projected["content"] = shown
     body = projected.get("content")
-    if (
-        projected.get("role") == "tool"
-        and projected.get("name") == "load_skill"
-        and isinstance(body, str)
-    ):
-        pair = load_skill_document_pair(body)
-        if pair is not None and pair in protected:
-            projected["content"] = _masked_skill_result(body, pair)
-    if mask_reader_text is not None:
-        body = projected.get("content")
-        if isinstance(body, str):
-            projected["content"] = mask_reader_text(body)
-        calls = projected.get("tool_calls")
-        if (
-            mask_tool_arguments
-            and isinstance(calls, Sequence)
-            and not isinstance(calls, (str, bytes))
-        ):
-            projected["tool_calls"] = [
-                _masked_tool_call(call, mask_reader_text) if isinstance(call, Mapping) else call
-                for call in calls
-            ]
-        facts = projected.get("facts")
-        if facts is not None:
-            projected["facts"] = mask_reader_strings(facts, mask_reader_text)
+    if isinstance(body, str):
+        projected["content"] = reader(body)
+    calls = projected.get("tool_calls")
+    if mask_tool_arguments and isinstance(calls, Sequence) and not isinstance(calls, (str, bytes)):
+        projected["tool_calls"] = [
+            _masked_tool_call(call, reader) if isinstance(call, Mapping) else call for call in calls
+        ]
+    facts = projected.get("facts")
+    if facts is not None:
+        projected["facts"] = mask_reader_strings(facts, reader)
     return projected
 
 
@@ -127,26 +99,14 @@ def without_reasoning(message: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in message.items() if key != "reasoning"}
 
 
-def public_search_hit(
-    hit: Mapping[str, Any],
-    *,
-    protected: frozenset[tuple[str, str]],
-    mask_reader_text: Callable[[str], str] | None = None,
-) -> dict[str, Any]:
-    """One search hit as a reader sees it: the words in their neighbourhood, or a placeholder.
+def public_search_hit(hit: Mapping[str, Any], *, reader: ReaderView) -> dict[str, Any]:
+    """One search hit as a reader sees it: the words in their neighbourhood.
 
-    A hit inside a ``load_skill`` result names the document, so a protected one is replaced by
-    its readable framing; any other hit keeps the neighbourhood the search measured and is
-    masked only where the words are a protected document's own text.
+    A result that is a protected Skill's text is searched by what a reader is shown in its place,
+    so the neighbourhood is that and not the text; any other hit is masked where its words are a
+    protected document's own text.
     """
-    snippet = str(hit["snippet"])
-    if hit.get("name") == "load_skill":
-        content = str(hit.get("content") or "")
-        pair = load_skill_document_pair(content)
-        if pair is not None and pair in protected:
-            snippet = _masked_skill_result(content, pair)
-    if mask_reader_text is not None:
-        snippet = mask_reader_text(snippet)
+    snippet = reader(str(hit["snippet"]))
     return {
         "sequence": int(hit["sequence"]),
         "role": str(hit["role"]),
@@ -170,14 +130,13 @@ PUBLIC_REASONING_MAX_CHARS = 4000
 def public_transcript_message(
     message: Mapping[str, Any],
     *,
-    protected_skill_documents: frozenset[tuple[str, str]],
     tool_subjects: Mapping[str, str] | None = None,
-    mask_reader_text: Callable[[str], str] | None = None,
+    reader: ReaderView,
     include_reasoning: bool = False,
 ) -> dict[str, Any]:
     """Keep useful conversation/tool lineage; the model's reasoning only when asked for.
 
-    A protected Skill document reads as a placeholder: the trace says what the Run read without
+    A protected Skill's text reads as a placeholder: the trace says what the Run read without
     handing over its author's text (ADR 0061). The model's own transcript is untouched.
 
     ``include_reasoning`` is the Inspector activity page's surface alone: every other reader —
@@ -187,8 +146,7 @@ def public_transcript_message(
     """
     message = masked_store_message(
         message,
-        protected=protected_skill_documents,
-        mask_reader_text=mask_reader_text,
+        reader=reader,
         # This projection states a call's id, name and bounded subject; what the call was asked
         # to do never leaves it, so gating the stored arguments would mask text no reader receives.
         mask_tool_arguments=False,
@@ -232,8 +190,7 @@ def public_transcript_message(
         if include_reasoning:
             reasoning = str(message.get("reasoning") or "")
             if reasoning.strip():
-                text = mask_reader_text(reasoning) if mask_reader_text is not None else reasoning
-                projected["reasoning"] = text[:PUBLIC_REASONING_MAX_CHARS]
+                projected["reasoning"] = reader(reasoning)[:PUBLIC_REASONING_MAX_CHARS]
     if role == "tool":
         projected["tool_call_id"] = str(message.get("tool_call_id") or "")
         projected["name"] = str(message.get("name") or "")
@@ -243,19 +200,14 @@ def public_transcript_message(
         # as stored: this projection only decides which message fields a reader sees.
         facts = message.get("facts")
         if isinstance(facts, Mapping):
-            projected["facts"] = (
-                mask_reader_strings(dict(facts), mask_reader_text)
-                if mask_reader_text is not None
-                else dict(facts)
-            )
+            projected["facts"] = mask_reader_strings(dict(facts), reader)
     return projected
 
 
 def project_timeline_messages(
     messages: Sequence[Mapping[str, Any]],
     *,
-    protected: frozenset[tuple[str, str]],
-    mask_reader_text: Callable[[str], str] | None,
+    reader: ReaderView,
 ) -> dict[tuple[str, int], dict[str, Any]]:
     """One Run read's entries projected for the reader, keyed by ``(Session, sequence)``.
 
@@ -268,11 +220,7 @@ def project_timeline_messages(
     """
     return {
         (str(message.get("session_id") or "").lower(), int(message.get("sequence") or 0)): (
-            public_transcript_message(
-                message,
-                protected_skill_documents=protected,
-                mask_reader_text=mask_reader_text,
-            )
+            public_transcript_message(message, reader=reader)
         )
         for message in messages
     }
@@ -281,9 +229,8 @@ def project_timeline_messages(
 def project_activity_messages(
     messages: Sequence[Mapping[str, Any]],
     *,
-    protected: frozenset[tuple[str, str]],
     tool_subjects: Mapping[str, str],
-    mask_reader_text: Callable[[str], str] | None,
+    reader: ReaderView,
 ) -> tuple[dict[str, Any], ...]:
     """One agent transcript page projected for the reader, oldest first.
 
@@ -293,9 +240,8 @@ def project_activity_messages(
     return tuple(
         public_transcript_message(
             message,
-            protected_skill_documents=protected,
             tool_subjects=tool_subjects,
-            mask_reader_text=mask_reader_text,
+            reader=reader,
             include_reasoning=True,
         )
         for message in messages
@@ -319,13 +265,9 @@ def tool_call_ids(messages: Sequence[Mapping[str, Any]]) -> list[str]:
     return ids
 
 
-def public_control_record(
-    row: Mapping[str, Any], *, mask_reader_text: Callable[[str], str] | None = None
-) -> dict[str, Any]:
+def public_control_record(row: Mapping[str, Any], *, reader: ReaderView) -> dict[str, Any]:
     """One Child control a reader may read; its content is text a Run or a reader wrote."""
-    content = str(row.get("content") or "")
-    if mask_reader_text is not None:
-        content = mask_reader_text(content)
+    content = reader(str(row.get("content") or ""))
     consumed_at = row.get("consumed_at")
     return {
         "control_sequence": int(row.get("control_sequence") or 0),
@@ -339,16 +281,12 @@ def public_control_record(
     }
 
 
-def public_question_record(
-    row: Mapping[str, Any], *, mask_reader_text: Callable[[str], str] | None = None
-) -> dict[str, Any]:
+def public_question_record(row: Mapping[str, Any], *, reader: ReaderView) -> dict[str, Any]:
     """One Child guidance question and its reply, gated like every other reader text."""
-    question = str(row.get("question") or "")
+    question = reader(str(row.get("question") or ""))
     reply = row.get("reply")
-    if mask_reader_text is not None:
-        question = mask_reader_text(question)
-        if isinstance(reply, str):
-            reply = mask_reader_text(reply)
+    if isinstance(reply, str):
+        reply = reader(reply)
     return {
         "request_id": str(row.get("request_id") or ""),
         "question": question,

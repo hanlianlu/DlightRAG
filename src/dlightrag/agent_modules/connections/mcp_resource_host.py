@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dlightrag.engine.agent.run.bindings import (
     ConnectionResourceOperations,
     ConnectionSurface,
-    ResearchToolClaim,
+    RunToolClaim,
 )
 from dlightrag.engine.agent.tools.contracts import (
     ToolResult,
@@ -30,7 +30,7 @@ class RunMcpResourceHost:
         *,
         surface: Sequence[ConnectionSurface],
         operations: ConnectionResourceOperations,
-        claim: ResearchToolClaim,
+        claim: RunToolClaim,
     ) -> None:
         self._by_token = {entry.token: entry for entry in surface}
         self._operations = operations
@@ -100,7 +100,8 @@ class RunMcpResourceHost:
         if connection_id is None:
             return ToolResult.text(
                 f"No enabled Connection named {connection!r} is pinned for this Run. Use a "
-                "Connection name exactly as the system prompt lists it.",
+                'Connection name exactly as the line "Connections available for MCP resources" '
+                "lists it, in the message after the conversation.",
                 is_error=True,
             )
         try:

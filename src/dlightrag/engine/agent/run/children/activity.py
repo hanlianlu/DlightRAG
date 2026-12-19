@@ -85,7 +85,12 @@ def _entry(message: Mapping[str, Any]) -> str:
     if role == "tool":
         tool = f"{message.get('name')} error" if message.get("is_error") else message.get("name")
         head = f"{number} tool {tool}"
-        parts = [_cut(message.get("content"), TOOL_RESULT_LIMIT)]
+        # A result the child read from a protected Skill's file is the text a reader is shown
+        # of it, here as everywhere, so the parent's own result carries none of it (ADR 0061).
+        shown = message.get("reader_text")
+        parts = [
+            _cut(shown if isinstance(shown, str) else message.get("content"), TOOL_RESULT_LIMIT)
+        ]
         parts.extend(_attachment(item) for item in message.get("attachments") or ())
         return _line(head, " ".join(part for part in parts if part))
     return _line(f"{number} user", _cut(message.get("content"), USER_TEXT_LIMIT))

@@ -66,7 +66,7 @@ it('opens fail-closed when the authoritative memory read fails', async () => {
   // for a state nobody read.
   expect(memorySwitch(settings)).to.equal(null);
   expect(settings.querySelector('dl-settings-memory')!.textContent).to.contain('Could not load memory settings.');
-  expect(buttonNamed(settings, 'Clear all memories')).to.equal(null);
+  expect(buttonNamed(settings, 'Clear all memories') === null).to.equal(true);
   expect(memoryStatus(settings)).to.equal('');
 });
 
@@ -92,7 +92,7 @@ it('shows the stored memories with their kind and their text', async () => {
     .to.deep.equal(['Preference', 'Fact']);
   expect(remembered(settings)[0]).to.equal(long);
   // The text of a memory is text, never markup.
-  expect(list.querySelector('img')).to.equal(null);
+  expect(list.querySelector('img') === null).to.equal(true);
   expect(remembered(settings)[1]).to.equal('<img src=x> Lives in Sweden');
 });
 
@@ -128,8 +128,8 @@ it('shows a switch that is off with a note in place of the list and the clear ac
     .to.contain('Off: stored memories are kept, but the agent neither reads nor writes them');
   expect(settings.querySelector('dl-settings-memory')!.textContent)
     .to.contain('Turn it on to view, forget or clear the stored memories.');
-  expect(settings.querySelector('dl-settings-memory section')).to.equal(null);
-  expect(buttonNamed(settings, 'Clear all memories')).to.equal(null);
+  expect(settings.querySelector('dl-settings-memory section') === null).to.equal(true);
+  expect(buttonNamed(settings, 'Clear all memories') === null).to.equal(true);
 });
 
 it('turns the switch with one PUT, shows its final state, and lists the memories once it is on', async () => {
@@ -146,7 +146,7 @@ it('turns the switch with one PUT, shows its final state, and lists the memories
   const {settings} = mountSettings();
   await openMemory(settings);
   await waitFor(() => Boolean(memorySwitch(settings)));
-  expect(settings.querySelector('dl-settings-memory section')).to.equal(null);
+  expect(settings.querySelector('dl-settings-memory section') === null).to.equal(true);
 
   memorySwitch(settings).click();
   await waitFor(() => memorySwitch(settings).getAttribute('aria-checked') === 'true' && !memorySwitch(settings).disabled);
@@ -154,13 +154,13 @@ it('turns the switch with one PUT, shows its final state, and lists the memories
   expect(backend.requests.filter((request) => request.method === 'PUT').map((request) => request.body))
     .to.deep.equal([{enabled: true}]);
   await waitFor(() => remembered(settings).length === 1);
-  expect(buttonNamed(settings, 'Clear all memories')).not.to.equal(null);
+  expect(buttonNamed(settings, 'Clear all memories') !== null).to.equal(true);
   expect(memoryStatus(settings)).to.equal('1');
 
   // The whole card is the switch's label, so a tap anywhere on it turns it back off.
   settings.querySelector<HTMLElement>('label [id="memory-enabled-toggle-label"]')!.click();
   await waitFor(() => memorySwitch(settings).getAttribute('aria-checked') === 'false' && !memorySwitch(settings).disabled);
-  expect(buttonNamed(settings, 'Clear all memories')).to.equal(null);
+  expect(buttonNamed(settings, 'Clear all memories') === null).to.equal(true);
   expect(memoryStatus(settings)).to.equal('');
 });
 
@@ -251,9 +251,9 @@ it('browses paginated memories, retries a page, forgets one item in place, and r
   await waitFor(() => Boolean(buttonNamed(settings, 'Retry')));
   buttonNamed(settings, 'Retry')!.click();
   await waitFor(() => remembered(settings).length === 2);
-  expect(settings.querySelector('dl-settings-memory img')).to.equal(null);
+  expect(settings.querySelector('dl-settings-memory img') === null).to.equal(true);
   expect(remembered(settings)[1]).to.equal('<img src=x> Lives in Sweden');
-  expect(settings.querySelector('[data-load-older="memories"]')).to.equal(null);
+  expect(settings.querySelector('[data-load-older="memories"]') === null).to.equal(true);
   const readsBeforeForget = listReads;
 
   const forget = settings.querySelector<HTMLElement>('dl-settings-memory li dl-icon-button')!;
@@ -267,7 +267,7 @@ it('browses paginated memories, retries a page, forgets one item in place, and r
   const undo = buttonNamed(toast, 'Undo')!;
   // The row the reader was on is gone, so focus lands on the Undo that appeared in its place.
   await waitFor(() => document.activeElement === undo);
-  expect(undo.closest('dialog[open]')).to.equal(settings.querySelector('#settings-dialog'));
+  expect(undo.closest('dialog[open]') === settings.querySelector('#settings-dialog')).to.equal(true);
   expect(toast.inert).to.equal(false);
 
   undo.click();
@@ -293,12 +293,12 @@ it('retries a failed first memory page from its own note', async () => {
 
   const page = settings.querySelector('dl-settings-memory')!;
   await waitFor(() => page.textContent?.includes('Could not load memories.') ?? false);
-  expect(settings.querySelector('[data-load-older="memories"]')).to.equal(null);
+  expect(settings.querySelector('[data-load-older="memories"]') === null).to.equal(true);
   buttonNamed(page, 'Retry')!.click();
 
   await waitFor(() => remembered(settings).length === 1);
   expect(firstPages).to.equal(2);
-  expect(buttonNamed(page, 'Retry')).to.equal(null);
+  expect(buttonNamed(page, 'Retry') === null).to.equal(true);
 });
 
 it('says so when there is nothing stored and disables Clear all memories', async () => {
@@ -333,7 +333,7 @@ it('filters stored memories by kind when multiple kinds exist and resets when th
   await waitFor(() => remembered(settings).length === 3);
 
   const filter = settings.querySelector<HTMLElement>('[data-kind-filter]')!;
-  expect(filter).not.to.equal(null);
+  expect(filter !== null).to.equal(true);
   expect(filter.getAttribute('role')).to.equal('radiogroup');
   expect([...filter.querySelectorAll('label')].map((label) => label.textContent!.trim()))
     .to.deep.equal(['All', 'Preference', 'Fact', 'Experience']);
@@ -363,7 +363,7 @@ it('hides the kind filter when all loaded memories share a single kind', async (
   await openMemory(settings);
   await waitFor(() => remembered(settings).length === 2);
 
-  expect(settings.querySelector('[data-kind-filter]')).to.equal(null);
+  expect(settings.querySelector('[data-kind-filter]') === null).to.equal(true);
 });
 
 it('rejects a stale list page after memory is disabled, even when transport ignores abort', async () => {
@@ -538,14 +538,14 @@ for (const reopen of [false, true]) it(`settles an in-flight Undo after close (r
   await waitFor(() => undoCalls === 1);
   dialog.close();
   await waitFor(() => settings.querySelector('dl-toast-region') === null);
-  expect(buttonNamed(shellToast, 'Undo')).to.equal(null);
+  expect(buttonNamed(shellToast, 'Undo') === null).to.equal(true);
   if (reopen) await settings.open();
   const visibleToast = reopen ? notice(settings) : shellToast;
   releaseUndo(Response.json({action: 'undo', outcome: 'changed', change_id: 'undo-slow', memory_ids: [], body: ''}));
   await waitFor(() => visibleToast.textContent?.trim() === 'Profile Memory change undone.');
 
-  expect(buttonNamed(shellToast, 'Undo')).to.equal(null);
-  expect(buttonNamed(visibleToast, 'Undo')).to.equal(null);
+  expect(buttonNamed(shellToast, 'Undo') === null).to.equal(true);
+  expect(buttonNamed(visibleToast, 'Undo') === null).to.equal(true);
   expect(undoCalls).to.equal(1);
 });
 

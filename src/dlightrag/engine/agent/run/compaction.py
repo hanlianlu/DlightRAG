@@ -1,8 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Mode-neutral Run compaction: summarize and validate one projection.
+"""Run compaction: summarize and validate one projection.
 
-The coordinator is shared by Fast Host turns and Research Agent operations. It
-performs a tools-disabled call on the pinned query model, parses the typed
+The coordinator performs a tools-disabled call on the pinned query model, parses the typed
 summary, preserves whole-exchange boundaries, and returns an uncommitted
 projection. The caller that owns the Session lane remains responsible for the
 atomic ``CompactionEntry`` and projection-register commit.
@@ -22,10 +21,9 @@ from dlightrag.engine.agent.run.compaction_prompt import (
 from dlightrag.engine.agent.run.continuation_handles import MAX_NAMED_SESSION_NOTES
 from dlightrag.engine.agent.session.entries import CompactionEntry, SessionEntry
 from dlightrag.engine.agent.session.fold import (
-    exchange_starts,
+    compaction_starts,
     fold_entries,
     select_compaction_boundary,
-    without_open_question,
 )
 from dlightrag.engine.agent.session.ids import ProjectionId
 from dlightrag.engine.agent.session.projection import (
@@ -42,7 +40,6 @@ from dlightrag.engine.ai.reasoning import cheapest_supported_reasoning
 from dlightrag.engine.ai.tokens import estimate_messages_tokens, estimate_tokens
 
 StreamModel = Callable[..., AsyncIterator[str]]
-ExchangeStarts = Callable[[Sequence[SessionEntry]], Sequence[int]]
 
 _HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
 _FENCE_RE = re.compile(r"^```(?:markdown|md)?\s*\n(.*)\n```\s*$", re.DOTALL)
@@ -88,10 +85,20 @@ class _CompactionAttemptFailed(Exception):
 class CompactionUnavailable(Exception):
     """No compaction can advance the projection, whatever tail is asked for.
 
-    The projection's uncovered prefix holds no complete exchange, so a summary
-    would have nothing to state. Retrying with a smaller tail cannot help — that
-    only moves the boundary further back — so this is reported separately from an
+    The projection's uncovered prefix is one unit (a question, or an exchange) and the
+    Run's newest unit is always retained, so a summary would have nothing to state.
+    Retrying with a smaller tail cannot help, so this is reported separately from an
     attempt that failed, and the Run proceeds with the projection it already has.
+    """
+
+
+class RetainedTailHoldsEverything(Exception):
+    """This attempt's tail keeps the whole history, though a shorter one would cover some.
+
+    The history is over the trigger, and the tail the policy retains is larger than all of it
+    (a window small enough that the trigger is below the tail). No summary is asked for: it
+    would cover nothing. The kernel asks again with a shorter tail, and when the last one
+    still keeps everything the Run goes on as it is, as for a history that cannot shrink.
     """
 
 
@@ -236,17 +243,10 @@ class CompactionCoordinator:
         model_profile: ModelProfile,
         context_policy: ContextPolicy,
         stream_model: StreamModel,
-        exchange_starts_func: ExchangeStarts = exchange_starts,
-        count_open_question: bool = True,
     ) -> None:
         self._model_profile = model_profile
         self._context_policy = context_policy
         self._stream_model = stream_model
-        self._exchange_starts = exchange_starts_func
-        #: Whether the question still being answered spends the retained tail's budget. A Run
-        #: that compacts before it answers (Fast) retains that question whatever it costs, and
-        #: the request it will send accounts for it.
-        self._count_open_question = count_open_question
 
     async def prepare(
         self,
@@ -292,12 +292,12 @@ class CompactionCoordinator:
         tail_index = select_compaction_boundary(
             summarizable,
             retained_tail_tokens=tail_target_tokens,
-            starts=self._exchange_starts(summarizable),
-            count_open_question=self._count_open_question,
         )
         target = summarizable[:tail_index]
         if not target:
-            raise CompactionUnavailable("no complete exchanges to summarize")
+            if select_compaction_boundary(summarizable, retained_tail_tokens=0) == 0:
+                raise CompactionUnavailable("no complete exchanges to summarize")
+            raise RetainedTailHoldsEverything("the retained tail keeps the whole history")
         covered = self._fit_summary_slice(target, previous_summary=previous.summary)
         if covered is None:
             raise _CompactionAttemptFailed(
@@ -434,12 +434,13 @@ class CompactionCoordinator:
         *,
         previous_summary: str | None,
     ) -> tuple[SessionEntry, ...] | None:
-        """Return the oldest whole-exchange prefix that fits the summarizer window.
+        """Return the oldest whole-unit prefix that fits the summarizer window.
 
-        Entries before the first exchange (the question and pinned history) are
-        one leading slice unit of their own; they are compactable like any
-        other old exchange. None when even the first unit does not fit: the
-        caller counts a failed attempt instead of silently truncating.
+        A unit is what ``compaction_starts`` cuts at: a turn's question or a tool exchange.
+        Entries before the first unit (pinned history) are one leading slice unit of
+        their own; they are compactable like any other old unit. None when even the
+        first unit does not fit: the caller counts a failed attempt instead of silently
+        truncating.
         """
         fixed = (
             estimate_tokens(COMPACTION_SYSTEM_PROMPT)
@@ -459,7 +460,7 @@ class CompactionCoordinator:
         # role, never just below the hard limit (living spec Proactive
         # Compaction).
         budget = self._context_policy.compaction_trigger(self._model_profile)
-        starts = tuple(self._exchange_starts(target))
+        starts = compaction_starts(target)
         if not starts:
             return tuple(target)
         end = 0
@@ -484,8 +485,6 @@ class CompactionCoordinator:
         summary_json: str | None,
     ) -> int:
         retained = [entry for entry in entries if entry.sequence >= first_retained]
-        if not self._count_open_question:
-            retained = list(without_open_question(retained))
         total = estimate_messages_tokens(fold_entries(retained))
         if summary_json is not None:
             total += estimate_messages_tokens(
@@ -522,5 +521,7 @@ def _with_framework_fields(
 __all__ = [
     "CompactionCoordinator",
     "CompactionOutcome",
+    "CompactionUnavailable",
+    "RetainedTailHoldsEverything",
     "parse_compaction_summary",
 ]

@@ -5,6 +5,7 @@ The tools' round trips through the store run against PostgreSQL in
 tests/integration/test_memory_pg.py.
 """
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, cast
 
@@ -84,6 +85,7 @@ async def test_lookup_records_carry_when_they_were_last_written_to_the_hour_in_u
             "body": "Lives in Berlin.",
             "written_at_utc": "2026-10-17 17:00",
             "quote": None,
+            "scope": None,
         }
     ]
     assert listed["standing"][0]["written_at_utc"] == "2025-01-02 03:00"
@@ -109,8 +111,22 @@ async def test_lookup_records_carry_the_owners_words_behind_them_where_there_are
     assert listed["standing"][0]["quote"] is None
 
 
+async def test_lookup_records_name_the_scope_they_hold_in_where_they_have_one() -> None:
+    scoped = replace(_record(), kind="experience", scope="report-writing")
+    result = RecallResult(relevant=(scoped,), standing=(_record(),), recent=(scoped,))
+
+    listed = await _lookup(cast(Any, _StubMemory(result)), subject="pi-user", query="reports")
+
+    assert [listed[section][0]["scope"] for section in ("relevant", "standing", "recent")] == [
+        "report-writing",
+        None,
+        "report-writing",
+    ]
+
+
 async def test_lookup_tool_description_names_written_at_utc() -> None:
     server = build_memory_server(_memory(), subject="pi-user")
     (lookup,) = [tool for tool in await server.list_tools() if tool.name == "memory_lookup"]
     assert "written_at_utc" in (lookup.description or "")
     assert "quote" in (lookup.description or "")
+    assert "scope" in (lookup.description or "")

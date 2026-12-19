@@ -783,6 +783,6 @@ async def test_a_browser_that_disconnects_while_a_page_settles_is_reported_and_l
 
 
 async def read(reader: ResourceReader, resource_id: str) -> str:
-    request = ResourceReadRequest(resource_id=resource_id, url=None, focus=None, cursor=None)
+    request = ResourceReadRequest(resource_id=resource_id, url=None)
     result = await reader(request, recording_tool_runtime([], tool_name="read_resource"))
     return result.text_content

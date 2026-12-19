@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from dlightrag.engine.ai.bindings import Bindings, ConnectionRevokedError, pinned_bindings
+from dlightrag.engine.ai.bindings import Bindings, ConnectionRevokedError
 from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.settings import ModelSettings, RerankSettings
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
@@ -48,7 +48,7 @@ async def _resolved(rerankers: Rerankers, bindings: Bindings) -> Reranker:
 async def test_a_run_resolves_the_reranker_of_the_revision_it_pinned() -> None:
     rerankers = _rerankers()
     source = StaticBindingsSource(_hosted("sha256:one", model="rerank-3"))
-    pinned = await pinned_bindings(source, "sha256:one")
+    pinned = await source.at("sha256:one")
 
     source.publish(_hosted("sha256:two", model="rerank-4"))
     head = source.head()

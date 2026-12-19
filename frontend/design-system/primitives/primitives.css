@@ -146,14 +146,17 @@ a.dl-btn {
     outline-offset: 2px;
 }
 
-.dl-dialog-actions button:disabled,
-.dl-btn:disabled {
+/* A button that cannot act now is `disabled`, or `aria-disabled="true"` where it is the one that has just been
+ * pressed (saving, working) and must keep keyboard focus: a natively disabled button drops its focus to the page,
+ * and its owner ignores a press that is not allowed. Both dim and take no hover. */
+.dl-dialog-actions button:is(:disabled, [aria-disabled='true']),
+.dl-btn:is(:disabled, [aria-disabled='true']) {
     cursor: not-allowed;
     opacity: 0.5;
 }
 
-.dl-dialog-actions button:hover:not(:disabled),
-.dl-btn:hover:not(:disabled) {
+.dl-dialog-actions button:hover:not(:disabled, [aria-disabled='true']),
+.dl-btn:hover:not(:disabled, [aria-disabled='true']) {
     background: var(--color-bg-hover);
     border-color: var(--color-control-border-hover);
     color: var(--color-text-primary);
@@ -169,10 +172,46 @@ a.dl-btn {
     color: var(--color-on-action);
 }
 
-.dl-btn.dl-btn-primary:hover:not(:disabled) {
+.dl-btn.dl-btn-primary:hover:not(:disabled, [aria-disabled='true']) {
     background: var(--color-action-bg-hover);
     border-color: var(--color-action-border-hover);
     color: var(--color-on-action);
+}
+
+/* The quiet button: a control among a bar of controls (the top bar's), which has no outline of its own until
+ * the pointer is on it. It composes with `.dl-btn` and keeps that face's height, padding, type, radius and
+ * focus ring; the border stays, drawn transparent, so a quiet button and a plain one stand the same size.
+ *
+ * It can be switched on. `aria-pressed="true"` says so in the action's own tokens (the subtle action surface
+ * under the accent text), as a chosen chip does, and under forced colors in the system's selection colours,
+ * where the surface cannot tell on from off. The owner sets the attribute, names the button, and decides what
+ * a press does. A disabled one dims and takes no hover with the rest, and keeps what it says: switched on and
+ * unable to change reads as on. */
+.dl-btn.dl-btn-quiet {
+    border-color: transparent;
+    color: var(--color-text-muted);
+    flex-shrink: 0;
+    font-weight: 500;
+}
+
+.dl-btn.dl-btn-quiet:hover:not(:disabled) {
+    background: var(--color-bg-elevated);
+    border-color: transparent;
+    color: var(--color-text-tertiary);
+}
+
+.dl-btn.dl-btn-quiet[aria-pressed='true'],
+.dl-btn.dl-btn-quiet[aria-pressed='true']:hover:not(:disabled) {
+    background: var(--color-action-bg-subtle);
+    color: var(--color-accent-text);
+}
+
+@media (forced-colors: active) {
+    .dl-btn.dl-btn-quiet[aria-pressed='true'],
+    .dl-btn.dl-btn-quiet[aria-pressed='true']:hover:not(:disabled) {
+        background: Highlight;
+        color: HighlightText;
+    }
 }
 
 .dl-dialog-actions .dl-dialog-danger {
@@ -695,6 +734,65 @@ a.dl-btn {
     border-block-start: 1px solid var(--color-border-subtle);
 }
 
+/* An entry of a `.dl-list-card` that holds a form or a run of content rather than one button: the list's own
+ * inset, with its parts one related gap apart. */
+.dl-list-card-entry {
+    display: grid;
+    gap: var(--space-related);
+    min-inline-size: 0;
+    padding-block: var(--space-related);
+    padding-inline: var(--space-component);
+}
+
+/* === Quote card === */
+
+/* Another voice's words, set apart in the page and attributed: a card on the raised surface with a rule
+ * down its leading edge in the accent that says it is quoted, a head line that says whose and when
+ * (`.dl-quote-card-head`, whose `.dl-quote-card-title` names the source), and the words themselves
+ * (`.dl-quote-card-text`) as plain text that keeps its line breaks and breaks anywhere to stay inside its
+ * column. `data-tone="quiet"` draws the rule in the neutral border colour for words that are our own side of
+ * the exchange, so the two directions are told apart by that edge. The feature places the card (its margins)
+ * and says what its head says; the card draws no action, link or control of its own. */
+.dl-quote-card {
+    background: var(--color-bg-elevated);
+    border: var(--size-hairline) solid var(--color-border-subtle);
+    border-inline-start: var(--space-3xs) solid var(--color-accent-indicator);
+    border-radius: var(--radius-control);
+    color: var(--color-text-primary);
+    display: grid;
+    gap: var(--space-tight);
+    max-width: 100%;
+    padding: var(--space-component);
+}
+
+.dl-quote-card[data-tone='quiet'] {
+    border-inline-start-color: var(--color-border-strong);
+}
+
+.dl-quote-card-head {
+    align-items: baseline;
+    color: var(--color-text-secondary);
+    display: flex;
+    flex-wrap: wrap;
+    font-size: var(--font-size-caption);
+    gap: 0 var(--space-2xs);
+    line-height: var(--line-height-control);
+}
+
+.dl-quote-card-title {
+    color: var(--color-text-primary);
+    font-weight: 600;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.dl-quote-card-text {
+    font-size: var(--font-size-detail);
+    line-height: var(--line-height-message);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
 /* The quiet label over a run of entries in a `nav` column, such as the sidebar's Recents. Its inline
  * padding is a nav item's, so in the column it starts where a row's icon starts. Muted, not subtle:
  * it is text, and it has to be read. */
@@ -822,6 +920,31 @@ fieldset.dl-field > legend {
     margin: 0;
 }
 
+/* Fields that share a line and wrap when it is too narrow: `.dl-field`s side by side, each at least 9rem and
+ * sharing what is left, so a phone's column holds one and a dialog's holds several. A trailing
+ * `.dl-field-row-actions` (the buttons that act on the row: move, remove) stands on the controls' line, not the
+ * labels', and keeps its own size. */
+.dl-field-row {
+    align-items: end;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-related);
+    min-inline-size: 0;
+}
+
+.dl-field-row > .dl-field {
+    flex: 1 1 9rem;
+}
+
+.dl-field-row-actions {
+    align-items: center;
+    display: flex;
+    flex: none;
+    gap: var(--space-inline);
+    margin-inline-start: auto;
+    min-block-size: var(--size-button);
+}
+
 .dl-input,
 .dl-dialog-input {
     background: var(--color-bg-subtle);
@@ -867,11 +990,128 @@ textarea:is(.dl-input, .dl-dialog-input) {
     outline-offset: -2px;
 }
 
-/* One quiet line that says what is happening, or what is missing. */
+/* One quiet line that says what is happening, or what is missing. A long unbroken word (an address, a path)
+ * breaks where it must, so the line never reaches past what holds it. */
 .dl-note {
     color: var(--color-text-muted);
     font-size: var(--font-size-caption);
     line-height: var(--line-height-control);
+    overflow-wrap: anywhere;
+}
+
+/* A block of sentences that the reader must not miss, set apart from the page around it: what a change will do
+ * before it is made, why a save was refused, what changed under the reader's hands. Neutral by default
+ * (the primary text on the subtle field surface); `data-tone="alert"` is a refusal or a failure (danger border
+ * and surface), `data-tone="action"` a consequence the reader is about to cause (accent border and surface).
+ * The words stay the primary text colour in every tone, so each holds AA contrast in both themes; the tone is
+ * said by the border and the surface and, for assistive technology, by the owner's role (`alert` or `status`)
+ * and its words. Under forced colors it is a `Canvas` box with a `CanvasText` or `Highlight` border. */
+.dl-callout {
+    background: var(--color-bg-subtle);
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-control);
+    color: var(--color-text-primary);
+    font-size: var(--font-size-detail);
+    line-height: var(--line-height-control);
+    margin: 0;
+    overflow-wrap: anywhere;
+    padding: var(--space-tight) var(--space-component);
+}
+
+.dl-callout[data-tone='alert'] {
+    background: var(--color-danger-surface);
+    border-color: var(--color-danger);
+}
+
+.dl-callout[data-tone='action'] {
+    background: var(--color-action-bg-subtle);
+    border-color: var(--color-accent-border);
+}
+
+@media (forced-colors: active) {
+    .dl-callout,
+    .dl-callout[data-tone='alert'],
+    .dl-callout[data-tone='action'] {
+        background: Canvas;
+        border-color: CanvasText;
+        color: CanvasText;
+    }
+
+    .dl-callout[data-tone='alert'],
+    .dl-callout[data-tone='action'] {
+        border-color: Highlight;
+    }
+}
+
+/* A block of explanation set beside the controls it explains, asking nothing of the reader: the block form of
+ * `.dl-note`, as `.dl-callout` is the block form of what must not be missed. Muted words on the hover tint in the
+ * card's radius, with no border. `.dl-aside-icon` leads the words with a mark, centred on their first line however
+ * many lines they take; `.dl-aside--terms` is a `dl` of terms and the statements they name, the terms in a column of
+ * their own where there is room and over their statements on the phone layout. Under forced colors the tint is
+ * gone, so the panel gets the border the tint stood for. */
+.dl-aside {
+    background: var(--color-bg-hover);
+    border-radius: var(--radius-card);
+    color: var(--color-text-muted);
+    font-size: var(--font-size-detail);
+    line-height: var(--line-height-control);
+    margin: 0;
+    overflow-wrap: anywhere;
+    padding: var(--space-component);
+}
+
+.dl-aside:has(> .dl-aside-icon) {
+    align-items: flex-start;
+    display: flex;
+    gap: var(--space-tight);
+}
+
+.dl-aside-icon {
+    align-items: center;
+    display: flex;
+    flex: none;
+    min-block-size: calc(var(--font-size-detail) * var(--line-height-control));
+}
+
+.dl-aside--terms {
+    align-items: baseline;
+    display: grid;
+    gap: var(--space-component);
+    grid-template-columns: max-content minmax(0, 1fr);
+}
+
+.dl-aside--terms > dt {
+    font-size: var(--font-size-caption);
+    font-weight: 600;
+}
+
+/* Two or three lines a reader decides on break evenly, so none ends on a lone word. */
+.dl-aside--terms > dd {
+    text-wrap: balance;
+}
+
+@media (width <= 720px), (height <= 480px) {
+    /* The terms sit over their statements, and a wider gap sets one pair off from the next. The lines there are short
+     * and already nearly full, so a break lands where the words fall, and not in the middle of "turn it on" or of a
+     * Chinese word to even out the lines. */
+    .dl-aside--terms {
+        grid-template-columns: minmax(0, 1fr);
+        row-gap: var(--space-inline);
+    }
+
+    .dl-aside--terms > dd {
+        text-wrap: wrap;
+    }
+
+    .dl-aside--terms > dd + dt {
+        margin-block-start: var(--space-tight);
+    }
+}
+
+@media (forced-colors: active) {
+    .dl-aside {
+        border: 1px solid CanvasText;
+    }
 }
 
 /* A small status word on a pill: what a row is (a kind, a state, "credential"), set in line with the row's

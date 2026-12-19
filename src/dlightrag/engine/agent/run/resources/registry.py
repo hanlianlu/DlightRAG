@@ -6,9 +6,10 @@ public HTTP(S) locators are fetched lazily and the first successful acquisition
 becomes a fixed durable snapshot. A Web Resource may also hold one rendered
 representation, the page as the Agent Browser serialized it after its scripts ran,
 which is appended to the Resource and never replaces its snapshot (ADR 0032). Full
-bytes never enter model context — only bounded text windows do. Continuation cursors
-are opaque, run-scoped tokens bound to a Resource Handle, the representation they
-page, and focus so they expose no path, offset, or provider locator. ``aclose``
+bytes never enter model context — only bounded text windows do. A window starts at the
+text's beginning, at a line the caller names, or where a continuation cursor stopped; the
+cursors are opaque, run-scoped tokens bound to a Resource Handle, the representation they
+page, and a physical continuation. A literal search lists lines and admits nothing. ``aclose``
 deterministically cancels pending fetches and renders and joins the conversions still
 running.
 """
@@ -22,43 +23,61 @@ import hmac
 import mimetypes
 import secrets
 import struct
-from collections.abc import Awaitable, Callable, Coroutine, Iterable
+from bisect import bisect_left, bisect_right
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, replace
+from functools import cache
 from importlib.metadata import version
+from itertools import accumulate
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from dlightrag.engine.agent.environment.text import lf_text, line_count, split_lines
 from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     RenderedPage,
     browser_failure,
 )
-from dlightrag.engine.agent.run.resources.formatting import format_resource_read
-from dlightrag.engine.agent.run.resources.lexical import bm25_rank, mixed_script_terms
+from dlightrag.engine.agent.run.resources.formatting import (
+    format_resource_find,
+    format_resource_read,
+)
 from dlightrag.engine.agent.run.resources.models import (
     EXTRACTION_TEXT,
     PREPARED_RESOURCE_HANDLE_PREFIX,
-    NoAdmittedBytesError,
     RenderedReadTargetError,
     ResourceAdmissionError,
     ResourceConversionError,
     ResourceConversionRefusedError,
     ResourceCursorError,
+    ResourceFindResult,
     ResourceInput,
     ResourceManifestEntry,
     ResourceNotConvertedError,
     ResourceNotFoundError,
+    ResourceOffsetError,
     ResourceReadResult,
+    ResourceRegistryError,
     TextWindowLocator,
     VisualHandle,
     is_resource_handle,
 )
 from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
-from dlightrag.engine.agent.run.resources.text import build_text_windows, decode_text
+from dlightrag.engine.agent.run.resources.text import (
+    build_text_windows,
+    decode_text,
+    find_lines,
+    line_window,
+    page_reach,
+)
 from dlightrag.engine.agent.run.resources.visual import ResourceViewError, pdf_page_count
 from dlightrag.engine.agent.session.ids import IntentId
-from dlightrag.engine.agent.tools.contracts import AdmittedBytes, ResourceAttachmentBytes
+from dlightrag.engine.agent.tools.contracts import (
+    AdmittedBytes,
+    ResourceAttachmentBytes,
+    SourceReachFact,
+)
 from dlightrag.engine.ai.media import verify_web_image_bytes
 from dlightrag.engine.ai.tokens import estimate_tokens
 from dlightrag.engine.documents.charset import declared_charset
@@ -71,6 +90,7 @@ from dlightrag.engine.documents.converters import (
 )
 from dlightrag.engine.evidence.model import EvidenceItem, PassageItem
 from dlightrag.engine.public_http import (
+    PublicHttpDefaults,
     PublicHttpPolicyError,
     PublicHttpPresentation,
     avalidate_public_http_url,
@@ -88,10 +108,20 @@ _DEFAULT_MAX_ATTACHMENTS = 6
 _DEFAULT_MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
 _DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES = 128 * 1024 * 1024
 
+
+@cache
+def _product_version() -> str:
+    return version("dlightrag")
+
+
+def _product_user_agent() -> str:
+    """What a link read says it is when its caller named no User-Agent: this product and its version."""
+    return f"DlightRAG/{_product_version()}"
+
+
 _PDF_MIME = "application/pdf"
-_CURSOR_VERSION = 1
+_CURSOR_VERSION = 2
 _CURSOR_SIGNATURE_BYTES = 8
-_CURSOR_PLACEHOLDER = "x" * 34
 _EXTRACT_ACQUISITIONS = frozenset({"exa_extract", "tavily_extract", "deepseek_extract"})
 #: What an Agent Session's page yields beside a Rendered Read: the page as it stands, and a
 #: file it downloaded. Each is its own Resource, never a representation of a URL's snapshot.
@@ -220,18 +250,21 @@ class _Registered:
 class _CursorState:
     resource_id: str
     plan_window_tokens: int
-    plan_position: int
     char_offset: int
-    anchor_offset: int
 
 
 @dataclass
 class _ConvertedResource:
+    #: A Resource's text view, with every line break a line feed (:func:`lf_text`), so that the
+    #: lines a read counts are the lines of the copy ``materialize`` writes. The bytes stay as read.
     text: str
     handles: tuple[VisualHandle, ...]
     evidence_available: bool = True
     note: str | None = None
     extraction_status: str = EXTRACTION_TEXT
+
+    def __post_init__(self) -> None:
+        self.text = lf_text(self.text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,11 +297,17 @@ class ResourceRegistry:
         fetched_bytes_sink: FetchedBytesSink | None = None,
         resource_secret: bytes | None = None,
         cursor_secret: bytes | None = None,
+        public_http_headers: Mapping[str, Mapping[str, str]] | None = None,
     ) -> None:
         self._max_attachments = max_attachments
         self._max_attachment_bytes = max(1, int(max_attachment_bytes))
         self._max_total_attachment_bytes = max(1, int(max_total_attachment_bytes))
         self._url_timeout = url_timeout
+        #: The product's own User-Agent on every link read, and the headers a Module registered for
+        #: the hosts that need them; what the caller's presentation names wins over both.
+        self._http_defaults = PublicHttpDefaults(
+            base={"user-agent": _product_user_agent()}, by_domain=public_http_headers or {}
+        )
         self._extract_chain = extract_chain
         self._page_renderer = page_renderer
         self._fetched_bytes_sink = fetched_bytes_sink
@@ -280,7 +319,7 @@ class ResourceRegistry:
         self._ids_by_dedup: dict[tuple[str, bytes], str] = {}
         self._caller_dedup: set[tuple[str, bytes]] = set()
         self._fetched: dict[str, bytes] = {}
-        self._cursor_plans: dict[tuple[str, str | None, int], tuple[tuple[int, int], ...]] = {}
+        self._cursor_plans: dict[tuple[str, int], tuple[int, ...]] = {}
         self._converted: dict[str, _ConvertedResource] = {}
         self._visual_assets: dict[tuple[str, str], ExtractedVisual] = {}
         self._snapshots: dict[str, ConversionSnapshot] = {}
@@ -872,6 +911,31 @@ class ResourceRegistry:
             "title": safe_source_filename(resource.filename or source_uri),
         }
 
+    def reach(self, resource_id: str, access: Literal["read", "copied"]) -> SourceReachFact | None:
+        """That a call read or copied this Resource, with the addresses it is known by.
+
+        The address is the Resource's own: the one it was fetched from, which a redirect may have
+        changed, and the others the Run named it by (the address before the redirect) come with it
+        so a reader that cites the one the Agent typed finds it. A Resource with no public address
+        (an upload, a spilled output, a capture whose URL ADR 0005 keeps private) has none to state.
+        """
+        resource = self._require(resource_id)
+        url = (
+            resource.citable_url
+            if resource.acquisition in BROWSER_ACQUISITIONS
+            else resource.url
+            if resource.source in ("web", "link")
+            else None
+        )
+        if url is None:
+            return None
+        given = {
+            key.decode("utf-8")
+            for (kind, key), found in self._ids_by_dedup.items()
+            if kind == "link" and self._canonical_resource_id(found) == resource.resource_id
+        }
+        return SourceReachFact(resource.resource_id, url, access, tuple(sorted(given - {url})))
+
     async def materialize(
         self,
         resource_id: str,
@@ -882,23 +946,40 @@ class ResourceRegistry:
         return await self._materialize_bytes(self._require(resource_id), effect_owner=effect_owner)
 
     async def admitted_bytes(
-        self, resource_id: str, *, effect_owner: ResourceEffectOwner
+        self,
+        resource_id: str,
+        *,
+        effect_owner: ResourceEffectOwner,
+        format: Literal["original", "markdown"] | None = None,
     ) -> AdmittedBytes:
-        """The bytes this Run admitted for one Resource, to copy into the Agent Workspace.
-
-        Inline and settled bytes come back as they are, and a lazily held upload loads as its
-        first read loads it, spending what that read spends. Nothing is fetched, rendered, or
-        converted: a Web Resource with no snapshot of its own raises ``NoAdmittedBytesError``,
-        naming its rendering when that is all it holds, because a rendering is a representation
-        appended to the Resource, not bytes the Resource admitted (ADR 0033).
+        """Read the whole representation for a file. Restoring a product (no format)
+        can only use held bytes. A copy asks explicitly for bytes or extracted text.
         """
         resource = self._require(resource_id)
-        if resource.url is not None and resource.resource_id not in self._fetched:
-            raise NoAdmittedBytesError(
-                resource.resource_id,
-                rendered=self._settled_rendered(resource.resource_id) is not None,
+        if format == "markdown":
+            representation, view = await self._read_text_view(resource, effect_owner=effect_owner)
+            canonical = self._canonical_resource_id(resource_id)
+            if not view.evidence_available or not view.text:
+                raise ResourceAdmissionError("Resource has no extracted text to copy")
+            return AdmittedBytes(
+                canonical,
+                "text/markdown",
+                view.text.encode("utf-8"),
+                attachments=(
+                    *self.conversion_effects(canonical),
+                    *(self.rendered_effects(canonical) if _is_rendered(representation) else ()),
+                ),
+            )
+        if (
+            format is None
+            and resource.url is not None
+            and resource.resource_id not in self._fetched
+        ):
+            raise ResourceRegistryError(
+                f"{resource.resource_id} holds no original bytes to restore"
             )
         content = await self._materialize_bytes(resource, effect_owner=effect_owner)
+        resource = self._require(resource_id)  # a redirect may have adopted another handle
         return AdmittedBytes(
             resource.resource_id,
             resource.declared_mime or "application/octet-stream",
@@ -912,12 +993,18 @@ class ResourceRegistry:
         resource_id: str,
         *,
         max_window_tokens: int,
-        focus: str | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
         cursor: str | None = None,
         rendered: bool = False,
         effect_owner: ResourceEffectOwner | None = None,
     ) -> ResourceReadResult:
         """Return one page whose complete model-visible envelope fits the budget.
+
+        A read starts at the text's first line, at the 1-based line ``offset`` (up to ``limit``
+        lines), or where a ``cursor`` stopped; the three are different ways to say where, and
+        every one is bounded by the same budget. A page is the same text whichever way it was
+        asked for: ``offset`` only chooses its first line.
 
         ``rendered`` reads a Web Resource as the Agent Browser renders it, rendering the
         page when the Run holds no rendering of it yet. A cursor names the representation
@@ -940,13 +1027,10 @@ class ResourceRegistry:
             if resource.url is None:
                 raise RenderedReadTargetError(resource_id)
         rendered_id = f"{resource_id}{RENDERED_REPRESENTATION_SUFFIX}"
-        effective_focus = focus
         cursor_state: _CursorState | None = None
         if cursor is not None and cursor.startswith(
             (f"{_VISUAL_CURSOR_KIND}.", f"{_RENDERED_VISUAL_CURSOR_KIND}.")
         ):
-            if focus is not None:
-                raise ResourceCursorError("visual inventory cursor does not accept focus")
             start = self.resolve_visual_cursor(
                 cursor,
                 rendered_id if continues_rendered else resource_id,
@@ -960,16 +1044,13 @@ class ResourceRegistry:
                 resource, representation, view, max_window_tokens, start=start
             )
             result = ResourceReadResult(
-                resource_id,
-                None,
-                "Visual inventory (not text evidence).",
-                view.extraction_status,
-                False,
-                None,
-                handles,
-                False,
-                note,
-                continues_rendered,
+                resource_id=resource_id,
+                content="Visual inventory (not text evidence).",
+                extraction_status=view.extraction_status,
+                visual_handles=handles,
+                evidence_available=False,
+                note=note,
+                rendered=continues_rendered,
             )
             if estimate_tokens(format_resource_read(result)) > max_window_tokens:
                 raise ResourceAdmissionError(
@@ -981,9 +1062,6 @@ class ResourceRegistry:
                 cursor.removeprefix(_RENDERED_CURSOR_PREFIX) if continues_rendered else cursor,
                 resource_id=rendered_id if continues_rendered else resource_id,
             )
-            if focus is not None:
-                raise ResourceCursorError("cursor is not valid for this resource read")
-            effective_focus = None
 
         representation, view = await self._view_of(
             resource, rendered=rendered or continues_rendered, effect_owner=effect_owner
@@ -1015,7 +1093,6 @@ class ResourceRegistry:
                 locator=None,
                 content="",
                 extraction_status=view.extraction_status,
-                has_more=False,
                 next_cursor=None,
                 visual_handles=resource_handles,
                 evidence_available=view.evidence_available,
@@ -1038,55 +1115,100 @@ class ResourceRegistry:
         plan_window_tokens = (
             cursor_state.plan_window_tokens if cursor_state is not None else max_window_tokens
         )
-        plan = await self._cursor_plan(
-            plan_id,
-            text,
-            effective_focus,
-            plan_window_tokens=plan_window_tokens,
-        )
-        if cursor_state is not None:
-            plan = _rotate_plan(plan, cursor_state.anchor_offset)
-        plan_position = cursor_state.plan_position if cursor_state is not None else 0
-        char_offset = cursor_state.char_offset if cursor_state is not None else plan[0][0]
-        visual_handles = () if cursor_state is not None else resource_handles
-        locator, chunk, next_position, next_offset = await asyncio.to_thread(
+        if cursor_state is None and (offset is not None or limit is not None):
+            try:
+                start, end = await asyncio.to_thread(
+                    line_window,
+                    text,
+                    offset=offset or 1,
+                    limit=limit,
+                    max_window_tokens=max_window_tokens,
+                )
+            except ResourceOffsetError as exc:
+                raise ResourceOffsetError(
+                    exc.offset,
+                    exc.lines,
+                    extraction_status=view.extraction_status,
+                    note=view.note,
+                ) from None
+        else:
+            start = cursor_state.char_offset if cursor_state else 0
+            key = (plan_id, plan_window_tokens)
+            ends = self._cursor_plans.get(key)
+            if ends is None:
+                ends = await asyncio.to_thread(_window_ends, text, plan_window_tokens)
+                self._cursor_plans[key] = ends
+            if start >= len(text) or ends[-1] != len(text):
+                raise ResourceCursorError("cursor does not match the current resource text")
+            # A plan window runs from one boundary to the next, so a page that begins between two
+            # (the page after an `offset` read) reads a whole page from where it stands instead.
+            boundary = bisect_left(ends, start)
+            aligned = start == 0 or (boundary < len(ends) and ends[boundary] == start)
+            end = (
+                ends[bisect_right(ends, start)]
+                if aligned
+                else page_reach(text, start, plan_window_tokens)
+            )
+
+        def continuation(position: int) -> str:
+            return _cursor_prefix(is_rendered) + self._mint_cursor(
+                _CursorState(plan_id, plan_window_tokens, position)
+            )
+
+        return await asyncio.to_thread(
             _read_cursor_span,
             text,
-            plan,
+            start,
+            end,
             resource_id=resource_id,
-            plan_position=plan_position,
-            char_offset=char_offset,
+            continuation=continuation,
             max_window_tokens=max_window_tokens,
-            visual_handles=visual_handles,
+            # The Resource's visuals are listed once, with its beginning.
+            visual_handles=resource_handles if start == 0 else (),
             evidence_available=view.evidence_available,
             note=view.note,
             extraction_status=view.extraction_status,
             rendered=is_rendered,
         )
-        has_more = next_position < len(plan)
-        next_cursor = None
-        if has_more:
-            next_cursor = _cursor_prefix(is_rendered) + self._mint_cursor(
-                _CursorState(
-                    resource_id=plan_id,
-                    plan_window_tokens=plan_window_tokens,
-                    plan_position=next_position,
-                    char_offset=next_offset,
-                    anchor_offset=plan[0][0],
-                )
-            )
-        return ResourceReadResult(
-            resource_id=resource_id,
-            locator=locator,
-            content=chunk,
-            extraction_status=view.extraction_status,
-            has_more=has_more,
-            next_cursor=next_cursor,
-            visual_handles=visual_handles,
-            evidence_available=view.evidence_available,
-            note=view.note,
-            rendered=is_rendered,
+
+    async def find(
+        self,
+        resource_id: str,
+        needle: str,
+        *,
+        max_window_tokens: int,
+        rendered: bool = False,
+        effect_owner: ResourceEffectOwner | None = None,
+    ) -> ResourceFindResult:
+        """The lines of the Resource's text that hold *needle*, for the model to read around.
+
+        The text is the one a read pages, reached by the same acquisition and conversion, and
+        the lines are numbered as ``offset`` counts them. The answer is a locator, never
+        evidence, and is trimmed to fit the budget; the count of matching lines is not.
+        """
+        if max_window_tokens < 1:
+            raise ResourceAdmissionError("resource find has no residual model capacity")
+        resource = self._require(resource_id)
+        representation, view = await self._view_of(
+            resource, rendered=rendered, effect_owner=effect_owner
         )
+        text = view.text
+        matches = await asyncio.to_thread(find_lines, text, needle)
+        found = ResourceFindResult(
+            resource_id=self._canonical_resource_id(resource.resource_id),
+            needle=needle,
+            lines=matches.shown,
+            matching_lines=matches.total,
+            total_lines=line_count(text),
+            extraction_status=view.extraction_status,
+            note=view.note,
+            rendered=_is_rendered(representation),
+        )
+        while estimate_tokens(format_resource_find(found)) > max_window_tokens:
+            if not found.lines:
+                raise ResourceAdmissionError("find envelope exceeds residual model capacity")
+            found = replace(found, lines=found.lines[:-1])
+        return found
 
     async def _view_of(
         self,
@@ -1915,6 +2037,7 @@ class ResourceRegistry:
             max_bytes=self._max_attachment_bytes,
             timeout=self._url_timeout,
             presentation=resource.presentation,
+            defaults=self._http_defaults,
             agent_url=resource.source == "web",
         )
         resource.acquisition = "direct_http"
@@ -2283,27 +2406,6 @@ class ResourceRegistry:
         ).hexdigest()
         return f"{PREPARED_RESOURCE_HANDLE_PREFIX}{digest[:24]}"
 
-    async def _cursor_plan(
-        self,
-        resource_id: str,
-        text: str,
-        focus: str | None,
-        *,
-        plan_window_tokens: int,
-    ) -> tuple[tuple[int, int], ...]:
-        key = (resource_id, focus, plan_window_tokens)
-        cached = self._cursor_plans.get(key)
-        if cached is not None:
-            return cached
-        plan = await asyncio.to_thread(
-            _build_cursor_plan,
-            text,
-            focus,
-            max_window_tokens=plan_window_tokens,
-        )
-        self._cursor_plans[key] = plan
-        return plan
-
     def _encode_cursor_payload(
         self, payload: bytes, *, binding: bytes, signature_bytes: int
     ) -> str:
@@ -2328,12 +2430,10 @@ class ResourceRegistry:
 
     def _mint_cursor(self, state: _CursorState) -> str:
         payload = struct.pack(
-            ">BIIII",
+            ">BII",
             _CURSOR_VERSION,
             state.plan_window_tokens,
-            state.plan_position,
             state.char_offset,
-            state.anchor_offset,
         )
         return self._encode_cursor_payload(
             payload,
@@ -2347,9 +2447,9 @@ class ResourceRegistry:
                 cursor,
                 binding=resource_id.encode("utf-8") + b"|",
                 signature_bytes=_CURSOR_SIGNATURE_BYTES,
-                payload_bytes=struct.calcsize(">BIIII"),
+                payload_bytes=struct.calcsize(">BII"),
             )
-            version, window, position, offset, anchor_offset = struct.unpack(">BIIII", payload)
+            version, window, offset = struct.unpack(">BII", payload)
             if version != _CURSOR_VERSION:
                 raise ValueError
         except (ValueError, UnicodeError, struct.error) as exc:
@@ -2357,9 +2457,7 @@ class ResourceRegistry:
         return _CursorState(
             resource_id=resource_id,
             plan_window_tokens=window,
-            plan_position=position,
             char_offset=offset,
-            anchor_offset=anchor_offset,
         )
 
     def _ensure_open(self) -> None:
@@ -2399,7 +2497,7 @@ def _failure_snapshot(
         converter=conversion_error.converter if conversion_error else "resource-host",
         converter_version=conversion_error.converter_version
         if conversion_error
-        else version("dlightrag"),
+        else _product_version(),
         fallback_reason=conversion_error.fallback_reason
         if conversion_error and not safety_refused
         else None,
@@ -2649,7 +2747,7 @@ def _is_pdf(filename: str | None, declared_mime: str | None) -> bool:
 
 def _line_bounds(text: str, offset: int) -> tuple[int, int, int]:
     position = 0
-    for line_number, line in enumerate(text.splitlines(keepends=True), start=1):
+    for line_number, line in enumerate(split_lines(text), start=1):
         line_end = position + len(line)
         if offset < line_end:
             return line_number, position, line_end
@@ -2657,93 +2755,45 @@ def _line_bounds(text: str, offset: int) -> tuple[int, int, int]:
     raise ValueError("text offset is outside the resource")
 
 
-def _build_cursor_plan(
-    text: str,
-    focus: str | None,
-    *,
-    max_window_tokens: int,
-) -> tuple[tuple[int, int], ...]:
-    windows = build_text_windows(text, max_window_tokens=max_window_tokens)
-    spans: list[tuple[int, int]] = []
-    offset = 0
-    for chunk in windows:
-        end = offset + len(chunk)
-        spans.append((offset, end))
-        offset = end
-    order = _focus_order(windows, focus)
-    if not focus or order == list(range(len(spans))):
-        return tuple(spans)
-    best = order[0]
-    start, _end = spans[best]
-    match = windows[best].casefold().find(focus.casefold())
-    anchor = start if match < 0 else text.rfind("\n", 0, start + match) + 1
-    return _rotate_plan(tuple(spans), anchor)
-
-
-def _rotate_plan(
-    plan: tuple[tuple[int, int], ...], anchor_offset: int
-) -> tuple[tuple[int, int], ...]:
-    for index, (start, end) in enumerate(plan):
-        if start <= anchor_offset < end:
-            head = ((anchor_offset, end),) if anchor_offset < end else ()
-            tail = ((start, anchor_offset),) if start < anchor_offset else ()
-            return (*head, *plan[index + 1 :], *plan[:index], *tail)
-    raise ResourceCursorError("cursor does not match the current resource text")
+def _window_ends(text: str, budget: int) -> tuple[int, ...]:
+    return tuple(accumulate(map(len, build_text_windows(text, max_window_tokens=budget))))
 
 
 def _read_cursor_span(
     text: str,
-    plan: tuple[tuple[int, int], ...],
+    start: int,
+    end: int,
     *,
     resource_id: str,
-    plan_position: int,
-    char_offset: int,
+    continuation: Callable[[int], str],
     max_window_tokens: int,
     visual_handles: tuple[VisualHandle, ...],
     evidence_available: bool,
     note: str | None,
     extraction_status: str,
-    rendered: bool = False,
-) -> tuple[TextWindowLocator, str, int, int]:
-    if plan_position < 0 or plan_position >= len(plan):
-        raise ResourceCursorError("cursor has no remaining resource text")
-    span_start, end = plan[plan_position]
-    start = char_offset
-    if start < span_start or start >= end:
-        raise ResourceCursorError("cursor does not match the current resource text")
-    if start < 0 or end <= start or end > len(text):
-        raise ResourceCursorError("cursor does not match the current resource text")
+    rendered: bool,
+) -> ResourceReadResult:
     content_budget = max_window_tokens
     while content_budget >= 1:
-        consumed_end = _bounded_span_end(
-            text,
-            start,
-            end,
-            max_window_tokens=content_budget,
-        )
-        if consumed_end < end:
-            next_position = plan_position
-            next_offset = consumed_end
-        else:
-            next_position = plan_position + 1
-            next_offset = plan[next_position][0] if next_position < len(plan) else consumed_end
-        has_more = next_position < len(plan)
-        locator = _locator_for_span(text, start, consumed_end)
+        consumed_end = _bounded_span_end(text, start, end, max_window_tokens=content_budget)
+        has_more = consumed_end < len(text)
         result = ResourceReadResult(
             resource_id=resource_id,
-            locator=locator,
+            locator=_locator_for_span(text, start, consumed_end),
             content=text[start:consumed_end],
             extraction_status=extraction_status,
-            has_more=has_more,
-            next_cursor=_cursor_prefix(rendered) + _CURSOR_PLACEHOLDER if has_more else None,
+            next_cursor=continuation(consumed_end) if has_more else None,
             visual_handles=visual_handles,
             evidence_available=evidence_available,
             note=note,
             rendered=rendered,
+            start_offset=start,
+            end_offset=consumed_end,
+            total_chars=len(text),
         )
         used = estimate_tokens(format_resource_read(result))
         if used <= max_window_tokens:
-            return locator, result.content, next_position, next_offset
+            return result
         content_budget -= max(1, used - max_window_tokens)
     raise ResourceAdmissionError("resource read envelope exceeds residual model capacity")
 
@@ -2783,22 +2833,6 @@ def _locator_for_span(text: str, start: int, end: int) -> TextWindowLocator:
     if start != start_line_offset or end != end_line_end:
         raise ValueError("multi-line cursor spans must align to physical lines")
     return TextWindowLocator(unit="line", start=start_line, end=end_line)
-
-
-def _focus_order(windows: list[str], focus: str | None) -> list[int]:
-    """Start at the best focus window, then cover the resource in physical order."""
-    count = len(windows)
-    if not focus or count <= 1:
-        return list(range(count))
-    query_terms = mixed_script_terms(focus)
-    if not query_terms:
-        return list(range(count))
-    documents = [mixed_script_terms(text) for text in windows]
-    ranked = bm25_rank(query_terms, documents, limit=1)
-    if not ranked:
-        return list(range(count))
-    best = ranked[0][0]
-    return [*range(best, count), *range(0, best)]
 
 
 __all__ = [

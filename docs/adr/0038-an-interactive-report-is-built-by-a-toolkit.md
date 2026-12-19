@@ -7,17 +7,16 @@ does not draw charts, axes, tooltips or filters itself.
 
 ## Status
 
-Accepted and implemented. The toolkit is `html-report` beside `echarts-render` in the image, the
-built-in Skill `interactive-html` tells an agent when and how to use it, and the chart palette of
-both tools moved to one Mineral source.
-
-Amended 2026-10-19: the Skill starts a report from a fixture, and the toolkit checks a finished one.
+Accepted and implemented. The toolkit is `html-report` beside `echarts-render` in the image
+(`chart-render/`), the built-in Skill `interactive-html` tells an agent when and how to use it, and
+the chart palette of both tools comes from one Mineral source, `chart-render/palette.json`.
 
 ## Context
 
 An HTML Artifact runs, only after the reader activates it, in an iframe sandboxed to
-`allow-scripts` under a CSP that allows inline script and style and nothing else: no network, no
-frames, no workers, no storage, no dialogs. A report the model writes by hand has to carry its own
+`allow-scripts` under a CSP that allows inline script and style, and `data:` and `blob:` images,
+media and fonts, and nothing else: no network, no frames, no workers, no storage, no dialogs
+(`frontend/ui/active-artifact-frame.ts`). A report the model writes by hand has to carry its own
 chart code, and in practice it did: a small chart library per report (ticks, axes, tooltips) drawn
 as SVG, which cannot be filtered, is not themed, and fails on a phone.
 
@@ -34,7 +33,8 @@ Nothing in the system gave a report responsive layout, slicers, pages or a sandb
   one self-contained document with the full ECharts build inlined once, the stylesheet and the
   runtime. It fails with one line per problem when the fragment cannot run in the sandbox and warns
   about advice (a chart without a title and source, too many series, boilerplate). `--preview`
-  draws every chart to PNG through the same code the browser runs.
+  draws every chart to PNG through the same code the browser runs. The document is deterministic:
+  the same fragment, `--title` and `--lang` always produce the same bytes.
 - **Charts are re-laid-out, never scaled.** The runtime measures each figure and applies a profile
   (narrow, medium, wide) to fonts, legend, grid, labels and aspect through ECharts itself. The
   caption is HTML, made from the option's `title`; the plot never shrinks for the title. Columns of
@@ -63,9 +63,27 @@ Nothing in the system gave a report responsive layout, slicers, pages or a sandb
 - **No boilerplate.** The toolkit adds nothing to the page (no footer, credit, timestamp or
   watermark), and the build warns on AI-generation lines, disclaimers, privacy or copyright notices
   and "generated on" footers.
-- **Examples are fixtures.** The four example fragments live in the Skill's `references/`, are what an
-  agent reads through `load_skill`, and are the fixtures of the browser tests, so what a model is shown
-  is what is tested. The wheel check fails if one is missing.
+- **A starter, not an example to read.** The Skill has the agent copy the nearest example into
+  `report/src.html` (`cp skills/interactive-html/references/example-….html`; `load_skill` laid the
+  Skill's files there), which copies a document's exact bytes within the Agentspace. The agent edits
+  content freely — sections, prose, numbers, charts — and keeps the machine contract: the fragment is
+  built by `html-report`, carries at least one paired chart, and declares its slicers. Reading an
+  example is an instruction a model can skip and then hand-draw the page; starting from the example
+  is a file it edits. A copy is not a read ([ADR 0057](0057-a-skill-names-what-a-run-must-read.md)):
+  the Skill's required reading, `references/fragment.md` (every attribute), is a separate gate. An
+  unmodified copy cannot be published as the deliverable, because a Skill document is refused by
+  digest ([ADR 0046](0046-a-skills-documents-are-its-authors-to-publish.md)).
+- **The Skill's gate is `check`, not `build`.** `html-report build` stays permissive about chart
+  count — it is a generic fragment builder, and a chartless fragment is legitimate — and warns at
+  zero. `html-report check REPORT` inspects a finished document: its `report-source` block is
+  present and rebuilds to the same bytes ([ADR 0051](0051-a-report-carries-the-fragment-it-was-built-from.md)),
+  and the fragment carries at least one paired chart. Every failure is an error naming the rebuild,
+  because the Agent can still correct it; the Skill runs `check` before `attach_artifact`, and the
+  platform never blocks ([ADR 0058](0058-a-skill-declares-the-verifier-of-its-delivery.md)). A hand-built
+  page fails `check` with a message that names the build; a page built from the starter passes.
+- **Examples are fixtures.** The four example fragments live in the Skill's `references/`, and the
+  report tests (unit and browser) build them from the same files, so what a model is shown is what
+  is tested. The workspace-wheel check fails if one is missing from the artifacts.
 
 ## Considered options
 
@@ -76,43 +94,19 @@ Nothing in the system gave a report responsive layout, slicers, pages or a sandb
 - **Load ECharts or fonts from a CDN.** Rejected: the sandbox forbids the network.
 - **Keep the old categorical palette for PNG charts.** Rejected: one palette keeps a PNG in an answer
   and an interactive chart in a report the same family.
+- **Make `build` error at zero charts.** Rejected: it would put a Skill's delivery rule into a
+  generic tool and refuse legitimate chartless reports; the check is the Skill's gate, and the build
+  keeps its job.
 
 ## Consequences
 
-- The image gains `html-report`, its runtime files and the shared palette. A built report is about
-  1.2 MB with ECharts inlined; the Artifact limit is 20 MiB.
-- The existing PNG charts change colour.
-- CI installs `resvg` and the font for the chart and report tests, and the chart toolkit's Node
-  dependency, through `scripts/install-chart-tools.sh` and a `chart-render-install` target.
-- A report is built in the Agent Workspace by ordinary tools, then attached like any file.
-
-## Amendment 2026-10-19: the toolkit starts a report from a fixture and checks a finished one
-
-The toolkit assumed a model would read an example and write a fragment. On 2026-10-19 a live Run
-loaded `interactive-html`, then wrote `scripts/build_report.py` to emit a 30 KB self-contained page
-with five inline SVG charts; its reasoning said "no html-report build to avoid schema risk". The
-examples existed and the build was available; neither was used. Reading an example is an
-instruction a model can skip. Starting from the example is a file it can edit.
-
-**Decision — a starter and a check.**
-
-- **Starter.** The Skill copies the nearest example into `report/src.html` with `load_skill`'s
-  `write_to`, which already copies a document's exact bytes into the Agent Workspace. The Agent
-  edits content freely — sections, prose, numbers, charts — and keeps the machine contract: the
-  fragment is built by `html-report`, carries at least one paired chart, and declares its slicers.
-  A copy is not a read (ADR 0057); the example stays a fixture of the browser tests, and an
-  unmodified copy cannot be published as the deliverable because a Skill document is refused by
-  digest (ADR 0046).
-- **Check.** `html-report build` stays permissive about chart count — it is a generic fragment
-  builder, and a chartless fragment is legitimate — and warns at zero. New `html-report check
-  REPORT` inspects a finished document: its `report-source` block is present and rebuilds to the
-  same bytes (ADR 0051), and the fragment carries at least one paired chart. Every failure is an
-  error naming the rebuild, because the Agent can still correct it; the Skill runs `check` before
-  `attach_artifact`, and the platform never blocks (ADR 0058).
-
-Rejected: making `build` error at zero charts. It would put a Skill's delivery rule into a generic
-tool and refuse legitimate chartless reports; the check is the Skill's gate, and the build keeps its
-job.
-
-Consequences: a hand-built page fails `check` with a message that names the build; a page built from
-the starter passes; the examples become starters without a second copy of their shape.
+- The image ships `html-report`, its runtime files and the shared palette. A built report is about a
+  megabyte, nearly all of it the inlined ECharts build; the Artifact limit is 20 MiB, which
+  `html-report` enforces itself. The Dockerfile builds a one-chart report with previews as the app
+  user, so a toolkit that cannot run fails the image build, not a Run.
+- The chart and report tests need node, ECharts, `resvg` and the font set: `make chart-render-install`
+  installs the Node dependency, and `scripts/install-chart-tools.sh` installs `resvg` and the fonts
+  at the Dockerfile's pins on a machine that is not the image.
+- A report is built in the Agentspace by ordinary tools, then attached like any file; the built
+  document carries the fragment it was built from, so a later turn can rebuild it
+  ([ADR 0051](0051-a-report-carries-the-fragment-it-was-built-from.md)).

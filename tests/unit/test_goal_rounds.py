@@ -12,10 +12,13 @@ import pytest
 
 from dlightrag.agent_modules.goals.goal import Goal, GoalPhase
 from dlightrag.agent_modules.goals.goal_service import (
+    ACCESS_LOST_REASON,
     MODEL_OUTPUT_LIMIT_REASON,
     ROUND_LIMIT_REASON,
+    STANDING_EXPIRED_REASON,
     GoalService,
 )
+from dlightrag.application.answer.accepted_policies import AcceptedPolicies
 from dlightrag.application.answer.continuation.goal_rounds import (
     GoalRoundDriver,
     GoalRoundReservation,
@@ -23,12 +26,15 @@ from dlightrag.application.answer.continuation.goal_rounds import (
 )
 from dlightrag.application.answer.service.contracts import ActiveRunLimitError, AnswerRequest
 from dlightrag.application.answer.service.runs import AnswerRuns
+from dlightrag.application.errors import StandingExpiredError, WorkspaceAccessRevokedError
 from dlightrag.application.runs import RunService
 from dlightrag.engine.runtime.coordinator import SettledRun
 from dlightrag.engine.runtime.records import SessionWorkBusyError
 from tests.support.goals import FakeGoalStore
 
 _OWNER = "owner-1"
+#: What the Runtime Policies said when the Runs these tests read were accepted, as they kept it.
+RECORDED = AcceptedPolicies(effort_ceiling="low", active_run_limit=1, sandbox_egress="allowlist")
 _SESSION = "session-1"
 _RUN = "run-1"
 _CONVERSATION = "conversation-1"
@@ -38,6 +44,8 @@ _CONVERSATION = "conversation-1"
 class FakeAnswers:
     requests: list[tuple[AnswerRequest, str | None]] = field(default_factory=list)
     raises: Exception | None = None
+    #: What each created round was accepted for: who it was submitted by (nobody), and under which values.
+    accepted: list[tuple[object, AcceptedPolicies | None]] = field(default_factory=list)
 
     async def create(
         self,
@@ -46,11 +54,13 @@ class FakeAnswers:
         owner_id: str,
         caller: object,
         idempotency_key: str | None = None,
+        policies: AcceptedPolicies | None = None,
     ) -> object:
-        del owner_id, caller
+        del owner_id
         if self.raises is not None:
             raise self.raises
         self.requests.append((request, idempotency_key))
+        self.accepted.append((caller, policies))
         return SimpleNamespace(run_id="next-run")
 
 
@@ -83,7 +93,6 @@ def _view(
     run_kind: str = "answer",
     session_id: str = _SESSION,
     continuation_kind: str | None = None,
-    mode: str = "research",
     requested_skill: str | None = None,
     access_scope_kind: str = "owner",
     goal_id: str | None = None,
@@ -92,15 +101,19 @@ def _view(
     status: str = "succeeded",
     error_kind: str | None = None,
     result: dict[str, Any] | None = None,
+    recorded: bool = True,
+    timezone: str | None = None,
 ) -> Any:
     request: dict[str, Any] = {
         "agent_session_id": session_id,
         "workspaces": ["workspace-a"],
-        "mode": mode,
         "agent_lane_id": "main",
         "requested_skill": requested_skill,
         "continuation_kind": continuation_kind,
+        "policies": RECORDED.as_json() if recorded else None,
     }
+    if timezone is not None:
+        request["timezone"] = timezone
     if goal_id is not None:
         request["goal_id"] = goal_id
     if goal_revision is not None:
@@ -207,6 +220,7 @@ class FakeTurns:
         goal_id: str,
         goal_revision: int,
         goal_round: int,
+        policies: Any = None,
     ) -> GoalRoundReservation | None:
         self.calls.append(prompt)
         self.request_calls.append(
@@ -217,6 +231,7 @@ class FakeTurns:
                 "goal_id": goal_id,
                 "goal_revision": goal_revision,
                 "goal_round": goal_round,
+                "policies": policies,
             }
         )
         if not self.accepts:
@@ -261,6 +276,9 @@ class FakeTurns:
         goal_id: str,
         goal_revision: int,
         goal_round: int,
+        independent: bool = False,
+        timezone: str | None = None,
+        started_by: Any = None,
     ) -> bool:
         self.now_calls.append(
             {
@@ -271,6 +289,7 @@ class FakeTurns:
                 "goal_id": goal_id,
                 "goal_revision": goal_revision,
                 "goal_round": goal_round,
+                "timezone": timezone,
             }
         )
         return self.accepts_now
@@ -293,7 +312,7 @@ async def test_a_successful_run_starts_one_round_with_the_record_it_can_correct(
     driver = _driver(
         goal_service=goals,
         answers=answers,
-        runs=_runs(_view(mode="auto", requested_skill="sealed-report")),
+        runs=_runs(_view(requested_skill="sealed-report")),
     )
 
     await driver.settle(_settled())
@@ -302,7 +321,6 @@ async def test_a_successful_run_starts_one_round_with_the_record_it_can_correct(
     request, key = answers.requests[0]
     assert key is not None and uuid.UUID(key)
     assert request.continuation_kind == "goal_round"
-    assert request.mode == "research"  # a fast or auto parent becomes a research round
     assert request.requested_skill == "sealed-report"
     assert request.parent_run_id == _RUN
     assert request.agent_session_id == _SESSION
@@ -628,6 +646,120 @@ async def test_a_run_without_a_conversation_falls_back_to_plain_acceptance() -> 
 
     assert len(turns.calls) == 1
     assert len(answers.requests) == 1
+    # Nobody submits the round: it is accepted under the values the Run it continues was accepted under.
+    assert answers.accepted == [(None, RECORDED)]
+
+
+@pytest.mark.asyncio
+async def test_a_round_whose_run_kept_no_record_of_its_policies_is_not_started_and_gives_back_its_admission() -> (
+    None
+):
+    store = FakeGoalStore()
+    goals = GoalService(store=store)
+    await _goal(goals)
+    answers = FakeAnswers()
+    driver = GoalRoundDriver(
+        goals=goals,
+        answers=cast(AnswerRuns, answers),
+        runs=cast(RunService, FakeRuns(views={_RUN: _view(recorded=False)})),
+        round_turns=FakeTurns(accepts=False),
+    )
+
+    await driver.settle(_settled())
+
+    assert answers.requests == []
+    goal = await goals.get(owner_id=_OWNER, session_id=_SESSION)
+    assert goal is not None and goal.rounds_started == 0
+
+
+@pytest.mark.asyncio
+async def test_a_round_whose_workspaces_the_rules_refuse_is_not_started_and_its_goal_waits_blocked() -> (
+    None
+):
+    store = FakeGoalStore()
+    goals = GoalService(store=store)
+    await _goal(goals)
+    answers = FakeAnswers(raises=WorkspaceAccessRevokedError())
+    driver = GoalRoundDriver(
+        goals=goals,
+        answers=cast(AnswerRuns, answers),
+        runs=cast(RunService, _runs()),
+        round_turns=FakeTurns(accepts=False),
+    )
+
+    await driver.settle(_settled())
+
+    goal = await goals.get(owner_id=_OWNER, session_id=_SESSION)
+    assert goal is not None
+    # The round's admission is given back and the goal is blocked, with the reason the owner reads.
+    assert goal.phase is GoalPhase.BLOCKED and goal.blocked_reason == ACCESS_LOST_REASON
+    assert goal.rounds_started == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("zone", ["Asia/Shanghai", None])
+async def test_the_zone_of_the_command_that_created_a_goal_reaches_its_first_round(
+    zone: str | None,
+) -> None:
+    goals = GoalService(store=FakeGoalStore())
+    await _goal(goals)
+    turns = FakeTurns()
+    driver = _driver(goal_service=goals, answers=FakeAnswers(), runs=FakeRuns(), round_turns=turns)
+
+    assert await driver.continue_created_goal(
+        owner_id=_OWNER, session_id=_SESSION, conversation_id=_CONVERSATION, timezone=zone
+    )
+
+    assert turns.now_calls[0]["timezone"] == zone
+
+
+@pytest.mark.asyncio
+async def test_a_first_round_the_rules_refuse_blocks_its_goal_and_starts_nothing() -> None:
+    goals = GoalService(store=FakeGoalStore())
+    await _goal(goals)
+
+    class Refusing(FakeTurns):
+        async def accept_goal_round_now(self, **kwargs: Any) -> bool:
+            raise WorkspaceAccessRevokedError
+
+    driver = GoalRoundDriver(
+        goals=goals,
+        answers=cast(AnswerRuns, FakeAnswers()),
+        runs=cast(RunService, _runs()),
+        round_turns=Refusing(),
+    )
+
+    started = await driver.continue_created_goal(
+        owner_id=_OWNER, session_id=_SESSION, conversation_id=_CONVERSATION
+    )
+
+    assert started is False
+    goal = await goals.get(owner_id=_OWNER, session_id=_SESSION)
+    assert goal is not None
+    assert goal.phase is GoalPhase.BLOCKED and goal.blocked_reason == ACCESS_LOST_REASON
+    assert goal.rounds_started == 0
+
+
+@pytest.mark.asyncio
+async def test_a_round_whose_person_has_not_confirmed_in_too_long_blocks_its_goal_and_says_what_renews() -> (
+    None
+):
+    goals = GoalService(store=FakeGoalStore())
+    await _goal(goals)
+    driver = GoalRoundDriver(
+        goals=goals,
+        answers=cast(AnswerRuns, FakeAnswers(raises=StandingExpiredError(30))),
+        runs=cast(RunService, _runs()),
+        round_turns=FakeTurns(accepts=False),
+    )
+
+    await driver.settle(_settled())
+
+    goal = await goals.get(owner_id=_OWNER, session_id=_SESSION)
+    assert goal is not None and goal.phase is GoalPhase.BLOCKED
+    assert goal.blocked_reason == STANDING_EXPIRED_REASON.format(days=30)
+    assert "send a message here to renew it" in str(goal.blocked_reason)
+    assert goal.rounds_started == 0
 
 
 # -- startup recovery ----------------------------------------------------------------------
@@ -769,7 +901,7 @@ async def test_a_restart_replays_a_lost_failed_settlement_as_blocked() -> None:
         goal_id=goal.id,
         goal_revision=goal.revision,
         status="failed",
-        error_kind="answer_failed",
+        error_kind="run_execution_failed",
     )
 
     await _driver(goal_service=restarted, answers=answers, runs=_runs(view)).resume_after_restart()
@@ -840,7 +972,7 @@ async def test_a_restart_continues_a_goal_after_a_failed_human_turn() -> None:
         goal_id=goal.id,
         goal_revision=goal.revision,
         status="failed",
-        error_kind="answer_failed",
+        error_kind="run_execution_failed",
     )
 
     await _driver(goal_service=restarted, answers=answers, runs=_runs(view)).resume_after_restart()
@@ -1133,6 +1265,23 @@ async def test_a_goal_round_request_carries_the_goal_identity() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("zone", ["Asia/Shanghai", None])
+async def test_a_goal_round_is_asked_from_the_zone_of_the_run_it_continues(
+    zone: str | None,
+) -> None:
+    goals = GoalService(store=FakeGoalStore())
+    await _goal(goals)
+    answers = FakeAnswers()
+
+    await _driver(goal_service=goals, answers=answers, runs=_runs(_view(timezone=zone))).settle(
+        _settled()
+    )
+
+    request, _ = answers.requests[0]
+    assert request.timezone == zone
+
+
+@pytest.mark.asyncio
 async def test_the_web_continuation_request_carries_the_goal_identity() -> None:
     goals = GoalService(store=FakeGoalStore())
     goal = await _goal(goals)
@@ -1402,12 +1551,15 @@ def test_the_round_prompt_continues_the_session_and_never_claims_a_new_context()
     assert "same Session" in prompt
     assert "do not redo work an earlier round already completed" in prompt
     assert "notes/goal.md" in prompt
-    assert "run `pwd` before file commands" in prompt
+    assert "every command starts in its root" in prompt
+    assert "pwd" not in prompt
     assert "relative to that root" in prompt
     assert "never reuse an absolute path copied from earlier-round history" in prompt
     assert "do not hand-write a deliverable a loaded Skill produces" in prompt
-    assert "load_skill call in this Run plus the Skill's own verification passing" in prompt
-    assert "Call get_goal before updating or completing the goal" in prompt
+    assert "load_skill call in this Run" in prompt
+    assert "read the Skill's required documents with read" in prompt
+    assert "verification passing in this Run" in prompt
+    assert "get_goal" not in prompt
     assert "leave the goal active" in prompt
     folded = prompt.casefold()
     for stale in (

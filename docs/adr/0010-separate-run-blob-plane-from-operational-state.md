@@ -17,4 +17,4 @@ The first implementation keeps PostgreSQL chunked `BYTEA` as the only Adapter an
 
 ## Consequences
 
-Operational State migration no longer inherently includes large Run bytes, but must preserve their identities and references. Infrastructure owns object-store provisioning, capacity, backup, and hard quotas; DlightRAG owns content identity, reference safety, access projection, and user-visible retention. Published Artifact settlement and Answer acceptance remain atomic at the authority layer even when byte persistence uses a separate physical system.
+Operational State migration does not inherently include large Run bytes, but must preserve their identities and references. Infrastructure owns object-store provisioning, capacity, backup, and hard quotas; DlightRAG owns content identity, reference safety, access projection, and user-visible retention. Published Artifact settlement and Answer acceptance remain atomic at the authority layer even when byte persistence uses a separate physical system.

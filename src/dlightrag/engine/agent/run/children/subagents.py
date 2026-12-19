@@ -46,7 +46,8 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolResult,
     ToolRuntime,
 )
-from dlightrag.engine.evidence.ledger import EvidenceDelta
+from dlightrag.engine.evidence.citations.syntax import parse_citations
+from dlightrag.engine.evidence.ledger import ChildMerge, EvidenceDelta
 from dlightrag.engine.runtime.coordinator import RunCancellationObserved
 
 type ChildStatus = Literal["running", "succeeded", "failed", "cancelled"]
@@ -351,7 +352,7 @@ class SubagentHost:
     ) = None
     context_snapshot: ChildContextSnapshot | None = None
     depth: int = 0
-    merge_evidence: Callable[[Mapping[str, Any], str, str], tuple[str, ...]] | None = None
+    merge_evidence: Callable[[Mapping[str, Any], str, str], ChildMerge] | None = None
     tasks: dict[str, asyncio.Task[ChildOutcome]] = field(default_factory=dict)
     outcomes: dict[str, ChildOutcome] = field(default_factory=dict)
     # The parent call that dispatched each Child started in this process; the
@@ -1402,17 +1403,16 @@ def _adopt_outcome(
 
     ``parent_call_id`` is the call that dispatched the Child, as its roster
     row records it; whichever path adopts first labels the admitted evidence,
-    so every path passes the same one.
+    so every path passes the same one. The report comes back with its citation
+    markers read under the parent's numbering, which the Child's own never matches.
     """
     if outcome.evidence_state is None or host.merge_evidence is None:
         return outcome
+    merge = host.merge_evidence(outcome.evidence_state, outcome.child_session_id, parent_call_id)
     return replace(
         outcome,
-        handles=host.merge_evidence(
-            outcome.evidence_state,
-            outcome.child_session_id,
-            parent_call_id,
-        ),
+        summary=parse_citations(outcome.summary).retag(merge.tags),
+        handles=merge.handles,
     )
 
 
@@ -1522,6 +1522,16 @@ def _result_with_guidance(
     return ToolResult.text(f"{result.text_content}\n{notice}", details=result.details)
 
 
+#: What a result that names sources by handle tells the parent about them: the report's markers
+#: are read under its numbering, and the sources' text is held but not repeated in its context.
+_HANDLES_NOTE = (
+    "Citation markers in a report are already this conversation's: cite them as written. The "
+    "sources' text is not repeated here: read a source again with `read_resource` when its line "
+    "shows a `[resource: …]` handle; a line without one is a knowledge-base document, which you "
+    "retrieve again."
+)
+
+
 def _single_result(outcome: ChildOutcome) -> ToolResult:
     return _many_result((outcome,))
 
@@ -1548,6 +1558,8 @@ def _many_result(outcomes: tuple[ChildOutcome, ...]) -> ToolResult:
                 "usage": dict(outcome.usage or {}),
             }
         )
+    if any(outcome.handles for outcome in outcomes):
+        lines.append(_HANDLES_NOTE)
     return ToolResult.text(
         "\n".join(lines),
         details={"children": children, "inclusive_usage": inclusive_usage},

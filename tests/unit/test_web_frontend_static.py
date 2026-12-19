@@ -84,8 +84,11 @@ def test_web_static_catalog_stylesheet_reaches_only_catalog_pages() -> None:
 def test_web_static_js_build_has_no_orphan_chunks() -> None:
     app_root = ROOT / "src/dlightrag/adapters/http/browser/static/app"
     assets = app_root / "assets"
+    # Every way a minified chunk names another: `from"./x.js"`, `import("./x.js")` (also as a
+    # template literal) and the bare `import"./x.js"`, which the bundler keeps for a chunk whose
+    # exports were all inlined into its importers.
     import_pattern = re.compile(
-        r"""(?:import\(`\./([^`]+\.js)`\)|import\(["']\./([^"']+\.js)["']\)|from["']\./([^"']+\.js)["'])"""
+        r"""(?:\bimport\s*\(\s*[`"']|\b(?:import|from)\s*["'])\./([^`"']+\.js)[`"']"""
     )
     html = "\n".join(
         (app_root / filename).read_text(encoding="utf-8")
@@ -103,7 +106,7 @@ def test_web_static_js_build_has_no_orphan_chunks() -> None:
         seen.add(filename)
         content = (assets / filename).read_text(encoding="utf-8")
         for match in import_pattern.finditer(content):
-            child = next(part for part in match.groups() if part)
+            child = match.group(1)
             if child not in seen:
                 stack.append(child)
 

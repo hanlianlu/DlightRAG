@@ -56,7 +56,7 @@ const _NO_HISTORY = 'No saved copy carried this file.';
 const _READING_HISTORY = 'Reading this file’s versions…';
 const _HISTORY_FAILED = 'This file’s versions could not be read.';
 const _RESET = 'Reset Agentspace…';
-const _RESET_NOTE = 'This deletes every saved copy for this conversation. The conversation and its answers stay.';
+const _RESET_NOTE = 'This deletes every saved copy for this conversation. Conversations forked from it, and the one it was forked from, share these files and are cleared with them. The conversations and their answers stay.';
 const _RESET_CONFIRM = 'Reset Agentspace';
 const _CANCEL = 'Cancel';
 const _RESET_FAILED = 'The Agentspace could not be reset.';
@@ -436,7 +436,7 @@ export class DlInspectorAgentspace extends LightElement {
             ${repeat(changed, (file) => file.relativePath, (file) => this.#fileRow(file))}
           </ul>`}
       ${snapshot.changes.removed === 0 ? nothing : html`
-        <p class=${styles.removedNote}>${snapshot.changes.removed === 1
+        <p class="dl-note ${styles.removedNote}">${snapshot.changes.removed === 1
           ? msg('1 file was removed in this Run.', {id: 'inspectorAgentspace.oneRemoved'})
           : msg(str`${snapshot.changes.removed} files were removed in this Run.`, {
             id: 'inspectorAgentspace.removedFiles',

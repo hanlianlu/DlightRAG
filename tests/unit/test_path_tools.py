@@ -1,11 +1,13 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Path tool behavior: edit matches, directory read, oversized guard, bash env."""
 
+import hashlib
 import os
 import re
 import shlex
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import BaseModel, ValidationError
@@ -28,7 +30,6 @@ from dlightrag.engine.agent.tools.files import (
     EditOperation,
     FindArgs,
     GrepArgs,
-    LsArgs,
     ReadArgs,
     ReadResourceArgs,
     ViewArgs,
@@ -37,7 +38,6 @@ from dlightrag.engine.agent.tools.files import (
     edit_tool,
     find_tool,
     grep_tool,
-    ls_tool,
     preview_or_spill,
     read_resource_tool,
     read_tool,
@@ -458,10 +458,15 @@ async def test_read_states_the_path_and_lines_it_answered_with_as_facts(tmp_path
 
     result = await read_tool(env, scheduler).execute(ReadArgs(path="note.txt"), tool_runtime())
 
+    # The lines the model holds and the digest of the file they are of: what a Skill's required
+    # read is judged by, with no word of Skills in the tool.
     assert result.facts == {
         "path": "note.txt",
         "lines_read": 3,
+        "line_start": 1,
+        "line_end": 3,
         "total_lines": 3,
+        "sha256": hashlib.sha256(b"one\ntwo\nthree\n").hexdigest(),
         "truncated": False,
     }
 
@@ -475,18 +480,44 @@ async def test_a_paged_read_states_how_much_of_the_file_this_page_showed(tmp_pat
     first = await reader.execute(ReadArgs(path="big.txt"), tool_runtime())
     second = await reader.execute(ReadArgs(path="big.txt", offset=2000), tool_runtime())
 
+    digest = hashlib.sha256(text.encode()).hexdigest()
     assert first.facts == {
         "path": "big.txt",
         "lines_read": 1999,
+        "line_start": 1,
+        "line_end": 1999,
         "total_lines": 2004,
+        "sha256": digest,
         "truncated": True,
     }
     assert second.facts == {
         "path": "big.txt",
         "lines_read": 5,
+        "line_start": 2000,
+        "line_end": 2004,
         "total_lines": 2004,
+        "sha256": digest,
         "truncated": False,
     }
+
+
+async def test_read_numbers_lines_as_grep_does_across_a_form_feed(tmp_path: Path) -> None:
+    """A copy a Resource was materialized to is read, searched and read again by one line number:
+    a form feed or U+2028 in converted text is no line break to `grep`, so it is none to `read`."""
+    _require("rg")
+    env, scheduler = _env(tmp_path)
+    (tmp_path / "doc.txt").write_text("one\ntwo\x0cthree\u2028four\nfive\n", encoding="utf-8")
+
+    found = await grep_tool(env, scheduler).execute(
+        GrepArgs(pattern="five", literal=True), tool_runtime()
+    )
+    page = await read_tool(env, scheduler).execute(
+        ReadArgs(path="doc.txt", offset=3), tool_runtime()
+    )
+
+    assert "doc.txt:3:five" in found.text_content
+    assert page.text_content == "five"
+    assert page.facts is not None and page.facts["total_lines"] == 3
 
 
 async def test_read_missing_file_is_a_true_error(tmp_path: Path) -> None:
@@ -650,18 +681,16 @@ async def test_path_tool_order_and_hardened_contract_versions(tmp_path: Path) ->
         "write",
         "grep",
         "find",
-        "ls",
     ]
     versions = {tool.name: tool.contract_version for tool in tools}
     assert versions == {
-        "read": 5,
+        "read": 6,
         "view": 2,
-        "bash": 3,
+        "bash": 4,
         "edit": 4,
         "write": 3,
-        "grep": 3,
+        "grep": 5,
         "find": 2,
-        "ls": 2,
     }
 
 
@@ -689,7 +718,7 @@ async def test_every_path_tool_reports_its_subject_before_it_works(tmp_path: Pat
         ("grep", GrepArgs(pattern="revenue"), "revenue"),
         ("bash", BashArgs(command="echo revenue"), "echo revenue"),
         ("find", FindArgs(pattern="*.txt"), "*.txt"),
-        ("ls", LsArgs(path="."), "."),
+        ("read", ReadArgs(path="."), "."),
     ]
 
     for name, args, expected in cases:
@@ -774,7 +803,7 @@ async def test_find_sorts_the_complete_match_set_before_applying_limit(tmp_path:
     assert "more matches exist" in result.text_content
 
 
-async def test_ls_lists_symlinks_without_following_and_applies_limit_after_sort(
+async def test_read_lists_a_directory_without_following_symlinks_and_limits_after_sort(
     tmp_path: Path,
 ) -> None:
     env, scheduler = _env(tmp_path)
@@ -782,14 +811,18 @@ async def test_ls_lists_symlinks_without_following_and_applies_limit_after_sort(
     (tmp_path / "A").write_text("a", encoding="utf-8")
     (tmp_path / "link").symlink_to(tmp_path / "A")
 
-    result = await ls_tool(env, scheduler).execute(LsArgs(limit=2), tool_runtime(tool_name="ls"))
+    result = await read_tool(env, scheduler).execute(
+        ReadArgs(path=".", limit=2), tool_runtime(tool_name="read")
+    )
 
     assert result.text_content.splitlines()[0].endswith("\tA")
     assert result.text_content.splitlines()[1].endswith("\tb")
     assert "1 more entries" in result.text_content
-    assert "continue with ls(" in result.text_content
-    all_entries = await ls_tool(env, scheduler).execute(LsArgs(), tool_runtime(tool_name="ls"))
-    assert "symlink\t0\tlink" in all_entries.text_content
+    assert "continue with read(" in result.text_content
+    everything = await read_tool(env, scheduler).execute(
+        ReadArgs(path="."), tool_runtime(tool_name="read")
+    )
+    assert "symlink\t0\tlink" in everything.text_content
 
 
 async def test_bash_final_control_framing_stays_within_result_bounds(
@@ -801,6 +834,9 @@ async def test_bash_final_control_framing_stays_within_result_bounds(
 
         def append(self, data: bytes) -> None:
             self.data.extend(data)
+
+        def withhold(self) -> None:
+            return None
 
         async def commit(self) -> CommittedOutput:
             return CommittedOutput(
@@ -983,6 +1019,65 @@ async def test_grep_searches_hidden_ignored_and_limits_matching_lines(
     assert "needle three" not in result.text_content
     assert "ignored needle" not in result.text_content
     assert "limited to 2 matching lines" in result.text_content
+
+
+async def test_grep_from_the_root_leaves_the_skills_copy_out_and_a_path_under_it_searches_it(
+    tmp_path: Path,
+) -> None:
+    _require("rg")
+    env, scheduler = _env(tmp_path)
+    (tmp_path / "skills" / "x" / "references").mkdir(parents=True)
+    (tmp_path / "skills" / "x" / "references" / "card.md").write_text("needle card\n")
+    (tmp_path / "src" / "skills").mkdir(parents=True)
+    (tmp_path / "src" / "skills" / "mine.py").write_text("needle mine\n")
+    (tmp_path / "notes.md").write_text("needle note\n")
+    tool = grep_tool(env, scheduler)
+
+    from_root = await tool.execute(GrepArgs(pattern="needle"), tool_runtime())
+    explicit = await tool.execute(GrepArgs(pattern="needle", path="skills"), tool_runtime())
+    inside = await tool.execute(GrepArgs(pattern="needle", path="skills/x"), tool_runtime())
+
+    # The copy of the activated Skills is not the workspace's own files, and a directory of the
+    # user's that happens to be named ``skills`` below the root is.
+    assert "needle note" in from_root.text_content and "needle mine" in from_root.text_content
+    assert "needle card" not in from_root.text_content
+    assert "skills/x/references/card.md:1:needle card" in explicit.text_content
+    assert "skills/x/references/card.md:1:needle card" in inside.text_content
+    assert "needle note" not in explicit.text_content
+
+
+async def test_a_glob_that_begins_at_skills_is_a_search_of_the_skills_and_a_root_search_says_what_it_left_out(
+    tmp_path: Path,
+) -> None:
+    _require("rg")
+    env, scheduler = _env(tmp_path)
+    (tmp_path / "skills" / "x" / "references").mkdir(parents=True)
+    (tmp_path / "skills" / "x" / "references" / "card.md").write_text("needle card\n")
+    (tmp_path / "notes.md").write_text("needle note\n")
+    tool = grep_tool(env, scheduler)
+
+    async def search(**arguments: Any) -> str:
+        result = await tool.execute(GrepArgs(**arguments), tool_runtime())
+        assert not result.is_error
+        return result.text_content
+
+    explicit_glob = await search(pattern="needle", path=".", glob="skills/**")
+    nested_glob = await search(pattern="needle", glob="/skills/x/**/*.md")
+    left_out = await search(pattern="absent")
+    elsewhere = await search(pattern="absent", glob="*.md")
+    named = await search(pattern="absent", path="skills")
+    explicit_nothing = await search(pattern="absent", glob="skills/**")
+
+    assert "skills/x/references/card.md:1:needle card" in explicit_glob
+    assert "notes.md" not in explicit_glob
+    assert "skills/x/references/card.md:1:needle card" in nested_glob
+    # A search from the root that found nothing says it did not look in the Skills' copy, which "no
+    # matches" would otherwise state of a place it never read.
+    assert "(no matches)" in left_out and "skills/ was not searched" in left_out
+    assert "pass path=skills" in left_out
+    assert "skills/ was not searched" in elsewhere
+    # A search that names the copy, by path or by glob, looked there, and says so by saying nothing.
+    assert named == explicit_nothing == "(no matches)"
 
 
 async def test_grep_literal_flag_disables_regex_and_relative_paths_are_posix(

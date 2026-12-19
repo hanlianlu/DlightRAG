@@ -17,7 +17,7 @@ from dlightrag.agent_modules.resources.tools import (
     make_resource_reader,
     make_resource_viewer,
 )
-from dlightrag.application.answer.research.context import _resource_manifest_context
+from dlightrag.application.answer.context import _resource_manifest_context
 from dlightrag.engine.agent.environment.access import AccessScheduler
 from dlightrag.engine.agent.run.execution.restore import restore_registry_fetches
 from dlightrag.engine.agent.run.resources.lineage import (
@@ -673,9 +673,9 @@ def durable_rows(
 
 
 def resuming_ports(rows: tuple[RunFetchedResource, ...], blobs: dict[str, bytes]):
-    from tests.unit.test_answer_executor import _executor
+    from tests.support.answer_service import build_answer_executor
 
-    executor = _executor()
+    executor = build_answer_executor()
     executor._store.list_fetched_resources = AsyncMock(return_value=rows)
 
     async def stream(*, owner_id: str, digest: str, **kwargs: object):

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -18,13 +18,17 @@ from dlightrag.application.errors import CorpusEmbeddingMismatchError
 from dlightrag.application.health import ApplicationHealth
 from dlightrag.application.opaque_cursor import CursorSecretBox
 from dlightrag.application.skills import (
+    SkillOutputProtection,
     SkillProtection,
-    skill_read_layers,
     skill_roots,
     skills_bundle_factory,
 )
-from dlightrag.engine.agent.environment.execution import execution_offered
+from dlightrag.engine.agent.environment.execution import (
+    execution_offered,
+    resolve_execution_adapter,
+)
 from dlightrag.engine.agent.environment.layers import DeclaredLayer, DeclaredLayers
+from dlightrag.engine.agent.skill_protection import ReaderView
 from dlightrag.engine.ai.bindings import BindingsSource, ConnectionRevokedError
 from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.telemetry import SPAN_TYPES, Telemetry
@@ -111,6 +115,17 @@ async def _built_workspace(
         raise _workspace_build_failure(exc, workspace_id=workspace_id, health=health) from exc
 
 
+def masked_view(protection: SkillProtection) -> Callable[[], ReaderView]:
+    """The view a Run reads another conversation through, and what another conversation wrote through.
+
+    It is the view of a reader who holds no protected Skill text, whoever the owner is, and it is
+    asked for each time it is used so a Skill installed later is held: what a Run reads, or is sent,
+    becomes part of the record of the conversation it is in, whose readers may not be allowed what an
+    administrator is.
+    """
+    return lambda: protection.reader(administrator=False)
+
+
 def _package_release() -> str:
     """Default the release to the running DlightRAG version.
 
@@ -185,12 +200,13 @@ def agent_layers(
     trade the property away. Declared layers belong to the capabilities that need
     them: a process part declares its own, each becoming a read-only mount of the Run's
     sandbox (ADR 0122). One outside the forbidden trees is mounted, one inside them
-    fails here at startup (ADR 0090).
+    fails here at startup (ADR 0090). The Skill roots are not layers (a Run's Skills are copied
+    into its workspace), but each is refused here the same way: a root inside a forbidden tree
+    would copy that tree.
     """
     layers = DeclaredLayers(
         forbidden=(config.working_dir_path, Path.cwd()),
         declared=tuple(process_layers),
-        per_owner=lambda owner_id: skill_read_layers(config, owner_id=owner_id),
     )
     for path, capability in skill_roots(config):
         layers.refuse(path, capability)
@@ -200,17 +216,14 @@ def agent_layers(
 def sandbox_settings(config: DlightragConfig, layers: DeclaredLayers) -> OpenSandboxSettings:
     """Project the sandbox configuration, and check every tree a sandbox mounts has a source.
 
-    Each layer is mounted at the path the application sees, from the volume (or the host
-    directory) that provides it, so a layer no source covers fails the process here rather than the
-    first Run that spawns a process.
+    Each layer is mounted at the path the application sees, from the volume that provides it, so a
+    layer no source covers fails the process here rather than the first Run that spawns a process.
     """
     from dlightrag.adapters.opensandbox import (
-        HostSource,
         OpenSandboxSettings,
         VolumeSource,
         require_mountable,
     )
-    from dlightrag.application.settings.projections import agent_skills_root, owner_skills_root
     from dlightrag.engine.agent.run.agentspace import resolve_agentspace_root
 
     agent = config.answer.agent
@@ -222,21 +235,8 @@ def sandbox_settings(config: DlightragConfig, layers: DeclaredLayers) -> OpenSan
         raise ValueError("a sandbox needs an Agent Workspace root")
     volumes = [
         VolumeSource(storage.agentspaces_volume, workspaces),
-        VolumeSource(storage.owner_skills_volume, owner_skills_root(config)),
         *(VolumeSource(layer.volume, layer.path) for layer in layers.declared if layer.volume),
     ]
-    global_skills = agent_skills_root(config)
-    hosts: list[HostSource] = []
-    unmounted: set[Path] = set()
-    if storage.backend == "volume":
-        if storage.global_skills_host_path is not None:
-            hosts.append(HostSource(global_skills, Path(storage.global_skills_host_path)))
-        else:
-            unmounted.add(global_skills.resolve())
-            logger.warning(
-                "answer.agent.sandbox.storage.global_skills_host_path is unset: the operator-global "
-                "Skills are not mounted into a sandbox"
-            )
     settings = OpenSandboxSettings(
         url=sandbox.url,
         api_key=sandbox.api_key,
@@ -245,18 +245,12 @@ def sandbox_settings(config: DlightragConfig, layers: DeclaredLayers) -> OpenSan
         secure_runtime=sandbox.secure_runtime,
         backend=storage.backend,
         volumes=tuple(volumes),
-        hosts=tuple(hosts),
         egress_allow=sandbox.egress_allow,
-        unmounted=frozenset(unmounted),
         cpu=sandbox.cpu,
         memory=sandbox.memory,
         ttl_seconds=sandbox.ttl_seconds,
     )
-    for tree in (
-        workspaces,
-        owner_skills_root(config),
-        *(layer.resolved() for layer in layers.declared),
-    ):
+    for tree in (workspaces, *(layer.resolved() for layer in layers.declared)):
         require_mountable(tree, settings)
     return settings
 
@@ -377,14 +371,18 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     )
     from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore
     from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
-    from dlightrag.adapters.postgres.runtime.schedules import PGScheduleStore
+    from dlightrag.adapters.postgres.runtime.schedules import PGScheduleStore, PGSessionWork
     from dlightrag.adapters.postgres.vector_rebuild_lock import WriterLock, lock_connection
+    from dlightrag.adapters.postgres.web.conversation_messages import PGConversationMessages
+    from dlightrag.adapters.postgres.web.owner_conversations import PGOwnerConversations
     from dlightrag.adapters.postgres.web.web_conversations import PGWebConversationStore
     from dlightrag.adapters.web_push import PyWebPushKeyGenerator, PyWebPushTransport
     from dlightrag.agent_modules.agent_browser.module import BrowserModule
     from dlightrag.agent_modules.artifacts.module import ArtifactsModule
     from dlightrag.agent_modules.child_sessions.module import ChildSessionsModule
     from dlightrag.agent_modules.connections.module import ConnectionsModule
+    from dlightrag.agent_modules.conversations.messages import MessageLimits
+    from dlightrag.agent_modules.conversations.module import ConversationsModule
     from dlightrag.agent_modules.corpus.module import CorpusModule
     from dlightrag.agent_modules.environment.module import EnvironmentModule
     from dlightrag.agent_modules.goals.goal_service import GoalService
@@ -413,6 +411,8 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     from dlightrag.application.answer.resources.images import MAX_QUERY_IMAGES
     from dlightrag.application.answer.resources.resolver import AnswerResourceResolver
     from dlightrag.application.answer.service import build_answers
+    from dlightrag.application.answer.service.artifacts import AnswerArtifacts
+    from dlightrag.application.answer.service.observation import AnswerObservation
     from dlightrag.application.connections.service import Connections
     from dlightrag.application.corpus_admin.mutations import (
         CorpusMutationExecutor,
@@ -450,7 +450,11 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     from dlightrag.application.retrieval.service import RetrievalService
     from dlightrag.application.runs import RunService
     from dlightrag.application.schedules.agent import AgentSchedules, OwnerCallers
+    from dlightrag.application.schedules.checks import ScheduleChecker
     from dlightrag.application.schedules.firing import ScheduleFirer
+    from dlightrag.application.schedules.flags import ScheduleFlags
+    from dlightrag.application.schedules.own import OwnSchedule
+    from dlightrag.application.schedules.run_fires import RunFires
     from dlightrag.application.schedules.service import ScheduleService
     from dlightrag.application.settings.projections import (
         access_settings,
@@ -463,7 +467,9 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         rag_settings,
         retrieval_settings,
     )
+    from dlightrag.application.web_conversations.messages import AgentConversationMessages
     from dlightrag.application.web_conversations.service import WebConversationService
+    from dlightrag.application.web_conversations.transcript import OwnerConversationRecords
     from dlightrag.engine.agent.run.agent_browser.accounts import (
         AgentAccountsBinding,
         has_mailbox,
@@ -471,7 +477,11 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     from dlightrag.engine.agent.run.agent_browser.contracts import (
         AgentBrowserBinding,
     )
-    from dlightrag.engine.agent.run.agentspace import agentspace_reclaimer
+    from dlightrag.engine.agent.run.agentspace import (
+        agentspace_reclaimer,
+        resolve_agentspace_root,
+    )
+    from dlightrag.engine.agent.run.agentspace_check import AgentspaceChecker
     from dlightrag.engine.agent.run.composer import check_child_sentence
     from dlightrag.engine.ai.catalog import MODEL_CATALOGUE, catalogue_overlay_revision
     from dlightrag.engine.ai.embedding import create_embedding_model
@@ -625,6 +635,9 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
             f"{config.storage.postgres.password}"
         ).encode()
     )
+    # Stable across workers sharing the operational database. Cursors carry no authorization state and
+    # expire on credential rotation.
+    child_roster_cursor_secret = cursor_secrets.derive("dlightrag-child-roster-cursor")
 
     source_download_settings = rag_settings(config)
     corpora = CorpusAdmin(
@@ -653,7 +666,10 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         workspace_catalog_cursor_secret=cursor_secrets.derive("dlightrag-workspace-catalog-cursor"),
     )
     access_control = access_control_from_settings(
-        access_settings(config), creators=PGWorkspaceRegistry()
+        access_settings(config),
+        creators=PGWorkspaceRegistry(),
+        standing_age=policies.standing_age,
+        clock=run_store.now,
     )
     # What needs a person (ADR 0131). A reader is corpus-read-only, not process-read-only: it runs
     # Answers, Schedules and Connections and writes their state, so its producers raise too. The
@@ -678,6 +694,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         transport=PyWebPushTransport(allowed_hosts=config.notices.push.endpoint_hosts),
         key_generator=PyWebPushKeyGenerator(),
         allowed_hosts=config.notices.push.endpoint_hosts,
+        standing_age=policies.standing_age,
     )
     models_notices = ModelsNotices(health=health, notices=notices)
     if not config.is_reader:
@@ -698,7 +715,6 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         settings=AnswerModelRuntimeSettings(query_image_limit=MAX_QUERY_IMAGES),
         scheduler=scheduler,
         telemetry=telemetry,
-        answer_image_policy=capabilities.answer_image_policy,
         vlm_image_policy=capabilities.vlm_image_policy,
         vlm_profile=lambda bindings: capabilities.model_profile(bindings, "vlm"),
     )
@@ -758,6 +774,10 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     # writer of goals goes through is the one that observes them.
     web_store = PGWebConversationStore(run_store=run_store)
 
+    async def _conversation_of_run(owner_id: str, run_id: str) -> str | None:
+        turn = await web_store.find_turn_by_run(owner_id, run_id)
+        return None if turn is None or not turn.conversation_id else turn.conversation_id
+
     goal_store = PGAnswerGoalStore()
     noticing_goal_store = NoticingGoalStore(
         goal_store,
@@ -773,6 +793,51 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     schedule_store = PGScheduleStore()
     owner_callers = OwnerCallers(schedule_store)
     agent_schedules = AgentSchedules(callers=owner_callers)
+    # The messages the owner's conversations send one another: kept beside the conversations,
+    # and a message that asks to wake one starts its turn through the conversation service bound
+    # below, accepted under the Runtime Policy values of the target conversation's own newest Run.
+    conversation_messages = PGConversationMessages()
+
+    async def message_limits() -> MessageLimits:
+        settings = await policies.conversation_messages()
+        return MessageLimits(
+            chain=settings.wake_chain_limit,
+            per_hour=settings.wake_per_hour,
+            per_conversation=settings.wake_per_conversation_per_hour,
+        )
+
+    # A Run a Fire started can tell its owner it found something; the Notice points at the
+    # conversation the Run is in.
+    run_fires = RunFires(store=schedule_store)
+    schedule_flags = ScheduleFlags(
+        store=schedule_store,
+        fires=run_fires,
+        notices=notices,
+        conversation_of_run=_conversation_of_run,
+    )
+    # A Schedule's check command runs in the same sandbox a Run's shell does, from its own adapter
+    # over the same service: it never closes the service, which the answer executor does. Whether a
+    # deployment can run one is this one fact, which every place that sets or runs a command asks.
+    check_adapter = resolve_execution_adapter(
+        config.answer.agent.execution_environment, layers=layers, provider=sandbox
+    )
+    check_root = resolve_agentspace_root(
+        execution_environment=config.answer.agent.execution_environment,
+        workspace_root=config.answer.agent.workspace_root,
+    )
+    agentspace_checker = (
+        None
+        if check_adapter is None or check_root is None
+        else AgentspaceChecker(workspace_root=check_root, adapter=check_adapter)
+    )
+    checks_available = agentspace_checker is not None
+    own_schedule = OwnSchedule(
+        store=schedule_store,
+        fires=run_fires,
+        settings=config.schedules,
+        checks_available=checks_available,
+        notices=notices,
+    )
     memory = MemoryService(
         memory_store,
         settings_store=memory_settings,
@@ -900,6 +965,11 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     # One process-wide content fingerprint index: every reader-facing surface asks it
     # whether a passage is a protected Skill document's own text (ADR 0061).
     skill_protection = SkillProtection(skills_factory)
+    # What another conversation wrote goes into a Run's request through the view of a reader who holds no
+    # protected Skill text, whoever the owner is.
+    agent_messages = AgentConversationMessages(
+        store=conversation_messages, reader=masked_view(skill_protection)
+    )
 
     # The capabilities a Run may hold, in the order of the tools they give it. Each says at the
     # door whether the Run holds it, and what to pin of it.
@@ -914,11 +984,33 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
             may_register=agent_accounts.may_register,
         ),
         ConnectionsModule(
-            connections.bind_research,
-            restore_tools=connections.restore_research,
+            connections.bind_run,
+            restore_tools=connections.restore_run,
             resources=connections,
         ),
-        EnvironmentModule(available=agent_environment, egress=policies.sandbox_egress),
+        EnvironmentModule(available=agent_environment, layers=layers),
+        ConversationsModule(
+            conversations=OwnerConversationRecords(
+                directory=PGOwnerConversations(),
+                store=web_store,
+                artifacts=AnswerArtifacts(store=run_store, blob_store=run_blob_store),
+                # The same reads the Web's activity view makes of a Run, over the same store: what the
+                # owner sees of a turn's steps is what another conversation's Run is handed.
+                activity=AnswerObservation(
+                    store=run_store, child_roster_cursor_secret=child_roster_cursor_secret
+                ),
+                # A conversation is read through the view of a reader who holds no protected Skill
+                # text, whoever the owner is: what a Run reads becomes part of its own record.
+                reader=masked_view(skill_protection),
+            ),
+            workspace_root=resolve_agentspace_root(
+                execution_environment=config.answer.agent.execution_environment,
+                workspace_root=config.answer.agent.workspace_root,
+            ),
+            messenger=agent_messages,
+            inbox=agent_messages,
+            limits=message_limits,
+        ),
         ArtifactsModule(available=agent_environment),
         ChildSessionsModule(),
         ProfileMemoryModule(
@@ -927,7 +1019,12 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
             capability=memory.execution_capability,
         ),
         GoalsModule(goal_service),
-        SchedulesModule(agent_schedules, keep_caller=owner_callers.remember),
+        SchedulesModule(
+            agent_schedules,
+            keep_caller=owner_callers.remember,
+            flags=schedule_flags,
+            own=own_schedule,
+        ),
         SkillsModule(skills_factory),
     )
 
@@ -940,7 +1037,6 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         blob_store=run_blob_store,
         warm=retrieval.warm,
         retrieve=retrieval.retrieve_result,
-        planning=retrieval,
         models=models,
         capabilities=capabilities,
         resources=resources,
@@ -1090,11 +1186,8 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         bindings=model_bindings_registry,
         policies=policies,
         modules=modules,
-        # Stable across workers sharing the operational database. Cursors
-        # carry no authorization state and expire on credential rotation.
-        child_roster_cursor_secret=cursor_secrets.derive("dlightrag-child-roster-cursor"),
-        protected_skill_documents=skill_protection.documents,
-        protected_text=skill_protection.mask,
+        access=access_control,
+        child_roster_cursor_secret=child_roster_cursor_secret,
         run_retention_seconds=run_retention_seconds,
     )
     # The live preview exists wherever the Web surface does; without an Agent Browser it
@@ -1119,11 +1212,14 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         goal_rounds=goal_rounds,
         goal_round_canceller=_GoalRoundCanceller(runs),
         workspace_heads=agent_reclaimer,
+        message_wakes=conversation_messages,
+        notices=notices,
     )
+    agent_messages.bind(web_conversations)
     goal_rounds.bind_round_turns(web_conversations)
     # One settlement observer, ordered: the reader's queued messages are delivered first and
     # the goal round driver then decides whether a round may follow. Two observers would race
-    # for the same lane; see ADR 0071.
+    # for the same lane; see ADR 0077.
     queued_turns = QueuedTurnDriver(
         turns=web_conversations,
         runs=runs,
@@ -1133,6 +1229,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     # delivery path that admits it, so a continued goal moves immediately while a human send
     # still keeps the Session first.
     goal_rounds.bind_pending_delivery(queued_turns.deliver_pending_goal_round)
+
     coordinator.observe_settled(queued_turns.run_settled)
     cancelled_observers.append(queued_turns.run_cancelled)
     # A Schedule's Fires hear of every settled Run too. It only records how a Fire went, never
@@ -1144,13 +1241,28 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         goals=goal_service,
         access=access_control,
         settings=config.schedules,
+        standing_age=policies.standing_age,
         notices=notices,
     )
     coordinator.observe_settled(schedule_firer.run_settled)
+    schedule_checker = ScheduleChecker(
+        store=schedule_store,
+        firer=schedule_firer,
+        turns=web_conversations,
+        work=PGSessionWork(),
+        executor=agentspace_checker,
+        egress=policies.sandbox_egress,
+        settings=config.schedules,
+        # What a check prints is held to what a `bash` result is, by the same Skill protection.
+        protection=SkillOutputProtection(skills_factory, skill_protection).for_owner,
+        notices=notices,
+    )
+    schedule_firer.bind_checks(schedule_checker)
     schedules = ScheduleService(
         store=schedule_store,
         firer=schedule_firer,
         settings=config.schedules,
+        checks_available=checks_available,
         notices=notices,
     )
     agent_schedules.bind(schedules)
@@ -1219,12 +1331,13 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         web_conversations=web_conversations,
         # Active goals are taken up automatically at startup; ``deployment.goal_recovery`` decides
         # whether this process is the one that scans (the MCP service sets it false).
-        recover_goal_rounds=goal_rounds.resume_after_restart,
+        recover_goal_rounds=queued_turns.resume_after_restart,
         schedules=schedules,
         notices=notices,
         push=push,
         notice_upkeep=None if config.is_reader else notice_upkeep,
         look_schedules=schedule_firer.look,
+        stop_schedule_checks=schedule_firer.stop_checks,
         process_parts=tuple(process_parts),
         initialize_process=_initialize_process,
         close_agent_execution=answer_executor.aclose,

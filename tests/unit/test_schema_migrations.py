@@ -100,6 +100,9 @@ class _Conn:
 
     @staticmethod
     def _catalog_rows(query: str, table: dict[str, Any]) -> list[dict[str, Any]]:
+        if "attnotnull" in query:
+            # The columns the table holds beyond what it declares that no insert can leave empty.
+            return [{"name": name} for name in table.get("undeclared_required_columns", ())]
         if "attisdropped" in query:
             return [{"name": name} for name in table.get("columns", ())]
         if "pg_index" in query:
@@ -447,6 +450,63 @@ async def test_verify_migrations_rejects_a_fully_recorded_ledger_missing_an_obje
     assert conn.executed == []
 
 
+def _earlier_revisions_catalog() -> dict[str, dict[str, Any]]:
+    """The ``example`` table as a revision that still had a ``mode`` column created it: every
+    object this revision requires is there, and so is a column it does not write."""
+    catalog = _example_catalog()
+    catalog["example"]["undeclared_required_columns"] = ["mode"]
+    return catalog
+
+
+async def test_a_table_holding_a_required_column_this_revision_does_not_declare_is_refused_by_a_reader() -> (
+    None
+):
+    """No inserted row of this revision names the column, so each one would fail, long after
+    start; the refusal says which column and where the statements that alter the table are."""
+    conn = _Conn(catalog=_earlier_revisions_catalog())
+    conn.applied.update({("example", "create_table"), ("example", "add_name")})
+
+    with pytest.raises(_SchemaError) as excinfo:
+        await verify_migrations(
+            conn,
+            scope="example",
+            migrations=_example_migrations(),
+            tables=(_example_table(),),
+        )
+
+    assert "example.mode" in str(excinfo.value)
+    assert "docs/postgresql.md" in str(excinfo.value)
+    assert conn.executed == []
+
+
+async def test_a_table_holding_a_required_column_this_revision_does_not_declare_is_refused_by_a_writer() -> (
+    None
+):
+    conn = _Conn(catalog=_earlier_revisions_catalog())
+    conn.applied.update({("example", "create_table"), ("example", "add_name")})
+
+    with pytest.raises(_SchemaError) as excinfo:
+        await apply_migrations(
+            conn,
+            scope="example",
+            migrations=_example_migrations(),
+            tables=(_example_table(),),
+        )
+
+    assert "example.mode" in str(excinfo.value)
+    assert "docs/postgresql.md" in str(excinfo.value)
+
+
+async def test_a_table_that_declares_no_columns_is_not_judged_by_the_columns_it_holds() -> None:
+    conn = _Conn(catalog=_earlier_revisions_catalog())
+    conn.applied.update({("example", "create_table"), ("example", "add_name")})
+    table = TableRequirement(name="example", primary_key=("id",))
+
+    await verify_migrations(
+        conn, scope="example", migrations=_example_migrations(), tables=(table,)
+    )
+
+
 def test_an_index_is_declared_once_for_its_ddl_and_its_verification() -> None:
     unique = IndexRequirement("example_key_idx", "example", "(name) WHERE name <> ''", unique=True)
     plain = IndexRequirement("example_name_idx", "example", "(name)")
@@ -520,9 +580,12 @@ def test_the_web_conversation_goal_round_table_requirement_is_pinned() -> None:
         "goal_revision",
         "goal_round",
         "created_at",
+        "policies",
+        "timezone",
     )
     assert table.primary_key == ("principal_id", "conversation_id")
     assert table.checks == (
+        "web_conversation_goal_rounds_policies_check",
         "web_conversation_goal_rounds_content_check",
         "web_conversation_goal_rounds_digest_check",
     )
@@ -567,3 +630,42 @@ def test_the_web_conversation_command_table_requirement_is_pinned() -> None:
         ),
     )
     assert table.indexes == ("idx_web_conversation_commands_principal_conversation",)
+
+
+def test_the_web_conversation_baseline_requires_the_messages_between_conversations() -> None:
+    from dlightrag.adapters.postgres.core._migrations import ForeignKeyRequirement
+    from dlightrag.adapters.postgres.web.web_conversations import (
+        WEB_CONVERSATION_MIGRATIONS,
+        WEB_CONVERSATION_SCHEMA_TABLES,
+    )
+
+    table = next(
+        requirement
+        for requirement in WEB_CONVERSATION_SCHEMA_TABLES
+        if requirement.name == "web_conversation_messages"
+    )
+    assert table.columns == (
+        "principal_id",
+        "conversation_id",
+        "message_id",
+        "sequence",
+        "direction",
+        "other_conversation_id",
+        "other_title",
+        "sender_run_id",
+        "body",
+        "wake",
+        "chain_step",
+        "created_at",
+    )
+    assert table.primary_key == ("principal_id", "conversation_id", "message_id")
+    assert table.unique == (("principal_id", "conversation_id", "sequence"),)
+    assert table.foreign_keys == (
+        ForeignKeyRequirement(
+            columns=("principal_id", "conversation_id"), references="web_conversations"
+        ),
+    )
+    assert table.indexes == ("idx_web_conversation_messages_wake",)
+    baseline = "\n".join(WEB_CONVERSATION_MIGRATIONS[0].statements)
+    assert "CREATE TABLE IF NOT EXISTS web_conversation_messages" in baseline
+    assert "idx_web_conversation_messages_wake" in baseline

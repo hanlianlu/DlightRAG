@@ -2,6 +2,7 @@
 """Transport-neutral caller identity and durable owner projection."""
 
 import hashlib
+import re
 from collections.abc import Mapping
 from typing import Protocol
 
@@ -50,6 +51,19 @@ def owner_id_from_principal(
     return hashlib.sha256(namespace.encode("utf-8")).hexdigest()
 
 
+_OWNER_ID = re.compile(r"[0-9a-f]{64}")
+
+
+def is_owner_id(value: object) -> bool:
+    """Whether ``value`` is an owner id in the form the runtime projects: 64 lowercase hex digits.
+
+    Both projections above are a SHA-256 hex digest, so nothing else names an owner. A command
+    that takes an owner id from a person's hands checks it here before the id is used to find
+    anything on disk.
+    """
+    return isinstance(value, str) and _OWNER_ID.fullmatch(value) is not None
+
+
 def owner_id_from_user(user: Principal | None) -> str:
     """Return the owner that scopes this caller's runs, events, and artifacts."""
     if user is None:
@@ -65,6 +79,7 @@ __all__ = [
     "DEPLOYMENT_OWNER_ID",
     "Principal",
     "UserContext",
+    "is_owner_id",
     "owner_id_from_principal",
     "owner_id_from_user",
 ]

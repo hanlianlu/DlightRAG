@@ -66,9 +66,9 @@ class Deployment:
     service: Answers
 
     async def accept(self, owner: str) -> dict[str, Any]:
-        """Accept a Research Run for ``owner`` and read back what was stored for it."""
+        """Accept a Run for ``owner`` and read back what was stored for it."""
         created = await self.service.runs.create(
-            request=AnswerRequest(query="Find it", workspaces=("default",), mode="research"),
+            request=AnswerRequest(query="Find it", workspaces=("default",)),
             owner_id=owner,
             caller=_ANON,
         )
@@ -114,7 +114,6 @@ async def deployment(allowed: bool) -> AsyncIterator[Deployment]:
             modules=modules,
             policies=RuntimePolicies(store=runs),
             child_roster_cursor_secret=b"registration-pin-child-roster-test",
-            protected_skill_documents=lambda: frozenset(),
         )
         yield Deployment(runs, accounts, service)
 

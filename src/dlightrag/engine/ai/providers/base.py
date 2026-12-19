@@ -1,6 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Abstract base for LLM completion providers."""
 
+import datetime
 import inspect
 import logging
 import re
@@ -208,8 +209,10 @@ def usage_counters(usage: Any) -> dict[str, int] | None:
     Three shapes reach the same readers: a provider's own usage payload, the
     product's per-Run usage record (the counters under ``usage_details`` with child
     and inclusive breakdowns beside them), and a Session Entry's recorded usage,
-    which is whichever of the two its writer had. Unwrapping here is what keeps a
-    Fast turn's record from being read as if it were the provider's counters.
+    which is whichever of the two its writer had (an Answer turn the Fast path of an older
+    release wrote carries the per-Run record, and the last release's wrote the provider's
+    counters). Unwrapping here is what keeps that record from being read as if it were the
+    provider's counters.
     """
     if isinstance(usage, Mapping) and isinstance(usage.get("usage_details"), Mapping):
         return usage_to_dict(usage["usage_details"])
@@ -290,6 +293,46 @@ def provider_cache_hit_tokens(usage: Mapping[str, int] | None) -> int | None:
     )
 
 
+def provider_cache_write_tokens(usage: Mapping[str, int] | None) -> int | None:
+    """Return the prompt tokens one provider wrote to a prefix cache this call.
+
+    Anthropic bills a write apart from the prompt and states it beside ``input_tokens``; OpenAI
+    states its own inside the prompt it counts. A provider that states none (DeepSeek, Gemini)
+    gives None, which is a different fact from a reported zero.
+    """
+    if not usage:
+        return None
+    return _first_int(
+        usage,
+        (
+            "cache_creation_input_tokens",
+            "prompt_tokens_details.cache_write_tokens",
+            "input_tokens_details.cache_write_tokens",
+        ),
+    )
+
+
+#: How long a provider that caches keeps an entry when the request does not ask for more: Anthropic's
+#: default five minutes, and OpenAI's five to ten idle ones, the shortest a supported provider
+#: documents. DeepSeek keeps its cache longer, and a miss there after a pause goes unjudged.
+CACHE_LIFETIME = datetime.timedelta(minutes=5)
+#: What an Anthropic breakpoint that asks for ``ttl: "1h"`` is given.
+CACHE_LIFETIME_HOUR = datetime.timedelta(hours=1)
+
+
+def provider_cache_lifetime(usage: Mapping[str, int] | None) -> datetime.timedelta:
+    """Return how long the prefix one call billed can be trusted to live in its provider's cache.
+
+    The call states it itself: Anthropic breaks the tokens it wrote into the lifetimes they were
+    asked for, so a write at one hour says the endpoint kept the request's word, which a gateway
+    that ignores the field would not. A call that wrote nothing, or states no breakdown, says
+    nothing, and is trusted for the shortest life any provider gives, so that a pause longer than
+    that is never mistaken for a regression.
+    """
+    hour = _first_int(usage, ("cache_creation.ephemeral_1h_input_tokens",)) if usage else None
+    return CACHE_LIFETIME_HOUR if hour else CACHE_LIFETIME
+
+
 def provider_usage_buckets(usage: Mapping[str, Any]) -> dict[str, int]:
     """Map one provider's counters onto the usage buckets an observation exports.
 
@@ -303,6 +346,9 @@ def provider_usage_buckets(usage: Mapping[str, Any]) -> dict[str, int]:
     - ``cache_read_input_tokens`` — the subset of that prompt a provider-managed
       cache served (omitted when the provider reports no caching at all, which is
       a different fact from a reported zero).
+    - ``cache_write_input_tokens`` — the subset of it the call wrote to such a cache,
+      which a provider that caches where the request marks bills at its own rate
+      (omitted likewise when the call wrote none).
     - ``output`` — the completion with its reasoning.
     - ``total`` — the total the provider states or, when it states none, the sum
       of the *top-level* buckets: ``input + output``. A subset must not be added
@@ -320,6 +366,7 @@ def provider_usage_buckets(usage: Mapping[str, Any]) -> dict[str, int]:
     """
     prompt = provider_input_tokens(usage)
     cached = provider_cache_hit_tokens(usage) or 0
+    written = provider_cache_write_tokens(usage) or 0
     output = provider_output_tokens(usage)
 
     buckets: dict[str, int] = {}
@@ -327,6 +374,8 @@ def provider_usage_buckets(usage: Mapping[str, Any]) -> dict[str, int]:
         buckets["input"] = prompt
     if cached:
         buckets["cache_read_input_tokens"] = cached
+    if written:
+        buckets["cache_write_input_tokens"] = written
     if output is not None:
         buckets["output"] = output
     total = provider_total_tokens(usage)
@@ -335,7 +384,7 @@ def provider_usage_buckets(usage: Mapping[str, Any]) -> dict[str, int]:
         # the buckets it knows, and arbitrary keys would silently price nothing.
         logger.debug("No recognized usage keys in provider usage payload")
         return buckets
-    # The cache read is a subset of `input`, so only the top-level buckets sum.
+    # The cache read and write are subsets of `input`, so only the top-level buckets sum.
     top_level = sum(value for bucket, value in buckets.items() if bucket in {"input", "output"})
     buckets["total"] = top_level if total is None else total
     return buckets
@@ -481,6 +530,11 @@ class CompletionProvider(ABC):
     connections.
     """
 
+    #: Whether this wire caches a prompt prefix where the request marks it, so that a tool turn is
+    #: told where the prefix a Run repeats ends (``stable_prefix``). A wire that caches by the bytes
+    #: it is sent leaves this False and its requests carry nothing for the cache.
+    marks_cache_prefix: bool = False
+
     def __init__(
         self,
         *,
@@ -601,6 +655,8 @@ class CompletionProvider(ABC):
 
 
 __all__ = [
+    "CACHE_LIFETIME",
+    "CACHE_LIFETIME_HOUR",
     "CompletionOutput",
     "CompletionProvider",
     "capture_served_model",
@@ -609,6 +665,8 @@ __all__ = [
     "is_provider_context_overflow",
     "is_provider_reasoning_rejection",
     "provider_cache_hit_tokens",
+    "provider_cache_lifetime",
+    "provider_cache_write_tokens",
     "provider_input_tokens",
     "provider_output_tokens",
     "provider_status_code",

@@ -271,7 +271,7 @@ it('lays the frequency as a row of chips, and the controls it needs on a line un
   }
   choose(chips, 'custom');
   await dialog.querySelector('dl-schedule-form')!.updateComplete;
-  expect(dialog.querySelector(`.${dialogStyles.line}`), 'a frequency with no controls leaves no empty line').to.equal(null);
+  expect(dialog.querySelector(`.${dialogStyles.line}`) === null, 'a frequency with no controls leaves no empty line').to.equal(true);
 });
 
 it('fits the inline form on a phone: stays inside the screen, footer pinned within reach, and nothing scrolls sideways', async () => {

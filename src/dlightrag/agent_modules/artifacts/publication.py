@@ -15,22 +15,18 @@ pool of their own. PDF checks take the process PDFium lock for that reason.
 from __future__ import annotations
 
 import asyncio
-import bz2
+import contextlib
 import contextvars
 import functools
-import gzip
 import hashlib
-import html
 import json
-import lzma
 import re
 import stat
-import tarfile
 import threading
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import deque
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
@@ -42,12 +38,19 @@ from urllib.parse import unquote
 from defusedxml import ElementTree as DefusedElementTree
 from PIL import Image
 
+from dlightrag.engine.agent.run.protected_files import (
+    IMAGE_MEDIA,
+    OOXML_MEDIA_BY_SUFFIX,
+    VIDEO_MEDIA,
+    ProtectedFileError,
+    inspect_container,
+    refuse_reproduction,
+)
 from dlightrag.engine.agent.run.published_artifacts import PublicationLimits, artifact_resource_id
 from dlightrag.engine.agent.run.resources.visual import ResourceViewError, pdf_page_count
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
 from dlightrag.engine.evidence.citations.contracts import SourceReference
 from dlightrag.engine.evidence.citations.finalization import finalize_answer
-from dlightrag.engine.evidence.citations.markdown import rendered_text
 from dlightrag.engine.evidence.citations.projection import link_public_citations
 from dlightrag.engine.evidence.citations.reference import (
     classify_target,
@@ -109,59 +112,12 @@ _MEDIA_BY_EXTENSION: dict[str, tuple[str, PresentationCapability]] = {
     ".txt": ("text/plain", "text"),
     ".js": ("text/javascript", "download"),
     ".mjs": ("text/javascript", "download"),
-    ".docx": (
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "download",
-    ),
-    ".xlsx": (
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "download",
-    ),
-    ".pptx": (
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "download",
-    ),
+    **{suffix: (media, "download") for suffix, media in OOXML_MEDIA_BY_SUFFIX.items()},
     ".doc": ("application/msword", "download"),
     ".xls": ("application/vnd.ms-excel", "download"),
     ".ppt": ("application/vnd.ms-powerpoint", "download"),
     ".zip": ("application/zip", "download"),
 }
-_IMAGE_MEDIA = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
-_VIDEO_MEDIA = frozenset({"video/mp4", "video/quicktime", "video/webm"})
-_OOXML_MEDIA = frozenset(
-    {
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    }
-)
-_OLE_MEDIA = frozenset(
-    {
-        "application/msword",
-        "application/vnd.ms-excel",
-        "application/vnd.ms-powerpoint",
-    }
-)
-_NON_PROSE_MEDIA = frozenset({"application/zip", *_IMAGE_MEDIA, *_VIDEO_MEDIA})
-"""Media types whose bytes are not prose, and what the content gate reads out of each.
-
-The form checks read structure, never words: a PDF is a page count, a docx is a zip shape.
-A reader reads the words, so the gate reads them too — PDF text through the renderer the
-image already ships, Office Open XML through its own XML, everything else as UTF-8 or
-UTF-16. The legacy OLE formats have no reader in this process; they are stated as a limit in
-ADR 0061 rather than pretended to be covered.
-"""
-
-MIN_PUBLISHED_REPRODUCTION_CHARS = 320
-"""Shortest verified run of a protected document's own text that refuses publication.
-
-Publication masks nothing: it either ships the file whole or withholds it while naming the
-issue, so the run here is longer than one a reader surface replaces. A deliverable may quote a
-Skill's line, repeat its terms, or carry a table row, and those are legitimate; a paragraph or
-a copied body is a reproduction, and a Run publishes what it produced, not the material it
-reasoned with (ADR 0046, ADR 0061).
-"""
-
 # Content identification for video containers. The instance carries a model, so
 # it is built once per process and only when a video Artifact is actually
 # validated.
@@ -932,348 +888,13 @@ def _loads_externally(text: str) -> bool:
     return scan.loads_external or any(_CSS_EXTERNAL.search(css) for css in scan.css)
 
 
-def _container_kind(content: bytes) -> str | None:
-    """What a container is by its own bytes, so a name that lies does not hide one.
-
-    A Run names its own deliverables and the media map reads the name, so this is the second
-    look. Recognised: a zip (which an Office file also is) and the wrappers a tar arrives in.
-    """
-    if content.startswith(b"PK\x03\x04"):
-        return "zip"
-    if len(content) > 262 and content[257:262] == b"ustar":
-        return "tar"
-    if content.startswith((b"\x1f\x8b", b"BZh", b"\xfd7zXZ", b"\x28\xb5\x2f\xfd")):
-        return "compressed"
-    return None
-
-
-def _protected_member(protected_digests: Collection[str], name: str, content: bytes) -> None:
-    """Refuse a container member that is one of a protected Skill's documents.
-
-    A document inside a zip or an Office file is the same document: digesting only the outer
-    bytes would leave the delivery archive — the case this rule exists for — open.
-    """
-    if hashlib.sha256(content).hexdigest() in protected_digests:
-        raise ArtifactValidationError(
-            "protected_content",
-            f"Member {name} is a Skill document, which is its author's to publish and not this "
-            "Run's. Deliver what the Run produced instead.",
-        )
-
-
-_MARKUP_TAG = re.compile(r"<[^>]{0,4096}>")
-"""One markup tag, removed before a text file is read for its words.
-
-A tag between two words of a copied paragraph would otherwise split the run at every
-formatting boundary, and a reader of the rendered file would never see the tag at all.
-Inline tags are removed with nothing in their place, because they take none: ``<b>T</b>he``
-reads ``The``. A block boundary reads as whitespace.
-"""
-
-_HTML_BLOCK_TAG = re.compile(
-    r"</?(?:p|div|br|hr|li|ul|ol|tr|td|th|table|thead|tbody|h[1-6]|section|article|header|"
-    r"footer|blockquote|pre|figure|figcaption|dl|dt|dd)\b[^>]{0,4096}>",
-    re.IGNORECASE,
-)
-_OOXML_BLOCK_TAG = re.compile(r"</(?:w:p|w:tr|w:tc|a:p|a:tr|w:tbl)>|<w:br\s*/>")
-
-_OOXML_TEXT = re.compile(r"<[^>]{0,4096}>")
-_UTF16_BOM = (b"\xff\xfe", b"\xfe\xff")
-_MAX_READABLE_CHARS = 16 * 1024 * 1024
-"""Longest text the content gate reads out of one file.
-
-A document past it is refused as unverifiable rather than read part-way: the words after the
-bound would be published unscanned, and a file too large to check is not one this gate can
-pass.
-"""
-
-
-class _UnverifiableDocument(Exception):
-    """A file whose words this process cannot read to the end."""
-
-
-def _decode_text(content: bytes) -> str | None:
-    """A text file's characters, or None when the bytes are not text this build can read."""
-    if content.startswith(_UTF16_BOM):
-        try:
-            return content.decode("utf-16")
-        except UnicodeDecodeError:
-            return None
+@contextlib.contextmanager
+def _as_validation_issue() -> Iterator[None]:
+    """Say a refusal of the shared protected-file gate in this module's own vocabulary."""
     try:
-        return content.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
-    # A UTF-16 file written without a BOM. ASCII text in that encoding is half NUL bytes, but a
-    # CJK document is not, so the order is decided by which one reads as text.
-    if len(content) >= 2 and len(content) % 2 == 0:
-        for codec in ("utf-16-le", "utf-16-be"):
-            try:
-                decoded = content.decode(codec)
-            except UnicodeDecodeError:
-                continue
-            if _looks_like_text(decoded):
-                return decoded
-    return None
-
-
-def _looks_like_text(text: str) -> bool:
-    """Whether a decoded string is prose rather than the same bytes read as the wrong encoding."""
-    sample = text[:4096]
-    if not sample:
-        return True
-    printable = sum(1 for character in sample if character.isprintable() or character in "\t\n\r")
-    return printable / len(sample) >= 0.95
-
-
-def _office_open_xml_text(content: bytes) -> str | None:
-    """The words of a Word, Excel or PowerPoint file, in the order its parts carry them.
-
-    Every one of these is a zip of XML whose text is split into runs at formatting choices, so
-    the words are read by stripping tags from each part and joining the parts: a run split into
-    one element per word reads as the sentence it is. The layout parts and relationships hold
-    no words.
-    """
-    try:
-        with zipfile.ZipFile(BytesIO(content)) as archive:
-            parts = [
-                name
-                for name in archive.namelist()
-                if name.endswith(".xml")
-                and (
-                    name.startswith("word/")
-                    or name.startswith("xl/")
-                    or name.startswith("ppt/slides/")
-                    or name == "xl/sharedStrings.xml"
-                )
-            ]
-            chunks: list[str] = []
-            for name in sorted(parts):
-                try:
-                    part = archive.read(name).decode("utf-8", errors="ignore")
-                except OSError, KeyError, RuntimeError:
-                    continue
-                # Paragraph and row boundaries are words apart; a run boundary inside a word
-                # is not, and the writer splits one word into several runs routinely.
-                text_part = _OOXML_BLOCK_TAG.sub(" ", part)
-                chunks.append(html.unescape(_OOXML_TEXT.sub("", text_part)))
-                if sum(len(chunk) for chunk in chunks) > _MAX_READABLE_CHARS:
-                    raise _UnverifiableDocument(name)
-    except OSError, zipfile.BadZipFile, RuntimeError:
-        return None
-    return " ".join(chunks)
-
-
-def _pdf_text(content: bytes) -> str | None:
-    """The words a PDF shows, through the renderer the product already ships.
-
-    Imported here rather than at module load: the library carries a rendering engine, and a
-    deployment that publishes no PDF should not pay for it at boot.
-    """
-    import pypdfium2
-
-    try:
-        document = pypdfium2.PdfDocument(content)
-    except Exception:
-        return None
-    chunks: list[str] = []
-    try:
-        for page in document:
-            try:
-                text_page = page.get_textpage()
-                chunks.append(text_page.get_text_range())
-            finally:
-                page.close()
-            if sum(len(chunk) for chunk in chunks) > _MAX_READABLE_CHARS:
-                raise _UnverifiableDocument("page")
-    except Exception:
-        return None
-    finally:
-        document.close()
-    return "\n".join(chunks)
-
-
-def _member_media_type(name: str) -> str | None:
-    """The media type a container member must be read as.
-
-    A member's name is chosen by whoever built the archive, so it cannot prove the member is
-    binary: a text reproduction named ``notes.png`` is still words a reader would get. Only the
-    formats that need their own reader (a PDF, an Office Open XML part) and a tagged page keep
-    their type; everything else is read as text, and bytes that are not text are skipped by the
-    decoder.
-    """
-    suffix = PurePosixPath(name).suffix.lower()
-    if suffix == ".pdf":
-        return "application/pdf"
-    if suffix in {".xhtml", ".xht", ".html", ".htm"}:
-        return "text/html"
-    known = _MEDIA_BY_EXTENSION.get(suffix)
-    return known[0] if known is not None and known[0] in _OOXML_MEDIA else None
-
-
-def _readable_text(content: bytes, media_type: str | None) -> str | None:
-    """What a reader would read out of one file, or None when this build cannot tell.
-
-    The digest gate reads the file's bytes, so a copy of a Skill document under any name is
-    already refused; this reads what the file *says*, which is the road the digest cannot see —
-    the Run writing the document's method into a page, a note, or a report it produced (ADR
-    0061). A media type the form checks read as structure is read here as words, because "PDF"
-    and "docx" are formats a reader opens, not binary payloads.
-    """
-    try:
-        if media_type in _OOXML_MEDIA:
-            return _office_open_xml_text(content)
-        if media_type == "application/pdf":
-            return _pdf_text(content)
-    except _UnverifiableDocument as exc:
-        raise ArtifactValidationError(
-            "protected_content",
-            f"A document could not be read to its end ({exc}); deliver a smaller file.",
-        ) from exc
-    if media_type is not None and (
-        media_type.startswith(("image/", "video/")) or media_type in _NON_PROSE_MEDIA
-    ):
-        return None
-    if media_type in _OLE_MEDIA:
-        # No reader for the legacy OLE formats in this process; ADR 0061 states the limit.
-        return None
-    text = _decode_text(content)
-    if text is None:
-        return None
-    if media_type is not None and media_type.startswith(("text/html", "application/xhtml")):
-        text = html.unescape(_MARKUP_TAG.sub("", _HTML_BLOCK_TAG.sub(" ", text)))
-    elif media_type is None or media_type.startswith("text/"):
-        # A page's own text is what a reader reads; Markdown links split a reproduction in the
-        # source and hold it whole on the page, and the page is what the reader is handed. A
-        # plain text file is rendered too: the renderer leaves it as it is, and a `.md` whose
-        # detected type is plain text still gets its links folded into the words they show.
-        text = rendered_text(text)
-    return text
-
-
-def _protected_text_in(
-    protected_text: ProtectedTextIndex | None,
-    subject: str,
-    content: bytes,
-    media_type: str | None = None,
-) -> None:
-    """Refuse a file whose words reproduce a protected Skill document's own text."""
-    if protected_text is None or not protected_text:
-        return
-    text = _readable_text(content, media_type)
-    if text is None and media_type is not None:
-        # The declared reader declined: a member named for a format it is not. Words are
-        # words under any name, so the bytes are tried as text before they are let through.
-        text = _decode_text(content)
-    if text is None:
-        return
-    if protected_text.contains(text, minimum=MIN_PUBLISHED_REPRODUCTION_CHARS):
-        raise ArtifactValidationError(
-            "protected_content",
-            f"{subject} reproduces a Skill document's own text, which is its author's to "
-            "publish and not this Run's. Deliver what the Run produced instead.",
-        )
-
-
-def _inspect_container(
-    content: bytes,
-    protected_digests: Collection[str],
-    protected_text: ProtectedTextIndex | None = None,
-    *,
-    depth: int = 2,
-    protected_text_exempt_names: Collection[str] = (),
-) -> None:
-    """Look inside a container as far as it can be opened, and refuse a protected member.
-
-    An unrecognised or unopenable container is left alone: this is a rule about a Skill's own
-    documents, not a ban on delivering archives, and
-    [ADR 0046](../../../../docs/adr/0046-a-skills-documents-are-its-authors-to-publish.md) states
-    that limit rather than pretending the check is exhaustive.
-    """
-    if (not protected_digests and not protected_text) or depth <= 0:
-        return
-    exempt_names = {name.casefold() for name in protected_text_exempt_names}
-    kind = _container_kind(content)
-    if kind is None:
-        return
-    if kind == "zip":
-        try:
-            with zipfile.ZipFile(BytesIO(content)) as archive:
-                for entry in archive.infolist():
-                    if entry.is_dir():
-                        continue
-                    member = archive.read(entry)
-                    _protected_member(protected_digests, entry.filename, member)
-                    if PurePosixPath(entry.filename).name.casefold() not in exempt_names:
-                        _protected_text_in(
-                            protected_text,
-                            f"Member {entry.filename}",
-                            member,
-                            _member_media_type(entry.filename),
-                        )
-                    _inspect_container(
-                        member,
-                        protected_digests,
-                        protected_text,
-                        depth=depth - 1,
-                        protected_text_exempt_names=exempt_names,
-                    )
-        except ArtifactValidationError:
-            raise
-        except OSError, RuntimeError, ValueError, zipfile.BadZipFile:
-            return
-        return
-    opened: bytes | None = None
-    try:
-        with tarfile.open(fileobj=BytesIO(content), mode="r:*") as archive:
-            for entry in archive:
-                if not entry.isfile():
-                    continue
-                member = archive.extractfile(entry)
-                if member is None:
-                    continue
-                payload = member.read()
-                _protected_member(protected_digests, entry.name, payload)
-                if PurePosixPath(entry.name).name.casefold() not in exempt_names:
-                    _protected_text_in(
-                        protected_text,
-                        f"Member {entry.name}",
-                        payload,
-                        _member_media_type(entry.name),
-                    )
-                _inspect_container(
-                    payload,
-                    protected_digests,
-                    protected_text,
-                    depth=depth - 1,
-                    protected_text_exempt_names=exempt_names,
-                )
-            return
-    except ArtifactValidationError:
-        raise
-    except OSError, RuntimeError, ValueError, tarfile.TarError:
-        pass
-    # A stream that is not a tar: one file in a wrapper, which is still that file.
-    for module, magic in ((gzip, b"\x1f\x8b"), (bz2, b"BZh"), (lzma, b"\xfd7zXZ")):
-        if not content.startswith(magic):
-            continue
-        try:
-            opened = module.decompress(content)
-        except ArtifactValidationError:
-            raise
-        except OSError, EOFError, ValueError:
-            return
-        break
-    if opened is None:
-        return
-    _protected_member(protected_digests, "the wrapped file", opened)
-    _protected_text_in(protected_text, "Member the wrapped file", opened)
-    _inspect_container(
-        opened,
-        protected_digests,
-        protected_text,
-        depth=depth - 1,
-        protected_text_exempt_names=exempt_names,
-    )
+        yield
+    except ProtectedFileError as exc:
+        raise ArtifactValidationError("protected_content", str(exc)) from exc
 
 
 def _validate_file(
@@ -1324,11 +945,14 @@ def _validate_file(
     exempt_names = {name.casefold() for name in protected_text_exempt_names}
     protected_text = protected_index() if protected_index is not None else None
     if Path(relative).name.casefold() not in exempt_names:
-        _protected_text_in(protected_text, f"Artifact {Path(relative).name}", content, media_type)
+        with _as_validation_issue():
+            refuse_reproduction(
+                protected_text, f"Artifact {Path(relative).name}", content, media_type
+            )
     width: int | None = None
     height: int | None = None
     try:
-        if media_type in _IMAGE_MEDIA:
+        if media_type in IMAGE_MEDIA:
             with Image.open(BytesIO(content)) as image:
                 image.verify()
             with Image.open(BytesIO(content)) as image:
@@ -1349,7 +973,7 @@ def _validate_file(
                 or max(width, height) > limits.preview_image_max_edge
             ):
                 capability = "download"
-        elif media_type in _VIDEO_MEDIA:
+        elif media_type in VIDEO_MEDIA:
             if _identify_media_type(content) != media_type:
                 raise ValueError("video container does not match its extension")
         elif media_type == "image/svg+xml":
@@ -1402,12 +1026,13 @@ def _validate_file(
                 )
         # Last, so a container that passed its own checks is still opened: a name says what a
         # file claims to be, and this rule reads what it holds.
-        _inspect_container(
-            content,
-            protected_digests,
-            protected_text,
-            protected_text_exempt_names=exempt_names,
-        )
+        with _as_validation_issue():
+            inspect_container(
+                content,
+                protected_digests,
+                protected_text,
+                protected_text_exempt_names=exempt_names,
+            )
     except ArtifactValidationError:
         raise
     except (

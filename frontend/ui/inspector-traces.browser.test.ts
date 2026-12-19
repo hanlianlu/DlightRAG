@@ -45,7 +45,7 @@ it('lists each child with its state, how long it ran, and a settled child\'s sum
     'objective e Cancelled by the agent',
     'objective f Stopped with the run',
   ]);
-  expect(dock.querySelector('[data-load-older="children"]')).to.equal(null);
+  expect(dock.querySelector('[data-load-older="children"]') === null).to.equal(true);
   expect(dock.textContent).to.contain('6 children');
   expect(dock.textContent).to.contain('1 running');
 });
@@ -73,7 +73,7 @@ it('appends older pages without repeating a child, one request at a time', async
   await waitFor(() => rows(dock).length === 2);
 
   expect(rows(dock).map((child) => child.id)).to.deep.equal(['newest', 'older']);
-  expect(dock.querySelector('[data-load-older="children"]')).to.equal(null);
+  expect(dock.querySelector('[data-load-older="children"]') === null).to.equal(true);
 });
 
 it('keeps the loaded children when an older page fails, and offers it again', async () => {
@@ -92,7 +92,7 @@ it('keeps the loaded children when an older page fails, and offers it again', as
 
   dock.querySelector<HTMLButtonElement>('[data-load-older="children"]')!.click();
   await waitFor(() => rows(dock).length === 2);
-  expect(dock.querySelector('[data-load-older="children"]')).to.equal(null);
+  expect(dock.querySelector('[data-load-older="children"]') === null).to.equal(true);
 });
 
 it('starts its traversal over on a refresh and drops an older page that arrives late', async () => {
@@ -148,7 +148,7 @@ it('says so when the first page cannot be loaded, and loads again on Retry', asy
 
   button(dock, 'Retry')!.click();
   await waitFor(() => rows(dock).length === 1);
-  expect(dock.querySelector('[role="alert"]')).to.equal(null);
+  expect(dock.querySelector('[role="alert"]') === null).to.equal(true);
 });
 
 it('shows only the main agent for a Run that started no child, with no children to choose between', async () => {
@@ -157,14 +157,14 @@ it('shows only the main agent for a Run that started no child, with no children 
   await waitFor(() => shown(dock).includes('No activity yet.'));
   const empty = [...dock.querySelectorAll<HTMLElement>('.dl-note')]
     .find((line) => line.textContent?.includes('No activity yet.'));
-  expect(empty, 'the empty activity line is the design system\'s quiet line').to.not.equal(undefined);
+  expect(empty !== undefined, 'the empty activity line is the design system\'s quiet line').to.equal(true);
 
   expect(title(dock)).to.equal('What changed?');
   expect(shown(dock)).to.contain('Main agent');
   expect(shown(dock)).to.contain('Done');
   expect(rows(dock), 'nothing to choose between').to.deep.equal([]);
   expect(dock.querySelector('[data-switcher-current]')!.textContent).to.contain('Main agent');
-  expect(dock.querySelector('textarea, form, [data-draft]'), 'and nothing to steer here').to.equal(null);
+  expect(dock.querySelector('textarea, form, [data-draft]') === null, 'and nothing to steer here').to.equal(true);
 });
 
 it('mounts the agent page before the roster answers, so its transcript reads in parallel', async () => {
@@ -176,8 +176,8 @@ it('mounts the agent page before the roster answers, so its transcript reads in 
   const dock = await mount(sourceFor().source, 800);
 
   // The roster is still on the wire: the page is up anyway and the status near the switcher says so.
-  expect(dock.querySelector('dl-agent-session'), 'the page does not wait for the roster').to.not.equal(null);
-  expect(dock.querySelector('[data-roster-loading]')).to.not.equal(null);
+  expect(dock.querySelector('dl-agent-session') !== null, 'the page does not wait for the roster').to.equal(true);
+  expect(dock.querySelector('[data-roster-loading]') !== null).to.equal(true);
   expect(rows(dock)).to.have.length(0);
   // Its transcript is read while the roster is still loading, not after it.
   await waitFor(() => served.some((request) => request.path.endsWith('/transcript')));
@@ -185,7 +185,7 @@ it('mounts the agent page before the roster answers, so its transcript reads in 
 
   pending.resolve(roster([row('a')]));
   await waitFor(() => rows(dock).length === 1);
-  expect(dock.querySelector('[data-roster-loading]'), 'the loading line goes with the roster').to.equal(null);
+  expect(dock.querySelector('[data-roster-loading]') === null, 'the loading line goes with the roster').to.equal(true);
 });
 
 // ── Following the Run ──
@@ -362,7 +362,7 @@ it('re-reads the pane on show when the Run moves again', async () => {
 
   const shown = session(dock);
   const pane = shown.querySelector('dl-activity')!;
-  expect(pane, 'the pane on show is the transcript').to.not.equal(null);
+  expect(pane !== null, 'the pane on show is the transcript').to.equal(true);
   expect(pane.loaded, 'the pane holds its first page').to.equal(true);
   const openedPages = pages();
 
@@ -479,7 +479,7 @@ it('folds the Run overview into one summary line above the page in a narrow dock
   fold.dispatchEvent(new Event('toggle'));
   await dock.updateComplete;
   await waitFor(() => dock.querySelector('dl-run-overview [data-run-overview]') !== null);
-  expect(dock.querySelector('dl-run-overview [data-ledger]')).to.not.equal(null);
+  expect(dock.querySelector('dl-run-overview [data-ledger]') !== null).to.equal(true);
   expect(title(dock)).to.equal('objective b');
 });
 
@@ -498,12 +498,12 @@ it('opens a wide dock as the Run overview column beside the switcher and the age
   expect(dock.querySelector('[data-overview-title]')!.textContent).to.contain('Run overview');
   expect(dock.querySelector('[data-overview-summary]')!.textContent).to.contain('6 steps');
   const dossier = dock.querySelector('dl-run-overview')!;
-  expect(dossier.querySelector('[data-delivery]'), 'what the Run delivered').to.not.equal(null);
-  expect(dossier.querySelector('[data-attention]'), 'what needs attention').to.not.equal(null);
-  expect(dossier.querySelector('[data-agent-row][data-agent="main"]')).to.not.equal(null);
+  expect(dossier.querySelector('[data-delivery]') !== null, 'what the Run delivered').to.equal(true);
+  expect(dossier.querySelector('[data-attention]') !== null, 'what needs attention').to.equal(true);
+  expect(dossier.querySelector('[data-agent-row][data-agent="main"]') !== null).to.equal(true);
   expect(dock.querySelector('[data-switcher-current]')!.textContent).to.contain('Main agent');
   const writing = [...dock.querySelectorAll('textarea, form, [data-draft], [data-cancel]')];
-  expect(writing, 'the Inspector only reads').to.deep.equal([]);
+  expect(writing.map((control) => control.tagName), 'the Inspector only reads').to.deep.equal([]);
 
   rowFor(dock, 'b').click();
   await waitFor(() => title(dock) === 'objective b');

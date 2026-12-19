@@ -23,6 +23,7 @@ from docx import Document
 from dlightrag.adapters.postgres.core._version import ensure_postgres_major
 from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore
 from dlightrag.application.answer.capabilities import RequestModelContext
+from dlightrag.application.answer.context import ContextAssembler
 from dlightrag.application.answer.execution.contracts import AnswerExecutorSettings
 from dlightrag.application.answer.execution.executor import AnswerExecutor
 from dlightrag.application.answer.execution.input import (
@@ -31,21 +32,19 @@ from dlightrag.application.answer.execution.input import (
     model_reasoning_settings,
     new_resource_identity,
 )
-from dlightrag.application.answer.fast.composer import FastComposer
 from dlightrag.application.answer.highlights import SemanticHighlightSettings
 from dlightrag.application.answer.model_runtime import (
     AnswerModelRuntime,
     AnswerModelRuntimeSettings,
 )
 from dlightrag.application.answer.records.routing import RoutingAcceptance
-from dlightrag.application.answer.research.context import ContextAssembler
 from dlightrag.application.answer.resources.resolver import (
     AnswerResourceResolver,
     AnswerResourceSettings,
 )
 from dlightrag.engine.agent.environment.layers import DeclaredLayers
 from dlightrag.engine.agent.run.attachment_replay import admit_durable_attachments
-from dlightrag.engine.agent.run.children.persistence import ResearchRunStore
+from dlightrag.engine.agent.run.children.persistence import AgentRunStore
 from dlightrag.engine.agent.run.children.runner import (
     bound_child_dispatch_preparer,
     bound_child_runner,
@@ -71,7 +70,7 @@ from dlightrag.engine.agent.run.resources.registry import (
     HostedExtract,
     ResourceRegistry,
 )
-from dlightrag.engine.agent.session.fold import PriorTurns, project_session_messages
+from dlightrag.engine.agent.session.fold import project_session_messages
 from dlightrag.engine.agent.session.ids import LaneId
 from dlightrag.engine.agent.tool_content import tool_content_attachments
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION
@@ -81,7 +80,7 @@ from dlightrag.engine.ai.providers import get_provider as real_get_provider
 from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS, ModelSettings
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
-from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION, Admission
+from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION
 from dlightrag.engine.rag.retrieval.results import (
     RetrievalResult,
 )
@@ -101,8 +100,8 @@ from tests.integration.test_attachment_replay_pg import (  # noqa: F401
 from tests.support.agent_browser import RecordingRenderer, inert_browsing
 from tests.support.dns import public_dns
 from tests.support.model_connections import StaticBindings, StaticBindingsSource
-from tests.support.modules import PORTLESS_MODULES, RESEARCH_ACCEPTED, corpus_hosts
-from tests.support.plans import fast_run_plan
+from tests.support.modules import ACCEPTED, PORTLESS_MODULES, corpus_hosts
+from tests.support.plans import agent_run_plan
 from tests.support.resources import pdf_bytes
 from tests.support.resources import png as png_bytes
 from tests.unit.conftest import answer_image_policy, answer_model_profile
@@ -168,7 +167,7 @@ async def test_url_terminal_source_and_conversion_settle_together(
     buffer = FetchedResourceBuffer()
 
     async def sink(fetched, owner):
-        buffer.append(fetched, owner)
+        await buffer.persist(fetched, owner)
 
     async with ResourceRegistry(
         resource_secret=b"url-refusal", fetched_bytes_sink=sink
@@ -252,7 +251,7 @@ async def test_a_web_pdf_viewed_and_read_in_one_group_resumes_as_it_was_read(pg,
     buffer = FetchedResourceBuffer()
 
     async def sink(fetched, owner):
-        buffer.append(fetched, owner)
+        await buffer.persist(fetched, owner)
 
     seen: list[Any] = []
     async with ResourceRegistry(
@@ -350,7 +349,7 @@ async def test_a_rendered_read_settles_and_a_resumed_run_reads_it_without_a_brow
     buffer = FetchedResourceBuffer()
 
     async def sink(fetched, owner):
-        buffer.append(fetched, owner)
+        await buffer.persist(fetched, owner)
 
     seen: list[Any] = []
     async with ResourceRegistry(
@@ -431,7 +430,7 @@ async def test_a_shell_read_through_the_chain_settles_its_bytes_and_rendering_to
     buffer = FetchedResourceBuffer()
 
     async def sink(fetched, owner):
-        buffer.append(fetched, owner)
+        await buffer.persist(fetched, owner)
 
     seen: list[Any] = []
     async with ResourceRegistry(
@@ -497,7 +496,7 @@ async def test_same_host_async_spawn_dispatch_retry_and_continuation_budget(
     pg, max_images, child_views, child_context
 ):
     session, session_id = await new_run(pg[0])
-    store: ResearchRunStore = pg[0]
+    store: AgentRunStore = pg[0]
     child_seen = []
     async with ResourceRegistry() as registry:
         resource = registry.register(ResourceInput(filename="generated.png", content=png_bytes()))
@@ -651,7 +650,7 @@ async def test_same_host_async_spawn_dispatch_retry_and_continuation_budget(
     "own_images,max_images,vision",
     [(0, 2, True), (0, 1, True), (1, 3, True), (1, 2, True), (0, 3, False)],
 )
-async def test_research_view_to_fast_uses_one_consuming_budget(
+async def test_a_continuation_admits_the_earlier_pixels_to_the_one_consuming_budget(
     pg, kind, own_images, max_images, vision
 ):
     _, session_id, snapshot, _, _, _ = await origin(pg)
@@ -661,7 +660,6 @@ async def test_research_view_to_fast_uses_one_consuming_budget(
         session_id=session_id,
         lane=lane.value,
         source_lane="main" if kind == "fork" else None,
-        mode="fast",
     )
     await ensure_session_lane(
         repository=current.execution.session_repository,
@@ -705,7 +703,6 @@ async def test_research_view_to_fast_uses_one_consuming_budget(
         bindings=StaticBindings(),
         models=models,
         confirm_image_context=confirm,
-        holds_tools=False,
     )
     assert resolved.image_budget is not None
 
@@ -714,7 +711,7 @@ async def test_research_view_to_fast_uses_one_consuming_budget(
 
     host = RunOrchestrator(
         modules=PORTLESS_MODULES,
-        accepted=RESEARCH_ACCEPTED,
+        accepted=ACCEPTED,
         hosts=corpus_hosts(retrieve),
         context_factory=ContextAssembler,
         model_profile=profile,
@@ -727,28 +724,6 @@ async def test_research_view_to_fast_uses_one_consuming_budget(
                 admit_durable_attachments(messages, snapshots, host._image_budget)
             return
         admit_durable_attachments(messages, snapshots, host._image_budget)
-        assert resolved.image_budget.count == own_images + 2
-        sent = (
-            FastComposer(image_policy=policy, model_profile=profile)
-            .compose(
-                "Follow up",
-                Admission(),
-                conversation_history=PriorTurns(messages),
-                current_images=resolved.query_images,
-                image_budget=resolved.image_budget,
-            )
-            .messages
-        )
-        assert sum(len(m.get("attachments", [])) for m in sent) == 2
-        assert (
-            sum(
-                1
-                for m in sent
-                for b in (m["content"] if isinstance(m.get("content"), list) else ())
-                if b.get("type") == "image_url"
-            )
-            == own_images
-        )
         assert resolved.image_budget.count == own_images + 2
     finally:
         if resolved.registry:
@@ -785,8 +760,8 @@ class _RecordingImagePolicy(RunImagePolicy):
         return budget
 
 
-class _FastProjectionProvider:
-    """HTTP recorder for Fast follow-up/fork through AnswerModelRuntime."""
+class _ProjectionProvider:
+    """HTTP recorder for a follow-up/fork Run's model calls through AnswerModelRuntime."""
 
     def __init__(self, *, block: bool = False) -> None:
         self.block = block
@@ -812,7 +787,7 @@ class _FastProjectionProvider:
 
 
 @contextmanager
-def _http_bound_providers(recorder: _FastProjectionProvider):
+def _http_bound_providers(recorder: _ProjectionProvider):
     def factory(name: str, **kwargs: Any):
         provider = real_get_provider(name, **kwargs)
         bind_mock_http(provider, recorder.handler)
@@ -822,7 +797,7 @@ def _http_bound_providers(recorder: _FastProjectionProvider):
         yield
 
 
-def _fast_role_bindings() -> StaticBindings:
+def _role_bindings() -> StaticBindings:
     def one(role: str) -> ModelSettings:
         return ModelSettings(
             provider="openai",
@@ -840,13 +815,12 @@ def _fast_role_bindings() -> StaticBindings:
     )
 
 
-def _fast_executor(pg, provider: _FastProjectionProvider, profile):
+def _agent_executor(pg, provider: _ProjectionProvider, profile):
     policy = _RecordingImagePolicy(provider.budgets, **asdict(answer_image_policy(max_images=4)))
     runtime = AnswerModelRuntime(
         settings=AnswerModelRuntimeSettings(query_image_limit=4),
         scheduler=ModelScheduler(max_concurrency=1),
         telemetry=NOOP_TELEMETRY,
-        answer_image_policy=lambda _profile: policy,
         vlm_image_policy=lambda _profile: policy,
         vlm_profile=lambda _bindings: profile,
     )
@@ -872,27 +846,12 @@ def _fast_executor(pg, provider: _FastProjectionProvider, profile):
     async def retrieve(*args, **kwargs):
         return RetrievalResult()
 
-    class Planning:
-        """A planner whose request is one token whatever history it is handed."""
-
-        @staticmethod
-        def planner_for(_bindings, _profile=None):
-            def measure(messages: list[dict[str, Any]], projected_summary: str = "") -> int:
-                return 1
-
-            return SimpleNamespace(history_input_measure=lambda *_args, **_kwargs: measure)
-
-        @staticmethod
-        async def schema_for(_workspaces):
-            return {}
-
     return AnswerExecutor(
         modules=(),
         store=pg[0],
         blob_store=PGRunBlobStore(pool=pg[1]),
         warm=lambda _workspaces: None,
         retrieve=retrieve,
-        planning=cast(Any, Planning()),
         models=cast(Any, models),
         capabilities=cast(Any, capabilities),
         resources=AnswerResourceResolver(
@@ -919,14 +878,14 @@ def _fast_executor(pg, provider: _FastProjectionProvider, profile):
             ),
         ),
         telemetry=NOOP_TELEMETRY,
-        bindings=StaticBindingsSource(_fast_role_bindings()),
+        bindings=StaticBindingsSource(_role_bindings()),
         execution_environment="disabled",
         agent_layers=DeclaredLayers(),
         sandbox=None,
     )
 
 
-async def _create_fast_continuation(pg, *, old_run_id, session_id, kind, profile):
+async def _create_continuation(pg, *, old_run_id, session_id, kind, profile):
     lane = LaneId.main() if kind == "follow_up" else LaneId.new()
     settings = {role: ModelSettings(model=f"projection-{role}") for role in CHAT_MODEL_SELECTORS}
     prepared = AnswerRunInput(
@@ -944,30 +903,24 @@ async def _create_fast_continuation(pg, *, old_run_id, session_id, kind, profile
             for role in CHAT_MODEL_SELECTORS
         ),
         context_policy_revision=CONTEXT_POLICY_REVISION,
+        model_bindings_revision="sha256:test",
         evidence_schema_revision=EVIDENCE_SCHEMA_REVISION,
-        idempotency_fingerprint=f"fast-projection-{uuid.uuid7()}",
+        idempotency_fingerprint=f"projection-{uuid.uuid7()}",
         resource_identity=new_resource_identity(),
         agent_session_id=session_id.value,
         agent_lane_id=lane.value,
         source_lane_id="main" if kind == "fork" else None,
-        fast_run_plan=fast_run_plan(),
+        agent_run_plan=agent_run_plan(),
         parent_run_id=old_run_id,
         continuation_kind=kind,
     )
     run_id = str(uuid.uuid7())
     envelope = replace(
-        run_envelope("answer", key=run_id, owner=OWNER, mode="fast"),
+        run_envelope("answer", key=run_id, owner=OWNER),
         payload=prepared.as_request(),
-        accepted_input={
-            "query": prepared.query,
-            "workspaces": list(prepared.workspaces),
-            "mode": "fast",
-        },
+        accepted_input={"query": prepared.query, "workspaces": list(prepared.workspaces)},
     )
     routing = RoutingAcceptance(
-        requested_mode="fast",
-        valid_modes=("fast",),
-        resolved_mode="fast",
         context_policy_revision=CONTEXT_POLICY_REVISION,
         model_fingerprints={},
         agent_session_id=session_id.value,
@@ -978,7 +931,7 @@ async def _create_fast_continuation(pg, *, old_run_id, session_id, kind, profile
     return run_id
 
 
-def _assert_fast_provider_pixels(provider, expected):
+def _assert_provider_pixels(provider, expected):
     assert len(provider.wire_requests) == 1
     wire = provider.wire_requests[0]["messages"]
     for message in wire:
@@ -1000,7 +953,7 @@ def _assert_fast_provider_pixels(provider, expected):
     assert len(wire_images) == 2
     assert all(base64.b64decode(item.partition(",")[2]) == expected for item in wire_images)
     # Both occurrences are reserved exactly once; re-hydration after projection
-    # must not charge the Fast run budget a second time.
+    # must not charge the Run's budget a second time.
     charged = [budget for budget in provider.budgets if budget.count == 2]
     assert len(charged) == 1
     assert charged[0].used_bytes == 2 * len(expected)
@@ -1008,14 +961,14 @@ def _assert_fast_provider_pixels(provider, expected):
 
 
 @pytest.mark.parametrize("kind", ["follow_up", "fork"])
-async def test_fast_executor_rehydrates_historical_pixels_after_projection_and_restart(pg, kind):
+async def test_a_continuation_rehydrates_historical_pixels_after_projection_and_restart(pg, kind):
     old, session_id, _snapshot, selection, _, _ = await origin(pg)
     digest = selection.occurrences[0].attachment.content_digest
     expected = b"".join(
         [part async for part in PGRunBlobStore(pool=pg[1]).stream(owner_id=OWNER, digest=digest)]
     )
     profile = replace(answer_model_profile(supports_images=True), context_window_tokens=1_000_000)
-    run_id = await _create_fast_continuation(
+    run_id = await _create_continuation(
         pg,
         old_run_id=old.run_id,
         session_id=session_id,
@@ -1023,9 +976,9 @@ async def test_fast_executor_rehydrates_historical_pixels_after_projection_and_r
         profile=profile,
     )
 
-    first = _FastProjectionProvider(block=True)
+    first = _ProjectionProvider(block=True)
     with _http_bound_providers(first):
-        observed = _ObservedExecutor(_fast_executor(pg, first, profile))
+        observed = _ObservedExecutor(_agent_executor(pg, first, profile))
         coordinator = RunCoordinator(
             store=pg[0],
             executors={"answer": observed},
@@ -1043,18 +996,18 @@ async def test_fast_executor_rehydrates_historical_pixels_after_projection_and_r
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            assert done, "Fast continuation neither called its provider nor reported failure"
+            assert done, "the continuation neither called its provider nor reported failure"
             if observed.error is not None:
                 raise observed.error
         finally:
             await coordinator.aclose()
-    _assert_fast_provider_pixels(first, expected)
+    _assert_provider_pixels(first, expected)
 
     queued = await pg[0].get_run(owner_id=OWNER, run_id=run_id)
     assert queued is not None and queued.status == "queued"
-    resumed = _FastProjectionProvider()
+    resumed = _ProjectionProvider()
     with _http_bound_providers(resumed):
-        resumed_observed = _ObservedExecutor(_fast_executor(pg, resumed, profile))
+        resumed_observed = _ObservedExecutor(_agent_executor(pg, resumed, profile))
         coordinator = RunCoordinator(
             store=pg[0],
             executors={"answer": resumed_observed},
@@ -1072,14 +1025,14 @@ async def test_fast_executor_rehydrates_historical_pixels_after_projection_and_r
                     raise resumed_observed.error
                 await asyncio.sleep(0.02)
             else:
-                raise AssertionError("resumed Fast continuation did not settle")
+                raise AssertionError("the resumed continuation did not settle")
         finally:
             await coordinator.aclose()
-    _assert_fast_provider_pixels(resumed, expected)
+    _assert_provider_pixels(resumed, expected)
 
 
 async def test_cancelled_child_url_terminal_settles_source_for_parent_and_recovery(pg, monkeypatch):
-    child_store: ResearchRunStore = pg[0]
+    child_store: AgentRunStore = pg[0]
     data_stream = io.BytesIO()
     document = Document()
     document.add_paragraph("Native cancellation fixture")
@@ -1113,7 +1066,7 @@ async def test_cancelled_child_url_terminal_settles_source_for_parent_and_recove
 
     async def sink(fetched, owner):
         sink_owners.append((fetched.resource_id, owner))
-        buffer.append(fetched, owner)
+        await buffer.persist(fetched, owner)
 
     async with ResourceRegistry(
         resource_secret=b"cancelled-url", fetched_bytes_sink=sink

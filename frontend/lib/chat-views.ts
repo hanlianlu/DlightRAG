@@ -8,6 +8,7 @@ import type {
   AnswerPresentation,
   ConversationAttachmentReference,
   ConversationCommand,
+  ConversationMessage,
 } from '../api/conversations.ts';
 import type {AnswerJudgement} from '../api/feedback.ts';
 import {commandResultText, type CommandResultText} from './web-commands.ts';
@@ -71,6 +72,11 @@ export interface ChatTurnView {
   answerSequence: number | null;
   /** The reader's judgement of that message, null when they have given none. */
   feedback: AnswerJudgement | null;
+  /** A turn a Schedule's Fire started that told its owner nothing: the list folds it into a quiet line,
+   *  and a run of them into one. Absent for a turn the page made itself. */
+  quiet?: boolean;
+  /** When the server accepted the turn, for the line a folded turn leaves. */
+  createdAt?: string;
 }
 
 /** One command the server executed and kept for this conversation, as a node of its own beside the
@@ -101,6 +107,39 @@ export function chatCommandView(command: ConversationCommand): ChatCommandView {
     input: command.input,
     result: commandResultText(command),
     tone: command.tone,
+  };
+}
+
+/** One message between two conversations of the same owner, as a node of its own beside the turns.
+ *  It is another conversation's Agent's words: it has no Run behind it in this conversation, and it
+ *  is never drawn as the reader's message or as an answer. */
+export interface ChatMessageView {
+  readonly kind: 'message';
+  readonly id: string;
+  /** Where the message sits in the conversation's one ordering space, as a turn's `sequence` does. */
+  readonly sequence: number;
+  /** `received` came to this conversation, `sent` was written by it. */
+  readonly direction: 'received' | 'sent';
+  /** The conversation at the other end, with the title it had when the message was sent. */
+  readonly otherTitle: string | null;
+  readonly text: string;
+  /** The message asked for a turn to be started where it was sent. */
+  readonly wake: boolean;
+  /** When it was sent, for the line that names it. */
+  readonly createdAt: string;
+}
+
+/** The message as the chat draws it. */
+export function chatMessageView(message: ConversationMessage): ChatMessageView {
+  return {
+    kind: 'message',
+    id: message.messageId,
+    sequence: message.sequence,
+    direction: message.direction,
+    otherTitle: message.otherTitle,
+    text: message.text,
+    wake: message.wake,
+    createdAt: message.createdAt,
   };
 }
 

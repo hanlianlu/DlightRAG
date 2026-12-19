@@ -1,29 +1,27 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Transport-neutral projections of Memory application results."""
 
-from collections.abc import Callable
 from typing import Any
 
 from dlightrag_memory import MemoryOperationReceipt, MemoryRunChange
+
+from dlightrag.engine.agent.skill_protection import ReaderView
 
 
 def memory_receipt_payload(
     receipt: MemoryOperationReceipt,
     *,
-    mask_reader_text: Callable[[str], str] | None = None,
+    reader: ReaderView,
 ) -> dict[str, Any]:
     """Project one operation receipt without leaking package internals.
 
     ``body`` is the memory's own text. A writer may have stored a passage it read — a
     protected Skill document's words reach Memory the same way they reach any other carrier —
-    so the projection a reader receives passes it through the reader's content gate.
+    so the projection a reader receives passes it through the reader's view.
     """
-    body = receipt.body
-    if mask_reader_text is not None:
-        body = mask_reader_text(body)
     return {
         "action": receipt.action,
-        "body": body,
+        "body": reader(receipt.body),
         "change_id": receipt.change_id,
         "kind": receipt.kind,
         "memory_ids": list(receipt.memory_ids),
@@ -36,7 +34,7 @@ def memory_receipt_payload(
 def memory_run_changes_payload(
     changes: tuple[MemoryRunChange, ...],
     *,
-    mask_reader_text: Callable[[str], str] | None = None,
+    reader: ReaderView,
 ) -> dict[str, Any]:
     """Project what one Run's writers left: each record, its change, and who wrote it.
 
@@ -49,11 +47,8 @@ def memory_run_changes_payload(
             {
                 "memory_id": change.record.memory_id,
                 "kind": change.record.kind,
-                "body": (
-                    change.record.body
-                    if mask_reader_text is None
-                    else mask_reader_text(change.record.body)
-                ),
+                "body": reader(change.record.body),
+                "scope": change.record.scope,
                 "action": change.action,
                 "change_id": change.change_id,
                 "writer": (

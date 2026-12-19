@@ -11,8 +11,8 @@ transport, closes the DNS rebinding/TOCTOU gap.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -67,6 +67,26 @@ class PublicHttpPresentation:
 
 
 @dataclass(frozen=True, slots=True)
+class PublicHttpDefaults:
+    """Headers a read carries unless its caller's own presentation names them.
+
+    ``base`` goes to every hop. ``by_domain`` goes only to a hop whose host is that domain or one
+    of its subdomains, and each hop is judged by the host it lands on, so a header scoped to a
+    domain never follows a redirect off it. Names are lower case, as in ``PublicHttpPresentation``.
+    """
+
+    base: Mapping[str, str] = field(default_factory=dict)
+    by_domain: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+
+    def for_host(self, host: str) -> dict[str, str]:
+        headers = dict(self.base)
+        for domain, scoped in self.by_domain.items():
+            if host == domain or host.endswith(f".{domain}"):
+                headers.update(scoped)
+        return headers
+
+
+@dataclass(frozen=True, slots=True)
 class PublicHttpFetch:
     """One complete bounded response and its canonical final URL."""
 
@@ -102,6 +122,7 @@ async def fetch_public_http(
     max_bytes: int,
     timeout: float = 120.0,
     presentation: PublicHttpPresentation | None = None,
+    defaults: PublicHttpDefaults | None = None,
     allow_private_hosts: Sequence[str] = (),
     agent_url: bool = False,
 ) -> PublicHttpFetch:
@@ -125,6 +146,7 @@ async def fetch_public_http(
             url,
             timeout=timeout,
             presentation=presentation or PublicHttpPresentation(),
+            defaults=defaults or PublicHttpDefaults(),
             allow_private_hosts=_normalize_host_patterns(allow_private_hosts),
             agent_url=agent_url,
             consume=consume,
@@ -236,6 +258,7 @@ async def _follow_and_consume[T](
     allow_private_hosts: frozenset[str],
     agent_url: bool,
     consume: Callable[[Any], Awaitable[T]],
+    defaults: PublicHttpDefaults = PublicHttpDefaults(),
 ) -> tuple[T, _ResolvedTarget, Any]:
     current_url = url
     for _ in range(_MAX_REDIRECTS + 1):
@@ -245,7 +268,8 @@ async def _follow_and_consume[T](
             current_url,
             allow_private_hosts=allow_private_hosts,
         )
-        async with _pinned_stream(target, timeout=timeout, presentation=presentation) as response:
+        headers = {**defaults.for_host(target.host), **presentation.headers()}
+        async with _pinned_stream(target, timeout=timeout, headers=headers) as response:
             if response.status_code in _REDIRECT_STATUSES:
                 current_url = _redirect_target(
                     target.url,
@@ -263,7 +287,7 @@ def _pinned_stream(
     target: _ResolvedTarget,
     *,
     timeout: float,
-    presentation: PublicHttpPresentation,
+    headers: Mapping[str, str],
 ) -> Any:
     """Open one request against a validated address with original Host/TLS SNI.
 
@@ -279,11 +303,11 @@ def _pinned_stream(
     default_port = 80 if parts.scheme.lower() == "http" else 443
     original_host = f"[{target.host}]" if ":" in target.host else target.host
     authority = f"{original_host}:{target.port}" if target.port != default_port else original_host
-    headers = {
+    request_headers = {
         "host": authority,
         # Prevent a pooled IP-origin connection from crossing logical hostnames.
         "connection": "close",
-        **presentation.headers(),
+        **headers,
     }
     extensions: dict[str, Any] = {
         "timeout": httpx.Timeout(timeout).as_dict(),
@@ -296,7 +320,7 @@ def _pinned_stream(
         trust_env=False,
     )
     return _OwnedStream(
-        client, client.stream("GET", pinned_url, headers=headers, extensions=extensions)
+        client, client.stream("GET", pinned_url, headers=request_headers, extensions=extensions)
     )
 
 
@@ -327,6 +351,7 @@ def _media_type(response: Any) -> str | None:
 
 
 __all__ = [
+    "PublicHttpDefaults",
     "PublicHttpDownload",
     "PublicHttpFetch",
     "PublicHttpPresentation",

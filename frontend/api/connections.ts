@@ -16,7 +16,7 @@ const connection = v.pipe(v.strictObject({
   credential_header: v.nullable(v.string()), credential_prefix: v.nullable(v.string()),
   authorization_status: v.nullable(v.picklist(['pending', 'succeeded', 'failed', 'changed'])),
   status: v.picklist(['disabled', 'ready', 'refreshing', 'degraded', 'needs-auth', 'no-tools', 'revoked']),
-  // The published catalogue's size and what its declarations cost one Research request, both
+  // The published catalogue's size and what its declarations cost one request, both
   // estimated with the runtime's own token estimator. Null until a catalogue is published; a
   // disabled Connection's cost is hypothetical and still sent, so the card can state it.
   tool_count: v.nullable(v.number()), declaration_tokens: v.nullable(v.number()),

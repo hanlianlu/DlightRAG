@@ -70,6 +70,7 @@ function project(store: ConversationStore, current: ChatView): ChatView {
         conversationId: history.conversation.conversationId,
         history: history.turns,
         lineage,
+        independent: history.independent,
         olderMessages: store.olderMessages,
       };
     }

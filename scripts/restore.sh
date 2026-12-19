@@ -12,7 +12,10 @@
 # the volume <project>_<key>; postgres_data.dump is restored with pg_restore into the PostgreSQL volume,
 # through a temporary PostgreSQL container that initialises it with the user, password and database
 # of .env, exactly as the Compose service would. Volumes are created with Compose's labels, so the
-# next `docker compose up` adopts them.
+# next `docker compose up` adopts them. A backup taken with BACKUP_EXCLUDE_KEYRING=1 (the one
+# `make backup-disk` writes) has no key ring in its working-directory tarball: it restores like any
+# other, and the run ends by saying what that leaves (the Connections cannot be opened until the keys
+# are entered again or the ring is put back).
 #
 # Needs: the copied .env (ENV_FILE overrides the path) and the PostgreSQL image the Compose
 # service names, built by `docker compose build postgres` (PG_IMAGE overrides it).
@@ -78,7 +81,7 @@ done < <(grep -v '^#' "${manifest}")
 for path in "${backup}"/*; do
     name="$(basename "${path}")"
     [ "${name}" = manifest.txt ] && continue
-    printf '%s\n' "${files[@]}" | grep -qxF "${name}" || fail "${name} is in the folder but not in the manifest"
+    grep -qxF "${name}" < <(printf '%s\n' "${files[@]}") || fail "${name} is in the folder but not in the manifest"
 done
 say "all ${#files[@]} files match the manifest"
 
@@ -133,16 +136,22 @@ prepare_volume() { # prepare_volume VOLUME KEY: exists with Compose's labels, an
 }
 
 # -- 3. the volume tarballs ---------------------------------------------------------------------
+keyring_file=connection-keyring.json # src/dlightrag/engine/credential_cipher.py KEYRING_FILE
+ring_missing=0
 for file in "${files[@]}"; do
     case "${file}" in *.tar.gz) ;; *) continue ;; esac
     volume="$(volume_of "${file}")"
     say "restoring ${volume}"
     prepare_volume "${volume}" "${file%.tar.gz}"
     in_volume "${volume}" 'tar -xzf - -C /v --numeric-owner --same-permissions' <"${backup}/${file}"
+    # The working directory is where the key ring lives; a backup may have left it out on purpose.
+    if [ "${file}" = dlightrag_data.tar.gz ] && ! in_volume "${volume}" "[ -e /v/${keyring_file} ]" </dev/null; then
+        ring_missing=1
+    fi
 done
 
 # -- 4. PostgreSQL ------------------------------------------------------------------------------
-if printf '%s\n' "${files[@]}" | grep -qxF postgres_data.dump; then
+if grep -qxF postgres_data.dump < <(printf '%s\n' "${files[@]}"); then
     volume="$(volume_of postgres_data.dump)"
     say "restoring ${volume}"
 
@@ -201,4 +210,9 @@ SQL
 fi
 
 say "done: the volumes of Compose project '${project}' hold the backup"
+if [ "${ring_missing}" -eq 1 ]; then
+    say "the backup has no key ring (${keyring_file}): the restored database keeps its Connections but cannot open them."
+    say "  Every one reads sealed_unreadable (/health says models: sealed_unreadable) and Runs that need a model defer, until an"
+    say "  administrator enters the keys again (Settings, or dlightrag-models apply) or the ring file is put back into the working directory."
+fi
 say "next: docker compose up -d"

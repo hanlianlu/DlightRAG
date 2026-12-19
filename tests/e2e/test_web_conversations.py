@@ -1130,7 +1130,6 @@ def test_mobile_shell_keeps_primary_actions_reachable(
         files,
         page.get_by_role("button", name="Appearance"),
         page.get_by_role("button", name="Attach files"),
-        page.get_by_role("button", name="Answer mode: Auto"),
         page.get_by_role("button", name="Send"),
     ):
         _assert_touch_target(control)

@@ -148,22 +148,6 @@ body.files-panel-open #files-btn {
     display: none;
 }
 
-.topbar-btn {
-    background: transparent;
-    border: none;
-    color: var(--color-text-muted);
-    flex-shrink: 0;
-    font-size: var(--font-size-detail);
-    font-weight: 500;
-    height: var(--size-button);
-    letter-spacing: 0;
-    padding: 0 var(--space-component);
-    border-radius: var(--radius-control);
-    cursor: pointer;
-    transition: color var(--duration-control), background var(--duration-control);
-    text-transform: none;
-}
-
 .topbar-scope-label {
     color: var(--color-text-muted);
     flex: 0 0 auto;
@@ -173,9 +157,12 @@ body.files-panel-open #files-btn {
     white-space: nowrap;
 }
 
-.topbar-btn:hover {
-    color: var(--color-text-tertiary);
-    background: var(--color-bg-elevated);
+/* What a conversation that began independent of the owner's others carries beside the Agentspace button. */
+.topbar-independent-mark {
+    align-items: center;
+    display: inline-flex;
+    flex-shrink: 0;
+    gap: var(--space-tight);
 }
 
 .workspace-selector {
@@ -395,14 +382,15 @@ body.files-panel-open #files-btn {
     color: var(--color-text-muted);
 }
 
-.composer-mode,
 .composer-effort {
     position: relative;
     flex-shrink: 0;
 }
 
-.composer-mode-trigger,
 .composer-effort-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
     border: none;
     background: transparent;
     color: var(--color-text-muted);
@@ -415,30 +403,20 @@ body.files-panel-open #files-btn {
     border-radius: var(--radius-control);
 }
 
-.composer-effort-trigger {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.25rem;
-}
-
 .composer-effort-icon {
     flex-shrink: 0;
 }
 
-.composer-mode-trigger:hover,
 .composer-effort-trigger:hover {
     color: var(--color-text-primary);
     background: var(--color-bg-hover);
 }
 
-.composer-mode-trigger:focus-visible,
 .composer-effort-trigger:focus-visible {
     outline: 2px solid var(--focus-ring-color);
     outline-offset: 2px;
 }
 
-
-.composer-mode-menu,
 .composer-effort-menu {
     display: flex;
     flex-direction: column;
@@ -451,7 +429,6 @@ body.files-panel-open #files-btn {
     z-index: 5;
 }
 
-.composer-mode-menu[hidden],
 .composer-effort-menu[hidden] {
     display: none;
 }
@@ -532,11 +509,13 @@ body.files-panel-open #files-btn {
     flex-shrink: 0;
 }
 
+.composer-effort-default {
+    flex: none;
+}
+
 .skill-menu-desc {
     flex: 1;
     min-width: 0;
-    font-size: var(--font-size-caption);
-    color: var(--color-text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -587,8 +566,6 @@ body.files-panel-open #files-btn {
 .command-menu-desc {
     min-width: 0;
     overflow: hidden;
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
     text-overflow: ellipsis;
     white-space: nowrap;
 }
@@ -649,8 +626,19 @@ body.files-panel-open #files-btn {
     white-space: pre-wrap;
 }
 
-.composer-mode-menu button,
+/* Where a message between two conversations of the owner stands in the transcript: the card is the design
+   system's quote card, and the list gives it its room. */
+.message-node {
+    margin: 0 0 var(--space-component);
+}
+
 .composer-effort-menu button {
+    /* Glyph, label, then the Default marker beside the label it qualifies: content-sized
+       tracks only, so free space never separates a qualifier from what it describes. */
+    display: grid;
+    grid-template-columns: var(--size-icon-md) max-content max-content;
+    align-items: center;
+    gap: var(--space-component);
     border: none;
     background: transparent;
     color: var(--color-text-primary);
@@ -663,42 +651,21 @@ body.files-panel-open #files-btn {
     cursor: pointer;
 }
 
-.composer-effort-menu button {
-    /* Glyph, label, then the Default marker beside the label it qualifies: content-sized
-       tracks only, so free space never separates a qualifier from what it describes. The
-       rows keep the shared menu width and rhythm the mode picker uses. */
-    display: grid;
-    grid-template-columns: var(--size-icon-md) max-content max-content;
-    align-items: center;
-    gap: var(--space-component);
-}
-
-.composer-effort-default {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-}
-
-.composer-mode-menu button:hover,
-.composer-mode-menu button:focus-visible,
 .composer-effort-menu button:hover,
 .composer-effort-menu button:focus-visible {
     background: var(--color-bg-hover);
 }
 
-.composer-mode-menu button:focus-visible,
 .composer-effort-menu button:focus-visible {
     outline: 2px solid var(--focus-ring-color);
     outline-offset: 2px;
 }
 
-.composer-mode-menu button[aria-checked='true'],
 .composer-effort-menu button[aria-checked='true'] {
     background: var(--color-bg-elevated);
 }
 
-
 /* The chosen row keeps its own surface while the pointer is over it. */
-.composer-mode-menu button[aria-checked='true']:hover,
 .composer-effort-menu button[aria-checked='true']:hover {
     background: var(--color-bg-elevated);
     color: var(--color-text-primary);
@@ -812,7 +779,9 @@ body.files-panel-open #files-btn {
     margin-top: var(--space-inline);
 }
 
-.composer-form.multiline .composer-send {
+.composer-form.multiline .composer-send,
+.composer-form.multiline .composer-effort,
+.composer-form.multiline .composer-delivery {
     align-self: flex-end;
     margin-bottom: var(--space-inline);
 }
@@ -945,6 +914,19 @@ dl-chat-composer {
 
     .panel {
         border-left: none;
+    }
+}
+
+/* Beside the bar's five icon buttons the scope's own words have no room under this width, and a label cut to
+   a letter says nothing. The selector is then its marks alone, the dots for what is searched and the caret that
+   says it opens, and the words are the button's name and its tooltip. */
+@media (width <= 480px) {
+    .workspace-label {
+        display: none;
+    }
+
+    .workspace-selector-trigger {
+        padding: 0 var(--space-component);
     }
 }
 }

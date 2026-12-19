@@ -18,7 +18,8 @@ export type SettingsSection =
   | 'privacy'
   | 'language'
   | 'notifications'
-  | 'models';
+  | 'models'
+  | 'policies';
 
 export type SettingsSummary =
   | {section: 'connections'; enabled: number; total: number}
@@ -32,6 +33,8 @@ export type SettingsSummary =
   | {section: 'language'; preference: LanguagePreference}
   /** Whether Web Push is offered here and whether this device holds a subscription. */
   | {section: 'notifications'; pushOffered: boolean; pushSubscribed: boolean}
+  /** How many policies hold something other than the default the application ships with. */
+  | {section: 'policies'; changed: number}
   /** `connections` counts the active ones, and `configured` is whether anything has been published. */
   | {section: 'models'; connections: number; configured: boolean};
 

@@ -522,11 +522,8 @@ _AGENT_TRANSCRIPT_TAIL = """, matched AS (
            END)
 )
 SELECT session_id, is_main, child_objective, sequence, entry_type, timestamp,
-       -- A page reads whole messages; a search reads the words in their neighbourhood, and
-       -- carries one bounded exception: a load_skill result, whose text the reader-facing
-       -- mapping masks when it is a protected Skill document.
-       CASE WHEN $8::text[] IS NULL OR payload_json->>'tool_name' = 'load_skill'
-            THEN payload_json END AS payload_json,
+       -- A page reads whole messages; a search reads the words in their neighbourhood.
+       CASE WHEN $8::text[] IS NULL THEN payload_json END AS payload_json,
        -- Long enough to read past the words in place, short enough that a whole Run's matches
        -- stay a modest answer.
        substring(body FROM greatest(1, anchor - 240) FOR 800) AS snippet,
@@ -554,8 +551,7 @@ _SELECT_AGENT_TRANSCRIPT_RUN = (
 """One Run's messages, read straight from the entries it wrote (the ``run_id`` index)."""
 
 _LOCK_CONTROL_RUN = """
-SELECT r.status, r.lease_owner, r.fencing_epoch,
-       rt.requested_mode, rt.resolved_mode
+SELECT r.status, r.lease_owner, r.fencing_epoch
 FROM dlightrag_runs AS r
 JOIN dlightrag_answer_run_routing AS rt
   ON rt.owner_id = r.owner_id AND rt.run_id = r.run_id

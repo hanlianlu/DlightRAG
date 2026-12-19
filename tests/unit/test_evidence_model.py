@@ -80,7 +80,7 @@ def test_a_corpus_chunk_maps_to_a_passage_and_its_pixels() -> None:
         (("title", "A"), ("source_uri", "local://docs/a.pdf"), ("author", "Ann")),
     )
     assert passage.provenance == Provenance("docs")
-    assert passage.visual == VisualRef("image/png", True, False, "drawing", "im-1", None)
+    assert passage.visual == VisualRef("image/png", True, False, "drawing", "im-1")
     assert passage.relevance == 0.5
     assert admission.pixels == {"docs:c1": "AAAA"}
     assert isinstance(entity, GraphItem) and entity.kind == "entity" and entity.workspace == "docs"
@@ -203,7 +203,7 @@ def test_headings_alone_carry_no_claim_unless_a_picture_backs_them() -> None:
 
 
 def test_an_item_survives_a_durable_round_trip_without_its_pixels() -> None:
-    visual = VisualRef("image/png", True, True, "drawing", "im-1", False)
+    visual = VisualRef("image/png", True, True, "drawing", "im-1")
     item = PassageItem(
         chunk_id="c1",
         reference_id="2",

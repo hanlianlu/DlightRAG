@@ -1,70 +1,54 @@
 # The Agent Browser
 
-Research gains a browser. The Agent Browser is a deployment capability that the
+The agent has a browser. The Agent Browser is a deployment capability that the
 Agent reaches through tools, never through its own processes or a Connection: each
 Run leases one Chromium in a pool container over the Playwright protocol, and each
-Agent Session works in its own context there. `read` renders a page as the last
-automatic step of the Extract chain, or when the model asks with `rendered=true`,
-and this Rendered Read appends its representation to the same Web Resource. One
-`browser` tool drives multi-step interaction and admits what it captures or
+Agent Session works in its own context there. `read_resource` renders a page as a step
+of the Extract chain where the Model Bindings place one, or when the model asks with
+`rendered=true`, and this Rendered Read appends its representation to the same Web
+Resource. One `browser` tool drives multi-step interaction and admits what it captures or
 downloads as citable Resources. Sessions are anonymous and end with the Run, a
 CAPTCHA stops the Agent, the deployment's network confines what the browser
-reaches, and Fast is unchanged.
+reaches.
 
 ## Status
 
-Accepted; implementation in progress. It lands as slices 1 and 2 of the sequence
-under [Consequences](#consequences), which
-[ADR 0033](0033-resource-materialization.md) and
-[ADR 0034](0034-agent-accounts-and-the-agent-mailbox.md) share. Each slice passes a
-review on four axes — Standards, Spec, correctness and security, and performance —
-before the next one begins.
+Accepted and implemented. The Agent Browser is a pool of Playwright containers in the
+bundled Compose stack (fixed `agent-browser-*` services behind a Squid proxy). It runs
+outside the Agent's process sandbox
+([ADR 0122](0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)):
+a Run's processes have no display and no browser, and reach this one only through the `browser`
+tool.
 
-Amended by [ADR 0127](0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md) (2026-12-04): the Agent Browser is no longer an automatic
-Extract step. A Web Extract chain has it only where the Model Bindings name it (`{adapter: browser}`), at the
-position they give it; nothing appends one for a deployment that has a browser, and publishing a chain
-that names it where the deployment has none is refused. The `answer.web_sources.extract_providers` setting
-this ADR extends is retired with the rest of that namespace.
+[ADR 0127](0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)
+decides where the Agent Browser stands in an Extract chain: a chain has it only where the
+Model Bindings name it (`{adapter: browser}`), at the position they give it. Nothing appends
+one for a deployment that has a browser, and publishing a chain that names it where the
+deployment has none is refused.
 
-Superseded in part, once its slice 3 lands, by [ADR 0122](0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md):
-the browser pool's deployment shape (fixed `agent-browser-*` services behind a Squid proxy) will be replaced by a browser
-sandbox per Run, while the browser's contracts (the `browser` tool, the lease, the Agent Page and Accounts) stand.
+The acquisition methods it adds to [ADR 0005](0005-public-web-resource-acquisition.md)'s set
+are `browser_render`, `browser_capture` and `browser_download`; the admission origins are
+unchanged. Browser automation and rendered-page interaction are this decision's;
+authenticated browsing with the Agent's own accounts is
+[ADR 0034](0034-agent-accounts-and-the-agent-mailbox.md)'s, and general crawling stays
+outside. The Agent has Run-scoped sessions in the Agent Browser, which `read_resource`
+does not (it carries no cookies, authorization or arbitrary headers). Extract text for bytes
+that hold none is their text view and never a second representation
+([ADR 0029](0029-read-only-calls-run-at-once-and-settle-in-source-order.md)); the chain's
+browser step is the one that appends a rendered representation instead.
 
-It amends four earlier statements, each revised when the slice that changes it
-lands:
-
-- [ADR 0005](0005-public-web-resource-acquisition.md)'s closed acquisition set
-  (`direct_http`, `exa_extract`, `tavily_extract`, or `deepseek_extract`) gains `browser_render`,
-  `browser_capture`, and `browser_download`. The admission origins are unchanged.
-- ADR 0005's closing line, "Browser automation, rendered-page interaction,
-  authenticated browsing, and general crawling remain outside this decision", no
-  longer holds for browser automation and rendered-page interaction, which this
-  decision takes in. Authenticated browsing with the Agent's own accounts is
-  [ADR 0034](0034-agent-accounts-and-the-agent-mailbox.md)'s; general crawling stays
-  outside.
-- [Security](../security.md#answer-resources-and-execution)'s "cookies,
-  authorization, arbitrary headers, and browser sessions are unavailable" stays true
-  of `read` and stops being true of the Agent, which has Run-scoped sessions in the
-  Agent Browser.
-- [ADR 0029](0029-read-only-calls-run-at-once-and-settle-in-source-order.md)'s
-  sentence that Extract text for bytes that hold none is "their text view … never a
-  second representation" stays true of the hosted providers. The chain's browser
-  entry appends a rendered representation instead.
-
-It builds on five decisions without amending them:
-[ADR 0024](0024-the-agent-sees-only-its-workspace.md)'s provider clause, which it
-fulfils; [ADR 0025](0025-a-child-inherits-capability-not-authority.md)'s capability
-line, which gives every Child the tool; ADR 0029's sequential default, under which
-the tool runs alone; [ADR 0006](0006-configuration-ownership-and-deployment-bindings.md)'s
-configuration ownership; and [ADR 0020](0020-uniform-environment-fast-inert-workspace.md),
-which keeps Fast without tools.
+It builds on four decisions: [ADR 0024](0024-the-agent-sees-only-its-workspace.md)'s
+provider clause, which it fulfils; [ADR 0025](0025-a-child-inherits-capability-not-authority.md)'s
+capability line, which gives every Child the tool; ADR 0029's sequential default, under
+which the tool runs alone; and [ADR 0006](0006-configuration-ownership-and-deployment-bindings.md)'s
+configuration ownership.
 
 ## Context
 
-Research reads the public Web through `read(url)` (ADR 0005): an anonymous GET,
-admitted as a Web Resource and Evidence, with the configured hosted Extract chain
-(Exa, then Tavily, then DeepSeek) supplying text once when the fetch fails or yields no text.
-Three kinds of page stay out of reach.
+The agent reads the public Web through `read_resource(url)` (ADR 0005): an anonymous GET,
+admitted as a Web Resource and Evidence, with the hosted Extract chain (Exa, Tavily, DeepSeek,
+in the order the Model Bindings give) supplying text once when the fetch fails or yields no
+text. Three kinds of page stay out of reach.
 
 - **A JavaScript application serves a shell.** The fetch succeeds, often with one
   line asking for JavaScript: neither a failure nor an empty text, so ADR 0005's
@@ -72,7 +56,7 @@ Three kinds of page stay out of reach.
   optional, paid, and renders on its own terms.
 - **A multi-step task needs a session.** A search form, a filter, pagination behind
   a button, or a file behind a download control cannot be reached with one GET.
-  ADR 0005 refused to turn `read` into a general HTTP client, and `curl` in Bash
+  ADR 0005 refused to turn `read_resource` into a general HTTP client, and `curl` in Bash
   runs no JavaScript and yields model context, not Evidence.
 - **A gated page needs an account.** That part is ADR 0034's.
 
@@ -83,7 +67,7 @@ reached through a tool, so the Agent's process view does not grow.
 The deployment is Docker Compose on one host. `dlightrag-api`, `dlightrag-mcp`, and
 the optional `dlightrag-reader` all run Query workers
 ([RunRuntime](../run-runtime.md#workers-and-scaling)), so any of them may execute a
-Research Run, and a reclaimed Run resumes wherever it is claimed. Two measurements
+Run, and a reclaimed Run resumes wherever it is claimed. Two measurements
 on the development host's Docker Desktop fix the network design: a plain container
 reaches the host-published PostgreSQL (5432), API (8100), and MCP (8101) ports
 through `host.docker.internal`, and a container on an `internal` network reaches
@@ -93,38 +77,38 @@ neither the host nor the internet.
 
 **The Agent Browser is a deployment capability reached through tools.** It runs in
 its own containers, in the shape ADR 0024 names for a browser session, and the
-Agent's processes gain no path, socket, or binary: the Landlock allow-list is
-unchanged. `BrowserProvider` is the port that leases a Run's browser endpoint, an
-ordinary adapter boundary with one implementation, `PooledBrowserProvider`, as
-`ExecutionEnvironmentAdapter` has one in `TrustExecutionAdapter`. It is not a
-Connection. A Connection is an owner's authorization of an external account over MCP
-([ADR 0012](0012-personal-connections-and-hot-plug.md)): enabled per owner,
-discovered as an untrusted catalogue, answered in text parts only, and refused at a
-private endpoint unless an operator exempts it. The Agent Browser belongs to the
-deployment, its endpoints are private by design, and what it returns becomes
-Resources, Evidence, and image attachments under DlightRAG's own settlement.
+Agent's processes gain no path, socket, or binary. `BrowserProvider` is the port that
+leases a Run's browser endpoint, an ordinary adapter boundary with one implementation,
+`PooledBrowserProvider` (`adapters/agent_browser/pool.py`), as `ExecutionEnvironmentAdapter`
+has one in `SandboxExecutionAdapter`. It is not a Connection. A Connection is an owner's
+authorization of an external account over MCP ([ADR 0012](0012-personal-connections-and-hot-plug.md)):
+enabled per owner, and refused at a private endpoint unless an operator exempts it
+(`allow_private_hosts`). The Agent Browser belongs to the deployment, its endpoints are
+private by design, and what it returns becomes Resources, Evidence, and image attachments
+under DlightRAG's own settlement.
 
 **Reading has four tiers, and the browser is the last automatic one.**
 
-1. `read(url)` over direct HTTP, Host-attested, always first.
-2. The configured hosted Extract chain (Exa, Tavily, DeepSeek).
-3. A Rendered Read as the last entry of that chain. It runs only on ADR 0005's
-   objective triggers — the direct fetch failed, or it produced no text for textual
-   content — never on subjective quality and never on a heuristic.
-   `answer.web_sources.extract_providers` admits the name `"browser"`. A configured
-   Agent Browser always joins the automatic chain, at its end unless the list names it
-   elsewhere, which only positions it; naming it without a configured Agent Browser is
-   a configuration error, as naming a provider without its key is.
+1. `read_resource(url)` over direct HTTP, Host-attested, always first.
+2. The hosted Extract chain (Exa, Tavily, DeepSeek).
+3. A Rendered Read as a step of that chain, where the Model Bindings name the browser.
+   It runs only on ADR 0005's objective triggers (the direct fetch failed, or it
+   produced no text for textual content), never on subjective quality and never on a
+   heuristic. A chain places the browser where its order puts it, so `[browser, exa]`
+   renders before it asks Exa; a Run with no browser, or a deployment that has since
+   turned its browser off, finds the position unavailable, names it in the step's note,
+   and goes on to the next.
 4. Interaction through the `browser` tool, for multi-step tasks only.
 
-`read` stays a read. Sessions, form submissions, and their side effects live in a
+`read_resource` stays a read. Sessions, form submissions, and their side effects live in a
 separate tool that is neither read-only nor replayable, which is the line ADR 0005
-drew when it refused to make `read` a general HTTP client.
+drew when it refused to make `read_resource` a general HTTP client.
 
 **A Rendered Read appends to the Web Resource and never replaces its snapshot.** The
-model asks for one with `read(url=…, rendered=true)` or
-`read(resource_id=…, rendered=true)`. `rendered` is valid only for a URL or a Web
-Resource handle; with any other target it is a validation error, never silently
+model asks for one with `read_resource(url=…, rendered=true)` or
+`read_resource(resource_id=…, rendered=true)`; the argument is declared only in a Run that
+has an Agent Browser. `rendered` is valid only for a URL or a Web Resource handle, and it is
+refused with `http` options; with any other target it is a validation error, never silently
 ignored, under ADR 0005's rule for invalid overrides. The read renders the page in a
 short-lived context of the Run's browser, serializes the rendered DOM, and converts
 that HTML through the same route as direct HTTP HTML, so both text views come from
@@ -132,11 +116,10 @@ one converter. The result is appended to the same Web Resource as a representati
 with acquisition `browser_render`. The admitted snapshot is never replaced, so
 `view` and earlier citations keep reading what they read. The first successful
 rendered representation is reused for the rest of the Run, Child Sessions included,
-and a failed render pins nothing. When the automatic chain ends in the browser, a
-plain `read` returns the rendered representation's text, as it returns Extract text
-today. A rendered representation settles with the read that produced it, and
-recovery restores it without rendering again, so `read` stays read-only and
-replayable.
+and a failed render pins nothing. When the chain ends in the browser, a plain
+`read_resource` returns the rendered representation's text, as it returns Extract text.
+A rendered representation settles with the read that produced it, and recovery restores
+it without rendering again, so `read_resource` stays read-only and replayable.
 
 **What the browser returns is Evidence, and its assertion is the provenance.**
 Rendered and captured content is citable. The Host attests the binding between what
@@ -152,15 +135,25 @@ a browser for that connection and closes it when the connection ends, so the bro
 lives exactly as long as the Run's connection. The parent Agent Session and each Child
 Session get their own browser context in it; Children run in the parent's process and
 share the Run's connection. A Rendered Read uses a temporary context that closes when the
-read ends. A context has one active page: a popup or a new tab becomes the active page,
-and the tool says so.
+read ends, with at most four in flight per Run. A context has one active page: a popup or a
+new tab becomes the active page, and the tool says so.
+
+A Run leases a headed browser, one that runs with a display server, only where the
+deployment configures headed members (`answer.agent.browser.headed_endpoints`, a subset of
+the pool's endpoints, and not all of them: a headless lease claims from the other members and never
+takes a headed one, so the member kept for a display is free for the Run that needs it). The model asks for one with `navigate`'s `headed` argument, for a
+page that refuses an automated browser; the Run moves to a headed member with the session it
+carries, keeps that browser until the Run gives its browser back, and a deployment with none refuses the
+request as not configured rather than answering it headless. A headed browser clears one bot
+filter, not a reputation: a site that gates on the address rather than on the browser identity
+refuses both.
 
 The server limits no clients, and the lease below alone gives a Run its container.
 `--max-clients 1` would queue a second client, but on Playwright 1.63.0 a client queued
-behind it that times out on its own side leaves the server serving the abandoned
+behind it that timed out on its own side left the server serving the abandoned
 connection indefinitely: the endpoint stayed busy for more than 60 one-second attempts,
-which wedges a pool member for good. Without the flag a second client connects in 0.07 s
-and nothing wedges.
+which wedges a pool member for good. Without the flag a second client connected in 0.07 s
+and nothing wedged.
 
 **Chromium's own sandbox is configured, not guessed.** `answer.agent.browser.chromium_sandbox`
 (default `true`) states whether every launch asks for Chromium's process sandbox, and the
@@ -173,53 +166,55 @@ ordinary connect failure, whatever the cause: the endpoint is given back and ski
 failure is logged at ERROR with its error type, and a pool with no member left reports
 `unreachable`. A host that cannot start the sandbox therefore fails closed until the
 operator relaxes the host or sets `false`. The Agent Browser is an optional capability
-whose failure leaves Research working from the direct read, so failing closed costs a
+whose failure leaves the agent working from the direct read, so failing closed costs a
 rendered read and never a Run. A fallback would have to be guessed from a failed connect,
 which cannot tell a host that lacks the sandbox from a member that is down or a launch that
 failed for another reason, and the guess would run an untrusted page's renderer without
 the sandbox. With `false` the container and its network are the only isolation.
 
-**The protocol is Playwright's, pinned in lockstep.** The Python package and the
-containers' Playwright are one version, pinned in both places. `playwright` 1.63.0
-ships `py3-none` wheels classified for Python 3.14; `uv.lock` already holds it
-through `pytest-playwright`, and it becomes a runtime dependency. The pool image
-builds from Microsoft's `mcr.microsoft.com/playwright:v1.63.0-noble` and installs
-the npm package `playwright@1.63.0` at build time, because the containers have no
-route to the internet when they run. The server already refuses, with HTTP 428, a
-client whose major or minor version differs; the pin also fixes the patch.
-Observations come from `page.aria_snapshot(mode="ai", depth=…)`, whose `[ref=eN]`
-markers name elements, and actions resolve a ref with `page.get_by_ref("eN")`.
-The pin made that migration possible and it is done: 1.63 documented no such
-lookup, so the ref was resolved through the undocumented `aria-ref=` locator,
-and the move to `get_by_ref` landed with the 1.64.0 upgrade
-(`adapters/agent_browser/page.py`).
+**The protocol is Playwright's, pinned in lockstep.** The Python package, the pool image's
+`PLAYWRIGHT_VERSION`, and the npm package it installs are one version, pinned in every place
+together (`pyproject.toml`, `uv.lock`, `agent-browser/browser/Dockerfile`, `package.json`
+and its lock; `scripts/verify_release_contract.py` holds them together). The pool image
+builds from Microsoft's `mcr.microsoft.com/playwright` image and installs the npm package at
+build time, because the containers have no route to the internet when they run. The server
+refuses, with HTTP 428, a client whose major or minor version differs; the pin also fixes the
+patch. `playwright` is a runtime dependency, and the application image gains the Python
+package and its bundled driver, not a browser. Observations come from
+`page.aria_snapshot(mode="ai", depth=…)`, whose `[ref=eN]` markers name elements, and actions
+resolve a ref with `page.get_by_ref("eN")` (`adapters/agent_browser/page.py`).
 
 **A Run's browser is leased in PostgreSQL.** Every process that runs Query workers
-may execute a Research Run, so the lease is shared state in the shape Run claims and
-Connection refreshes already use: a claim over the configured endpoints with
-`FOR UPDATE SKIP LOCKED`, taken at the Run's first browser use; an expiry renewed
-from the Run's lease heartbeat; release when the Run settles; and expiry when its
-worker dies. When every endpoint is leased, the call waits briefly and then fails
-with a model-visible message that the browser pool is busy. The Run goes on, as it
-does after any Tool error.
+may execute a Run, so the lease is shared state in the shape Run claims and
+Connection refreshes already use (`dlightrag_agent_browser_leases`): one atomic claim over
+the configured endpoints with `FOR UPDATE SKIP LOCKED`, taken at the Run's first browser use.
+A lease is live exactly while its holder's Run lease is (the same worker and fencing epoch on a
+running Run whose lease has not expired), so the Run's own heartbeat renews it without a write of
+its own, and a terminal, deferred, or reclaimed Run, like a dead worker, frees the slot with
+nothing left to release. A Run also gives its browser back after `idle_release_seconds` with no
+Agent Page open and no render in flight, and its next page or render leases one again. When every
+endpoint is leased, the call waits `lease_wait_seconds` and then fails with a model-visible
+message that the browser pool is busy. The Run goes on, as it does after any Tool error.
 
 **A recovered Run gets a fresh browser.** The lease and the connection belong to the
 worker that held the Run, and a Run recovered after a crash or a lease reclaim
 leases a new browser with new contexts. `browser` calls are declared
-`replay_policy="never"`, so a call pending at the crash settles `outcome_unknown`,
-and nothing re-navigates to the last page on the Agent's behalf: the model reads the
+`replay_policy="never"`, so a call pending at the crash settles with its outcome
+unknown, and nothing re-navigates to the last page on the Agent's behalf: the model reads the
 unknown outcome and decides. Rendered representations, captures, and downloads that
 settled are durable Resources and come back without the browser.
 
 **DlightRAG checks the first URL; the deployment's network confines the rest.**
 Before it hands a URL to the browser, DlightRAG checks it with the public-target
 rules of `network_admission` and `public_http`: an HTTP(S) scheme, no embedded
-credentials, and a host that resolves only to public unicast addresses. The rule
-against credential and signature query parameters guards what becomes an Agent
-Resource, so it applies to a Rendered Read's URL, as it does to `read(url)`, and not
-to a navigation: a verification link from the inbox often carries such a parameter.
-Everything the browser loads afterwards — redirects, subresources, a script's
-requests, a page's own navigations — is confined by the deployment network:
+credentials, and a host that resolves only to public unicast addresses. The URL a Rendered
+Read ends at is checked for the same form, without a lookup, and a page that ends at one the
+rules refuse fails as `final_url_refused` with nothing admitted. The rule against credential
+and signature query parameters guards what becomes an Agent Resource, so it applies to a
+Rendered Read's URL, as it does to `read_resource(url)`, and not to a navigation: a
+verification link from the inbox often carries such a parameter. Everything the browser loads
+afterwards (redirects, subresources, a script's requests, a page's own navigations) is
+confined by the deployment network:
 
 - each pool container sits only on an `internal: true` network of its own, because
   `--unsafe` lets a client that reaches a server choose its browser's launch arguments,
@@ -229,59 +224,63 @@ requests, a page's own navigations — is confined by the deployment network:
 - Squid admits public destinations only. It denies loopback, RFC 1918, link-local
   (169.254.0.0/16, where cloud metadata lives), CGNAT, multicast, reserved ranges,
   and their IPv6 equivalents, and admits ports 80 and 443, with `CONNECT` only to
-  443.
+  443 (`agent-browser/egress/squid.conf`).
 
-A context's proxy carries no bypass list, so loopback requests go through Squid too:
-Playwright 1.63 adds `<-loopback>` to a Chromium context's proxy rules unless a
-bypass names a loopback host. The connection never uses Playwright's
-`expose_network`, which would route browser traffic back out through the
-application's own network. A missing or wrong proxy setting therefore reaches
-nothing beyond the internal network: the boundary fails closed. This is ADR 0024's
-rule that egress is the deployment's to enforce, applied to the browser as it
-applies to `bash`. The measured reach of a plain container is why the internal
-network and the proxy are required rather than optional.
+The launch carries no proxy bypass list, so loopback requests go through Squid too
+(Playwright adds `<-loopback>` to a Chromium context's proxy rules unless a bypass names a
+loopback host). The connection never uses Playwright's `expose_network`, which would route
+browser traffic back out through the application's own network. Every context, a render's and
+an Agent Page's alike, is made by one function in the adapter that passes no proxy option of
+its own, so each inherits the launch proxy. A missing or wrong proxy setting therefore reaches
+nothing beyond the internal network: the boundary fails closed. This is ADR 0024's rule that
+egress is the deployment's to enforce, applied to the browser as the sandbox's egress profile
+applies it to `bash`. The measured reach of a plain container is why the internal network and
+the proxy are required rather than optional.
 
 **One `browser` tool, with actions.** Its `action` is one of:
 
 - navigation and observation: `navigate`, `snapshot`, `find`, `back`, `wait`;
 - acting on the page: `click`, `type`, `select`, `press`, `scroll`, and `upload`,
-  which puts a workspace file into a file input;
+  which puts an Agentspace file into a file input;
 - content: `screenshot`, `capture`;
 - accounts and mail: `register`, `login`, `inbox` (ADR 0034).
 
-Only actions whose capability is configured are offered: `upload` needs an Agent
-Workspace, `register` needs account registration, and `inbox` needs an Agent
-Mailbox. The tool is not read-only, so each call runs alone (ADR 0029), and its
-replay policy is `never`. `ToolResult.subject` names the current page or the
-action's target. The frontend's `TOOL_VERBS` gains `browser` with its zh string,
-which is the only frontend work before slice 5.
+Only actions whose capability is configured are offered: `upload` needs an Agentspace (a Run
+with execution `sandbox`), `register` needs account registration, and `inbox` needs an Agent
+Mailbox. The tool is not read-only, so each call runs alone (ADR 0029), and its replay policy is
+`never`. `ToolResult.subject` names the current page or the action's target.
 
 **What the model sees is bounded, and page text is context.** After a
 state-changing action the tool returns a bounded accessibility snapshot,
-`aria_snapshot(mode="ai")` at the configured depth, through the preview-or-spill
-rule of 51,200 bytes or 2,000 lines. The wiring is explicit, because composition
-wraps only injected Connection tools in that rule. With execution `disabled` there
-is no Agent Workspace to spill to. The action has completed, so the result of an
-oversized snapshot is not an error: it says the full snapshot is unavailable and shows
-its head, which carries refs to act on. `find` searches the page for a targeted
-element instead of returning the tree. A snapshot is untrusted model context, never
-Evidence, like Bash output: a page becomes citable only through a Rendered Read or
-`capture`. Screenshots come only from the `screenshot` action, as image attachments
+`aria_snapshot(mode="ai")` at the configured `snapshot_depth`, through the preview-or-spill
+rule of 50 KiB or 2,000 lines. With execution `disabled` there is no Agentspace to spill to.
+The action has completed, so the result of an oversized snapshot is not an error: it says the
+full snapshot is unavailable and shows its head, which carries refs to act on. `find` searches
+the page for a targeted element instead of returning the tree. A snapshot is untrusted model
+context, never Evidence, like Bash output: a page becomes citable only through a Rendered Read
+or `capture`. Screenshots come only from the `screenshot` action, as image attachments
 that spend the Run's existing image budget (`answer.generation.max_images` with its
 byte and pixel limits), which `view` shares.
 
 **Captures and downloads are Resources.** `capture` serializes the rendered page
-with `page.content()` and admits it as a Web Resource with admission origin `agent`
-and acquisition `browser_capture`. The page's final URL is its citation identity,
-its text comes from the same HTML converter, and the call returns the handle and the
-first bounded window, as `read` does. Each capture admits its own Resource, because
-what a page shows after interaction is not what its URL serves: a capture never
-rebinds a URL's snapshot. A download streams back over the Playwright protocol
-(`download.save_as` on the client side) and is admitted as a Resource with
-acquisition `browser_download`, under the admission bounds of a fetched URL: the
-per-item `max_attachment_bytes`, and no attachment slot. Neither lands in the Agent
-Workspace by itself; `materialize` ([ADR 0033](0033-resource-materialization.md))
-copies one there.
+and admits it as a Web Resource with admission origin `agent` and acquisition
+`browser_capture`. The page's final URL is its citation identity, its text comes from the same
+HTML converter, and the call returns the handle and the first bounded window, as
+`read_resource` does. Each capture admits its own Resource, because what a page shows after
+interaction is not what its URL serves: a capture never rebinds a URL's snapshot. A download
+streams back over the Playwright protocol (`download.save_as` on the client side) and is
+admitted as a Resource with acquisition `browser_download`, under the admission bounds of a
+fetched URL: the per-item `max_attachment_bytes`, and no attachment slot. Neither lands in the
+Agentspace by itself; `materialize` ([ADR 0033](0033-resource-materialization.md)) copies one
+there. Captures and downloads are rows of the Run's Resources, so
+[ADR 0016](0016-one-run-resource-read-surface.md)'s read surface serves them with no new route.
+
+**A Web Resource can hold two representations.** Its direct snapshot and, once a Rendered Read
+ran, its rendering. A cursor binds the representation it pages as well as the Resource, and
+nothing else: it is a text position that continues a read forward, and a read that starts at a
+line (`offset`) or searches (`find`) takes no cursor. A line of a rendering is numbered as a line
+of any text is, and `find` and `offset` page the representation a plain read returns, or the
+rendering when `rendered=true` asks for it.
 
 **Sessions are anonymous and belong to the Run.** Every context starts empty and is
 discarded with its Run; cookies and storage are never persisted across Runs. The
@@ -292,12 +291,14 @@ restored from a stored one.
 **A CAPTCHA stops the Agent.** On a CAPTCHA or any other human verification, the
 Agent stops that path and reports it. DlightRAG never solves, bypasses, or
 outsources one and holds no solver integration, and the tool's description states
-the boundary. It has no exception.
+the boundary. It has no exception. A page that refuses the browser as automated is detected by
+the markers its refusal page carries and named as `blocked` or `verification_required`
+(`engine/agent/run/agent_browser/block.py`); nothing there defeats a check.
 
 **Every Child inherits the browser.** `browser` is capability, not authority
-(ADR 0025): it is not in the forbidden table, so the computed default grants it to
-each Child, which works in its own context of the Run's browser. Whether a Child's
-registration outlives the Run is an authority question, and ADR 0034 answers it.
+(ADR 0025): it is in no Module's child exclusions, so a Child holds it by default, and works in
+its own context of the Run's browser. Whether a Child's registration outlives the Run is an
+authority question, and ADR 0034 answers it.
 
 **Bounds are per operation; there is no browsing quota.** Navigation and action
 timeouts, the snapshot depth with preview-or-spill, the download size, and the image
@@ -305,27 +306,25 @@ budget bound each call. There is no Web-only or browser-only cumulative quota
 (ADR 0005). The pool's size bounds how many Runs browse at once across the
 deployment: it is capacity, not a research allowance.
 
-**The guidance teaches the tiers.** The `browser` and `read` descriptions say: read
-pages with `read`; ask for `rendered=true` only when the text shows a JavaScript
+**The guidance teaches the tiers.** The `browser` and `read_resource` descriptions say: read
+pages with `read_resource`; ask for `rendered=true` only when the text shows a JavaScript
 shell; use `browser` only for multi-step interaction.
 
 **Compose is the only deployment.** There is no Kubernetes code, manifest, or
 Kubernetes-specific abstraction: `PooledBrowserProvider` leases from the endpoints it
 is given and is tied to Compose in nothing else. Configuration follows ADR 0006.
-`docker-compose.yml` owns the pool containers, the internal network, and the Squid
-container. `answer.agent.browser` holds the non-secret settings — endpoints, the
-egress proxy, `chromium_sandbox`, timeouts, snapshot depth, and
-`account_registration: true` — with final names fixed by the spec; `config.yaml`
-owns the behaviour, and because the endpoints and the proxy address are Compose service
-names, `docker-compose.yml` binds those values, as it binds the PostgreSQL host.
-Secrets belong in `.env`; the Agent Browser has none, and ADR 0034's mailbox
-credentials are the first. `/health` reports whether the Agent Browser is configured,
-with its endpoint count and its `chromium_sandbox`, and performs no I/O, as it does for
-every component.
+`docker-compose.yml` owns the pool containers, the internal networks, and the Squid
+container. `answer.agent.browser` holds the non-secret settings (endpoints, headed
+endpoints, the egress proxy, `chromium_sandbox`, timeouts, snapshot depth,
+`idle_release_seconds`, and `account_registration`); `config.yaml` owns the behaviour, and
+because the endpoints and the proxy address are Compose service names,
+`docker-compose.yml` binds those values, as it binds the PostgreSQL host. Secrets belong in
+`.env`; the Agent Browser has none, and ADR 0034's mailbox credentials are the first.
+`/health` reports whether the Agent Browser is configured, with its endpoint count and its
+`chromium_sandbox` (as `sandbox`), and performs no I/O, as it does for every component.
 
-**Fast is unchanged.** Fast has no tools and gains no hidden rendering (ADR 0005,
-ADR 0020). The current-image link path and Corpus URL ingestion never invoke the
-Extract chain, so they never reach the browser either.
+The current-image link path and corpus URL ingestion never invoke the
+Extract chain, so they never reach the browser either (ADR 0005).
 
 ## Considered options
 
@@ -336,7 +335,7 @@ Extract chain, so they never reach the browser either.
   than as Run Resources, and its per-action tool catalogue would be a remote surface
   the product does not shape.
 - **cua.** Rejected. It drives a whole desktop through screenshots and pointer
-  coordinates. A Research Run needs a page, not a desktop: a screenshot per step
+  coordinates. A Run needs a page, not a desktop: a screenshot per step
   would spend the image budget that `view` and `screenshot` share, and a coordinate
   gives the model nothing as stable as an accessibility ref.
 - **A Personal MCP Connection to a browser service.** Rejected for the reasons in the
@@ -380,72 +379,16 @@ Extract chain, so they never reach the browser either.
 
 ## Consequences
 
-Landing order, one sequence shared by ADRs 0032, 0033, and 0034:
-
-1. **The substrate and the Rendered Read** (this decision): the pool image with both
-   pins; the Compose pool, internal network, and Squid container; `BrowserProvider`
-   and its PostgreSQL leases, whose suite owns a scratch database
-   (`tests/support/pg`); `answer.agent.browser` and its `/health` state;
-   `"browser"` in `extract_providers`; and `read(..., rendered=true)` with the
-   `browser_render` representation, its durable row, and its recovery.
-2. **The interactive tool, capture, downloads, and Children** (this decision): the
-   `browser` tool with its bounded observations and screenshots, `capture` with
-   `browser_capture`, downloads with `browser_download`, a context per Child
-   Session, and the `TOOL_VERBS` entry.
-3. **`materialize`** ([ADR 0033](0033-resource-materialization.md)).
-4. **Accounts and the mailbox backend**
-   ([ADR 0034](0034-agent-accounts-and-the-agent-mailbox.md)): `register`, `login`,
-   and `inbox`.
-5. **The frontend co-design** (ADR 0034): the Settings section for Agent Accounts,
-   with the Profile Memory and Conversation Sessions redesign. Nothing of it is
-   built earlier.
-
-Acceptance is live, with real models, on a development deployment, without doubles:
-
-1. A JavaScript-only page: the direct read gets a shell, `read(..., rendered=true)`
-   gets the content, and the answer cites it (slice 1).
-2. A page whose direct read fails is recovered by the browser at the end of the
-   Extract chain (slice 1).
-3. A multi-step search form on a public site, then `capture`, and the answer cites
-   it (slice 2).
-4. A CSV is downloaded, materialized, and computed with pandas in `bash`, and a
-   chart is published with `attach_artifact` (slice 3).
-5. Registration on a free site with email verification, then verification, login,
-   and a gated page read; a later Run reuses the account (slice 4).
-6. A parent spawns two Children that browse different sites without interfering
-   (slice 2).
-
-What changes in the code:
-
-- The acquisition set is closed in three places that widen together: the registry
-  (`direct_http` and its `_EXTRACT_ACQUISITIONS`), the `WebExtractResult` contract,
-  and the executor's restore, which refuses any other acquisition on a durable Web
-  row.
-- `read` gains a field, so its contract version moves, and local Runs pinned to the
-  old contract are reset rather than migrated.
-- `WebSourceService` is process-wide and its hosted adapters stay so; the chain's
-  browser entry is bound per Run, because it renders in that Run's browser.
-- A Web Resource can now hold two representations, so a cursor binds the
-  representation it pages as well as the Resource and the focus.
-- Captures and downloads are rows of the Run's Resources, so
-  [ADR 0016](0016-one-run-resource-read-surface.md)'s read surface serves them with
-  no new route.
-- The application image gains the Python package and its bundled driver, not a
-  browser.
-
-Live documents to revise as each slice lands: [domain language](../domain-language.md)
-(Agent Browser, Rendered Read, Browser Capture, BrowserProvider, and the Web Resource
-term), [resource reading](../resource-reading.md) (the `rendered` field, the new
-acquisitions, and rendered HTML's conversion),
-[retrieval and answer](../retrieval-answer.md) (the Research tool list and Web
-Search), [security](../security.md) (the browser-session sentence and the browser's
-egress boundary), [configuration](../configuration.md) (`answer.agent.browser`,
-`extract_providers`, and the sentence that Research reaches external tools only
-through Connections), [architecture](../architecture.md) (Agent Execution's
-outside-tools sentence and the deployment's containers),
-[interfaces](../interfaces.md) (the `/health` field), [operations](../operations.md)
-(running and upgrading the pool), and the Status lines of ADR 0005 and ADR 0029,
-which point here.
+The acquisition set is closed in three places that widen together: the registry
+(`direct_http`, its `_EXTRACT_ACQUISITIONS`, and the browser acquisitions), the
+`WebExtractResult` contract, and the executor's restore, which refuses any other acquisition
+on a durable Web row. `WebSourceService` is process-wide and its hosted adapters stay so; the
+chain's browser step is bound per Run, because it renders in that Run's browser. The current-state
+documents describe the rest: [resource reading](../resource-reading.md) (the `rendered` field,
+the acquisitions, and rendered HTML's conversion), [security](../security.md#agent-browser-boundary)
+(the browser's egress boundary), [configuration](../configuration.md#agent-browser)
+(`answer.agent.browser`), [operations](../operations.md) (running and upgrading the pool), and
+[interfaces](../interfaces.md) (the `/health` field).
 
 Residual risks, recorded rather than solved:
 
@@ -463,30 +406,27 @@ Residual risks, recorded rather than solved:
   container. Because the server limits no clients, a connection of a holder whose lease
   expired, a worker that stalled rather than died, may still be open when the next Run
   leases the container, and the two browsers then share it until that connection ends.
-- The `aria-ref=` locator was undocumented in 1.63; the pin held the behaviour until
-  `get_by_ref` existed, and the 1.64.0 upgrade moved to it.
 - Rendered and captured content is the browser's assertion. A site can serve a
   browser what it does not serve a GET; a capture records state after interaction
   that its URL may not reproduce; and a script navigation during a Rendered Read
   renders where the page went, under the handle of where it started.
 - A capture or a download whose URL carries a credential or signature parameter — a
   presigned download link, or a page reached from a verification link — would make
-  that URL a citation identity. ADR 0005 already keeps a signed URL private and
-  cites its Resource Handle instead, and the spec applies that rule here. A download
-  that a script generates has no public URL of its own.
+  that URL a citation identity. ADR 0005 keeps a signed URL private and cites its Resource
+  Handle instead, and the same rule applies here. A download that a script generates has no
+  public URL of its own.
 - Page content is untrusted model context. A page can try to steer the Agent, and
-  the browser gives it forms as well as URLs to act through; with `trust`, `upload`
-  can send a workspace file to a page. As with `bash`, the boundary is the
-  deployment's egress, not a filter.
-- The CAPTCHA boundary is a rule the model follows, not a mechanism that solves one:
-  a bot filter's answer is now detected and named as `blocked` or
-  `verification_required` with the marker that named it, but a vision model could still
-  read a check from a screenshot, and nothing here defeats a check.
-- A headed browser clears one bot filter, not a reputation. Ctrip's filter answered the
-  headless member with `whaleguard block` and the headed member with the page, and the
-  egress is still a datacentre proxy: a site that gates on the address rather than on the
-  browser identity refuses both, and this decision neither rotates addresses nor paces
-  requests.
+  the browser gives it forms as well as URLs to act through; with an Agentspace, `upload`
+  can send a file of it to a page. As with `bash`, the boundary is the deployment's egress,
+  not a filter.
+- The CAPTCHA boundary is a rule the model follows, not a mechanism that solves one: a bot
+  filter's answer is detected and named as `blocked` or `verification_required` with the
+  marker that named it, but a vision model could still read a check from a screenshot, and
+  nothing here defeats a check.
+- A headed browser clears one bot filter, not a reputation. A filter that answered the
+  headless member with a block page and the headed member with the page still sees a
+  datacentre proxy as the egress: a site that gates on the address rather than on the browser
+  identity refuses both, and this decision neither rotates addresses nor paces requests.
 - The headed member costs more memory than a headless one (measured on the development
   host: ~484 MiB idle against ~88 MiB, and ~661 MiB against ~145 MiB with one browser
   holding a blank page, most of it one 64 MiB Xvfb and a renderer that is not the

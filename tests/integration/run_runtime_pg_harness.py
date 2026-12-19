@@ -103,7 +103,6 @@ def run_envelope(
     key: str,
     owner: str = "load-owner",
     workspace: str = "workspace-000",
-    mode: str = "fast",
     workspace_count: int = 1,
     action: str = "delete",
     supersedes_run_id: str | None = None,
@@ -115,6 +114,10 @@ def run_envelope(
             "action": action,
             "workspace": workspace,
             "track_id": track_id,
+            # An action that calls a model pins the revision it runs on; one that calls none, none.
+            "model_bindings_revision": (
+                None if action in {"reset", "delete_workspace"} else "sha256:test"
+            ),
         }
         if action in {"ingest", "replace"}:
             payload = {
@@ -155,7 +158,6 @@ def run_envelope(
     payload = {
         "query": f"deterministic query {key}",
         "workspaces": workspaces,
-        "mode": mode,
         "agent_session_id": str(uuid.uuid7()),
         "agent_lane_id": "main",
     }
@@ -165,12 +167,11 @@ def run_envelope(
         submitted_by=owner,
         access_scope=RunAccessScope(kind="owner", scope_id=owner),
         submission_key=key,
-        request_fingerprint=f"fingerprint:{kind}:{key}:{mode}:{workspace_count}",
+        request_fingerprint=f"fingerprint:{kind}:{key}:{workspace_count}",
         payload=payload,
         accepted_input={
             "query": payload["query"],
             "workspaces": workspaces,
-            **({"mode": mode} if kind == "answer" else {}),
         },
         retention_seconds=(365 if kind == "answer" else 7) * 24 * 3600,
     )
@@ -202,8 +203,6 @@ class TrackingExecutor:
         try:
             await session.enter_phase("fake_execution")
             await session.emit_tool_event("fake_progress", {"step": 1})
-            if prepared.get("mode") == "research":
-                await session.emit_tool_event("fake_progress", {"step": 2})
             if self.delay_seconds:
                 await asyncio.sleep(self.delay_seconds)
             return Succeeded(

@@ -93,11 +93,11 @@ describe('a toast', () => {
 
     toast.show(withUndo('Plain change'));
     await toast.updateComplete;
-    expect(document.activeElement).to.equal(document.body);
+    expect(document.activeElement === document.body).to.equal(true);
 
     toast.show(withUndo('Forgot: one', undefined, true));
     await toast.updateComplete;
-    expect(document.activeElement).to.equal(toast.querySelector('.toast-action'));
+    expect(document.activeElement === toast.querySelector('.toast-action')).to.equal(true);
     expect(toast.inert).to.equal(false);
 
     // A toast that replaced it first has nothing of the earlier one's to focus.
@@ -105,7 +105,7 @@ describe('a toast', () => {
     toast.show(withUndo('Asked to focus', undefined, true));
     toast.show({message: 'Replaced at once'});
     await toast.updateComplete;
-    expect(document.activeElement).to.equal(document.body);
+    expect(document.activeElement === document.body).to.equal(true);
   });
 
   it('renders escaped text and settles an asynchronous Undo in place', async () => {
@@ -117,14 +117,14 @@ describe('a toast', () => {
     }));
     await toast.updateComplete;
 
-    expect(toast.querySelector('img')).to.equal(null);
+    expect(toast.querySelector('img') === null).to.equal(true);
     expect(toast.textContent).to.contain('<img src=x> Remembered');
     buttonNamed(toast, 'Undo')!.click();
     await flush();
 
     expect(calls).to.equal(1);
     expect(toast.textContent?.trim()).to.equal('Profile Memory change undone.');
-    expect(toast.querySelector('button')).to.equal(null);
+    expect(toast.querySelector('button') === null).to.equal(true);
   });
 
   it('answers an Undo that supplies no words with a domain-neutral receipt', async () => {
@@ -157,7 +157,7 @@ describe('a toast', () => {
     await toast.updateComplete;
 
     expect(toast.textContent?.trim()).to.equal('Already remembered.');
-    expect(toast.querySelector('button')).to.equal(null);
+    expect(toast.querySelector('button') === null).to.equal(true);
   });
 
   it('does not resume while hover ends but keyboard focus remains inside', async () => {
@@ -171,7 +171,7 @@ describe('a toast', () => {
     action.focus();
     toast.dispatchEvent(new MouseEvent('mouseleave'));
     expect(clock.waiting()).to.deep.equal([]);
-    expect(document.activeElement).to.equal(action);
+    expect(document.activeElement === action).to.equal(true);
 
     action.blur();
     expect(clock.waiting()).to.deep.equal([1500]);
@@ -232,7 +232,7 @@ describe('a toast', () => {
     await faded;
     await toast.updateComplete;
     expect(toast.textContent?.trim()).to.equal('');
-    expect(toast.querySelector('button')).to.equal(null);
+    expect(toast.querySelector('button') === null).to.equal(true);
   });
 });
 
@@ -249,7 +249,7 @@ describe('an error', () => {
     error.show({message: 'Could not save.'});
     receipt.show({message: 'Saved.'});
     await Promise.all([error.updateComplete, receipt.updateComplete]);
-    expect(buttonNamed(receipt, 'Dismiss')).to.equal(null);
+    expect(buttonNamed(receipt, 'Dismiss') === null).to.equal(true);
 
     buttonNamed(error, 'Dismiss')!.click();
     await error.updateComplete;

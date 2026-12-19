@@ -99,6 +99,8 @@ it('opens fail-closed when the read fails, and Retry reads again and hands focus
   // A refused read leaves no control at all: an unchecked switch would claim "off" for a state nobody read.
   expect(contribution(settings)).to.equal(null);
   expect(page(settings).querySelector('[role=alert]')!.textContent).to.equal('Could not load privacy settings.');
+  // A failed read is a refusal's callout, as every Settings page says one.
+  expect(page(settings).querySelector('[role=alert]')!.matches('.dl-callout[data-tone="alert"]')).to.equal(true);
   expect(status(settings)).to.equal('');
 
   const retry = buttonNamed(page(settings), 'Retry')!;
@@ -298,6 +300,6 @@ it('changes nothing for a read that answers after Settings has closed', async ()
   // The page that asked is gone with its dialog, and what it was told afterwards is not kept.
   expect(closing.isConnected).to.equal(false);
   expect(closing.settings).to.equal(null);
-  expect(closing.querySelector('#privacy-contribute')).to.equal(null);
+  expect(closing.querySelector('#privacy-contribute') === null).to.equal(true);
   expect(status(settings)).to.equal('');
 });

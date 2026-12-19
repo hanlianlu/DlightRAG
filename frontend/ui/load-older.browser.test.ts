@@ -41,7 +41,7 @@ it('offers the next page through one named, busy-aware button', () => {
   expect(button.textContent?.trim()).to.equal('Load older notes');
   expect(button.getAttribute('aria-busy')).to.equal('false');
   expect(button.hasAttribute('aria-disabled')).to.equal(false);
-  expect(button.closest('.notes-more')).not.to.equal(null);
+  expect(button.closest('.notes-more') !== null).to.equal(true);
   button.click();
   expect(loads).to.equal(1);
 
@@ -102,7 +102,7 @@ it('turns a failed page into a retry and says why', () => {
 it('keeps the last announcement after the final page removes the button', () => {
   const {host} = mount({...IDLE, hasOlder: false, outcome: 'loaded'});
 
-  expect(host.querySelector('[data-load-older="notes"]')).to.equal(null);
+  expect(host.querySelector('[data-load-older="notes"]') === null).to.equal(true);
   expect(host.querySelector('[data-load-older-status="notes"]')?.textContent?.trim())
     .to.equal('Loaded 2 older notes.');
 });
@@ -110,7 +110,7 @@ it('keeps the last announcement after the final page removes the button', () => 
 it('says nothing about a first page that is still loading or failed', () => {
   for (const [state, starting] of [['loading', true], ['error', false]] as const) {
     const {host} = mount({state, starting, hasOlder: false, outcome: null});
-    expect(host.querySelector('[data-load-older="notes"]')).to.equal(null);
+    expect(host.querySelector('[data-load-older="notes"]') === null).to.equal(true);
     expect(host.querySelector('[data-load-older-status="notes"]')?.textContent?.trim()).to.equal('');
   }
 });

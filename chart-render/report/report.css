@@ -56,6 +56,23 @@
   --font-size-detail: 0.8125rem;
   --font-size-caption: 0.75rem;
   --gutter: 16px;
+
+  /* The page's measures. `--report-width` is the column the report's content fills. `--measure` is how wide a line of
+     prose may run where a container asks for it (`[data-measure]`): about forty Chinese characters, which are one em
+     each, and for a script of narrower letters the em count that holds about as many characters. A table and a figure
+     are not prose and keep the whole column. The section index (`[data-index]`) is a rail of `--index-width` and
+     `--index-gap` beside the column where the screen is wide enough to leave the column as wide as it was, and a
+     strip under the tabs where it is not. */
+  --report-width: 1120px;
+  --kpi-width: 150px;
+  --kpi-width-wide: 12rem;
+  --measure: 36em;
+  --index-width: 11rem;
+  --index-gap: 2rem;
+}
+
+:root:is(:lang(zh), :lang(ja), :lang(ko)) {
+  --measure: 40em;
 }
 
 :root[data-color-mode='light'] {
@@ -134,7 +151,7 @@ main {
 }
 
 .report {
-  max-width: 1120px;
+  max-width: var(--report-width);
   margin: 0 auto;
   padding: 20px var(--gutter) 48px;
 }
@@ -195,11 +212,14 @@ main {
 
 /* ---- text ------------------------------------------------------------------------------------ */
 
-/* One column: the report's width is the measure. A paragraph, a list and a timeline end where a
-   table, a card and a figure end, so a long note reads against the same edges as the data under
-   it. A narrower measure on the prose (72ch) cut the text at about two thirds of the page and left
-   the rest of the row empty beside a table that ran the whole width; the page's own max-width is
-   what keeps the line readable. */
+/* One column, and a measure for prose where a container asks for it. By default the report's width is the
+   measure: a paragraph, a list and a timeline end where a table, a card and a figure end, so a short note reads
+   against the same edges as the data under it. A long report of prose (`[data-measure]` on its container) holds
+   a line to `--measure`, about forty Chinese characters, because a line of the column's whole width runs to about
+   sixty-five of them and the eye loses its place. The cap is on the text only: a table, a figure, a card and a
+   strip of figures keep the whole column, and a piece of prose inside one of them (a cell, a caption, a timeline
+   entry) is held by that piece's own width, never by the measure, so nothing but the lines of the prose themselves
+   is narrowed. */
 
 .report h1,
 .report h2,
@@ -304,6 +324,12 @@ main {
   line-height: 1.55;
 }
 
+/* A line of prose in a container that holds a measure. A rule here names no table, figure or card: prose in one of
+   those is not a direct line of the container's text. */
+[data-measure] :is(p, ul, ol, dl, .callout):not(:where(.table-wrap, .kpi, figure, .timeline, .tabs, .slicer-bar) *, .timeline) {
+  max-width: var(--measure);
+}
+
 :focus-visible {
   outline: 2px solid var(--color-control-ring);
   outline-offset: 2px;
@@ -332,8 +358,14 @@ figure.chart,
 .kpis {
   display: grid;
   gap: 12px;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--kpi-width)), 1fr));
   margin: 0 0 1.5rem;
+}
+
+/* A few readings with more to say than a figure (a label and a line under it), set side by side where each has the room
+   and stacked where it has not: the same strip with a wider card. */
+.kpis[data-size='wide'] {
+  --kpi-width: var(--kpi-width-wide);
 }
 
 .kpi {
@@ -456,13 +488,17 @@ figure.chart[data-profile='narrow'] .chart-title {
 
 /* ---- tabs -------------------------------------------------------------------------------------- */
 
+/* The sticky bars stack: the runtime says in `--bar-top` how far down each one sits (under the bars before it)
+   and in `--stack` how tall they are together, which the rail of a section index and the headings it jumps to
+   keep clear of. */
 .tabs,
-.slicer-bar {
+.slicer-bar,
+.page-index[data-form='strip'] {
   background: var(--color-bg-base);
   margin-inline: calc(-1 * var(--gutter));
   padding-inline: var(--gutter);
   position: sticky;
-  top: 0;
+  top: var(--bar-top, 0);
   z-index: 20;
 }
 
@@ -525,6 +561,131 @@ figure.chart[data-profile='narrow'] .chart-title {
   left: 10px;
   position: absolute;
   right: 10px;
+}
+
+/* ---- section index: one for each page that asks for it ---------------------------------------------- */
+
+/* The runtime builds `nav.page-index` from the second-level headings a page (`[data-page]` under `[data-index]`)
+   holds outside a disclosure, moves the page's own blocks into `.page-body`, and marks the heading in view with
+   `aria-current`. On a wide screen it is a rail down the left of the page that stays in view; on a narrower one
+   it is a strip of links under the tabs that scrolls sideways and fades at the edge that has more behind it. The
+   strip is a sticky bar, so it holds the room it takes under the bars above it and never over the text: a heading
+   a link jumps to stops below all of them (`scroll-margin-top`). */
+
+.page-index ol {
+  display: flex;
+  gap: 2px;
+  list-style: none;
+  margin: 0;
+  overflow-x: auto;
+  padding: 0;
+  scrollbar-width: none;
+}
+
+.page-index ol::-webkit-scrollbar {
+  display: none;
+}
+
+.page-index[data-form='strip'] {
+  border-bottom: 1px solid var(--color-divider);
+  margin-bottom: 12px;
+  padding-block: 4px;
+}
+
+.page-index li {
+  flex: none;
+  margin: 0;
+}
+
+.page-index a {
+  border-radius: var(--radius-control);
+  color: var(--color-text-muted);
+  display: block;
+  font-size: var(--font-size-detail);
+  line-height: 1.35;
+  min-height: 36px;
+  padding: 7px 12px;
+  text-decoration: none;
+}
+
+/* The bold label's width is reserved, so the heading in view never moves its neighbours. */
+.page-index a::after {
+  content: attr(data-label);
+  display: block;
+  font-weight: 600;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+}
+
+.page-index a:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-text-primary);
+}
+
+.page-index a[aria-current='location'] {
+  background: var(--color-accent-ghost);
+  color: var(--color-text-primary);
+  font-weight: 600;
+}
+
+.page-index ol[data-overflow~='end'] {
+  mask-image: linear-gradient(to right, black calc(100% - 28px), transparent);
+}
+
+.page-index ol[data-overflow~='start'] {
+  mask-image: linear-gradient(to left, black calc(100% - 28px), transparent);
+}
+
+.page-index ol[data-overflow~='start'][data-overflow~='end'] {
+  mask-image: linear-gradient(to right, transparent, black 28px, black calc(100% - 28px), transparent);
+}
+
+.report [data-page] h2 {
+  scroll-margin-top: calc(var(--stack, 0px) + 16px);
+}
+
+/* The rail is for a screen wide enough to leave the column as wide as it is without one, which the runtime decides
+   once, in one place (`RAIL_QUERY`: the column, the rail and the gap between them, and the gutters), and says in
+   `data-indexed` on the report and `data-form` on each index. The stylesheet follows the attribute and states no
+   breakpoint of its own. */
+.report[data-indexed='rail'] {
+  max-width: calc(var(--report-width) + var(--index-width) + var(--index-gap));
+}
+
+.report[data-indexed='rail'] [data-page].has-index {
+  column-gap: var(--index-gap);
+  display: grid;
+  grid-template-columns: var(--index-width) minmax(0, 1fr);
+}
+
+.page-index[data-form='rail'] {
+  align-self: start;
+  margin-top: 2rem; /* the first heading's own margin, so the rail starts level with it */
+  max-height: calc(100vh - var(--stack, 0px) - 32px);
+  overflow-y: auto;
+  position: sticky;
+  top: calc(var(--stack, 0px) + 16px);
+}
+
+.page-index[data-form='rail'] ol {
+  display: block;
+  overflow: visible;
+}
+
+.page-index[data-form='rail'] a {
+  border-left: 2px solid transparent;
+  border-radius: 0 var(--radius-control) var(--radius-control) 0;
+  padding: 6px 10px;
+}
+
+.page-index[data-form='rail'] a[aria-current='location'] {
+  background: transparent;
+  border-left-color: var(--color-accent-action);
+}
+
+.page-body > :first-child {
+  margin-top: 0;
 }
 
 /* ---- slicers ----------------------------------------------------------------------------------- */
@@ -712,6 +873,22 @@ figure.chart[data-profile='narrow'] .chart-title {
   }
 }
 
+/* The focus ring of a slider is on its handle: a ring round the whole control reads as an input box, and the control is
+   a track. */
+.slicer-range:focus-visible {
+  outline: 0;
+}
+
+.slicer-range:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid var(--color-control-ring);
+  outline-offset: 2px;
+}
+
+.slicer-range:focus-visible::-moz-range-thumb {
+  outline: 2px solid var(--color-control-ring);
+  outline-offset: 2px;
+}
+
 .slicer-range::-webkit-slider-runnable-track {
   background: linear-gradient(
     to right,
@@ -762,6 +939,46 @@ figure.chart[data-profile='narrow'] .chart-title {
 
 .slicer-ends > span {
   max-width: 48%;
+}
+
+/* A what-if slider (`table[data-whatif]`, built by the runtime) is the range input above with its stops named in words: the
+   position it is at in the head, a tick under the track for each stop and the base's longer and named, and the figures
+   of that position read out below as readings (`.kpis`). */
+.whatif .slicer-ends {
+  position: relative;
+}
+
+.whatif .whatif-base,
+.whatif .whatif-tick {
+  left: calc(var(--thumb) / 2 + (100% - var(--thumb)) * var(--at, 0));
+  position: absolute;
+}
+
+.whatif .whatif-base {
+  padding-top: 8px;
+  transform: translateX(-50%);
+}
+
+.whatif .whatif-tick {
+  background: var(--color-border-strong);
+  height: 4px;
+  top: -6px;
+  transform: translateX(-50%);
+  width: 1px;
+}
+
+.whatif .whatif-tick-base {
+  background: var(--color-accent-action);
+  height: 10px;
+  top: -6px;
+}
+
+.whatif-readout {
+  margin: 12px 0 0;
+}
+
+table[data-whatif] tr[data-current] td {
+  background: var(--color-accent-ghost);
 }
 
 /* ---- tables ------------------------------------------------------------------------------------ */
@@ -819,6 +1036,79 @@ figure.chart[data-profile='narrow'] .chart-title {
 .table-wrap .num,
 .table-wrap .label {
   white-space: nowrap;
+}
+
+/* A table of three columns or more is a wide table (the runtime marks it `data-rows`): its numbers and labels are held
+   whole, so on a phone it does not fit, and each row becomes a card, every cell under the name of its column. The
+   header row stays in the page for a reader who listens, and leaves the screen. A table of two columns is a list of
+   pairs and stays a table; its labels are let wrap, and its numbers still are not. Print restores every table. */
+@media screen and (max-width: 719px) {
+  .table-wrap:not([data-rows]) th,
+  .table-wrap:not([data-rows]) .label {
+    white-space: normal;
+  }
+
+  .table-wrap[data-rows] {
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .table-wrap[data-rows] :is(table, tbody) {
+    display: block;
+  }
+
+  .table-wrap[data-rows] thead {
+    clip-path: inset(50%);
+    height: 1px;
+    overflow: hidden;
+    position: absolute;
+    width: 1px;
+  }
+
+  .table-wrap[data-rows] tbody tr {
+    background: var(--color-bg-surface);
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-card);
+    display: block;
+    margin: 0 0 8px;
+    padding: 4px 14px;
+  }
+
+  .table-wrap[data-rows] tbody tr td {
+    align-items: baseline;
+    border-bottom: 1px solid var(--color-divider);
+    display: grid;
+    gap: 2px 12px;
+    grid-template-columns: minmax(5.5rem, 38%) minmax(0, 1fr);
+    padding: 8px 0;
+    white-space: normal;
+  }
+
+  .table-wrap[data-rows] tbody tr td:last-child {
+    border-bottom: 0;
+  }
+
+  .table-wrap[data-rows] tbody tr td::before {
+    color: var(--color-text-muted);
+    content: attr(data-label);
+    content: attr(data-label) / '';
+    font-size: var(--font-size-caption);
+    font-weight: 600;
+    text-align: left;
+    white-space: normal;
+  }
+
+  .table-wrap[data-rows] tbody tr td:first-child {
+    color: var(--color-text-primary);
+    font-weight: 600;
+  }
+
+  .table-wrap[data-rows] .num {
+    white-space: nowrap;
+  }
 }
 
 /* ---- timeline ---------------------------------------------------------------------------------- */
@@ -1091,6 +1381,152 @@ figure.chart[data-profile='narrow'] .chart-title {
   border-radius: 50%;
 }
 
+/* ---- disclosure and citations: a native details, opened by a click or a key with no script, and a pointer to the line
+   a text rests on ------------------------------------------------------------------------------------------- */
+
+.report summary {
+  color: var(--color-accent-text);
+  cursor: pointer;
+  font-size: var(--font-size-detail);
+  font-weight: 600;
+  width: fit-content;
+}
+
+.report details[open] > summary {
+  margin-bottom: 0.5rem;
+}
+
+.report .cite {
+  color: var(--color-accent-text);
+  font-size: var(--font-size-caption);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.report a.cite {
+  text-decoration: none;
+}
+
+.report b.cite:target {
+  background: var(--color-accent-surface);
+  border-radius: 4px;
+}
+
+/* ---- sources: a figure that opens where it was read from ---------------------------------------------------- */
+
+/* The runtime makes a marked figure (`.src[data-src]`) a button, a dotted line under it saying it opens. The popover
+   is one element shared by every figure, set beside the one that opened it: a card of the figure's source (the words
+   of it, each document's address and days, and the passage), under the figure on a wide screen and a sheet along
+   the bottom of a narrow one. It floats above the text, so it has a tone and a hairline, as a card has, and no
+   shadow. What it inherits from a table cell (a held line, a right edge, a tabular figure) it sets back. */
+
+.src-open {
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  font-variant-numeric: inherit;
+  letter-spacing: inherit;
+  padding: 0 1px;
+  text-align: inherit;
+  text-decoration: underline dotted;
+  text-decoration-color: var(--color-accent-action);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.25em;
+}
+
+.src-open:hover,
+.src-open[aria-expanded='true'] {
+  background: var(--color-accent-ghost);
+}
+
+.source-pop {
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-card);
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-detail);
+  font-variant-numeric: normal;
+  font-weight: 400;
+  line-height: 1.55;
+  margin: 0;
+  max-height: min(60vh, 28rem);
+  max-width: min(32rem, calc(100vw - 2 * var(--gutter)));
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 12px 16px;
+  text-align: left;
+  white-space: normal;
+  width: max-content;
+}
+
+.source-pop[data-sheet='true'] {
+  inset: auto var(--gutter) var(--gutter);
+  max-width: none;
+  width: auto;
+}
+
+.source-pop p {
+  margin: 0 0 0.6em;
+}
+
+.source-head {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.source-title {
+  color: var(--color-text-primary);
+}
+
+.source-close {
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-control);
+  color: var(--color-text-muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 1.25rem;
+  line-height: 1;
+  min-height: 36px;
+  min-width: 36px;
+}
+
+.source-close:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-text-primary);
+}
+
+.source-label {
+  color: var(--color-text-muted);
+  display: block;
+  font-size: var(--font-size-caption);
+  font-weight: 600;
+}
+
+.source-url {
+  display: block;
+  font-family: ui-monospace, 'SF Mono', menlo, consolas, monospace;
+  font-size: var(--font-size-caption);
+  user-select: all;
+}
+
+.source-days {
+  color: var(--color-text-muted);
+  display: block;
+  font-size: var(--font-size-caption);
+}
+
+.source-quote {
+  border-left: 2px solid var(--color-accent-border);
+  margin: 0;
+  padding-left: 12px;
+}
+
 /* ---- print and motion --------------------------------------------------------------------------- */
 
 @media print {
@@ -1100,8 +1536,22 @@ figure.chart[data-profile='narrow'] .chart-title {
 
   .tabs,
   .slicer-bar,
-  .slicer-reset {
+  .slicer-reset,
+  .page-index,
+  .source-pop {
     display: none !important;
+  }
+
+  .src-open {
+    text-decoration: none;
+  }
+
+  .report[data-indexed] {
+    max-width: var(--report-width);
+  }
+
+  .report[data-indexed] [data-page].has-index {
+    display: block;
   }
 
   figure.chart,

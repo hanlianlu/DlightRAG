@@ -5,7 +5,9 @@
  * which has an answer the reader has not opened yet. Read-only: nothing here accepts an action.
  * The wire format and the item's fields are frozen in docs/research/background-callbacks/p0-design.md.
  * `goalRound` states that the Run is a goal round's continuation, which is activity like any other
- * but not a completion the page should announce; the unread marker stays.
+ * but not a completion the page should announce; the unread marker stays. `quiet` states that the Run is
+ * a Schedule's Fire's that told its owner nothing: it is activity, but no news, so it leaves no unread
+ * marker and announces nothing.
  */
 
 import * as v from 'valibot';
@@ -25,6 +27,7 @@ const runActivity = v.pipe(
     started_at: v.nullable(v.string()),
     finished_at: v.nullable(v.string()),
     goal_round: v.boolean(),
+    quiet: v.boolean(),
   }),
   v.transform((wire) => ({
     runId: wire.run_id,
@@ -36,6 +39,7 @@ const runActivity = v.pipe(
     startedAt: wire.started_at,
     finishedAt: wire.finished_at,
     goalRound: wire.goal_round,
+    ...(wire.quiet ? {quiet: true as const} : {}),
   })),
 );
 export type RunActivity = v.InferOutput<typeof runActivity>;

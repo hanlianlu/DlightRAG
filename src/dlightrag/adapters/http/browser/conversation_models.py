@@ -8,7 +8,7 @@ from uuid import UUID
 from pydantic import Field, field_validator
 
 from dlightrag.adapters.http.browser.presentation import AnswerPresentation
-from dlightrag.application.answer.client_contracts import ClientContractModel
+from dlightrag.application.answer.client_contracts import ClientContractModel, ReportedTimezone
 from dlightrag.application.answer.feedback import FeedbackValue
 from dlightrag.application.runs import RunStatus
 from dlightrag.application.web_conversations.models import AgentspaceChange, CommandTone
@@ -54,6 +54,8 @@ class WebRunActivity(ClientContractModel):
     started_at: datetime.datetime | None = None
     finished_at: datetime.datetime | None = None
     goal_round: bool
+    # True for a Run a Schedule's Fire started that told its owner nothing: activity, but no news.
+    quiet: bool = False
 
 
 class WebRunActivityPage(ClientContractModel):
@@ -95,12 +97,13 @@ class ConversationTurn(ClientContractModel):
     usage: dict[str, Any] = Field(default_factory=dict)
     error_kind: str | None = None
     error_message: str | None = None
-    child_count: int = 0
     # The Session `sequence` of the message the Run answered with, which the feedback routes name
     # to judge it. Null until the Run has answered.
     answer_sequence: int | None = None
     # The owner's judgement of that message. Null while they have given none.
     feedback: TurnFeedback | None = None
+    # A turn a Schedule's Fire started that told its owner nothing: the page folds it into a quiet line.
+    quiet: bool = False
     created_at: datetime.datetime
 
 
@@ -171,6 +174,21 @@ class ConversationCommand(ClientContractModel):
     result_data: dict[str, Any] | None = None
 
 
+class ConversationMessage(ClientContractModel):
+    """One message between two conversations of the same owner, ordered against turns by its
+    sequence. ``text`` and the other conversation's title are another conversation's Agent's
+    words as the reader's view shows them: data, never the owner's own."""
+
+    message_id: str
+    sequence: int
+    direction: Literal["received", "sent"]
+    other_conversation_id: str | None = None
+    other_title: str | None = None
+    text: str
+    wake: bool
+    created_at: datetime.datetime
+
+
 class ConversationCommandResponse(ClientContractModel):
     """The command one invocation executed and persisted."""
 
@@ -184,12 +202,21 @@ class ConversationCommandRequest(ClientContractModel):
     input: str = Field(max_length=8_000)
     #: The composer's current workspaces; a command that starts a goal round continues them.
     workspaces: list[str] | None = None
+    #: The reader chose to begin this conversation independent of their others: honored for a
+    #: conversation with no turn, which a goal's first round is.
+    independent: bool = False
+    #: The IANA time zone of the browser, as an answer submission carries it: a goal's first round
+    #: states its start in it beside UTC, and so does every round after it.
+    timezone: ReportedTimezone = None
 
 
 class ConversationHistory(ClientContractModel):
     conversation: ConversationSummary
+    #: The conversation was begun independent of the owner's other conversations, and every turn is.
+    independent: bool = False
     turns: list[ConversationTurn]
     commands: list[ConversationCommand] = Field(default_factory=list)
+    messages: list[ConversationMessage] = Field(default_factory=list)
     next_cursor: str | None = None
 
 

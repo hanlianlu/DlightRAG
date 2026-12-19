@@ -323,11 +323,11 @@ async def test_stream_consumer_abandonment_closes_provider_iterator(monkeypatch)
     }
 
 
-class _ModeDecision(BaseModel):
-    mode: str
+class _Verdict(BaseModel):
+    label: str
 
 
-_MODE_OUTPUT = StructuredOutput(name="answer_mode", schema=_ModeDecision)
+_VERDICT_OUTPUT = StructuredOutput(name="verdict", schema=_Verdict)
 
 
 def test_auto_openai_compat_prefers_json_schema() -> None:
@@ -337,7 +337,7 @@ def test_auto_openai_compat_prefers_json_schema() -> None:
         base_url="https://openrouter.ai/api/v1",
         structured_output="auto",
     )
-    fmt = structured_response_format(_MODE_OUTPUT, settings)
+    fmt = structured_response_format(_VERDICT_OUTPUT, settings)
     assert fmt["type"] == "json_schema"
 
 
@@ -347,7 +347,7 @@ def test_explicit_json_object_stays_json_object() -> None:
         model="compat",
         structured_output="json_object",
     )
-    assert structured_response_format(_MODE_OUTPUT, settings) == {"type": "json_object"}
+    assert structured_response_format(_VERDICT_OUTPUT, settings) == {"type": "json_object"}
 
 
 async def test_json_object_folds_hint_into_system(monkeypatch) -> None:
@@ -372,10 +372,10 @@ async def test_json_object_folds_hint_into_system(monkeypatch) -> None:
     )
     await model(
         messages=[
-            {"role": "system", "content": "Pick a mode."},
+            {"role": "system", "content": "Pick a label."},
             {"role": "user", "content": "q"},
         ],
-        structured_output=_MODE_OUTPUT,
+        structured_output=_VERDICT_OUTPUT,
     )
     sent = seen["messages"]
     assert sent[0]["role"] == "system"
@@ -418,8 +418,8 @@ async def test_json_schema_failure_retries_json_object_with_system_hint(monkeypa
         telemetry=NOOP_TELEMETRY,
     )
     await model(
-        messages=[{"role": "system", "content": "Pick a mode."}],
-        structured_output=_MODE_OUTPUT,
+        messages=[{"role": "system", "content": "Pick a label."}],
+        structured_output=_VERDICT_OUTPUT,
     )
     assert calls[0]["response_format"]["type"] == "json_schema"
     assert "json" not in calls[0]["messages"][0]["content"].casefold()
@@ -455,8 +455,8 @@ async def test_json_schema_unrelated_failure_is_not_retried(monkeypatch) -> None
 
     with pytest.raises(RuntimeError, match="context length exceeded"):
         await model(
-            messages=[{"role": "system", "content": "Pick a mode."}],
-            structured_output=_MODE_OUTPUT,
+            messages=[{"role": "system", "content": "Pick a label."}],
+            structured_output=_VERDICT_OUTPUT,
         )
 
     assert len(calls) == 1
@@ -498,8 +498,8 @@ async def test_stream_retries_json_object_when_json_schema_type_is_unavailable(
         telemetry=NOOP_TELEMETRY,
     )
     stream = await model(
-        messages=[{"role": "system", "content": "Pick a mode."}],
-        structured_output=_MODE_OUTPUT,
+        messages=[{"role": "system", "content": "Pick a label."}],
+        structured_output=_VERDICT_OUTPUT,
         stream=True,
     )
     result = [token async for token in stream]
@@ -550,10 +550,10 @@ async def test_json_schema_type_rejection_does_not_poison_other_endpoints(
         scheduler=ModelScheduler(max_concurrency=1),
         telemetry=NOOP_TELEMETRY,
     )
-    messages = [{"role": "system", "content": "Pick a mode."}]
+    messages = [{"role": "system", "content": "Pick a label."}]
 
-    await broken(messages=messages, structured_output=_MODE_OUTPUT)
-    await healthy(messages=messages, structured_output=_MODE_OUTPUT)
+    await broken(messages=messages, structured_output=_VERDICT_OUTPUT)
+    await healthy(messages=messages, structured_output=_VERDICT_OUTPUT)
 
     assert calls == [
         ("broken", "json_schema"),
@@ -571,7 +571,7 @@ async def test_schema_validation_rejection_retries_without_being_remembered(
         async def complete(self, **kwargs: Any) -> str:
             calls.append(kwargs)
             if kwargs.get("response_format", {}).get("type") == "json_schema":
-                raise RuntimeError("Invalid schema for response_format 'answer_mode'")
+                raise RuntimeError("Invalid schema for response_format 'verdict'")
             return "{}"
 
         async def aclose(self) -> None:
@@ -590,10 +590,10 @@ async def test_schema_validation_rejection_retries_without_being_remembered(
     model = CompletionModel(
         settings, scheduler=ModelScheduler(max_concurrency=1), telemetry=NOOP_TELEMETRY
     )
-    messages = [{"role": "system", "content": "Pick a mode."}]
+    messages = [{"role": "system", "content": "Pick a label."}]
 
-    await model(messages=messages, structured_output=_MODE_OUTPUT)
-    await model(messages=messages, structured_output=_MODE_OUTPUT)
+    await model(messages=messages, structured_output=_VERDICT_OUTPUT)
+    await model(messages=messages, structured_output=_VERDICT_OUTPUT)
 
     # A schema complaint earns one retry each time, but no standing capability
     # verdict: the endpoint keeps getting a chance to serve the strict schema.
@@ -635,10 +635,10 @@ async def test_remembered_rejection_is_reused_across_instances_and_modes(
         scheduler=ModelScheduler(max_concurrency=1),
         telemetry=NOOP_TELEMETRY,
     )
-    messages = [{"role": "system", "content": "Pick a mode."}]
+    messages = [{"role": "system", "content": "Pick a label."}]
 
-    await auto(messages=messages, structured_output=_MODE_OUTPUT)
-    await explicit(messages=messages, structured_output=_MODE_OUTPUT)
+    await auto(messages=messages, structured_output=_VERDICT_OUTPUT)
+    await explicit(messages=messages, structured_output=_VERDICT_OUTPUT)
 
     # The first call learns the endpoint's transport; later calls skip the 400.
     assert [call["response_format"]["type"] for call in calls] == [

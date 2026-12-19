@@ -1,9 +1,9 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 # DlightRAG - multimodal RAG
 
-ARG UV_VERSION=0.13.13
+ARG UV_VERSION=0.14.0
 
-FROM python:3.14.10-slim-trixie AS uv-bin
+FROM python:3.14.11-slim-trixie AS uv-bin
 ARG UV_VERSION
 RUN python -m pip install --no-cache-dir "uv==${UV_VERSION}"
 
@@ -11,7 +11,7 @@ RUN python -m pip install --no-cache-dir "uv==${UV_VERSION}"
 # `rg` and `fd` they find on their PATH, and the one place their versions are decided (ADR 0122).
 # Each archive is checked against the SHA-256 GitHub publishes for it; raise a version and its two
 # digests together.
-FROM python:3.14.10-slim-trixie AS search-tools
+FROM python:3.14.11-slim-trixie AS search-tools
 ARG TARGETARCH
 ARG RIPGREP_VERSION=16.0.0
 ARG FD_VERSION=10.5.2
@@ -36,7 +36,7 @@ RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
     && tar -xzf fd.tar.gz --strip-components=1 -C /search-tools --wildcards '*/fd'
 
 # Match GitHub Actions so one npm version produces the same cross-platform lock behavior.
-FROM node:26.14.0-slim AS frontend
+FROM node:26.15.1-slim AS frontend
 WORKDIR /app
 COPY frontend/package.json frontend/package-lock.json frontend/
 RUN --mount=type=cache,target=/root/.npm npm --prefix frontend ci
@@ -44,7 +44,7 @@ COPY frontend/ frontend/
 # Vite writes HTML and hashed assets into ../src/dlightrag/adapters/http/browser/static/app, which the wheel picks up.
 RUN npm --prefix frontend run build
 
-FROM python:3.14.10-slim-trixie AS builder
+FROM python:3.14.11-slim-trixie AS builder
 
 WORKDIR /app
 ENV UV_LINK_MODE=copy
@@ -78,7 +78,7 @@ RUN TIKTOKEN_CACHE_DIR=/opt/tiktoken /app/.venv/bin/python -c "import tiktoken; 
 # statically, so the license files of every crate the locked build used ship with it, one
 # directory per crate.
 FROM rust:1.100.1-slim-trixie AS resvg
-ARG RESVG_VERSION=0.50.0
+ARG RESVG_VERSION=0.51.0
 RUN cargo install --locked resvg --version ${RESVG_VERSION} --root /out \
     && mkdir -p /out/licenses \
     && cd /usr/local/cargo/registry/src/*/ \
@@ -89,7 +89,7 @@ RUN cargo install --locked resvg --version ${RESVG_VERSION} --root /out \
 # Charts: ECharts draws on the image's node, so only echarts.min.js and its licenses ship, beside
 # the two commands (echarts-render, html-report), the one palette and house theme they share, and
 # the report runtime.
-FROM node:26.14.0-slim AS chart-render
+FROM node:26.15.1-slim AS chart-render
 WORKDIR /build
 COPY chart-render/package.json chart-render/package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund \
@@ -106,7 +106,7 @@ RUN chmod 755 /out/echarts_render.py /out/html_report.py
 # commit and one source-sans commit and checked by digest. A remote ADD arrives 0600, unreadable to
 # app, and ADD --chmod leaves its parent directory closed, so the files are opened here before the
 # final stage copies them; scripts/install-fonts.sh installs this same set on a development machine.
-FROM python:3.14.10-slim-trixie AS fonts
+FROM python:3.14.11-slim-trixie AS fonts
 ARG NOTO_CJK=https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans
 ARG SOURCE_SANS=https://raw.githubusercontent.com/adobe-fonts/source-sans/87b37a2daaed80fcb8e8ccb0085c4d72ddade12e
 ADD --checksum=sha256:faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9 ${NOTO_CJK}/SubsetOTF/SC/NotoSansSC-Regular.otf /fonts/NotoSansSC-Regular.otf
@@ -123,7 +123,7 @@ ADD --checksum=sha256:7978291fc1bf314db887e0366853b33c5cf2e964c7b95cfb9ce403a6ec
 ADD --checksum=sha256:56af9b9c6715597e458284a474dc118a50a4150e9d547c70f7b4a33c3e6a9328 ${SOURCE_SANS}/LICENSE.md /fonts/LICENSE-source-sans-3.md
 RUN chmod 755 /fonts && chmod 644 /fonts/*
 
-FROM python:3.14.10-slim-trixie
+FROM python:3.14.11-slim-trixie
 LABEL maintainer="HanlianLyu"
 
 WORKDIR /app

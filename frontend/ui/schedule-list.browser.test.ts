@@ -60,7 +60,7 @@ it('titles itself Scheduled, draws each Schedule as one button row, and auto-sel
   await detailOpen(sidebar, 'schedule-weekly-review');
 
   // Single primary workspace dialog — no stacked list+detail dialogs.
-  expect(sidebar.querySelectorAll('dl-schedule-dialogs dialog[open]')).to.have.length(1);
+  expect(sidebar.querySelectorAll('dl-schedule-dialogs dialog[open]').length).to.equal(1);
   expect(dialog.querySelector('h2')!.textContent).to.equal('Scheduled');
   expect(dialog.querySelector('#schedule-pane-title')!.textContent).to.equal('Weekly review');
   expect(rows.map((item) => item.dataset.scheduleId)).to.deep.equal(['schedule-weekly-review', 'schedule-filing-watch', 'schedule-launch']);
@@ -73,7 +73,7 @@ it('titles itself Scheduled, draws each Schedule as one button row, and auto-sel
     const button = item.querySelector('button')!;
     expect(item.tagName).to.equal('LI');
     expect(button.classList.contains('dl-nav-item') && button.classList.contains('dl-nav-item--list')).to.equal(true);
-    expect(item.querySelectorAll('button')).to.have.length(1);
+    expect(item.querySelectorAll('button').length).to.equal(1);
     // Named by both lines it shows (axe holds a name to the words on the row), so it carries no name of its own.
     expect(button.hasAttribute('aria-label') || button.hasAttribute('aria-labelledby')).to.equal(false);
   }
@@ -84,7 +84,7 @@ it('titles itself Scheduled, draws each Schedule as one button row, and auto-sel
   expect(text(rows[1]!.querySelector('[data-meta]'))).to.equal('Weekdays at 07:30 · Paused');
   expect(text(rows[2]!.querySelector('[data-meta]'))).to.match(/^Once on .* · Done$/);
   // The list column carries no per-row actions, only the pinned New schedule primary CTA.
-  expect(dialog.querySelector('dl-schedule-list [data-action], dl-schedule-list dl-menu')).to.equal(null);
+  expect(dialog.querySelector('dl-schedule-list [data-action], dl-schedule-list dl-menu') === null).to.equal(true);
   expect(text(dialog.querySelector('dl-schedule-list [data-new]'))).to.equal('New schedule');
   expect(dialog.querySelector('dl-schedule-list [data-new]')!.classList.contains('dl-btn-primary')).to.equal(true);
 });
@@ -103,7 +103,7 @@ it('switches the right pane in place on a single click without stacking dialogs,
   await detailOpen(sidebar, 'schedule-filing-watch');
 
   expect(asks).to.deep.equal([{intent: 'open', scheduleId: 'schedule-filing-watch', trigger: rowButton(sidebar, 'schedule-filing-watch')}]);
-  expect(sidebar.querySelectorAll('dl-schedule-dialogs dialog[open]')).to.have.length(1);
+  expect(sidebar.querySelectorAll('dl-schedule-dialogs dialog[open]').length).to.equal(1);
   expect(dialog.querySelector('#schedule-pane-title')!.textContent).to.equal('Filing watch');
   expect(rowButton(sidebar, 'schedule-filing-watch').getAttribute('aria-current')).to.equal('page');
   expect(rowButton(sidebar, 'schedule-weekly-review').hasAttribute('aria-current')).to.equal(false);
@@ -111,13 +111,13 @@ it('switches the right pane in place on a single click without stacking dialogs,
   // Roving keyboard navigation across the left list rows.
   rowButton(sidebar, 'schedule-weekly-review').focus();
   await sendKeys({press: 'ArrowDown'});
-  expect(document.activeElement).to.equal(rowButton(sidebar, 'schedule-filing-watch'));
+  expect(document.activeElement === rowButton(sidebar, 'schedule-filing-watch')).to.equal(true);
   await sendKeys({press: 'End'});
-  expect(document.activeElement).to.equal(rowButton(sidebar, 'schedule-launch'));
+  expect(document.activeElement === rowButton(sidebar, 'schedule-launch')).to.equal(true);
   await sendKeys({press: 'ArrowDown'});
-  expect(document.activeElement).to.equal(rowButton(sidebar, 'schedule-weekly-review'));
+  expect(document.activeElement === rowButton(sidebar, 'schedule-weekly-review')).to.equal(true);
   await sendKeys({press: 'Home'});
-  expect(document.activeElement).to.equal(rowButton(sidebar, 'schedule-weekly-review'));
+  expect(document.activeElement === rowButton(sidebar, 'schedule-weekly-review')).to.equal(true);
 });
 
 it('names the cadence alone for an active Schedule the server has no next slot for', async () => {
@@ -138,9 +138,9 @@ it('says in one quiet sentence that nothing is scheduled, and still offers New s
   const note = dialog.querySelector('[data-empty]')!;
   expect([note.tagName, note.classList.contains('dl-note')]).to.deep.equal(['P', true]);
   expect(text(note)).to.equal('Nothing is scheduled yet. Ask the Agent in a chat, or add one here.');
-  expect(dialog.querySelector('dl-schedule-list ul')).to.equal(null);
+  expect(dialog.querySelector('dl-schedule-list ul') === null).to.equal(true);
   expect(dialog.querySelector<HTMLButtonElement>('[data-new]')!.disabled).to.equal(false);
-  expect(dialog.querySelector('[data-pane-empty]')).not.to.equal(null);
+  expect(dialog.querySelector('[data-pane-empty]') !== null).to.equal(true);
 });
 
 it('says it is loading while the list is being read, with no New schedule until it has been', async () => {
@@ -153,7 +153,7 @@ it('says it is loading while the list is being read, with no New schedule until 
   const dialog = await listOpen(sidebar);
 
   expect(text(dialog.querySelector('[data-body]'))).to.equal('Loading schedules…');
-  expect(dialog.querySelector('[data-empty]'), 'not "nothing is scheduled" before it is known').to.equal(null);
+  expect(dialog.querySelector('[data-empty]') === null, 'not "nothing is scheduled" before it is known').to.equal(true);
   expect(dialog.querySelector<HTMLButtonElement>('[data-new]')!.disabled).to.equal(true);
   release(scheduleList([WEEKLY]));
 
@@ -232,8 +232,8 @@ it('follows the store while it is open: a Schedule the Agent adds appears at onc
   await handles.schedules.refresh();
   const rows = await rowsShown(sidebar, 2);
   expect(rows.map((item) => item.dataset.scheduleId)).to.deep.equal(['schedule-weekly-review', 'schedule-filing-watch']);
-  expect(rows[0]!.querySelector('button'), 'the row that was there is still its own button').to.equal(button);
-  expect(document.activeElement, 'and keeps focus').to.equal(button);
+  expect(rows[0]!.querySelector('button') === button, 'the row that was there is still its own button').to.equal(true);
+  expect(document.activeElement === button, 'and keeps focus').to.equal(true);
   await waitFor(() => count() === 'Scheduled 2');
 
   current = [PAUSED];
@@ -267,7 +267,7 @@ it('tells a reader who is not looking how many there are, and tells them again w
   current = [];
   await handles.schedules.refresh();
   await waitFor(() => text(line) === 'No schedules');
-  expect(line, 'one line, updated in place, which is what a screen reader listens for').to.equal(dialog.querySelector('[data-count-status]'));
+  expect(line === dialog.querySelector('[data-count-status]'), 'one line, updated in place, which is what a screen reader listens for').to.equal(true);
 });
 
 it('keeps focus in the list when the row that had it goes: on the first row left, or on New schedule when none is', async () => {
@@ -294,7 +294,7 @@ it('leaves focus alone when a row that is not the one it is on goes', async () =
   handles.schedules.drop('schedule-filing-watch');
   await rowsShown(sidebar, 1);
 
-  expect(document.activeElement).to.equal(rowButton(sidebar, 'schedule-weekly-review'));
+  expect(document.activeElement === rowButton(sidebar, 'schedule-weekly-review')).to.equal(true);
 });
 
 it('reads the list again each time it opens, so a tab left open shows what the Agent has made since', async () => {
@@ -329,7 +329,7 @@ it('closes the whole Scheduled workspace on one Close click or Escape in Detail,
   add.scrollIntoView({block: 'center'});
   await press(add);
   await formOpen(sidebar);
-  expect(sidebar.querySelectorAll('dl-schedule-dialogs dialog[open]')).to.have.length(1);
+  expect(sidebar.querySelectorAll('dl-schedule-dialogs dialog[open]').length).to.equal(1);
   expect(dialog.querySelector('#schedule-pane-title')!.textContent).to.equal('New schedule');
 
   // Escape in Form mode cancels the form and keeps the workspace open, returning focus to New schedule.
@@ -404,7 +404,7 @@ it('offers Clear done when completed schedules exist, confirms with count, delet
   expect(text(confirm.querySelector('p'))).to.equal('This deletes their schedule records and run logs. The conversations their runs wrote stay.');
   confirm.querySelector<HTMLButtonElement>('button[value=cancel]')!.click();
   await waitFor(() => !confirm.open);
-  expect(dialog.querySelectorAll('dl-schedule-list [data-schedule-id]')).to.have.length(3);
+  expect(dialog.querySelectorAll('dl-schedule-list [data-schedule-id]').length).to.equal(3);
 
   // Confirm clears all completed schedules and hides Clear done.
   clearBtn.click();
@@ -414,7 +414,7 @@ it('offers Clear done when completed schedules exist, confirms with count, delet
   await rowsShown(sidebar, 1);
   expect(asked(api, 'DELETE', '/web/api/schedules/schedule-old-release')).to.have.length(1);
   expect(asked(api, 'DELETE', '/web/api/schedules/schedule-launch')).to.have.length(1);
-  expect(dialog.querySelector('dl-schedule-list [data-clear-done]')).to.equal(null);
+  expect(dialog.querySelector('dl-schedule-list [data-clear-done]') === null).to.equal(true);
   await waitFor(() => noticeOf(shell) === 'Cleared 2 completed schedules.');
   document.body.replaceChildren();
 
@@ -475,21 +475,21 @@ it('supports Select mode with label+checkbox rows, Select all/Deselect all, prun
 
   // Header swaps to Select all + Cancel, Clear done is hidden, footer swaps to .dl-bulk-bar, rows become labels with checkboxes.
   await waitFor(() => dialog.querySelector('dl-schedule-list [data-bulk-bar]') !== null);
-  expect(dialog.querySelector('dl-schedule-list [data-clear-done]')).to.equal(null);
-  expect(dialog.querySelector('dl-schedule-list [data-select-toggle]')).to.equal(null);
-  expect(dialog.querySelector('dl-schedule-list [data-new]')).to.equal(null);
+  expect(dialog.querySelector('dl-schedule-list [data-clear-done]') === null).to.equal(true);
+  expect(dialog.querySelector('dl-schedule-list [data-select-toggle]') === null).to.equal(true);
+  expect(dialog.querySelector('dl-schedule-list [data-new]') === null).to.equal(true);
   expect(text(dialog.querySelector('dl-schedule-list [data-select-all]'))).to.equal('Select all');
   expect(text(dialog.querySelector('dl-schedule-list [data-select-cancel]'))).to.equal('Cancel');
   expect(text(dialog.querySelector('dl-schedule-list [data-bulk-count]'))).to.equal('0 selected');
-  expect(dialog.querySelector('dl-schedule-list [data-bulk-pause]')).to.equal(null);
-  expect(dialog.querySelector('dl-schedule-list [data-bulk-resume]')).to.equal(null);
+  expect(dialog.querySelector('dl-schedule-list [data-bulk-pause]') === null).to.equal(true);
+  expect(dialog.querySelector('dl-schedule-list [data-bulk-resume]') === null).to.equal(true);
   expect(dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-bulk-delete]')!.disabled).to.equal(true);
 
   const rows = [...dialog.querySelectorAll<HTMLElement>('dl-schedule-list [data-schedule-id]')];
   for (const item of rows) {
     const label = item.querySelector('label')!;
     const checkbox = label.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    expect(item.querySelector('button'), 'no button wrapping checkbox in select mode').to.equal(null);
+    expect(item.querySelector('button') === null, 'no button wrapping checkbox in select mode').to.equal(true);
     expect(label.classList.contains('dl-nav-item') && label.classList.contains('dl-nav-item--list')).to.equal(true);
     expect(checkbox.classList.contains('dl-checkbox')).to.equal(true);
   }
@@ -499,8 +499,8 @@ it('supports Select mode with label+checkbox rows, Select all/Deselect all, prun
   selectAll.click();
   await waitFor(() => text(dialog.querySelector('dl-schedule-list [data-bulk-count]')) === '5 selected');
   expect(text(selectAll)).to.equal('Deselect all');
-  expect(dialog.querySelector('dl-schedule-list [data-bulk-pause]')).not.to.equal(null);
-  expect(dialog.querySelector('dl-schedule-list [data-bulk-resume]')).not.to.equal(null);
+  expect(dialog.querySelector('dl-schedule-list [data-bulk-pause]') !== null).to.equal(true);
+  expect(dialog.querySelector('dl-schedule-list [data-bulk-resume]') !== null).to.equal(true);
   expect(dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-bulk-delete]')!.disabled).to.equal(false);
   selectAll.click();
   await waitFor(() => text(dialog.querySelector('dl-schedule-list [data-bulk-count]')) === '0 selected');
@@ -515,7 +515,7 @@ it('supports Select mode with label+checkbox rows, Select all/Deselect all, prun
   check('schedule-weekly-review');
   check('schedule-daily-digest');
   await waitFor(() => text(dialog.querySelector('dl-schedule-list [data-bulk-count]')) === '2 selected');
-  expect(dialog.querySelector('dl-schedule-list [data-bulk-resume]')).to.equal(null);
+  expect(dialog.querySelector('dl-schedule-list [data-bulk-resume]') === null).to.equal(true);
   dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-bulk-pause]')!.click();
   await waitFor(() => noticeOf(shell, 'error') === 'Paused 1; 1 failed.');
   await waitFor(() => text(dialog.querySelector('dl-schedule-list [data-bulk-count]')) === '1 selected');
@@ -527,7 +527,7 @@ it('supports Select mode with label+checkbox rows, Select all/Deselect all, prun
   dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-bulk-pause]')!.click();
   await waitFor(() => noticeOf(shell) === 'Paused 1 schedule.');
   await waitFor(() => dialog.querySelector('dl-schedule-list [data-bulk-bar]') === null);
-  expect(dialog.querySelector('dl-schedule-list [data-new]')).not.to.equal(null);
+  expect(dialog.querySelector('dl-schedule-list [data-new]') !== null).to.equal(true);
 
   // Bulk Resume across 2 paused schedules.
   dialog.querySelector<HTMLButtonElement>('dl-schedule-list [data-select-toggle]')!.click();
@@ -568,6 +568,6 @@ it('supports Select mode with label+checkbox rows, Select all/Deselect all, prun
   await waitFor(() => !dialog.open);
   await listOpen(sidebar);
   await rowsShown(sidebar, 2);
-  expect(dialog.querySelector('dl-schedule-list [data-bulk-bar]')).to.equal(null);
-  expect(dialog.querySelector('dl-schedule-list [data-new]')).not.to.equal(null);
+  expect(dialog.querySelector('dl-schedule-list [data-bulk-bar]') === null).to.equal(true);
+  expect(dialog.querySelector('dl-schedule-list [data-new]') !== null).to.equal(true);
 });

@@ -120,6 +120,52 @@ class WorkspaceWriteFencedError(ApplicationConflictError):
         )
 
 
+class WorkspaceAccessRevokedError(ApplicationConflictError):
+    """A Run nobody submits was refused: its owner can no longer query any workspace it was started in.
+
+    The access rules that let the Run it continues read them no longer do. Nothing is started; what
+    waited (queued words, a goal's round, a message's wake) stays where it was, and its caller says
+    so to the owner.
+    """
+
+    def __init__(self, message: str | None = None) -> None:
+        super().__init__(
+            message or "its owner can no longer query any of the workspaces it was started in"
+        )
+
+
+class StandingExpiredError(WorkspaceAccessRevokedError):
+    """A Run nobody submits was refused: nobody has confirmed who it runs for in too long.
+
+    What the access rules looked at of the person was taken when they last spoke in the conversation,
+    and a Run with no one present is trusted on it only for ``max_age_days``. A person's next turn in
+    the conversation takes it again, and the Runs after it are trusted from then.
+    """
+
+    def __init__(self, max_age_days: int) -> None:
+        self.max_age_days = max_age_days
+        super().__init__(
+            f"the sign-in it runs under was last confirmed by its owner in this conversation more "
+            f"than {max_age_days} days ago; a message from them here renews it"
+        )
+
+
+class StandingUnconfirmedError(WorkspaceAccessRevokedError):
+    """A Run nobody submits was refused: the access rules look at something nobody has confirmed of its person.
+
+    What was kept of them was taken when they last wrote in the conversation, and since then the rules
+    changed to name a claim it did not keep (or there were no rules, and now there are). Nothing is lost and
+    nothing is old: the rules have never been asked about this person here, and a message from them in the
+    conversation is what asks them.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "the access rules changed since its owner last wrote in this conversation, and what they now "
+            "look at was never confirmed of them; a message from them here renews it"
+        )
+
+
 __all__ = [
     "ApplicationClosedError",
     "ApplicationConflictError",
@@ -130,7 +176,10 @@ __all__ = [
     "CorpusUnavailableError",
     "DependencyUnavailableError",
     "RunSchemaError",
+    "StandingExpiredError",
+    "StandingUnconfirmedError",
     "StorageSchemaError",
+    "WorkspaceAccessRevokedError",
     "WorkspaceWriteFencedError",
     "dependency_unavailable",
     "require_head",

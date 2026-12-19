@@ -20,6 +20,7 @@ from dlightrag.adapters.http.browser.safe_html import sanitize_html_fragment
 from dlightrag.adapters.http.browser.video_playback import VideoPlaybackLink, video_playback_link
 from dlightrag.application.answer.client_contracts import ClientContractModel
 from dlightrag.application.provenance import ArtifactAttestationResponse
+from dlightrag.engine.evidence.access import Access
 from dlightrag.engine.evidence.citations.contracts import (
     SourceReferencePayload,
 )
@@ -92,7 +93,6 @@ class PresentationImage(ClientContractModel):
     url: str
     thumbnail_url: str
     label: str = ""
-    answer_image_sent: bool = True
     #: Names a resource the Run itself holds, so the reader's bytes are that resource's bytes.
     #: ``None`` for a corpus image, which is addressed by workspace and chunk instead, and left out
     #: of the wire rather than sent as a null the browser would only have to ignore.
@@ -135,7 +135,7 @@ class PresentationLinkCard(ClientContractModel):
     """One link the page itself declared to be a video (ADR 0026).
 
     The preview is a link out. A separate video_links descriptor may offer
-    reader-activated playback (ADR 0028); OG metadata never grants that authority.
+    reader-activated playback (ADR 0026); OG metadata never grants that authority.
     """
 
     url: str
@@ -169,6 +169,8 @@ class PresentationSource(ClientContractModel):
     title: str
     source_url: str | None = None
     download_url: str | None = None
+    #: How far the Run reached the source, when its result records it; the key is left out otherwise.
+    access: Access | None = Field(default=None, exclude_if=lambda value: value is None)
     chunks: list[PresentationSourceChunk]
 
 
@@ -255,6 +257,7 @@ def _presentation_source(value: SourceReferencePayload | dict[str, Any]) -> Pres
         title=source.title or "Source",
         source_url=_public_source_url(source.source_uri),
         download_url=source.download_url,
+        access=source.access,
         chunks=[
             PresentationSourceChunk(
                 chunk_idx=chunk.chunk_idx,

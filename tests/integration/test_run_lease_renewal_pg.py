@@ -128,7 +128,7 @@ async def test_a_write_after_a_lapse_is_the_owner_s_not_the_clock_s_business() -
             fencing_epoch=execution.fencing_epoch,
             phase=None,
             event_type="progress",
-            payload={"phase": "researching"},
+            payload={"phase": "working"},
         )
 
         assert wrote is True
@@ -168,7 +168,7 @@ async def test_a_reclaimed_run_refuses_its_previous_owner_s_writes() -> None:
             fencing_epoch=execution.fencing_epoch,
             phase=None,
             event_type="progress",
-            payload={"phase": "researching"},
+            payload={"phase": "working"},
         )
 
         assert wrote is False

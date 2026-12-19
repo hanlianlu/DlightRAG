@@ -1,12 +1,12 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """What a capability does with the process itself, where it must leave the shared files (ADR 0124).
 
-An Agent Module is held by a Run. A capability may also act on the process around its Runs, and only
-the vertical's does in this step: the read-only layers it mounts into a Run's sandbox, each naming the
-volume that provides it; background work it starts with the process; and the two points where today's
-code lets go of it, ``stop`` (before the Run coordinator stops, so nothing new asks it) and ``close``
-(after Agent execution stops, so a Run still draining may still ask). The composition root builds the
-parts, the Application starts and ends them in registry order and reverse, and neither names one.
+An Agent Module is held by a Run. A capability may also act on the process around its Runs: the
+read-only layers it mounts into a Run's sandbox, each naming the volume that provides it; background
+work it starts with the process; and the two points where it lets go, ``stop`` (before the Run
+coordinator stops, so nothing new asks it) and ``close`` (after Agent execution stops, so a Run still
+draining may still ask). The composition root builds the parts, the Application starts and ends them
+in registry order and reverse, and neither names one.
 """
 
 from __future__ import annotations

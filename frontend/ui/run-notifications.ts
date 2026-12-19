@@ -99,6 +99,8 @@ export class DlRunNotifications extends LightElement {
 
   #settled(run: RunActivity): void {
     if (!this.enabled) return;
+    // A Schedule's Run that told its owner nothing announces nothing; one that did has its Notice.
+    if (run.quiet) return;
     if (run.goalRound) {
       // The driver writes the terminal goal phase after the settlement it observed.
       void this.#announceGoalOutcome(run, {retry: true});

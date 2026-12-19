@@ -26,8 +26,8 @@ from dlightrag.engine.agent.run.contract import (
 from dlightrag.engine.web_sources.service import WebChains
 
 #: The one habit a model with live Web search needs: search before answering from memory.
-#: Shown only when the Run composes `search_web`, so a Fast answer or a Child narrowed away
-#: from it is never told to call a tool it does not hold.
+#: Shown only when the Run composes `search_web`, so a Child narrowed away from it is never told
+#: to call a tool it does not hold.
 WEB_SEARCH_GUIDANCE = """\
 Call `search_web` before answering unless you're certain the answer can't have changed \
 since your training cutoff.\

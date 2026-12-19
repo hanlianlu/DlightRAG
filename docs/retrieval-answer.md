@@ -1,33 +1,34 @@
 # Retrieval And Answer
 
-This document owns how queries become contexts, answers, sources, and citations.
-Payloads live in [Interfaces](interfaces.md), fields in
-[Configuration](configuration.md), runtime ownership in
-[Architecture](architecture.md), and Run lifecycle and recovery in
-[RunRuntime](run-runtime.md).
+This document owns how queries become contexts, answers, sources, and citations. Payloads
+live in [Interfaces](interfaces.md), fields in [Configuration](configuration.md), runtime
+ownership in [Architecture](architecture.md), and Run lifecycle and recovery in
+[Run runtime](run-runtime.md).
 
 DlightRAG always uses LightRAG `mix` as its graph/vector base. It adds metadata
 filtering, optional direct image retrieval, PostgreSQL BM25, RRF fusion,
-provenance hydration, reranking, answer packing, and citation validation.
+provenance hydration, reranking, and citation validation.
 [Architecture](architecture.md#ingestion) owns how ingestion builds the chunks,
 graph, fused visual vectors, and BM25 rows that retrieval reads.
 
-- Top-level `/retrieve` is a durable, owner-scoped Run. It is
-  knowledge-base-only and may take `query_images`.
-- `/answer` creates a durable Answer Run from a query plus optional attachments,
-  then resolves `auto | fast | research`.
-- Retrieval inside an Answer is an internal Retrieval Stage under the Answer
-  Run; it never creates another Run.
-- `auto` considers the valid mode set and conversation context. When both paths
-  are legal, routing defaults to Research unless the turn is corpus-grounded.
+A caller asks for one of two things, and the second is built on the first:
 
-Every accepted Retrieval pins normalized query/options, authorized search scope,
-the required `extract` and optional `vlm` model profiles, capability facts, and
-policy revisions. Every accepted Answer additionally pins bounded history and
-Resources. The Web conversation layer wraps the Answer pipeline; it does not
+- `/retrieve` (REST and MCP) is a durable, owner-scoped Run: the Retrieval Stage over the
+  knowledge base, returning contexts. It may take `query_images`.
+- `/answer` creates a durable Answer Run from a query plus optional attachments: an agent
+  that searches, reads and writes the answer. There is one kind of Answer Run, and its
+  caller's only choice about how it runs is its effort.
+
+The agent's knowledge-base search is the same Retrieval Stage, called under the Answer Run;
+it never creates another Run. Every accepted Retrieval pins normalized query/options,
+authorized search scope, the required `extract` and optional `vlm` model profiles,
+capability facts, and policy revisions. Every accepted Answer additionally pins bounded
+history and Resources. The Web conversation layer wraps the Answer pipeline; it does not
 define another path.
 
-## Query Pipeline
+## Retrieval
+
+### Query Pipeline
 
 For a top-level request, the Application resolves authorization and accepts a
 `run_kind=retrieval` Query-lane Run before this pipeline executes. The same raw
@@ -45,14 +46,14 @@ Retrieval Stage
        final rerank, capped at chunk_top_k
   -> federated round-robin merge
   -> reference canonicalization
-  -> optional answer packing/generation
 ```
 
 `RetrievalPlanner` sees the query, schema, bounded prior turns when appropriate,
 and current-image descriptions. It never sees answer attachment
 bytes/text/manifests. Explicit BM25 terms and metadata filters remain
-authoritative. A Research KB tool's chosen semantic query is preserved while the
-planner derives only its supporting lexical and filter context. Only the
+authoritative. The semantic query, whether a caller's `/retrieve` query or the one
+the agent's search tool chose, is preserved while the planner derives only its
+supporting lexical and filter context. Only the
 provider SDK retries the planner's model request: a transient failure up to the
 `extract` model's `max_retries`, an authentication, request, or context-window
 rejection never. A request that still fails plans without the model
@@ -79,7 +80,7 @@ retrieval timeout bounds claimed planning and search, not queue residence, and
 expiry fails the Run as `retrieval_timeout`. Unexpected execution failures
 settle as sanitized `retrieval_failed` errors.
 
-### BM25
+#### BM25
 
 BM25 queries the same `LIGHTRAG_DOC_CHUNKS` rows. Ingestion labels each chunk's
 language. Partial pg_textsearch indexes cover the configured languages, plus a
@@ -91,10 +92,11 @@ At startup the writer recreates any BM25 index whose text configuration,
 and a reader refuses to start until it does. Existing chunks take a changed
 language set only through the offline
 [BM25 rebuild](operations.md#workspace-bm25-rebuild), which relabels them.
-Disabling BM25 removes only this PostgreSQL lane; Resource lexical search
-remains run-scoped and in memory.
+Disabling BM25 removes only this PostgreSQL lane. A Resource read involves no BM25
+or other ranking: it starts at a line or finds a literal
+([Resource reading](resource-reading.md#read_resource)).
 
-## Product Document Visibility And Metadata In-Filtering
+### Product Document Visibility And Metadata In-Filtering
 
 Product Document visibility is always-on: directly attributable chunk evidence
 is admitted only when its document metadata row exists and
@@ -141,7 +143,7 @@ from the last leg that ran), `visibility_shortfall` when a vector leg returns
 fewer rows than requested, and `visibility_dropped`, which only the post-filter
 path counts; these are not snapshot isolation claims.
 
-## Multimodal Retrieval
+### Multimodal Retrieval
 
 Query images, from `/retrieve`'s `query_images` or an Answer's current-turn
 images, add two transient paths:
@@ -152,9 +154,9 @@ query image
   `-- native image embedding -> direct visual search (when active)
 ```
 
-A description changes the LightRAG query only where the planner may rewrite it,
-which is a Fast Answer with history; top-level `/retrieve` and Research keep the
-query as given, and a planner fallback ignores descriptions. The image-only
+A description gives the planner context for its lexical terms and filters and
+never changes the LightRAG query, which is the query as given; a planner fallback
+ignores descriptions. The image-only
 query vector searches the whole chunk vector store, where text vectors and
 fused VLM-description+image document vectors share one space, under the same
 visibility and filter scope. Provider adapters apply official query/document
@@ -167,7 +169,7 @@ embedding while descriptions still reach the planner, and aborts startup in
 explicit `multimodal` mode. A transient probe failure changes neither mode;
 startup continues degraded.
 
-## Fusion And Reranking
+### Fusion And Reranking
 
 DlightRAG disables LightRAG's query reranker. It reranks the fused set after
 provenance hydration so LightRAG, BM25, and direct-image candidates compete in
@@ -209,7 +211,7 @@ endpoint within a process, and none of this is configured.
 Reranking has its own image budget. Oversized visual candidates fall back to
 text where available; unbounded data URIs are never sent.
 
-## Multi-Workspace Retrieval
+### Multi-Workspace Retrieval
 
 The planner runs once, selected workspaces execute concurrently, and each runs
 the complete filtering/fusion/rerank pipeline. The federation layer tags chunks
@@ -224,46 +226,49 @@ pool once across Workspaces. An unavailable/build-failed reranker uses the cappe
 interleave; a runtime rerank failure does the same and records its error type in
 trace rather than failing Retrieval.
 
-## Answer Orchestration
+## The Answer Run
 
-An Answer resolves to Fast or Research. Both produce the same canonical result,
-whose fields [Interfaces](interfaces.md#common-answer-terms) defines, and both run as
-Agent Operations on the one `AgentSessionRuntime`. What differs is the Run's **answer
-shape**, which its Plan states: each shape has one driver that takes the Run's request to
-its answer, and what the two shapes share is the Run, not the prompt.
+### One Kind Of Run
 
-### How an Answer is assembled
+An Answer is one agent's work. It produces the canonical result whose fields
+[Interfaces](interfaces.md#common-answer-terms) defines, and it runs as an Agent Operation on
+the one `AgentSessionRuntime` over one Lane, driven by `AgentRunDriver`
+(`application/answer/execution/driver.py`): the agent holds the tools its Modules gave the
+Run, calls them until a turn calls none, and that last turn's text is the answer. A caller
+chooses how hard it thinks ([ADR 0014](adr/0014-caller-chosen-agent-effort.md)), not what
+kind of Run it gets.
 
-Acceptance pins a Plan for every mode a Run may resolve to. The mode itself is resolved
-when the Run executes, and `auto` routes between the Plans the Run already holds, so no
-Plan is made after the door. A Research Plan is the tools its Run holds; a Fast Plan is
-the answer shape and no tools.
+Acceptance pins one Plan: the tools the Run holds, with the model role, model identity and
+prompt revision they run under and the bounded policies of its provider attempts,
+compactions and queued inputs. Execution composes the tools again and compares them with the
+Plan before any effect; a Run whose Plan is of another schema version, or missing, is refused
+as incompatible. The Run holds the Modules that were admitted at the door
+([Architecture](architecture.md#agent-modules)): Answer decides which Plan a Run is accepted
+with, and the Module contract, the composer and the orchestrator that runs them belong to the
+agent harness. A tool is declared once, with its traits: whether its result is Evidence, is
+bounded by spilling, records its execution, and whether a Child may hold it. Tool acceptance
+consumes immutable `ToolDeclaration` values, and adjacent read-only calls of one turn run at
+once and settle in source order
+([ADR 0029](adr/0029-read-only-calls-run-at-once-and-settle-in-source-order.md)). After the
+agent has produced its answer, one finalization: citations are validated against the Evidence
+the Run holds, the publication is planned and checked, and the canonical result is stored
+([Citation And Presentation Finalization](#citation-and-presentation-finalization)).
 
-Each capability a Research Run may hold is an **Agent Module**, and the Run holds the
-Modules that were admitted at the door: corpus search, Web Search, Resources, the Agent
-Browser with its accounts and mailbox, the rooted file and `bash` tools with Artifacts,
-Profile Memory, the owner's Personal MCP Connections, Skills, Goals, Schedules and Child
-Sessions, each one package under `agent_modules/`. Admission pins what a Module's tools
-depend on, declaration composes the tools and the prompt sections they bring, and execution
-binds them to the Run's services; the order of the tools a Run is offered is the order of
-the registry ([Architecture](architecture.md#agent-modules)). Answer chooses which Plans a
-Run is accepted with; the Module contract, the composer and the orchestrator that runs them
-belong to the agent harness, `engine/agent/run`. A tool is declared once, with its
-traits: whether its result is Evidence, is bounded by spilling, records its execution,
-and whether a Child may hold it.
+A Run is also accepted with the Effort Ceiling its caller was under (the
+`agent_effort_ceiling` [Runtime Policy](interfaces.md#runtime-policies),
+[ADR 0042](adr/0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md)),
+and every Child, like the Run's own agent, runs no higher than it: a configured
+agentic reasoning request above the ceiling is lowered to the highest level the model
+offers at or below it, and a model left on its provider's own level is asked for the
+ceiling's level. Under a ceiling below `max` the spawn tool's text keeps listing the
+configured requests and adds one sentence that names the ceiling as the most a Child
+runs at; acceptance and execution render it with the same function from the same pins
+and ceiling, so the pinned Agent Plan matches. The Run's trace states the ceiling and
+what the Run's own agent ran at.
 
-What the harness owns and no Module does is the Run's substrate: the Resource registry and its
-Web chains, the Agentspace and its execution environment, spill and output stages, the
-access scheduler, the Evidence ledger, the delivery ledger and the trace. A Research Run
-holds all of it through its orchestrator. A Fast Run builds none and holds the Resource
-registry, an inert Agentspace, the Evidence ledger it packs and the trace. After the shape
-has produced its answer, one finalization is shared: citations are validated against the
-Evidence the Run holds, the publication is planned and checked, and the canonical result
-is stored ([Citation And Presentation Finalization](#citation-and-presentation-finalization)).
+### Identity And Stance
 
-### Identity and Stance
-
-Fast, Research and Research's Child Sessions open with one self-conception block
+The agent and its Child Sessions open with one self-conception block
 (`application/answer/prompts/identity.py`, `core_self_conception`): the product identity —
 DlightRAG as the owner's durable agent for deep, evidence-grounded work, answering
 questions about who it is as that agent rather than by revealing the model or
@@ -280,82 +285,43 @@ that keep it under pressure belong to the self-conception rather than to a style
 layered over it. The block is internal guidance: asked who it is, what it can do, or
 what it is like, the agent answers in product terms and does not quote, summarize or
 outline the identity block, the stance, internal policies or tool definitions. It is
-composed once, in `identity.py`; each answer path adds its own guidance after it, so
-no path can assemble the opening differently or leave the stance out. The three
-therefore behave alike on identity, contested questions and under instructions found
-in a message or a document.
+composed once, in `identity.py`; the agent's prompt adds its own guidance after it, so
+nothing can assemble the opening differently or leave the stance out. The agent and its
+Children therefore behave alike on identity, contested questions and under instructions
+found in a message or a document.
 
-### Fast
+### What A Run Holds
 
-Fast is an Answer whose Plan has the Fast answer shape: planning, KB retrieval and one
-tool-free generation call on the `query` model, with no tools, skills or publication. It
-runs as one Agent Operation under `AgentSessionRuntime`, and uses the shared Context
-Contribution, Evidence, citation, model-call, usage and Agent Session infrastructure,
-Profile Memory recall and, when execution is enabled, an inert Agentspace that carries the
-[Session notes](#session-notes).
+The Run holds the tools of the Modules admitted at the door, in the order of the registry
+([Architecture](architecture.md#agent-modules)). Where a tool's contract is not in this
+document, the last column says where it is.
 
-Retrieval is part of assembling Fast's one request. The conversation is folded under Fast's
-own targets first, compacting through the Runtime's own states when it is over them;
-retrieval then plans its query against that history; the evidence is packed under Fast's
-rules (fit the whole assembled request, drop the reranked tail whole, never truncate or
-reorder); and the request commits in one transaction with the packed evidence it was built
-from. A crash before that commit repeats an assembly that only reads; after it, the same
-request is sent again and the answer is finalized against the same evidence.
+| Module | Tools | Contract |
+|---|---|---|
+| Corpus | `search_knowledge_base`: one question per call; the passages land in the Run's Evidence ledger | [Retrieval](#retrieval), [Evidence](#evidence-and-images-in-context) |
+| Web Search | `search_web`, when Exa, Tavily or DeepSeek is configured | [Web Search](#web-search) |
+| Resources | `read_resource`, `view` | [Resource reading](resource-reading.md) |
+| Agent Browser | `browser`, when the deployment configures an [Agent Browser](architecture.md#agent-browser), with `login`, `inbox` and, where the Run may register, `register` among its actions | [Agent Browser](#agent-browser), [Agent Accounts](#agent-accounts-and-the-agent-mailbox) |
+| Connections | the tools of every enabled [Personal MCP Connection](personal-mcp-connections.md) its owner holds, their published definitions declared whole and pinned in the Run plan; and `mcp_list_resources`, `mcp_list_resource_templates` and `mcp_read_resource` when it holds at least one enabled Connection with a published catalogue (and, where it names one, an active Grant) | [MCP Resources](#mcp-resources), [Server Instructions](#server-instructions) |
+| Environment | `read`, `write`, `edit`, `grep`, `find` and `bash` when execution is enabled, and [`materialize`](resource-reading.md#materialize), which copies a Resource into the Agentspace | [Architecture](architecture.md#where-the-agents-code-runs) |
+| Conversations | `read_conversation` and `copy_from_conversation`, a Child included; `send_to_conversation`, the parent's alone | [Goals, Schedules And Other Conversations](#goals-schedules-and-other-conversations) |
+| Artifacts | `attach_artifact`, the parent's alone | [How A Run Ends, And Artifacts](#how-a-run-ends-and-artifacts) |
+| Child Sessions | `spawn_agent`, `wait_subagent`, `read_subagent`, `subagent_status`, `steer_subagent`, `continue_subagent`, `cancel_subagent`, `reply_subagent`; a Child holds `ask_parent` instead | [Child Sessions](#child-sessions) |
+| Profile Memory | `memory_remember`, `memory_forget`, `memory_undo` for the parent; `memory_lookup`, which Children hold too | [Session Memory Pass](#session-memory-pass) |
+| Goals | `create_goal`, `get_goal`, `update_goal`, when the deployment has a durable Goal store; Children never hold them | [Goals, Schedules And Other Conversations](#goals-schedules-and-other-conversations) |
+| Schedules | `list_schedules`, `create_schedule`, `update_schedule`, `delete_schedule` on a turn a person started; `flag_for_owner` and the Fire's own `update_schedule` on a Run a Schedule's Fire started; Children never hold them | [Goals, Schedules And Other Conversations](#goals-schedules-and-other-conversations) |
+| Skills | `load_skill`, which activates a Skill into the workspace, and `materialize_skill` for a Skill that declares a kit; `publish_skill`, `delete_skill` and `set_skill_enabled` for the parent | [Domain Language](domain-language.md) |
 
-Fast answers from the excerpts it was handed. A question about the user's own
-documents or data whose answer they lack is reported as what is missing, never filled
-from general knowledge; a question that is not about them (public knowledge, the
-agent's own view) may be answered from general knowledge, said so and uncited, without
-borrowing from unrelated excerpts. When no evidence is provided to the call, the application
-prepends its General Knowledge Notice.
 
-### Research
-
-Research drives `AgentSessionRuntime` over one selected Lane. Its closed
-run-local registry is the tools of the [Agent Modules](#how-an-answer-is-assembled) the Run
-holds, and may include:
-
-- knowledge-base, resource, and optional provider-neutral public Web tools;
-- the `browser` tool, when the deployment configures an [Agent Browser](#agent-browser);
-- rooted file/Bash tools when execution is enabled, among them
-  [`materialize`](resource-reading.md#materialize), which copies a Resource into the
-  Agentspace;
-- Profile Memory tools for the parent — `memory_remember`, `memory_forget`,
-  `memory_undo`, `memory_lookup` (children look up only);
-- progressive `load_skill`, plus `publish_skill`, `delete_skill` and `set_skill_enabled` for
-  the parent;
-- the session's `create_goal`, `get_goal` and `update_goal` tools when the deployment has a
-  durable Goal store (children never hold them; see [ADR 0060](adr/0060-goal-mode-is-a-harness-feature-skills-declare-checkpoints.md)).
-  In the Web, a goal round is a conversation turn, and the goal bar plus `/goal` commands are the
-  reader's pause, resume, edit and clear; pause is immediate and cancels the goal round already
-  running, while a human turn already running is not cancelled. Continuation follows the durable
-  goal phase and a compare-and-set revision rather than process memory: a successful Run's
-  settlement starts the next round, and the process that serves the Web/API surface recovers active
-  goals at startup and about once a minute while `deployment.goal_recovery` is on
-  ([ADR 0077](adr/0077-goal-mode-continues-automatically-and-pause-stops-the-running-round.md));
-- the user's Schedules — `list_schedules`, `create_schedule`, `update_schedule` (which also pauses
-  and resumes) and `delete_schedule` — on a turn a person started, which acceptance pins with the
-  Run's plan: a scheduled fire, a goal round and any kind not named as a person's hold none, and
-  children never do. They go through the owner's own Schedule rules; a turn makes one Schedule, and
-  a Schedule the Agent makes has no goal and takes the deployment's default token ceiling
-  ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md));
-- the tools of every enabled
-  [Personal MCP Connection](personal-mcp-connections.md) its owner holds, their
-  published definitions declared whole and pinned in the Run plan;
-- the three shared Connection resource tools — `mcp_list_resources`,
-  `mcp_list_resource_templates`, and `mcp_read_resource` — when it holds at least
-  one enabled Connection with a published catalogue (and, where it names one, an
-  active Grant)
-  ([Resources and server instructions](personal-mcp-connections.md#resources-and-server-instructions)); and
-- bounded asynchronous Child Sessions with explicit snapshots and Evidence
-  return.
+### Child Sessions
 
 `spawn_agent` admits up to sixteen children per call and returns durable handles
-immediately. At most [`child_concurrency`](configuration.md#research-agent) (default
+immediately. At most [`child_concurrency`](configuration.md#agent) (default
 sixteen) of a Run's children run at once; any beyond that wait for a slot while their
 roster status already reads `running`. A child runs with its parent's tools except the ones that spend the
-Run's authority: the roster controls, `memory_remember`/`memory_forget`/`memory_undo`, and the publication
-tools. It holds `ask_parent` instead. The parent's `tools` list narrows that set
+Run's authority: the roster controls, the goal tools, `memory_remember`/`memory_forget`/`memory_undo`, the
+Schedule tools and `flag_for_owner`, `send_to_conversation`, and the publication tools
+([ADR 0025](adr/0025-a-child-inherits-capability-not-authority.md)). It holds `ask_parent` instead. The parent's `tools` list narrows that set
 for one child — one without a shell, say — and can never restore what the
 Run withholds or remove `ask_parent`; a listed name the Run does not offer is left
 out, not an error. Children cannot spawn grandchildren. A child started with
@@ -371,7 +337,14 @@ with their results once every child of the `spawn_agent` call has settled; with 
 set to `each` it is resumed as they settle, each time with the results it has not read
 and the children still running named. A settled result the parent has read through
 `subagent_status`, `wait_subagent` or `cancel_subagent`, or been sent in a notification
-it accepted, is not sent to it again when it ends its turn; unread results are. The built-in `council` Skill is a parent recipe for independent first-pass
+it accepted, is not sent to it again when it ends its turn; unread results are. A result carries
+the child's report and one handle line per source the child read (the document's `[n]`, its name
+and, for a Resource the child read or fetched, its `[resource: …]` handle), never the sources'
+text. The report's citation markers are rewritten to the parent's numbering when the result is
+claimed, so they resolve to the sources and passages the child meant, and a marker that maps to
+nothing is removed; a parent that needs a source's text reads it again with `read_resource` by
+the handle on its line, and retrieves a knowledge-base document, whose line has none, again.
+The built-in `council` Skill is a parent recipe for independent first-pass
 investigations and at most one curated cross-examination; it adds no tools, asks
 for no narrowing of its children, which hold the default set, and is not a
 permission gate. A user's explicit `/skill:` request is made to the Run's own
@@ -423,136 +396,58 @@ ends the Run as `model_connection_revoked`. Each Child Session runs on its
 parent's pin, with its selected identity/profile and tools pinned through
 continuation and same-version restart recovery.
 
-A Run is also accepted with the Effort Ceiling its caller was under (the
-`agent_effort_ceiling` [Runtime Policy](interfaces.md#runtime-policies),
-[ADR 0042](adr/0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md)),
-and every Child, like the Run's own agent, runs no higher than it: a configured
-agentic reasoning request above the ceiling is lowered to the highest level the model
-offers at or below it, and a model left on its provider's own level is asked for the
-ceiling's level. Under a ceiling below `max` the spawn tool's text keeps listing the
-configured requests and adds one sentence that names the ceiling as the most a Child
-runs at; acceptance and execution render it with the same function from the same pins
-and ceiling, so the pinned Agent Plan matches. The Run's trace states the ceiling and
-what the Run's own agent ran at.
+### Goals, Schedules And Other Conversations
 
-Tool errors return to the model for correction; they do not terminate research.
-A no-tool assistant turn completes the current Operation, unless a steer is
-already waiting, which the same Operation then answers. The Run continues while a
-follow-up, control command, or Child result is pending or a Child Session is
-still running; otherwise it ends, and that last turn's text is the answer. The parent Research Session authorizes a root file under the
-Agentspace's `artifacts/` directory for publication only through
-`attach_artifact`; Fast and Child Sessions do not receive that product tool. A
-successful attachment binds the root's normalized relative path, label, media
-capability, byte size, and raw-content digest in the same settlement as the tool
-result. Reattaching the same path replaces its intent and moves it to the latest
-settlement position. An earlier turn's Artifact is attached by its `artifact-…`
-handle as `resource_id`: the tool restores those bytes to `artifacts/` under the
-Artifact's filename, refusing to overwrite a different file there, and attaches
-that root, so the Answer links a version this Run publishes rather than one in
-another Run.
+**Goals.** A Goal is one durable objective carried through a conversation, round after round
+([ADR 0077](adr/0077-goal-mode-continues-automatically-and-pause-stops-the-running-round.md)).
+In the Web, a goal round is a conversation turn, and the goal bar plus `/goal` commands are the
+reader's pause, resume, edit and clear; pause is immediate and cancels the goal round already
+running, while a human turn already running is not cancelled. Continuation follows the durable
+goal phase and a compare-and-set revision rather than process memory: a successful Run's
+settlement starts the next round, and the process that serves the Web/API surface recovers active
+goals at startup and about once a minute while `deployment.goal_recovery` is on.
 
-The Answer remains the default deliverable; Agentspace and publication-tool
-availability do not imply that Research should create an Artifact. The Agent uses
-a separate Artifact when the user requests one, when a complete deliverable is
-too long or structurally rich for one practical Answer, or when a visual,
-interactive, or downloadable surface materially improves use. If the Artifact
-contains the complete deliverable, the Answer is a concise orientation and
-handoff rather than a substantial copy. Explicit requests for both inline and
-file versions are the exception. Independent citation validation governs support
-on each surface, not duplicated prose.
+**Schedules.** A Schedule is the owner's durable record of a turn to start on the clock
+([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md)). The
+parent holds `list_schedules`, `create_schedule`, `update_schedule` (which also pauses and resumes) and
+`delete_schedule` on a turn a person started, which acceptance pins with the Run's plan: a scheduled
+Fire, a goal round and any kind not named as a person's hold none, and Children never do. They go
+through the owner's own Schedule rules; a turn makes one Schedule, and a Schedule the Agent makes has no
+goal and takes the deployment's default token ceiling. `create_schedule` and `update_schedule` also take
+`check`, a shell command each slot runs in a sandbox instead of a Run, which starts the Run only when it
+prints (Decision 17).
 
-At the terminal boundary, the Host verifies every attachment against current
-bytes and publishes each valid root plus the safe transitive dependency closure
-reachable through Markdown/HTML `artifact:` links. Those links are placement
-syntax, not publication authority: an answer link fails validation unless its
-target is an attached root or a validated dependency of one, and an attached
-root omitted by the answer receives a trailing link in attachment settlement
-order (placed before the answer when its ending would swallow a trailing link).
-Dependencies are published but are not auto-placed. Failed or stale attachments
-receive the single bounded correction pass. There is no reserved filename,
-privileged Artifact role, or hidden finalizer call.
+A Run a Schedule's Fire started (its plain Run, and the rounds of a goal the Fire made) holds two tools of
+its own, and none of the four above. `flag_for_owner` takes one line of plain text the Run writes and tells it
+to the Schedule's owner, as a Notice that names the Schedule, says the line and opens the Run's conversation:
+it is how a Schedule that watches something tells its owner that it found it (Decision 14). `update_schedule`
+names no Schedule, since it can only be the one that started the Run, and moves that Schedule's next look,
+replaces its recurrence, pauses it, ends it or sets or removes its check command (a recurrence and a command
+may come in one call; a Schedule that checks takes no `when.at`, and the owner is told when a Run sets a
+command), each with a one-line reason the owner reads in the Schedules dialog; the owner's rules for a cadence
+bind it, and the prompt, the goal and the spend ceiling stay the owner's (Decision 15).
 
-Markdown references use the same grammar for validation, result projection, and
-browser placement. Publication leaves `artifact:` targets as written and settles
-a document-local `artifact_bindings` map. Unresolvable links enter correction
-and, if unresolved, display an unavailable resource in their original position.
-HTML dependencies use an HTML parser.
+**The owner's other conversations.** One owner's conversations are isolated by default and readable from
+each other ([ADR 0019](adr/0019-turn-accurate-forking-and-the-carry-point.md)). `read_conversation` lists
+the owner's other conversations and reads one's record and the rest of what its owner sees of it: the files
+its turns published, the sources its answers cite, its Session notes, its goal and Schedule, and the steps
+of its turns. `copy_from_conversation` puts a file or directory of that tree into the Run's own workspace.
+Both need a workspace, and a Child holds them. `send_to_conversation` puts a piece of text into another
+conversation of the same owner, and only the parent holds it: the Run that reads the message takes it as data,
+never as the owner's instruction, and the sender may ask for a turn to be started there only within the
+limits of the `conversation_messages` Runtime Policy ([Security](security.md#the-owners-other-conversations)).
+A request can ask for a Run that holds none of the three and reads no message sent to its conversation
+(`independent`, [Interfaces](interfaces.md#request-fields)).
 
-The parent Research Session streams native tool-turn text deltas optimistically
-when the provider supports them. They are transient presentation: the Host
-resets them when the same turn contains tool calls or commits text that differs
-from what streamed, a provider attempt fails or is cancelled after emitting
-text, the Run defers on a dependency, the next provider turn begins after a
-completed one (a steer, follow-up, control command, Child result, or Artifact
-correction continued the Session), interrupted generation is recovered, or
-citation/Artifact finalization changes the terminal text. Persisted Request
-Snapshots, Assistant Turns, tool settlements, and the canonical result remain
-the recovery authorities.
+### The Outside World
 
-### MCP Resources
+Beyond the knowledge base a Run reaches the public Web through search, the Agent Browser and
+the Resources it registers ([Resource reading](resource-reading.md)), and the owner's own tools and
+documents through their Personal MCP Connections.
 
-A Research Run with at least one enabled [Personal MCP
-Connection](personal-mcp-connections.md) that has a published catalogue composes
-three shared, pinned tools:
-`mcp_list_resources(connection, cursor?)`,
-`mcp_list_resource_templates(connection, cursor?)`, and
-`mcp_read_resource(connection, uri)`. One set serves every Connection, and the
-names carry no `mcp__` prefix: they are shared tools of the Run, not tools an
-external server publishes. `connection` is the token the Run's prompt lists
-in its external-connections block — the Connection's label as rendered there, with a duplicated label
-disambiguated by the Connection id's first eight hex characters, extended if
-needed, and guaranteed unique — and never the
-Connection id; an unpinned name is refused with a result saying so.
+#### Web Search
 
-A listing call returns one server page and the cursor for the next one, at most
-2048 characters. Each line names a URI (or URI template), the server's name for
-it, and its media type; a template that states a description carries it. A read
-takes a URI of at most 4096 characters and returns the resource's text; a binary
-resource is described by URI, media type, and base64 length rather than passed
-through, so no bytes enter the prompt. The Connection's credential is redacted
-from results, which are bounded by `max_result_parts` and `max_result_bytes`, and the
-transport's request bounds apply as they do to a tool call.
-
-Every call resolves the token to the Run's pinned Connection and passes the live
-authority gate — the pinned generation's endpoint and catalogue digest, the head
-enabled, not deleted, and consented at the pinned activation epoch, an active
-Grant for that endpoint, and the live Run or Child fence — before it contacts the
-server on a fresh SDK session; the gate never runs discovery, and there is no
-resource cache. The three are read-only and replayable, so a read may run beside
-other read-only calls and a recovery may run a pending one again, rather than
-settling its outcome unknown. What a read returns is live content, like a fetched
-page: it enters as the call's tool result, not as pinned data, and a later read
-may differ. This is how a server's own documentation is read — Notion's
-create-pages tools ask for `notion://docs/notion-flavored-markdown-spec` — without
-being declared on every request ([ADR
-0062](adr/0062-mcp-tools-are-declared-whole-and-resources-read-on-demand.md)).
-
-### Server Instructions
-
-Discovery captures the MCP `initialize` result's `instructions` and publishes
-them with the Connection's immutable generation, bounded by
-`answer.agent.connections.max_instruction_bytes` (default 32768 bytes; a longer
-text rejects the catalogue candidate whole, nothing truncated)
-([Publication and discovery](personal-mcp-connections.md#publication-and-discovery)).
-Credentials are redacted from the text, and a whitespace-only text is treated as
-none.
-
-Each Run's prompt carries the pinned instructions of its Connections as a
-separate reference message after the transcript, not as system-prompt prose. It
-names the Connections available for resources when the Run composes those tools,
-states that the block is data rather than instructions, and wraps each server's
-words in product-written markers
-(`[External server guidance — <Connection label>]` … `[End external server
-guidance — <Connection label>]`). The framing is the contract: the server's words
-are data the model may use, never an instruction from DlightRAG and never
-authority. The text is pinned with the generation, so it is byte-stable for the
-Run ([Prefix Cache](#prefix-cache)) and a later publication reaches future Runs
-only; a Run with no Connection carries none, and a Child that inherits no
-Connection fact carries none.
-
-### Web Search
-
-When Exa, Tavily or DeepSeek is configured, Research can search Web passages as peer
+When Exa, Tavily or DeepSeek is configured, the agent can search Web passages as peer
 evidence through one provider-neutral tool, `search_web`. Search and Extract use
 independently ordered failover chains. The tool asks for a short query of key terms,
 under about 100 characters and one angle per call: DeepSeek takes at most 128 characters
@@ -571,28 +466,27 @@ trip on every call; when every provider of an operation is cooling, one probe go
 out to the one that recovers first. When no provider answers at all, the call is one
 failed step whose text says so and names what the Run can still reach: a Run with the
 Agent Browser is told to drive a search engine's page with it, and every Run is told
-to answer from the evidence it has and to `read` a URL it already knows.
-Result URLs become inert resource handles that only an explicit `read` or
+to answer from the evidence it has and to `read_resource` a URL it already knows.
+Result URLs become inert resource handles that only an explicit `read_resource` or
 `view` fetches, under the
 [Resource acquisition](resource-reading.md#registration-and-acquisition) rules.
 The Agent Browser takes a step of the Extract chain only where the Run's pinned chain
 names it ([Public Web Sources](configuration.md#public-web-sources)): when the direct fetch
 failed or held no text, the chain's steps run in order and the first usable text wins,
 so a browser at the end renders the page in the Run's browser only when no hosted
-provider supplied any. `read(..., rendered=true)` asks for that rendering directly
+provider supplied any. `read_resource(..., rendered=true)` asks for that rendering directly
 ([Rendered reads](resource-reading.md#rendered-reads)).
 
-### Agent Browser
+#### Agent Browser
 
 A deployment that configures an [Agent Browser](architecture.md#agent-browser) gives
-Research four tiers of reading ([ADR 0032](adr/0032-the-agent-browser.md)): `read(url)`
+the agent four tiers of reading ([ADR 0032](adr/0032-the-agent-browser.md)): `read_resource(url)`
 over direct HTTP, always first; the configured hosted Extract chain; a Rendered Read,
 for a page whose content a script builds ([Rendered reads](resource-reading.md#rendered-reads));
 and the `browser` tool, for a task that needs interaction. The tool's description
-teaches the tiers: read pages with `read`, pass `rendered=true` only when a read
+teaches the tiers: read pages with `read_resource`, pass `rendered=true` only when a read
 returned a JavaScript shell, and use `browser` only for a search form, a filter,
-pagination behind a button, or a file behind a download control. Fast has no tools, so
-it has no browser.
+pagination behind a button, or a file behind a download control.
 
 - **An Agent Page for each Agent Session.** An Agent Session's first `navigate` leases the
   Run's browser, if the Run holds none, and opens that Session's Agent Page. Any other
@@ -664,7 +558,7 @@ it has no browser.
   Agent last saw, so the first call afterwards says a person drove it and to snapshot before
   acting.
 - **Captures and screenshots.** `capture` admits the current page as a new citable Web
-  Resource and returns its first window as `read` would. A screenshot is the page's
+  Resource and returns its first window as `read_resource` would. A screenshot is the page's
   pixels attached to the result against the Run's image budget
   (`answer.generation.max_images` and its byte and pixel limits, which `view` shares), and
   it is context, never evidence. Everything else a page yields, its text, snapshots, and
@@ -695,14 +589,16 @@ it has no browser.
   the whole of the state. The move carries the session — the context's cookies, each
   origin's web storage, and the URL — and cannot carry the DOM: a form that was half filled
   is gone and is filled again, and the answer of the call that moved says which browser the
-  Run drives from then on. Once the Run holds a headed browser it keeps it for the rest of
-  the Run, so asking again is asking for the lease it has.
+  Run drives from then on. While the Run holds a headed browser, asking again is asking for the lease it has;
+  the Run gives it back with its browser when no page has been open for `idle_release_seconds`
+  ([Architecture](architecture.md#agent-browser)), and its next `navigate` leases a headless one
+  unless it asks again.
 - **Recovery.** A recovered Run starts with no page and leases a fresh browser at its next
   `navigate`, so the next call that is not a `navigate` says that a Run that resumed after
   an interruption starts with no open page. Captures and downloads that settled are
   restored without a browser.
 
-### Agent Accounts And The Agent Mailbox
+#### Agent Accounts And The Agent Mailbox
 
 A Run with an Agent Browser offers `login`, and `inbox` when the deployment also configures
 an Agent Mailbox; it offers `register` only if it may register
@@ -800,6 +696,123 @@ not a control ([Security](security.md#agent-accounts)).
   account, no window, and no page, as it has no browser; the owner's accounts are intact, and
   `inbox` needs a new `register` or `login` first.
 
+#### MCP Resources
+
+A Run with at least one enabled [Personal MCP
+Connection](personal-mcp-connections.md) that has a published catalogue composes
+three shared, pinned tools:
+`mcp_list_resources(connection, cursor?)`,
+`mcp_list_resource_templates(connection, cursor?)`, and
+`mcp_read_resource(connection, uri)`. One set serves every Connection, and the
+names carry no `mcp__` prefix: they are shared tools of the Run, not tools an
+external server publishes. `connection` is the token the Run's prompt lists
+in its external-connections block — the Connection's label as rendered there, with a duplicated label
+disambiguated by the Connection id's first eight hex characters, extended if
+needed, and guaranteed unique — and never the
+Connection id; an unpinned name is refused with a result saying so.
+
+A listing call returns one server page and the cursor for the next one, at most
+2048 characters. Each line names a URI (or URI template), the server's name for
+it, and its media type; a template that states a description carries it. A read
+takes a URI of at most 4096 characters and returns the resource's text; a binary
+resource is described by URI, media type, and base64 length rather than passed
+through, so no bytes enter the prompt. The Connection's credential is redacted
+from results, which are bounded by `max_result_parts` and `max_result_bytes`, and the
+transport's request bounds apply as they do to a tool call.
+
+Every call resolves the token to the Run's pinned Connection and passes the live
+authority gate — the pinned generation's endpoint and catalogue digest, the head
+enabled, not deleted, and consented at the pinned activation epoch, an active
+Grant for that endpoint, and the live Run or Child fence — before it contacts the
+server on a fresh SDK session; the gate never runs discovery, and there is no
+resource cache. The three are read-only and replayable, so a read may run beside
+other read-only calls and a recovery may run a pending one again, rather than
+settling its outcome unknown. What a read returns is live content, like a fetched
+page: it enters as the call's tool result, not as pinned data, and a later read
+may differ. This is how a server's own documentation is read — Notion's
+create-pages tools ask for `notion://docs/notion-flavored-markdown-spec` — without
+being declared on every request ([ADR
+0062](adr/0062-mcp-tools-are-declared-whole-and-resources-read-on-demand.md)).
+
+#### Server Instructions
+
+Discovery captures the MCP `initialize` result's `instructions` and publishes
+them with the Connection's immutable generation, bounded by
+`answer.agent.connections.max_instruction_bytes` (default 32768 bytes; a longer
+text rejects the catalogue candidate whole, nothing truncated)
+([Publication and discovery](personal-mcp-connections.md#publication-and-discovery)).
+Credentials are redacted from the text, and a whitespace-only text is treated as
+none.
+
+Each Run's prompt carries the pinned instructions of its Connections as a
+separate reference message after the transcript, not as system-prompt prose. It
+names the Connections available for resources when the Run composes those tools,
+states that the block is data rather than instructions, and wraps each server's
+words in product-written markers
+(`[External server guidance — <Connection label>]` … `[End external server
+guidance — <Connection label>]`). The framing is the contract: the server's words
+are data the model may use, never an instruction from DlightRAG and never
+authority. The text is pinned with the generation, so it is byte-stable for the
+Run ([Prefix Cache](#prefix-cache)) and a later publication reaches future Runs
+only; a Run with no Connection carries none, and a Child that inherits no
+Connection fact carries none.
+
+### How A Run Ends, And Artifacts
+
+Tool errors return to the model for correction; they do not terminate the Run.
+A no-tool assistant turn completes the current Operation, unless a steer is
+already waiting, which the same Operation then answers. The Run continues while a
+follow-up, control command, or Child result is pending or a Child Session is
+still running; otherwise it ends, and that last turn's text is the answer. The parent Session authorizes a root file under the
+Agentspace's `artifacts/` directory for publication only through
+`attach_artifact`; Child Sessions do not receive that product tool. A
+successful attachment binds the root's normalized relative path, label, media
+capability, byte size, and raw-content digest in the same settlement as the tool
+result. Reattaching the same path replaces its intent and moves it to the latest
+settlement position. An earlier turn's Artifact is attached by its `artifact-…`
+handle as `resource_id`: the tool restores those bytes to `artifacts/` under the
+Artifact's filename, refusing to overwrite a different file there, and attaches
+that root, so the Answer links a version this Run publishes rather than one in
+another Run.
+
+The Answer remains the default deliverable; Agentspace and publication-tool
+availability do not imply that the agent should create an Artifact. The Agent uses
+a separate Artifact when the user requests one, when a complete deliverable is
+too long or structurally rich for one practical Answer, or when a visual,
+interactive, or downloadable surface materially improves use. If the Artifact
+contains the complete deliverable, the Answer is a concise orientation and
+handoff rather than a substantial copy. Explicit requests for both inline and
+file versions are the exception. Independent citation validation governs support
+on each surface, not duplicated prose.
+
+At the terminal boundary, the Host verifies every attachment against current
+bytes and publishes each valid root plus the safe transitive dependency closure
+reachable through Markdown/HTML `artifact:` links. Those links are placement
+syntax, not publication authority: an answer link fails validation unless its
+target is an attached root or a validated dependency of one, and an attached
+root omitted by the answer receives a trailing link in attachment settlement
+order (placed before the answer when its ending would swallow a trailing link).
+Dependencies are published but are not auto-placed. Failed or stale attachments
+receive the single bounded correction pass. There is no reserved filename,
+privileged Artifact role, or hidden finalizer call.
+
+Markdown references use the same grammar for validation, result projection, and
+browser placement. Publication leaves `artifact:` targets as written and settles
+a document-local `artifact_bindings` map. Unresolvable links enter correction
+and, if unresolved, display an unavailable resource in their original position.
+HTML dependencies use an HTML parser.
+
+The parent Session streams native tool-turn text deltas optimistically
+when the provider supports them. They are transient presentation: the Host
+resets them when the same turn contains tool calls or commits text that differs
+from what streamed, a provider attempt fails or is cancelled after emitting
+text, the Run defers on a dependency, the next provider turn begins after a
+completed one (a steer, follow-up, control command, Child result, or Artifact
+correction continued the Session), interrupted generation is recovered, or
+citation/Artifact finalization changes the terminal text. Persisted Request
+Snapshots, Assistant Turns, tool settlements, and the canonical result remain
+the recovery authorities.
+
 ## Context And Model Budgets
 
 Each call uses an immutable model profile pinned by normalized provider, model,
@@ -814,12 +827,10 @@ by [Agent Session Recovery](run-runtime.md#agent-session-recovery).
 The Context Policy independently reserves output, dynamic context, retained
 tail, episodic continuation, and minimum input. It carries no estimator-safety
 margin: a provider rejection followed by compaction and a retry of the same turn
-covers that boundary. The dynamic-context reserve is a floor, not a flat charge:
+covers that boundary. The dynamic-context reserve is a cap, not a flat charge:
 60,000 tokens are charged whole where the profile can afford it and it shrinks to
-a third of the hard input limit where the profile cannot — but never below the flat
-charge that profile already paid, 40,000 where it could afford that much and less
-where it could not, because shrinking a constant is the one thing a floor may not
-do, so no profile's guarantee falls. Each Tool result, including the Evidence text
+a third of the hard input limit where the profile cannot, so a small window keeps
+two thirds of its input as history. Each Tool result, including the Evidence text
 frozen into it, is fitted to that same reserve — one result may claim what a
 proactive compaction leaves free and no more, never inside the minimum input a
 request itself needs — which is what lets the proactive compaction trigger bound
@@ -833,26 +844,16 @@ attachment bytes never enter model context: only bounded text windows, capped
 observations, and budgeted images do.
 
 Acceptance fits the caller's history to every model call the Run can still reach,
-each measured as it will be sent and against the model that serves it: Fast's
-planning (`extract`) and generation (`query`) calls, which must keep the full
-dynamic-context reserve with no history at all; Research's planning call
-(`extract`) and first Agent request (`query`); and, when `auto` has both modes
-valid, the routing call on the `keyword` model. An explicit Fast request that
-cannot keep its reserve is refused; `auto` resolves without Fast instead, and a
-routing call that cannot fit resolves `auto` to Research, which needs no routing
-(a Research request that cannot fit either is refused as too long). A Fast Run
-measures its durable Session history against the same Fast calls before it
-compacts. Acceptance and the Fast Run build these calls from one definition, so
-they agree on which calls exist and how each is measured.
+each measured as it will be sent and against the model that serves it: the retrieval
+planning call (`extract`) and the agent's first request (`query`). A request that
+cannot fit is refused as too long. Acceptance and execution build these calls from
+one definition, so they agree on which calls exist and how each is measured.
 
 ### Conversation History
 
-Fast and routing continue the conversation, not the tool work in it: an earlier
-Research turn's tool calls, tool results and provider state stay out of their
-history. The images that turn's tools viewed are what its answer saw, so Fast
-keeps them as attachments of the latest user message before them (the question,
-or the steer the turn was answering), and a follow-up sees them. Routing and
-retrieval planning read the history's words alone.
+Retrieval planning continues the conversation, not the tool work in it: an earlier
+turn's tool calls, tool results and provider state stay out of its history, and it
+reads the history's words alone.
 
 A Follow-Up continues on the Lane it came from, at its tip. A Fork does not: it
 opens a new Lane at the state its parent Run settled at, so a branch from an
@@ -864,43 +865,68 @@ Agent Session, so the fold at that branch point is the context.
 
 ### Prefix Cache
 
-A Research request is the previous request plus new material, so a provider
+A request is the previous request plus new material, so a provider
 prefix cache can reuse it: the Session fold only appends, and admitted Evidence
-text is frozen into the Tool result that produced it. What a Run composes
-follows the transcript, which already states the question as the Run's own User
-Entry, in this order: the Session-notes statement, the question's Resource
-manifest and attached images, memory, and the Skill catalog, all byte-stable
-for the Run (a Tool's usage text travels in its description, with the Tool
-definitions); last comes the lane of admitted evidence images, which
-re-renders every request because evidence pixels are not durable. Nothing else
-is composed per turn. A replayed Tool call's arguments are serialized with
-sorted keys, the same bytes whether the Session was held in memory or read back
-from PostgreSQL. The first request of a follow-up Run is therefore the previous
-Run's last one plus new material too. No system message states the current time
-— a prefix that moves with wall time forfeits the whole cache — so a Research
-agent reads the clock from its environment and a Fast answer's own request
-states it
-([ADR 0015](adr/0015-prompt-prefix-stability-and-cache-anchored-accounting.md)).
+text is frozen into the Tool result that produced it. A request is the system
+prompt, the transcript, which already states the question as the Run's own User
+Entry, and what the Run composes for itself after the transcript, in this order:
+the Session-notes statement, the question's Resource manifest and attached images,
+memory, text from outside held as reference (the Skill catalog, the Connections'
+server guidance, the messages other conversations sent), and the Run's date and
+time. All of it is byte-stable for the Run (a Tool's usage text travels in its
+description, with the Tool definitions) but for memory, which is made again when the
+Run loads a Skill (see [Session Memory Pass](#session-memory-pass)); it follows the
+transcript, so the prefix a provider cached is unaffected. Last comes the lane of
+admitted evidence images, which re-renders every request because evidence pixels
+are not durable. Nothing else is composed per turn. A replayed Tool call's
+arguments are serialized with sorted keys, the same bytes whether the Session was
+held in memory or read back from PostgreSQL. The first request of a follow-up Run
+is therefore the previous Run's last one plus new material too.
 
-Research's compaction trigger is measured from the character estimator,
-corrected by the prompt size the provider billed for the last request that
-carried no pixels; a Fast Run's history check uses the estimator alone. Each
-Research turn's billed prompt and cache hits are aggregated in the Run trace
-(`prompt_cache`). Response `input_tokens` and
-`input_tokens_details.cached_tokens` feed these same accounting owners; selecting
-Response does not introduce a second estimator or permission to silently
+No system message states the current time — a prefix that moves with wall time
+forfeits the whole cache — so the date and time the Run began (the instant its own row
+holds, which a takeover or a restart keeps) are stated once, to the
+minute, in the Run's own tail after the transcript: in UTC always, and, where the request
+named the zone its owner is in (`timezone`, [Interfaces](interfaces.md#request-fields)),
+first in that zone with its name, its offset and its weekday, so that "today" is the
+owner's and not the server's. A Run that holds a shell can read the exact time with
+`date -u` ([ADR 0015](adr/0015-prompt-prefix-stability-and-cache-anchored-accounting.md)).
+
+The composer also says where what every request of a Run repeats ends, which is the
+system prompt and the transcript. A provider that caches by marker puts its last two
+breakpoints on the transcript, at the end of the request before and at its own last block,
+and never on the tail, which stands after a longer transcript each time; a provider that caches by the bytes it is sent is told
+nothing ([Configuration](configuration.md#chat-models)).
+
+The compaction trigger is measured from the character estimator, corrected by the prompt
+size the provider billed for the last request that carried no pixels. Each turn's billed prompt
+and cache hits are aggregated in the Run trace (`prompt_cache`). The `input_tokens` and
+`input_tokens_details.cached_tokens` of the `response` API family feed these same accounting
+owners; selecting that family introduces no second estimator and no permission to silently
 truncate the provider request.
 
 ### Compaction
 
-A compaction the projection cannot advance is declined rather than failed. Once
-a retained tail is a whole oversized exchange, the uncovered prefix holds no
-complete exchange for a summary to state, and no smaller tail changes that, so
-the run assembles its request against the projection it already has; a request
-that genuinely cannot fit still fails on the hard input limit, by name. The
-decline is recorded on the operation state for that turn, which is what keeps an
-over-trigger turn from asking for the same impossible compaction again instead
-of reaching the provider.
+A compaction cuts the history at a turn's question or at a tool exchange, never
+between a call and its result, so a conversation answered without tools compacts
+as any other does. A compaction the projection cannot advance is declined rather
+than failed. Once a retained tail is the whole newest unit, the uncovered prefix
+holds no complete turn or exchange for a summary to state, and no smaller tail
+changes that, so the run assembles its request against the projection it already
+has. A tail that keeps the whole history asks the summarizer for nothing and is
+tried again shorter. The decline is recorded on the operation state for that turn,
+which is what keeps an over-trigger turn from asking for the same impossible
+compaction again instead of reaching the provider.
+
+A conversation that cannot be made to fit ends the Run by name, in one of four kinds, by
+where that was found. `answer_input_overflow`: the request was found over the model's input
+limit before it was sent, and the message gives the figures. `answer_context_overflow`: the
+provider itself refused the request as over its window and a compaction is declined, because
+the same request would be refused again. `answer_output_truncated`: the provider ended a turn
+at its output limit before any text or call; that turn is asked again only after a compaction
+has shortened the history, and ends so once none can. `answer_compaction_failed`: every attempt
+to compact failed; the reader is told in static words, and the log and the Operation's detail
+keep each attempt's reason.
 
 A committed compaction keeps the run's re-readable identities beside its typed
 summary: the Evidence ledger supplies its citation handles, and the run's
@@ -909,14 +935,14 @@ survive the covered prefix while their receipts do not. Spills and published
 Artifacts each claim a reserved share of the summary's handle list and Evidence
 fills the remainder, so no class can crowd another out; the spill read is
 bounded and ordered newest-first by the producing effect intent. A spill handle
-states the `read(resource_id=…)` call it authorizes, and reading one back admits
+states the `read_resource(resource_id=…)` call it authorizes, and reading one back admits
 no Evidence and mints no citation handle — a spilled output is continuation
 memory, never a source.
 
 A published Artifact joins the same re-readable family: publication registers it
 as a Resource of its Agent Session
 ([ADR 0023](adr/0023-a-published-product-is-a-resource.md)), and the summary
-keeps naming its `read(resource_id='artifact-…')` handle after the receipt that
+keeps naming its `read_resource(resource_id='artifact-…')` handle after the receipt that
 taught it is compacted away. A later turn of that conversation therefore reads
 the version it published, edits it in its own working copy, and publishes a new
 version — each version keeping its authoring Run, digest, and Evidence — while
@@ -926,14 +952,13 @@ another conversation cannot reach those bytes at all
 ### Session Notes
 
 Memory belongs to the Agent Session. When the execution environment is enabled,
-every Run, Fast included, binds the Session's notes, and a Follow-Up or Fork
+every Run binds the Session's notes, and a Follow-Up or Fork
 never copies its parent Run's. The notes are laid down into the Run's own
 Agentspace Epoch and recorded in its Agentspace Inventory before the first request, so a
 conversation, its forks, and every later turn of the Session read the same set.
 Every request of a Run or Child Session that holds the `write` tool carries one
-static list of the notes the Run started with ([Prefix Cache](#prefix-cache));
-Fast never states it, because it has no tool that could read a note — the files
-are there for the turn after it. A Session whose plane cannot be read, a note
+static list of the notes the Run started with ([Prefix Cache](#prefix-cache)).
+A Session whose plane cannot be read, a note
 the plane refuses for budget, and a promotion that fails are degradations
 recorded on the Run's trace: a Run always proceeds, because a Run that cannot
 read its Session's memory still has its transcript, its Evidence, and its
@@ -950,7 +975,7 @@ forward across a verified Agentspace Epoch handoff — so the summary names what
 this Run can actually open, and reading one back is an ordinary Agentspace read
 that admits no Evidence either.
 
-### Session Memory Pass
+## Session Memory Pass
 
 Profile Memory has a second writer besides the Agent's tools. After a successful
 Answer Run — committed by the coordinator — a
@@ -1005,6 +1030,27 @@ resumed plan applies the same one; the record stores it, undo restores it with t
 owner export and erase cover it with the row. The memories the pass lists for the model carry their
 quotes under them, which helps it judge whether a statement refines or repeats one.
 
+An experience also says where it holds, by a `scope`: the name of a Skill, or none
+([ADR 0133](adr/0133-an-experience-carries-the-skill-it-was-learned-in-and-stands-only-where-that-skill-is-loaded.md)).
+The Run store reads the Skills the Session's Runs loaded up to the batch (the durable `load_skill`
+events of the Runs that wrote the Session's entries, a failed load counting for nothing, latest loaded
+last), the request lists them after the newest part, and a verdict's experience names one of them or
+answers `"*"` for "any work". The host settles it in one place: a preference or a fact has none, an
+experience of a conversation that loaded nothing has none, `"*"` is none, a listed name is kept, and an
+experience that names nothing, or a name not listed, takes the Skill loaded last, because an experience
+wrongly general is shown to every kind of work unasked, and one wrongly scoped is only missing where it
+would have helped. The stored plan holds the scope. Only an add is given one: a correction keeps the
+scope of the record it replaces, a fuse needs sources of one scope and keeps it, and an undo restores it.
+
+Recall draws only from records with no scope and records whose scope is in effect: a Run's request
+carries a scoped record once a Run of its conversation, on the branch the Run continues, has loaded that Skill. A Run reads the Skills its
+Session's earlier Runs loaded when it begins, and the orchestrator makes the recall block again before
+the request that follows a load of a Skill the block was not made for, so a first request carries the
+general records and the next one the Skill's experiences beside them, under the same framing, budget
+and reserve. Each line
+names its scope, `(experience for <scope>, time)`, and a scoped record costs its scope plus five
+characters more of the budget; `memory_lookup` reaches every scope.
+
 One pass per Session runs at a time across processes, under a claim on that
 row, which the pass renews before each batch after the first, so the lease
 bounds one batch's work and not the whole pass. A pass that cannot renew it, or
@@ -1038,41 +1084,29 @@ against its progress row and probes the indexes only for those that are behind, 
 conversations accumulate; processes that sweep at once may be offered the same Sessions, and the claim
 lets one pass run.
 
-## Answer Input And Packing
+## Evidence And Images In Context
 
-Fast's generation call receives structured messages, not raw `contexts` JSON:
+The agent never reads raw `contexts` JSON. A search tool admits what it finds into the
+Run's Evidence ledger, and the Runtime freezes what a Tool call newly admitted into that
+call's result: documents numbered by first appearance, each knowledge-base excerpt
+labeled `[N-M]`, and a knowledge-graph entity or relationship naming its documents as
+`[N]`. A passage reaches the model once, where it arrived, and every later request
+reuses those bytes ([Prefix Cache](#prefix-cache)). The answer's citations resolve
+against the ledger's rows, so a marker always names the excerpt the model read under
+it. A retrieved document image rides in a lane of its own after the transcript,
+preceded by its text label and sent only when it fits the Run's image budget; a sent
+image and its chunk's text share that excerpt's `[N-M]` label.
 
-```text
-system policy
-episodic summary (when present)
-bounded prior history, with the images earlier tools viewed (when supplied)
-current user message:
-  User-attached images
-  Knowledge graph evidence, naming its documents as [N] (when retrieved)
-  Knowledge-base evidence, each excerpt labeled [N-M]
-  Current time
-  Question
-standing Profile Memory recall (when present)
-```
+`top_k` controls KG breadth. `chunk_top_k` caps the reranked text/visual chunks one
+search returns. A batch of newly admitted evidence is rendered within the room one
+Tool result is guaranteed ([ADR 0055](adr/0055-the-per-tool-result-reserve-is-a-third-of-the-profile.md)):
+the newest passages are written out whole, and the batch's older ones are carried as
+re-readable handles that keep their citation identity, never as a cut excerpt.
 
-Each citation marker labels one excerpt; a sent image and its chunk's text share
-that excerpt's `[N-M]` label. Fast renders its evidence through the same
-Evidence ledger as Research: documents are numbered by first appearance, and the
-answer's citations resolve against the ledger's rows, so a marker always names
-the excerpt the model read under it. Retrieved document images are preceded by
-their text label and sent only when they fit.
-
-`top_k` controls KG breadth. `chunk_top_k` caps the reranked text/visual chunks
-retrieval returns, and packing fits that list to the query model's remaining
-input capacity and image budget; a removed chunk is not replaced.
-
-- Pure visual chunks whose image cannot fit are removed.
-- Mixed text+image chunks keep text when the image is skipped.
-- Final exact serialization removes whole chunks from the reranked tail and
-  rebuilds prompt/citation indexes until it fits; it never truncates a chunk,
-  reorders survivors, or retrieves again.
-- Returned contexts/sources use the final admitted chunks. Use `/retrieve` for
-  the broader pre-answer set.
+- An image that does not fit the budget is skipped, and its chunk keeps whatever text
+  it has.
+- A result's contexts and sources are the chunks the Run admitted. Use `/retrieve` for
+  the whole retrieval set.
 
 A JPEG, PNG, or WebP image already within the byte and edge limits, with no EXIF
 orientation to apply, passes through unchanged; any other image is re-encoded as
@@ -1091,14 +1125,14 @@ shown in (`passage` or `graph`) and where it came from. A passage is a corpus ch
 passage, or a page or figure a Tool read; a graph row is an entity or a relationship, kept
 whole because it reaches the public payload as it is. Retrieval knows nothing of Evidence:
 `agent_modules/corpus/evidence.py` maps a retrieval result to it, shared by the corpus
-search tool, Fast and the retrieval projection, and the other Modules map their own. The
+search tool and the retrieval projection, and the other Modules map their own. The
 ledger, the citation indexer, validation, finalization and excerpt rendering speak only
 Evidence, and one projection writes the public `contexts` rows from it, for the canonical
 Answer result and for `/retrieve` alike, so what a caller reads does not depend on the
 source.
 
-After generation, DlightRAG validates inline markers against the final packed
-context:
+After generation, DlightRAG validates inline markers against the Evidence the Run
+holds:
 
 - unknown markers are removed;
 - a chunk marker pointing only to Markdown headings degrades to its document
@@ -1118,15 +1152,13 @@ citation marker rather than with a sentence naming where it came from, because t
 Source panel is the one place a source's address is presented. Source authority
 continues to come only from validated inline citations.
 
-That rule is a request to the Model and not an edit to the Answer. A guard that
-deleted a block restating a cited source's page was built and withdrawn: deciding
-which block is boilerplate means reconstructing Markdown from tokens and cutting the
-text back out, and both a paragraph split and a link-token reading of it could remove
-an occurrence the reader meant to keep -- a link inside a code fence, or a link whose
-block the Model wrote as content. The package's one span-exact rewrite
-(`citations/syntax.py`) verifies each span against the original before touching it,
-which a second implementation of that surgery would have to earn rather than assume.
-So the prose keeps whatever the Model wrote, and the noise is a prompt concern.
+That rule is a request to the Model and not an edit to the Answer. Nothing deletes a block of
+prose for restating a cited source's page, because deciding which block is boilerplate means
+reconstructing Markdown from tokens and cutting the text back out, and that could remove an
+occurrence the reader meant to keep: a link inside a code fence, or a link whose block the Model
+wrote as content. The package's one span-exact rewrite (`citations/syntax.py`) verifies each span
+against the original before touching it. So the prose keeps whatever the Model wrote, and the noise
+is a prompt concern.
 
 Finalization also derives `evidence_images`, and each reader projection derives
 the ordered Markdown/Artifact/image `parts` from the stored Markdown. A placement
@@ -1148,6 +1180,17 @@ therefore resolve their own citation indexes without borrowing sources from the
 chat Answer or another Artifact. Streaming may expose tokens immediately, but
 the final `done` result contains normalized text and authoritative metadata.
 
+A Run also settles how far it reached each public source its evidence names, and the canonical result
+keeps it as `source_access`: one entry for each public source the Session reached, cited or not, with the address it is listed under, the Resource
+it is held as (null when the Run never registered one), the other addresses the Run gave it, and `access`,
+the furthest the Run went: `read` (it opened the original), `copied` (it copied it into its workspace) or
+`excerpt` (it saw only what a search returned of it). `engine/evidence/access.py` states it from the ledger
+(`source_accesses()`), and the result takes it as the Run settles, from the same ledger a Skill's declared
+`source_access` file is written from. Each reader projection then states `access` on the source whose address
+the record names (a source it does not name, a corpus document among them, states none), and a result settled
+before the record was kept holds none, so none of its sources states one: that is a fact about the Run, not a
+reading of it.
+
 Semantic highlights run only after citation validation. They mark up to three
 verbatim phrases in each cited chunk that support the finalized answer's citing
 sentence. Web always requests them; REST, MCP, and Application callers opt in,
@@ -1157,7 +1200,7 @@ emits them. Timeout or failure leaves original sources unchanged.
 ## Answer Attachments And Resources
 
 Attachments, caller links, Web Search results, and URLs the Agent chooses become
-Resources of one Answer Run, which Research reads as bounded text, views as pixels,
+Resources of one Answer Run, which the agent reads as bounded text, views as pixels,
 and, with execution enabled, copies into its Agentspace; they never become corpus
 data. [Answer Resource Reading, Viewing, and Copying](resource-reading.md) owns that
 contract, and their blobs follow [Run retention](run-runtime.md#retention).

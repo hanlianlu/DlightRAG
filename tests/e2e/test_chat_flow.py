@@ -156,7 +156,7 @@ def _frame(sequence: int, event_type: str, data: str) -> str:
     return f"id: {sequence}\nevent: {event_type}\ndata: {data}\n\n"
 
 
-_PROGRESS = _frame(1, "progress", '{"phase": "planning"}')
+_PROGRESS = _frame(1, "progress", '{"phase": "preparing"}')
 _TOKENS = [
     _frame(2, "token", '"DlightRAG is a "'),
     _frame(3, "token", '"agent."'),
@@ -228,7 +228,7 @@ def test_navigating_away_from_a_pending_run_detaches_instead_of_blocking(page: P
     # followed for the whole test instead of exhausting the reconnect budget.
     transport = _install_event_transport(
         page,
-        [[_frame(index + 1, "progress", '{"phase": "planning"}')] for index in range(200)],
+        [[_frame(index + 1, "progress", '{"phase": "preparing"}')] for index in range(200)],
     )
 
     _submit(page, "What is DlightRAG?")
@@ -260,7 +260,7 @@ def test_a_send_while_a_run_is_live_is_queued_behind_it(page: Page) -> None:
     page.wait_for_selector(".composer-input", timeout=10000)
     _install_event_transport(
         page,
-        [[_frame(index + 1, "progress", '{"phase":"planning"}')] for index in range(200)],
+        [[_frame(index + 1, "progress", '{"phase":"preparing"}')] for index in range(200)],
     )
 
     _submit(page, "Start research")
@@ -376,7 +376,7 @@ def test_the_chosen_agent_effort_reaches_the_run(
     page.wait_for_selector(".composer-input", timeout=10000)
     _install_event_transport(
         page,
-        [[_frame(index + 1, "progress", '{"phase": "planning"}')] for index in range(200)],
+        [[_frame(index + 1, "progress", '{"phase": "preparing"}')] for index in range(200)],
     )
 
     page.click("#composer-effort")

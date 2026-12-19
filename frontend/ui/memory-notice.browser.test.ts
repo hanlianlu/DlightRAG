@@ -129,7 +129,7 @@ describe('when it appears', () => {
     await element.updateComplete;
 
     expect(trigger(element)).to.equal(null);
-    expect(element.querySelector('[data-action-part]')).to.equal(null);
+    expect(element.querySelector('[data-action-part]') === null).to.equal(true);
   });
 
   it('is one more part of the row, naming how many the Run left, once the server has said so', async () => {
@@ -142,9 +142,9 @@ describe('when it appears', () => {
     expect(button.getAttribute('aria-controls')).to.equal(popover(element).id);
     expect(popover(element).hidden).to.equal(true);
     // The row's own parts are its direct children; this one declares itself so the row draws its line.
-    expect(button.closest('[data-action-part]')).to.not.equal(null);
-    expect(button.closest('.dl-action-row')).to.not.equal(null);
-    expect(button.querySelector('svg')).to.not.equal(null);
+    expect(button.closest('[data-action-part]') !== null).to.equal(true);
+    expect(button.closest('.dl-action-row') !== null).to.equal(true);
+    expect(button.querySelector('svg') !== null).to.equal(true);
     expect(button.querySelector('svg')!.getAttribute('aria-hidden')).to.equal('true');
   });
 
@@ -226,7 +226,7 @@ describe('announcing', () => {
     await element.updateComplete;
 
     expect(text(element.querySelector('[role="status"]'))).to.equal('Remembered 2');
-    expect(document.activeElement).to.equal(field);
+    expect(document.activeElement === field).to.equal(true);
 
     // It is made once: a later change to the count is not a second announcement.
     remote.listed = [change('1'), change('2'), change('3')];
@@ -240,7 +240,7 @@ describe('announcing', () => {
     await waitFor(() => trigger(element) !== null);
     await element.updateComplete;
 
-    expect(element.querySelector('[role="status"]')).to.equal(null);
+    expect(element.querySelector('[role="status"]') === null).to.equal(true);
   });
 });
 
@@ -281,7 +281,7 @@ describe('the popover', () => {
     await waitFor(() => document.activeElement === undoButtons(element)[0]);
 
     await sendKeys({press: 'Tab'});
-    expect(document.activeElement).to.equal(undoButtons(element)[1]);
+    expect(document.activeElement === undoButtons(element)[1]).to.equal(true);
 
     await sendKeys({press: 'Escape'});
     await waitFor(() => trigger(element)!.getAttribute('aria-expanded') === 'false');
@@ -328,7 +328,7 @@ describe('the popover', () => {
 
     expect(settingsRequests).to.deep.equal([{page: 'memory'}]);
     expect(trigger(element)!.getAttribute('aria-expanded')).to.equal('false');
-    expect(document.activeElement).to.equal(trigger(element));
+    expect(document.activeElement === trigger(element)).to.equal(true);
   });
 });
 
@@ -505,7 +505,7 @@ describe('the owner changing their profile elsewhere', () => {
     await waitFor(() => trigger(element) === null);
 
     expect(remote.asked).to.equal(2);
-    expect(element.querySelector('[role="dialog"]')).to.equal(null);
+    expect(element.querySelector('[role="dialog"]') === null).to.equal(true);
   });
 
   it('keeps a change the reader took back in the popover while the rest is read again', async () => {

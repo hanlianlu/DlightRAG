@@ -101,7 +101,7 @@ it('draws the page before the roster arrives, and reads its transcript in parall
     .to.equal('Child agent');
   expect(session.querySelector<HTMLElement>('p[role="status"]')!.classList.contains('dl-note'),
     'the quiet line is the design system\'s').to.equal(true);
-  expect(session.querySelector('dl-activity'), 'the transcript reads while the roster is still loading').to.not.equal(null);
+  expect(session.querySelector('dl-activity') !== null, 'the transcript reads while the roster is still loading').to.equal(true);
   await waitFor(() => transcriptReads(requests).length === 1);
   expect(transcriptReads(requests)[0]!.search).to.equal('?child=a');
 });
@@ -127,7 +127,7 @@ it('reads the main agent\'s transcript while the roster is still loading', async
 
   expect(text(session)).to.contain('Main agent');
   expect(text(session)).to.contain('Loading child details…');
-  expect(session.querySelector('dl-activity')).to.not.equal(null);
+  expect(session.querySelector('dl-activity') !== null).to.equal(true);
   await waitFor(() => transcriptReads(requests).length === 1);
   expect(transcriptReads(requests)[0]!.search, 'the main agent\'s page reads without a child name').to.equal('');
 });
@@ -141,7 +141,7 @@ it('fills the page in when the roster row arrives behind it', async () => {
   session.entry = listed('a');
   await waitFor(() => text(session).includes('Running'));
   expect(session.querySelector('h3')?.textContent).to.contain('objective a');
-  expect(session.querySelector('dl-activity'), 'the transcript pane it mounted early stays').to.not.equal(null);
+  expect(session.querySelector('dl-activity') !== null, 'the transcript pane it mounted early stays').to.equal(true);
 });
 
 it('reads its child again when the dock refreshes the page, and its activity with it', async () => {
@@ -211,12 +211,12 @@ it('says so when the roster drops the child it was showing, and when the server 
   serve({observe: () => observation(row('a', 'running'))});
   const listedSession = mountSession(sourceFor().source, 'a', listed('a'));
   await waitFor(() => listedSession.querySelector('h3') !== null);
-  expect(listedSession.querySelector('dl-activity')).to.not.equal(null);
+  expect(listedSession.querySelector('dl-activity') !== null).to.equal(true);
 
   listedSession.entry = null;
   await waitFor(() => text(listedSession).includes('That child is no longer available.'));
   expect(text(listedSession)).to.contain('Pick another from the list.');
-  expect(listedSession.querySelector('dl-activity'), 'a gone child has no page to read').to.equal(null);
+  expect(listedSession.querySelector('dl-activity') === null, 'a gone child has no page to read').to.equal(true);
   listedSession.remove();
 
   serve({observe: () => Response.json({detail: 'Answer child not found'}, {status: 404})});
@@ -234,7 +234,7 @@ it('keeps the transcript when the child\'s details fail, and offers a retry', as
   await waitFor(() => session.querySelector('[role="alert"]') !== null);
   expect(session.querySelector('[role="alert"]')!.textContent!.trim()).to.equal('Child details could not be loaded.');
   expect(text(session)).to.contain('Still here.');
-  expect(session.querySelector('dl-activity')).to.not.equal(null);
+  expect(session.querySelector('dl-activity') !== null).to.equal(true);
 });
 
 it('keeps its own clock: a running child\'s time moves, and the clock leaves with the page', async () => {

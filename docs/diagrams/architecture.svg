@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1274" width="1080" height="1274" lang="en" role="img" aria-labelledby="title" aria-describedby="desc">
   <title id="title">DlightRAG code layers</title>
-  <desc id="desc">Inbound HTTP (REST and Web), an MCP server, and the in-process create_application facade call Application. Application owns Access (identity and rules), twelve use-case tiles (Run Service, Retrieval, Corpus Admin, Schedules, Agent Accounts, Web Conversations, Connections, Profile Memory, Model Catalogue, Live Browser, Runtime Policies, Privacy), the configuration, lifecycle, health, and service projections its band tag names, and Answer, the product use case in one package: it accepts a Run and serves its views, turns a mode into a plan, writes the prompts, plans publication, and assembles the executor of a Run. Answer calls down to two places: the Agent harness, the centre of the picture and its largest box, and the Agent Modules beside it. The Agent harness (engine/agent) is one Engine owner in two parts. Its Run layer (engine/agent/run) holds the Module contract with the registry order and the admit, declare and bind steps, the executor parts (Fork Point, Lanes, restore, close), the Child Sessions, the orchestrator that composes a Run's tools, and the substrate (resources, browsing, Agentspace, compaction). It depends on the Kernel (engine/agent), which holds the Session, the Plan, the tools, the Skills, and the environment, and which imports nothing of the Run layer. The Agent Modules (agent_modules) are the capabilities a Run may hold, in registry order: Corpus, Web Search, Resources, Agent Browser, Connections, Files and bash (Environment), Artifacts, Child Sessions, Profile Memory, Goals, Schedules, and Skills. Each plugs into the harness's Module contract, so the arrow runs from the Modules to the contract, and the composition root builds the registry that holds them. Beneath both sit the Engine libraries: RAG (LightRAG with fused multimodal vectors, BM25, an image leg and rerank), Web sources, Evidence (which imports the Markdown grammar), Markdown, Runtime, and Documents (the conversion of files to text and images, which a caller with no Run uses too), with AI (model providers) as the base that RAG, Web sources, Evidence, and Documents reach. The harness depends on the libraries but never on RAG; of the Modules, only the Corpus Module reaches RAG, and Application reaches it directly through Retrieval and Corpus Admin; no wire is drawn for that. Outbound adapters implement narrow ports owned by Application and Engine: the PostgreSQL stores, the Personal Connections MCP and OAuth clients, the Agent Browser pool, the Agent Mailbox, and the opensandbox client that runs each Run's processes in an Agent sandbox. The composition root constructs one Application, builds the Module registry, injects the concrete adapters and operation executors, and imports the dlightrag-memory and dlightrag-observability packages; a wire from its base runs along the bottom margin into dlightrag-observability. Two PostgreSQL adapter modules (rebuild_vdb and owner_data) import it too; no wire is drawn for them. Application and the Profile Memory Module use the separately distributed dlightrag-memory package, whose importers also include the HTTP adapter, the PostgreSQL adapter, and the composition root; only the Application's wire is drawn. The host-side dlightrag-mineru package is a development-group tool: the engine imports exactly one of its helpers (engine/rag/corpus/mineru_title_aided.py imports its title_aided module), so no runtime wire is drawn to the package. The Web frontend's own six-layer matrix is described in the Web Frontend Ownership section; this drawing covers the Python runtime layers.</desc>
+  <desc id="desc">Inbound HTTP (REST and Web), an MCP server, and the in-process create_application facade call Application. Application owns the configuration, lifecycle, health, and service projections its band tag names, fourteen use-case tiles, and Answer. Access holds identity and the access rules; Runtime Policies hold the settings an administrator changes while the deployment runs, read at the door and pinned into each Run. The other tiles are Run Service, Retrieval, Corpus Admin, Notices, Web Conversations, Connections, Profile Memory, Schedules, Agent Accounts, Models, Privacy, and Live Browser. Answer is the product's use of the harness: there is one kind of Run, the agent, and Answer accepts it, serves its views, writes its prompts, plans publication, and assembles its executor. Retrieval, the standalone /retrieve use case, is no part of Answer and has no agent; with Corpus Admin it reaches RAG directly, and no wire is drawn for that. Answer calls down to two places: the Agent harness, the centre of the picture and its largest box, and the Agent Modules beside it. The Agent harness (engine/agent) is one Engine owner in two parts. Its Run layer (engine/agent/run) holds the Module contract with the registry order and the admit, declare and bind steps, the executor parts (Fork Point, Lanes, restore, close), the Child Sessions, the orchestrator that composes a Run's tools, and the substrate (resources, browsing, Agentspace, compaction). It depends on the Kernel (engine/agent), which holds the Session, the Plan, the tools, the Skills, and the environment, and which imports nothing of the Run layer. The Agent Modules (agent_modules) are the capabilities a Run may hold, in registry order: Corpus, Web Search, Resources, Agent Browser, Connections, Files and bash (Environment), Conversations, Artifacts, Child Sessions, Profile Memory, Goals, Schedules, and Skills. Each plugs into the harness's Module contract, so the arrow runs from the Modules to the contract, and the composition root builds the registry that holds them. Beneath both sit the Engine libraries: RAG (LightRAG with fused multimodal vectors, BM25, an image leg and rerank), Web sources, Evidence (which imports the Markdown grammar), Markdown, Runtime, and Documents (the conversion of files to text and images, which a caller with no Run uses too), with AI (model providers) as the base that RAG, Web sources, Evidence, and Documents reach. The harness depends on the libraries but never on RAG; of the Modules, only the Corpus Module reaches RAG, and Application reaches it directly through Retrieval and Corpus Admin; no wire is drawn for that. Outbound adapters implement narrow ports owned by Application and Engine: the PostgreSQL stores, the Personal Connections MCP and OAuth clients, Web Push delivery of Notices, the Agent Browser pool, the Agent Mailbox, and the opensandbox client that runs each Run's processes, and each Schedule check, in an Agent sandbox. The composition root constructs one Application, builds the Module registry, injects the concrete adapters and operation executors, and imports the dlightrag-memory and dlightrag-observability packages; a wire from its base runs along the bottom margin into dlightrag-observability. Two PostgreSQL adapter modules (rebuild_vdb and owner_data) import it too; no wire is drawn for them. Application and the Profile Memory Module use the separately distributed dlightrag-memory package, whose importers also include the HTTP adapter, the PostgreSQL adapter, and the composition root; only the Application's wire is drawn. The host-side dlightrag-mineru package is a development-group tool: the engine imports exactly one of its helpers (engine/rag/corpus/mineru_title_aided.py imports its title_aided module), so no runtime wire is drawn to the package. The Web frontend's own six-layer matrix is described in the Web Frontend Ownership section; this drawing covers the Python runtime layers.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; text-anchor: middle; }
     .title { font-size: 13px; font-weight: 600; fill: #1c1917; }
@@ -99,15 +99,15 @@
   <rect class="node core" x="120" y="196" width="122" height="32" rx="8"/>
   <text class="title" x="181" y="217">Access</text>
   <rect class="node core" x="249" y="196" width="146" height="32" rx="8"/>
-  <text class="title" x="322" y="217">Run Service</text>
+  <text class="title" x="322" y="217">Runtime Policies</text>
   <rect class="node core" x="402" y="196" width="130" height="32" rx="8"/>
-  <text class="title" x="467" y="217">Retrieval</text>
+  <text class="title" x="467" y="217">Run Service</text>
   <rect class="node core" x="539" y="196" width="124" height="32" rx="8"/>
-  <text class="title" x="601" y="217">Corpus Admin</text>
+  <text class="title" x="601" y="217">Retrieval</text>
   <rect class="node core" x="670" y="196" width="138" height="32" rx="8"/>
-  <text class="title" x="739" y="217">Schedules</text>
+  <text class="title" x="739" y="217">Corpus Admin</text>
   <rect class="node core" x="120" y="236" width="122" height="32" rx="8"/>
-  <text class="title" x="181" y="257">Agent Accounts</text>
+  <text class="title" x="181" y="257">Notices</text>
   <rect class="node core" x="249" y="236" width="146" height="32" rx="8"/>
   <text class="title" x="322" y="257">Web Conversations</text>
   <rect class="node core" x="402" y="236" width="130" height="32" rx="8"/>
@@ -115,16 +115,18 @@
   <rect class="node core" x="539" y="236" width="124" height="32" rx="8"/>
   <text class="title" x="601" y="257">Profile Memory</text>
   <rect class="node core" x="670" y="236" width="138" height="32" rx="8"/>
-  <text class="title" x="739" y="257">Model Catalogue</text>
+  <text class="title" x="739" y="257">Schedules</text>
   <rect class="node core" x="120" y="276" width="122" height="32" rx="8"/>
-  <text class="title" x="181" y="297">Live Browser</text>
+  <text class="title" x="181" y="297">Agent Accounts</text>
   <rect class="node core" x="249" y="276" width="146" height="32" rx="8"/>
-  <text class="title" x="322" y="297">Runtime Policies</text>
+  <text class="title" x="322" y="297">Models</text>
   <rect class="node core" x="402" y="276" width="130" height="32" rx="8"/>
   <text class="title" x="467" y="297">Privacy</text>
+  <rect class="node core" x="539" y="276" width="124" height="32" rx="8"/>
+  <text class="title" x="601" y="297">Live Browser</text>
   <rect class="node core" x="120" y="322" width="688" height="56" rx="8"/>
   <text class="title" x="464" y="345">Answer</text>
-  <text class="sub" x="464" y="361">the product use case · acceptance · run views · modes → plans · prompts · publication · executor assembly</text>
+  <text class="sub" x="464" y="361">the product's use of the harness: one kind of Run, the agent · acceptance · views · prompts · publication · executor</text>
   <!-- Answer uses the Modules and the harness. -->
   <path class="wire" d="M220,378 V422" marker-end="url(#arrow)"/>
   <path class="wire" d="M596,378 V422" marker-end="url(#arrow)"/>
@@ -138,30 +140,32 @@
   <text class="layer" x="120" y="446">AGENT MODULES</text>
   <text class="path" x="120" y="464">agent_modules/</text>
   <text class="tag" x="224" y="464">· in registry order</text>
-  <rect class="node core" x="120" y="478" width="200" height="25" rx="7"/>
-  <text class="title" x="220" y="495">Corpus</text>
-  <rect class="node core" x="120" y="507" width="200" height="25" rx="7"/>
-  <text class="title" x="220" y="524">Web Search</text>
-  <rect class="node core" x="120" y="536" width="200" height="25" rx="7"/>
-  <text class="title" x="220" y="553">Resources</text>
-  <rect class="node core" x="120" y="565" width="200" height="25" rx="7"/>
-  <text class="title" x="220" y="582">Agent Browser</text>
-  <rect class="node core" x="120" y="594" width="200" height="25" rx="7"/>
-  <text class="title" x="220" y="611">Connections</text>
-  <rect class="node core" x="120" y="623" width="200" height="25" rx="7"/>
-  <text class="title" x="220" y="640">Files · bash (Environment)</text>
-  <rect class="node core" x="120" y="652" width="200" height="25" rx="7"/>
-  <text class="title" x="220" y="669">Artifacts</text>
-  <rect class="node core" x="120" y="681" width="200" height="25" rx="7"/>
-  <text class="title" x="220" y="698">Child Sessions</text>
-  <rect class="node core" x="120" y="710" width="200" height="25" rx="7"/>
-  <text class="title" x="220" y="727">Profile Memory</text>
-  <rect class="node core" x="120" y="739" width="200" height="25" rx="7"/>
-  <text class="title" x="220" y="756">Goals</text>
-  <rect class="node core" x="120" y="768" width="200" height="25" rx="7"/>
-  <text class="title" x="220" y="785">Schedules</text>
-  <rect class="node core" x="120" y="797" width="200" height="25" rx="7"/>
-  <text class="title" x="220" y="814">Skills</text>
+  <rect class="node core" x="120" y="478" width="200" height="23" rx="7"/>
+  <text class="title" x="220" y="494">Corpus</text>
+  <rect class="node core" x="120" y="505" width="200" height="23" rx="7"/>
+  <text class="title" x="220" y="521">Web Search</text>
+  <rect class="node core" x="120" y="532" width="200" height="23" rx="7"/>
+  <text class="title" x="220" y="548">Resources</text>
+  <rect class="node core" x="120" y="559" width="200" height="23" rx="7"/>
+  <text class="title" x="220" y="575">Agent Browser</text>
+  <rect class="node core" x="120" y="586" width="200" height="23" rx="7"/>
+  <text class="title" x="220" y="602">Connections</text>
+  <rect class="node core" x="120" y="613" width="200" height="23" rx="7"/>
+  <text class="title" x="220" y="629">Files · bash (Environment)</text>
+  <rect class="node core" x="120" y="640" width="200" height="23" rx="7"/>
+  <text class="title" x="220" y="656">Conversations</text>
+  <rect class="node core" x="120" y="667" width="200" height="23" rx="7"/>
+  <text class="title" x="220" y="683">Artifacts</text>
+  <rect class="node core" x="120" y="694" width="200" height="23" rx="7"/>
+  <text class="title" x="220" y="710">Child Sessions</text>
+  <rect class="node core" x="120" y="721" width="200" height="23" rx="7"/>
+  <text class="title" x="220" y="737">Profile Memory</text>
+  <rect class="node core" x="120" y="748" width="200" height="23" rx="7"/>
+  <text class="title" x="220" y="764">Goals</text>
+  <rect class="node core" x="120" y="775" width="200" height="23" rx="7"/>
+  <text class="title" x="220" y="791">Schedules</text>
+  <rect class="node core" x="120" y="802" width="200" height="23" rx="7"/>
+  <text class="title" x="220" y="818">Skills</text>
 
   <!-- Agent harness (engine/agent): the centre. The Run layer sits on the Kernel; the Kernel imports
        nothing of the Run layer. -->
@@ -245,25 +249,32 @@
   <!-- The harness depends on the libraries; of the Modules, only Corpus reaches RAG. -->
   <path class="wire" d="M596,836 V874" marker-end="url(#arrow)"/>
   <path class="wire" d="M262,836 V910" marker-end="url(#arrow)"/>
-  <text class="tag" x="272" y="860">of the Modules, only Corpus reaches RAG</text>
+  <!-- Who reaches RAG: the Corpus Module, and Retrieval and Corpus Admin directly (no Answer, no agent
+       between them). The wire is drawn for the Modules only. -->
+  <text class="tag" x="272" y="852">of the Modules, only Corpus reaches RAG;</text>
+  <text class="tag" x="272" y="866">Retrieval and Corpus Admin reach it directly</text>
 
   <!-- Outbound adapters -->
   <rect class="band" x="104" y="1082" width="720" height="160" rx="12"/>
   <text class="layer" x="120" y="1104">OUTBOUND ADAPTERS</text>
-  <rect class="node" x="120" y="1118" width="340" height="48" rx="8"/>
-  <text class="title" x="290" y="1137">PostgreSQL stores</text>
-  <text class="sub" x="290" y="1153">LISTEN · NOTIFY</text>
-  <rect class="node" x="468" y="1118" width="340" height="48" rx="8"/>
-  <text class="title" x="638" y="1137">Personal Connections</text>
-  <text class="sub" x="638" y="1153">MCP · OAuth clients</text>
-  <rect class="node" x="120" y="1178" width="340" height="48" rx="8"/>
-  <text class="title" x="290" y="1197">Agent Browser</text>
-  <text class="sub" x="290" y="1213">pool leases · Playwright</text>
-  <rect class="node" x="468" y="1178" width="166" height="48" rx="8"/>
-  <text class="title" x="551" y="1205.5">Agent Mailbox</text>
-  <rect class="node" x="642" y="1178" width="166" height="48" rx="8"/>
-  <text class="title" x="725" y="1197">Agent sandboxes</text>
-  <text class="sub" x="725" y="1213">opensandbox</text>
+  <rect class="node" x="120" y="1118" width="224" height="48" rx="8"/>
+  <text class="title" x="232" y="1137">PostgreSQL stores</text>
+  <text class="sub" x="232" y="1153">LISTEN · NOTIFY</text>
+  <rect class="node" x="352" y="1118" width="224" height="48" rx="8"/>
+  <text class="title" x="464" y="1137">Personal Connections</text>
+  <text class="sub" x="464" y="1153">MCP · OAuth clients</text>
+  <rect class="node" x="584" y="1118" width="224" height="48" rx="8"/>
+  <text class="title" x="696" y="1137">Web Push</text>
+  <text class="sub" x="696" y="1153">Notices to a device</text>
+  <rect class="node" x="120" y="1178" width="224" height="48" rx="8"/>
+  <text class="title" x="232" y="1197">Agent Browser</text>
+  <text class="sub" x="232" y="1213">pool leases · Playwright</text>
+  <rect class="node" x="352" y="1178" width="224" height="48" rx="8"/>
+  <text class="title" x="464" y="1197">Agent Mailbox</text>
+  <text class="sub" x="464" y="1213">S3 bucket</text>
+  <rect class="node" x="584" y="1178" width="224" height="48" rx="8"/>
+  <text class="title" x="696" y="1197">Agent sandboxes</text>
+  <text class="sub" x="696" y="1213">opensandbox · Runs · Schedule checks</text>
   <!-- Outbound implementations implement ports owned by Application and Engine. -->
   <path class="wire dashed" d="M596,1082 V1048" marker-end="url(#arrow)"/>
   <text class="tag" x="604" y="1070">implements ports</text>

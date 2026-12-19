@@ -17,7 +17,7 @@ from opensandbox.exceptions import (
 from dlightrag.engine.agent.environment.sandbox import SandboxRefused, SandboxUnavailable
 
 #: The server's code for a sandbox whose container could not start: a published port already in use
-#: is one cause, and the next attempt finds another (ADR 0122, step 0).
+#: is one cause, and the next attempt finds another (ADR 0122).
 _START_FAILED = "SANDBOX_START_FAILED"
 #: The server's code for a sandbox it does not know: killed, expired, or never created.
 _NOT_FOUND = "SANDBOX_NOT_FOUND"

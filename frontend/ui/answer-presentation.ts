@@ -162,7 +162,7 @@ export class AnswerPresentationElement extends LightElement {
         ? ''
         : msg(str`Reference ${this.highlightedReferenceId} shown`, {id: 'answerPresentation.referenceShown'})}</p>
       ${presentation.artifactOutcome.status === 'complete' ? nothing : html`
-        <div class="artifact-publication-warning" role="alert">
+        <div class="dl-callout artifact-publication-warning" data-tone="alert" role="alert">
           ${msg('Some requested files could not be published.', {id: 'answerPresentation.publicationWarning'})}
         </div>
       `}
@@ -276,13 +276,13 @@ export class AnswerPresentationElement extends LightElement {
   #videoCardLabel(card: import('../api/conversations.ts').LinkCard): TemplateResult {
     return html`
       <strong>${card.title}</strong>
-      ${card.description ? html`<span>${card.description}</span>` : nothing}
+      ${card.description ? html`<span class="dl-note">${card.description}</span>` : nothing}
     `;
   }
 
   #linkCard(card: import('../api/conversations.ts').LinkCard): TemplateResult {
     // Non-video cards remain a link out. Playback candidates own a separate
-    // native Play control; OG metadata alone never authorizes an iframe (ADR 0028).
+    // native Play control; OG metadata alone never authorizes an iframe (ADR 0026).
     const cover = safeExternalHttpHref(card.image || '');
     return html`
       <a class=${answerStyles['answer-link-card']} data-answer-link-card
@@ -292,8 +292,8 @@ export class AnswerPresentationElement extends LightElement {
         ${cover ? html`<img class=${answerStyles['answer-link-card-cover']} src=${cover} alt="" loading="lazy">` : nothing}
         <span class=${answerStyles['answer-link-card-body']}>
           <strong class=${answerStyles['answer-link-card-title']}>${card.title}</strong>
-          ${card.description ? html`<span class=${answerStyles['answer-link-card-description']}>${card.description}</span>` : nothing}
-          <span class=${answerStyles['answer-link-card-site']}>${card.site}</span>
+          ${card.description ? html`<span class="dl-note">${card.description}</span>` : nothing}
+          <span class="dl-note">${card.site}</span>
         </span>
       </a>
     `;
@@ -305,7 +305,7 @@ export class AnswerPresentationElement extends LightElement {
         <article class="answer-artifact-card answer-artifact-unavailable" role="group"
                  aria-label=${msg(str`${artifact.label}, unavailable`, {id: 'answerPresentation.artifactUnavailableAria'})}>
           <strong>${artifact.label}</strong>
-          <span>${artifact.filename}</span>
+          <span class="dl-note">${artifact.filename}</span>
           <p>${artifact.issue?.description || msg('This file is unavailable.', {id: 'answerPresentation.artifactUnavailable'})}</p>
           ${/* The issue already names the reason a withheld Artifact was withheld; a badge here
                 would repeat it in other words. */ ''}
@@ -349,7 +349,7 @@ export class AnswerPresentationElement extends LightElement {
         return html`
           <figure class=${answerStyles['answer-artifact-video']}>
             <video data-answer-video controls preload="metadata" playsinline src=${source}></video>
-            <figcaption>
+            <figcaption class="dl-note">
               <span>${artifact.label}</span>
               <a class="dl-btn" href=${source} target="_blank" rel="noopener noreferrer">${msg('Open in a new tab', {id: 'answerPresentation.openVideo'})}</a>
               ${artifactDownloadLink(
@@ -365,7 +365,7 @@ export class AnswerPresentationElement extends LightElement {
       <article class="answer-artifact-card" role="group" aria-label=${artifact.label}>
         <div>
           <strong>${artifact.label}</strong>
-          <span>${artifact.filename}</span>
+          <span class="dl-note">${artifact.filename}</span>
         </div>
         <button class="dl-btn" type="button" @click=${(event: Event) => {
           this.#openArtifact(artifact, event.currentTarget as HTMLElement);

@@ -29,6 +29,7 @@ export const bootstrap = {
   agent_effort: {levels: ['low', 'high', 'max'], default: 'high'},
   answer_feedback_enabled: true,
   can_manage_models: true,
+  can_manage_runtime_policies: false,
 } as const;
 
 /** The page's reads at start: the bootstrap, and a conversation list holding `conversations`. */

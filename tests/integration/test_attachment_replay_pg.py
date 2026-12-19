@@ -14,13 +14,13 @@ from dlightrag.adapters.postgres.answer.attachment_replay import retain_attachme
 from dlightrag.adapters.postgres.core._version import ensure_postgres_major
 from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore
 from dlightrag.agent_modules.resources.tools import make_resource_reader, make_resource_viewer
-from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.application.answer.context import ContextAssembler
 from dlightrag.engine.agent.run.attachment_replay import (
     AttachmentReplaySelection,
     admit_durable_attachments,
 )
-from dlightrag.engine.agent.run.children.persistence import ResearchRunStore
-from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, ResearchRuntimeEffects
+from dlightrag.engine.agent.run.children.persistence import AgentRunStore
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, RunRuntimeEffects
 from dlightrag.engine.agent.run.errors import RunInputOverflowError
 from dlightrag.engine.agent.run.execution.restore import (
     restore_child_attachments,
@@ -46,10 +46,10 @@ from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.runtime.coordinator import LeaseLostError
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime, run_envelope
-from tests.support.modules import PORTLESS_MODULES, RESEARCH_ACCEPTED, corpus_hosts
+from tests.support.modules import ACCEPTED, PORTLESS_MODULES, corpus_hosts
 from tests.support.resources import pdf_bytes
 from tests.unit.conftest import answer_image_policy, answer_model_profile
-from tests.unit.test_research_runtime_migration import _Session
+from tests.unit.test_agent_runtime_effects import _Session
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 OWNER = "generated-replay-owner"
@@ -66,12 +66,10 @@ async def pg():
         yield pair
 
 
-async def new_run(
-    store, *, session_id=None, lane="main", source_lane=None, owner=OWNER, mode="research"
-):
+async def new_run(store, *, session_id=None, lane="main", source_lane=None, owner=OWNER):
     session_id = session_id or SessionId.new()
     run_id = str(uuid.uuid7())
-    envelope = run_envelope("answer", key=run_id, owner=owner, mode=mode)
+    envelope = run_envelope("answer", key=run_id, owner=owner)
     envelope = replace(
         envelope,
         payload={
@@ -132,7 +130,7 @@ def orchestrator(model, *, registry=None, max_images=8, browsing=None):
 
     return RunOrchestrator(
         modules=PORTLESS_MODULES,
-        accepted=RESEARCH_ACCEPTED,
+        accepted=ACCEPTED,
         hosts=corpus_hosts(retrieve),
         context_factory=ContextAssembler,
         model_func=model,
@@ -156,7 +154,7 @@ async def drive(session, session_id, host, prepared, *, lane="main", fetched_buf
     )
     runtime = AgentSessionRuntime(
         repository=session.execution.session_repository,
-        effects=ResearchRuntimeEffects(
+        effects=RunRuntimeEffects(
             telemetry=NOOP_TELEMETRY,
             orchestrator=host,
             prepared=prepared,
@@ -576,7 +574,7 @@ async def test_child_pinned_pixels_survive_parent_compaction_and_origin_cleanup(
     from dlightrag.engine.agent.run.children.runner import check_child_write, run_child_session
     from dlightrag.engine.agent.run.children.subagents import SubagentHost, _dispatch_from_row
 
-    child_store: ResearchRunStore = pg[0]
+    child_store: AgentRunStore = pg[0]
     old, current, snapshot, child_id, request, context = await pin_child(pg, same_run=same_run)
     compacted = await compact_parent(current, snapshot)
     assert AttachmentReplaySelection.from_snapshot(compacted).occurrences == ()

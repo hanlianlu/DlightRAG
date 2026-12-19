@@ -30,12 +30,12 @@ it('is one nav row: a clock, its name, and how many Schedules there are, with no
   expect(scheduled.classList.contains('dl-nav-item')).to.equal(true);
   expect(scheduled.textContent!.replace(/\s+/g, ' ').trim()).to.equal('Scheduled 2');
   expect(scheduled.querySelector('[data-count]')!.classList.contains('dl-nav-item-status')).to.equal(true);
-  expect(scheduled.querySelector('.dl-icon'), 'a drawn clock').not.to.equal(null);
+  expect(scheduled.querySelector('.dl-icon') !== null, 'a drawn clock').to.equal(true);
   // Nothing else: no toggle, no plus, no rows, no actions.
   const section = sidebar.querySelector('dl-schedule-section')!;
-  expect(section.querySelectorAll('button')).to.have.length(1);
+  expect(section.querySelectorAll('button').length).to.equal(1);
   expect(scheduled.hasAttribute('aria-expanded')).to.equal(false);
-  expect(section.querySelector('[data-schedule-id], [data-new], dl-menu')).to.equal(null);
+  expect(section.querySelector('[data-schedule-id], [data-new], dl-menu') === null).to.equal(true);
 });
 
 it('shows no count while there is none to count: no Schedule, a list still being read, or one that could not be read', async () => {
@@ -43,7 +43,7 @@ it('shows no count while there is none to count: no Schedule, a list still being
   const none = await mountSidebar();
   await waitFor(() => none.handles.schedules.listState === 'ready');
   await none.sidebar.querySelector('dl-schedule-section')!.updateComplete;
-  expect(row(none.sidebar).querySelector('[data-count]')).to.equal(null);
+  expect(row(none.sidebar).querySelector('[data-count]') === null).to.equal(true);
   expect(row(none.sidebar).textContent!.trim()).to.equal('Scheduled');
   document.body.replaceChildren();
 
@@ -51,14 +51,14 @@ it('shows no count while there is none to count: no Schedule, a list still being
   const reading = await mountSidebar();
   await waitFor(() => reading.handles.schedules.listState === 'loading');
   await reading.sidebar.querySelector('dl-schedule-section')!.updateComplete;
-  expect(row(reading.sidebar).querySelector('[data-count]')).to.equal(null);
+  expect(row(reading.sidebar).querySelector('[data-count]') === null).to.equal(true);
   document.body.replaceChildren();
 
   serving({'GET /web/api/schedules': () => new Response('unavailable', {status: 503})});
   const failed = await mountSidebar();
   await waitFor(() => failed.handles.schedules.listState === 'error');
   await failed.sidebar.querySelector('dl-schedule-section')!.updateComplete;
-  expect(row(failed.sidebar).querySelector('[data-count]')).to.equal(null);
+  expect(row(failed.sidebar).querySelector('[data-count]') === null).to.equal(true);
 });
 
 it('follows the count as Schedules come and go', async () => {
@@ -86,7 +86,7 @@ it('counts only non-completed Schedules in the sidebar badge, and hides the badg
   const allDone = await mountSidebar();
   await waitFor(() => allDone.handles.schedules.listState === 'ready');
   await allDone.sidebar.querySelector('dl-schedule-section')!.updateComplete;
-  expect(row(allDone.sidebar).querySelector('[data-count]')).to.equal(null);
+  expect(row(allDone.sidebar).querySelector('[data-count]') === null).to.equal(true);
   expect(row(allDone.sidebar).textContent!.trim()).to.equal('Scheduled');
 });
 

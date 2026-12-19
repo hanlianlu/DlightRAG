@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 from uuid import uuid7
 
+from dlightrag.application.answer.accepted_policies import AcceptedPolicies
 from dlightrag.application.answer.records.envelope import accepted_input_envelope
 from dlightrag.application.answer.service import Answers
 from dlightrag.application.answer.service.artifacts import AnswerArtifacts
@@ -44,6 +45,16 @@ class FakeRuns(AnswerRuns):
     def __init__(self) -> None:
         self.prepared: list[AnswerRequest] = []
         self.callers: list[Caller | None] = []
+
+    async def read_policies(
+        self, caller: Caller | None, confirmed_at: datetime.datetime | None = None
+    ) -> AcceptedPolicies:
+        """What nobody tightened: the values a person is under where no rule names them."""
+        del caller, confirmed_at
+        return AcceptedPolicies(effort_ceiling="max", active_run_limit=None, sandbox_egress="open")
+
+    async def require_query(self, caller: Caller | None, workspaces: Any) -> None:
+        del caller, workspaces
 
     async def accept[T](
         self,
@@ -259,7 +270,6 @@ def linked_turn(
     *,
     turn_number: int = 1,
     conversation_id: str = "",
-    child_count: int = 0,
 ) -> LinkedTurn:
     return LinkedTurn(
         turn_id=TURN_ID,
@@ -268,7 +278,6 @@ def linked_turn(
         created_at=NOW,
         run=run if run is not None else answer_run(),
         conversation_id=conversation_id,
-        child_count=child_count,
     )
 
 

@@ -230,8 +230,6 @@
   /* A change the reader took back says so in words, where its button was. */
   .done {
     align-self: center;
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
     padding-inline: var(--space-tight);
     white-space: nowrap;
   }

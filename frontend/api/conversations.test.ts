@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {browserTimeZone} from './browser-time-zone.ts';
 import {AnswerSubmissionError} from './web-command-error.ts';
 import {ApiError} from './wire.ts';
 import {
@@ -14,6 +15,7 @@ import {
   createConversation,
   listConversations,
   parseAnswerPresentation,
+  postConversationCommand,
   readConversationQueue,
   editQueuedMessage,
   removeQueuedMessage,
@@ -137,6 +139,8 @@ test('history pages encode cursor and limit, normalize rollback payloads, and pa
       },
       turns: [],
       commands: [],
+      messages: [],
+      independent: false,
       next_cursor: null,
     }), {headers: {'Content-Type': 'application/json'}});
   };
@@ -154,34 +158,12 @@ test('history pages encode cursor and limit, normalize rollback payloads, and pa
   assert.equal(result.nextCursor, null);
 });
 
-test('a stored turn reports how many children its Run started, and none when the server says nothing', async () => {
-  const turn = (count: Record<string, number>) => ({
-    turn_id: 'turn-1', turn_number: 1, answer_run_id: 'run-1', submission_id: 'submission-1',
-    status: 'succeeded', cancel_requested: false, user_text: 'question', assistant_text: '',
-    user_attachments: [], steering_messages: [], presentation: null, usage: {}, error_kind: null,
-    error_message: null, created_at: '2026-08-23T00:00:00Z', ...count,
-  });
-  globalThis.fetch = async () => new Response(JSON.stringify({
-    conversation: {
-      conversation_id: 'conversation-1', title: null,
-      created_at: '2026-08-23T00:00:00Z', updated_at: '2026-08-23T00:00:00Z',
-    },
-    turns: [turn({child_count: 3}), turn({})],
-    commands: [],
-    next_cursor: null,
-  }), {headers: {'Content-Type': 'application/json'}});
-
-  const history = await getConversationHistory('conversation-1');
-
-  assert.deepEqual(history.turns.map((stored) => stored.childCount), [3, 0]);
-});
-
 test('a stored turn names the message the reader judges and the judgement they gave, and none when the server says nothing', async () => {
   const turn = (extra: Record<string, unknown>) => ({
     turn_id: 'turn-1', turn_number: 1, answer_run_id: 'run-1', submission_id: 'submission-1',
     status: 'succeeded', cancel_requested: false, user_text: 'question', assistant_text: '',
     user_attachments: [], steering_messages: [], presentation: null, usage: {}, error_kind: null,
-    error_message: null, created_at: '2026-08-23T00:00:00Z', ...extra,
+    error_message: null, quiet: false, created_at: '2026-08-23T00:00:00Z', ...extra,
   });
   globalThis.fetch = async () => new Response(JSON.stringify({
     conversation: {
@@ -200,6 +182,8 @@ test('a stored turn names the message the reader judges and the judgement they g
       turn({}),
     ],
     commands: [],
+    messages: [],
+    independent: false,
     next_cursor: null,
   }), {headers: {'Content-Type': 'application/json'}});
 
@@ -211,6 +195,46 @@ test('a stored turn names the message the reader judges and the judgement they g
     [3, null],
     [null, null],
     [null, null],
+  ]);
+});
+
+test('history carries the messages between conversations beside the turns and the commands', async () => {
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    conversation: {
+      conversation_id: 'conversation-1', title: null,
+      created_at: '2026-08-23T00:00:00Z', updated_at: '2026-08-23T00:00:00Z',
+    },
+    turns: [],
+    commands: [],
+    messages: [
+      {
+        message_id: 'message-1', sequence: 3, direction: 'received',
+        other_conversation_id: 'conversation-2', other_title: 'Gold research',
+        text: 'The case is sealed.', wake: true, created_at: '2026-08-23T01:00:00Z',
+      },
+      {
+        message_id: 'message-2', sequence: 4, direction: 'sent',
+        other_conversation_id: null, other_title: null,
+        text: 'Thanks.', wake: false, created_at: '2026-08-23T01:05:00Z',
+      },
+    ],
+    independent: false,
+    next_cursor: null,
+  }), {headers: {'Content-Type': 'application/json'}});
+
+  const history = await getConversationHistory('conversation-1');
+
+  assert.deepEqual(history.messages, [
+    {
+      messageId: 'message-1', sequence: 3, direction: 'received',
+      otherConversationId: 'conversation-2', otherTitle: 'Gold research',
+      text: 'The case is sealed.', wake: true, createdAt: '2026-08-23T01:00:00Z',
+    },
+    {
+      messageId: 'message-2', sequence: 4, direction: 'sent',
+      otherConversationId: null, otherTitle: null,
+      text: 'Thanks.', wake: false, createdAt: '2026-08-23T01:05:00Z',
+    },
   ]);
 });
 
@@ -241,6 +265,7 @@ test('continuation posts one submission id to the selected branch operation', as
         usage: {},
         error_kind: null,
         error_message: null,
+        quiet: false,
         created_at: '2026-08-23T00:00:00Z',
       },
     }), {status: 202, headers: {'Content-Type': 'application/json'}});
@@ -480,7 +505,7 @@ test('a rejected continuation keeps the server reason and its stable kind', asyn
   globalThis.fetch = async () => new Response(JSON.stringify({
     kind: 'invalid_request',
     message: 'Current model does not support image input.',
-    error_kind: 'CURRENT_IMAGES_UNSUPPORTED',
+    error_kind: 'current_images_unsupported',
   }), {status: 422, headers: {'Content-Type': 'application/json'}});
 
   await assert.rejects(
@@ -488,7 +513,7 @@ test('a rejected continuation keeps the server reason and its stable kind', asyn
     (error: unknown) => error instanceof AnswerSubmissionError
       && error.status === 422
       && error.kind === 'invalid_request'
-      && error.errorKind === 'CURRENT_IMAGES_UNSUPPORTED',
+      && error.errorKind === 'current_images_unsupported',
   );
 });
 
@@ -631,4 +656,90 @@ test('an artifact\'s text is read from this origin, a preview asks for its first
   } finally {
     Object.defineProperty(globalThis, 'window', {configurable: true, value: originalWindow});
   }
+});
+
+test('a source states how far the Run reached it only when the server says so, and a value this client does not know is no presentation', () => {
+  const withSources = (sources: Record<string, unknown>[]) => parseAnswerPresentation({
+    answer_text: '',
+    parts: [],
+    sources,
+    evidence_images: [],
+    artifacts: [],
+    artifact_outcome: {status: 'complete', issues: []},
+  })?.sources.map((source) => source.access);
+  const source = (extra: Record<string, unknown>) => ({
+    id: '1', title: 'A', source_url: null, download_url: null, chunks: [], ...extra,
+  });
+
+  assert.deepEqual(
+    withSources([source({access: 'read'}), source({access: 'copied'}), source({access: 'excerpt'}), source({})]),
+    ['read', 'copied', 'excerpt', undefined],
+  );
+  // The key is left out, not set to a null, where the result records none.
+  assert.equal(Object.hasOwn(parseAnswerPresentation({
+    answer_text: '', parts: [], sources: [source({})], evidence_images: [], artifacts: [],
+    artifact_outcome: {status: 'complete', issues: []},
+  })!.sources[0]!, 'access'), false);
+  assert.equal(withSources([source({access: 'skimmed'})]), undefined);
+});
+
+test('an evidence image keeps the fields it has, and a key an earlier release sent with it is no part of it', () => {
+  const image = {
+    id: 'image-1', chunk_id: 'chunk-1', source_ref: '1', url: '/images/one', thumbnail_url: '/images/one?size=thumb',
+    label: 'Chart',
+  };
+  const parsed = parseAnswerPresentation({
+    answer_text: '', parts: [], sources: [],
+    evidence_images: [{...image, answer_image_sent: false}],
+    artifacts: [],
+    artifact_outcome: {status: 'complete', issues: []},
+  });
+
+  assert.deepEqual(parsed?.evidenceImages, [{
+    id: 'image-1', chunkId: 'chunk-1', sourceRef: '1', url: '/images/one', thumbnailUrl: '/images/one?size=thumb',
+    label: 'Chart',
+  }]);
+});
+
+test('a history page that does not say its messages or whether it began independent is refused', async () => {
+  for (const missing of ['messages', 'independent']) {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      conversation: {
+        conversation_id: 'conversation-1', title: null,
+        created_at: '2026-08-23T00:00:00Z', updated_at: '2026-08-23T00:00:00Z',
+      },
+      turns: [],
+      commands: [],
+      ...(missing === 'messages' ? {} : {messages: []}),
+      ...(missing === 'independent' ? {} : {independent: false}),
+      next_cursor: null,
+    }), {headers: {'Content-Type': 'application/json'}});
+
+    await assert.rejects(getConversationHistory('conversation-1'), /HTTP 200/);
+  }
+});
+
+test('every command carries the zone this browser is in, as an answer does', async () => {
+  const posted: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (_input, init) => {
+    posted.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    return Response.json({
+      command: {
+        command_id: 'command-1',
+        sequence: 1,
+        name: 'goal',
+        input: 'ship it',
+        result: 'Ongoing goal',
+        result_data: null,
+        tone: 'success',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+    });
+  };
+
+  await postConversationCommand('conversation-1', {name: 'goal', input: 'ship it'});
+
+  // What Intl resolves in this environment, which is what a browser would send.
+  assert.equal(posted[0]?.timezone, browserTimeZone());
+  assert.equal(typeof posted[0]?.timezone, 'string');
 });

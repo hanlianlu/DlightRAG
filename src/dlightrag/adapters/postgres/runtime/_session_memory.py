@@ -12,7 +12,9 @@ sequence at which the owner last turned Profile Memory back on, below which no e
 turn is ever shown to a model as context. Turning it on restarts every Session of the
 owner at once, in one statement that never moves a watermark or a floor back and leaves
 a held claim and a stored plan as they are. The Session's entries are this store's own,
-which is why the pass reads its conversation here rather than through a second adapter.
+which is why the pass reads its conversation here rather than through a second adapter, and
+why the Skills its Runs loaded, which scope what the pass writes and what a Run recalls
+(ADR 0133), are read from the Runs' events here as well.
 
 The database is also the queue of passes that were lost. A process restart cancels the
 passes it had scheduled, and a failed model call leaves its text unread; either way the
@@ -28,7 +30,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from dlightrag_memory.consolidation import PlannedWrite
@@ -40,6 +42,8 @@ from dlightrag.agent_modules.profile_memory.memory import (
     SessionMemoryProgress,
     SessionTurn,
 )
+from dlightrag.engine.agent.skill_reads import LOAD_SKILL_TOOL, READ_TOOL, skill_loads_from_events
+from dlightrag.engine.runtime.records import parse_run_id
 
 _CREATE_SESSION_MEMORY_PROGRESS = """
 CREATE TABLE IF NOT EXISTS dlightrag_session_memory_progress (
@@ -249,6 +253,101 @@ WHERE owner_id = $1 AND session_id = $2 AND sequence < $3
 {_OWN_TURNS}
 ORDER BY sequence
 """  # noqa: S608 - interpolates only the trusted _OWN_TURNS constant
+
+# The Skill loads of every Run that wrote an entry of the Session (through ``$3``, when given), as
+# the durable Tool events that record them. Run ids are UUIDv7, so ordering by Run is
+# chronological; the events of one Run are in the order they were written. The Runs' own events
+# already hold their Children's loads. The key of the events table, (owner_id, run_id,
+# event_sequence), serves the lookup, and the event types are a Tool call's own, so the reasoning
+# and token events that are most of a Run's rows are passed over before their payload is read.
+_SESSION_SKILL_EVENTS = """
+SELECT event.run_id, event.event_type, event.payload
+FROM dlightrag_run_events AS event
+WHERE event.owner_id = $1
+  AND event.event_type IN ('tool_start', 'tool_progress', 'tool_end')
+  AND event.payload->>'tool_name' = $4
+  AND event.run_id IN (
+      SELECT run_id FROM dlightrag_agent_session_entries
+      WHERE owner_id = $1 AND session_id = $2 AND run_id IS NOT NULL
+        AND ($3::bigint IS NULL OR sequence <= $3)
+  )
+ORDER BY event.run_id, event.event_sequence
+"""
+
+# The Runs on the branch of its Session that one Run continues, as the common table expressions
+# ``ancestry`` and ``began``: ``ancestry`` holds the entries on the walk from where the Run began up to
+# the root, and its ``run_id`` is a Run that wrote one. A Session is a tree of entries and a fork opens
+# a second branch of it, so "the Session's earlier Runs" would hand a fork the Skills its sibling
+# branch loaded, which the model of this branch never saw. The Runs counted are the ones that wrote an
+# entry on that walk: the parent of the first entry the Run wrote, and, before it has written one, the
+# head of the Lane its routing row names (the Run advances that head alone, and a fork's Lane is seeded
+# at its Fork Point). ``$1`` is the owner, ``$2`` the Session and ``$3`` the Run. Run ids are UUIDv7,
+# so ``run_id < $3`` is the Runs before it. Every read of what the Runs before a Run did takes its
+# Runs from here, so that what a Run is told, what it recalls and what it attests rest on one branch.
+_BRANCH_RUNS = """
+WITH RECURSIVE first_entry AS (
+    SELECT parent_entry_id
+    FROM dlightrag_agent_session_entries
+    WHERE owner_id = $1 AND session_id = $2 AND run_id = $3::uuid
+    ORDER BY sequence
+    LIMIT 1
+), began AS (
+    SELECT parent_entry_id AS entry_id FROM first_entry
+    UNION ALL
+    SELECT NULLIF(register.payload_json->>'entry_id', '')::uuid
+    FROM dlightrag_answer_run_routing AS routing
+    JOIN dlightrag_agent_session_registers AS register
+      ON register.owner_id = routing.owner_id AND register.session_id = routing.agent_session_id
+     AND register.register_kind = 'lane_head' AND register.register_key = routing.agent_lane_id
+    WHERE routing.owner_id = $1 AND routing.run_id = $3::uuid AND routing.agent_session_id = $2
+      AND NOT EXISTS (SELECT 1 FROM first_entry)
+), ancestry AS (
+    SELECT entry.entry_id, entry.parent_entry_id, entry.run_id
+    FROM dlightrag_agent_session_entries AS entry
+    WHERE entry.owner_id = $1 AND entry.session_id = $2
+      AND entry.entry_id IN (SELECT entry_id FROM began)
+    UNION ALL
+    SELECT parent.entry_id, parent.parent_entry_id, parent.run_id
+    FROM dlightrag_agent_session_entries AS parent
+    JOIN ancestry AS child ON child.parent_entry_id = parent.entry_id
+    WHERE parent.owner_id = $1 AND parent.session_id = $2
+)
+"""
+
+# What the Runs before one Run recorded, on the branch it continues, of the Skills they activated and
+# the documents they read (ADR 0057): the settlements of ``load_skill``, which state an activation, and
+# of ``read`` calls on a file under ``skills/``, which state the lines they returned. Only the
+# settlement carries what is judged (the facts and the Runtime's cut), so the call's other events,
+# which are most of a Run's rows, are passed over.
+_SESSION_SKILL_RECORDS = f"""
+{_BRANCH_RUNS}
+SELECT event.run_id, event.event_type, event.payload
+FROM dlightrag_run_events AS event
+WHERE event.owner_id = $1
+  AND event.event_type = 'tool_end'
+  AND (
+      event.payload->>'tool_name' = $4
+      OR (event.payload->>'tool_name' = $5 AND event.payload->'facts'->>'path' LIKE 'skills/%')
+  )
+  AND event.run_id < $3::uuid
+  AND event.run_id IN (SELECT run_id FROM ancestry WHERE run_id IS NOT NULL)
+ORDER BY event.run_id, event.event_sequence
+"""  # noqa: S608 - interpolates only the trusted _BRANCH_RUNS constant
+
+# The Skill loads of the Runs before one Run on the branch it continues, as the durable Tool events
+# that record them: the same Runs ``_SESSION_SKILL_RECORDS`` reads, the events of a load, in the order
+# each Run wrote them.
+_BRANCH_SKILL_EVENTS = f"""
+{_BRANCH_RUNS}
+SELECT event.run_id, event.event_type, event.payload
+FROM dlightrag_run_events AS event
+WHERE event.owner_id = $1
+  AND event.event_type IN ('tool_start', 'tool_progress', 'tool_end')
+  AND event.payload->>'tool_name' = $4
+  AND event.run_id < $3::uuid
+  AND event.run_id IN (SELECT run_id FROM ancestry WHERE run_id IS NOT NULL)
+ORDER BY event.run_id, event.event_sequence
+"""  # noqa: S608 - interpolates only the trusted _BRANCH_RUNS constant
 
 # The Sessions a sweep hands back to a pass. Every condition is read off the tables, because a
 # restart that lost a pass left nothing to remember it by. A Session is pending when:
@@ -477,6 +576,96 @@ class SessionMemoryRunStoreMixin:
             return tuple(_turn(row) for row in rows)
 
         return await self._run_read(operation)
+
+    async def session_loaded_skills(
+        self, *, owner_id: str, session_id: str, through: int | None = None
+    ) -> tuple[str, ...]:
+        """The Skills the Session's Runs loaded, up to entry ``through``, latest loaded last.
+
+        Every Run that wrote an entry of the Session counts, on whichever branch: this is what the
+        Session Memory Pass reads, which judges the Session's entries by their sequence and not by
+        branch. What a Run loaded is read from its durable events, one Run at a time (a call id is
+        only unique inside its Run), and a load that failed counts for nothing. A Skill loaded
+        again moves to the end.
+        """
+
+        async def operation(conn: Any) -> list[Any]:
+            return await conn.fetch(
+                _SESSION_SKILL_EVENTS, owner_id, uuid.UUID(session_id), through, LOAD_SKILL_TOOL
+            )
+
+        return _skills_loaded(_events_by_run(await self._run_read(operation)))
+
+    async def branch_loaded_skills(
+        self, *, owner_id: str, session_id: str, run_id: str
+    ) -> tuple[str, ...]:
+        """The Skills the Runs before a Run, on the branch of its Session it continues, loaded.
+
+        The Runs are those ``session_skill_records`` reads, so a Run on a fork is not told of the
+        Skills its sibling branch loaded. Latest loaded last; a load that failed counts for nothing.
+        """
+        run = parse_run_id(run_id)
+        if run is None:
+            return ()
+
+        async def operation(conn: Any) -> list[Any]:
+            return await conn.fetch(
+                _BRANCH_SKILL_EVENTS, owner_id, uuid.UUID(session_id), run, LOAD_SKILL_TOOL
+            )
+
+        return _skills_loaded(_events_by_run(await self._run_read(operation)))
+
+    async def session_skill_records(
+        self, *, owner_id: str, run_id: str, session_id: str
+    ) -> tuple[tuple[tuple[str, Mapping[str, Any]], ...], ...]:
+        """What the Runs before a Run, on the branch of its Session it continues, recorded.
+
+        One tuple of ``(event_type, payload)`` pairs per Run, oldest Run first, each in the order the
+        events were written (a call id is only unique inside its Run, so Runs are not merged). The
+        Runs are those that wrote an entry on the Run's own branch up to where it began, so a Run on
+        a sibling branch of a fork is not one. A Session whose earlier Runs read no Skill answers
+        empty.
+        """
+        run = parse_run_id(run_id)
+        if run is None:
+            return ()
+
+        async def operation(conn: Any) -> list[Any]:
+            return await conn.fetch(
+                _SESSION_SKILL_RECORDS,
+                owner_id,
+                uuid.UUID(session_id),
+                run,
+                LOAD_SKILL_TOOL,
+                READ_TOOL,
+            )
+
+        return tuple(
+            tuple(events) for events in _events_by_run(await self._run_read(operation)).values()
+        )
+
+
+type _RunEvents = dict[Any, list[tuple[str, Mapping[str, Any]]]]
+
+
+def _events_by_run(rows: list[Any]) -> _RunEvents:
+    """The ``(event_type, payload)`` pairs of each Run in ``rows``, Runs in the order they appear."""
+    by_run: _RunEvents = {}
+    for row in rows:
+        payload = json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]
+        by_run.setdefault(row["run_id"], []).append((str(row["event_type"]), payload))
+    return by_run
+
+
+def _skills_loaded(by_run: _RunEvents) -> tuple[str, ...]:
+    """The Skills a set of Runs loaded, latest loaded last; a load that failed counts for nothing."""
+    loaded: dict[str, None] = {}
+    for events in by_run.values():
+        for call in skill_loads_from_events(events):
+            if call.skill and call.outcome != "failed":
+                loaded.pop(call.skill, None)
+                loaded[call.skill] = None
+    return tuple(loaded)
 
 
 def _turn(row: Any) -> SessionTurn:

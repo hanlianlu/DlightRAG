@@ -383,7 +383,7 @@ describe('the skill menu, to assistive technology', () => {
 
     await type(composer, '/skill:q');
     await composer.updateComplete;
-    expect(composer.querySelectorAll('.skill-menu-item')).to.have.length(0);
+    expect(composer.querySelectorAll('.skill-menu-item').length).to.equal(0);
     expect(input.hasAttribute('aria-controls'), 'a menu with nothing in it is not pointed at').to.equal(false);
     expect(input.hasAttribute('aria-activedescendant')).to.equal(false);
   });
@@ -417,11 +417,11 @@ describe('the skill menu, to assistive technology', () => {
     // `/s` and `/sk` are still every skill: the same words are not said again.
     await type(composer, '/s');
     await type(composer, '/sk');
-    expect(composer.querySelectorAll('.skill-menu-item')).to.have.length(3);
+    expect(composer.querySelectorAll('.skill-menu-item').length).to.equal(3);
     expect(await settleChanges(), 'the same count is not announced again').to.deep.equal([]);
 
     await type(composer, '/skill:w');
-    expect(composer.querySelectorAll('.skill-menu-item')).to.have.length(1);
+    expect(composer.querySelectorAll('.skill-menu-item').length).to.equal(1);
     expect(status.textContent?.trim()).to.equal('1 skill available');
     expect(await settleChanges()).to.deep.equal(['1 skill available']);
 
@@ -461,7 +461,7 @@ function effortRow(composer: DlChatComposer, level: string): HTMLButtonElement {
   return composer.querySelector<HTMLButtonElement>(`[data-effort="${level}"]`)!;
 }
 
-it('Composer owns draft, attachment, mode, and typed submission intent', async () => {
+it('Composer owns draft, attachment, and typed submission intent', async () => {
   const composer = document.createElement('dl-chat-composer') as DlChatComposer;
   composer.attachmentPolicy = policy;
   composer.attachmentAccept = 'image/*,.md,.pdf';
@@ -478,7 +478,7 @@ it('Composer owns draft, attachment, mode, and typed submission intent', async (
   input.dispatchEvent(new Event('input', {bubbles: true}));
   await composer.updateComplete;
 
-  let submitted: {query: string; mode: string | null; effort?: string | null} | null = null;
+  let submitted: {query: string; effort?: string | null} | null = null;
   composer.addEventListener('dl-composer-submit', (event) => {
     submitted = (event as CustomEvent).detail;
   });
@@ -487,7 +487,6 @@ it('Composer owns draft, attachment, mode, and typed submission intent', async (
 
   expect(submitted).to.deep.equal({
     query: 'Explain this',
-    mode: null,
     requestedSkill: null,
     effort: null,
   });
@@ -499,7 +498,7 @@ it('Composer owns draft, attachment, mode, and typed submission intent', async (
   expect(composer.hasDraft).to.equal(false);
   composer.focusInput();
   await composer.updateComplete;
-  expect(document.activeElement).to.equal(composer.querySelector('[aria-label="Message"]'));
+  expect(document.activeElement === composer.querySelector('[aria-label="Message"]')).to.equal(true);
 });
 
 it('Composer leaves /goal to the chat instead of reading it as a Skill', async () => {
@@ -516,7 +515,6 @@ it('Composer leaves /goal to the chat instead of reading it as a Skill', async (
 
   expect(submitted).to.deep.equal({
     query: '/goal finish the sealed model',
-    mode: null,
     requestedSkill: null,
     effort: null,
   });
@@ -537,7 +535,6 @@ it('Composer sends /goal to the chat as a command while a Run is live, never as 
 
   expect(submitted).to.deep.equal([{
     query: '/goal pause',
-    mode: null,
     requestedSkill: null,
     effort: null,
   }]);
@@ -558,11 +555,11 @@ it('Composer lists the /goal command, and keeps its hint while the reader types 
   await type(composer, '/goal cap');
   expect(composer.querySelector('.command-hint')?.textContent)
     .to.contain('[<objective>|cap N|edit <objective>|pause|resume|clear]');
-  expect(composer.querySelector('.command-menu-item')).to.equal(null);
+  expect(composer.querySelector('.command-menu-item') === null).to.equal(true);
 
   await type(composer, '/goalkeeper');
-  expect(composer.querySelector('.command-hint')).to.equal(null);
-  expect(composer.querySelector('.command-menu-item')).to.equal(null);
+  expect(composer.querySelector('.command-hint') === null).to.equal(true);
+  expect(composer.querySelector('.command-menu-item') === null).to.equal(true);
 });
 
 it('Composer delivers ordinary text while a Run is live: queue by default, steer on request', async () => {
@@ -581,7 +578,7 @@ it('Composer delivers ordinary text while a Run is live: queue by default, steer
   await type(composer, 'change the wording');
   // One quiet button states the delivery and switches it; no pair of chips sits in the row.
   expect(composer.querySelectorAll('.composer-delivery').length).to.equal(1);
-  expect(composer.querySelector('.composer-delivery-option')).to.equal(null);
+  expect(composer.querySelector('.composer-delivery-option') === null).to.equal(true);
   composer.querySelector<HTMLButtonElement>('.composer-delivery')?.click();
   await composer.updateComplete;
   expect(composer.querySelector('.composer-delivery')?.textContent).to.contain('Steer');
@@ -591,14 +588,12 @@ it('Composer delivers ordinary text while a Run is live: queue by default, steer
   expect(submitted).to.deep.equal([
     {
       query: 'keep going',
-      mode: null,
       requestedSkill: null,
       effort: null,
       delivery: 'queue',
     },
     {
       query: 'change the wording',
-      mode: null,
       requestedSkill: null,
       effort: null,
       delivery: 'steer',
@@ -613,7 +608,7 @@ it('Composer shows the delivery switch only while a Run is live and the reader i
   await composer.updateComplete;
 
   // Nothing typed: the row keeps no delivery control at all.
-  expect(composer.querySelector('.composer-delivery')).to.equal(null);
+  expect(composer.querySelector('.composer-delivery') === null).to.equal(true);
 
   await type(composer, 'queued words');
   expect(composer.querySelectorAll('.composer-delivery').length).to.equal(1);
@@ -622,7 +617,7 @@ it('Composer shows the delivery switch only while a Run is live and the reader i
   composer.live = false;
   composer.running = false;
   await composer.updateComplete;
-  expect(composer.querySelector('.composer-delivery')).to.equal(null);
+  expect(composer.querySelector('.composer-delivery') === null).to.equal(true);
 
   // A live Run with words is the one state that carries the switch.
   composer.live = true;
@@ -634,12 +629,13 @@ it('Composer shows the delivery switch only while a Run is live and the reader i
   composer.running = false;
   await composer.clearText();
   await composer.updateComplete;
-  expect(composer.querySelector('.composer-delivery')).to.equal(null);
+  expect(composer.querySelector('.composer-delivery') === null).to.equal(true);
 });
 
 it('Composer hears the page only while it is connected, each time it connects', async () => {
   const composer = document.createElement('dl-chat-composer') as DlChatComposer;
   composer.attachmentPolicy = policy;
+  composer.agentEffortOffer = {levels: ['low', 'high', 'max'], default: 'high'};
   document.body.appendChild(composer);
   await composer.updateComplete;
   // The first connection's listeners ended with it, so a second connection must bind its own.
@@ -665,8 +661,8 @@ it('Composer hears the page only while it is connected, each time it connects', 
   await composer.updateComplete;
   expect(composer.querySelector('.thumbnail-strip img')?.getAttribute('alt')).to.equal('shot.png');
 
-  const menu = composer.querySelector('#composer-mode-menu')!;
-  composer.querySelector<HTMLButtonElement>('.composer-mode-trigger')!.click();
+  const menu = composer.querySelector('#composer-effort-menu')!;
+  composer.querySelector<HTMLButtonElement>('.composer-effort-trigger')!.click();
   await composer.updateComplete;
   expect(menu.hasAttribute('hidden')).to.equal(false);
   document.body.click();
@@ -679,7 +675,7 @@ it('Composer hears the page only while it is connected, each time it connects', 
   expect(overlay.classList.contains('active')).to.equal(false);
 });
 
-it('Composer offers only bootstrap levels, remembers the choice, and hides effort for fast', async () => {
+it('Composer offers only bootstrap levels and remembers the choice', async () => {
   localStorage.removeItem(AGENT_EFFORT_STORAGE_KEY);
   const composer = document.createElement('dl-chat-composer') as DlChatComposer;
   composer.attachmentPolicy = policy;
@@ -699,11 +695,11 @@ it('Composer offers only bootstrap levels, remembers the choice, and hides effor
   const trigger = composer.querySelector<HTMLButtonElement>('.composer-effort-trigger')!;
   trigger.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowUp', bubbles: true}));
   await composer.updateComplete;
-  expect(document.activeElement).to.equal(rows[2]);
+  expect(document.activeElement === rows[2]).to.equal(true);
   rows[2]!.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
   await composer.updateComplete;
   expect(composer.querySelector('.composer-effort-menu')?.hasAttribute('hidden')).to.equal(true);
-  expect(document.activeElement).to.equal(trigger);
+  expect(document.activeElement === trigger).to.equal(true);
 
   // Each level shows its own dial: the trigger's needle follows the choice, and
   // every menu row carries that level's stop rather than one shared glyph.
@@ -732,29 +728,13 @@ it('Composer offers only bootstrap levels, remembers the choice, and hides effor
   composer.querySelector<HTMLButtonElement>('[aria-label="Send"]')?.click();
   await composer.updateComplete;
   expect(intents.at(-1)?.effort).to.equal('max');
-
-  // Fast answers run no agent turns: the control disappears and sends no effort.
-  composer.querySelector<HTMLButtonElement>('[data-mode="fast"]')!.click();
-  await composer.updateComplete;
-  expect(composer.querySelector('.composer-effort')).to.equal(null);
-  input.value = 'Quick one';
-  input.dispatchEvent(new Event('input', {bubbles: true}));
-  await composer.updateComplete;
-  composer.querySelector<HTMLButtonElement>('[aria-label="Send"]')?.click();
-  await composer.updateComplete;
-  expect(intents.at(-1)?.effort).to.equal(null);
-  expect(localStorage.getItem(AGENT_EFFORT_STORAGE_KEY)).to.equal('max');
-
-  // Returning to an agent mode restores the stored choice.
-  composer.querySelector<HTMLButtonElement>('[data-mode="auto"]')!.click();
-  await composer.updateComplete;
-  expect(composer.querySelector('.composer-effort-label')?.textContent).to.equal('Max');
+  expect(localStorage.getItem(AGENT_EFFORT_STORAGE_KEY), 'a send keeps the choice').to.equal('max');
 
   composer.remove();
   localStorage.removeItem(AGENT_EFFORT_STORAGE_KEY);
 });
 
-it('Composer pickers share one keyboard contract for their menus', async () => {
+it('Composer\'s effort menu follows the menu keyboard contract', async () => {
   const composer = document.createElement('dl-chat-composer') as DlChatComposer;
   composer.attachmentPolicy = policy;
   composer.agentEffortOffer = {levels: ['low', 'high', 'max'], default: 'high'};
@@ -768,68 +748,55 @@ it('Composer pickers share one keyboard contract for their menus', async () => {
     );
     await composer.updateComplete;
   };
-  const row = (mode: string) => composer.querySelector<HTMLButtonElement>(`[data-mode="${mode}"]`)!;
-  const trigger = composer.querySelector<HTMLButtonElement>('.composer-mode-trigger')!;
-  expect(composer.querySelector('.composer-mode-menu')?.hasAttribute('hidden')).to.equal(true);
+  const trigger = composer.querySelector<HTMLButtonElement>('.composer-effort-trigger')!;
+  expect(composer.querySelector('.composer-effort-menu')?.hasAttribute('hidden')).to.equal(true);
 
-  // The mode switcher was the only picker before this change and had no keyboard
-  // coverage; both now run the same Arrow/Home/End/Escape step.
   trigger.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true}));
   await composer.updateComplete;
-  expect(document.activeElement).to.equal(row('auto'), 'ArrowDown opens on the first mode');
+  expect(document.activeElement === effortRow(composer, 'low'), 'ArrowDown opens on the first level').to.equal(true);
   await key('ArrowDown');
-  expect(document.activeElement).to.equal(row('fast'));
+  expect(document.activeElement === effortRow(composer, 'high')).to.equal(true);
   await key('End');
-  expect(document.activeElement).to.equal(row('research'));
+  expect(document.activeElement === effortRow(composer, 'max')).to.equal(true);
   await key('ArrowDown');
-  expect(document.activeElement).to.equal(row('auto'), 'ArrowDown wraps');
+  expect(document.activeElement === effortRow(composer, 'low'), 'ArrowDown wraps').to.equal(true);
   await key('Home');
-  expect(document.activeElement).to.equal(row('auto'));
+  expect(document.activeElement === effortRow(composer, 'low')).to.equal(true);
   await key('ArrowUp');
-  expect(document.activeElement).to.equal(row('research'), 'ArrowUp wraps backwards');
+  expect(document.activeElement === effortRow(composer, 'max'), 'ArrowUp wraps backwards').to.equal(true);
 
   // An unrelated key leaves the row where it is instead of moving the selection.
   await key('x');
-  expect(document.activeElement).to.equal(row('research'));
+  expect(document.activeElement === effortRow(composer, 'max')).to.equal(true);
 
   await key('Escape');
-  expect(composer.querySelector('.composer-mode-menu')?.hasAttribute('hidden')).to.equal(true);
-  expect(document.activeElement).to.equal(trigger);
+  expect(composer.querySelector('.composer-effort-menu')?.hasAttribute('hidden')).to.equal(true);
+  expect(document.activeElement === trigger).to.equal(true);
 
   // Closing from the trigger keeps the menu closed.
   trigger.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowUp', bubbles: true}));
   await composer.updateComplete;
-  expect(document.activeElement).to.equal(row('research'), 'ArrowUp opens on the last mode');
-  composer.querySelector<HTMLButtonElement>('.composer-mode-trigger')!.click();
+  expect(document.activeElement === effortRow(composer, 'max'), 'ArrowUp opens on the last level').to.equal(true);
+  trigger.click();
   await composer.updateComplete;
-  expect(composer.querySelector('.composer-mode-menu')?.hasAttribute('hidden')).to.equal(true);
+  expect(composer.querySelector('.composer-effort-menu')?.hasAttribute('hidden')).to.equal(true);
 
   composer.remove();
 });
 
-it('Composer keeps one popup open at a time and gives the label room', async () => {
+it('Composer keeps one popup open at a time', async () => {
   const composer = document.createElement('dl-chat-composer') as DlChatComposer;
   composer.attachmentPolicy = policy;
   composer.agentEffortOffer = {levels: ['low', 'high', 'max'], default: 'high'};
   document.body.appendChild(composer);
   await composer.updateComplete;
   const open = (selector: string) => !composer.querySelector(selector)?.hasAttribute('hidden');
-  const click = async (selector: string) => {
-    composer.querySelector<HTMLButtonElement>(selector)!.click();
-    await composer.updateComplete;
-  };
 
-  // Opening one picker settles the other: two menus never stack over the composer.
-  await click('.composer-effort-trigger');
+  composer.querySelector<HTMLButtonElement>('.composer-effort-trigger')!.click();
+  await composer.updateComplete;
   expect(open('.composer-effort-menu')).to.equal(true);
-  await click('.composer-mode-trigger');
-  expect(open('.composer-mode-menu')).to.equal(true);
-  expect(open('.composer-effort-menu')).to.equal(false);
-  await click('.composer-effort-trigger');
-  expect(open('.composer-effort-menu')).to.equal(true);
-  expect(open('.composer-mode-menu')).to.equal(false);
 
-  // A skill directive takes the same single slot.
+  // A skill directive takes the one slot: the effort menu closes when the reader types it.
   const input = composer.querySelector<HTMLTextAreaElement>('[aria-label="Message"]')!;
   input.value = '/';
   input.dispatchEvent(new Event('input', {bubbles: true}));
@@ -846,8 +813,8 @@ it('Composer shows no effort picker when the deployment offers none', async () =
   document.body.appendChild(composer);
   await composer.updateComplete;
 
-  expect(composer.querySelector('.composer-effort')).to.equal(null);
-  expect(composer.querySelector('.composer-mode')).to.not.equal(null);
+  expect(composer.querySelector('.composer-effort') === null).to.equal(true);
+  expect(composer.querySelector('#query-form [aria-haspopup]') === null, 'no menu button sits beside the box').to.equal(true);
   composer.remove();
 });
 
@@ -862,7 +829,7 @@ it('Composer starts unselected when the deployment default is not an offered lev
   expect(composer.querySelector('.composer-effort-label')?.textContent).to.equal('Effort');
   const rows = [...composer.querySelectorAll<HTMLButtonElement>('[data-effort]')];
   expect(rows.map((row) => row.getAttribute('aria-checked'))).to.deep.equal(['false', 'false', 'false']);
-  expect(composer.querySelector('.composer-effort-default')).to.equal(null);
+  expect(composer.querySelector('.composer-effort-default') === null).to.equal(true);
 
   // A level the deployment dropped is never reused from storage.
   localStorage.setItem(AGENT_EFFORT_STORAGE_KEY, 'xhigh');
@@ -939,7 +906,7 @@ it('Composer completes skill directives with ghost preview, Tab, and shorthand',
   await composer.updateComplete;
   expect(input.value).to.equal('/skill:tdd ');
   expect(mirror.textContent).to.equal('/skill:tdd ');
-  expect(composer.querySelector('.skill-menu[hidden]')).to.not.equal(null);
+  expect(composer.querySelector('.skill-menu[hidden]') !== null).to.equal(true);
 
   // Shorthand narrows and commits in the shorthand form.
   input.value = '/w';

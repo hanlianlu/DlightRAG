@@ -98,7 +98,7 @@ cancels an IME composition is the composition's. The product's `TriggerPopover`
 (the search scope, the memory notice, the theme menu) and the `dl-picker` element
 both close through it, and `ui/popover-dismissal.browser.test.ts` runs the same
 scenarios over the two. The design system's `dl-menu` element applies the in-menu
-keys, and its `menuButtonFocus()` maps the button's keys, so the theme, answer mode,
+keys, and its `menuButtonFocus()` maps the button's keys, so the theme,
 agent effort, and conversation actions menus behave identically. The Files panel's
 workspace picker is the design system's `dl-picker` element (a single choice,
 closed by choosing, with focus returned to its trigger, and its chosen row marked
@@ -138,6 +138,12 @@ ink ([below](#why-the-reading-ladder-is-measured)).
 | Accent text | `#d2b661` gold-200 | `#574a24` gold-500 |
 | Focus ring | gold-200 at 64% | gold-500 at 80% |
 | Danger | `#f87171` | `#b91c1c` |
+| Data colours 1 to 8 | `#d2b661` `#5081d6` `#09b4a9` `#737b83` `#c899f0` `#b95a4a` `#7dcae6` `#e08098` | `#7e6c37` `#003c7f` `#186964` `#2e3540` `#8951ac` `#972312` `#2e85a8` `#903964` |
+
+The data colours (`--color-chart-1` to `-8`) are the categorical set of `chart-render/palette.json`, the one source the
+charts and the reports draw from, restated as tokens for what the page draws itself; the lead is the Primary accent, and
+`frontend/tokens/chart-colors.test.ts` keeps the two equal. `--size-hairline` (1px) is the width a diagram's outlines and
+connectors are stroked with.
 
 ### Why the reading ladder is measured
 
@@ -567,8 +573,8 @@ grows and changes under its reader, which a window holds better than a nav colum
   A run's conversation opened from the detail closes the list too, so it is not modal over the conversation.
   The form asks a name, a prompt and when (a row of frequency chips, with the few controls the chosen one
   needs on the line below, all at the one control height, and day chips under Weekly), reads the choice
-  back in one line with its zone and the server's next slot or refusal, and holds Mode, Workspaces, where
-  each run goes, goal and ceiling under Advanced; Mode and where each run goes are radio choices. The
+  back in one line with its zone and the server's next slot or refusal, and holds Workspaces, where
+  each run goes, goal and ceiling under Advanced; where each run goes is a radio choice. The
   detail shows the cadence and zone, the next run or why it is paused, one quiet `.dl-note` line when the
   Agent last created, edited or resumed the Schedule ("Last changed by the Agent."; nothing when its owner
   did), the prompt folded to four lines,
@@ -682,7 +688,87 @@ MathJax output explicitly inherits `currentColor`. Theme changes do not trigger 
 
 ### Mermaid
 
-A Mermaid diagram is an isolated `<img>` of SVG that Mermaid draws with its own colors, so it cannot inherit the page's `currentColor` the way MathJax does. `ui/mermaid.ts` draws each diagram in the effective color mode (`data-color-mode` on `<html>`): Mermaid's `dark` theme in the dark mode and its `default` theme in the light one. It watches that attribute, and when it changes it initializes Mermaid with the other theme and draws the diagrams already on the page again, in place, from the source each one kept. The cache of drawn SVG is keyed by mode and source, so switching back reuses the earlier drawing. The diagrams follow the mode whether the change was an explicit choice, the operating system's, or another tab's. What a reader who cannot see a diagram is told (its own `accTitle`, else the kind of diagram it is) follows the page language, and a language change tells it again for the diagrams already on the page. If Mermaid's chunk fails to load, the readable source stays and the next diagram tries the load again, as does the next redraw of an Answer that still holds a diagram as its source.
+A Mermaid diagram is an isolated `<img>` of SVG, so it cannot inherit the page's `currentColor` the way MathJax does,
+and no page CSS reaches it. `ui/mermaid.ts` draws each diagram in the effective color mode (`data-color-mode` on
+`<html>`) and `ui/mermaid-theme.ts` tells Mermaid the product's look in Mermaid's own terms: it reads the design
+system's tokens as the page resolves them in that mode and hands their values to Mermaid as theme variables. Nothing in
+either file spells a color, a font, a radius or a line width.
+
+The theme is Mermaid 13's `base`, the one it documents for a host's own look. Its `default` and `dark` are new in 13 and
+carry their own indigo and pastel palettes for every diagram type, which a host's colors do not reach; `base` derives each
+color a diagram needs from eight base variables, and a few more are set where the derivation has no design-system role.
+The roles are these.
+
+| Mermaid | Token |
+|---|---|
+| `background` | `--color-bg-base`, the page: an edge label is a tag filled with it |
+| `primaryColor` (a node) | `--color-bg-elevated` |
+| `secondaryColor`, `tertiaryColor` (a group) | `--color-bg-surface` |
+| `primaryTextColor` | `--color-text-primary` |
+| `lineColor`, `nodeBorder` | `--color-text-subtle`, the role held to the 3:1 floor for non-text |
+| `fontFamily`, `fontSize` | `--font-body`, `--font-size-body` |
+| `radius` | `--radius-control` |
+| `strokeWidth`, `clusterStrokeWidth` | `--size-hairline`; `dropShadow` is `none`, as the rest of the product has no shadow on a surface |
+| notes, the work in progress of a Gantt chart | `--color-accent-surface` and `--color-accent-border`, `--color-accent-action` |
+| the critical path of a Gantt chart, its today line | `--color-danger` |
+| the slices, sections, branches and series | `--color-chart-1` to `-8`; a twelve-slot scale takes the first three again and ends on `--color-bg-elevated` (a timeline draws its axis in the twelfth label ink, which has to read on the page) |
+| C4 elements | a person `--color-chart-2`, a system `--color-chart-1`, a container `--color-chart-3`, a component `--color-chart-5`, and everything outside the system `--color-chart-4`; outlines, relations and boundaries `--color-text-subtle`, the text on every element one ink that reads on all of them |
+| architecture edges and group borders | `--color-text-subtle`, `--size-hairline` wide |
+
+Mermaid wants opaque colors, and a design-system hairline or tint is translucent (it is meant to sit on any surface), so
+each translucent token is laid over the page the way the browser paints it. A label on a data color is set in whichever
+of the page's text and the page's own color reads better on that color (at least 4:1 for all eight, in both modes), and
+text that all the slices of a pie share is the one that reads on every slice. A token the page does not declare fails the
+look instead of computing to the inherited color, so a renamed token cannot pass unnoticed; the diagram then stays as
+source, as it does for any diagram Mermaid cannot draw.
+
+Every diagram is drawn with its whole config in its call, `securityLevel: 'stricter'` (the strictest level Mermaid 13
+has: it keeps relative links only and refuses every absolute one, and it has no sandbox mode) and
+`output.cssVariables: false`, so every color is written out as a literal and nothing is left for the image to resolve.
+Mermaid 13 has no global state to configure, so diagrams no longer wait for each other or for a mode switch to be applied.
+The Mermaid chunk is still imported on the first diagram, and `ui/mermaid.ts` hands the SVG to `sanitizeSvg` before it
+becomes a Blob. That pass keeps what Mermaid 13 draws (an edge label is a rounded, bordered `<rect>` and its text) and
+refuses `<script>`, `<foreignObject>`, `<style>` and `<image>`, every event handler, and every `href` that is not a
+fragment of the same document: a diagram links nowhere, for an image is not clickable and a link in an answer opens in a
+new tab with `noopener`, which an SVG link cannot. The layouts and looks that Mermaid 13 moved into plugins (ELK, the
+hand-drawn look, HTML labels) are not installed: a diagram that asks for one is drawn with the built-in layout and the
+plain look, and Mermaid names what it left out in the warnings of its result.
+
+Two kinds are not wholly in the design system's colors, because Mermaid 13 has no variable that reaches them. The
+squares of an architecture diagram's icons are drawn by the diagram package itself, "80 × 80 `#087ebf` squares with white
+strokes, the same in every theme" (MIGRATION.md, Architecture diagram), and there is no icon fill, icon background or
+icon color among the theme variables or the `architecture` keys. A sankey draws its nodes in d3's Tableau10 and its links
+as the gradient between their nodes; the only entry is `sankey.nodeColors`, a map from a node's id to a color, and a
+palette cannot be written into it without reading the node names out of the source, which this does not do. `sankey.linkColor`
+takes one color for every link, or the source's or the target's, and none of them recolors a node. Their text, lines and
+the page behind them are the design system's like any other diagram's.
+
+**Size.** Mermaid writes `width="100%"` on the SVG, which says nothing of its own size to an `<img>`, so the image was
+stretched to the whole column: a 200px state diagram became 700px wide and 1750px tall. `render()` of Mermaid 13 returns
+the diagram's `width` and `height`, and `ui/mermaid.ts` sets them as the image's own, so a diagram narrower than the
+column is shown as drawn, and one wider is fitted to the column in proportion by the `max-width: 100%` and `height: auto`
+that every image in an answer has. `ui/mermaid.layout.browser.test.ts` measures both, in a 700px and a 380px column.
+
+**Colors an author chose.** A diagram's own `style` and `classDef` give a node a fill and a text color, and `rect` in a
+sequence diagram colors the background behind a run of messages. They are kept, since they are what the author meant, but
+a model writes them for one page and the product has two. Mermaid 13 sets a node's text in black or white when the
+author's fill alone would hide the theme's ink (WCAG AA, for node labels and subgraph titles), but "a `color` the author
+sets wins", so a `color:#fff` on a light node stays unreadable, and the background of a sequence `rect` is not a fill it
+looks at. `ui/mermaid-readable.ts` therefore holds every text that sits on such a color to AA (4.5:1) after Mermaid has
+drawn: a text that falls short is set in whichever of the page's two inks, its text color or its own color, reads better
+on the color under it (for a message on a `rect`, its line and head in the same ink), and nothing that already reads is
+touched, so the author's colors stay as written. A node's text is judged on the shape it sits in, a message on the
+background that holds it, and a translucent fill is laid over the page first. What it does not do is judge a color
+against the page (a `stroke:#333` outline on the dark page stays as written), or a color Mermaid draws elsewhere than under a
+node or a message.
+
+A diagram follows the mode: `ui/mermaid.ts` watches the attribute, and when it changes it draws the diagrams already on
+the page again, in place, from the source each one kept. The cache of drawn SVG is keyed by mode and source, so switching
+back reuses the earlier drawing. The diagrams follow the mode whether the change was an explicit choice, the operating
+system's, or another tab's. What a reader who cannot see a diagram is told (its own `accTitle`, else the kind of diagram
+it is) follows the page language, and a language change tells it again for the diagrams already on the page. If Mermaid's
+chunk fails to load, the readable source stays and the next diagram tries the load again, as does the next redraw of an
+Answer that still holds a diagram as its source.
 
 ### Images and Overlays
 

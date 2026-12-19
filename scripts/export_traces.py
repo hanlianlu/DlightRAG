@@ -32,7 +32,7 @@ the arguments on):
   from the next. `--limit`, `--run-id`, `--dedupe` and `--out` do not apply to it, because each
   would cut a Session or leave the directory.
 
-One line is one Run: the episode. What it was asked, how it was routed (mode, model
+One line is one Run: the episode. What it was asked, how it was routed (model
 fingerprints, context policy revision, the entry it ended on, which a fork starts from), every
 entry it wrote — the user message, each assistant message with the tool calls it made, the usage
 it cost and the call that made it (ADR 0043), each tool result with the call it answers and when
@@ -102,7 +102,7 @@ import asyncpg
 SUMMARY = "Export the agent traces owners contributed, as JSONL for training work"
 ROOT = Path(__file__).resolve().parents[1]
 #: The record shape this tool writes. A consumer reads it to know what it is parsing.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 #: Where the operator keeps the key that makes the pseudonyms of a dataset (ADR 0044).
 KEY_NAME = "DLIGHTRAG_EXPORT_KEY"
 KEY_MIN_CHARS = 32
@@ -188,7 +188,7 @@ WHERE contribute AND ($1::text IS NULL OR owner_id = $1)
 """
 
 _ROUTING_SQL = """
-SELECT run_id, owner_id, requested_mode, valid_modes, resolved_mode, model_fingerprints,
+SELECT run_id, owner_id, model_fingerprints,
        context_policy_revision, agent_session_id, agent_lane_id, source_lane_id,
        fork_point_entry_id
 FROM dlightrag_answer_run_routing
@@ -574,9 +574,6 @@ def episode(
             None
             if routing is None
             else {
-                "requested_mode": routing.get("requested_mode"),
-                "valid_modes": list(routing.get("valid_modes") or []),
-                "resolved_mode": routing.get("resolved_mode"),
                 "model_fingerprints": _json(routing.get("model_fingerprints")),
                 "context_policy_revision": routing.get("context_policy_revision"),
                 "agent_lane_id": routing.get("agent_lane_id"),
@@ -1118,14 +1115,6 @@ def _dataset_counts(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "carried_entries": sum(len(record["session"]["carried"]) for record in records),
         "evidence_snapshots": sum(len(record["evidence"]) for record in records),
         "session_notes": sum(len(record["session_notes"]) for record in records),
-        "by_mode": dict(
-            sorted(
-                Counter(
-                    (record["routing"] or {}).get("resolved_mode") or "unresolved"
-                    for record in records
-                ).items()
-            )
-        ),
         "by_status": dict(sorted(Counter(r["run"]["status"] for r in records).items())),
         "by_split": {name: part(name) for name in ("train", "eval")},
     }

@@ -4,10 +4,11 @@
 A loaded `SKILL.md` body costs context in every Run that loads it, so a hub is a centre that
 dispatches long material to spokes rather than a document that contains it. What these tests
 assert is that structure and the product's own published limits: the 500-line formatting rule,
-the 4,000-token hub budget, the 1,200-character step rule for a hub with a `## Steps` section,
-and the 20,000-token budget on what a Skill declares as required reading (ADR 0048 / ADR 0057
-amendments, 2026-10-19). The numbers are published limits now, not probes: a hub over them is
-refused at publication and red here.
+the 8,000-token hub budget (a hub that states the commands a Run types in full may carry a larger one
+of its own, set beside the table below), the 3,000-character step rule for a hub with a `## Steps` section, and the 20,000-token
+budget on what a Skill declares as required reading (ADR 0048 / ADR 0057 amendments). A hub over the
+token budget or the line rule is refused at publication and red here; the step rule is a style
+guideline that only this test holds.
 """
 
 from __future__ import annotations
@@ -27,11 +28,12 @@ from dlightrag.engine.agent.skills import (
     _MAX_HUB_TOKENS,
     _MAX_REQUIRED_READING_TOKENS,
     LoadSkillInput,
+    MaterializeSkillInput,
     SkillCatalog,
     builtin_skills_root,
     load_skill_tool,
+    materialize_skill_tool,
 )
-from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
 from dlightrag.engine.ai.tokens import estimate_tokens
 from tests.support.host_sandbox import HostEnvironment
 from tests.support.skills import SEALED_ENGINE, SEALED_SKILL, sealed_skills_root
@@ -40,11 +42,22 @@ from tests.support.tool_helpers import tool_runtime
 #: The published guidance for a Skill's router trigger; see the test that uses it.
 _MAX_DESCRIPTION_WORDS = 50
 
-# A hub names what it dispatches to as a backticked path relative to the Skill directory, which
-# is how `load_skill(name, path=...)` takes it. Directories of the Agent's workspace rather than
-# of a Skill are written in this same shape so the two kinds cannot be confused.
-_DISPATCHED_PATH = re.compile(r"`([a-zA-Z0-9_-]+/[a-zA-Z0-9_./-]+\.(?:md|html|py|json|css|js))`")
+# A hub names what it dispatches to as a backticked path relative to the Skill directory, or as the
+# path the Run reads it with, `skills/<name>/<path>`, where `load_skill` lays the Skill down in the
+# workspace. Directories of the Agent's workspace rather than of a Skill are written in this same
+# shape so the two kinds cannot be confused.
+_DISPATCHED_PATH = re.compile(
+    r"`((?:skills/[a-z0-9-]+/)?[a-zA-Z0-9_-]+/[a-zA-Z0-9_./-]+\.(?:md|html|py|json|css|js))`"
+)
 _WORKSPACE_ROOTS = frozenset({"tmp", "artifacts", "report"})
+#: A command that runs a script of a laid-down Skill, and the bare form that only works from inside the kit's directory.
+_SKILL_COMMAND = re.compile(
+    r"python3 skills/([a-z0-9-]+)/([a-zA-Z0-9_./-]*[a-zA-Z0-9_]\.[a-z]{2,4})\b"
+)
+_BARE_COMMAND = re.compile(r"python3 (?:\./)?scripts/")
+#: The texts a Run reads as its own, where a command is typed from the workspace root: the hub and the host mappings (the
+#: generic one writes the kit's place as `<skill>/scripts/`).
+_PRODUCT_TEXTS = ("SKILL.md", "hosts/dlightrag.md", "hosts/generic.md")
 
 #: A section heading's letter, and a reference to one — `§D` and `§D1` alike, since an item
 #: reference names its section too, while `§10` (another standard's paragraph) has no letter.
@@ -59,10 +72,11 @@ def _catalog() -> SkillCatalog:
 
 def _dispatched(catalog: SkillCatalog, name: str) -> list[str]:
     hub = catalog.read(name)
+    laid_down = f"skills/{name}/"
     return sorted(
-        relative
+        relative.removeprefix(laid_down)
         for relative in set(_DISPATCHED_PATH.findall(hub))
-        if relative.split("/", 1)[0] not in _WORKSPACE_ROOTS
+        if relative.removeprefix(laid_down).split("/", 1)[0] not in _WORKSPACE_ROOTS
     )
 
 
@@ -231,6 +245,29 @@ def _markdown_files(node, *, prefix: str) -> list[tuple[str, str]]:
     return found
 
 
+def test_a_skill_never_points_at_a_script_that_is_not_there_nor_runs_one_from_the_wrong_directory() -> (
+    None
+):
+    """A command a Run copies is typed at the workspace root, where a Skill's kit lies under `skills/<name>/`.
+
+    `python3 skills/<name>/<path>` must name a file the Skill ships, and a text a Run of the product reads as its own
+    carries no `python3 scripts/...`, which only works from inside the kit's directory (and so fails when copied)."""
+    wrong: list[str] = []
+    for skill in _catalog().metadata:
+        root = builtin_skills_root().joinpath(skill.name)
+        for relative, text in _markdown_files(root, prefix=""):
+            for name, path in set(_SKILL_COMMAND.findall(text)):
+                if not builtin_skills_root().joinpath(name, *path.split("/")).is_file():
+                    wrong.append(
+                        f"{skill.name}/{relative} runs skills/{name}/{path}, which is not shipped"
+                    )
+            if relative in _PRODUCT_TEXTS and _BARE_COMMAND.search(text):
+                wrong.append(
+                    f"{skill.name}/{relative} runs a script from inside the kit's directory"
+                )
+    assert not wrong, "\n".join(wrong)
+
+
 def test_a_skill_never_points_at_a_document_that_is_not_there() -> None:
     """A spoke is reached by reading it, so a path that does not resolve is a dead instruction.
 
@@ -245,7 +282,12 @@ def test_a_skill_never_points_at_a_document_that_is_not_there() -> None:
         root = builtin_skills_root().joinpath(skill.name)
         documents = dict(_markdown_files(root, prefix=""))
         for relative, text in documents.items():
-            for cited in set(re.findall(r"`((?:references|scripts)/[a-zA-Z0-9_.-]+\.md)`", text)):
+            for cited in set(
+                re.findall(
+                    rf"`(?:skills/{re.escape(skill.name)}/)?((?:references|scripts)/[a-zA-Z0-9_./-]+\.md)`",
+                    text,
+                )
+            ):
                 if cited not in documents:
                     missing.append(f"{skill.name}/{relative} cites {cited}, which does not exist")
 
@@ -253,73 +295,43 @@ def test_a_skill_never_points_at_a_document_that_is_not_there() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Handing a packaged script over: followable pages, or one exact copy
+# Handing a packaged Skill over: every byte lands where the Skill says
 # ---------------------------------------------------------------------------
 
-#: A 128k-window profile: its per-result ceiling is tens of thousands of tokens, so the
-#: half-megabyte engine arrives over several pages rather than as a silently cut prefix.
-_PAGING_PROFILE = ModelProfile(context_window_tokens=128_000, max_output_tokens=16_384)
 _ENGINE = (SEALED_SKILL, SEALED_ENGINE)
-_CONTINUATION = re.compile(r"\[more; load_skill\(name='([^']+)', path='([^']+)', offset=(\d+)\)\]")
 
 
 @pytest.mark.asyncio
-async def test_a_packaged_script_arrives_in_pages_that_reconstruct_it_or_as_one_exact_copy(
-    tmp_path: Path,
-) -> None:
-    """The loader owns the fit for a built-in script, and its bytes are the contract.
-
-    `sealed-report` tells the model to run `scripts/engine.py` and its verifier compares the
-    engine's sha256, so every byte has to reach the workspace: either as
-    followable pages whose concatenation is the file, or copied whole by ``write_to``. A model
-    that was handed a prefix instead would run a script that was never audited.
-    """
-    packaged = sealed_skills_root().joinpath(*_ENGINE).read_bytes()
-    ceiling = CONTEXT_POLICY.tool_result_ceiling(_PAGING_PROFILE)
+async def test_a_packaged_skill_lands_in_the_workspace_byte_for_byte(tmp_path: Path) -> None:
+    """`sealed-report` tells the model to run `scripts/engine.py`, and its verifier compares the
+    engine's sha256, so every byte has to reach the workspace: the documents on activation, the
+    engine with the kit, whole and never a prefix."""
     catalog = SkillCatalog.discover(builtin_root=sealed_skills_root())
-    tool = load_skill_tool(
-        lambda: catalog,
-        model_profile=_PAGING_PROFILE,
-        environment=HostEnvironment(tmp_path / "workspace"),
-        scheduler=AccessScheduler(),
-    )
-    marker = f"--- {_ENGINE[0]}/{_ENGINE[1]} ---\n"
+    workspace = tmp_path / "workspace"
+    environment, scheduler = HostEnvironment(workspace), AccessScheduler()
+    runtime = tool_runtime(tool_name="load_skill")
 
-    pages: list[str] = []
-    offset = 0
-    while True:
-        result = await tool.execute(
-            LoadSkillInput(name=_ENGINE[0], path=_ENGINE[1], offset=offset),
-            tool_runtime(tool_name="load_skill"),
-        )
-        assert not result.is_error, result.text_content
-        assert estimate_tokens(result.text_content) <= ceiling
-        body = result.text_content.split(marker, 1)[1]
-        window, separator, last_line = body.rpartition("\n")
-        match = _CONTINUATION.fullmatch(last_line) if separator else None
-        if match is None:
-            pages.append(body)
-            break
-        pages.append(window)
-        offset = int(match.group(3))
-        assert len(pages) < 100
+    activated = await load_skill_tool(
+        lambda: catalog, environment=environment, scheduler=scheduler
+    ).execute(LoadSkillInput(name=SEALED_SKILL), runtime)
+    kit = await materialize_skill_tool(
+        lambda: catalog, environment=environment, scheduler=scheduler
+    ).execute(MaterializeSkillInput(name=SEALED_SKILL), runtime)
 
-    assert len(pages) > 1
-    assert (
-        hashlib.sha256("".join(pages).encode("utf-8")).hexdigest()
-        == hashlib.sha256(packaged).hexdigest()
-    )
+    assert not activated.is_error and not kit.is_error, (activated, kit)
+    root = sealed_skills_root().joinpath(SEALED_SKILL)
+    for document in catalog.read_documents(SEALED_SKILL).files:
+        laid = workspace / "skills" / SEALED_SKILL / document.relative
+        assert hashlib.sha256(laid.read_bytes()).hexdigest() == document.digest
+        assert laid.read_bytes() == root.joinpath(document.relative).read_bytes()
+    engine = sealed_skills_root().joinpath(*_ENGINE).read_bytes()
+    assert (workspace / "skills" / SEALED_SKILL / SEALED_ENGINE).read_bytes() == engine
 
-    copied = await tool.execute(
-        LoadSkillInput(name=_ENGINE[0], path=_ENGINE[1], write_to="tmp/engine.py"),
-        tool_runtime(tool_name="load_skill"),
-    )
 
-    assert not copied.is_error, copied.text_content
-    assert (
-        hashlib.sha256((tmp_path / "workspace" / "tmp" / "engine.py").read_bytes()).hexdigest()
-        == hashlib.sha256(packaged).hexdigest()
-    )
+#: A built-in hub that carries more than the published budget, and its own: such a hub states the commands and the
+#: paths a Run types from the workspace root, in full, because a Run copies what it reads. The number is that hub's, set
+#: above its size with room for the next edit; the published budget (`publish_skill`'s) is unchanged.
+_HUB_TOKEN_BUDGET: dict[str, int] = {}
 
 
 def test_no_builtin_hub_exceeds_the_token_budget() -> None:
@@ -327,7 +339,9 @@ def test_no_builtin_hub_exceeds_the_token_budget() -> None:
     catalog = _catalog()
     for skill in catalog.metadata:
         tokens = estimate_tokens(catalog.read(skill.name))
-        assert tokens <= _MAX_HUB_TOKENS, f"{skill.name}: hub is {tokens} tokens"
+        budget = _HUB_TOKEN_BUDGET.get(skill.name, _MAX_HUB_TOKENS)
+        assert budget >= _MAX_HUB_TOKENS
+        assert tokens <= budget, f"{skill.name}: hub is {tokens} tokens"
 
 
 def test_no_builtin_step_runs_to_a_section() -> None:

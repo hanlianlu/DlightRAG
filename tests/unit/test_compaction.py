@@ -21,7 +21,7 @@ from dlightrag.engine.agent.session.entries import (
     ToolResultMessageEntry,
     UserMessageEntry,
 )
-from dlightrag.engine.agent.session.fold import host_turn_starts, project_session_messages
+from dlightrag.engine.agent.session.fold import project_session_messages
 from dlightrag.engine.agent.session.ids import (
     AttemptId,
     EntryId,
@@ -42,7 +42,7 @@ from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.providers.openai_response import response_input
 from dlightrag.engine.ai.replay import bind_provider_replay, messages_for_model
 from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
-from tests.support.session_turns import commit_turn
+from tests.support.session_turns import commit_tool_exchanges, commit_turn
 
 
 def test_compaction_summary_parser_preserves_typed_sections() -> None:
@@ -213,12 +213,15 @@ async def test_compaction_removes_or_retains_whole_response_tool_exchanges() -> 
 
 
 @pytest.mark.asyncio
-async def test_coordinator_compacts_direct_fast_pairs_without_a_baseline_register() -> None:
+async def test_coordinator_compacts_the_exchanges_before_the_newest_without_a_baseline_register() -> (
+    None
+):
     store = MemoryAgentSessionRepository[None]()
 
     session_id = SessionId.new()
-    await commit_turn(store, session_id, "old question " * 200, "old answer " * 200)
-    current, _ = await commit_turn(store, session_id, "current question")
+    _question, ((_old_call, old_result), (new_call, _new_result)) = await commit_tool_exchanges(
+        store, session_id, "question " * 200
+    )
 
     async def stream_model(**_kwargs):
         yield "## Goal\nPreserve the old turn."
@@ -231,7 +234,6 @@ async def test_coordinator_compacts_direct_fast_pairs_without_a_baseline_registe
             retained_tail_tokens=0,
         ),
         stream_model=stream_model,
-        exchange_starts_func=host_turn_starts,
     )
     snapshot = await store.load(session_id)
     projection, outcome = await coordinator.prepare(
@@ -241,9 +243,9 @@ async def test_coordinator_compacts_direct_fast_pairs_without_a_baseline_registe
         trace={},
     )
 
-    assert projection.covered_through_entry_id == snapshot.tree.ancestry()[1].entry_id
-    assert projection.first_retained_entry_id == current.entry_id
-    assert outcome.covered_through_sequence == snapshot.tree.ancestry()[1].sequence
+    assert projection.covered_through_entry_id == old_result.entry_id
+    assert projection.first_retained_entry_id == new_call.entry_id
+    assert outcome.covered_through_sequence == snapshot.tree.ancestry()[2].sequence
 
 
 @pytest.mark.asyncio
@@ -257,8 +259,7 @@ async def test_compaction_keeps_the_runs_source_handles_re_readable() -> None:
     store = MemoryAgentSessionRepository[None]()
 
     session_id = SessionId.new()
-    await commit_turn(store, session_id, "old question " * 200, "old answer " * 200)
-    await commit_turn(store, session_id, "current question")
+    await commit_tool_exchanges(store, session_id, "question " * 200)
 
     async def stream_model(**_kwargs):
         yield "## Goal\nPreserve the old turn."
@@ -271,7 +272,6 @@ async def test_compaction_keeps_the_runs_source_handles_re_readable() -> None:
             retained_tail_tokens=0,
         ),
         stream_model=stream_model,
-        exchange_starts_func=host_turn_starts,
     )
     projection, _outcome = await coordinator.prepare(
         await store.load(session_id),
@@ -311,8 +311,7 @@ async def test_the_summary_carries_the_bounded_deduplicated_run_notes() -> None:
     store = MemoryAgentSessionRepository[None]()
 
     session_id = SessionId.new()
-    await commit_turn(store, session_id, "old question " * 200, "old answer " * 200)
-    await commit_turn(store, session_id, "current question")
+    await commit_tool_exchanges(store, session_id, "question " * 200)
 
     async def stream_model(**_kwargs):
         yield "## Goal\nKeep working from the notes."
@@ -325,7 +324,6 @@ async def test_the_summary_carries_the_bounded_deduplicated_run_notes() -> None:
             retained_tail_tokens=0,
         ),
         stream_model=stream_model,
-        exchange_starts_func=host_turn_starts,
     )
     notes = [f"[note] notes/{index}.md (12 bytes)" for index in range(MAX_NAMED_SESSION_NOTES + 4)]
     projection, _outcome = await coordinator.prepare(
@@ -368,9 +366,6 @@ async def test_a_prefix_with_no_complete_exchange_is_unavailable_not_a_failure()
         model_profile=ModelProfile(context_window_tokens=100_000),
         context_policy=ContextPolicy(retained_tail_tokens=0),
         stream_model=stream_model,
-        # Every exchange this Session holds is already retained, which is the state a
-        # boundary pinned at an oversized newest exchange leaves behind.
-        exchange_starts_func=lambda _entries: (),
     )
 
     with pytest.raises(CompactionUnavailable):

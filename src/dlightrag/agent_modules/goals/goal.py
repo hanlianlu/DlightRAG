@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The durable objective a Session carries across Rounds (ADR 0060).
+"""The durable objective a Session carries across Rounds (ADR 0077).
 
 A goal is harness state, not Skill state: one goal per Session, every mutation a
 compare-and-set on ``revision``, and the transitions the reference shape prescribes
@@ -47,6 +47,9 @@ GOAL_INVALID_TRANSITION = "goal_invalid_transition"
 #: Completion was refused because the Run's loaded sealed Skill delivery is not attested.
 GOAL_COMPLETION_UNATTESTED = "goal_completion_unattested"
 GOAL_ROUNDS_EXHAUSTED = "goal_rounds_exhausted"
+#: A human asked for a goal independent of the owner's other conversations and its first round did not
+#: start, so the goal was not kept: a later trigger would start it without that choice.
+GOAL_ROUND_NOT_STARTED = "goal_round_not_started"
 
 #: What the model may ask; every value has its own authority rule in the service.
 GoalAction = Literal["edit", "pause", "resume", "complete", "blocked"]

@@ -1,7 +1,7 @@
 # Answer Resource Reading, Viewing, and Copying
 
 This document owns how an Answer Run reads, views, and copies its Resources: the
-`read`, `view`, and `materialize` tools, extraction status and visual discovery,
+`read_resource`, `view`, and `materialize` tools, extraction status and visual discovery,
 conversion routes, conversion snapshots, and adoption of an earlier Run's Resources.
 Public URL admission follows [ADR 0005](adr/0005-public-web-resource-acquisition.md),
 a page read as a browser renders it follows
@@ -23,41 +23,88 @@ Rendered Read, Browser Capture, Resource Materialization, and Blob.
   and never become corpus documents, chunks, vectors, BM25 rows, or graph data.
   Agentspace files are not converted; `read(path)` decodes UTF-8 or BOM-tagged
   UTF-16 text, and `view(path)` accepts standalone images only.
-- `read` and `view` are Research tools. Fast sends current-turn images to the
-  model directly and cannot represent any other attachment, so an Answer that
-  carries one must resolve to Research. An image attachment in either mode needs
-  a vision-capable query model; there is no text-only fallback.
+- `read_resource` and `view` are the Resources Module's tools; `materialize` is the Environment
+  Module's, declared in a Run that holds Resources. An image attachment needs a
+  vision-capable query model: a request that carries one for a query model that
+  takes no images is refused at the door (`unsupported_resource_capability`); there
+  is no text-only fallback.
 
 ## Tools
 
-### `read`
+### `read_resource`
 
-- Takes exactly one of an Agentspace `path`, a `resource_id` registered in this
-  Run, or an anonymous public `url`. `offset` and `limit` apply only to paths,
-  and `focus` only to `resource_id` and `url` reads. A cursor continues a
-  directory or a Resource; a URL read continues with the `resource_id` it
+- Takes exactly one of a `resource_id` registered in this Run or an anonymous public
+  `url`, and at most one way to say where in its text to read: `offset` with an optional
+  `limit`, `find`, or a `cursor`. `read` takes an Agentspace path and none of these targets
+  ([ADR 0100](adr/0100-read-reads-the-workspace-and-read-resource-reads-a-resource.md)).
+  A cursor continues a Resource; a URL read continues with the `resource_id` it
   returns. Optional `http.user_agent`, `http.accept`, and `http.accept_language`
   apply only to the first direct acquisition of a URL; passing them once the URL
-  was fetched or has a text view is refused.
+  was fetched or has a text view is refused. Without `http.user_agent` the read
+  names this product and its version; on a domain a Module registered a default
+  for (an operator's declared User-Agent, for a site that refuses a client naming none), that default goes instead,
+  and only to that domain.
 - A deployment with an Agent Browser also declares `rendered`, which reads a `url`
   or a Web Resource as a browser renders it ([Rendered reads](#rendered-reads)). It
-  is refused with a `path` or `http` options, and it is not declared otherwise.
+  is refused with `http` options, and it is not declared otherwise.
+- **Lines.** A Resource's text is its extracted text, the text `materialize` writes with
+  `format='markdown'`, and a line is what ripgrep counts: it ends at a line feed and
+  nowhere else, so a form feed or U+2028 inside a converted document does not start one. The
+  text is made with every carriage return, alone or before a line feed, a line feed, as a
+  workspace `read` shows a file, so the copy holds only line feeds and a lone carriage return
+  in a document breaks a line here as it does there.
+  Line N here is therefore line N of that copy and of what `grep` prints for it. `offset`
+  is the 1-based line a read starts at and `limit` the most lines it returns, with the
+  bounds `read` gives them for a file (`offset` at least 1, `limit` from 1 to 100,000); a
+  `limit` alone starts at line 1. They are what a reader that found a line, by `find` or by
+  `grep` on a copy, passes back to read it. A workspace `read` splits a file into the same lines
+  (one `split_lines`), so a `markdown` copy's line N is the same line in `read`, `grep` and here;
+  an `original` copy is the bytes as acquired, and its lines are whatever those bytes hold.
 - Returns bounded text only. A Resource page starts with
-  `[resource: <id> | lines <a>-<b> | extraction_status=<status>]`, holds one
+  `[resource: <id> | lines <a>-<b> | chars <a>-<b> of <n>]` (and
+  `extraction_status=<status>` when that is not `text`), holds one
   text window sized so that the page and the label the runtime puts before it fit
   the observation capacity (the dynamic-context reserve: the room the compaction
   trigger leaves below the input limit, 60,000 tokens where the profile can afford
-  it and a third of the hard input limit where it cannot, never below the flat
-  charge that profile already paid; the runtime fits a Tool result at that same
-  number, so a page the reader returns is a page the runtime keeps whole on any
-  profile that can serve a request), and ends with notes, visual handles, and a
+  it and a third of the hard input limit where it cannot; the runtime fits a Tool
+  result at that same number, so a page the reader returns is a page the runtime
+  keeps whole on any profile that can serve a request), and ends with notes, visual handles, and a
   `[more; cursor=…]` continuation. A Resource longer than one window is therefore
   always read on by cursor, never cut. The window is sized for the Run's own model:
   a Child on a role whose configured context window is much smaller has the page
   cut at its own capacity, with no cursor for the cut part.
-  `focus` starts the page order at the most relevant window; the continuation
-  runs to the end, wraps to the start, and stops before the focus window, so
-  every character is returned once.
+- A read from `offset` reaches the text by the acquisition and conversion a read from
+  the start uses and differs from it only in where the window begins: it holds as many
+  whole lines as the window allows, at most `limit`; with no `limit` it is one default page, the
+  page a workspace `read` returns for a file (at most 2,000 lines and 50 KiB, the same
+  constants), and a line larger than the page or the window by itself is cut by characters, as in any other read, its `chars` range in the header. Its
+  cursor reads on from where it ended. Visual handles are listed on a page that begins at
+  line 1 only. An `offset` past the last line is refused with the number of lines the text
+  has (and, when the text is a failed fetch's explanation, its `extraction_status` and note),
+  and the refusal admits no Evidence. The page is Evidence as any page is: exactly the
+  text it shows, without its cursor or notes.
+- **`find`.** A literal search for a text of 1 to 256 characters within a line, any case, no
+  regular expression and no line break. The text and each line are compared in one folded form (Unicode
+  compatibility normalization, case folding): a full-width digit or bracket matches its plain
+  form (`２０２４` is `2024`, `（同比增长）` is `(同比增长)`), and a ligature its letters. A run of
+  white space of any kind (a no-break space, an em space, a tab) in the text or in a line stands
+  for one space, since extracted text holds spaces that print as plain ones; the row is the line
+  as written, and a match never spans two lines. The answer is
+  `[resource: <id> | find '<text>' | <n> matching lines of <total>]`, then one `<line>:<text>` row per matching line in text order, as `grep`
+  prints them, and a closing line that says how to read around a row with `offset` and `limit`
+  (a read from `offset` with no `limit` is one default page). A
+  line is listed once however often it matches; a longer line is cut to about 100
+  characters either side of its first match, an ellipsis on each cut side. At most 50
+  rows are listed, fewer when the page budget holds fewer, and the count is of every
+  matching line; when rows are left out the closing line says to give a more specific text or to
+  `materialize` the copy and `grep` it. A text with no match says `no matching lines`, and it says nothing else:
+  there is no fallback to another reading. A `find` converts and acquires as a read does
+  and settles the same conversion, but it only locates: it admits no Evidence, and a line
+  is cited by reading it with `offset`.
+- A regular expression, many lookups, or a very large text are the job of `grep` on a
+  copy: `materialize` the text as `markdown`, grep the copy, and read the lines found here
+  with `offset`, because the copy is not Evidence. A spilled output is read in order by its
+  cursor only; `offset`, `limit`, and `find` are refused for it.
 - Never attaches pixels, runs OCR, renders a document, or calls another model.
   Reading an image returns its media type and size and points to `view`.
 
@@ -66,7 +113,7 @@ Rendered Read, Browser Capture, Resource Materialization, and Blob.
 - Takes exactly one of a `resource_id`, an admitted public `url`, or an Agentspace
   `path`. `locator` and `cursor` are mutually exclusive, a path takes neither,
   and a URL view continues with its returned `resource_id`. `view(url)` shares
-  the acquisition of `read(url)` and does not need text conversion to succeed.
+  the acquisition of `read_resource(url)` and does not need text conversion to succeed.
 - Attaches pixels as tool-result attachments for the vision-capable model of the
   Agent or Child Session that called it; no separate VLM describes them. A Child
   Session's result reaches its parent as text, so pixels are not forwarded.
@@ -92,17 +139,22 @@ Rendered Read, Browser Capture, Resource Materialization, and Blob.
 - Every image is charged to the Run's answering-model image budget (image count,
   bytes, and pixels), which tool calls and replayed attachments share, and is
   prepared under its
-  [image rules](retrieval-answer.md#answer-input-and-packing), so a rendered
+  [image rules](retrieval-answer.md#evidence-and-images-in-context), so a rendered
   page can reach the model downscaled. An overview stops early when the budget
   runs out, and a view that can attach nothing fails without pixels. A model
   without image support cannot view.
 
 ### `materialize`
 
-- Takes a `resource_id` and an Agentspace `path`, and writes the bytes the Resource
-  admitted to that path, byte for byte, so a process the Agent runs can open the file
-  itself: `read` returns a text view, which for a CSV collapses a line break inside a
-  cell, and `bash` cannot reach a Resource at all. It is declared only with execution
+- Takes a `resource_id` or a public `url`, a `format`, and an Agentspace `path`.
+  `original`, the default, writes the bytes the Resource admitted to that path, byte
+  for byte, so a process the Agent runs can open the file itself: `read_resource` returns a text
+  view, which for a CSV collapses a line break inside a cell, and `bash` cannot reach a
+  Resource at all. It is also how JSON or CSV is made ready to compute on: what a sandbox
+  command fetches by itself is no evidence and carries none of the operator's request headers
+  for a domain, so the data is copied with `format='original'` and processed there. `markdown` writes the extracted text a read sees, for a process to
+  search all of it with a regular expression; a `markdown` copy's line numbers are the ones
+  `read_resource` counts (an `original` copy's are not). It is declared only with execution
   `sandbox`, beside `write`, and every Child holds it by default
   ([ADR 0033](adr/0033-resource-materialization.md)). Nothing copies a Resource unless
   the Agent asks.
@@ -110,23 +162,25 @@ Rendered Read, Browser Capture, Resource Materialization, and Blob.
   spending what that read spends; a Web Resource's snapshot, which is the hosted Extract
   text when the fetch failed and that text became the snapshot; a browser download; a
   capture's HTML ([Browser captures and downloads](#browser-captures-and-downloads));
-  and an adopted Resource. Conversion state does not matter: bytes whose conversion
-  failed or was refused for safety copy as any others do, because a copy converts
-  nothing.
-- It never fetches, renders, or converts. A Web Resource that holds no snapshot, such as
-  a search link or a URL nothing has read, is refused, and the refusal names the `read`
-  that acquires it. One that holds only a rendering is refused too, and the refusal
-  names the `browser` call that captures the page: a rendering is a representation
-  appended to the Resource ([Rendered reads](#rendered-reads)), not bytes the Resource
-  admitted, and a capture is how a rendered page becomes a Resource with bytes of its
-  own. A Resource that holds a snapshot and a rendering copies the snapshot.
-- A handle resolves as it does for `read` and `view`, aliases included, and an earlier
-  turn's handle is adopted first as `view` adopts one ([Earlier Runs](#earlier-runs)): a
-  copy needs only the bytes, so no stored conversion view is required, and the adoption
-  spends this Run's attachment allowance. An unknown handle gets the one refusal `read`
-  and `view` give.
+  and an adopted Resource. Conversion state does not matter to an `original` copy:
+  bytes whose conversion failed or was refused for safety copy as any others do.
+- It acquires on demand, by the path `read_resource` takes. A `url` registers a Resource
+  under the same public-host policy, a link nothing has read, such as a search hit, is
+  fetched, and a refusal reads as `read_resource`'s does; only a failed fetch is reported
+  as its HTTP status, without the URL. A Web Resource that holds only a rendering copies
+  its snapshot, fetched if the Run holds none; its rendering is a representation, not
+  bytes the Resource admitted ([Rendered reads](#rendered-reads)), and a capture is how a
+  rendered page becomes a Resource with bytes of its own. The product's restore of a
+  published product's bytes, by a bare handle with no format, only uses bytes the Run
+  holds and never fetches or converts.
+- A handle resolves as it does for `read_resource` and `view`, aliases included, and an earlier
+  turn's handle is adopted first as `view` adopts one ([Earlier Runs](#earlier-runs)): an
+  `original` copy needs only the bytes, but a `markdown` copy needs the stored conversion
+  view, and the adoption spends this Run's attachment allowance. An unknown handle gets
+  the one refusal `read_resource` and `view` give.
 - It is accounted as `write` is. The path is rooted in the Agentspace and never reaches
-  through a symbolic link, the Agentspace integrity latch refuses it, it holds its path
+  through a symbolic link, one under `skills/` (the read-only copy of the Skills) is refused,
+  the Agentspace integrity latch refuses it, it holds its path
   through the same access scheduler, the Agentspace quota refuses what does not fit, and
   it replaces a file already there. The settlement carries the Agentspace Inventory fact
   for the path, with its size, mode, and the SHA-256 of what is on disk, and a copy under
@@ -134,12 +188,20 @@ Rendered Read, Browser Capture, Resource Materialization, and Blob.
   path, or of a directory at the path loads and adopts nothing.
 - The copy is work, not a source. The bytes pass through the application process and
   never enter model context, and the copy admits no Evidence and has no provenance of
-  its own: a citation names the Resource, never the file, and a file the Agent builds
-  from the copy and attaches is a new product with its own provenance.
+  its own: a citation names the Resource and comes from a page `read_resource` returned,
+  read with `offset` at the line `grep` found in the copy, never from the file, and a file
+  the Agent builds from the copy and attaches is a new product with its own provenance.
 - The result is `materialized <resource_id> to <path> (<media type>, <n> bytes)`, naming
   the Resource's canonical handle. The tool is not read-only, so each call runs alone,
   and its replay policy is `never`: a call pending at a crash settles its outcome as
   unknown, and copying again replaces the file.
+
+A call that reaches a Resource's public address also records how far the Run went, for the
+Run's `source_access`
+([Citation And Presentation Finalization](retrieval-answer.md#citation-and-presentation-finalization)):
+a `read_resource` page that admits text and a `view` record `read`, and a `materialize` copy
+records `copied`. A `find`, a failed call, and a Resource with no public address (an upload, a
+spilled output) record nothing; `excerpt` is a source the Run saw only as a search result.
 
 ## Registration and acquisition
 
@@ -148,14 +210,14 @@ Rendered Read, Browser Capture, Resource Materialization, and Blob.
   prepared input. No deployment secret takes part, so a resume, also after the
   database credentials rotate, mints the handles the Run already printed.
   Cursors carry text offsets and are HMAC-signed, not encrypted, with a key
-  derived from the same identity and bound to their Resource and focus; a cursor
-  never crosses a Run.
+  derived from the same identity and bound to their Resource and the representation
+  they page, not to a query; a cursor never crosses a Run.
 - An upload is admitted only when a Run can read it, by one rule in
   `application/answer/resources/admission.py`: its type admits an image, a document a
   converter turns into text, a listed text type, or a `text/*` media type, and
   any other upload is decided by its bytes, admitted when they verify as an image
   or decode as text. Every transport applies that rule at acceptance and refuses
-  any other upload as `UNSUPPORTED_ATTACHMENT_TYPE`; the Web composer offers the
+  any other upload as `unsupported_attachment_type`; the Web composer offers the
   listed types. A link is admitted whatever its address names, because what it
   serves is known only once it is fetched. A caller link whose address or
   declared type names an image is the exception: acceptance fetches and verifies
@@ -178,14 +240,14 @@ Rendered Read, Browser Capture, Resource Materialization, and Blob.
   hosted providers (Exa, Tavily, DeepSeek) and the Agent Browser, each where the
   chain places it. The browser is a step only where the chain names it; none is
   appended for a configured browser
-  ([Public Web Sources](configuration.md#public-web-sources)). A Research Run whose
-  deployment has no browser passes that step over and says so in the step's note;
-  Fast has none by design and skips it silently. A URL the local policy rejects never
+  ([Public Web Sources](configuration.md#public-web-sources)). A Run whose
+  deployment has no browser passes that step over and says so in the step's note.
+  A URL the local policy rejects never
   reaches an external provider or the browser.
 - Extract text becomes the snapshot only when the fetch failed. When the fetch
   succeeded but its bytes hold no text, the bytes stay the snapshot and the
   Extract text is their text view, recorded and restored with them, so `view`
-  and `read` of the same URL agree in any order. The Agent Browser's rendering is
+  and `read_resource` of the same URL agree in any order. The Agent Browser's rendering is
   not Extract text: it is a second representation of the Resource
   ([Rendered reads](#rendered-reads)).
 - The model sees an inventory of registered Resources with a kind for each:
@@ -215,7 +277,7 @@ itself.
   when the path has none, and as `capture.html` when it has no public URL, so the `.html`
   suffix routes it to the HTML converter whatever its URL's path ends in, and its
   text view and conversion snapshot are the ones direct HTML has. The call returns the
-  Resource's handle and its first window as `read` returns it. A page with no text reads
+  Resource's handle and its first window as `read_resource` returns it. A page with no text reads
   `no_extracted_text`, admits no Evidence, and still settles its bytes.
 - **Citation identity.** A capture is cited by the URL its page ended at, and a download by
   the URL it came from, normalized as every Web identity is. A URL that carries a credential
@@ -232,7 +294,7 @@ itself.
   the count of the rest — and never fails the call, and no copy of it
   survives.
 - **Downloads.** A download is typed by its filename, then by a PDF signature, and is
-  otherwise opaque. It becomes Evidence when `read` or `view` reads it, as any Resource
+  otherwise opaque. It becomes Evidence when `read_resource` or `view` reads it, as any Resource
   does, not when it is admitted. With execution `sandbox`, a process that needs the file itself, a CSV
   to compute over, takes it with [`materialize`](#materialize).
 - **Handles and settlement.** A handle is minted from the Agent Session, the call, and the
@@ -250,12 +312,12 @@ itself.
 
 ## Rendered reads
 
-A page whose content a script builds reaches `read` as a shell: the fetch succeeds
-and the text is a loading or enable-JavaScript notice. A Research Run in a deployment
+A page whose content a script builds reaches `read_resource` as a shell: the fetch succeeds
+and the text is a loading or enable-JavaScript notice. A Run in a deployment
 with an [Agent Browser](security.md#agent-browser-boundary) can read such a page as
-a browser renders it. The Fast path never does.
+a browser renders it.
 
-- **Asking.** `read(url=…, rendered=true)` and `read(resource_id=…, rendered=true)`
+- **Asking.** `read_resource(url=…, rendered=true)` and `read_resource(resource_id=…, rendered=true)`
   render the page in the Run's browser, serialize the DOM after its scripts ran, and
   convert that HTML by the route direct HTML takes, so both text views come from one
   converter. `rendered` applies only to a URL or a Web Resource. An Agentspace `path`,
@@ -277,7 +339,7 @@ a browser renders it. The Fast path never does.
   direct text is refused, as is a rendered cursor on any other Resource.
 - **Images.** The HTML route lists only the rendering's embedded data-URI images, as
   `vis-…` handles. Viewing one makes no fetch and no render.
-- **A plain read.** Without `rendered` and without a cursor, `read` of a Web Resource
+- **A plain read.** Without `rendered` and without a cursor, `read_resource` of a Web Resource
   returns the first of these, which depend only on what the Run holds and so are the
   same after recovery:
   1. the Resource's own text view, from its fetch or from hosted Extract text;
@@ -328,6 +390,8 @@ whose markers name a bot filter's refusal is a failure instead of a page.
 | `too_large` | The rendered page exceeds the byte limit |
 | `no_text` | The rendered page produced no text |
 | `final_url_refused` | The page ended at a URL this deployment does not admit; nothing was admitted |
+| `blocked` | A bot filter answered instead of the page, with the marker the page carries; nothing was read, and the model is told not to try to defeat the check |
+| `verification_required` | The page shows a human-verification check, with its marker; nothing was read, and the model is told never to solve, bypass or outsource the check |
 
 A rendering settles with the read that produced it, and recovery restores it without
 a browser. The settlement is one `web_render` row, the rendered HTML with its URL,
@@ -483,7 +547,7 @@ claim:
   the conversation's succeeded turns, newest turn first, up to the attachment
   allowance its own uploads leave.
 - Lineage adoption is on by default (`answer.generation.lineage_adoption`). When
-  `read`, `view`, or `materialize` names an unknown handle, the loader looks in the
+  `read_resource`, `view`, or `materialize` names an unknown handle, the loader looks in the
   same owner and Agent Session for a retained row with that handle and an adoptable
   kind: a fetched Web body, a tool attachment, a Published Artifact, or a Resource an
   earlier turn adopted. Its Blob digest must match. A rendering is not an adoptable
@@ -499,14 +563,15 @@ claim:
   That is the handle the call prints, so a later turn adopts the Resource again
   by it.
 - Before the earlier handle resolves, the adoption is written as this Run's own
-  Resources: the adoption row (the canonical handle, the bytes, and the earlier
-  handle as an alias), the view, and its images, in one transaction under the
-  Run's lease. The rows belong to the conversation's Agent Session also when a
+  Resources: the adoption row (the canonical handle, the bytes, the earlier
+  handle as an alias, and the declared sources of a product published with them,
+  [ADR 0052](adr/0052-a-deliverable-carries-what-it-was-built-from.md)), the view, and its
+  images, in one transaction under the Run's lease. The rows belong to the conversation's Agent Session also when a
   Child's call adopted, so a later turn can adopt them in turn. Cleanup of the
   origin Run cannot invalidate them, also while they are written: the write
   holds the Blobs it names until it commits, so a concurrent purge skips them.
   The adoption holds whatever the call that asked for it does next: a cancelled
-  call, or a retried `read` or `view` that fails on a stale cursor, a document
+  call, or a retried `read_resource` or `view` that fails on a stale cursor, a document
   with no viewable target, or a refused view, leaves the adoption in place, and
   the failure is a typed refusal of its own. Once adopted the handle is held, so
   an embedded-image handle the call cannot find is named as the missing one.
@@ -531,12 +596,12 @@ claim:
   reads text only through a stored view: the one adopted or restored with it, or
   one this Run already holds for the same bytes through another handle. Other
   formats, such as a Markdown Published Artifact or a fetched text page, are
-  decoded from the adopted bytes. `read` of a convertible document with no such
+  decoded from the adopted bytes. `read_resource` of a convertible document with no such
   view refuses without adopting it, and names the remedy: re-read it from its
   URL or a fresh attachment, or, for a PDF only (by file name or declared type),
   view its pages as pixels. `view` can still adopt such a document for pixels
   that need no conversion, such as PDF pages, and `materialize` for its bytes, but a
-  later `read` through the earlier handle or this Run's handle refuses the same way,
+  later `read_resource` through the earlier handle or this Run's handle refuses the same way,
   and recovery keeps it so.
 - Publication stores that view for a convertible Published Artifact. The
   publishing Run converts the product with the converters and limits a read
@@ -545,13 +610,13 @@ claim:
   the conversation's Agent Session, in the transaction that publishes the
   product; that transaction writes every Blob it names in one sorted pass. With
   lineage adoption off, publication builds no view, so a convertible product
-  published then refuses `read` even after adoption is turned on. The products
+  published then refuses `read_resource` even after adoption is turned on. The products
   of one publication share one conversion's 120-second budget: once it is spent
   no further conversion starts or is adopted, though a native step already
   running finishes first, as it does for a read. A product whose conversion
   fails, is refused, or finds the budget spent still publishes without a view,
-  and a later `read` of it refuses as above. So every product is reached by
-  `read(resource_id='artifact-…')`, the call the attaching Tool teaches. Every
+  and a later `read_resource` of it refuses as above. So every product is reached by
+  `read_resource(resource_id='artifact-…')`, the call the attaching Tool teaches. Every
   version of one Artifact path shares that handle; a later turn adopts the
   newest version with only the view its own Run stored, never an older
   version's.
@@ -569,5 +634,5 @@ claim:
   resource id printed by an earlier turn may still resolve, and that only a
   refusal means attaching the document again. A handle that this Run neither
   holds nor can adopt is refused with that remedy. Cursors stay per Run: an
-  earlier turn's cursor is refused, and calling `read` or `view` on the Resource
+  earlier turn's cursor is refused, and calling `read_resource` or `view` on the Resource
   again returns a current one.

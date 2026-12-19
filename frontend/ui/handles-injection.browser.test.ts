@@ -180,7 +180,7 @@ describe('the Features that keep what the page learned', () => {
       turnId: 'turn-bag', turnNumber: 1, answerRunId: 'run-bag', submissionId: 'submission-bag',
       status: 'running', cancelRequested: false, userText: 'Question', assistantText: '',
       userAttachments: [], steeringMessages: [], presentation: null, usage: {}, errorKind: null,
-      errorMessage: null, childCount: 0, answerSequence: null, feedback: null, createdAt: '2026-01-01T00:00:00Z',
+      errorMessage: null, answerSequence: null, feedback: null, createdAt: '2026-01-01T00:00:00Z',
     };
     const feature = document.createElement('dl-chat-feature') as DlChatFeature;
     feature.handles = bag;

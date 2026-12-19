@@ -9,6 +9,7 @@ the refusal is asserted to name the Run, the Artifact and the vocabulary's own r
 from __future__ import annotations
 
 import datetime
+import hashlib
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from typing import Any
@@ -33,11 +34,14 @@ from dlightrag.application.provenance import (
 )
 from dlightrag.application.runs import RunEvent, RunToolCall
 from dlightrag.engine.agent.skill_reads import (
+    Activation,
     RequiredRead,
     SkillRead,
-    skill_reads_from_events,
+    SkillRecord,
 )
+from dlightrag.engine.agent.skills import builtin_skills_root
 from dlightrag.engine.agent.tools.contracts import TOOL_SUBJECT_MAX_CHARS
+from tests.support.skills import sealed_skills_root
 
 _NOW = datetime.datetime(2026, 8, 13, tzinfo=datetime.UTC)
 _RUN_ID = "0199a0a0-0000-7000-8000-000000000001"
@@ -484,29 +488,18 @@ def test_a_run_that_loaded_nothing_still_carries_the_record() -> None:
 async def test_a_no_verifier_run_is_drawn_silently(test_config: DlightragConfig) -> None:
     """End to end through the real catalog: ``interactive-html`` declares nothing, so the label
     stays off and the Artifact is served with no record beside it."""
-    calls = tuple(
-        event
-        for call_id, path in (
-            ("c1", "SKILL.md"),
-            ("c2", "references/example-brief.html"),
-            ("c3", "references/fragment.md"),
-        )
-        for event in (
-            ("tool_start", {"tool_name": "load_skill", "call_id": call_id}),
-            (
-                "tool_progress",
-                {
-                    "tool_name": "load_skill",
-                    "call_id": call_id,
-                    "object_label": _NO_CONTRACT_SKILL,
-                    "skill_path": path,
-                    "skill_window_start": 0,
-                    "skill_window_end": 10,
-                    "skill_document_chars": 10,
-                },
-            ),
-            ("tool_end", {"tool_name": "load_skill", "call_id": call_id, "outcome": "succeeded"}),
-        )
+    calls = (
+        *_load_events("c0", _NO_CONTRACT_SKILL),
+        *_read_events("c2", _NO_CONTRACT_SKILL, "references/example-brief.html"),
+        *_read_events(
+            "c3",
+            _NO_CONTRACT_SKILL,
+            "references/fragment.md",
+            1,
+            500,
+            500,
+            digest=_packaged_digest(_NO_CONTRACT_SKILL, _FRAGMENT),
+        ),
     )
 
     stamped = await attest_projected_artifacts(
@@ -532,9 +525,11 @@ class _Reader:
         self,
         *events: tuple[str, dict[str, Any]],
         arguments: tuple[RunToolCall, ...] = (),
+        session: tuple[tuple[tuple[str, dict[str, Any]], ...], ...] = (),
     ) -> None:
         self._events = events
         self._arguments = arguments
+        self._session = session
         self.reads = 0
         self.argument_reads = 0
 
@@ -560,6 +555,12 @@ class _Reader:
         del owner_id, run_id
         self.argument_reads += 1
         return self._arguments
+
+    async def session_skill_records(
+        self, *, owner_id: str, run_id: str
+    ) -> tuple[tuple[tuple[str, dict[str, Any]], ...], ...]:
+        del owner_id, run_id
+        return self._session
 
 
 async def test_an_unloaded_skill_run_stays_unattested_over_the_transport_seam(
@@ -592,9 +593,7 @@ async def test_a_loaded_skill_whose_verifier_ran_is_attested_over_the_transport_
     test_config: DlightragConfig,
 ) -> None:
     reader = _Reader(
-        ("tool_start", {"tool_name": "load_skill", "call_id": "c1"}),
-        ("tool_progress", {"tool_name": "load_skill", "call_id": "c1", "object_label": _SKILL}),
-        ("tool_end", {"tool_name": "load_skill", "call_id": "c1", "outcome": "succeeded"}),
+        *_load_events("c1", _SKILL),
         ("tool_start", {"tool_name": "bash", "call_id": "c2"}),
         (
             "tool_progress",
@@ -611,7 +610,7 @@ async def test_a_loaded_skill_whose_verifier_ran_is_attested_over_the_transport_
     )
 
     attestation = stamped["artifacts"][0]["attestation"]
-    # No load carries a read fact, so the reads the Skill declares show as missing.
+    # The Run read neither card the Skill declares, so both show as missing.
     assert {row["skill"] for row in attestation["required_reads_missing"]} == {_SKILL}
     assert attestation | {"required_reads_missing": None} == {
         "status": "attested",
@@ -741,27 +740,107 @@ _READS: dict[str, SkillContract] = {
 
 def _read_call(
     path: str,
-    start: int | None = 0,
-    end: int | None = 100,
-    chars: int | None = 100,
+    start: int = 1,
+    end: int = 100,
+    total: int = 100,
     *,
     skill: str = _READER_SKILL,
     call_id: str = "call-read",
     outcome: str | None = "succeeded",
+    digest: str = "a" * 64,
 ) -> RecordedToolCall:
-    """One ``load_skill`` call carrying the read fact; ``start=None`` is a ``write_to`` copy."""
+    """One ``read`` call that returned lines ``start`` to ``end`` of a file of the Skill."""
+    return RecordedToolCall(
+        tool_name="read",
+        call_id=call_id,
+        outcome=outcome,
+        read=SkillRead(skill, path, start, end, total, digest),
+    )
+
+
+def _activation(skill: str = _READER_SKILL, *, digest: str = "a" * 64) -> Activation:
+    """What activating the Skill recorded: the digest each declared required document has in it."""
+    paths = sorted({path for entry in _declared(skill) for path in entry.paths})
+    return Activation(skill, "builtin", "c" * 64, tuple((path, digest) for path in paths), True)
+
+
+def _declared(skill: str) -> tuple[RequiredRead, ...]:
+    return (_REQUIRE_EXAMPLE, _REQUIRE_FRAGMENT)
+
+
+def _hub(
+    skill: str = _READER_SKILL, call_id: str = "call-hub", *, activated: bool = True
+) -> RecordedToolCall:
+    """The activation of the Skill: it reads no required document."""
     return RecordedToolCall(
         tool_name="load_skill",
         call_id=call_id,
         subject=skill,
-        outcome=outcome,
-        read=SkillRead(skill=skill, path=path, start=start, end=end, document_chars=chars),
+        outcome="succeeded",
+        activation=_activation(skill) if activated else None,
     )
 
 
-def _hub(skill: str = _READER_SKILL, call_id: str = "call-hub") -> RecordedToolCall:
-    """The load of the Skill's own SKILL.md, read whole."""
-    return _read_call("SKILL.md", 0, 50, 50, skill=skill, call_id=call_id)
+#: The two documents the neutral test Skill declares as required reading.
+_SEALED_CARDS = ("references/gate-audit.md", "references/gate-grounding.md")
+
+
+#: The two documents the neutral test Skill declares as required reading.
+_SEALED_CARDS = ("references/gate-audit.md", "references/gate-grounding.md")
+
+
+def _packaged_digest(skill: str, path: str) -> str:
+    """The digest a packaged Skill's file has: the neutral test Skill's or a shipped one's."""
+    root = sealed_skills_root() if skill == _SKILL else builtin_skills_root()
+    return hashlib.sha256(root.joinpath(skill, *path.split("/")).read_bytes()).hexdigest()
+
+
+def _load_events(call_id: str, skill: str, *, activated: bool = True) -> list[Any]:
+    """A ``load_skill`` call, as its events state it: the activation is on the settlement."""
+    base = {"tool_name": "load_skill", "call_id": call_id}
+    required = _SEALED_CARDS if skill == _SKILL else (_FRAGMENT,)
+    facts = (
+        Activation(
+            skill,
+            "builtin",
+            _packaged_digest(skill, "SKILL.md"),
+            tuple((path, _packaged_digest(skill, path)) for path in required),
+            True,
+        ).facts()
+        if activated
+        else None
+    )
+    return [
+        ("tool_start", dict(base)),
+        ("tool_progress", {**base, "object_label": skill}),
+        ("tool_end", {**base, "outcome": "succeeded", **({"facts": facts} if facts else {})}),
+    ]
+
+
+def _read_events(
+    call_id: str,
+    skill: str,
+    path: str,
+    start: int = 1,
+    end: int = 10,
+    total: int = 10,
+    *,
+    digest: str = "a" * 64,
+    **settlement: Any,
+) -> list[Any]:
+    """A ``read`` call of a Skill's file, as its events state it: the facts are on the settlement."""
+    base = {"tool_name": "read", "call_id": call_id}
+    facts = {
+        "path": f"skills/{skill}/{path}",
+        "line_start": start,
+        "line_end": end,
+        "total_lines": total,
+        "sha256": digest,
+    }
+    return [
+        ("tool_start", dict(base)),
+        ("tool_end", {**base, "outcome": "succeeded", "facts": facts, **settlement}),
+    ]
 
 
 def _missing(*calls: RecordedToolCall, **kwargs: Any) -> tuple[MissingRead, ...] | None:
@@ -770,91 +849,45 @@ def _missing(*calls: RecordedToolCall, **kwargs: Any) -> tuple[MissingRead, ...]
     ).required_reads_missing
 
 
-def test_a_read_is_carried_from_the_progress_event_onto_the_recorded_call() -> None:
-    calls = tool_calls_from_events(
-        [
-            ("tool_start", {"tool_name": "load_skill", "call_id": "c1"}),
-            (
-                "tool_progress",
-                {
-                    "tool_name": "load_skill",
-                    "call_id": "c1",
-                    "object_label": _READER_SKILL,
-                    "skill_path": _FRAGMENT,
-                    "skill_window_start": 0,
-                    "skill_window_end": 90,
-                    "skill_document_chars": 90,
-                },
-            ),
-            ("tool_end", {"tool_name": "load_skill", "call_id": "c1", "outcome": "succeeded"}),
-            ("tool_start", {"tool_name": "bash", "call_id": "c2"}),
-            (
-                "tool_progress",
-                {"tool_name": "bash", "call_id": "c2", "skill_path": "not-a-load.md"},
-            ),
-        ]
-    )
-
-    assert calls[0].read == SkillRead(
-        skill=_READER_SKILL, path=_FRAGMENT, start=0, end=90, document_chars=90
-    )
-    # Only a load_skill call has a read: another tool that carried the key is not reading a Skill.
-    assert calls[1].read is None
-
-
-def test_a_read_the_runtime_cut_is_carried_without_its_window() -> None:
-    """The cut is on the settlement, not on the progress event the window came from."""
+def test_a_read_is_carried_from_the_settlement_onto_the_recorded_call() -> None:
     events = [
-        ("tool_start", {"tool_name": "load_skill", "call_id": "c1"}),
-        (
-            "tool_progress",
-            {
-                "tool_name": "load_skill",
-                "call_id": "c1",
-                "object_label": _READER_SKILL,
-                "skill_path": _FRAGMENT,
-                "skill_window_start": 0,
-                "skill_window_end": 90,
-                "skill_document_chars": 90,
-            },
-        ),
+        *_read_events("c1", _READER_SKILL, _FRAGMENT, 1, 90, 90),
+        *_read_events("c3", _READER_SKILL, _FRAGMENT, 1, 90, 90)[:1],
+        ("tool_start", {"tool_name": "bash", "call_id": "c2"}),
         (
             "tool_end",
             {
-                "tool_name": "load_skill",
-                "call_id": "c1",
+                "tool_name": "bash",
+                "call_id": "c2",
                 "outcome": "succeeded",
-                "observed_truncated": True,
+                "facts": _read_events("x", _READER_SKILL, "a.md")[1][1]["facts"],
             },
         ),
     ]
 
-    (call,) = tool_calls_from_events(events)
+    calls = tool_calls_from_events(events)
 
-    assert call.read == SkillRead(skill=_READER_SKILL, path=_FRAGMENT)
-    # The two merges of the same events apply one rule, so they cannot say different things.
-    (shared,) = skill_reads_from_events(events)
-    assert shared.read == call.read
+    assert calls[0].read == SkillRead(_READER_SKILL, _FRAGMENT, 1, 90, 90, "a" * 64)
+    # Only a ``read`` call has a read: another tool that stated the same facts is not reading a Skill.
+    assert [call.read for call in calls[1:]] == [None, None]
+    # The Session's record applies the same rule to the same events, so they cannot disagree.
+    record = SkillRecord()
+    record.activate(_activation())
+    record.record_run(events)
+    assert record.read_to_end() == {(_READER_SKILL, _FRAGMENT)}
 
 
-def test_a_document_whose_only_read_was_cut_is_listed_as_missing() -> None:
-    """A post-fact record, so the Run is settled; but a cut window is not a read."""
-    cut = RecordedToolCall(
-        tool_name="load_skill",
-        call_id="cut",
-        subject=_READER_SKILL,
-        outcome="succeeded",
-        read=SkillRead(skill=_READER_SKILL, path=_FRAGMENT),
-    )
+def test_a_document_read_only_in_part_is_listed_as_missing() -> None:
+    half = _read_call(_FRAGMENT, 1, 50, 100, call_id="half")
     example = _read_call(_EXAMPLES[0], call_id="a")
 
-    missing = _missing(_hub(), example, cut)
+    missing = _missing(_hub(), example, half)
 
     assert missing == (
         MissingRead(skill=_READER_SKILL, paths=(_FRAGMENT,), when="before the build"),
     )
     # The same document read whole by another call is read.
-    assert _missing(_hub(), example, cut, _read_call(_FRAGMENT, call_id="whole")) == ()
+    assert _missing(_hub(), example, half, _read_call(_FRAGMENT, call_id="whole")) == ()
 
 
 def test_every_declared_read_read_to_the_end_leaves_nothing_missing() -> None:
@@ -888,9 +921,9 @@ def test_an_unread_entry_is_named_with_its_paths_and_its_when() -> None:
     )
 
 
-def test_windows_across_several_calls_add_up_to_a_read_and_the_first_one_alone_does_not() -> None:
-    first = _read_call(_FRAGMENT, 0, 40, 100, call_id="w1")
-    rest = _read_call(_FRAGMENT, 40, 100, 100, call_id="w2")
+def test_pages_across_several_calls_add_up_to_a_read_and_the_first_one_alone_does_not() -> None:
+    first = _read_call(_FRAGMENT, 1, 40, 100, call_id="w1")
+    rest = _read_call(_FRAGMENT, 41, 100, 100, call_id="w2")
     example = _read_call(_EXAMPLES[0], call_id="a")
 
     assert _missing(_hub(), example, first) == (
@@ -923,6 +956,11 @@ _UNSETTLED: dict[str, Any] = {
         _hub(), contracts={_READER_SKILL: SkillContract()}
     ),
     "nothing was loaded": lambda: _missing(_bash()),
+    # A Run that ran before activations were recorded: what the Skill was activated with is not
+    # known, and a Run that cannot be judged did not read nothing.
+    "a load states no activation": lambda: _missing(
+        _hub(activated=False), _read_call(_EXAMPLES[0], call_id="a"), _read_call(_FRAGMENT)
+    ),
 }
 
 
@@ -930,6 +968,79 @@ _UNSETTLED: dict[str, Any] = {
 def test_the_reads_cannot_be_settled_when_the_records_cannot_say(settle: Any) -> None:
     """``None`` is not ``()``: an unsettled record must never read as "nothing was missed"."""
     assert settle() is None
+
+
+def test_a_card_a_command_changed_is_not_read_even_when_it_is_read_whole() -> None:
+    edited = _read_call(_FRAGMENT, call_id="edited", digest="b" * 64)
+
+    missing = _missing(_hub(), _read_call(_EXAMPLES[0], call_id="a"), edited)
+
+    assert missing == (
+        MissingRead(skill=_READER_SKILL, paths=(_FRAGMENT,), when="before the build"),
+    )
+
+
+def test_a_page_the_runtime_cut_to_the_models_capacity_is_no_read() -> None:
+    cut = tool_calls_from_events(
+        _read_events("c1", _READER_SKILL, _FRAGMENT, 1, 90, 90, observed_truncated=True)
+    )
+    whole = tool_calls_from_events(_read_events("c2", _READER_SKILL, _FRAGMENT, 1, 90, 90))
+
+    assert [call.read for call in cut] == [None]
+    assert [call.read for call in whole] != [None]
+
+
+def test_a_read_in_an_earlier_run_of_the_session_counts_in_a_later_one() -> None:
+    earlier = SkillRecord()
+    earlier.record_run(
+        [
+            *_load_events("c1", _READER_SKILL),
+            *_read_events(
+                "c2",
+                _READER_SKILL,
+                _FRAGMENT,
+                1,
+                500,
+                500,
+                digest=_packaged_digest(_READER_SKILL, _FRAGMENT),
+            ),
+        ]
+    )
+    contracts = {_READER_SKILL: SkillContract(required_reads=(_REQUIRE_FRAGMENT,))}
+    activated = (
+        RecordedToolCall(
+            tool_name="load_skill",
+            call_id="call-hub",
+            subject=_READER_SKILL,
+            outcome="succeeded",
+            activation=Activation(
+                _READER_SKILL,
+                "builtin",
+                "c" * 64,
+                ((_FRAGMENT, _packaged_digest(_READER_SKILL, _FRAGMENT)),),
+                False,
+            ),
+        ),
+    )
+
+    read = derive_run_attestation(contracts=contracts, calls=activated, earlier=earlier)
+    alone = derive_run_attestation(contracts=contracts, calls=activated)
+
+    assert read.verdict.required_reads_missing == ()
+    assert alone.verdict.required_reads_missing == (
+        MissingRead(skill=_READER_SKILL, paths=(_FRAGMENT,), when="before the build"),
+    )
+    # The Skill was upgraded between the Runs: the earlier read is of the card it replaced.
+    upgraded = (
+        replace(
+            activated[0],
+            activation=Activation(
+                _READER_SKILL, "builtin", "c" * 64, ((_FRAGMENT, "d" * 64),), False
+            ),
+        ),
+    )
+    stale = derive_run_attestation(contracts=contracts, calls=upgraded, earlier=earlier)
+    assert stale.verdict.required_reads_missing == alone.verdict.required_reads_missing
 
 
 def test_missing_reads_change_neither_the_status_nor_the_reason() -> None:
@@ -955,7 +1066,7 @@ def test_missing_reads_change_neither_the_status_nor_the_reason() -> None:
     both = {
         _SKILL: SkillContract(_VERIFIER, (_REQUIRE_FRAGMENT,)),
     }
-    attested = _verdict(_read_call("SKILL.md", 0, 5, 5, skill=_SKILL), _bash(), contracts=both)
+    attested = _verdict(_hub(_SKILL), _bash(), contracts=both)
     assert attested.status == "attested" and attested.reason is None
     assert attested.required_reads_missing == (
         MissingRead(skill=_SKILL, paths=(_FRAGMENT,), when="before the build"),
@@ -1025,26 +1136,16 @@ async def test_the_whole_path_flags_a_report_built_without_reading_its_reference
 ) -> None:
     """Real catalog, real events: ``interactive-html`` declares a read and no verifier."""
 
-    def load(call_id: str, path: str, start: int, end: int, chars: int) -> list[Any]:
-        base = {"tool_name": "load_skill", "call_id": call_id}
-        return [
-            ("tool_start", dict(base)),
-            (
-                "tool_progress",
-                {
-                    **base,
-                    "object_label": _READER_SKILL,
-                    "skill_path": path,
-                    "skill_window_start": start,
-                    "skill_window_end": end,
-                    "skill_document_chars": chars,
-                },
-            ),
-            ("tool_end", {**base, "outcome": "succeeded"}),
-        ]
-
-    hub = load("c1", "SKILL.md", 0, 70, 70)
-    reference = load("c2", "references/fragment.md", 0, 500, 500)
+    hub = _load_events("c1", _READER_SKILL)
+    reference = _read_events(
+        "c2",
+        _READER_SKILL,
+        "references/fragment.md",
+        1,
+        500,
+        500,
+        digest=_packaged_digest(_READER_SKILL, _FRAGMENT),
+    )
 
     skipped = await attest_projected_artifacts(
         _projected(),
@@ -1079,3 +1180,42 @@ async def test_the_whole_path_flags_a_report_built_without_reading_its_reference
     # the record that names the skipped read -- the missing read is evidence, not a gate.
     assert required["artifacts"][0]["status"] == "available"
     assert required["artifacts"][0]["attestation"]["required_reads_missing"] == [entry]
+
+
+async def test_the_whole_path_counts_a_read_an_earlier_run_of_the_session_made(
+    test_config: DlightragConfig,
+) -> None:
+    """The Run loaded the Skill and read nothing; an earlier Run of its Session read the card."""
+    digest = _packaged_digest(_READER_SKILL, _FRAGMENT)
+    earlier = (
+        tuple(_load_events("e1", _READER_SKILL))
+        + tuple(_read_events("e2", _READER_SKILL, _FRAGMENT, 1, 500, 500, digest=digest)),
+    )
+
+    stamped = await attest_projected_artifacts(
+        _projected(),
+        runs=_Reader(*_load_events("c1", _READER_SKILL), session=earlier),
+        config=test_config,
+        owner_id="owner-1",
+        run_id=_RUN_ID,
+    )
+
+    # Read to the end in the Session, and a Skill with no verifier publishes no record.
+    assert stamped["artifacts"][0]["attestation"] is None
+
+
+async def test_the_whole_path_reads_a_run_recorded_before_activations_as_undetermined(
+    test_config: DlightragConfig,
+) -> None:
+    """A historical Run states no activation: no ``not read`` line may be drawn about it."""
+    stamped = await attest_projected_artifacts(
+        _projected(),
+        runs=_Reader(*_load_events("c1", _READER_SKILL, activated=False)),
+        config=test_config,
+        owner_id="owner-1",
+        run_id=_RUN_ID,
+    )
+
+    # The verdict is "the Skill declares no verifier", which publishes no record; had it been
+    # judged from the old window facts, the skipped card would be drawn here as "not read".
+    assert stamped["artifacts"][0]["attestation"] is None

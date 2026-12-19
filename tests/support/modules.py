@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """A Run shape through the Module registry: the Modules a process holds for it, what the Run was
-accepted with, and the substrate it executes on (ADR 0124, step 2)."""
+accepted with, and the substrate it executes on (ADR 0124)."""
 
 from __future__ import annotations
 
@@ -19,8 +19,15 @@ from dlightrag.agent_modules.connections.module import (
     ConnectionsPin,
     ConnectionsResolved,
 )
+from dlightrag.agent_modules.conversations.messages import MessageLimits, ReceivedBatch
+from dlightrag.agent_modules.conversations.module import (
+    CONVERSATIONS_PIN,
+    MESSAGE_LIMITS_PIN,
+    ConversationsModule,
+    ConversationsPin,
+)
 from dlightrag.agent_modules.corpus.module import CorpusHost, CorpusModule
-from dlightrag.agent_modules.environment.module import EnvironmentModule
+from dlightrag.agent_modules.environment.module import EnvironmentFacts, EnvironmentModule
 from dlightrag.agent_modules.goals.goal_service import GoalService
 from dlightrag.agent_modules.goals.module import GoalsModule
 from dlightrag.agent_modules.profile_memory.module import (
@@ -29,16 +36,17 @@ from dlightrag.agent_modules.profile_memory.module import (
     ProfileMemoryPin,
 )
 from dlightrag.agent_modules.resources.module import ResourcesModule
-from dlightrag.agent_modules.schedules.module import SchedulesModule
+from dlightrag.agent_modules.schedules.flag import SCHEDULE_FLAG_PIN
+from dlightrag.agent_modules.schedules.module import SchedulePin, SchedulesModule
 from dlightrag.agent_modules.schedules.tools import SCHEDULE_TOOLS_PIN
 from dlightrag.agent_modules.skills.module import SkillsModule, SkillsPin
 from dlightrag.agent_modules.web_search.module import WebSearchModule
 from dlightrag.application.answer.prompts.agent import agent_control_prompt
 from dlightrag.engine.agent.environment.access import AccessScheduler
-from dlightrag.engine.agent.environment.sandbox import EgressProfile
+from dlightrag.engine.agent.environment.layers import DeclaredLayers
 from dlightrag.engine.agent.run.bindings import (
     ConnectionResourceOperations,
-    ResearchToolClaim,
+    RunToolClaim,
 )
 from dlightrag.engine.agent.run.children.subagents import (
     SubagentHost,
@@ -82,9 +90,16 @@ from tests.support.tool_shapes import EVERYTHING, MODEL_GUIDANCE, ToolShape
 PROFILE = ModelProfile(context_window_tokens=80_000)
 
 
-async def allowlist_egress(_caller: object) -> EgressProfile:
-    """The Runtime Policy of a deployment that opens its sandboxes to nothing but the allowlist."""
-    return "allowlist"
+def quiet_inbox() -> AsyncMock:
+    """An inbox to which no conversation has sent anything: a Run takes in no message."""
+    inbox = AsyncMock()
+    inbox.take.return_value = ReceivedBatch(())
+    return inbox
+
+
+async def message_limits() -> MessageLimits:
+    """The Runtime Policy of a deployment that keeps the message limits it ships with."""
+    return MessageLimits(chain=20, per_hour=60, per_conversation=12)
 
 
 def registry_of(shape: ToolShape, root: Path) -> Registry:
@@ -99,12 +114,23 @@ def registry_of(shape: ToolShape, root: Path) -> Registry:
         ResourcesModule(),
         BrowserModule(available=shape.browser is not None, mailbox=shape.mailbox),
         ConnectionsModule(),
-        EnvironmentModule(available=shape.environment, egress=allowlist_egress),
+        EnvironmentModule(available=shape.environment, layers=DeclaredLayers()),
+        ConversationsModule(
+            conversations=AsyncMock() if shape.environment else None,
+            workspace_root=root if shape.environment else None,
+            messenger=AsyncMock() if shape.environment else None,
+            inbox=quiet_inbox() if shape.environment else None,
+            limits=message_limits,
+        ),
         ArtifactsModule(available=shape.environment),
         ChildSessionsModule(),
         ProfileMemoryModule(MagicMock() if shape.memory else None),
         GoalsModule(AsyncMock(spec=GoalService) if shape.goals else None),
-        SchedulesModule(AsyncMock() if shape.schedules else None),
+        SchedulesModule(
+            AsyncMock() if shape.schedules else None,
+            flags=AsyncMock() if shape.fire else None,
+            own=AsyncMock() if shape.fire else None,
+        ),
     )
     return (*modules, SkillsModule(shape.skills_factory(root)))
 
@@ -119,7 +145,7 @@ def door_registry_of(shape: ToolShape, root: Path) -> Registry:
     async def may_register(*, owner_id: str) -> bool:
         return shape.may_register
 
-    async def bind_research(*, owner_id: str) -> Any:
+    async def bind_run(*, owner_id: str) -> Any:
         return SimpleNamespace(
             tools=shape.connection_declarations(),
             bindings=(),
@@ -131,7 +157,7 @@ def door_registry_of(shape: ToolShape, root: Path) -> Registry:
         "browser": BrowserModule(
             available=shape.browser is not None, mailbox=shape.mailbox, may_register=may_register
         ),
-        "connections": ConnectionsModule(bind_research),
+        "connections": ConnectionsModule(bind_run),
     }
     return replacing(registry_of(shape, root), *keep.values())
 
@@ -158,7 +184,10 @@ def pins_of(shape: ToolShape) -> dict[str, object]:
             surface=shape.surface,
         )
     if shape.environment:
-        pins[ENVIRONMENT] = NO_FACTS
+        pins[ENVIRONMENT] = EnvironmentFacts("allowlist")
+        pins["conversations"] = ConversationsPin(
+            MessageLimits(chain=20, per_hour=60, per_conversation=12)
+        )
         pins[ARTIFACTS] = NO_FACTS
     if shape.subagents:
         pins["child_sessions"] = ChildSessionsPin(
@@ -169,22 +198,33 @@ def pins_of(shape: ToolShape) -> dict[str, object]:
     if shape.goals:
         pins["goals"] = NO_FACTS
     if shape.schedules:
-        pins["schedules"] = NO_FACTS
+        pins["schedules"] = SchedulePin(manage=True)
+    if shape.fire:
+        pins["schedules"] = SchedulePin(flag=True)
     if shape.skills != "none":
         pins["skills"] = SkillsPin(load=True, publish=shape.skills == "publish")
     return pins
 
 
-#: The Plan a Research Run is accepted with when the tools it holds are not what a test is about.
-RESEARCH_PLAN = AgentRunPlan.from_tools((), model_role="query", context_policy_revision="x")
+#: The Plan a Run is accepted with when the tools it holds are not what a test is about.
+PLAN = AgentRunPlan.from_tools((), model_role="query", context_policy_revision="x")
 #: What such a Run was accepted with.
-RESEARCH_ACCEPTED = Accepted(plan=RESEARCH_PLAN)
+ACCEPTED = Accepted(plan=PLAN, prepared={CONVERSATIONS_PIN: False})
 
 
 def accepted_of(shape: ToolShape, root: Path) -> Accepted:
-    """What the door pinned: the Schedule tools in the input, and the tools in the plan."""
+    """What the door pinned: the Schedule tools or the flag in the input, and the tools in the plan."""
+    prepared: dict[str, Any] = {}
+    if shape.schedules:
+        prepared = {SCHEDULE_TOOLS_PIN: True}
+    if shape.fire:
+        prepared = {SCHEDULE_FLAG_PIN: True, "continuation_kind": "scheduled"}
+    prepared[CONVERSATIONS_PIN] = shape.environment
+    prepared[MESSAGE_LIMITS_PIN] = (
+        {"chain": 20, "per_hour": 60, "per_conversation": 12} if shape.environment else None
+    )
     return Accepted(
-        prepared={SCHEDULE_TOOLS_PIN: True} if shape.schedules else {},
+        prepared=prepared,
         plan=AgentRunPlan.from_tools(
             declared(replace(shape, child=False, narrow=None), root),
             model_role="query",
@@ -253,7 +293,7 @@ def composed_tools(
 ) -> list[AgentTool]:
     """What a Session holding ``run`` composes, over a registry of every Module that has no port."""
     modules = registry if registry is not None else registry_of(ToolShape(), Path())
-    pins = restore_pins(modules, accepted or RESEARCH_ACCEPTED, run)
+    pins = restore_pins(modules, accepted or ACCEPTED, run)
     composition = compose(modules, pins, child=child, tool_names=tool_names)
     return bind(modules, pins, composition, run)
 
@@ -326,9 +366,7 @@ def services_of(shape: ToolShape, root: Path) -> RunServices:
                                 RunMcpResourceHost(
                                     surface=shape.surface,
                                     operations=AsyncMock(spec=ConnectionResourceOperations),
-                                    claim=ResearchToolClaim(
-                                        "owner", "run", "worker", 1, AsyncMock()
-                                    ),
+                                    claim=RunToolClaim("owner", "run", "worker", 1, AsyncMock()),
                                 )
                                 if shape.mcp_resources
                                 else None
@@ -377,7 +415,7 @@ async def end_the_run(
     lease_lost: bool = False,
 ) -> None:
     """A Run's Modules from its restored pins to its end, as a process holds and closes them."""
-    pins = restore_pins(modules, accepted or RESEARCH_ACCEPTED, run)
+    pins = restore_pins(modules, accepted or ACCEPTED, run)
     bind(modules, pins, compose(modules, pins), run)
     await close_session(modules, pins, run, RunEnd(lease_lost=lease_lost))
 
@@ -385,15 +423,14 @@ async def end_the_run(
 async def door_declarations(
     modules: Registry, *, web_search: bool = False, model_guidance: str = ""
 ) -> tuple[ToolDeclaration, ...]:
-    """What acceptance declares for a Run of a person's research turn, whatever the Modules say."""
+    """What acceptance declares for a Run of a person's turn, whatever the Modules say."""
     door = Door(
         owner_id="owner",
         caller=None,
-        requested_mode="research",
-        allowed_modes=frozenset({"research"}),
         person_started=True,
         web_search=web_search,
         model_guidance=model_guidance,
+        egress="allowlist",
     )
     return compose(modules, (await admit(modules, door)).pins).declarations
 
@@ -404,7 +441,7 @@ def door_modules(
     memory_capability: Any = None,
     agent_may_register: Any = None,
     record_caller: Any = None,
-    bind_research: Any = None,
+    bind_run: Any = None,
     web_search: bool = True,
 ) -> Registry:
     """The Modules that decide at the door what an Answer Run is accepted with, over fake ports.
@@ -417,8 +454,8 @@ def door_modules(
         CorpusModule(),
         WebSearchModule(),
         BrowserModule(available=False, mailbox=False, may_register=agent_may_register),
-        ConnectionsModule(bind_research),
-        EnvironmentModule(available=False, egress=policies.sandbox_egress),
+        ConnectionsModule(bind_run),
+        EnvironmentModule(available=False, layers=DeclaredLayers()),
         ProfileMemoryModule(None, capability=memory_capability),
         SchedulesModule(None, keep_caller=record_caller),
     )
@@ -427,9 +464,8 @@ def door_modules(
 __all__ = [
     "PORTLESS_MODULES",
     "PROFILE",
-    "RESEARCH_ACCEPTED",
-    "RESEARCH_PLAN",
-    "allowlist_egress",
+    "ACCEPTED",
+    "PLAN",
     "door_declarations",
     "door_modules",
     "accepted_of",

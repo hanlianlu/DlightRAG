@@ -77,7 +77,7 @@ describe('cold browser adapter initialization', () => {
 
     runIdle();
     expect(window.MathJax).to.exist;
-    expect(document.querySelector<HTMLScriptElement>('script[src*="/static/vendor/mathjax/"]')).to.exist;
+    expect(document.querySelector<HTMLScriptElement>('script[src*="/static/vendor/mathjax/"]') != null).to.equal(true);
     window.requestIdleCallback = originalIdle;
     window.matchMedia = originalMatchMedia;
   });

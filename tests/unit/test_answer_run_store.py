@@ -74,7 +74,6 @@ class TestFixedRuntimeBounds:
             {
                 "query": "why",
                 "workspaces": ["alpha", "beta"],
-                "mode": "research",
                 "attachments": [{"ordinal": 1, "digest": "d" * 64}],
                 "history": [{"role": "user", "content": "secret"}],
                 "pinned_models": [{"role": "query"}],
@@ -92,7 +91,7 @@ class TestFixedRuntimeBounds:
             "federated_rerank": False,
             "filters": None,
             "semantic_highlights": False,
-            "mode": "research",
+            "independent": False,
             "links": [],
             "attachments": [{"ordinal": 1, "digest": "d" * 64}],
             "history_attachments": [],
@@ -103,6 +102,16 @@ class TestFixedRuntimeBounds:
         assert "pinned_models" not in envelope
         assert "resource_manifest" not in envelope
 
+    def test_accepted_input_envelope_keeps_what_the_run_was_asked_to_be_for_the_runs_that_continue_it(
+        self,
+    ) -> None:
+        from dlightrag.application.answer.records.envelope import accepted_input_envelope
+
+        asked = accepted_input_envelope({"query": "q", "independent": True})
+        plain = accepted_input_envelope({"query": "q"})
+
+        assert asked["independent"] is True and plain["independent"] is False
+
     def test_accepted_input_envelope_writes_continuation_kind_without_a_parent_run(self) -> None:
         """A `/goal`-created round has no parent Run and still says what it continues."""
         from dlightrag.application.answer.records.envelope import accepted_input_envelope
@@ -110,7 +119,6 @@ class TestFixedRuntimeBounds:
         envelope = accepted_input_envelope(
             {
                 "query": "continue the goal",
-                "mode": "research",
                 "continuation_kind": "goal_round",
                 "goal_id": "goal-1",
                 "goal_revision": 3,

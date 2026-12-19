@@ -83,7 +83,6 @@ def expected_call(
     endpoint: str | None,
     plan_digest: str | None,
     reasoning: dict[str, str] | None,
-    answer_shape: str = "research",
     provider: str = "openai",
     api_family: str = "chat_completion",
     served_model: str | None = "served-model-1",
@@ -120,7 +119,6 @@ def expected_call(
     }
     if plan_digest is not None:
         stated["plan_digest"] = plan_digest
-        stated["answer_shape"] = answer_shape
     return stated
 
 

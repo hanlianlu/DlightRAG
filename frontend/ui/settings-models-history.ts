@@ -19,7 +19,6 @@ import {raise} from '../lib/dom.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import {changes, draftOf, shortRevision} from '../lib/model-bindings.ts';
 import styles from '../styles/settings-models.module.css';
-import shared from '../styles/settings-page.module.css';
 import {changeList, connectionName, failureNote, publication} from './settings-models-parts.ts';
 import {requestToast} from './toast-request.ts';
 
@@ -147,7 +146,7 @@ class DlSettingsModelsHistory extends LightElement {
 
   protected override render(): TemplateResult {
     return html`<div class=${styles.root}>
-      ${this.unread ? html`<p class=${shared.note} role="alert">${msg('Could not read the history.', {id: 'models.historyFailed'})}</p>
+      ${this.unread ? html`<p class="dl-callout" data-tone="alert" role="alert">${msg('Could not read the history.', {id: 'models.historyFailed'})}</p>
         <button type="button" class="dl-btn ${styles.lone}" @click=${() => { void this.#load(); }}>${msg('Retry', {id: 'models.retry'})}</button>` : nothing}
       ${this.#list(this.revisions)}
     </div>`;

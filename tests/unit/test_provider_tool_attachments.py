@@ -130,7 +130,7 @@ def test_openai_compatible_never_invents_a_user_turn_from_a_non_image_attachment
 
 
 def _viewed_question(*, hydrated: bool = True) -> dict[str, object]:
-    """A question carrying the images its turn viewed, as Fast's conversation sends it."""
+    """A question carrying the images its turn viewed, as a conversation sends it."""
     (attachment,) = _tool_message()["attachments"]  # type: ignore[misc]
     if not hydrated:
         attachment = {key: value for key, value in attachment.items() if key != "data_url"}

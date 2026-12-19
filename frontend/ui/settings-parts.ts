@@ -31,7 +31,7 @@ export function switchCard(card: SwitchCard): TemplateResult {
       <span class=${styles.rowText}>
         <span id=${label} class="${styles.rowLabel} ${card.muted ? styles.rowLabelMuted : ''}"
           >${card.label}</span>
-        <span id=${caption} class=${styles.rowCaption}>${card.caption}</span>
+        <span id=${caption} class="dl-note">${card.caption}</span>
       </span>
       <button id=${card.id} class="dl-switch dl-switch--dense" type="button" role="switch"
         aria-checked=${String(card.checked)} aria-labelledby=${label} aria-describedby=${caption}
@@ -125,10 +125,10 @@ export function loadState(state: LoadState): TemplateResult {
   return state.failed
     ? html`
       <div class=${styles.failed}>
-        <p class=${styles.note} role="alert">${state.failure}</p>
+        <p class="dl-callout" data-tone="alert" role="alert">${state.failure}</p>
         <button type="button" class="dl-btn" @click=${retry}>${state.retry}</button>
       </div>`
-    : html`<p class=${styles.hint} role="status">${state.loading}</p>`;
+    : html`<p class="dl-note" role="status">${state.loading}</p>`;
 }
 
 interface DangerCard {
@@ -151,7 +151,7 @@ export function dangerCard(card: DangerCard): TemplateResult {
     <div class="${styles.card} ${styles.row} ${styles.dangerRow}">
       <span class=${styles.rowText}>
         <span class=${styles.rowLabel}>${card.action}</span>
-        <span class=${styles.rowCaption} aria-live=${card.live ? 'polite' : nothing}>${card.caption}</span>
+        <span class="dl-note" aria-live=${card.live ? 'polite' : nothing}>${card.caption}</span>
       </span>
       <button type="button" class="dl-btn dl-btn-danger-text" aria-label=${card.action}
         ?disabled=${card.disabled} @click=${card.onClick}>${card.phone ? card.action : card.short}</button>

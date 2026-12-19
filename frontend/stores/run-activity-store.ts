@@ -152,7 +152,8 @@ function project(runs: readonly RunActivity[], seen: ReadonlySet<string>) {
   const unread = new Set<string>();
   for (const run of runs) {
     if (runActive(run.status)) active.add(run.conversationId);
-    else if (!seen.has(run.runId)) unread.add(run.conversationId);
+    // A quiet Run, a Schedule's that told its owner nothing, is no news to leave a mark for.
+    else if (!seen.has(run.runId) && !run.quiet) unread.add(run.conversationId);
   }
   return {active, unread};
 }

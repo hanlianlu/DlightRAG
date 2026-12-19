@@ -91,7 +91,7 @@ afterEach(() => {
 it('draws nothing while the conversation carries no goal', async () => {
   serve(null);
   const bar = await mount();
-  expect(bar.querySelector('section')).to.equal(null);
+  expect(bar.querySelector('section') === null).to.equal(true);
 });
 
 it('shows an active goal as ongoing, with Pause and no Resume', async () => {
@@ -106,8 +106,7 @@ it('shows an active goal as ongoing, with Pause and no Resume', async () => {
   expect(pause).to.not.equal(undefined);
   expect(pause?.getAttribute('title')).to.equal('Pause stops the goal now. A running goal round is cancelled; your own running turn is not.');
   expect(pause?.getAttribute('aria-description')).to.equal('Pause stops the goal now. A running goal round is cancelled; your own running turn is not.');
-  expect(bar.querySelectorAll('[role="status"]'), 'an active goal has no announcement line')
-    .to.have.length(0);
+  expect(bar.querySelectorAll('[role="status"]').length, 'an active goal has no announcement line').to.equal(0);
   expect(bar.querySelector('.pill')?.getAttribute('role'), 'the pill is visual, not a live region')
     .to.equal(null);
 });
@@ -141,8 +140,7 @@ it('pauses the goal through the command the reader pressed', async () => {
     .to.contain('Paused. The goal round in progress was cancelled; no next round will start. Your own running turn is not stopped.');
   expect(text(bar), 'pause is not the goal ending; complete and blocked carry the notice')
     .to.not.contain('No further round will start.');
-  expect(bar.querySelectorAll('[role="status"]'), 'one announced notice region, not several')
-    .to.have.length(1);
+  expect(bar.querySelectorAll('[role="status"]').length, 'one announced notice region, not several').to.equal(1);
   expect(bar.querySelector('[role="status"]')?.getAttribute('aria-live')).to.equal('polite');
 });
 
@@ -193,7 +191,7 @@ it('edits the objective in place, and clears the goal away', async () => {
   clear?.click();
   await settleBar(bar);
   expect(posts[1]?.body).to.deep.equal({action: 'clear'});
-  expect(bar.querySelector('section')).to.equal(null);
+  expect(bar.querySelector('section') === null).to.equal(true);
 });
 
 it('announces a resume, and only a resume, so the chat can read the new round', async () => {
@@ -224,7 +222,7 @@ it('asks for a higher cap when Resume is pressed at the cap, then raises and res
   control(bar, 'Resume')?.click();
   await settleBar(bar);
   const input = bar.querySelector<HTMLInputElement>('#goal-cap-input');
-  expect(input).to.not.equal(null);
+  expect(input !== null).to.equal(true);
   expect(text(bar)).to.contain('Goal reached its round cap');
   if (input) {
     input.value = '5';
@@ -284,4 +282,22 @@ it('shows an unknown refusal\u2019s server sentence rather than the generic line
   await settleBar(bar);
   expect(text(bar)).to.contain('the goal is sealed for this release');
   expect(text(bar)).to.not.contain('The goal command failed.');
+});
+
+it('resumes over the composer\'s current selection of workspaces, and over none where there is none', async () => {
+  const posts = serve(goalWire());
+  const bar = await mount();
+  bar.workspaces = ['finance'];
+
+  control(bar, 'Pause')?.click();
+  await settleBar(bar);
+  control(bar, 'Resume')?.click();
+  await settleBar(bar);
+  bar.workspaces = [];
+  control(bar, 'Pause')?.click();
+  await settleBar(bar);
+  control(bar, 'Resume')?.click();
+  await settleBar(bar);
+
+  expect(posts.filter((post) => post.body.action === 'resume').map((post) => post.body.workspaces)).to.deep.equal([['finance'], undefined]);
 });

@@ -279,7 +279,7 @@ export class DlAgentSession extends LightElement {
       return html`
         <div class=${styles.gone}>
           <p class=${styles.goneTitle}>${msg('That child is no longer available.', {id: 'agentSession.gone'})}</p>
-          <p class=${styles.goneHint}>${msg('Pick another from the list.', {id: 'agentSession.goneHint'})}</p>
+          <p class="dl-note">${msg('Pick another from the list.', {id: 'agentSession.goneHint'})}</p>
         </div>
       `;
     }
@@ -458,7 +458,7 @@ export class DlAgentSession extends LightElement {
           <ul class=${styles.history} role="list">
             ${controls.map((record) => html`
               <li>
-                <p class=${styles.meta}>${[
+                <p class="dl-note">${[
                   senderText(record.origin),
                   record.consumed
                     ? msg('Handled', {id: 'agentSession.control.handled'})
@@ -484,7 +484,7 @@ export class DlAgentSession extends LightElement {
     return html`
       <li>
         <p class=${styles.toldText}>${question.question}</p>
-        <p class=${styles.meta}>${[word, senderText(question.replyOrigin)].filter(Boolean).join(' · ')}</p>
+        <p class="dl-note">${[word, senderText(question.replyOrigin)].filter(Boolean).join(' · ')}</p>
         ${question.reply ? html`<p class=${styles.toldText}>${question.reply}</p>` : nothing}
       </li>
     `;

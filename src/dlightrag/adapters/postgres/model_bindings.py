@@ -112,8 +112,6 @@ MODEL_BINDINGS_SCHEMA_TABLES = (
     ),
 )
 
-_SELECT_HEAD = "SELECT revision FROM dlightrag_model_bindings_head WHERE singleton"
-
 _COLUMNS = "revision, document::text AS document, parent_revision, published_at, published_by"
 
 _SELECT_REVISION = f"SELECT {_COLUMNS} FROM dlightrag_model_bindings_revisions WHERE revision = $1"  # noqa: S608 - only the constant column list is spliced in

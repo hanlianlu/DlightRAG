@@ -2,10 +2,7 @@
 
 ## Status
 
-Accepted, implemented, and fault-validated. The Product Document visibility
-barrier and durable Corpus Mutation Run lifecycle are implemented; the
-`runtime-faults` and `runtime-pg18` gates record phase-boundary, repair, and
-supported PostgreSQL 18 convergence evidence.
+Accepted and implemented. The Product Document visibility barrier and the durable Corpus Mutation Run lifecycle are in place; the `runtime-faults` and `runtime-pg` gates record phase-boundary, repair, and supported-PostgreSQL convergence evidence.
 
 ## Context
 

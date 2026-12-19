@@ -3,8 +3,9 @@
 
 A deployment rotates its key ring by adding a key and making it active (ADR 0012); every envelope
 still sealed under an older key is opened with that key and sealed again under the new one, so
-the old key can go. Connection Grants, Agent Accounts (ADR 0034) and Model Connections (ADR 0127)
-are all consumers of the ring, and one loop walks them all.
+the old key can go. Connection Grants, Agent Accounts (ADR 0034), Model Connections (ADR 0127),
+the Web Push VAPID key and the sealed push subscriptions (ADR 0131), and whatever a deployment's
+data source layer seals are all consumers of the ring, and one loop walks them all.
 """
 
 from __future__ import annotations

@@ -10,6 +10,7 @@ event. Subscribers replay durable events and detach without touching the run.
 import asyncio
 import datetime
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any, cast
 
 import pytest
@@ -28,11 +29,13 @@ from dlightrag.engine.runtime.policy import MAX_RECLAIMS_WITHOUT_PROGRESS
 from dlightrag.engine.runtime.records import (
     ClaimedRun,
     DeletedRun,
+    DeletedSession,
     Failed,
     LeaseRenewal,
     RunAccessScope,
     RunDeletion,
     RunEvent,
+    RunExecutionContext,
     RunExecutionOutcome,
     RunRecord,
     ShutdownOutcome,
@@ -60,7 +63,7 @@ class _MemoryStore:
         self.trim_batches: list[int] = []
         self.compact_batches: list[int] = []
         self.clear_batches: list[int] = []
-        self.prune_batches: list[int | tuple[DeletedRun, ...]] = []
+        self.prune_batches: list[int | tuple[DeletedRun, ...] | RunDeletion] = []
         self.trim_failures = 0
         self.artifact_writes: list[dict[str, Any]] = []
         self.claim_gate: asyncio.Event | None = None
@@ -467,6 +470,8 @@ class _MemoryStore:
         batch = self.prune_batches.pop(0)
         if isinstance(batch, int):
             return RunDeletion(runs=batch, artifacts=0)
+        if isinstance(batch, RunDeletion):
+            return batch
         return RunDeletion(runs=len(batch), artifacts=0, deleted=batch)
 
     async def read_event_page(
@@ -483,6 +488,15 @@ class _MemoryStore:
     async def get_run_global(self, *, run_id: str) -> RunRecord | None:
         row = self.runs.get(run_id)
         return self._record(row) if row is not None else None
+
+    async def agent_sessions_present(self, *, session_ids: Sequence[str]) -> frozenset[str]:
+        return frozenset()
+
+    async def any_agent_session(self) -> bool:
+        return False
+
+    async def any_run(self) -> bool:
+        return bool(self.runs)
 
     async def list_runs(
         self,
@@ -618,6 +632,45 @@ class TestSchedulingAndLease:
             release.set()
             await coordinator.aclose()
 
+    async def test_a_session_carries_the_instant_its_run_began(self) -> None:
+        store = _MemoryStore()
+        seen: list[datetime.datetime] = []
+
+        async def body(session: RunSession) -> RunExecutionOutcome:
+            seen.append(session.started_at)
+            return Succeeded({"answer": "done"})
+
+        coordinator = _coordinator(store, _Executor(body))
+        store.add_run("run-a")
+        await coordinator.start()
+        try:
+            await _settle(lambda: store.runs["run-a"]["status"] == "succeeded")
+        finally:
+            await coordinator.aclose()
+
+        (started,) = seen
+        assert started.tzinfo is not None
+
+    def test_a_claim_that_stamped_no_start_is_refused_before_a_session_is_made(self) -> None:
+        store = _MemoryStore()
+        store.add_run("run-a", status="running")
+        record = replace(store._record(store.runs["run-a"]), started_at=None)  # noqa: SLF001
+        claimed = ClaimedRun(
+            run=record,
+            execution=RunExecutionContext(
+                owner_id=_OWNER,
+                run_id="run-a",
+                worker_id="w",
+                lease_owner="w",
+                fencing_epoch=1,
+                session_repository=None,
+            ),
+        )
+
+        with pytest.raises(ValueError, match="no start"):
+            # It is refused before the session touches the store, the broker or its writes.
+            RunSession(cast(Any, store), claimed, broker=cast(Any, None), writes=cast(Any, None))
+
     async def test_lease_loss_stops_execution_and_forbids_later_writes(self) -> None:
         store = _MemoryStore()
         stopped = asyncio.Event()
@@ -702,10 +755,12 @@ class TestSchedulingAndLease:
 class _RecordingReclaimer:
     def __init__(self) -> None:
         self.reclaimed: list[tuple[DeletedRun, ...]] = []
+        self.reclaimed_sessions: list[tuple[DeletedSession, ...]] = []
         self.sweeps = 0
 
-    async def reclaim(self, runs: Sequence[DeletedRun]) -> None:
-        self.reclaimed.append(tuple(runs))
+    async def reclaim(self, deletion: RunDeletion) -> None:
+        self.reclaimed.append(deletion.deleted)
+        self.reclaimed_sessions.append(deletion.sessions)
 
     async def sweep_orphans(self, store: object) -> int:
         del store
@@ -714,8 +769,8 @@ class _RecordingReclaimer:
 
 
 class _RaisingReclaimer:
-    async def reclaim(self, runs: Sequence[DeletedRun]) -> None:
-        del runs
+    async def reclaim(self, deletion: RunDeletion) -> None:
+        del deletion
         raise RuntimeError("reclaim unavailable")
 
     async def sweep_orphans(self, store: object) -> int:
@@ -769,6 +824,53 @@ class TestRetentionMaintenance:
 
         assert reclaimer.reclaimed == [(first, second)]
         assert reclaimer.sweeps == 1
+
+    async def test_a_retention_prune_names_the_sessions_it_removed_to_the_reclaimer(self) -> None:
+        """A Session's head trees are on disk beside its rows: the prune says which Sessions went."""
+        deleted = DeletedRun(owner_id="owner-alpha", run_id="run-one", run_kind="answer")
+        session = DeletedSession(owner_id="owner-alpha", session_id="session-one")
+        store = _MemoryStore()
+        store.prune_batches = [
+            RunDeletion(runs=1, artifacts=0, deleted=(deleted,), sessions=(session,))
+        ]
+        reclaimer = _RecordingReclaimer()
+        coordinator = RunCoordinator(
+            store=store,
+            executors={
+                "answer": _Executor(lambda session: asyncio.sleep(0, Succeeded({"answer": "x"})))
+            },
+            query_worker_concurrency=1,
+            corpus_mutation_worker_concurrency=1,
+            workspace_reclaimers=(reclaimer,),
+        )
+
+        await coordinator._maintain_once()
+
+        assert reclaimer.reclaimed_sessions == [(session,)]
+
+    async def test_a_prune_that_removed_a_session_and_no_run_still_names_it_to_the_reclaimer(
+        self,
+    ) -> None:
+        """A pass can delete a Session row without deleting a Run (a Run an earlier pass pruned
+        left the Session routed to nothing else): the files its heads carry are still its own."""
+        session = DeletedSession(owner_id="owner-alpha", session_id="session-one")
+        store = _MemoryStore()
+        store.prune_batches = [RunDeletion(runs=0, artifacts=0, sessions=(session,))]
+        reclaimer = _RecordingReclaimer()
+        coordinator = RunCoordinator(
+            store=store,
+            executors={
+                "answer": _Executor(lambda session: asyncio.sleep(0, Succeeded({"answer": "x"})))
+            },
+            query_worker_concurrency=1,
+            corpus_mutation_worker_concurrency=1,
+            workspace_reclaimers=(reclaimer,),
+        )
+
+        await coordinator._maintain_once()
+
+        assert reclaimer.reclaimed == [()]
+        assert reclaimer.reclaimed_sessions == [(session,)]
 
     async def test_a_reclaimer_fault_does_not_fail_the_maintenance_pass(self) -> None:
         store = _MemoryStore()
@@ -1474,7 +1576,7 @@ class TestDurableProgress:
             if status == "succeeded":
                 return Succeeded({"answer": "done"})
             if status == "failed":
-                return Failed("answer_failed", "It failed.")
+                return Failed("run_execution_failed", "It failed.")
             raise RunCancellationObserved()
 
         coordinator = _coordinator(store, _Executor(body), query_worker_concurrency=1)
@@ -1493,7 +1595,7 @@ class TestDurableProgress:
             run_id="run-a",
             run_kind="answer",
             status=status,  # type: ignore[arg-type]
-            error_kind="answer_failed" if status == "failed" else None,
+            error_kind="run_execution_failed" if status == "failed" else None,
         )
         assert told == [expected]
 
@@ -1653,7 +1755,7 @@ class TestDurableProgress:
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             raise RunExecutionError(
-                "ANSWER_INPUT_OVERFLOW",
+                "answer_input_overflow",
                 "Attached documents exceed the context window.",
             )
 
@@ -1667,7 +1769,7 @@ class TestDurableProgress:
 
         payload = store.events["run-a"][-1].payload
         assert payload == {
-            "kind": "ANSWER_INPUT_OVERFLOW",
+            "kind": "answer_input_overflow",
             "message": "Attached documents exceed the context window.",
         }
 
@@ -2154,7 +2256,7 @@ def test_query_worker_concurrency_must_be_positive() -> None:
 
 @pytest.mark.parametrize(
     ("status", "error_kind"),
-    [("succeeded", None), ("failed", "answer_failed"), ("cancelled", None)],
+    [("succeeded", None), ("failed", "run_execution_failed"), ("cancelled", None)],
 )
 async def test_the_settlement_observer_hears_every_terminal_state(
     status: str, error_kind: str | None
@@ -2167,7 +2269,7 @@ async def test_the_settlement_observer_hears_every_terminal_state(
         if status == "succeeded":
             return Succeeded({"answer": "done"})
         if status == "failed":
-            return Failed("answer_failed", "It failed.")
+            return Failed("run_execution_failed", "It failed.")
         raise RunCancellationObserved()
 
     coordinator = _coordinator(store, _Executor(body), query_worker_concurrency=1)

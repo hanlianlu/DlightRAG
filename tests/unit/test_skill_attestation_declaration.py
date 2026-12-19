@@ -81,7 +81,7 @@ def test_a_declaration_naming_a_file_the_skill_does_not_carry_refuses_the_skill(
     catalog = _catalog(root)
 
     assert catalog.metadata == ()
-    assert ("review", "SKILL.md") in catalog.protected_documents()
+    assert catalog.withholding().document("review", "SKILL.md")
     try:
         catalog.read("review")
     except ValueError as exc:
@@ -398,7 +398,7 @@ def test_discovery_does_not_serve_a_skill_whose_required_read_is_not_carried(
         catalog = _catalog(root)
 
     assert catalog.metadata == ()
-    assert ("review", "SKILL.md") in catalog.protected_documents()
+    assert catalog.withholding().document("review", "SKILL.md")
     assert "required_reads names 'references/one.md'" in caplog.text
 
 

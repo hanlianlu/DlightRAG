@@ -236,10 +236,8 @@
 
 .answer-artifact-video figcaption {
     align-items: center;
-    color: var(--color-text-muted);
     display: flex;
     flex-wrap: wrap;
-    font-size: var(--font-size-caption);
     gap: var(--space-tight);
     padding-top: var(--space-tight);
 }
@@ -282,12 +280,6 @@
 
 .answer-link-card-title {
     font-size: var(--font-size-body);
-}
-
-.answer-link-card-description,
-.answer-link-card-site {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
 }
 
 }

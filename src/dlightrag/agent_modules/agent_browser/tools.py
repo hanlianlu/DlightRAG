@@ -15,7 +15,7 @@ import functools
 import logging
 import mimetypes
 import unicodedata
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -80,6 +80,7 @@ from dlightrag.engine.agent.run.agent_browser.mailbox import (
 from dlightrag.engine.agent.run.agent_browser.run import (
     RunAgentBrowser,
 )
+from dlightrag.engine.agent.run.protected_files import ProtectedFileError, refuse_protected_file
 from dlightrag.engine.agent.run.resources.models import ResourceRegistryError
 from dlightrag.engine.agent.run.resources.registry import (
     BROWSER_CAPTURE,
@@ -91,6 +92,7 @@ from dlightrag.engine.agent.run.resources.registry import (
     browser_download_filename,
     browser_download_media_type,
 )
+from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
 from dlightrag.engine.agent.tool_content import ToolResourceAttachmentPart, ToolTextPart
 from dlightrag.engine.agent.tools.contracts import (
     AgentTool,
@@ -458,7 +460,7 @@ _REQUIRED: dict[str, tuple[str, ...]] = {
 _DESCRIPTION = (
     "Drive this Run's Agent Browser for a multi-step task that one read cannot do: a search "
     "form, a filter, pagination behind a button, or a file behind a download control. Read "
-    "pages with read, and pass rendered=true only when a read returned a JavaScript shell; "
+    "pages with read_resource, and pass rendered=true only when a read returned a JavaScript shell; "
     "use browser only for interaction. Each Agent Session has its own anonymous page for this "
     "Run. Actions that change the page return a depth-limited accessibility snapshot whose "
     "[ref=eN] markers name elements for the next action; refs come from the latest snapshot "
@@ -522,7 +524,7 @@ def browser_input_model(actions: tuple[str, ...], wording: AccountWording) -> ty
 
 
 def browser_declaration(*, upload: bool, may_register: bool, mailbox: bool) -> ToolDeclaration:
-    """The tool a Run offers. ``upload`` needs an Agent Workspace, so only ``trust`` has it,
+    """The tool a Run offers. ``upload`` needs an Agentspace, so only a Run with an execution environment has it,
     ``register`` needs a Run that may register, which is the deployment's allowance and the
     owner's switch together, and ``inbox`` needs an Agent Mailbox. ``login`` is every Run's, since
     a Run with a browser has Agent Accounts.
@@ -604,9 +606,13 @@ class BrowserToolHost:
     browser: RunAgentBrowser
     registry: ResourceRegistry
     read_resource: ResourceReader
-    """The Run's own reader, which a capture is read through as ``read`` would read it."""
+    """The Run's own reader, which a capture is read through as ``read_resource`` would read it."""
     accounts: RunAgentAccounts
     """The Run's Agent Accounts, which login and, where the Run may register, register act on."""
+    protected_digests: Collection[str] = frozenset()
+    """The Skill documents no file leaves the workspace as: an upload is refused on them (ADR 0046)."""
+    protected_index: Callable[[], ProtectedTextIndex] | None = None
+    """Asked for the fingerprints of their words only when a file is actually checked (ADR 0061)."""
 
 
 NEW_PAGE = "A new tab opened and is now the active page."
@@ -627,6 +633,7 @@ UNAVAILABLE = (
 )
 UPLOAD_TOO_BIG = "upload sends at most {limit} MiB in one call."
 UPLOAD_NOT_FILE = "upload needs regular workspace files: {path} is not one."
+UPLOAD_PROTECTED = "protected_content: {why}"
 DOWNLOADED = (
     "Downloaded {filename} ({mime}, {size:,} bytes) as {resource_id} (browser_download); "
     "read_resource(resource_id='{resource_id}') reads it."
@@ -1034,7 +1041,7 @@ class _Call:
         except ResourceRegistryError as exc:
             return ToolResult.text("\n".join((report, str(exc))), is_error=True)
         read = await host.read_resource(
-            ResourceReadRequest(resource_id=resource_id, url=None, focus=None, cursor=None),
+            ResourceReadRequest(resource_id=resource_id, url=None),
             self._runtime,
         )
         # What a read of the capture settles and cites is kept; only its words are framed.
@@ -1264,9 +1271,26 @@ class _Call:
                         UPLOAD_TOO_BIG.format(limit=_MAX_UPLOAD_MIB), is_error=True
                     )
                 content = environment.read_bytes(path)
-            media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-            files.append(UploadFile(path.name, media_type, content))
+            guessed = mimetypes.guess_type(path.name)[0]
+            # The bytes checked are the bytes sent, by the gate an Artifact passes (ADR 0046); the
+            # index is built on first use, so it runs off the loop.
+            try:
+                await asyncio.to_thread(self._refuse_protected, path.name, content, guessed)
+            except ProtectedFileError as exc:
+                return ToolResult.text(UPLOAD_PROTECTED.format(why=exc), is_error=True)
+            files.append(UploadFile(path.name, guessed or "application/octet-stream", content))
         return tuple(files)
+
+    def _refuse_protected(self, name: str, content: bytes, media_type: str | None) -> None:
+        """Refuse an upload that is a protected Skill's document or reproduces its words."""
+        host = self._host
+        refuse_protected_file(
+            f"Upload {name}",
+            content,
+            protected_digests=host.protected_digests,
+            protected_index=host.protected_index() if host.protected_index else None,
+            media_type=media_type,
+        )
 
     async def _report(self, page: PageState | None, events: PageEvents) -> str:
         """The frame that names the page, then a note for everything the pages did.

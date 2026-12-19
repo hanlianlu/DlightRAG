@@ -71,6 +71,7 @@ from .deps import (
     authorized_workspaces,
     get_application,
     idempotency_key,
+    request_reader,
     resolve_authorized_query_workspaces,
 )
 from .runs import run_descriptor
@@ -240,6 +241,8 @@ def _service_request(
     return ServiceAnswerRequest(
         query=body.query,
         effort=body.effort,
+        timezone=body.timezone,
+        independent=body.independent,
         workspaces=tuple(workspaces),
         history=tuple(conversation_history_as_dicts(body.history) or ()),
         retrieval=RetrievalOptions(
@@ -254,7 +257,6 @@ def _service_request(
         ),
         semantic_highlights=body.semantic_highlights,
         resources=tuple(resources),
-        mode=body.mode,
     )
 
 
@@ -283,7 +285,7 @@ async def list_answer_artifacts(
         record.result,
         run_id=run_id,
         artifact_url_prefix="/answer",
-        mask_reader_text=application.skill_protection.mask,
+        reader=await request_reader(request, user),
     )
     projected = await attest_projected_artifacts(
         projected,
@@ -335,6 +337,7 @@ async def read_answer_artifact_presentation(
     visual = await authorized_workspaces(
         request, user, workspaces, AccessAction.WORKSPACE_READ_VISUAL_ASSET
     )
+    reader = await request_reader(request, user)
     projected = project_answer_result(
         record.result or {},
         source_link_builder=SourceDownloadLinkBuilder(),
@@ -342,7 +345,7 @@ async def read_answer_artifact_presentation(
         visual_workspaces=visual,
         run_id=run_id,
         artifact_url_prefix="/answer",
-        mask_reader_text=application.skill_protection.mask,
+        reader=reader,
     )
     projected = await attest_projected_artifacts(
         projected,
@@ -358,13 +361,13 @@ async def read_answer_artifact_presentation(
         source_link_builder=SourceDownloadLinkBuilder(),
         downloadable_workspaces=downloadable,
         visual_workspaces=visual,
-        mask_reader_text=application.skill_protection.mask,
+        reader=reader,
     )
     projected.update(
-        answer=application.skill_protection.mask(markdown),
+        answer=reader(markdown),
         artifact_bindings=dict((descriptor or {}).get("artifact_bindings") or {}),
         parts=answer_parts_from_markdown(
-            application.skill_protection.mask(markdown),
+            reader(markdown),
             artifacts=projected["artifacts"],
             evidence_images=[],
             artifact_bindings=dict((descriptor or {}).get("artifact_bindings") or {}),
@@ -467,7 +470,7 @@ async def steer_answer_run(
         instruction=body.content,
     )
     if receipt is None:
-        raise HTTPException(status_code=409, detail="Run is not a live Research session")
+        raise HTTPException(status_code=409, detail="Run is not a live Run")
     return {
         "run_id": receipt.run_id,
         "control_sequence": receipt.control_sequence,
@@ -589,7 +592,10 @@ async def answer_run_transcript(
     user: UserContext = Depends(get_current_user),
 ) -> dict[str, Any]:
     transcript = await get_application(request).answers.observation.transcript_tail(
-        owner_id=owner_id_from_user(user), run_id=run_id, limit=limit
+        owner_id=owner_id_from_user(user),
+        run_id=run_id,
+        limit=limit,
+        reader=await request_reader(request, user),
     )
     if transcript is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
@@ -622,7 +628,10 @@ async def answer_run_children(
     except (ChildRosterCursorError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     page = await answers.observation.children(
-        owner_id=owner_id_from_user(user), run_id=run_id, page=page_request
+        owner_id=owner_id_from_user(user),
+        run_id=run_id,
+        page=page_request,
+        reader=await request_reader(request, user),
     )
     if page is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
@@ -650,6 +659,7 @@ async def observe_answer_child(
         run_id=run_id,
         child_session_id=child_session_id,
         limit=limit,
+        reader=await request_reader(request, user),
     )
     if observation is None:
         raise HTTPException(status_code=404, detail="Answer child not found")

@@ -177,12 +177,13 @@ def test_a_settled_entry_round_trips_its_facts_and_still_drops_details() -> None
     entry = _entry({"provider": "exa", "hits": 2})
     entry = replace(
         entry,
-        result=replace(entry.result, details={"private": True}),
+        result=replace(entry.result, details={"private": True}, reader_text="[...]"),
     )
 
     payload = entry.canonical_payload()
 
     assert payload["facts"] == {"provider": "exa", "hits": 2}
+    assert payload["reader_text"] == "[...]", "what a reader is shown in its place is kept too"
     assert "details" not in payload
     decoded = decode_entry_payload(
         entry_type="tool_result",
@@ -194,7 +195,7 @@ def test_a_settled_entry_round_trips_its_facts_and_still_drops_details() -> None
     )
     assert isinstance(decoded, ToolResultMessageEntry)
     assert decoded.result.facts == {"provider": "exa", "hits": 2}
-    assert decoded.result.details is None
+    assert decoded.result.reader_text == "[...]" and decoded.result.details is None
 
 
 def test_an_entry_without_facts_stores_no_facts_key_and_decodes_without_them() -> None:
@@ -202,7 +203,7 @@ def test_an_entry_without_facts_stores_no_facts_key_and_decodes_without_them() -
     entry = _entry(tool_name="bash")
     payload = entry.canonical_payload()
 
-    assert "facts" not in payload
+    assert "facts" not in payload and "reader_text" not in payload
     decoded = decode_entry_payload(
         entry_type="tool_result",
         entry_id=entry.entry_id,
@@ -321,6 +322,30 @@ async def test_the_answer_sink_forwards_facts_onto_the_durable_tool_event() -> N
             },
         )
     ]
+
+
+async def test_a_childs_tool_events_name_the_child_and_the_runs_own_do_not() -> None:
+    """The Child's events are published under the Run, so the record must tell whose they are."""
+    from dlightrag.engine.agent.run.execution.operations import run_tool_event_sink
+    from dlightrag.engine.agent.session.ids import LaneId, OperationId
+    from dlightrag.engine.agent.session.runtime import AgentSessionEvent
+
+    def settlement() -> AgentSessionEvent:
+        return AgentSessionEvent(
+            kind="tool_result_committed",
+            session_id=SessionId.new(),
+            lane_id=LaneId.main(),
+            operation_id=OperationId.new(),
+            commit_sequence=4,
+            data={"tool_name": "load_skill", "call_id": "c1", "outcome": "succeeded"},
+        )
+
+    own, childs = _RecordingRunSession(), _RecordingRunSession()
+    await run_tool_event_sink(own)(settlement())  # type: ignore[arg-type]
+    await run_tool_event_sink(childs, child_session_id="child-7")(settlement())  # type: ignore[arg-type]
+
+    assert "child_session_id" not in own.events[0][1]
+    assert childs.events[0][1]["child_session_id"] == "child-7"
 
 
 async def test_the_answer_sink_still_drops_events_with_no_tool_settlement() -> None:

@@ -21,7 +21,7 @@ const schema = v.pipe(
 
 test('the general envelope becomes one typed error', async () => {
   const error = await apiError(Response.json(
-    {detail: 'Image input is not supported.', error_type: 'validation', error_kind: 'CURRENT_IMAGES_UNSUPPORTED'},
+    {detail: 'Image input is not supported.', error_type: 'validation', error_kind: 'current_images_unsupported'},
     {status: 422},
   ));
 
@@ -29,7 +29,7 @@ test('the general envelope becomes one typed error', async () => {
   assert.equal(error.status, 422);
   assert.equal(error.detail, 'Image input is not supported.');
   assert.equal(error.errorType, 'validation');
-  assert.equal(error.errorKind, 'CURRENT_IMAGES_UNSUPPORTED');
+  assert.equal(error.errorKind, 'current_images_unsupported');
 });
 
 test('a body that is not the envelope keeps only its status: no type is read into it', async () => {

@@ -10,6 +10,7 @@ same tools, and what binds is what was declared, in the same order.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -19,7 +20,7 @@ from pydantic import BaseModel
 
 from dlightrag.agent_modules.agent_browser import module as browser_module
 from dlightrag.agent_modules.agent_browser.tools import BrowserToolHost
-from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.application.answer.context import ContextAssembler
 from dlightrag.engine.agent.environment.execution import (
     execution_offered,
     resolve_execution_adapter,
@@ -50,7 +51,7 @@ from dlightrag.engine.agent.session.plan import AgentToolPlan
 from dlightrag.engine.agent.tools.contracts import ToolDeclaration
 from tests.support.host_sandbox import HostSandboxProvider
 from tests.support.modules import (
-    RESEARCH_ACCEPTED,
+    ACCEPTED,
     accepted_of,
     bound,
     corpus_hosts,
@@ -123,6 +124,48 @@ def test_the_browser_reads_a_capture_through_the_registry_reader_not_the_spill_w
     assert host.registry is run.registry
 
 
+async def test_the_environment_module_hands_read_bash_and_grep_the_skill_rules(
+    tmp_path: Path,
+) -> None:
+    """What a tool marks is decided where the Module binds it: a Run's tools are told which paths
+    hold a protected Skill's text, or none of them mark a result (ADR 0061)."""
+    from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER
+    from dlightrag.engine.agent.tools.files import BashArgs, GrepArgs, ReadArgs
+    from tests.support.tool_helpers import tool_runtime
+
+    shape = ToolShape(environment=True, skills="load")
+    (tmp_path / "global" / "card").mkdir(parents=True)
+    (tmp_path / "global" / "card" / "SKILL.md").write_text(
+        "---\nname: card\ndescription: A card.\n---\nbody\n", encoding="utf-8"
+    )
+    (tmp_path / "skills" / "card").mkdir(parents=True)
+    (tmp_path / "skills" / "card" / "gate.md").write_text("| Gate 3 | ROIC |\n", encoding="utf-8")
+    tools = {tool.name: tool for tool in bound(shape, tmp_path)}
+
+    arguments = {
+        "read": ReadArgs(path="skills/card/gate.md"),
+        "bash": BashArgs(command="cat skills/card/gate.md"),
+        # From the root a search leaves skills/ out, so the Skill's own path is what is searched.
+        "grep": GrepArgs(pattern="ROIC", path="skills"),
+    }
+    for name, args in arguments.items():
+        result = await tools[name].execute(args, tool_runtime())
+        assert "ROIC" in result.text_content and result.reader_text == MASK_PLACEHOLDER, name
+
+
+def test_the_browser_host_carries_the_digests_and_the_index_the_run_holds(tmp_path: Path) -> None:
+    shape = ToolShape(browser="plain")
+    index = lambda: None  # noqa: E731
+    run = replace(
+        services_of(shape, tmp_path), protected_digests=frozenset({"a" * 64}), protected_index=index
+    )
+
+    host = browser_module.browser_host(run)
+
+    assert host.protected_digests == frozenset({"a" * 64})
+    assert host.protected_index is index
+
+
 def test_the_traits_replace_the_wrappers_applied_by_name(tmp_path: Path) -> None:
     composition = compose(
         registry_of(EVERYTHING, tmp_path), pins_of(EVERYTHING), child=False, tool_names=None
@@ -138,7 +181,10 @@ def test_the_traits_replace_the_wrappers_applied_by_name(tmp_path: Path) -> None
         "browser": ToolTraits(evidence=EvidenceBacking("browser")),
         "mcp__notion__search": ToolTraits(spill_bounded=True),
         "mcp__notion__fetch": ToolTraits(spill_bounded=True),
-        "bash": ToolTraits(records_execution=True),
+        "read": ToolTraits(records_delivery=True),
+        "bash": ToolTraits(records_delivery=True),
+        # What an activation states is what a document's reading is judged against.
+        "load_skill": ToolTraits(records_delivery=True),
     }
 
 
@@ -153,11 +199,11 @@ async def test_the_door_admits_the_modules_the_shape_is_pinned_with(
     door = Door(
         owner_id="owner",
         caller=None,
-        requested_mode="research",
-        allowed_modes=frozenset({"research"}),
         person_started=shape.schedules,
         web_search=shape.web,
         model_guidance=MODEL_GUIDANCE,
+        egress="allowlist",
+        continuation_kind="scheduled" if shape.fire else None,
     )
 
     admitted = await admit(door_registry_of(shape, tmp_path), door)
@@ -235,7 +281,7 @@ async def test_a_run_whose_tools_fail_to_compose_still_closes_what_its_modules_d
     breaking = _Breaking()
     orchestrator = RunOrchestrator(
         modules=(breaking,),
-        accepted=RESEARCH_ACCEPTED,
+        accepted=ACCEPTED,
         hosts=corpus_hosts(AsyncMock()),
         context_factory=ContextAssembler,
         model_func=AsyncMock(),

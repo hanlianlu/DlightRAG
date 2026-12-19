@@ -27,13 +27,13 @@ test('API refusals show the server reason, and the caller localizes everything e
 
 test('a refusal naming a known error kind gets that kind\'s copy, id and all', () => {
   const refused = new ApiError(422, {
-    detail: 'Current model does not support image input. [CURRENT_IMAGES_UNSUPPORTED]',
+    detail: 'Current model does not support image input. [current_images_unsupported]',
     errorType: 'validation',
-    errorKind: 'CURRENT_IMAGES_UNSUPPORTED',
+    errorKind: 'current_images_unsupported',
   });
   assert.deepEqual(refusalText(refused, {source: 'Upload failed.', id: null}), {
     source: 'Current model does not support image input. Use a vision-capable model or remove images.',
-    id: 'errors.kind.CURRENT_IMAGES_UNSUPPORTED',
+    id: 'errors.kind.current_images_unsupported',
   });
   const unmapped = new ApiError(422, {detail: 'Server said why.', errorKind: 'not_a_known_kind'});
   assert.equal(words(unmapped, 'Upload failed.'), 'Server said why.');

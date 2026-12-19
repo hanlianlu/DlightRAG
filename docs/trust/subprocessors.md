@@ -23,7 +23,8 @@ has a value.
 | Tavily | Web search | The search query | US | Only when an administrator binds a Connection to it | a `tavily` position in a Web chain |
 | MinerU | Document parsing | Uploaded documents | Self-hosted sidecar by default; the vendor's cloud only if configured | Self-hosted | `corpus.sidecars.mineru` |
 | Docling | Document parsing (alternative) | Uploaded documents | Self-hosted container | Off | `corpus.sidecars.docling` |
-| Object storage (S3-compatible) | Agent Mailbox objects | Mail bodies the Agent sends and receives | Deployment's bucket region | Off unless a bucket is named | `answer.agent.mailbox.bucket` |
+| Browser push services (`fcm.googleapis.com`, Google; `updates.push.services.mozilla.com`, Mozilla; `web.push.apple.com`, Apple; `notify.windows.com`, Microsoft) | Web Push of a Notice to the device where an owner subscribed | One request per message to the endpoint the owner's browser registered. The body is encrypted end to end to the browser (RFC 8291) and is at most 2 KiB: the Notice's id, a localized title and body, its severity, a link inside the application and a tag. The push service relays it and cannot read it; it sees the endpoint, the body's size, the time, a `TTL`, an `Urgency`, a `Topic` that is a hash of the Notice's key, and the deployment's VAPID identity (the origin the subscription was registered from and the push service's own). The title and body can name a Schedule and, for the three types that carry text, a Run's one line, an operator's note or a Schedule's check command; only the owner's browser can read them | The browser vendor's, chosen by the owner's browser | Off until an owner subscribes a device in their browser; nothing is sent while the Runtime Policy `notices` has `push` off or the deployment has no credential key ring | `notices.push.endpoint_hosts`; the Runtime Policy `notices` |
+| Object storage (S3-compatible) | Agent Mailbox objects | Mail sent to the Agent's alias addresses, which the deployment's mail routing writes into the bucket; DlightRAG only reads them and never writes or deletes one | Deployment's bucket region | Off unless a bucket is named | `answer.agent.mailbox.bucket` |
 | Cloud hosting and managed PostgreSQL | Compute, storage, backups | Everything above, at rest | Deployment region | **confirm** | deployment |
 | Billing | Subscription and invoices | Name, contact, payment method — not product content | **confirm** | **confirm** | — |
 | Support desk and email delivery | Support tickets, transactional mail | Whatever the customer writes to support | **confirm** | **confirm** | — |
@@ -32,8 +33,11 @@ has a value.
 ## Ours, not a subprocessor
 
 - **ClickStack (ClickHouse, HyperDX, collector)** — the deployment's own
-  telemetry store, operated by the same deployment. It receives no data from
-  outside the deployment's own processes.
+  telemetry store, operated by the same deployment. It receives data only from
+  the deployment's own processes and, where the browser channel is configured,
+  from the pages they serve, which report errors and interactions and record a
+  session replay with all text and inputs masked
+  (`observability.browser_replay_sample_rate`, default 1).
 - **The Agent Browser pool and its egress proxy** — our containers, on internal
   networks, with the proxy as the only way out.
 - **Pre-baked artefacts**: the tiktoken encoding, the Public Suffix List snapshot
@@ -42,14 +46,32 @@ has a value.
 
 ## Egress the owner or customer directs
 
-Two paths carry data to third parties **we** do not choose, and the policy must
+These paths carry data to third parties **we** do not choose, and the policy must
 say so rather than list them as subprocessors:
 
 - **Personal Connections** (`personal-mcp-connections.md`): the owner's own
   MCP/OAuth servers. Their operator is the owner's or customer's counterparty.
 - **Agent Browser navigation and Agent Accounts** (ADR 0032, 0034): the sites an
-  Agent visits or registers on, including mail the Agent sends through the
-  configured mailbox.
+  Agent visits or registers on, where it signs up under an alias address on the
+  deployment's `answer.agent.mailbox.alias_domain` and the site's verification
+  mail comes back through the mailbox above.
+- **Public pages an Agent or a caller names**: `read_resource`, `view` and
+  `materialize` fetch the address from the application itself, and so does a
+  link a caller attaches to an Answer. The request is anonymous HTTP(S) under the
+  egress boundary, with no cookies and none of the owner's credentials, and it
+  names the product and its version as its User-Agent. The site learns the
+  address asked for and the deployment's egress address.
+- **The Agent's sandbox**: a command an Agent runs reaches public hosts under
+  the egress profile the Runtime Policy `sandbox_egress` pins into each Run:
+  `open`, every public address (the default until the policy is written), or
+  `allowlist`, only the domains of `answer.agent.sandbox.egress_allow`. Both deny
+  every non-public range.
+- **A reader's Play on a recognized video link**: the application asks the
+  publisher's own oEmbed endpoint, anonymously, for the player of that link (a
+  bundled registry of publishers, with YouTube, Vimeo and Bilibili mapped
+  explicitly), and the reader's browser then loads the player from the publisher,
+  which sees the reader's address and browser. A cover image also contacts its own
+  host before Play.
 
 A customer on the B2B line can also point the model, search and parser settings
 at providers of its own; those become the customer's subprocessors, and the DPA
@@ -80,6 +102,6 @@ them.
 
 A new provider becomes a DPA annex change: the B2B line owes customers notice
 before it starts processing (30 days is the common commitment), and the B2C line
-owes a policy update. The list is generated from the same configuration the
-deployment runs, so the audit is: read this file, read the deployment's
-configuration, and compare the two.
+owes a policy update. The list is written from the configuration the deployment
+runs, so the audit is: read this file, read the deployment's configuration, and
+compare the two.

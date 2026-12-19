@@ -22,7 +22,7 @@ fi
 resvg_version="$(sed -n 's/^ARG RESVG_VERSION=//p' "${dockerfile}")"
 # The checksum of the upstream linux-x86_64 archive of each resvg release the Dockerfile has pinned.
 case "${resvg_version}" in
-0.50.0) resvg_sha256="5d1c9ffd43c82fb802d92cef8100055c612cd3e248d5a787c20079293a456e21" ;;
+0.51.0) resvg_sha256="e2a3e1fd663fe4d1bb9569b8080dd86115194a47cdf3462c98bdcb2f1c453bb8" ;;
 *)
     echo "install-chart-tools: add the linux-x86_64 archive checksum of resvg ${resvg_version}" >&2
     exit 1

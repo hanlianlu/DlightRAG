@@ -9,19 +9,18 @@ simply absent from the next.
 
 ## Status
 
-Accepted and implemented. There is no migration and no new table. It completes what ADR 0041
-listed as still to do, the de-identification of what is exported and its packaging into a dataset;
-the archive that would keep a conversation after its owner deletes it is still not built. The
-operator's raw export, one record per Run on stdout, remains the tool for inspecting the database
-and now writes the same record. It follows the accepted
+Accepted and implemented. It adds no table and gives the server no surface. The operator's raw
+export, one record per Run on stdout, remains the tool for inspecting the database and writes the
+same record. It follows
 [ADR 0042](0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md) and
 [ADR 0043](0043-a-step-records-the-model-parameters-and-prompt-digests-it-ran-on.md), whose `call`
-record a step passes through unchanged.
+record a step passes through unchanged. An archive that would keep a conversation after its owner
+deletes it is not built.
 
 ## Context
 
-ADR 0041 decided who may be exported and left the export as a host tool that writes one record per
-Run. That is not yet something a model can be trained on or evaluated against:
+ADR 0041 decides who may be exported. The raw record, one per Run, is not yet something a model can
+be trained on or evaluated against:
 
 - Every id in it is the database's own. An owner id is an unsalted SHA-256 of the issuer and the user
   id, which anyone who knows the issuer and an email can confirm, or, in `none` and `simple`
@@ -36,8 +35,8 @@ Run. That is not yet something a model can be trained on or evaluated against:
 - It holds what no consumer can use or should have: the provider's opaque replay state, the Run's
   error message, its whole stored result, and, for a Run still going, the prepared input, which
   carries the salt of its resource handles and its connection bindings.
-- It says nothing of how long anything took, and nothing of what the owner thought of an answer,
-  both of which are in the database.
+- Without timing and the owner's judgements, which are both in the database, it says nothing of how
+  long anything took or what the owner thought of an answer.
 
 ## Decision
 
@@ -49,8 +48,8 @@ by `parent_call_id`. The reward is the owner's judgement of an answer, kept as t
 `labels`, `{agent, sequence, value, reasons, note, given_at}` from `dlightrag_answer_feedback`,
 with a Child's judgement named by the Child and the sequence of the Child's own step. There is one
 reward convention: the raw labels, and never a number computed from them. `given_at` is when the
-owner first judged the message, the column the table keeps for the training record; a changed mind
-replaces the vote, reasons and note and keeps that time.
+owner first judged the message, the column the table keeps for the training record
+(`created_at`); a changed mind replaces the vote, reasons and note and keeps that time.
 
 **The unit is the Session, and each dataset is a full re-export.** A dataset takes every finished
 Run (succeeded, failed or cancelled) of every Session ADR 0041's rule admits, so a Session is in or
@@ -58,30 +57,30 @@ out as a whole. `--owner`, `--since` and `--until` apply to a Session as a unit,
 with the same `LEAST` of its row's creation and its first remaining Run's acceptance that the
 consent rule uses: a Session that began before `--since` is out although a Run of it came later,
 and one that began before `--until` is in with all its Runs. `--limit`, `--run-id`, `--dedupe` and
-`--out` are refused with `--dataset`, because each would cut a Session or leave the directory. A
-Run still queued or running is not read: it has no end to learn from, and its prepared input is
-execution state with secrets in it. Every consent condition is the query's, so no option widens it.
-Re-reading everything, rather than adding to an older dataset, is what makes the switch work: an
-owner who turns it off is absent from the next dataset, and no dataset has to be edited to forget
-them. A copy already written is not recalled, as ADR 0041 says.
+`--out` are refused with `--dataset` (`_DATASET_REFUSES`), because each would cut a Session or
+leave the directory. A Run still queued or running is not read: it has no end to learn from, and
+its prepared input is execution state with secrets in it. Every consent condition is the query's
+(`_RUNS_SQL`), so no option widens it. Re-reading everything, rather than adding to an older
+dataset, is what makes the switch work: an owner who turns it off is absent from the next dataset,
+and no dataset has to be edited to forget them. A copy already written is not recalled, as ADR 0041
+says.
 
-**The record is the existing one, with these changes.** It is schema version 5.
+**The record has schema version 6** (`SCHEMA_VERSION`). It leaves out `provider_state` from every
+step, because only the provider that wrote it can read it; the Run's events but for the start and
+end of each tool call, which are read only to time it; `error_message`, with `error_kind` kept; the
+stored `result`, but for `result.sources`; and the passage text of the evidence snapshots.
 
-- Dropped: `provider_state` from every step, because only the provider that wrote it can read it;
-  the `tool_events` list, whose timing moves into the steps and whose rest is the streamed text the
-  entries already hold; `error_message`, with `error_kind` kept; the stored `result`, but for
-  `result.sources`; and the passage text of the evidence snapshots.
 - What the answer cites is `result.sources`. The citation processor builds it from the answer's own
   markers: each source names its `cited_chunk_ids` and holds only the cited chunks, passage text
-  included (`citations/source_builder.py`), and the product's own compaction keeps the text of a
-  chunk in an evidence snapshot only when its source is among them (`run_store.py`,
-  `_COMPACT_RUN_EVIDENCE`). So "cited" is known reliably, and the cited passages are held once, in
-  the sources, instead of in every snapshot. `evidence` keeps each snapshot's digest and locator,
-  which tell which ledger state a tool call left (a Research tool settlement writes one, with an
-  empty locator). What the agent saw, cited or not, is in its tool results.
-- `steps[].schema_version` was always null, because the entries query never selected it. It is
-  selected now: it is the version of the payload format, the one fact a reader needs to parse a
-  payload safely across product versions.
+  included (`engine/evidence/citations/source_builder.py`), and the product's own compaction keeps
+  the text of a chunk in an evidence snapshot only when its source is among them
+  (`_COMPACT_RUN_EVIDENCE` in `adapters/postgres/runtime/run_store.py`). So "cited" is known
+  reliably, and the cited passages are held once, in the sources, instead of in every snapshot.
+  `evidence` keeps each snapshot's digest and locator, which tell which ledger state a tool call
+  left (a tool settlement writes one, with an empty locator). What the agent saw, cited or
+  not, is in its tool results.
+- Each step carries its entry's `schema_version`, the version of the payload format: the one fact a
+  reader needs to parse a payload safely across product versions.
 - `session` is `{id, head_entry_id, carried}`. `head_entry_id` is the Run's last entry. `carried`
   holds, whole and root first, the entries of the chain above the Run's first step that no exported
   Run wrote, because retention pruned their Run, its owner deleted it, or an option left it out. A
@@ -92,6 +91,7 @@ them. A copy already written is not recalled, as ADR 0041 says.
   not write it: a list of every entry above a Run, in every Run, grows with the square of a
   conversation.
 - `call` is passed through untouched.
+- The Session Notes a Run wrote are in its record (`session_notes`).
 
 **Words of a deleted conversation have one way in.** A Run's own steps are the entries that state
 it as their writer, so the words of a fork its owner deleted are in no record: they are not on the
@@ -113,7 +113,7 @@ call and the whole milliseconds between them (half a millisecond rounds up). A C
 `started_at` (its row's making), `finished_at` (its last entry's timestamp, or its row's last
 change if it wrote none) and `duration_seconds`, and has none while it has not reached
 `succeeded`, `failed` or `cancelled`. The Run keeps `created_at`, `started_at`, `finished_at` and
-`duration_seconds`. Three facts shape this and are stated in the datasheet:
+`duration_seconds`. Three facts shape this and are stated in the datasheet (`timing`):
 
 - Entry timestamps are `datetime.now(UTC)` of the worker when it built the entry, just before the
   commit, and the other times are the database's `NOW()`, the start of the writing transaction.
@@ -125,28 +125,27 @@ change if it wrote none) and `duration_seconds`, and has none while it has not r
   duration, and anything ambiguous gives none. A tool run again after a crash starts twice. A Run
   whose events retention trimmed has no tool times. None is guessed.
 - The interval includes the commit of each event, so it is longer than the tool's own run, which
-  the `tool_end` payload also states (`duration_ms`, monotonic). On twelve calls of the development
-  database it was between 2 and 164 ms longer. The interval is what the dataset records, because it
-  is exact from the two events and the same for every tool, and the payload's figure is not used.
+  the `tool_end` payload also states (`duration_ms`, monotonic). The interval is what the dataset
+  records, because it is exact from the two events and the same for every tool, and the payload's
+  figure is not used.
 
 **Every id becomes an HMAC-SHA256, and the text is not scrubbed.** Owner, `submitted_by`, Session,
 Run, Entry and Child Session ids, and the ids the Runtime mints for a tool call's intent and
 attempt, a compaction's projection, a steer and a fork's lane, become the hex HMAC-SHA256 of the
 stored id under an operator key, `DLIGHTRAG_EXPORT_KEY`, at least 32 characters, read from the
-repository `.env` (or the environment) by the tool's existing `read_env`. Dataset mode refuses to
-run without it, and raw mode does not need it. The same key gives the same pseudonyms, so
-successive datasets link up and parent links still resolve inside the files. An id is
-replaced wherever it stands: in a field, as a key, in a tool call's arguments, and inside the
-words of a result. A UUID the export did not meet, such as the id of a page the agent was handed,
-is left as written, because it is not the product's. An owner id is a SHA-256 digest, which like a
-UUID cannot be a word, so it is found inside text too: the path of an owner's skill directory
-names it, and a tool that fails writes the path into its result. An id of some other shape, such
-as an owner in a test fixture, could be a word inside a sentence and is replaced only where a
-value is exactly it. Ids are learnt from the places the export itself writes them, including an
-input (a parent Run that retention pruned) and a payload, and then replaced wherever they stand,
-which catches ids no field list would: the Fast path writes the Run's own id as the
-`acceptance_id` of its entries. Ids that are not replaced are named in the datasheet: tool call ids
-the provider issued, resource handles, corpus document, chunk and source ids, and digests.
+repository `.env` (or the environment) by the tool's `read_env`. Dataset mode refuses to run
+without it, and raw mode does not need it. The same key gives the same pseudonyms, so successive
+datasets link up and parent links still resolve inside the files. An id is replaced wherever it
+stands: in a field, as a key, in a tool call's arguments, and inside the words of a result. A UUID
+the export did not meet, such as the id of a page the agent was handed, is left as written, because
+it is not the product's. An owner id is a SHA-256 digest, which like a UUID cannot be a word, so it
+is found inside text too: the path of an owner's skill directory names it, and a tool that fails
+writes the path into its result. An id of some other shape, such as an owner in a test fixture,
+could be a word inside a sentence and is replaced only where a value is exactly it. Ids are learnt
+from the places the export itself writes them, including an input (a parent Run that retention
+pruned) and a payload (`Identities.learn`), and then replaced wherever they stand, which catches ids
+no field list would. Ids that are not replaced are named in the datasheet: tool call ids the
+provider issued, resource handles, corpus document, chunk and source ids, and digests.
 
 Text is not scrubbed. A pattern finds an email and misses a name, a Chinese one above all, and it
 corrupts tool arguments and URLs, which a model must be able to learn to write. The datasheet says
@@ -167,14 +166,14 @@ change with the key and can be recomputed by anyone who knows the id.
 
 **The output is `train.jsonl`, `eval.jsonl` and `datasheet.json`, and it is reproducible.** The
 directory must not exist or must be empty. Records are sorted by (Session pseudonym, Run creation
-time, Run pseudonym) with keys sorted, so the same database, key and options write byte-identical
-`train.jsonl` and `eval.jsonl`, and the datasheet differs only in `generated_at`. This needed one
-fix: evidence rows were ordered by `(run_id, result_ordinal)`, and every snapshot has ordinal 0,
-so their order was the heap's; they are ordered to the end of the primary key. The datasheet is
-written last, so a directory without one holds a dataset that did not finish. It states the
-exporter's commit, the schema version, when it was made, the selection rule and consent basis
-(the owners who contribute and the earliest moment a permission began), counts of owners,
-Sessions, Runs, Children and steps by mode, status and split, the time window, the label
+time, Run pseudonym) with keys sorted, so the same database, key, options and code write
+byte-identical `train.jsonl` and `eval.jsonl`, and the datasheet differs only in `generated_at`.
+That needs the evidence rows read in an order that ends in the primary key: every snapshot of one
+settlement shares a time and an ordinal, so without it their order would be the heap's. The
+datasheet is written last, so a directory without one holds a dataset that did not finish. It
+states the exporter's commit, the schema version, when it was made, the selection rule and consent
+basis (the owners who contribute and the earliest moment a permission began), counts of owners,
+Sessions, Runs, Children and steps by status and split, the time window, the label
 distribution (votes, reasons, notes, the unlabelled share, main against Child), what is left out
 and why, the split version and f, the key's fingerprint, the SHA-256 and size of each file, how
 each time is measured, and the honest limits. Its counts are computed from the records written,
@@ -183,18 +182,18 @@ not beside them.
 **The key lives in `.env`, so the application must accept the name.** The application refuses to
 start when its environment or `.env` holds a `DLIGHTRAG_*` name that is not a setting, and
 `docker-compose.yml` hands `.env` to its services. `DLIGHTRAG_EXPORT_KEY` joins the names that
-share the namespace without being settings (`_AUXILIARY_ENV_NAMES`, with the HTTP client's), and
-configuration.md says so. An image that predates this still refuses a `.env` that holds the key,
-so deploy first and add the key after. The key is a secret like the others in `.env`, and it is not
-passed to the agent's own subprocesses, which strip `DLIGHTRAG_*`.
+share the namespace without being settings (`_AUXILIARY_ENV_NAMES` in
+`application/config/sections.py`, with the HTTP client's), and `docs/configuration.md` says so. The
+key is a secret like the others in `.env`, and the Agent's processes cannot see it: a sandbox
+starts from its image's own variables, so nothing of the application's environment reaches it
+(`process_environment` in `engine/agent/environment/sandbox.py`, [ADR 0122](0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)).
 
 ## Not building
 
-- **Preference pairs, or pair synthesis.** The product does not regenerate an answer, so the honest
-  sources of a pair were looked for in the development database and found at none: a fork asks a new
-  question, a thumb down followed by a thumb up is a different state, a cancel and a resubmit is no
-  judgement, and Children have different objectives. A dataset with pairs would be built from
-  nothing the owner said.
+- **Preference pairs, or pair synthesis.** The product does not regenerate an answer, so there is
+  no honest source of a pair: a fork asks a new question, a thumb down followed by a thumb up is a
+  different state, a cancel and a resubmit is no judgement, and Children have different
+  objectives. A dataset with pairs would be built from nothing the owner said.
 - **Labels inferred from a cancellation, a re-ask or a fork.** The owner's thumb is a judgement.
   Those are behaviours, and reading them as one puts words in the owner's mouth.
 - **A text scrubber,** for the reasons above.
@@ -220,8 +219,8 @@ passed to the agent's own subprocesses, which strip `DLIGHTRAG_*`.
   and protected as the key is, and a key makes the same pseudonyms again with nothing to keep.
 - **A list of the chain above each Run, `ancestor_entry_ids`.** Rejected. Every step names its
   parent, so the chain is rebuilt from the Session's steps and the Run's carried entries, and the
-  list adds nothing while it grows with the square of a conversation: on a synthetic conversation
-  of 120 turns and 1,080 entries it was 76% of a 5.8 MB `train.jsonl`, against 1.4 MB without it.
+  list adds nothing while it grows with the square of a conversation: on a long conversation it
+  would be most of the file.
 - **A split by hash of the Run.** Rejected: a Run carries its Session's earlier text, so a Run on
   one side and its follow-up on the other would put the question in training and the answer in
   evaluation.
@@ -229,17 +228,17 @@ passed to the agent's own subprocesses, which strip `DLIGHTRAG_*`.
 
 ## Consequences
 
-- A dataset is as large as the conversations it holds; a synthetic conversation of 120 turns and
-  1,080 entries is 1.4 MB, and the export of it takes under a second. `carried` can repeat, in
-  every record whose chain passes through the same pruned entries.
+- A dataset is as large as the conversations it holds. `carried` can repeat, in every record whose
+  chain passes through the same pruned entries.
 - The datasheet's counts and file hashes are of what is written, so a dataset can be checked
   against its datasheet, and two datasets can be told apart by the hash.
-- Tests hold the rules on a scratch database through the command: the words of a deleted fork in
-  no file; labels only for exported Runs, a Child's on its step and a changed mind replacing the
-  first; no stored id in any file, with every Run's chain rebuilding to the root from the steps and
-  the carried entries alone and a pruned parent's entries carried; the sides of Sessions, their
-  stability under more data and under a larger share; whole-Session selection by the Session's
-  start, the switch off, a Session begun before the grant and a Run still going; reproducibility,
-  the datasheet's counts and hashes, and the modes and contents of the files, a raw `--out` file
-  included; the refusals; tool and Child timing with every unmatched, ambiguous or trimmed case;
-  and the application's acceptance of the key's name in `.env`.
+- Tests hold the rules on a scratch database through the command
+  (`tests/unit/test_export_traces.py`, `tests/integration/test_export_traces_pg.py`, and
+  `tests/unit/test_config.py` for the key's name): the words of a deleted fork in no file; labels only for exported Runs, a Child's on its step and a changed mind
+  replacing the first; no stored id in any file, with every Run's chain rebuilding to the root from
+  the steps and the carried entries alone and a pruned parent's entries carried; the sides of
+  Sessions, their stability under more data and under a larger share; whole-Session selection by the
+  Session's start, the switch off, a Session begun before the grant and a Run still going;
+  reproducibility, the datasheet's counts and hashes, and the modes and contents of the files, a raw
+  `--out` file included; the refusals; tool and Child timing with every unmatched, ambiguous or
+  trimmed case; and the application's acceptance of the key's name in `.env`.

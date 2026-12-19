@@ -15,7 +15,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from dlightrag.application.answer.client_contracts import AnswerEffort, normalize_answer_effort
-from dlightrag.application.answer.mode import canonical_answer_mode
 from dlightrag.engine.agent.run.bindings import (
     ConnectionSurface,
     RunConnectionBinding,
@@ -23,7 +22,7 @@ from dlightrag.engine.agent.run.bindings import (
     decode_connection_surface,
 )
 from dlightrag.engine.agent.run.resources.models import ResourceInput
-from dlightrag.engine.agent.session.plan import AgentRunPlan, RunShape
+from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
 from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
 from dlightrag.engine.ai.reasoning import (
@@ -231,7 +230,6 @@ class AnswerRunRequest:
     links: tuple[LinkReference, ...] = ()
     attachments: tuple[AttachmentReference, ...] = ()
     history_attachments: tuple[AttachmentReference, ...] = ()
-    mode: str = "auto"
     parent_run_id: str | None = None
     continuation_kind: str | None = None
     #: The goal identity of a goal round, so its settlement can tell which goal it served.
@@ -244,6 +242,11 @@ class AnswerRunRequest:
     requested_skill: str | None = None
     #: The caller's own agent effort for this run, when one was chosen.
     effort: AnswerEffort | None = None
+    #: The IANA time zone of whoever the run is for, when known: where its clock line states its start.
+    timezone: str | None = None
+    #: A run asked to read nothing of the owner's other conversations: it is given no tool that
+    #: reaches them and no message sent to its own, so it does not depend on what came before.
+    independent: bool = False
 
     def as_request(self) -> dict[str, Any]:
         return {
@@ -259,7 +262,6 @@ class AnswerRunRequest:
             "links": [item.as_json() for item in self.links],
             "attachments": [item.as_json() for item in self.attachments],
             "history_attachments": [item.as_json() for item in self.history_attachments],
-            "mode": canonical_answer_mode(self.mode),
             "parent_run_id": self.parent_run_id,
             "continuation_kind": self.continuation_kind,
             "goal_id": self.goal_id,
@@ -270,6 +272,8 @@ class AnswerRunRequest:
             "source_lane_id": self.source_lane_id,
             "requested_skill": self.requested_skill,
             "effort": self.effort,
+            "timezone": self.timezone,
+            "independent": self.independent,
         }
 
     @classmethod
@@ -291,7 +295,6 @@ class AnswerRunRequest:
             links=_link_references(request.get("links")),
             attachments=_attachment_references(request.get("attachments")),
             history_attachments=_attachment_references(request.get("history_attachments")),
-            mode=str(request.get("mode") or "auto"),
             parent_run_id=(str(request["parent_run_id"]) if request.get("parent_run_id") else None),
             continuation_kind=(
                 str(request["continuation_kind"]) if request.get("continuation_kind") else None
@@ -308,6 +311,8 @@ class AnswerRunRequest:
                 str(request["requested_skill"]).strip() if request.get("requested_skill") else None
             ),
             effort=normalize_answer_effort(request.get("effort")),
+            timezone=_optional_text(request.get("timezone")),
+            independent=bool(request.get("independent")),
         )
 
 
@@ -323,6 +328,9 @@ class AnswerRunInput:
     query: str
     pinned_models: tuple[PinnedModelProfile, ...]
     context_policy_revision: str
+    #: The Model Bindings revision this Run was accepted with (ADR 0127), a name and never a key.
+    #: Every Run carries one: acceptance is refused where the deployment has none to pin.
+    model_bindings_revision: str
     #: The shape this Run's Evidence is stored in. A Run holds Evidence it wrote under one
     #: revision and reads it back under the same, so the door refuses a Run of another.
     evidence_schema_revision: str
@@ -330,15 +338,8 @@ class AnswerRunInput:
     #: The Run's own salt for every Resource handle and cursor it mints; a secret, so
     #: it never appears in a repr or a log line that prints one.
     resource_identity: str = field(repr=False)
-    #: The Plan of the Run's Research Answer, pinned when Research is among the modes it may
-    #: resolve to, and the Plan of its Fast Answer when Fast is: ``auto`` routes between pinned
-    #: plans and nothing is decided after the door.
-    agent_run_plan: AgentRunPlan | None = None
-    fast_run_plan: AgentRunPlan | None = None
-    #: The Model Bindings revision this Run was accepted with (ADR 0127), a name and never a key;
-    #: ``None`` where the deployment had published none, and in a Run accepted before the pin
-    #: existed.
-    model_bindings_revision: str | None = None
+    #: The Plan the Run was accepted with, pinned at the door: nothing about it is decided after.
+    agent_run_plan: AgentRunPlan
     run_connection_bindings: tuple[RunConnectionBinding, ...] = ()
     #: The enabled Connections this Run pins for on-demand resources and attributed
     #: server guidance; secret-free, and empty when nothing is enabled.
@@ -355,11 +356,11 @@ class AnswerRunInput:
     #: current-turn image; they point at artifacts an earlier run already stored.
     history_attachments: tuple[AttachmentReference, ...] = ()
     image_descriptions: tuple[str, ...] = ()
-    #: Canonical Agent Session and selected Lane pinned at acceptance for every mode.
+    #: Canonical Agent Session and selected Lane pinned at acceptance.
     agent_session_id: str = ""
     agent_lane_id: str = "main"
     source_lane_id: str | None = None
-    #: The accepted resource manifest, present for research runs.
+    #: The accepted resource manifest.
     resource_manifest: tuple[Mapping[str, Any], ...] = ()
     parent_run_id: str | None = None
     continuation_kind: str | None = None
@@ -370,14 +371,15 @@ class AnswerRunInput:
     requested_skill: str | None = None
     #: The caller's own agent effort for this run, when one was chosen.
     effort: AnswerEffort | None = None
+    #: The IANA time zone of whoever the run is for, when known: where its clock line states its start.
+    timezone: str | None = None
+    #: A run asked to read nothing of the owner's other conversations: it is given no tool that
+    #: reaches them and no message sent to its own, so it does not depend on what came before.
+    independent: bool = False
     #: The highest agent effort this run may run at, as the Runtime Policy stood for its
     #: caller when it was accepted. It is pinned with the run and is no part of what the caller
     #: asked for: the idempotency fingerprint is taken from the request, which never holds it.
     effort_ceiling: AnswerEffort = "max"
-
-    def plan_for(self, mode: RunShape) -> AgentRunPlan | None:
-        """The Plan accepted for one mode, or ``None`` where the Run was not accepted for it."""
-        return self.agent_run_plan if mode == "research" else self.fast_run_plan
 
     def as_request(self) -> dict[str, Any]:
         return {
@@ -403,12 +405,7 @@ class AnswerRunInput:
                 binding.as_json() for binding in self.run_connection_bindings
             ],
             "connection_surface": [surface.as_json() for surface in self.connection_surface],
-            "agent_run_plan": (
-                self.agent_run_plan.canonical_payload() if self.agent_run_plan is not None else None
-            ),
-            "fast_run_plan": (
-                self.fast_run_plan.canonical_payload() if self.fast_run_plan is not None else None
-            ),
+            "agent_run_plan": self.agent_run_plan.canonical_payload(),
             "image_descriptions": list(self.image_descriptions),
             "agent_session_id": self.agent_session_id,
             "agent_lane_id": self.agent_lane_id,
@@ -421,6 +418,8 @@ class AnswerRunInput:
             "goal_round": self.goal_round,
             "requested_skill": self.requested_skill,
             "effort": self.effort,
+            "timezone": self.timezone,
+            "independent": self.independent,
             "effort_ceiling": self.effort_ceiling,
         }
 
@@ -436,8 +435,10 @@ class AnswerRunInput:
         context_policy_revision = str(request.get("context_policy_revision") or "")
         evidence_schema_revision = str(request.get("evidence_schema_revision") or "")
         idempotency_fingerprint = str(request.get("idempotency_fingerprint") or "")
-        agent_run_plan = _decoded_plan(request.get("agent_run_plan"))
-        fast_run_plan = _decoded_plan(request.get("fast_run_plan"))
+        plan = request.get("agent_run_plan")
+        if not isinstance(plan, Mapping):
+            raise ValueError("answer run input is missing its accepted Plan")
+        agent_run_plan = AgentRunPlan.from_payload(plan)
         if (
             not pinned_models
             or not context_policy_revision
@@ -445,20 +446,21 @@ class AnswerRunInput:
             or not idempotency_fingerprint
         ):
             raise ValueError("answer run input is missing pinned model capacity facts")
+        effort_ceiling = normalize_answer_effort(request.get("effort_ceiling"))
+        if effort_ceiling is None:
+            raise ValueError("answer run input is missing its effort ceiling")
+        model_bindings_revision = request.get("model_bindings_revision")
+        if not isinstance(model_bindings_revision, str) or not model_bindings_revision:
+            raise ValueError("answer run input is missing its Model Bindings revision")
         return cls(
             query=str(request.get("query") or ""),
             pinned_models=pinned_models,
             context_policy_revision=context_policy_revision,
-            model_bindings_revision=(
-                str(request["model_bindings_revision"])
-                if request.get("model_bindings_revision")
-                else None
-            ),
+            model_bindings_revision=model_bindings_revision,
             evidence_schema_revision=evidence_schema_revision,
             idempotency_fingerprint=idempotency_fingerprint,
             resource_identity=_resource_identity(request.get("resource_identity")),
             agent_run_plan=agent_run_plan,
-            fast_run_plan=fast_run_plan,
             run_connection_bindings=decode_connection_bindings(
                 request.get("run_connection_bindings", [])
             ),
@@ -494,8 +496,9 @@ class AnswerRunInput:
                 str(request["requested_skill"]).strip() if request.get("requested_skill") else None
             ),
             effort=normalize_answer_effort(request.get("effort")),
-            # A run accepted before ceilings existed was accepted with none.
-            effort_ceiling=normalize_answer_effort(request.get("effort_ceiling")) or "max",
+            timezone=_optional_text(request.get("timezone")),
+            independent=bool(request.get("independent")),
+            effort_ceiling=effort_ceiling,
         )
 
     @classmethod
@@ -603,15 +606,6 @@ def validate_active_answer_input(prepared: Mapping[str, Any]) -> None:
             "active answer runs hold Evidence in another schema revision; "
             "start a new Run with the current configuration"
         )
-    if run_input.agent_run_plan is None and run_input.fast_run_plan is None:
-        raise IncompatibleActiveRunError(
-            "active answer runs were accepted before every mode was pinned a plan; "
-            "start a new Run with the current configuration"
-        )
-
-
-def _decoded_plan(value: Any) -> AgentRunPlan | None:
-    return AgentRunPlan.from_payload(value) if isinstance(value, Mapping) else None
 
 
 def _attachment_references(value: Any) -> tuple[AttachmentReference, ...]:
@@ -671,6 +665,11 @@ def _reasoning_profile_from_json(value: Any) -> ReasoningProfile | None:
 
 def _optional_int(value: Any) -> int | None:
     return None if value is None else int(value)
+
+
+def _optional_text(value: Any) -> str | None:
+    """A stored text field, or None where it holds none. Its value was checked when it was written."""
+    return str(value) if value else None
 
 
 __all__ = [

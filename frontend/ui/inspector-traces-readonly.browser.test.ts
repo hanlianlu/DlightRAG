@@ -33,8 +33,7 @@ it('offers no box, form, or command control on either layout', async () => {
   for (const width of [420, 900]) {
     const dock = await mount(sourceFor().source, width);
     await waitFor(() => rows(dock).length === 2);
-    expect(dock.querySelector('[data-switcher-filter]'), 'the list filter reads, it does not write')
-      .to.not.equal(null);
+    expect(dock.querySelector('[data-switcher-filter]') !== null, 'the list filter reads, it does not write').to.equal(true);
     for (const id of ['a', 'b']) {
       await openChild(dock, id);
       await dock.updateComplete;
@@ -69,7 +68,7 @@ it('states a child\'s question to its parent read-only, with who it asks and whe
   expect(text).to.contain('Asking the parent · expires in 4 min');
   expect(text).to.contain('Question q1?');
   expect(text).to.not.contain('Answer instead');
-  expect(session(dock).querySelectorAll('textarea, form, [data-reply]')).to.have.length(0);
+  expect(session(dock).querySelectorAll('textarea, form, [data-reply]').length).to.equal(0);
 });
 
 it('keeps the instructions it received as the read-only record it is', async () => {
@@ -95,5 +94,5 @@ it('keeps the instructions it received as the read-only record it is', async () 
   expect(text).to.contain('Look at the amendment');
   expect(text, 'the admin words are gone').to.not.contain('Consumed');
   expect(text).to.not.contain('Control history');
-  expect(session(dock).querySelectorAll('form, textarea, button[type="submit"]')).to.have.length(0);
+  expect(session(dock).querySelectorAll('form, textarea, button[type="submit"]').length).to.equal(0);
 });

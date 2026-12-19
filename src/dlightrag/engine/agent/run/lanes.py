@@ -247,12 +247,12 @@ async def reserve_agent_session_boundary(
     fencing_epoch: int,
     previous: Any,
 ) -> Any:
-    """Claim one Host-neutral Session boundary before history-sensitive routing.
+    """Claim one Host-neutral Session boundary before the Run's history is read.
 
     The durable repository binds Session writes to the active Answer run. An
-    empty transaction establishes that lease without choosing Fast or Research,
-    then the refresh supplies the exact authoritative history boundary that no
-    earlier run can advance while this run routes and accepts its operation.
+    empty transaction establishes that lease, then the refresh supplies the exact
+    authoritative history boundary that no earlier run can advance while this run
+    accepts its operation.
     """
     snapshot = previous
     while True:
@@ -378,7 +378,7 @@ async def resolve_fork_seed(
             "Fork from a Run whose head is still present.",
         ) from exc
     if not snapshot.tree.is_stable_checkpoint(head):
-        # A terminally failed Research run can settle with a Tool Call whose
+        # A terminally failed run can settle with a Tool Call whose
         # Result never arrived; branching there would start inside a batch.
         raise RunExecutionError(
             "fork_point_stale",
@@ -442,9 +442,9 @@ async def record_fork_point(
         lane_id = LaneId(routing.agent_lane_id)
         settled = snapshot
         if settled is None:
-            # Only a path that never held the settled snapshot pays for it — a Fast
-            # run that failed, say, whose Session is a single turn. A long research
-            # run passes the view it just drove.
+            # Only a path that never held the settled snapshot pays for it — a run that
+            # failed, say, whose Session is a single turn. A long run passes the view it
+            # just drove.
             repository: AgentSessionRepository[Any] = session.execution.session_repository
             settled = await repository.load(SessionId(routing.agent_session_id))
         head = settled.tree.lane(lane_id).head_entry_id
@@ -544,8 +544,8 @@ async def read_session_view(
         authoritative_messages = project_session_messages(
             canonical_snapshot.tree.graph.ancestry(fork_head),
             fork_projection,
-            # Pre-routing: this fold serves the router. Research folds its own
-            # history, and Fast folds its own as its request is assembled.
+            # This fold only tells whether the Session has history and which attachments it
+            # holds: the agent folds its own history as its request is assembled.
             re_readable_handles=False,
         )
     else:
@@ -563,8 +563,8 @@ async def read_session_view(
         authoritative_messages = project_session_messages(
             canonical_snapshot.tree.ancestry(history_lane_id),
             selected_snapshot.active_projection,
-            # Pre-routing: this fold serves the router. Research folds its own
-            # history, and Fast folds its own as its request is assembled.
+            # This fold only tells whether the Session has history and which attachments it
+            # holds: the agent folds its own history as its request is assembled.
             re_readable_handles=False,
         )
     return SessionView(

@@ -173,7 +173,7 @@ it('folds a long message into a window instead of laying it out', async () => {
   const steps = [...(dock.querySelector('dl-activity ol')?.children ?? [])];
   const folded = steps.filter((item) => item.querySelector(':scope > details > summary') !== null);
   expect(folded.length, 'the long message is drawn as a fold').to.be.greaterThan(0);
-  expect(dock.querySelector('dl-activity p'), 'and not as a paragraph of its whole length').to.equal(null);
+  expect(dock.querySelector('dl-activity p') === null, 'and not as a paragraph of its whole length').to.equal(true);
   const details = folded[0]!.querySelector('details') as HTMLDetailsElement;
   expect(details.open, 'shut, so the page is as long as its steps').to.equal(false);
   (details.querySelector('summary') as HTMLElement).click();
@@ -256,7 +256,7 @@ it('searches the Run\'s steps and opens the agent a match names', async () => {
   expect(stepRows[0]!.textContent).to.contain('The cap is 6% of the remaining fees.');
   // The Run's decisions are technical detail: the search row states no mark word or badge, while
   // the Run-quality details still carry them.
-  expect(stepRows[0]!.querySelector('[data-run-mark]'), 'no developer badge in a search row').to.equal(null);
+  expect(stepRows[0]!.querySelector('[data-run-mark]') === null, 'no developer badge in a search row').to.equal(true);
   expect(stepRows[0]!.textContent ?? '', 'a marked step reads without its mark').to.not.contain('Failed');
   expect(stepRows[1]!.textContent).to.contain('Child agent');
 
@@ -343,11 +343,11 @@ it('clearing the words restores the Run overview the dock holds', async () => {
   box.dispatchEvent(new Event('input', {bubbles: true}));
   await new Promise((resolve) => setTimeout(resolve, 260));
   await waitFor(() => dock.querySelector('[data-step-search]') !== null);
-  expect(dock.querySelector('dl-run-overview'), 'the step list took the panel').to.equal(null);
+  expect(dock.querySelector('dl-run-overview') === null, 'the step list took the panel').to.equal(true);
 
   dock.querySelector<HTMLButtonElement>('button[class*="searchClear"]')!.click();
   await waitFor(() => dock.querySelector('dl-run-overview [data-run-overview]') !== null);
-  expect(dock.querySelector('[data-step-search]')).to.equal(null);
+  expect(dock.querySelector('[data-step-search]') === null).to.equal(true);
 });
 
 it('shows the matching steps above the page in a narrow dock, not folded', async () => {

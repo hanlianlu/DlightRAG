@@ -368,7 +368,7 @@ it('pages more failed documents through the shared control and announces each pa
   recovery.querySelector<HTMLButtonElement>('[data-load-older="failed-documents"]')!.click();
   await waitFor(() => recovery.page?.failed.length === 2);
   await recovery.updateComplete;
-  expect(recovery.querySelector('[data-load-older="failed-documents"]')).to.equal(null);
+  expect(recovery.querySelector('[data-load-older="failed-documents"]') === null).to.equal(true);
   expect(status()).to.equal('Loaded 1 more failed document.');
   expect(recovery.textContent).to.contain('2 documents need attention');
 });

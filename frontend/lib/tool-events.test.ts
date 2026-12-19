@@ -237,10 +237,10 @@ test('the newest call names the group, and a server label outranks its catalogue
 
 test('no call yet leaves the phase to name the work, with no count and no clock', () => {
   assert.equal(processGroupSummary([], null, 1000), null);
-  assert.deepEqual(processGroupSummary([], 'searching', 1000), {
+  assert.deepEqual(processGroupSummary([], 'working', 1000), {
     verb: '',
     verbId: null,
-    phase: 'searching',
+    phase: 'working',
     count: 0,
     durationMs: null,
   });

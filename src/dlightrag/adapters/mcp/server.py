@@ -73,7 +73,9 @@ from dlightrag.application.errors import (
 from dlightrag.application.runs import (
     RunView,
 )
+from dlightrag.application.skills import reader_view
 from dlightrag.engine.agent.run.errors import InvalidToolConfigurationError, RunInputError
+from dlightrag.engine.agent.skill_protection import ReaderView
 from dlightrag.engine.ai.bindings import NoModelConfiguredError
 
 logger = logging.getLogger(__name__)
@@ -99,8 +101,10 @@ HistoryParam = Annotated[
     Field(
         max_length=MAX_HISTORY_MESSAGES,
         description=(
-            "Prior conversation turns as role/content messages. Independent requests "
-            "re-send the desired turns; accepted runs pin the bounded history for recovery."
+            "Prior conversation turns as role/content messages, which the answering agent "
+            "reads before the question. Independent requests re-send the turns they want; "
+            "the newest turns that fit the model's context are kept, older ones become a "
+            "summary, and an accepted run keeps what remains for recovery."
         ),
     ),
 ]
@@ -348,6 +352,13 @@ async def _enforce_access(
 
 def _access_gate(application: Application) -> AccessGate:
     return AccessGate(application.access_control, current_request_scope())
+
+
+async def _request_reader(application: Application) -> ReaderView:
+    """What the calling principal is shown of a protected Skill's text (ADR 0046, ADR 0061)."""
+    return await reader_view(
+        application.skill_protection, application.access_control, current_request_scope()
+    )
 
 
 async def _filter_workspace_records(

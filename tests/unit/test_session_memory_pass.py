@@ -68,6 +68,9 @@ class _Store:
     refuses_after: dict[str, int] = field(default_factory=dict)
     # The (before, rounds) of every read of the turns before a batch.
     context_reads: list[tuple[int, int]] = field(default_factory=list)
+    # The Skills the Session's Runs loaded, and the entry sequence each read of them went through.
+    loaded_skills: tuple[str, ...] = ()
+    skill_reads: list[int | None] = field(default_factory=list)
     # The entry at which the owner last turned memory back on; no turn up to there is context.
     floor: int = 0
     # What the store offers a sweep, and the limit of each look it was asked for.
@@ -140,6 +143,10 @@ class _Store:
 
     async def session_turns_after(self, *, owner_id, session_id, after, limit):
         return [turn for turn in self.turns if turn.sequence > after][:limit]
+
+    async def session_loaded_skills(self, *, owner_id, session_id, through=None):
+        self.skill_reads.append(through)
+        return self.loaded_skills
 
     async def session_turns_before(self, *, owner_id, session_id, before, rounds):
         self.context_reads.append((before, rounds))
@@ -282,6 +289,61 @@ async def test_a_one_line_conversation_is_judged_however_short() -> None:
     assert len(model.asked) == 1
     assert "[user] hi" in model.asked[0][1]["content"]
     assert store.row.read_through == 1
+
+
+def _experiences() -> ConsolidationVerdict:
+    """An experience for each way a verdict can answer for its scope, and a preference."""
+
+    def experience(body: str, scope: str | None) -> VerdictWrite:
+        return VerdictWrite(action="add", kind="experience", body=body, scope=scope)
+
+    return ConsolidationVerdict(
+        writes=[
+            experience("A report needs a header.", "report-writing"),
+            experience("A source needs a login.", None),
+            experience("Any answer needs a source.", "*"),
+            VerdictWrite(action="add", kind="preference", body="The owner prefers tables."),
+        ]
+    )
+
+
+async def test_the_pass_shows_the_skills_the_conversation_loaded_and_scopes_each_experience() -> (
+    None
+):
+    store = _Store(
+        turns=_turns("write the report", "done"),
+        loaded_skills=("report-writing", "source-research"),
+    )
+    memory, model = _Memory(), _Model([_experiences()])
+
+    assert await _run(_pass(store, memory, model=model)) == "applied"
+
+    shown = model.asked[0][1]["content"]
+    assert (
+        "Scopes this conversation worked in (the named procedures the Agent loaded, latest last):\n"
+        "- report-writing\n- source-research\n"
+    ) in shown
+    # The Skills are read through the part being judged, not past it.
+    assert store.skill_reads == [2]
+    # A name it gave is kept; silence is the Skill loaded last; "*" and a preference are general.
+    scopes = ["report-writing", "source-research", None, None]
+    assert [write.scope for write in store.plans[0].writes] == scopes
+    assert [operation.scope for operation in memory.applied] == scopes
+    assert [operation.kind for operation in memory.applied][-1] == "preference"
+
+
+async def test_a_conversation_that_loaded_nothing_writes_an_experience_for_every_kind_of_work() -> (
+    None
+):
+    store = _Store(turns=_turns("write the report", "done"))
+    memory, model = _Memory(), _Model([_experiences()])
+
+    assert await _run(_pass(store, memory, model=model)) == "applied"
+
+    assert "Scopes this conversation worked in" not in model.asked[0][1]["content"]
+    # Even a scope the model named is dropped: with no list there is nothing it could mean.
+    assert [write.scope for write in store.plans[0].writes] == [None, None, None, None]
+    assert [operation.scope for operation in memory.applied] == [None, None, None, None]
 
 
 async def test_a_session_with_nothing_past_the_watermark_asks_nothing() -> None:

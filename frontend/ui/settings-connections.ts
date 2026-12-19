@@ -318,7 +318,7 @@ class DlSettingsConnections extends LightElement {
         return {
           label: msg('Not responding', {id: 'connections.notResponding'}),
           tone: styles.dotProblem,
-          note: msg('Research keeps using what was last confirmed.', {id: 'connections.lastConfirmed'}),
+          note: msg('The agent keeps using what was last confirmed.', {id: 'connections.lastConfirmed'}),
         };
       case 'needs-auth':
         // A credential that did not work says what to do next, and what that is depends on what
@@ -427,27 +427,27 @@ class DlSettingsConnections extends LightElement {
   #note(connection: Connection): TemplateResult | typeof nothing {
     const authorization = this.#flowOutcome(connection);
     if (authorization === 'changed') {
-      return html`<p class=${shared.note} role="alert">${msg(
+      return html`<p class="dl-callout" data-tone="alert" role="alert">${msg(
         'This connection changed while you were authorizing, so nothing was saved. Authorize again.',
         {id: 'connections.oauthChanged'},
       )}</p>`;
     }
     if (authorization === 'failed') {
-      return html`<p class=${shared.note} role="alert">${msg(
+      return html`<p class="dl-callout" data-tone="alert" role="alert">${msg(
         'Authorization failed or expired. Authorize again to use this server.',
         {id: 'connections.oauthFailed'},
       )}</p>`;
     }
     if (authorization === 'pending') {
-      return html`<p class=${shared.note} role="status">${msg('Authorization pending.', {id: 'connections.oauthPending'})}</p>`;
+      return html`<p class="dl-callout" role="status">${msg('Authorization pending.', {id: 'connections.oauthPending'})}</p>`;
     }
     const {note} = this.#statusOf(connection);
     if (!note) return nothing;
-    return html`<p class=${shared.note} role="alert">${note}</p>`;
+    return html`<p class="dl-callout" data-tone="alert" role="alert">${note}</p>`;
   }
 
   /**
-   * What the published catalogue's definitions cost one Research request: one quiet line, drawn
+   * What the published catalogue's definitions cost one request: one quiet line, drawn
    * only when the projection holds an estimate. The token figure is the runtime's own estimate,
    * so the card and the Run cannot disagree; a disabled Connection's figure is hypothetical, and
    * the line states what switching it on would add rather than hiding it. Nothing is drawn until
@@ -459,19 +459,19 @@ class DlSettingsConnections extends LightElement {
     const tokensLabel = tokenCountLabel(tokens);
     const tools = connection.toolCount;
     if (tools === null || tools === undefined) {
-      return html`<span class=${shared.hint}>${msg(
+      return html`<span class="dl-note">${msg(
         str`≈ ${tokensLabel} per request`,
         {id: 'connections.declarationCostTokens'},
       )}</span>`;
     }
     if (tools === 1) {
-      return html`<span class=${shared.hint}>${msg(
+      return html`<span class="dl-note">${msg(
         str`≈ ${tokensLabel} per request · 1 tool`,
         {id: 'connections.declarationCostOne'},
       )}</span>`;
     }
     const toolCount = formatCompactCount(tools, getLocale());
-    return html`<span class=${shared.hint}>${msg(
+    return html`<span class="dl-note">${msg(
       str`≈ ${tokensLabel} per request · ${toolCount} tools`,
       {id: 'connections.declarationCostMany'},
     )}</span>`;
@@ -541,8 +541,8 @@ class DlSettingsConnections extends LightElement {
     return html`<button class="dl-switch dl-switch--dense" type="button" role="switch" data-switch=${connection.connectionId}
       aria-checked=${String(connection.enabled)} ?disabled=${pending}
       aria-label=${connection.enabled
-        ? msg(str`Disable ${connection.label} in Research`, {id: 'connections.switchOff'})
-        : msg(str`Enable ${connection.label} in Research`, {id: 'connections.switchOn'})}
+        ? msg(str`Disable ${connection.label} for the agent`, {id: 'connections.switchOff'})
+        : msg(str`Enable ${connection.label} for the agent`, {id: 'connections.switchOn'})}
       @click=${() => {
         if (connection.enabled) {
           void this.#command({kind: 'disable', connectionId: connection.connectionId});
@@ -626,7 +626,7 @@ class DlSettingsConnections extends LightElement {
             @click=${() => {
               void this.#requestRevoke(connection);
             }}>${msg('Revoke…', {id: 'connections.revoke'})}</button>` : nothing}
-          <span class="${shared.hint} ${styles.inlineHint}">${msg(
+          <span class="dl-note ${styles.inlineHint}">${msg(
             'Authorization must finish in this session. Tokens refresh automatically inside the consented scopes.',
             {id: 'connections.oauthRestart'},
           )}</span>
@@ -636,7 +636,7 @@ class DlSettingsConnections extends LightElement {
     if (auth !== 'none') {
       return this.#staticTokenBlock(connection, auth);
     }
-    return html`<p class=${shared.hint}>${msg(
+    return html`<p class="dl-note">${msg(
       'No credential. Anyone who can reach this URL can use it.',
       {id: 'connections.noCredential'},
     )}</p>`;
@@ -679,7 +679,7 @@ class DlSettingsConnections extends LightElement {
         </label>
       </span>` : nothing}
       ${custom && stored === null && connection.authentication === 'header'
-        ? html`<span class=${shared.hint} role="status">${msg(
+        ? html`<span class="dl-note" role="status">${msg(
           'This deployment cannot read its key ring, so the stored header name cannot be shown here.',
           {id: 'connections.credentialUnreadable'},
         )}</span>`
@@ -692,7 +692,7 @@ class DlSettingsConnections extends LightElement {
           @click=${(event: Event) => this.#saveCredential(connection, event.currentTarget as HTMLElement)}
           >${msg('Save credential', {id: 'connections.saveHeader'})}</button>
       </span>
-      <span class=${shared.hint}>${msg(
+      <span class="dl-note">${msg(
         'Written once and never shown again: the token, and the header it travels in with its prefix. Only the header name and prefix are read back.',
         {id: 'connections.headerHint'},
       )}</span>
@@ -846,7 +846,7 @@ class DlSettingsConnections extends LightElement {
 
   /** What a stated header is, said the same way wherever one is edited. */
   #headersHint(): TemplateResult {
-    return html`<span class=${shared.hint}>${msg(
+    return html`<span class="dl-note">${msg(
       'Headers every request to this endpoint states. They are configuration, not secrets: a credential is stored separately and never here, and a server may filter what it offers by one of them.',
       {id: 'connections.endpointHeadersHint'},
     )}</span>`;
@@ -1060,7 +1060,7 @@ class DlSettingsConnections extends LightElement {
           <span class="${styles.dot} ${this.#dotClass(connection)}">${icon('status-dot', {size: 'xs'})}</span>
           <span class=${styles.rowText}>
             <span class=${styles.rowLabel}>${connection.label}</span>
-            <span class=${styles.rowMeta}>${this.#meta(connection)}</span>
+            <span class="dl-note" data-row-meta>${this.#meta(connection)}</span>
           </span>
           <span class=${styles.chevron}>${icon('disclosure', {size: 'sm'})}</span>
         </button>
@@ -1095,7 +1095,7 @@ class DlSettingsConnections extends LightElement {
         </div>
         ${this.#endpointHeadersEditor(connection)}
         <div class="${shared.dangerRow} ${styles.deleteRow}">
-          <span class=${shared.hint}>${msg(
+          <span class="dl-note">${msg(
             'Deleting removes the endpoint, the label and the stored credential; to pause it, switch it off instead.',
             {id: 'connections.deleteHint'},
           )}</span>
@@ -1178,7 +1178,7 @@ class DlSettingsConnections extends LightElement {
             placeholder="https://example.com/mcp">
         </label>
       </div>
-      <span class=${shared.hint}>${msg(
+      <span class="dl-note">${msg(
         'Not one of the presets? Create it with the endpoint alone: the card then asks two things — the credential (none, a static token in Authorization: Bearer or in a header of its own, or OAuth) and the headers every request to this endpoint states — and says what the server answered once you save a credential or switch the Connection on.',
         {id: 'connections.manualPath'},
       )}</span>
@@ -1207,7 +1207,7 @@ class DlSettingsConnections extends LightElement {
         </div>
       </div>
       <div class=${styles.footer}>
-        <span class=${shared.hint}>${msg('Starts inactive.', {id: 'connections.startsInactive'})}</span>
+        <span class="dl-note">${msg('Starts inactive.', {id: 'connections.startsInactive'})}</span>
         <button class="dl-btn dl-btn-primary" type="button" ?disabled=${this.busy}
           @click=${(event: Event) => {
             const label = this.querySelector<HTMLInputElement>('[data-new-label]');
@@ -1229,7 +1229,7 @@ class DlSettingsConnections extends LightElement {
     )).length ?? 0;
     return html`<p class=${styles.summary}>
       <span class=${styles.summaryName}>MCP</span>
-      <span class=${styles.summaryMeta}>${total === 0
+      <span class="dl-note">${total === 0
         ? msg('add a connection', {id: 'connections.summaryEmpty'})
         : msg(str`${enabled} of ${total} enabled`, {id: 'connections.summary'})}</span>
       ${attention > 0
@@ -1243,17 +1243,17 @@ class DlSettingsConnections extends LightElement {
   protected override render(): TemplateResult {
     const connections = this.view?.connections ?? [];
     return html`<div class=${styles.root}>
-      ${this.error ? html`<p class=${shared.note} role="alert">${this.refusal ?? msg(
+      ${this.error ? html`<p class="dl-callout" data-tone="alert" role="alert">${this.refusal ?? msg(
         'Connection request failed or the revision changed. Reload and retry.',
         {id: 'connections.error'},
       )}</p>
       <button class="dl-btn" type="button" ?disabled=${this.busy} @click=${() => {
         void this.#load();
       }}>${msg('Reload', {id: 'connections.reload'})}</button>` : nothing}
-      ${!this.view ? html`<p class=${shared.hint} role="status">${msg(
+      ${!this.view ? html`<p class="dl-note" role="status">${msg(
         'Loading Connections…', {id: 'connections.loading'})}</p>` : this.#summary()}
       ${connections.length === 0 && this.view
-        ? html`<p class=${shared.hint}>${msg('No MCP connections yet.', {id: 'connections.empty'})}</p>`
+        ? html`<p class="dl-note">${msg('No MCP connections yet.', {id: 'connections.empty'})}</p>`
         : nothing}
       <div class=${styles.cards}>
         ${repeat(connections, (connection) => connection.connectionId, (connection) => this.#card(connection))}
@@ -1268,9 +1268,9 @@ class DlSettingsConnections extends LightElement {
       <dialog class="confirm-dialog" id="connections-consent" aria-labelledby="connections-consent-title">
         <form method="dialog" novalidate>
           <h2 id="connections-consent-title">${msg(
-            'Enable external servers for Research?', {id: 'connections.consentTitle'})}</h2>
+            'Enable external servers for the agent?', {id: 'connections.consentTitle'})}</h2>
           <p>${msg(
-            'While a Connection is switched on, DlightRAG calls that server during Research runs without asking each time. It can read and can modify, send, or delete data in the account you authorized, including shared workspaces, and a server may add capabilities later.',
+            'While a Connection is switched on, DlightRAG calls that server during its runs without asking each time. It can read and can modify, send, or delete data in the account you authorized, including shared workspaces, and a server may add capabilities later.',
             {id: 'connections.consentBody'},
           )}</p>
           <div class="dl-dialog-actions">

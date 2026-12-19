@@ -34,7 +34,7 @@ function normalizedUrl(value: string): string {
 /** What no sanitized output may hold, whatever the payload was. */
 function expectInert(root: Element): void {
   for (const tag of NEVER_ELEMENTS) {
-    expect(root.querySelectorAll(tag), `<${tag}> element`).to.have.length(0);
+    expect(root.querySelectorAll(tag).length, `<${tag}> element`).to.equal(0);
   }
   for (const element of root.querySelectorAll('*')) {
     for (const attribute of element.attributes) {
@@ -68,7 +68,7 @@ function sanitized(html: string): HTMLElement {
 function check(root: Element, payload: Payload): void {
   expectInert(root);
   for (const selector of payload.gone ?? []) {
-    expect(root.querySelectorAll(selector), `${selector} should be gone`).to.have.length(0);
+    expect(root.querySelectorAll(selector).length, `${selector} should be gone`).to.equal(0);
   }
   for (const selector of payload.kept ?? []) {
     expect(root.querySelectorAll(selector).length, `${selector} should survive`).to.be.greaterThan(0);
@@ -484,8 +484,9 @@ function parsedSvg(svg: string): Element {
 
 const SVG_NS = 'xmlns="http://www.w3.org/2000/svg"';
 
-// The SVG becomes an <img>, so its own <style> is scoped to it and stays: Mermaid bakes its theme
-// colours there. What must go is anything that runs or embeds a document.
+// The SVG becomes an <img>. Mermaid 13 draws every label as SVG text, writes every colour as an attribute and
+// carries no stylesheet, so what must go is anything that runs, embeds a document or a style sheet, or reaches
+// beyond the diagram: its links and images.
 const SVG_PAYLOADS: Payload[] = [
   {
     name: 'script element',
@@ -523,9 +524,45 @@ const SVG_PAYLOADS: Payload[] = [
     kept: ['svg a text'],
   },
   {
+    // What Mermaid 13 draws for `click A "https://…"` and for an inline <a href> in a label, when
+    // `securityLevel` lets it through: the diagram says its words and links nowhere.
+    name: 'a link to a web page',
+    html: `<svg ${SVG_NS}><a href="https://example.com/page"><text>label</text></a>`
+      + `<a xlink:href="http://example.com/page"><text>old</text></a></svg>`,
+    gone: ['a[href]', 'a[*|href]'],
+    kept: ['svg a text'],
+  },
+  {
+    // The one link `securityLevel: 'stricter'` leaves, a relative one, goes with the rest: there is no page
+    // for it to be relative to, since the diagram is shown from a blob URL.
+    name: 'a relative link',
+    html: `<svg ${SVG_NS}><a href="/relative/path"><text>label</text></a></svg>`,
+    gone: ['a[href]'],
+    kept: ['svg a text'],
+  },
+  {
+    name: 'a mailto link',
+    html: `<svg ${SVG_NS}><a href="mailto:someone@example.com"><text>label</text></a></svg>`,
+    gone: ['a[href]'],
+    kept: ['svg a text'],
+  },
+  {
+    name: 'a reference into the diagram itself',
+    html: `<svg ${SVG_NS}><defs><linearGradient id="g"><stop offset="0" stop-color="#fff"/></linearGradient></defs>`
+      + '<a href="#node"><text>label</text></a><rect fill="url(#g)"/></svg>',
+    kept: ['a[href="#node"] text', 'defs linearGradient#g stop', 'rect[fill="url(#g)"]'],
+  },
+  {
     name: 'image with a script source',
     html: `<svg ${SVG_NS}><image href="javascript:alert(1)"/><text>x</text></svg>`,
-    gone: ['image[href]'],
+    gone: ['image'],
+    kept: ['svg text'],
+  },
+  {
+    name: 'an image from the web and one inlined',
+    html: `<svg ${SVG_NS}><image href="https://example.com/track.png" width="9" height="9"/>`
+      + `<image xlink:href="data:image/png;base64,iVBORw0KGgo=" width="9" height="9"/><text>x</text></svg>`,
+    gone: ['image'],
     kept: ['svg text'],
   },
   {
@@ -541,9 +578,36 @@ const SVG_PAYLOADS: Payload[] = [
     kept: ['svg text'],
   },
   {
-    name: 'a scoped style element, which Mermaid needs for its theme',
-    html: `<svg ${SVG_NS}><style>.node rect{fill:#ececff}</style><g class="node"><rect/></g></svg>`,
-    kept: ['svg style', 'g.node rect'],
+    // Mermaid 12 baked its theme into a <style> element; 13 writes colours as attributes and draws none.
+    name: 'a style element, which no diagram needs any more',
+    html: `<svg ${SVG_NS}><style>.node rect{fill:#ececff}@import url(https://example.com/x.css)</style>`
+      + '<g class="node"><rect fill="#292524"/></g></svg>',
+    gone: ['style'],
+    kept: ['g.node rect[fill="#292524"]'],
+  },
+  {
+    // The structure Mermaid 13 draws for an edge label (a tag: a rounded, bordered box and its text), a
+    // clickable node, and a root that carries its width as a style attribute: all of it survives but the
+    // pointer cursor, which an image cannot show.
+    name: 'an edge label tag and a node as Mermaid 13 draws them',
+    html: `<svg ${SVG_NS} id="m-1" class="mermaid mermaid-flowchart" viewBox="0 0 380 100" width="100%" `
+      + 'role="img" aria-roledescription="flowchart" style="max-width:380px" font-family="Arial" font-size="15">'
+      + '<g class="edgeLabels"><g class="edgeLabel" data-id="L_A_B_0">'
+      + '<rect x="1" y="2" width="38" height="24" rx="6" fill="#0c0a09" stroke="#78716c" stroke-width="1"/>'
+      + '<text fill="#e5e3e1" x="20" y="19" text-anchor="middle">yes</text></g></g>'
+      + '<g class="nodes"><g class="node default clickable" data-id="A" data-ast="n:A" transform="translate(84,28)" '
+      + 'cursor="pointer"><title>tip</title><rect x="-76" y="-20" width="152" height="40" rx="10" fill="#292524" '
+      + 'stroke="#78716c" stroke-width="1" filter="drop-shadow(4px 4px 0 rgb(0 0 0 / 0.06))"/>'
+      + '<text x="0" y="5" text-anchor="middle"><tspan font-weight="bold">Doc</tspan></text></g></g></svg>',
+    gone: ['[cursor]'],
+    kept: [
+      'svg[viewBox="0 0 380 100"][style="max-width:380px"][font-family="Arial"]',
+      'g.edgeLabel[data-id="L_A_B_0"] rect[rx="6"][fill="#0c0a09"][stroke="#78716c"][stroke-width="1"]',
+      'g.edgeLabel text[text-anchor="middle"][fill="#e5e3e1"]',
+      'g.node[data-id="A"][data-ast="n:A"][transform] title',
+      'g.node rect[rx="10"][filter]',
+      'g.node text tspan[font-weight="bold"]',
+    ],
   },
   {
     name: 'presentation, transform, marker and filter attributes',
@@ -569,18 +633,23 @@ describe('sanitizeSvg', () => {
   for (const payload of SVG_PAYLOADS) {
     it(payload.name, () => {
       const root = parsedSvg(payload.html);
-      for (const tag of ['script', 'foreignObject', 'iframe', 'object', 'embed']) {
-        expect(root.querySelectorAll(tag), `<${tag}> element`).to.have.length(0);
+      for (const tag of ['script', 'foreignObject', 'iframe', 'object', 'embed', 'style', 'image']) {
+        expect(root.querySelectorAll(tag).length, `<${tag}> element`).to.equal(0);
       }
       for (const element of root.querySelectorAll('*')) {
         for (const attribute of element.attributes) {
           expect(attribute.name.startsWith('on'), `${element.localName} ${attribute.name}`).to.equal(false);
           expect(SCRIPT_URL.test(normalizedUrl(attribute.value)), `${attribute.name}=${attribute.value}`)
             .to.equal(false);
+          // A diagram references nothing outside itself.
+          if (attribute.name === 'href' || attribute.name === 'xlink:href') {
+            expect(attribute.value.startsWith('#'), `<${element.localName} ${attribute.name}="${attribute.value}">`)
+              .to.equal(true);
+          }
         }
       }
       for (const selector of payload.gone ?? []) {
-        expect(root.querySelectorAll(selector), `${selector} should be gone`).to.have.length(0);
+        expect(root.querySelectorAll(selector).length, `${selector} should be gone`).to.equal(0);
       }
       for (const selector of payload.kept ?? []) {
         expect(root.querySelectorAll(selector).length, `${selector} should survive`).to.be.greaterThan(0);

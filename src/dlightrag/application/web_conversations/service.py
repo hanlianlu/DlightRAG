@@ -6,15 +6,17 @@ import datetime
 import hashlib
 import logging
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from dlightrag.agent_modules.conversations.messages import MESSAGE_WAKE_KIND
 from dlightrag.agent_modules.goals.goal import (
     DEFAULT_MAX_ROUNDS,
     GOAL_NOT_FOUND,
+    GOAL_ROUND_NOT_STARTED,
     Goal,
     GoalAction,
     GoalError,
@@ -25,23 +27,43 @@ from dlightrag.application.access.principal import (
     UserContext,
     owner_id_from_user,
 )
+from dlightrag.application.answer.accepted_policies import AcceptedPolicies, accepted_under
 from dlightrag.application.answer.client_contracts import AnswerEffort
-from dlightrag.application.answer.continuation.goal_rounds import GoalRoundReservation
+from dlightrag.application.answer.continuation.goal_rounds import (
+    GoalRoundReservation,
+    access_lost_reason,
+)
 from dlightrag.application.answer.records.routing import RoutingAcceptance
 from dlightrag.application.answer.service import Answers
 from dlightrag.application.answer.service.contracts import (
+    ActiveRunLimitError,
     AnswerHistoryResource,
     AnswerRequest,
     AnswerRunAcceptor,
     RunResourceDescriptor,
+    StartedBy,
 )
-from dlightrag.application.errors import ApplicationInputError, ApplicationNotFoundError
-from dlightrag.application.runs import RunView
+from dlightrag.application.errors import (
+    ApplicationInputError,
+    ApplicationNotFoundError,
+    WorkspaceAccessRevokedError,
+)
+from dlightrag.application.notices.core_types import (
+    CONVERSATION_TURN_REFUSED,
+    ConversationTurnParams,
+)
+from dlightrag.application.notices.model import Audience, NoticeDraft, Target
+from dlightrag.application.runs import (
+    IdempotencyKeyConflict,
+    RunAdmissionLimitExceededError,
+    RunView,
+)
 from dlightrag.application.schedules.model import (
     ScheduledConversation,
     ScheduledGoalRound,
     ScheduledTurn,
 )
+from dlightrag.application.web_conversations.transcript import message_wake_prompt
 from dlightrag.engine.agent.run.bindings import RunConnectionBinding
 from dlightrag.engine.agent.run.resources.models import ResourceInput
 from dlightrag.engine.ai.media import thumbnail_bytes
@@ -68,6 +90,7 @@ from .models import (
     ConversationCursor,
     ConversationCursorCodec,
     ConversationCursorError,
+    ConversationDeletion,
     ConversationGoal,
     ConversationHead,
     ConversationHistoryCursor,
@@ -88,6 +111,8 @@ from .models import (
     SessionHeadReclaimer,
     SubmissionSeed,
     UnknownConversationCommand,
+    WaitingCursor,
+    WaitingTurn,
     WebConversationStore,
     WebRunActivity,
     queued_delivery_digest,
@@ -95,6 +120,48 @@ from .models import (
 
 logger = logging.getLogger(__name__)
 
+#: What is logged where a Run nobody submits is not started because the Run it would continue kept no record
+#: of the Runtime Policy values it was accepted under (one accepted before the record was kept).
+UNRECORDED_POLICIES_WARNING = (
+    "Conversation %s: a %s was not started, because its newest Run kept no record of the Runtime "
+    "Policy values it was accepted under; it waits for a person's turn"
+)
+
+
+#: What is logged where a Run nobody submits is not started because the access rules refuse it: its owner can no
+#: longer query any workspace it was started in, or nobody has confirmed who it runs for in too long.
+ACCESS_REFUSED_WARNING = "Conversation %s: a %s was not started, because %s"
+
+#: What is logged where a message wake is not started because a Run that sent one kept no record of the Runtime
+#: Policy values it was accepted under (it is gone, or was accepted before they were kept).
+UNRECORDED_SENDER_WARNING = (
+    "Conversation %s: a message wake was not started, because a Run that sent one kept no record of the "
+    "Runtime Policy values it was accepted under"
+)
+
+
+class NoticeRaiser(Protocol):
+    """Where a refusal is told to the owner: the Notices service."""
+
+    async def raise_notice(self, draft: NoticeDraft) -> None: ...
+
+
+#: What stops a turn from starting because a limit is full, so that it waits for a place instead of failing: the
+#: owner's own limit of working Answers (a Runtime Policy) and the deployment's cap on a lane's Runs. Either way
+#: the next one would meet the same limit, so a look stops at the first.
+_LIMITS = (ActiveRunLimitError, RunAdmissionLimitExceededError)
+
+
+#: How many of an owner's conversations one page of a look at the turns nobody started reads, the one that
+#: waited longest first, and how many pages a look reads: a bound on a look, not on how long a turn may wait,
+#: since what is known not to start is skipped by the next look and a look that starts one reads again.
+_WAITING_TURNS_READ = 50
+_WAITING_TURN_PAGES = 20
+
+#: What is kept of a conversation whose waiting turn cannot start for want of a record (nothing the Run it
+#: continues kept of what it was accepted under, and nobody present to supply it), in place of the rules'
+#: fingerprint: it holds until a person's turn changes the newest Run.
+_UNRECORDED = "unrecorded"
 
 GoalCommandAction = Literal["create", "edit", "pause", "resume", "clear"]
 
@@ -149,7 +216,13 @@ class GoalRoundContinuation(Protocol):
     """
 
     async def continue_after_resume(
-        self, *, owner_id: str, session_id: str, parent_run_id: str
+        self,
+        *,
+        owner_id: str,
+        session_id: str,
+        parent_run_id: str,
+        policies: AcceptedPolicies | None = None,
+        workspaces: tuple[str, ...] | None = None,
     ) -> bool: ...
 
     async def continue_created_goal(
@@ -159,6 +232,9 @@ class GoalRoundContinuation(Protocol):
         session_id: str,
         conversation_id: str,
         workspaces: tuple[str, ...] = (),
+        independent: bool = False,
+        timezone: str | None = None,
+        started_by: StartedBy | None = None,
     ) -> bool: ...
 
 
@@ -308,9 +384,13 @@ class WebConversationService:
         goal_rounds: GoalRoundContinuation | None = None,
         goal_round_canceller: GoalRoundCanceller | None = None,
         workspace_heads: SessionHeadReclaimer | None = None,
+        message_wakes: MessageWakes | None = None,
+        notices: NoticeRaiser | None = None,
     ) -> None:
         self._store = store
         self._answers = answers
+        self._message_wakes = message_wakes
+        self._notices = notices
         self._goals = goals
         self._goal_rounds = goal_rounds
         self._goal_round_canceller = goal_round_canceller
@@ -338,10 +418,12 @@ class WebConversationService:
 
     async def _prune_empty_batch(self) -> int:
         try:
-            return await self._store.prune_empty_conversations(batch_size=_PRUNE_BATCH_SIZE)
+            deletion = await self._store.prune_empty_conversations(batch_size=_PRUNE_BATCH_SIZE)
         except Exception:
             logger.exception("Failed to prune empty Web conversations")
             return 0
+        await self._reclaim_deleted_session_heads(deletion)
+        return deletion.conversations
 
     async def _prune_empty_loop(self) -> None:
         while True:
@@ -483,7 +565,11 @@ class WebConversationService:
         )
 
     async def reset_agentspace(self, user: UserContext | None, conversation_id: str) -> bool:
-        """Forget the conversation's workspace state; refused while the Session works."""
+        """Forget the files of the conversation's Session; refused while the Session works.
+
+        The Session is shared with the forks of the conversation and the conversation it was
+        forked from, so theirs go too; the Web's confirmation says so.
+        """
         principal_id = owner_id_from_user(user)
         try:
             session_id = await self._store.reset_session_agentspace(principal_id, conversation_id)
@@ -491,41 +577,48 @@ class WebConversationService:
             raise ConversationSessionBusy(exc.active_run_id) from exc
         if session_id is None:
             return False
-        heads = self._workspace_heads
-        if heads is not None:
-            await self._reclaim_heads(
-                lambda: heads.reclaim_session(owner_id=principal_id, session_id=session_id)
-            )
+        await self._reclaim_session_heads(principal_id, session_id)
         return True
 
     async def delete(self, user: UserContext | None, conversation_id: str) -> bool:
         principal_id = owner_id_from_user(user)
-        # The Session's head trees are disk state beside the row; the row cascades with
-        # the Session, so the id is read while the conversation still exists.
-        session_id = await self._store.conversation_agent_session(principal_id, conversation_id)
-        deleted = await self._store.delete_conversation(principal_id, conversation_id)
-        heads = self._workspace_heads
-        if deleted and session_id is not None and heads is not None:
-            await self._reclaim_heads(
-                lambda: heads.reclaim_session(owner_id=principal_id, session_id=session_id)
-            )
-        return deleted
+        deletion = await self._store.delete_conversation(principal_id, conversation_id)
+        await self._reclaim_deleted_session_heads(deletion)
+        return deletion.conversations > 0
 
     async def delete_all(self, user: UserContext | None) -> int:
         principal_id = owner_id_from_user(user)
-        sessions = await self._store.agent_sessions(principal_id)
-        deleted = await self._store.delete_all_conversations(principal_id)
-        heads = self._workspace_heads
-        if deleted and sessions and heads is not None:
-            await self._reclaim_heads(lambda: heads.reclaim_owner(owner_id=principal_id))
-        return deleted
+        deletion = await self._store.delete_all_conversations(principal_id)
+        await self._reclaim_deleted_session_heads(deletion)
+        return deletion.conversations
 
-    async def _reclaim_heads(self, operation: Callable[[], Awaitable[None]]) -> None:
-        """Best-effort disk cleanup: the conversation deletion already committed."""
+    async def _reclaim_deleted_session_heads(self, deletion: ConversationDeletion) -> None:
+        """Remove the head trees of the Sessions this deletion itself removed, and no others.
+
+        A Session the deletion left in place (a fork still routes to it) keeps its trees, and
+        so does one that no conversation holds: the trees follow the Session row.
+        """
+        for session in deletion.sessions:
+            await self._reclaim_session_heads(session.owner_id, session.session_id)
+
+    async def _reclaim_session_heads(self, principal_id: str, session_id: str) -> None:
+        """Best-effort disk cleanup: the database change this follows already committed.
+
+        A removal that fails here is logged with its Session and is not retried by this call; the
+        orphan sweep removes the head trees of a Session whose row is gone, once they are old
+        enough that no Run can still be writing them.
+        """
+        heads = self._workspace_heads
+        if heads is None:
+            return
         try:
-            await operation()
+            await heads.reclaim_session(owner_id=principal_id, session_id=session_id)
         except Exception:
-            logger.warning("Could not reclaim deleted Session workspace heads", exc_info=True)
+            logger.warning(
+                "Could not reclaim Session workspace heads for Session %s",
+                session_id,
+                exc_info=True,
+            )
 
     # ------------------------------------------------------------------
     # Reads
@@ -638,9 +731,10 @@ class WebConversationService:
         query: str,
         workspaces: Sequence[str],
         attachments: Sequence[WebAttachment] = (),
-        mode: str | None = None,
         requested_skill: str | None = None,
         effort: AnswerEffort | None = None,
+        timezone: str | None = None,
+        independent: bool = False,
         delivery: Literal["queue", "steer"] | None = None,
     ) -> WebAnswerSubmission | WebAnswerDelivery | None:
         """Create or replay one submission's run and its conversation entry.
@@ -659,9 +753,10 @@ class WebConversationService:
             query=query,
             workspaces=workspaces,
             attachments=attachments,
-            mode=mode,
             requested_skill=requested_skill,
             effort=effort,
+            timezone=timezone,
+            independent=independent,
         )
         replay = await self._store.replay_answer_turn(
             principal_id=principal_id,
@@ -673,7 +768,9 @@ class WebConversationService:
             return _submission(replay)
 
         if create_conversation:
-            seed = SubmissionSeed(head=_empty_head(principal_id, conversation_id))
+            seed = SubmissionSeed(
+                head=replace(_empty_head(principal_id, conversation_id), independent=independent)
+            )
         else:
             seed = await self._store.submission_seed(
                 principal_id,
@@ -682,10 +779,15 @@ class WebConversationService:
             )
             if seed is None:
                 return None
+            # Only a conversation's first turn chooses: a later one is accepted as the turn before
+            # it was, whatever the request says, so a conversation that began independent stays so.
+            if seed.parent_run_id is None:
+                seed = replace(seed, head=replace(seed.head, independent=independent))
         if not create_conversation:
             live = await self._store.live_answer_run(principal_id, conversation_id)
             if live is not None:
                 return await self._deliver_to_live_run(
+                    user,
                     principal_id,
                     conversation_id,
                     live=live,
@@ -698,9 +800,9 @@ class WebConversationService:
             workspaces=workspaces,
             seed=seed,
             attachments=attachments,
-            mode=mode,
             requested_skill=requested_skill,
             effort=effort,
+            timezone=timezone,
         )
 
         try:
@@ -755,6 +857,8 @@ class WebConversationService:
         objective: str | None = None,
         max_rounds: int | None = None,
         workspaces: Sequence[str] | None = None,
+        independent: bool = False,
+        timezone: str | None = None,
     ) -> ConversationGoal | None:
         """Run one human goal command for this conversation (create/edit/pause/resume/clear).
 
@@ -774,6 +878,14 @@ class WebConversationService:
         if self._goals is None:
             return None
         if action == "create":
+            # The choice is only the reader's for a conversation that has no turn yet: a conversation that
+            # has one is what it began as, and a round of its goal is accepted as that.
+            seed = await self._store.submission_seed(owner_id, conversation_id, attachment_limit=0)
+            independent = independent and seed is not None and seed.parent_run_id is None
+            # What the first round reads is the person's to query, whether they chose it or the
+            # conversation's own selection was taken: asked before the goal exists, so a refusal keeps none.
+            round_workspaces = await self._round_workspaces(owner_id, conversation_id, workspaces)
+            await self._answers.runs.require_query(user, round_workspaces)
             goal = await self._goals.create(
                 owner_id=owner_id,
                 session_id=session_id,
@@ -787,13 +899,36 @@ class WebConversationService:
                 conversation_id,
                 session_id,
                 goal,
-                await self._round_workspaces(owner_id, conversation_id, workspaces),
+                round_workspaces,
+                independent,
+                StartedBy(user),
+                timezone,
             )
+            if independent and goal.rounds_started == 0:
+                # A later trigger would start the round without the choice, which is the one thing an
+                # independent conversation cannot be given by default: the goal is not kept.
+                await self._goals.clear(owner_id=owner_id, session_id=session_id, run_id="")
+                raise GoalError(
+                    GOAL_ROUND_NOT_STARTED,
+                    "the goal's first round could not be started, so the goal was not created: "
+                    "try the command again",
+                )
         elif action == "clear":
             await self._drop_pending_goal_round(owner_id, conversation_id, session_id)
             await self._goals.clear(owner_id=owner_id, session_id=session_id, run_id="")
             return None
         else:
+            # A resume is the person present: what the Runtime Policies and the access rules say of them now
+            # is read before anything changes, so a document that cannot be read refuses it as it refuses
+            # their message, and the round it starts is accepted no wider than they are.
+            present: AcceptedPolicies | None = None
+            round_workspaces: tuple[str, ...] = ()
+            if action == "resume":
+                present = await self._answers.runs.read_policies(user)
+                round_workspaces = await self._round_workspaces(
+                    owner_id, conversation_id, workspaces
+                )
+                await self._answers.runs.require_query(user, round_workspaces)
             current = await self._goals.get(owner_id=owner_id, session_id=session_id)
             if current is None:
                 raise GoalError(GOAL_NOT_FOUND, "this conversation carries no goal")
@@ -811,7 +946,13 @@ class WebConversationService:
             )
             if action == "resume":
                 goal = await self._continue_resumed_goal(
-                    owner_id, conversation_id, session_id, goal
+                    owner_id,
+                    conversation_id,
+                    session_id,
+                    goal,
+                    started_by=StartedBy(user),
+                    present=present,
+                    workspaces=round_workspaces,
                 )
             elif action in ("pause", "edit"):
                 # A continuation admitted under the old phase or objective must not run: an edit
@@ -831,6 +972,9 @@ class WebConversationService:
         session_id: str,
         goal: Goal,
         workspaces: tuple[str, ...],
+        independent: bool = False,
+        started_by: StartedBy | None = None,
+        timezone: str | None = None,
     ) -> Goal:
         """Start the first round of a goal a human just created, and return the goal it moved.
 
@@ -847,6 +991,9 @@ class WebConversationService:
                 session_id=session_id,
                 conversation_id=conversation_id,
                 workspaces=workspaces,
+                independent=independent,
+                timezone=timezone,
+                started_by=started_by,
             )
         except Exception:
             logger.warning(
@@ -901,6 +1048,16 @@ class WebConversationService:
             return False
         conversation_id = await self._store.conversation_for_session(owner_id, session_id)
         if conversation_id is None:
+            return False
+        if await self._store.pending_goal_round(owner_id, conversation_id) is not None:
+            # Its first round was admitted and is held for a place: ``start_waiting_turns`` starts it,
+            # and admitting another beside it would only be returned.
+            return False
+        seed = await self._store.submission_seed(owner_id, conversation_id, attachment_limit=0)
+        if seed is None or seed.parent_run_id is None:
+            # A conversation with no turn has nothing the round could be accepted under but a person's
+            # command, which made the goal and failed to start it: only they can start it (a pause and a
+            # resume), and looking again every minute finds the same.
             return False
         workspaces = await self._conversation_workspaces(owner_id, conversation_id)
         try:
@@ -1018,14 +1175,24 @@ class WebConversationService:
             )
 
     async def _continue_resumed_goal(
-        self, owner_id: str, conversation_id: str, session_id: str, goal: Goal
+        self,
+        owner_id: str,
+        conversation_id: str,
+        session_id: str,
+        goal: Goal,
+        *,
+        started_by: StartedBy,
+        present: AcceptedPolicies | None,
+        workspaces: tuple[str, ...],
     ) -> Goal:
         """Turn an idle human resume into the goal's next round, and return the goal it moved.
 
-        A resumed goal with a parent Run continues from that Run's conversation turn; a goal with
-        no prior Run (created then paused before anything ran) starts immediately through the
-        no-parent entry point. A failure here leaves the goal active: the next settlement or
-        trigger still starts its round.
+        The person is present, so the round is accepted under the narrower of what the conversation was
+        and what they are now (``present``), over the workspaces they selected, or the conversation's own
+        where they selected none. A resumed goal with a parent Run continues from that Run's conversation
+        turn; a goal with no prior Run (created then paused before anything ran) starts immediately through
+        the no-parent entry point. A failure here leaves the goal active: the next settlement or trigger
+        still starts its round.
         """
         if self._goal_rounds is None:
             return goal
@@ -1036,13 +1203,16 @@ class WebConversationService:
                     owner_id=owner_id,
                     session_id=session_id,
                     parent_run_id=seed.parent_run_id,
+                    policies=present,
+                    workspaces=workspaces,
                 )
             else:
                 await self._goal_rounds.continue_created_goal(
                     owner_id=owner_id,
                     session_id=session_id,
                     conversation_id=conversation_id,
-                    workspaces=await self._conversation_workspaces(owner_id, conversation_id),
+                    workspaces=workspaces,
+                    started_by=started_by,
                 )
         except Exception:
             logger.warning(
@@ -1064,6 +1234,8 @@ class WebConversationService:
         input: str,
         *,
         workspaces: Sequence[str] | None = None,
+        independent: bool = False,
+        timezone: str | None = None,
     ) -> ConversationCommand | None:
         """Execute one registered server-owned command for an owned conversation.
 
@@ -1071,8 +1243,11 @@ class WebConversationService:
         runs, so an unknown conversation is the same opaque miss as every other owned
         read. Execution returns the reader-facing canonical text and its tone; a refused
         command is a result too, persisted exactly like a successful one. ``input`` is
-        stored exactly as the caller sent it. ``None`` means the conversation is not this
-        principal's.
+        stored exactly as the caller sent it. ``independent`` is the reader's choice for a
+        conversation with no turn yet, which a goal's first round is: it is accepted independent of
+        the owner's other conversations, and so is everything after it. ``timezone`` is the zone the
+        reader's browser is in: a goal's first round states its start in it, as an answer does.
+        ``None`` means the conversation is not this principal's.
         """
         if name not in WEB_COMMAND_NAMES:
             raise UnknownConversationCommand(name)
@@ -1081,7 +1256,7 @@ class WebConversationService:
         if session_id is None:
             return None
         result, tone, result_data = await self._execute_goal_command(
-            user, conversation_id, input, workspaces
+            user, conversation_id, input, workspaces, independent, timezone
         )
         return await self._store.append_command(
             owner_id,
@@ -1120,13 +1295,18 @@ class WebConversationService:
 
         The queue is the holding place for a send that arrives while a Run is live: the
         message is not a Run, it is delivered as one next-turn prompt after that Run
-        settles.
+        settles. The person is present, so what the Runtime Policies and the access rules
+        say of them now is kept with it, and the turn is accepted under the narrower of
+        that and the conversation's record.
         """
         text = content.strip()
         if not text:
             raise ApplicationInputError("a queued message must not be blank")
         return await self._store.append_queued_message(
-            owner_id_from_user(user), conversation_id, content=text
+            owner_id_from_user(user),
+            conversation_id,
+            content=text,
+            policies=await self._answers.runs.read_policies(user),
         )
 
     async def edit_queued(
@@ -1173,6 +1353,7 @@ class WebConversationService:
 
     async def _deliver_to_live_run(
         self,
+        user: UserContext | None,
         principal_id: str,
         conversation_id: str,
         *,
@@ -1205,20 +1386,23 @@ class WebConversationService:
                     control_sequence=receipt.control_sequence,
                 )
         queued = await self._store.append_queued_message(
-            principal_id, conversation_id, content=query
+            principal_id,
+            conversation_id,
+            content=query,
+            policies=await self._answers.runs.read_policies(user),
         )
         if queued is None:
             return None
         return WebAnswerDelivery(mode="queue", queued=queued)
 
-    async def _drop_or_deliver_goal_round(
-        self, owner_id: str, conversation_id: str, parent_run_id: str
-    ) -> bool:
+    async def _drop_or_deliver_goal_round(self, owner_id: str, conversation_id: str) -> bool:
         """Deliver the pending goal continuation under the same fenced acceptance path.
 
         Human queue entries win: this runs only when the human queue is empty. A goal that is no
         longer active drops its request instead of continuing a line the human stopped; the
         durable phase is the whole continuation permission, so no process activation is consulted.
+        The limit the Run it continues was accepted under is full when ``ActiveRunLimitError``
+        comes out: the round stays pending, and the caller says what that means to it.
         """
         pending = await self._store.pending_goal_round(owner_id, conversation_id)
         if pending is None:
@@ -1251,43 +1435,69 @@ class WebConversationService:
         seed = await self._store.submission_seed(owner_id, conversation_id, attachment_limit=0)
         if seed is None:
             return False
+        # A round a person's command made (a resume, a goal created at the limit) is accepted under the
+        # narrower of what the conversation was and what they were then; a goal's own next round, under
+        # the conversation's record alone.
+        policies = accepted_under(seed.policies, pending.policies)
+        if policies is None:
+            # Nobody submits a goal's next round, and the values of the Run it continues are not
+            # known: it waits, still pending, for a person's turn, which records them.
+            await self._unrecorded(
+                owner_id, conversation_id, "goal round", newest_run_id=seed.parent_run_id
+            )
+            return False
         prepared = _prepare_submission(
             query=pending.content,
             workspaces=pending.workspaces or ("default",),
             seed=seed,
             attachments=(),
-            mode="research",
+            timezone=pending.timezone or seed.timezone,
             continuation_kind="goal_round",
             goal_id=pending.goal_id,
             goal_revision=pending.goal_revision,
             goal_round=pending.goal_round,
         )
-        accepted = await self._answers.runs.accept(
-            request=prepared.request,
-            owner_id=owner_id,
-            caller=None,
-            idempotency_key=_goal_delivery_submission_id(conversation_id, pending.request_id),
-            idempotency_fingerprint=_web_answer_request_fingerprint(
-                conversation_id=conversation_id,
-                query=pending.content,
-                workspaces=prepared.request.workspaces,
-                attachments=(),
-                mode="research",
-            ),
-            acceptor=_WebAnswerAcceptor(
-                store=self._store,
-                conversation_id=conversation_id,
-                title_hint=None,
-                create_conversation=False,
-                goal_round_guard=GoalRoundGuard(
-                    request_id=pending.request_id,
-                    prompt_digest=pending.prompt_digest,
-                    goal_id=pending.goal_id,
-                    goal_revision=pending.goal_revision,
-                    goal_round=pending.goal_round,
+        try:
+            accepted = await self._answers.runs.accept(
+                request=prepared.request,
+                owner_id=owner_id,
+                caller=None,
+                policies=policies,
+                idempotency_key=_goal_delivery_submission_id(conversation_id, pending.request_id),
+                idempotency_fingerprint=_web_answer_request_fingerprint(
+                    conversation_id=conversation_id,
+                    query=pending.content,
+                    workspaces=prepared.request.workspaces,
+                    attachments=(),
                 ),
-            ),
-        )
+                acceptor=_WebAnswerAcceptor(
+                    store=self._store,
+                    conversation_id=conversation_id,
+                    title_hint=None,
+                    create_conversation=False,
+                    goal_round_guard=GoalRoundGuard(
+                        request_id=pending.request_id,
+                        prompt_digest=pending.prompt_digest,
+                        goal_id=pending.goal_id,
+                        goal_revision=pending.goal_revision,
+                        goal_round=pending.goal_round,
+                    ),
+                ),
+            )
+        except WorkspaceAccessRevokedError as refusal:
+            # The round is dropped and its admission returned; the goal, blocked, waits for its owner.
+            await self._refund_dropped_round(owner_id, conversation_id, session_id, pending, goal)
+            current = await self._goals.get(owner_id=owner_id, session_id=session_id)
+            if current is not None and current.id == goal.id:
+                await self._goals.block_access_lost(
+                    owner_id=owner_id,
+                    session_id=session_id,
+                    goal_id=current.id,
+                    revision=current.revision,
+                    reason=access_lost_reason(refusal),
+                )
+            logger.warning(ACCESS_REFUSED_WARNING, conversation_id, "goal round", refusal)
+            return False
         if accepted is None:
             # The fenced transaction refused (paused/cleared/replaced/moved goal, or another
             # delivery won): drop the continuation and return its admission only if this call
@@ -1310,24 +1520,48 @@ class WebConversationService:
         parent_run_id: str,
         workspaces: Sequence[str],
     ) -> bool:
-        """Deliver the conversation's queued messages as one next-turn Run.
+        """Deliver the conversation's queued messages, or a goal's next round, as one next-turn Run.
 
         Called by the settlement driver, never by a request: the parent Run has ended, the
         queue is the reader's work that was waiting behind it, and the new Run is a normal
         conversation turn parented to that Run. The submission id is derived from the
         conversation and the oldest queued message, so a retried delivery replays instead of
         starting a second turn. The accept's own transaction removes the delivered rows by id, so
-        a message that arrived in the meantime keeps its place for the next turn.
+        a message that arrived in the meantime keeps its place for the next turn. A turn the limit
+        of the Run it follows keeps from starting leaves the words queued and the round pending:
+        ``start_waiting_turns`` starts them once a place is free.
         """
         turn = await self._store.find_turn_by_run(owner_id, parent_run_id)
         if turn is None or not turn.conversation_id:
             return False
-        conversation_id = turn.conversation_id
+        try:
+            return await self._start_held_turn(owner_id, turn.conversation_id, workspaces)
+        except _LIMITS:
+            return False
+
+    async def _start_held_turn(
+        self, owner_id: str, conversation_id: str, workspaces: Sequence[str]
+    ) -> bool:
+        """Start the turn the reader's queued messages are, else the one a goal's next round is.
+
+        ``ActiveRunLimitError`` comes out when the limit the Run it follows was accepted under is
+        full: the words stay queued, and the caller says what that means to it.
+        """
         messages = await self._store.queue_messages(owner_id, conversation_id)
         if not messages:
-            return await self._drop_or_deliver_goal_round(owner_id, conversation_id, parent_run_id)
+            return await self._drop_or_deliver_goal_round(owner_id, conversation_id)
         seed = await self._store.submission_seed(owner_id, conversation_id, attachment_limit=0)
         if seed is None:
+            return False
+        # The reader was present when each message was queued: the turn is accepted under the narrower
+        # of what the conversation was and what they were then.
+        policies = accepted_under(seed.policies, *(message.policies for message in messages))
+        if policies is None:
+            # The reader's words stay queued, as they do behind a live Run, until a person's turn
+            # records the values the next one is accepted under.
+            await self._unrecorded(
+                owner_id, conversation_id, "queued message", newest_run_id=seed.parent_run_id
+            )
             return False
         query = _coalesced_queue_prompt(messages)
         submission_id = str(
@@ -1341,6 +1575,7 @@ class WebConversationService:
             workspaces=workspaces,
             seed=seed,
             attachments=(),
+            timezone=seed.timezone,
         )
         fingerprint = _web_answer_request_fingerprint(
             conversation_id=conversation_id,
@@ -1348,24 +1583,285 @@ class WebConversationService:
             workspaces=workspaces,
             attachments=(),
         )
-        accepted = await self._answers.runs.accept(
-            request=prepared.request,
-            owner_id=owner_id,
-            caller=None,
-            idempotency_key=submission_id,
-            idempotency_fingerprint=fingerprint,
-            acceptor=_WebAnswerAcceptor(
-                store=self._store,
-                conversation_id=conversation_id,
-                title_hint=None,
-                create_conversation=False,
-                queue_guard=QueuedDeliveryGuard(
-                    message_ids=tuple(message.message_id for message in messages),
-                    digest=queued_delivery_digest(messages),
+        try:
+            accepted = await self._answers.runs.accept(
+                request=prepared.request,
+                owner_id=owner_id,
+                caller=None,
+                policies=policies,
+                idempotency_key=submission_id,
+                idempotency_fingerprint=fingerprint,
+                acceptor=_WebAnswerAcceptor(
+                    store=self._store,
+                    conversation_id=conversation_id,
+                    title_hint=None,
+                    create_conversation=False,
+                    queue_guard=QueuedDeliveryGuard(
+                        message_ids=tuple(message.message_id for message in messages),
+                        digest=queued_delivery_digest(messages),
+                    ),
                 ),
-            ),
-        )
+            )
+        except WorkspaceAccessRevokedError as refusal:
+            await self._refused(
+                owner_id,
+                conversation_id,
+                "queued message",
+                refusal,
+                newest_run_id=seed.parent_run_id,
+            )
+            return False
         return accepted is not None
+
+    async def start_waiting_turns(self, owner_id: str, *, at_most: int | None = None) -> int:
+        """Start the turns the owner's limit held back, the one that waited longest first.
+
+        A turn nobody submits (the reader's queued messages, a goal's next round, a message that
+        asked for a turn) is started when the Run before it settles, and a limit of working
+        Answers the owner is at refuses it then: the words stay queued, the round stays pending,
+        the message stays unanswered. Nothing about that conversation changes when another one's
+        Run ends, so this is what looks for them. It is called when any Run of the owner ends and
+        the recovery sweep calls it, so a turn is not lost to a process that died first. It reads
+        the conversations that are held back, oldest first, and starts what the limit lets in:
+        ``at_most`` of them (a place freed is one), or every one the limit allows. The first turn
+        the limit refuses ends the look, so a newer turn never starts ahead of an older one the
+        limit keeps waiting. Each turn is accepted exactly as the settlement would have, under the
+        values of the Run it continues.
+
+        What the access rules refuse is kept on the conversation, and a look skips it while the same
+        rules hold and nothing there has changed, so a page that only holds refused conversations is
+        read past (up to a bound, the next look going on from the marks it left) and the one behind
+        them is found. Returns how many were started.
+        """
+        still = (await self._answers.runs.rules_fingerprint(), _UNRECORDED)
+        started = 0
+        cursor: WaitingCursor | None = None
+        for _ in range(_WAITING_TURN_PAGES):
+            page = await self._store.waiting_turns(
+                owner_id, limit=_WAITING_TURNS_READ, after=cursor, refused_under=still
+            )
+            for waiting in page:
+                try:
+                    began = await self._start_waiting_turn(owner_id, waiting)
+                except _LIMITS:
+                    return (
+                        started  # the next would meet the same limit: not tried, nor logged, each
+                    )
+                except SessionWorkBusyError:
+                    continue  # a Run took the Session since it was read: its settlement delivers
+                except Exception:
+                    logger.warning(
+                        "Could not start the waiting turn of conversation %s",
+                        waiting.conversation_id,
+                        exc_info=True,
+                    )
+                    continue
+                if began:
+                    started += 1
+                    if at_most is not None and started >= at_most:
+                        return started
+            if len(page) < _WAITING_TURNS_READ:
+                break
+            cursor = page[-1].cursor
+        return started
+
+    async def owners_with_waiting_turns(self) -> tuple[str, ...]:
+        """The owners that have a turn held back that something could start: where a sweep looks."""
+        still = (await self._answers.runs.rules_fingerprint(), _UNRECORDED)
+        return await self._store.owners_with_waiting_turns(refused_under=still)
+
+    async def _refused(
+        self,
+        owner_id: str,
+        conversation_id: str,
+        what: str,
+        refusal: WorkspaceAccessRevokedError,
+        *,
+        newest_run_id: str | None,
+    ) -> None:
+        """Keep, and say once, that what waited in a conversation was not started because the access rules refuse it.
+
+        Its owner lost the workspaces, or nobody has confirmed who it runs for in too long, or the rules
+        changed to look at what nobody confirmed, and a message from them in the conversation renews it.
+
+        It stays where it was (the words queued, the wake unanswered), marked on the conversation with the
+        rules and the newest Run it was refused under: a look skips it while those hold and nothing there
+        changes, and looks again when they do. The owner is told when that is news, which the mark says,
+        so no process, however many or however often restarted, tells it twice.
+        """
+        fresh = await self._store.mark_turn_refused(
+            owner_id,
+            conversation_id,
+            run_id=newest_run_id,
+            under=await self._answers.runs.rules_fingerprint(),
+        )
+        logger.warning(ACCESS_REFUSED_WARNING, conversation_id, what, refusal)
+        if fresh and self._notices is not None:
+            await self._notices.raise_notice(
+                CONVERSATION_TURN_REFUSED.draft(
+                    Audience.owned_by(owner_id),
+                    conversation_id,
+                    ConversationTurnParams(),
+                    target=Target.conversation(conversation_id),
+                )
+            )
+
+    async def _unrecorded(
+        self, owner_id: str, conversation_id: str, what: str, *, newest_run_id: str | None
+    ) -> None:
+        """Keep that what waits cannot start for want of a record, until a person's turn changes that."""
+        await self._store.mark_turn_refused(
+            owner_id, conversation_id, run_id=newest_run_id, under=_UNRECORDED
+        )
+        logger.warning(UNRECORDED_POLICIES_WARNING, conversation_id, what)
+
+    async def _start_waiting_turn(self, owner_id: str, waiting: WaitingTurn) -> bool:
+        """Start one held-back conversation's turn in the order a settlement does: what the reader
+        queued, a goal's next round, and a message that asked for a turn last."""
+        if waiting.held:
+            workspaces = await self._conversation_workspaces(owner_id, waiting.conversation_id)
+            return await self._start_held_turn(owner_id, waiting.conversation_id, workspaces)
+        return await self._start_wake(owner_id, waiting.conversation_id) == "woken"
+
+    async def wake_after_settlement(self, owner_id: str, *, parent_run_id: str) -> bool:
+        """Start the turn a message asked for, once a Run that held a Session has ended: the last of
+        what a settlement may start, after the reader's queue and a goal's next round.
+
+        A Session runs one turn at a time whichever of its conversations (its lanes) the turn is
+        of, so a wake that found the Session busy waits for the end of any Run of it, and every
+        conversation of the Session is looked at here, the one that has waited longest first. At
+        most one turn is started: the next settlement looks again.
+        """
+        if self._message_wakes is None:
+            return False
+        turn = await self._store.find_turn_by_run(owner_id, parent_run_id)
+        if turn is None or not turn.conversation_id:
+            return False
+        waiting = await self._message_wakes.pending_wake_conversations(
+            owner_id=owner_id, conversation_id=turn.conversation_id
+        )
+        for conversation_id in waiting:
+            outcome = await self.wake_for_messages(owner_id, conversation_id)
+            if outcome != "delivered":
+                return outcome == "woken"
+        return False
+
+    async def wake_for_messages(
+        self, owner_id: str, conversation_id: str
+    ) -> Literal["woken", "queued", "delivered"]:
+        """Start the turn that reads the messages which asked to wake a conversation.
+
+        Only the wakes no turn of the conversation was started after count: a turn a person typed in
+        the meantime reads what arrived before it, and nothing more is started. The turn is the next
+        one of the conversation, started by the harness the way a Schedule's Fire is, with a fixed
+        question (what the messages say, and who sent them, are in the Run's context as data, never in
+        the words a Run takes as the reader's). ``queued`` is the Session working: the turn is started
+        by the settlement of the Run that holds it (``wake_after_settlement``), never by steering the
+        live Run, which takes words as the reader's. A conversation the owner's limits keep from
+        starting another Run, or one begun independent, which reads no message, is ``delivered``; the
+        wake of the first stays, and ``start_waiting_turns`` starts its turn once a place is free.
+        So is one whose newest Run kept no record of the Runtime Policy values it was accepted under:
+        the turn is accepted under the target's own newest Run's values (never the sender's), and
+        without them none is started. Nothing here raises for a turn that cannot be started: the
+        message is kept either way.
+        """
+        try:
+            return await self._start_wake(owner_id, conversation_id)
+        except _LIMITS:
+            return "delivered"
+
+    async def _start_wake(
+        self, owner_id: str, conversation_id: str
+    ) -> Literal["woken", "queued", "delivered"]:
+        """``wake_for_messages``, except that the limit the target's newest Run was accepted under
+        comes out as ``ActiveRunLimitError`` for the caller to say what it means."""
+        if self._message_wakes is None:
+            return "delivered"
+        pending = await self._message_wakes.pending_wakes(
+            owner_id=owner_id, conversation_id=conversation_id
+        )
+        if not pending:
+            return "delivered"
+        seed = await self._store.submission_seed(owner_id, conversation_id, attachment_limit=0)
+        if seed is None or seed.head.independent:
+            return "delivered"
+        # A Run asked for this turn: it is accepted under the narrower of what the conversation was and
+        # what the Runs that sent the wakes were, so a Run held tight cannot start work in a conversation
+        # that was recorded wider.
+        senders = await self._message_wakes.pending_wake_senders(
+            owner_id=owner_id, conversation_id=conversation_id
+        )
+        sent_under = await self._store.run_policies(owner_id, senders) if senders else {}
+        if any(values is None for values in sent_under.values()):
+            logger.warning(UNRECORDED_SENDER_WARNING, conversation_id)
+            await self._store.mark_turn_refused(
+                owner_id, conversation_id, run_id=seed.parent_run_id, under=_UNRECORDED
+            )
+            return "delivered"
+        # A Run is not a person who is here: without the conversation's record nothing says how wide it
+        # was, so a wake starts nothing there until a person's turn records it.
+        policies = (
+            None if seed.policies is None else accepted_under(seed.policies, *sent_under.values())
+        )
+        if policies is None:
+            await self._unrecorded(
+                owner_id, conversation_id, "message wake", newest_run_id=seed.parent_run_id
+            )
+            return "delivered"
+        workspaces = await self._conversation_workspaces(owner_id, conversation_id)
+        query = message_wake_prompt()
+        prepared = _prepare_submission(
+            query=query,
+            workspaces=workspaces,
+            seed=seed,
+            attachments=(),
+            timezone=seed.timezone,
+            continuation_kind=MESSAGE_WAKE_KIND,
+        )
+        try:
+            accepted = await self._answers.runs.accept(
+                request=prepared.request,
+                owner_id=owner_id,
+                caller=None,
+                policies=policies,
+                # One key for the set of wakes the turn answers, and the fingerprint of the same
+                # request: two senders who wake the conversation together name the same turn when
+                # they see the same wakes and two different ones when they do not, and neither
+                # meets the other's key with another request.
+                idempotency_key=str(
+                    uuid5(
+                        NAMESPACE_URL,
+                        f"dlightrag-message-wake:{conversation_id}:{','.join(pending)}",
+                    )
+                ),
+                idempotency_fingerprint=_web_answer_request_fingerprint(
+                    conversation_id=conversation_id,
+                    query=query,
+                    workspaces=workspaces,
+                    attachments=(),
+                ),
+                acceptor=_WebAnswerAcceptor(
+                    store=self._store,
+                    conversation_id=conversation_id,
+                    title_hint=None,
+                    create_conversation=False,
+                ),
+            )
+        except SessionWorkBusyError:
+            return "queued"
+        except IdempotencyKeyConflict:
+            # Another sender's wake already took the key: that turn reads these messages too.
+            return "woken"
+        except WorkspaceAccessRevokedError as refusal:
+            await self._refused(
+                owner_id,
+                conversation_id,
+                "message wake",
+                refusal,
+                newest_run_id=seed.parent_run_id,
+            )
+            return "delivered"
+        return "woken" if accepted is not None else "delivered"
 
     async def _execute_goal_command(
         self,
@@ -1373,6 +1869,8 @@ class WebConversationService:
         conversation_id: str,
         raw_input: str,
         workspaces: Sequence[str] | None = None,
+        independent: bool = False,
+        timezone: str | None = None,
     ) -> tuple[str, CommandTone, dict[str, Any] | None]:
         """Run one parsed ``goal`` command and return its text, tone, and structured payload.
 
@@ -1402,6 +1900,8 @@ class WebConversationService:
                 objective=parsed.objective,
                 max_rounds=parsed.max_rounds,
                 workspaces=workspaces,
+                independent=independent,
+                timezone=timezone,
             )
         except GoalError as error:
             return (
@@ -1427,6 +1927,7 @@ class WebConversationService:
         goal_id: str,
         goal_revision: int,
         goal_round: int,
+        policies: AcceptedPolicies | None = None,
     ) -> GoalRoundReservation | None:
         """Reserve the goal continuation as the conversation's next turn; None when not Web.
 
@@ -1435,7 +1936,9 @@ class WebConversationService:
         rest. The row names the goal and admitted round it serves, so a continuation whose goal
         was paused, edited, cleared or replaced is dropped instead of continuing stale work. The
         returned reservation carries the row's own request identity, which is the only thing the
-        driver may later withdraw.
+        driver may later withdraw. ``policies`` is what the person whose command made the round
+        (a resume) is under: the round is accepted under the narrower of that and the conversation's
+        record, and a goal's own next round, which nobody triggers, gives none.
         """
         linked = await self._store.find_turn_by_run(owner_id, parent_run_id)
         if linked is None or not linked.conversation_id:
@@ -1455,6 +1958,7 @@ class WebConversationService:
             goal_id=goal_id,
             goal_revision=goal_revision,
             goal_round=goal_round,
+            policies=policies,
         )
         if not reserved:
             return None
@@ -1503,16 +2007,31 @@ class WebConversationService:
         goal_id: str,
         goal_revision: int,
         goal_round: int,
+        independent: bool = False,
+        timezone: str | None = None,
+        started_by: StartedBy | None = None,
     ) -> bool:
         """Start a goal round as this conversation's next turn, with no parent Run required.
 
         This is the Web driver's first-round entry point: a conversation is its Agent Session from
-        creation, so a goal created in a fresh conversation's round is an ordinary research turn
+        creation, so a goal created in a fresh conversation's round is an ordinary turn
         parented to nothing. The round arrives as a Web turn immediately (no queue, no live Run to
         deliver behind), and its submission id is derived from the round prompt, so a retried
         delivery replays instead of opening a second round. ``False`` means no turn was created:
         the conversation vanished, the prompt was blank, another Run holds the Session, or the
         acceptance found the turn already stored for this submission.
+
+        ``started_by`` is the person whose ``/goal`` command starts the round: the Runtime Policies are read
+        for them, as for their message. Without it nobody submits the round (the recovery of a goal whose
+        first round was lost), and it is accepted under the values the conversation's newest Run was, so a
+        conversation that has none starts none. Where a limit is full, a round a person's command made is
+        held as the conversation's next turn (with what that person is under) and ``True`` is returned: it
+        starts when a place is free.
+
+        ``timezone`` is the zone the command's browser is in, which the round states its start in beside
+        UTC, and every round after it takes from it. A round that arrives with none (the recovery of a goal
+        whose first round was lost, a resume) is for whoever wrote last, in the zone of the conversation's
+        newest Run.
         """
         content = prompt.strip()
         if not content:
@@ -1520,23 +2039,32 @@ class WebConversationService:
         seed = await self._store.submission_seed(owner_id, conversation_id, attachment_limit=0)
         if seed is None:
             return False
+        if started_by is None and seed.policies is None:
+            logger.warning(UNRECORDED_POLICIES_WARNING, conversation_id, "goal round")
+            return False
+        # As a first turn does, only the conversation's first turn chooses; a later round is
+        # accepted as the turn before it was.
+        if independent and seed.parent_run_id is None:
+            seed = replace(seed, head=replace(seed.head, independent=True))
         prepared = _prepare_submission(
             query=content,
             workspaces=workspaces or ("default",),
             seed=seed,
             attachments=(),
-            mode="research",
+            timezone=timezone if timezone is not None else seed.timezone,
             continuation_kind="goal_round",
             goal_id=goal_id,
             goal_revision=goal_revision,
             goal_round=goal_round,
         )
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        independent_choice = independent and seed.parent_run_id is None
         try:
             accepted = await self._answers.runs.accept(
                 request=prepared.request,
                 owner_id=owner_id,
-                caller=None,
+                caller=None if started_by is None else started_by.caller,
+                policies=None if started_by is not None else seed.policies,
                 idempotency_key=str(
                     uuid5(
                         NAMESPACE_URL,
@@ -1549,7 +2077,6 @@ class WebConversationService:
                     query=content,
                     workspaces=prepared.request.workspaces,
                     attachments=(),
-                    mode="research",
                 ),
                 acceptor=_WebAnswerAcceptor(
                     store=self._store,
@@ -1562,6 +2089,27 @@ class WebConversationService:
             # The driver treats a False as "no round started" and releases its admission; the
             # Session's live Run is its next trigger, not a reason to fail the command.
             return False
+        except _LIMITS:
+            if started_by is None or independent_choice:
+                # Nobody is here to hold it for (the recovery of a lost first round tries again), or the
+                # reader's choice to be independent would be lost to whatever delivers it later.
+                return False
+            # A place the limit holds is a wait, not a failure: the round is the conversation's own next turn,
+            # held with what the person is under, and starts when a place is free, which a conversation with
+            # no turn yet has no Run to settle for.
+            return await self._store.enqueue_goal_round(
+                owner_id,
+                conversation_id,
+                request_id=str(uuid4()),
+                content=content,
+                prompt_digest=digest,
+                workspaces=prepared.request.workspaces,
+                goal_id=goal_id,
+                goal_revision=goal_revision,
+                goal_round=goal_round,
+                policies=await self._answers.runs.read_policies(started_by.caller),
+                timezone=timezone,
+            )
         return accepted is not None
 
     async def ensure_scheduled_conversation(
@@ -1585,7 +2133,13 @@ class WebConversationService:
         seed = await self._store.submission_seed(owner_id, conversation_id, attachment_limit=0)
         if seed is None:
             raise ApplicationNotFoundError("the conversation this Schedule keeps is gone")
-        return ScheduledConversation(conversation_id, seed.head.agent_session_id)
+        return ScheduledConversation(
+            conversation_id, seed.head.agent_session_id, seed.head.agent_lane_id
+        )
+
+    async def mark_quiet(self, *, owner_id: str, run_id: str) -> None:
+        """Keep on a Schedule's turn that its Run told its owner nothing, so the page folds it."""
+        await self._store.mark_turn_quiet(owner_id, run_id)
 
     async def replay_scheduled_turn(
         self, *, caller: UserContext, idempotency_key: str
@@ -1610,9 +2164,11 @@ class WebConversationService:
         conversation_id: str | None,
         query: str,
         workspaces: Sequence[str],
-        mode: str,
         title: str,
+        timezone: str | None = None,
         goal: ScheduledGoalRound | None = None,
+        independent: bool = False,
+        confirmed_at: datetime.datetime | None = None,
     ) -> ScheduledTurn:
         """Start a Schedule's fire as a conversation turn, as ``caller``, with nobody typing it.
 
@@ -1625,12 +2181,23 @@ class WebConversationService:
 
         With ``goal`` the turn is that goal's round, as the Web ``/goal`` command's first round is:
         a ``goal_round`` Run carrying the goal's identity, so the goal driver settles it as a round.
+
+        ``timezone`` is the Schedule's own zone, which the Run states its start in beside UTC: the
+        turn is for the Schedule's owner at the hour the Schedule keeps, not for whoever last wrote in
+        the conversation.
+
+        ``independent`` is the Schedule's: the conversation its first fire opens begins independent of
+        the owner's others (so does a goal fire's, made before its first turn), and every turn after it
+        is accepted as the conversation began. ``confirmed_at`` is when its owner last confirmed the identity
+        it acts as, which the Runs nobody submits after the fire are trusted on, and not the fire's own time.
         """
         owner_id = owner_id_from_user(caller)
         create_conversation = conversation_id is None
         if conversation_id is None:
             conversation_id = _new_conversation_id(owner_id, idempotency_key)
-            seed = SubmissionSeed(head=_empty_head(owner_id, conversation_id))
+            seed = SubmissionSeed(
+                head=replace(_empty_head(owner_id, conversation_id), independent=independent)
+            )
         else:
             existing = await self._store.submission_seed(
                 owner_id, conversation_id, attachment_limit=0
@@ -1638,12 +2205,15 @@ class WebConversationService:
             if existing is None:
                 raise ApplicationNotFoundError("the conversation this Schedule keeps is gone")
             seed = existing
+            if independent and seed.parent_run_id is None:
+                # A goal fire made its conversation before its first turn, which begins it.
+                seed = replace(seed, head=replace(seed.head, independent=True))
         prepared = _prepare_submission(
             query=query,
             workspaces=workspaces,
             seed=seed,
             attachments=(),
-            mode=mode,
+            timezone=timezone,
             continuation_kind="scheduled" if goal is None else "goal_round",
             goal_id=None if goal is None else goal.goal_id,
             goal_revision=None if goal is None else goal.goal_revision,
@@ -1654,12 +2224,13 @@ class WebConversationService:
             owner_id=owner_id,
             caller=caller,
             idempotency_key=idempotency_key,
+            confirmed_at=confirmed_at,
             idempotency_fingerprint=_web_answer_request_fingerprint(
                 conversation_id=conversation_id,
                 query=query,
                 workspaces=workspaces,
                 attachments=(),
-                mode=mode,
+                independent=seed.head.independent,
             ),
             acceptor=_WebAnswerAcceptor(
                 store=self._store,
@@ -1814,13 +2385,27 @@ def _goal_delivery_submission_id(conversation_id: str, request_id: str) -> str:
     )
 
 
+class MessageWakes(Protocol):
+    """The messages that asked for a conversation to be woken and that no turn was started after."""
+
+    async def pending_wakes(self, *, owner_id: str, conversation_id: str) -> tuple[str, ...]: ...
+
+    async def pending_wake_senders(
+        self, *, owner_id: str, conversation_id: str
+    ) -> tuple[str, ...]: ...
+
+    async def pending_wake_conversations(
+        self, *, owner_id: str, conversation_id: str
+    ) -> tuple[str, ...]: ...
+
+
 def _prepare_submission(
     *,
     query: str,
     workspaces: Sequence[str],
     seed: SubmissionSeed,
     attachments: Sequence[WebAttachment],
-    mode: str | None = None,
+    timezone: str | None,
     requested_skill: str | None = None,
     effort: AnswerEffort | None = None,
     continuation_kind: str | None = None,
@@ -1833,8 +2418,10 @@ def _prepare_submission(
     The submission names the conversation's newest Run as its parent: a Web turn is a
     line append, and recording that once is cheaper than leaving lineage implied by
     turn order. Memory does not travel on it — the Session owns that (ADR 0022) — so
-    the submission keeps its own mode, effort, attachments, and workspaces rather than
-    inheriting the parent's.
+    the submission keeps its own effort, attachments, and workspaces rather than
+    inheriting the parent's. ``timezone`` is the one fact it states of whoever it is for: the zone a
+    person's own submission named, the Schedule's for a Fire, and the conversation's own (``seed``) for
+    a Run nobody submits, which is started for the person who last did.
     """
     request = AnswerRequest(
         query=query,
@@ -1847,9 +2434,10 @@ def _prepare_submission(
         workspaces=tuple(workspaces),
         history=(),
         semantic_highlights=True,
-        mode=mode,
         requested_skill=requested_skill,
         effort=effort,
+        timezone=timezone,
+        independent=seed.head.independent,
         resources=tuple(
             ResourceInput(
                 filename=attachment.filename,
@@ -1884,18 +2472,20 @@ def _web_answer_request_fingerprint(
     query: str,
     workspaces: Sequence[str],
     attachments: Sequence[WebAttachment],
-    mode: str | None = None,
     requested_skill: str | None = None,
     effort: AnswerEffort | None = None,
+    timezone: str | None = None,
+    independent: bool = False,
 ) -> str:
     """Hash only the stable browser submission, before conversation enrichment."""
     return run_request_fingerprint(
         {
             "conversation_id": conversation_id,
             "query": query,
-            "mode": mode or "auto",
             "requested_skill": requested_skill or "",
             "effort": effort or "",
+            "timezone": timezone or "",
+            "independent": independent,
             "workspaces": list(workspaces),
             "attachments": [
                 {

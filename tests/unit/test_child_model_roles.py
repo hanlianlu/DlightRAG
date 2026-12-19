@@ -58,14 +58,14 @@ from dlightrag.engine.rag.retrieval.models import (
     RetrievalOptions,
 )
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
+from tests.support.answer_service import build_answer_executor
 from tests.support.assembly import assembled
 from tests.support.callers import ANONYMOUS as _ANON
 from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 from tests.support.model_connections import StaticBindings, StaticBindingsSource
-from tests.support.modules import RESEARCH_ACCEPTED, registry_of, subagent_tools_of
+from tests.support.modules import ACCEPTED, registry_of, subagent_tools_of
 from tests.support.policy_store import InMemoryPolicyStore
 from tests.support.tool_shapes import ToolShape
-from tests.unit.test_answer_executor import _executor
 from tests.unit.test_answer_model_runtime import _runtime
 from tests.unit.test_subagents import _context_snapshot, _FakeSession
 
@@ -217,7 +217,9 @@ async def _prepared_executor(
     )
     monkeypatch.setattr("dlightrag.engine.ai.providers.get_provider", lambda *a, **kw: provider)
     runtime = _runtime()
-    executor = _executor() if settings is None else _executor(settings=settings)
+    executor = (
+        build_answer_executor() if settings is None else build_answer_executor(settings=settings)
+    )
     executor._models = runtime
     cast(Any, executor._capabilities).request_model_context.return_value = models
     executor._resources.resolve = AsyncMock(
@@ -236,7 +238,6 @@ async def _prepared_executor(
     run = await assembled(
         executor,
         bindings=bindings,
-        query="parent",
         workspaces=["test"],
         retrieval=RetrievalOptions(),
         filters=None,
@@ -249,7 +250,7 @@ async def _prepared_executor(
         agent_effort=agent_effort,
         effort_ceiling=effort_ceiling,
         browsing=browsing,
-        accepted=RESEARCH_ACCEPTED,
+        accepted=ACCEPTED,
     )
     assert run.orchestrator is not None
     return executor, run.orchestrator, provider, pins
@@ -394,18 +395,20 @@ async def test_acceptance_and_execution_share_pinned_five_model_spawn_guidance(
     """The text is pinned with the Agent Plan and compared at execution, so the two ends must
     render it alike under every ceiling: a Run accepted under one is executed under the same."""
     from dlightrag.application.answer.execution.input import AnswerRunInput
-    from tests.unit.test_answer_service import _OWNER, _request, _service
+    from tests.support.answer_service import ANSWER_OWNER, answer_run_request, build_answer_service
 
     bindings = _bindings()
     pins = _pins(bindings)
     policies = RuntimePolicies(store=InMemoryPolicyStore())
     await policies.write(AGENT_EFFORT_CEILING, {"default": ceiling}, "admin")
-    service = _service(policies=policies, modules=registry_of(ToolShape(environment=True), Path()))
+    service = build_answer_service(
+        policies=policies, modules=registry_of(ToolShape(environment=True), Path())
+    )
     service.runs._bindings = StaticBindingsSource(bindings)
     cast(Any, service.runs._capabilities).current_profiles = lambda _bindings: {
         pin.role: pin.profile for pin in pins
     }
-    await service.runs.create(request=_request(mode="research"), owner_id=_OWNER, caller=_ANON)
+    await service.runs.create(request=answer_run_request(), owner_id=ANSWER_OWNER, caller=_ANON)
     accepted = AnswerRunInput.from_request(
         cast(Any, service.runs._store).created[0]["prepared_input"]
     )

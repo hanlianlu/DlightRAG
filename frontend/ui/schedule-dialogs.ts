@@ -11,6 +11,7 @@
 
 import {msg, str} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
+import {createRef, ref, type Ref} from 'lit/directives/ref.js';
 import type {Schedule, ScheduleFire} from '../api/schedules.ts';
 import {icon} from '../design-system/index.ts';
 import {PHONE_DIALOG_MEDIA} from '../lib/breakpoints.ts';
@@ -96,6 +97,17 @@ export class DlScheduleDialogs extends LightElement {
   /** Schedule IDs from the previous render, used to choose the next item when the selected one disappears. */
   #lastIds: string[] = [];
   #focusAfterDrop = false;
+  readonly #dialogRef: Ref<HTMLDialogElement> = createRef();
+  readonly #deleteDialogRef: Ref<HTMLDialogElement> = createRef();
+  readonly #closeButtonRef: Ref<HTMLElement> = createRef();
+  readonly #paneRef: Ref<HTMLElement> = createRef();
+  readonly #paneTitleRef: Ref<HTMLElement> = createRef();
+  readonly #paneBodyRef: Ref<HTMLElement> = createRef();
+  readonly #listRef: Ref<DlScheduleList> = createRef();
+  readonly #detailRef: Ref<DlScheduleDetail> = createRef();
+  readonly #formRef: Ref<DlScheduleForm> = createRef();
+  readonly #noticeToastRef: Ref<HTMLElementTagNameMap['dl-toast-region']> = createRef();
+  readonly #errorToastRef: Ref<HTMLElementTagNameMap['dl-toast-region']> = createRef();
 
   constructor() {
     super();
@@ -133,7 +145,7 @@ export class DlScheduleDialogs extends LightElement {
     const ids = schedules.map((schedule) => schedule.scheduleId);
     if (this.mounted && store.listState === 'ready') {
       const active = document.activeElement;
-      const pane = this.querySelector<HTMLElement>('[role="region"]');
+      const pane = this.#paneRef.value;
       const focusInPane = active instanceof HTMLElement && Boolean(pane?.contains(active));
       const dialog = this.#dialog();
       const focusLost = !(active instanceof HTMLElement) || !dialog?.contains(active);
@@ -161,7 +173,7 @@ export class DlScheduleDialogs extends LightElement {
 
   protected override updated(changed: PropertyValues<this>): void {
     if (changed.has('selectedId') || changed.has('paneMode')) {
-      this.querySelector<HTMLElement>('[data-pane-body]')?.scrollTo({top: 0});
+      this.#paneBodyRef.value?.scrollTo({top: 0});
     }
     if (this.#focusAfterDrop) {
       this.#focusAfterDrop = false;
@@ -176,28 +188,27 @@ export class DlScheduleDialogs extends LightElement {
   }
 
   #dialog(): HTMLDialogElement | null {
-    return this.querySelector<HTMLDialogElement>('#schedules-dialog');
+    return this.#dialogRef.value ?? null;
   }
 
   #list(): DlScheduleList | null {
-    return this.querySelector<DlScheduleList>('dl-schedule-list');
+    return this.#listRef.value ?? null;
   }
 
   #detail(): DlScheduleDetail | null {
-    return this.querySelector<DlScheduleDetail>('dl-schedule-detail');
+    return this.#detailRef.value ?? null;
   }
 
   #form(): DlScheduleForm | null {
-    return this.querySelector<DlScheduleForm>('dl-schedule-form');
+    return this.#formRef.value ?? null;
   }
 
   #paneTitle(): HTMLElement | null {
-    return this.querySelector<HTMLElement>('#schedule-pane-title');
+    return this.#paneTitleRef.value ?? null;
   }
 
   #rowButton(scheduleId: string | null): HTMLElement | null {
-    if (scheduleId === null) return null;
-    return this.querySelector<HTMLElement>(`dl-schedule-list [data-schedule-id="${CSS.escape(scheduleId)}"] button`);
+    return this.#list()?.rowButton(scheduleId) ?? null;
   }
 
   /** Carry out what was asked of a Schedule or of the Scheduled workspace. */
@@ -217,7 +228,7 @@ export class DlScheduleDialogs extends LightElement {
         this.#formReturnFocus = null;
         await this.#ensureOpen({mode: 'new', scheduleId: null, level: 'pane', refresh: true});
       } else {
-        this.#formReturnFocus = ask.trigger ?? this.querySelector<HTMLElement>('dl-schedule-list [data-new]');
+        this.#formReturnFocus = ask.trigger ?? this.#list()?.actionControl('new') ?? null;
         this.formSession += 1;
         this.paneMode = 'new';
         this.level = 'pane';
@@ -271,7 +282,7 @@ export class DlScheduleDialogs extends LightElement {
           await this.#ensureOpen({mode: 'edit', scheduleId: schedule.scheduleId, level: 'pane', refresh: false});
         } else {
           this.#formReturnFocus = ask.trigger
-            ?? this.querySelector<HTMLElement>('dl-schedule-detail [data-action="edit"]')
+            ?? this.#detail()?.actionControl('edit')
             ?? this.#rowButton(schedule.scheduleId);
           this.selectedId = schedule.scheduleId;
           this.formSession += 1;
@@ -337,14 +348,9 @@ export class DlScheduleDialogs extends LightElement {
       return;
     }
     if (!this.#phone.matches) {
-      (this.querySelector<HTMLElement>('dl-schedule-list .dl-nav-item[aria-current="page"]')
-        ?? this.querySelector<HTMLElement>('dl-schedule-list [data-schedule-id] button')
-        ?? this.querySelector<HTMLElement>('dl-schedule-list [data-new]:not(:disabled)')
-        ?? this.querySelector<HTMLElement>('[data-close]'))?.focus();
+      if (!this.#list()?.focusInitial({preferSelected: true})) this.#closeButtonRef.value?.focus();
     } else if (this.level === 'list') {
-      (this.querySelector<HTMLElement>('dl-schedule-list [data-schedule-id] button')
-        ?? this.querySelector<HTMLElement>('dl-schedule-list [data-new]:not(:disabled)')
-        ?? this.querySelector<HTMLElement>('[data-close]'))?.focus();
+      if (!this.#list()?.focusInitial({preferSelected: false})) this.#closeButtonRef.value?.focus();
     } else {
       this.#paneTitle()?.focus();
     }
@@ -368,10 +374,10 @@ export class DlScheduleDialogs extends LightElement {
     if (wasNew) {
       const target = trigger?.isConnected
         ? trigger
-        : (this.querySelector<HTMLElement>('dl-schedule-list [data-new]:not(:disabled)') ?? this.#rowButton(this.selectedId));
+        : (this.#list()?.actionControl('new', {enabledOnly: true}) ?? this.#rowButton(this.selectedId));
       target?.focus();
     } else {
-      const target = this.querySelector<HTMLElement>('dl-schedule-detail [data-action="edit"]')
+      const target = this.#detail()?.actionControl('edit')
         ?? (trigger?.isConnected ? trigger : null)
         ?? this.#rowButton(this.selectedId)
         ?? this.#paneTitle();
@@ -397,7 +403,7 @@ export class DlScheduleDialogs extends LightElement {
       } else if (result.created) {
         this.#rowButton(result.schedule.scheduleId)?.focus();
       } else {
-        (this.querySelector<HTMLElement>('dl-schedule-detail [data-action="edit"]')
+        (this.#detail()?.actionControl('edit')
           ?? this.#rowButton(result.schedule.scheduleId))?.focus();
       }
       return;
@@ -409,7 +415,7 @@ export class DlScheduleDialogs extends LightElement {
       if (this.#phone.matches) {
         this.#paneTitle()?.focus();
       } else {
-        (this.querySelector<HTMLElement>('dl-schedule-detail [data-action="edit"]')
+        (this.#detail()?.actionControl('edit')
           ?? this.#rowButton(result.scheduleId))?.focus();
       }
       return;
@@ -478,7 +484,8 @@ export class DlScheduleDialogs extends LightElement {
     if (event.target !== this.#dialog()) return;
     if (this.#dialog()?.open) return;
     // Carry over any error or action toast that still awaits the reader when the workspace closes.
-    for (const toast of this.querySelectorAll('dl-toast-region')) {
+    for (const toast of [this.#noticeToastRef.value, this.#errorToastRef.value]) {
+      if (!toast) continue;
       const notice = toast.visible && !toast.pending ? toast.request : null;
       if (notice && (notice.action || toast.tone === 'error')) {
         requestToast(this, {...notice, tone: toast.tone, action: notice.action && {...notice.action, focus: false}});
@@ -541,9 +548,9 @@ export class DlScheduleDialogs extends LightElement {
 
   async #delete(schedule: Schedule, trigger: HTMLElement | null): Promise<void> {
     const signal = this.lifetime;
-    const dialog = this.querySelector<HTMLDialogElement>('#schedule-delete-dialog');
+    const dialog = this.#deleteDialogRef.value;
     if (signal.aborted || !dialog || this.bulkBusy || this.handles.schedules.isPending(schedule.scheduleId)) return;
-    const returnControl = trigger ?? this.querySelector<HTMLElement>('dl-schedule-detail [data-action="delete"]');
+    const returnControl = trigger ?? this.#detail()?.actionControl('delete') ?? null;
     this.confirmDelete = {kind: 'single', name: schedule.name};
     await this.updateComplete;
     const answer = await modalResult(this, dialog, () => {
@@ -571,11 +578,11 @@ export class DlScheduleDialogs extends LightElement {
   async #clearDone(trigger: HTMLElement | null): Promise<void> {
     const signal = this.lifetime;
     const store = this.handles.schedules;
-    const dialog = this.querySelector<HTMLDialogElement>('#schedule-delete-dialog');
+    const dialog = this.#deleteDialogRef.value;
     if (signal.aborted || !dialog || this.bulkBusy) return;
     const completed = store.schedules.filter((schedule) => schedule.state === 'completed');
     if (completed.length === 0) return;
-    const returnControl = trigger ?? this.querySelector<HTMLElement>('dl-schedule-list [data-clear-done]');
+    const returnControl = trigger ?? this.#list()?.actionControl('clear-done') ?? null;
     this.confirmDelete = {kind: 'clear-done', count: completed.length};
     await this.updateComplete;
     const answer = await modalResult(this, dialog, () => {
@@ -684,11 +691,11 @@ export class DlScheduleDialogs extends LightElement {
   async #bulkDelete(scheduleIds: readonly string[], trigger: HTMLElement | null): Promise<void> {
     const signal = this.lifetime;
     const store = this.handles.schedules;
-    const dialog = this.querySelector<HTMLDialogElement>('#schedule-delete-dialog');
+    const dialog = this.#deleteDialogRef.value;
     if (signal.aborted || !dialog || this.bulkBusy) return;
     const initialIds = scheduleIds.filter((id) => store.get(id) !== null);
     if (initialIds.length === 0) return;
-    const returnControl = trigger ?? this.querySelector<HTMLElement>('dl-schedule-list [data-bulk-delete]');
+    const returnControl = trigger ?? this.#list()?.actionControl('bulk-delete') ?? null;
     this.confirmDelete = {kind: 'bulk', count: initialIds.length};
     await this.updateComplete;
     const answer = await modalResult(this, dialog, () => {
@@ -784,17 +791,17 @@ export class DlScheduleDialogs extends LightElement {
   #renderPaneBody(selectedSchedule: Schedule | null): TemplateResult {
     if (this.paneMode === 'new') {
       return html`
-        <dl-schedule-form class=${styles.paneFormHost} .handles=${this.handles}
+        <dl-schedule-form class=${styles.paneFormHost} ${ref(this.#formRef)} .handles=${this.handles}
           .schedule=${null} .sessionKey=${this.formSession}></dl-schedule-form>`;
     }
     if (this.paneMode === 'edit' && selectedSchedule !== null) {
       return html`
-        <dl-schedule-form class=${styles.paneFormHost} .handles=${this.handles}
+        <dl-schedule-form class=${styles.paneFormHost} ${ref(this.#formRef)} .handles=${this.handles}
           .schedule=${selectedSchedule} .sessionKey=${this.formSession}></dl-schedule-form>`;
     }
     if (selectedSchedule !== null) {
       return html`
-        <dl-schedule-detail .handles=${this.handles} .scheduleId=${selectedSchedule.scheduleId}></dl-schedule-detail>`;
+        <dl-schedule-detail ${ref(this.#detailRef)} .handles=${this.handles} .scheduleId=${selectedSchedule.scheduleId}></dl-schedule-detail>`;
     }
     const store = this.handles.schedules;
     if (store.listState !== 'ready') {
@@ -807,7 +814,7 @@ export class DlScheduleDialogs extends LightElement {
         <p class=${styles.emptyTitle}>${empty
           ? msg('No schedules yet', {id: 'schedules.emptyPaneTitle'})
           : msg('Select a schedule', {id: 'schedules.selectPaneTitle'})}</p>
-        <p class=${styles.emptyBody}>${msg(
+        <p class="dl-note ${styles.emptyBody}">${msg(
           'Scheduled tasks run prompts or goals automatically on your cadence.',
           {id: 'schedules.emptyPaneBody'},
         )}</p>
@@ -833,34 +840,35 @@ export class DlScheduleDialogs extends LightElement {
 
     return html`
       <dialog id="schedules-dialog" class="schedules-dialog" aria-labelledby="schedules-title"
+        ${ref(this.#dialogRef)}
         @click=${this.#scrimClick} @cancel=${this.#cancelled} @close=${this.#closed}
         @dl-toast-request=${this.#toastRequested} @dl-schedule-form-done=${this.#formDone}>
         ${this.mounted ? html`
           <div class=${styles.frame} data-level=${this.level}>
             <dl-icon-button class="${styles.close} ${shared.iconAction}" name="close" size="sm"
-              data-close aria-label=${msg('Close', {id: 'scheduleDetail.close'})}
+              data-close ${ref(this.#closeButtonRef)} aria-label=${msg('Close', {id: 'scheduleDetail.close'})}
               @click=${this.#close}></dl-icon-button>
-            <dl-schedule-list class=${styles.listCol} .handles=${this.handles}
+            <dl-schedule-list class=${styles.listCol} ${ref(this.#listRef)} .handles=${this.handles}
               .selectedId=${navSelectedId} .busy=${this.bulkBusy}></dl-schedule-list>
-            <section class=${styles.pane} role="region" aria-labelledby="schedule-pane-title">
+            <section class=${styles.pane} role="region" aria-labelledby="schedule-pane-title" ${ref(this.#paneRef)}>
               <header class=${styles.paneHeader}>
                 <dl-icon-button class=${styles.back} name="previous" size="md" data-back
                   aria-label=${msg('Back', {id: 'schedules.back'})}
                   @click=${this.#back}></dl-icon-button>
                 <div class=${styles.paneTitleGroup}>
                   <h3 id="schedule-pane-title" class="${styles.paneTitle} ${paneTitleQuiet ? 'dl-sr-only' : ''}"
-                    tabindex="-1">${paneTitle}</h3>
+                    tabindex="-1" ${ref(this.#paneTitleRef)}>${paneTitle}</h3>
                   ${paneBadge ? html`<span class="dl-tag ${styles.stateBadge}" data-pane-state-badge
                     data-tone=${paneBadge.tone}>${paneBadge.label}</span>` : nothing}
                 </div>
               </header>
-              <div class="${styles.paneBody} ${inForm ? styles.paneFill : ''}" data-pane-body>
+              <div class="${styles.paneBody} ${inForm ? styles.paneFill : ''}" data-pane-body ${ref(this.#paneBodyRef)}>
                 ${this.#renderPaneBody(selectedSchedule)}
               </div>
             </section>
           </div>
-          <dl-toast-region class="toast"></dl-toast-region>
-          <dl-toast-region class="toast" tone="error"></dl-toast-region>` : nothing}
+          <dl-toast-region class="toast" ${ref(this.#noticeToastRef)}></dl-toast-region>
+          <dl-toast-region class="toast" tone="error" ${ref(this.#errorToastRef)}></dl-toast-region>` : nothing}
         ${this.#renderDeleteDialog()}
       </dialog>`;
   }
@@ -868,7 +876,8 @@ export class DlScheduleDialogs extends LightElement {
   #renderDeleteDialog(): TemplateResult {
     const copy = this.#deleteDialogCopy(this.confirmDelete);
     return html`
-      <dialog id="schedule-delete-dialog" class="confirm-dialog" aria-labelledby="schedule-delete-title">
+      <dialog id="schedule-delete-dialog" class="confirm-dialog" aria-labelledby="schedule-delete-title"
+        ${ref(this.#deleteDialogRef)}>
         <form method="dialog" novalidate>
           <h2 id="schedule-delete-title">${copy.title}</h2>
           <p>${copy.body}</p>

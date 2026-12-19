@@ -7,21 +7,46 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from typing import Any
 
 from dlightrag.application.access.principal import UserContext
-from dlightrag.application.schedules.errors import ScheduleLimitError
+from dlightrag.application.schedules.errors import (
+    ScheduleLimitError,
+    ScheduleTriggerLimitError,
+)
 from dlightrag.application.schedules.model import (
     STREAK_STATES,
     ChangedBy,
+    CheckLog,
+    CheckResult,
+    ConfirmedIdentity,
     DuePlan,
     Fire,
+    FireOrigin,
+    FirePlan,
     FireState,
     Schedule,
     ScheduleState,
     Target,
     failure_streak_reached,
 )
-from dlightrag.application.schedules.store import Claim, DueFire
+from dlightrag.application.schedules.store import (
+    OWNER_IDENTITY_FRESH_FOR,
+    CheckEntry,
+    CheckRecorded,
+    Claim,
+    DueFire,
+    TriggerRate,
+)
+
+
+async def manual_fire(
+    store: FakeScheduleStore | Any, schedule: Schedule, slot: datetime, *, fires_kept: int
+) -> DueFire | None:
+    """The pending Fire Run now writes: manual, for ``slot``, carrying nothing."""
+    return await store.insert_fire(
+        schedule, slot, origin=FireOrigin.MANUAL, input_text=None, fires_kept=fires_kept
+    )
 
 
 class Clock:
@@ -52,8 +77,13 @@ class FakeScheduleStore:
         self.held: dict[str, _Held] = {}
         #: What the Runs of any Schedule's Fires are said to have spent; the real store reads it.
         self.spent = 0
-        #: The identity of each owner's latest human turn, one per owner.
+        #: The identity of each owner's latest human turn, one per owner, and when it was presented.
         self.principals: dict[str, UserContext] = {}
+        self.presented: dict[str, datetime] = {}
+        #: Until when each Schedule claimed for a check is held, so no look claims it again.
+        self.leases: dict[str, datetime] = {}
+        #: When each Schedule was last triggered from outside, as the Schedule's own row keeps it.
+        self.triggers: dict[str, list[datetime]] = {}
 
     async def now(self) -> datetime:
         return self.clock.now
@@ -78,9 +108,16 @@ class FakeScheduleStore:
 
     async def remember_principal(self, owner_id: str, principal: UserContext) -> None:
         self.principals[owner_id] = principal
+        self.presented[owner_id] = self.clock.now
 
-    async def principal_of(self, owner_id: str) -> UserContext | None:
-        return self.principals.get(owner_id)
+    async def principal_of(self, owner_id: str) -> ConfirmedIdentity | None:
+        user = self.principals.get(owner_id)
+        if user is None:
+            return None
+        confirmed_at = self.presented.get(owner_id, self.clock.now)
+        if self.clock.now - confirmed_at >= OWNER_IDENTITY_FRESH_FOR:
+            return None  # no one's latest turn any more
+        return ConfirmedIdentity(user=user, confirmed_at=confirmed_at)
 
     async def get(self, owner_id: str, schedule_id: str) -> Schedule | None:
         found = self.schedules.get(schedule_id)
@@ -101,16 +138,40 @@ class FakeScheduleStore:
         if current is None or current.state is ScheduleState.COMPLETED:
             return None
         kept = schedule if reschedule else replace(schedule, next_fire_at=current.next_fire_at)
+        # The record of the checks is the command's: a different command starts it again.
+        kept = replace(kept, log=CheckLog() if kept.check != current.check else current.log)
         self.schedules[schedule.schedule_id] = kept
         return kept
 
     async def pause(
-        self, owner_id: str, schedule_id: str, *, reason: str | None
+        self, owner_id: str, schedule_id: str, *, reason: str | None, note: str | None = None
     ) -> Schedule | None:
         current = await self.get(owner_id, schedule_id)
         if current is None or current.state is not ScheduleState.ACTIVE:
             return None
-        return self._put(replace(current, state=ScheduleState.PAUSED, pause_reason=reason))
+        paused = replace(
+            current,
+            state=ScheduleState.PAUSED,
+            pause_reason=reason,
+            change_reason=note,
+            log=replace(current.log, paused=False),
+        )
+        return self._put(paused if note is None else replace(paused, changed_by="agent"))
+
+    async def end(self, owner_id: str, schedule_id: str, *, note: str) -> Schedule | None:
+        current = await self.get(owner_id, schedule_id)
+        if current is None or current.state is ScheduleState.COMPLETED:
+            return None
+        return self._put(
+            replace(
+                current,
+                state=ScheduleState.COMPLETED,
+                pause_reason=None,
+                next_fire_at=None,
+                change_reason=note,
+                changed_by="agent",
+            )
+        )
 
     async def resume(
         self,
@@ -120,6 +181,7 @@ class FakeScheduleStore:
         principal: UserContext,
         max_active: int,
         changed_by: ChangedBy = "owner",
+        confirmed_at: datetime | None = None,
     ) -> Schedule | None:
         current = await self.get(owner_id, schedule_id)
         if current is None or current.state is not ScheduleState.PAUSED:
@@ -137,10 +199,12 @@ class FakeScheduleStore:
                 current,
                 state=ScheduleState.ACTIVE,
                 pause_reason=None,
+                change_reason=None,
                 principal=principal,
-                principal_stamped_at=now,
+                principal_stamped_at=now if confirmed_at is None else confirmed_at,
                 resumed_at=now,
                 changed_by=changed_by,
+                log=replace(current.log, failures=0, paused=False),
             )
         )
 
@@ -159,20 +223,27 @@ class FakeScheduleStore:
         now: datetime,
         *,
         limit: int,
+        check_slots: int,
         fires_kept: int,
+        check_lease: timedelta,
         plan: Callable[[Schedule], DuePlan],
     ) -> Claim:
-        due = sorted(
+        waiting = sorted(
             (
                 item
                 for item in self.schedules.values()
                 if item.state is ScheduleState.ACTIVE
                 and item.next_fire_at is not None
                 and item.next_fire_at <= now
+                and self.leases.get(item.schedule_id, now) <= now
             ),
             key=lambda item: item.next_fire_at or now,
-        )[:limit]
+        )
+        due = [item for item in waiting if item.check is None][:limit] + [
+            item for item in waiting if item.check is not None
+        ][: max(check_slots, 0)]
         pending: list[DueFire] = []
+        checks: list[Schedule] = []
         for schedule in due:
             decision = plan(schedule)
             written: list[Fire] = []
@@ -191,6 +262,12 @@ class FakeScheduleStore:
                     written.append(fire)
             moved = self._put(replace(schedule, next_fire_at=decision.next_fire_at))
             self._trim(schedule.schedule_id, fires_kept)
+            if schedule.check is not None:
+                self.leases[schedule.schedule_id] = now + check_lease
+                moved = self._put(
+                    replace(moved, log=replace(moved.log, lease_until=now + check_lease))
+                )
+                checks.append(moved)
             if decision.next_fire_at is None and not written:
                 moved = self._put(
                     replace(
@@ -200,7 +277,7 @@ class FakeScheduleStore:
                     )
                 )
             pending.extend(DueFire(moved, fire) for fire in written)
-        return Claim(len(due), tuple(pending))
+        return Claim(len(due), tuple(pending), tuple(checks))
 
     async def claim_pending(
         self, now: datetime, *, lease: timedelta, limit: int
@@ -214,14 +291,141 @@ class FakeScheduleStore:
             held.claimed_at = now
         return tuple(DueFire(self.schedules[held.fire.schedule_id], held.fire) for held in taken)
 
-    async def insert_manual_fire(
-        self, schedule: Schedule, slot: datetime, *, fires_kept: int
+    async def insert_fire(
+        self,
+        schedule: Schedule,
+        slot: datetime,
+        *,
+        origin: FireOrigin,
+        input_text: str | None,
+        fires_kept: int,
+        rate: TriggerRate | None = None,
     ) -> DueFire | None:
+        if rate is not None:
+            # Counted off the Schedule's own list, not off the Fires it keeps, as the real store does.
+            recent = sorted(
+                instant
+                for instant in self.triggers.get(schedule.schedule_id, [])
+                if instant > slot - rate.window
+            )
+            if len(recent) >= rate.limit:
+                raise ScheduleTriggerLimitError(rate.limit, recent[0] + rate.window - slot)
+            self.triggers[schedule.schedule_id] = [*recent, slot]
         if any(fire.slot == slot for fire in self.fires_of(schedule.schedule_id)):
             return None
-        fire = self._new_fire(schedule, slot, FireState.PENDING, manual=True)
+        fire = self._new_fire(
+            schedule, slot, FireState.PENDING, origin=origin, input_text=input_text
+        )
         self._trim(schedule.schedule_id, fires_kept)
         return DueFire(schedule, fire)
+
+    async def record_check(
+        self,
+        owner_id: str,
+        schedule_id: str,
+        entry: CheckEntry,
+        *,
+        fires_kept: int,
+        failure_streak: int,
+    ) -> CheckRecorded | None:
+        current = await self.get(owner_id, schedule_id)
+        if current is None or current.check != entry.command:
+            return None
+        log = current.log
+        failed = entry.result is CheckResult.FAILED
+        same_day = log.day == entry.day
+        held, held_at = log.held, log.held_at
+        if entry.result is CheckResult.HELD:
+            held, held_at = entry.held, log.held_at or entry.at
+        elif entry.result is CheckResult.STARTED:
+            held, held_at = None, None
+        kept = replace(
+            log,
+            failures=(
+                log.failures + 1
+                if failed
+                else log.failures
+                if entry.result is CheckResult.SKIPPED
+                else 0
+            ),
+            last_at=entry.at,
+            last_result=entry.result,
+            last_note=entry.note,
+            day=entry.day if entry.counted else log.day,
+            count=((log.count + 1 if same_day else 1) if entry.counted else log.count),
+            seconds=(
+                (log.seconds + entry.seconds if same_day else entry.seconds)
+                if entry.counted
+                else log.seconds
+            ),
+            held=held,
+            held_at=held_at,
+            capped_day=entry.day if entry.capped else log.capped_day,
+            lease_until=None,
+        )
+        schedule = self._put(replace(current, log=kept))
+        self.leases.pop(schedule_id, None)
+        fire: Fire | None = None
+        if entry.event is not None:
+            fire = self._new_fire(
+                schedule,
+                entry.at,
+                FireState.PENDING,
+                origin=FireOrigin.CHECK,
+                input_text=entry.event,
+            )
+        paused = False
+        if failed:
+            fire = self._new_fire(
+                schedule,
+                entry.at,
+                FireState.CHECK_FAILED,
+                reason=entry.note,
+                origin=FireOrigin.CHECK,
+            )
+            if schedule.state is ScheduleState.ACTIVE and kept.failures >= failure_streak:
+                schedule = self._put(
+                    replace(
+                        schedule,
+                        state=ScheduleState.PAUSED,
+                        pause_reason=(
+                            f"its check command failed {kept.failures} times in a row; "
+                            f"the latest: {entry.note}"
+                        )[:500],
+                        log=replace(kept, paused=True),
+                    )
+                )
+                paused = True
+        if fire is not None:
+            self._trim(schedule_id, fires_kept)
+        return CheckRecorded(schedule, fire, paused)
+
+    async def renew_check_lease(
+        self, owner_id: str, schedule_id: str, held: datetime, until: datetime
+    ) -> bool:
+        current = await self.get(owner_id, schedule_id)
+        if current is None or current.check is None or self.leases.get(schedule_id) != held:
+            return False
+        self.leases[schedule_id] = until
+        self._put(replace(current, log=replace(current.log, lease_until=until)))
+        return True
+
+    async def hold_event(self, owner_id: str, schedule_id: str, text: str, *, at: datetime) -> None:
+        current = await self.get(owner_id, schedule_id)
+        if current is None or current.check is None:
+            return
+        held = text if current.log.held is None else f"{current.log.held}\n\n{text}"
+        self._put(
+            replace(
+                current,
+                log=replace(
+                    current.log,
+                    held=held,
+                    held_at=current.log.held_at or at,
+                    last_result=CheckResult.HELD,
+                ),
+            )
+        )
 
     async def has_open_fire(self, owner_id: str, schedule_id: str) -> bool:
         return any(
@@ -330,6 +534,21 @@ class FakeScheduleStore:
     async def fire_for_run(self, owner_id: str, run_id: str) -> Fire | None:
         return next((f for f in self.fires if f.owner_id == owner_id and f.run_id == run_id), None)
 
+    async def get_fire(self, owner_id: str, fire_id: str) -> Fire | None:
+        return next(
+            (f for f in self.fires if f.owner_id == owner_id and f.fire_id == fire_id), None
+        )
+
+    async def record_flag(self, owner_id: str, fire_id: str, message: str) -> None:
+        held = self.held.get(fire_id)
+        if held is not None and held.fire.owner_id == owner_id:
+            held.fire = replace(held.fire, flag_message=message)
+
+    async def record_plan(self, owner_id: str, fire_id: str, plan: FirePlan) -> None:
+        held = self.held.get(fire_id)
+        if held is not None and held.fire.owner_id == owner_id:
+            held.fire = replace(held.fire, plan=plan)
+
     async def previous_fire(self, owner_id: str, schedule_id: str, before: datetime) -> Fire | None:
         earlier = [
             f
@@ -344,11 +563,12 @@ class FakeScheduleStore:
         )[:limit]
 
     async def list_fires(
-        self, owner_id: str, schedule_id: str, *, limit: int
+        self, owner_id: str, schedule_id: str, *, limit: int, before: datetime | None = None
     ) -> tuple[Fire, ...] | None:
         if await self.get(owner_id, schedule_id) is None:
             return None
-        return tuple(reversed(self.fires_of(schedule_id)))[:limit]
+        newest = reversed(self.fires_of(schedule_id))
+        return tuple(fire for fire in newest if before is None or fire.slot < before)[:limit]
 
     async def spent_tokens(self, owner_id: str, schedule_id: str, *, since: datetime) -> int:
         del owner_id, schedule_id, since
@@ -367,7 +587,8 @@ class FakeScheduleStore:
         reason: str | None = None,
         missed_count: int | None = None,
         last_slot: datetime | None = None,
-        manual: bool = False,
+        origin: FireOrigin = FireOrigin.CLOCK,
+        input_text: str | None = None,
     ) -> Fire:
         now = self.clock.now
         fire = Fire(
@@ -383,7 +604,8 @@ class FakeScheduleStore:
             last_slot=last_slot,
             created_at=now,
             updated_at=now,
-            manual=manual,
+            origin=origin,
+            input_text=input_text,
         )
         self.held[fire.fire_id] = _Held(fire, now)
         return fire

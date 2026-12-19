@@ -186,7 +186,7 @@ it('shows a child\'s newest steps first and the earlier ones on request', async 
   session(dock).querySelector<HTMLButtonElement>('[data-load-older="activity"]')!.click();
   await waitFor(() => shown(dock).includes('Step 1.Step 2.'));
 
-  expect(session(dock).querySelector('[data-load-older="activity"]'), 'the start has been reached').to.equal(null);
+  expect(session(dock).querySelector('[data-load-older="activity"]') === null, 'the start has been reached').to.equal(true);
   expect(transcriptRequests(requests)).to.deep.equal(['', '?child=a', '?child=a&before=21']);
 });
 
@@ -360,7 +360,7 @@ it('says so when the child on show is no longer on the roster', async () => {
 
   expect(shown(dock)).to.contain('Pick another from the list.');
   expect(session(dock).querySelector(':scope > [role="status"]')!.textContent!.trim()).to.equal('That child is no longer available.');
-  expect(session(dock).querySelector('form')).to.equal(null);
+  expect(session(dock).querySelector('form') === null).to.equal(true);
   rowFor(dock, 'main').click();
   await dock.updateComplete;
   expect(rows(dock).map((child) => child.id)).to.deep.equal(['b']);
@@ -408,7 +408,7 @@ it('keeps what is on screen when a later read of the child fails, and offers a r
   await waitFor(() => reads > before);
   await settle(40);
   expect(shown(dock)).to.contain('Still here.');
-  expect(session(dock).querySelector('[role="alert"]')).to.equal(null);
+  expect(session(dock).querySelector('[role="alert"]') === null).to.equal(true);
 });
 
 it('names a child by the canonical fallback, never its Session id, when it has no objective', async () => {
@@ -500,19 +500,19 @@ it('folds an agent message\'s reasoning into a Thinking block above the words it
   await waitFor(() => shown(dock).includes('Checking the amendment.'));
 
   const says = [...session(dock)!.querySelectorAll<HTMLElement>('[data-step-kind="say"]')];
-  expect(says, 'both things the agent said are steps').to.have.length(2);
+  expect(says.length, 'both things the agent said are steps').to.equal(2);
   const fold = says[0]!.querySelector<HTMLDetailsElement>('details');
-  expect(fold, 'the reasoning is folded inside the step').to.not.equal(null);
+  expect(fold !== null, 'the reasoning is folded inside the step').to.equal(true);
   expect(fold!.open, 'shut until a reader asks for it').to.equal(false);
   expect(fold!.querySelector('summary')?.textContent?.trim()).to.equal('Thinking');
   expect(fold!.textContent).to.contain('The indemnity clause is the one to read.');
   // The block leads: the words the message spoke come after it.
   const words = [...says[0]!.querySelectorAll('p')]
     .find((one) => one.textContent?.includes('Checking the amendment.'));
-  expect(words).to.not.equal(undefined);
+  expect(words !== undefined).to.equal(true);
   expect(fold!.compareDocumentPosition(words!) & Node.DOCUMENT_POSITION_FOLLOWING).to.be.greaterThan(0);
   // A message that states no reasoning gets no empty fold.
-  expect(says[1]!.querySelector('details')).to.equal(null);
+  expect(says[1]!.querySelector('details') === null).to.equal(true);
 });
 
 it('keeps the reasoning of a tool choice and of the final answer in the pane', async () => {
@@ -555,11 +555,11 @@ it('keeps the reasoning of a tool choice and of the final answer in the pane', a
   ).to.be.greaterThan(0);
 
   const brief = session(dock)!.querySelector<HTMLElement>('[data-step-kind="brief"]')!;
-  expect(brief, 'the page ends on the conclusion').to.not.equal(null);
+  expect(brief !== null, 'the page ends on the conclusion').to.equal(true);
   const briefFold = brief.querySelector<HTMLDetailsElement>(':scope > details')!;
-  expect(briefFold, 'the conclusion is the same fold a tool call opens').to.not.equal(null);
+  expect(briefFold !== null, 'the conclusion is the same fold a tool call opens').to.equal(true);
   const briefThinking = briefFold.querySelector<HTMLDetailsElement>('details')!;
-  expect(briefThinking, 'the conclusion keeps the reasoning that produced it').to.not.equal(null);
+  expect(briefThinking !== null, 'the conclusion keeps the reasoning that produced it').to.equal(true);
   expect(briefThinking.open, 'and keeps it folded').to.equal(false);
   expect(briefThinking.querySelector('summary')?.textContent?.trim()).to.equal('Thinking');
   expect(briefThinking.textContent).to.contain('The cap is the answer.');

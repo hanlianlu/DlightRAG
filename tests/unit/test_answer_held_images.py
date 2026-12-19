@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """What a Run looked at reaches the Answer, through the one placement grammar it already had.
 
-A Research Run holds the images it read -- screenshots, and the pictures it viewed on the pages it
+A Run holds the images it read -- screenshots, and the pictures it viewed on the pages it
 fetched. Before this, an Answer could only ever draw an Evidence Image that retrieval had selected
 for a cited corpus chunk, so on an empty corpus a Run could read a dozen photographs and place none
 of them: the Model's only remaining move was to describe the pictures in prose, which is what one
@@ -19,6 +19,7 @@ import pytest
 from dlightrag.adapters.http.browser.presentation import build_answer_presentation
 from dlightrag.application.answer.results import project_answer_result, store_answer_result
 from dlightrag.engine.evidence.citations.media import held_evidence_images
+from tests.support.reader_gate import reader_of
 
 _RUN_ID = "0199a0a0-0000-7000-8000-0000000000aa"
 #: The id a `view` call advertises: the resource whose bytes a reader's request is answered from --
@@ -107,10 +108,11 @@ def test_a_held_image_is_addressed_on_the_run_resource_route() -> None:
         run_id=_RUN_ID,
         artifact_url_prefix="/web/api/answer",
         run_resource_prefix="/web/api/runs",
+        reader=reader_of(),
     )
     assert web["evidence_images"][0]["url"] == f"/web/api/runs/{_RUN_ID}/resources/{_VIEWED}"
 
-    cookieless = project_answer_result(stored, run_id=_RUN_ID)
+    cookieless = project_answer_result(stored, run_id=_RUN_ID, reader=reader_of())
     assert cookieless["evidence_images"][0]["url"] == ""
 
     # Both provenances keep working: a corpus image is still addressed under its own chunk.
@@ -122,10 +124,11 @@ def test_a_held_image_is_addressed_on_the_run_resource_route() -> None:
             "workspace": "default",
             "source_ref": "1",
             "label": "Page 3",
-            "answer_image_sent": True,
         }
     ]
-    projected = project_answer_result(corpus, image_url_prefix="/web/api/images")
+    projected = project_answer_result(
+        corpus, image_url_prefix="/web/api/images", reader=reader_of()
+    )
     assert projected["evidence_images"][0]["url"] == "/web/api/images/default/chunk-1?size=full"
 
 
@@ -145,6 +148,7 @@ def test_the_web_presentation_places_a_held_image_inline() -> None:
         run_id=_RUN_ID,
         artifact_url_prefix="/web/api/answer",
         run_resource_prefix="/web/api/runs",
+        reader=reader_of(),
     )
 
     presentation = build_answer_presentation(
@@ -251,6 +255,7 @@ def test_a_dropped_id_leaves_the_reader_the_alt_text_and_no_broken_image() -> No
         run_id=_RUN_ID,
         artifact_url_prefix="/web/api/answer",
         run_resource_prefix="/web/api/runs",
+        reader=reader_of(),
     )
 
     assert projected["evidence_images"] == []

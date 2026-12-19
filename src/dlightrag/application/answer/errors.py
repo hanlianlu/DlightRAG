@@ -17,22 +17,26 @@ The input rejections and the tool collision the Run layer raises itself live in
 from __future__ import annotations
 
 from dlightrag.engine.agent.run.errors import (
+    ANSWER_COMPACTION_FAILED,
+    ANSWER_COMPACTION_FAILED_MESSAGE,
+    ANSWER_CONTEXT_OVERFLOW,
+    ANSWER_CONTEXT_OVERFLOW_MESSAGE,
     ANSWER_INPUT_OVERFLOW,
+    ANSWER_OUTPUT_TRUNCATED,
+    ANSWER_OUTPUT_TRUNCATED_MESSAGE,
     INVALID_TOOL_CONFIGURATION,
     InvalidToolConfigurationError,
     RunInputError,
     reasoning_control_rejection_message,
 )
 
-CURRENT_IMAGES_UNSUPPORTED = "CURRENT_IMAGES_UNSUPPORTED"
-CURRENT_IMAGE_LIMIT_EXCEEDED = "CURRENT_IMAGE_LIMIT_EXCEEDED"
-ANSWER_IMAGE_CAPABILITY_UNKNOWN = "ANSWER_IMAGE_CAPABILITY_UNKNOWN"
-ANSWER_STREAM_FAILED = "ANSWER_STREAM_FAILED"
-ANSWER_RESOURCE_INVALID = "ANSWER_RESOURCE_INVALID"
-UNSUPPORTED_ATTACHMENT_TYPE = "UNSUPPORTED_ATTACHMENT_TYPE"
-UNSUPPORTED_ANSWER_MODE = "unsupported_answer_mode"
+CURRENT_IMAGES_UNSUPPORTED = "current_images_unsupported"
+CURRENT_IMAGE_LIMIT_EXCEEDED = "current_image_limit_exceeded"
+ANSWER_IMAGE_CAPABILITY_UNKNOWN = "answer_image_capability_unknown"
+ANSWER_STREAM_FAILED = "answer_stream_failed"
+ANSWER_RESOURCE_INVALID = "answer_resource_invalid"
+UNSUPPORTED_ATTACHMENT_TYPE = "unsupported_attachment_type"
 UNSUPPORTED_RESOURCE_CAPABILITY = "unsupported_resource_capability"
-ROUTING_FAILED = "routing_failed"
 ACTIVE_RUN_LIMIT = "active_run_limit"
 SESSION_BUSY = "session_busy"
 
@@ -52,7 +56,7 @@ SESSION_BUSY_MESSAGE = (
     "queued after that answer."
 )
 
-_IMAGES_NOT_SUPPORTED_MARKER = "[IMAGES_NOT_SUPPORTED_BY_MODEL]"
+_IMAGES_NOT_SUPPORTED_MARKER = "[images_not_supported_by_model]"
 
 
 class AnswerImageError(RunInputError):
@@ -73,22 +77,12 @@ class CurrentImagePayloadError(AnswerImageError):
         super().__init__(message, error_kind=CURRENT_IMAGE_LIMIT_EXCEEDED)
 
 
-class UnsupportedAnswerModeError(RunInputError):
-    """Requested Answer Mode is outside the Valid Mode Set, or auto has none."""
-
-    def __init__(self, requested: str) -> None:
-        super().__init__(
-            f"Answer mode {requested!r} is not valid for this request.",
-            error_kind=UNSUPPORTED_ANSWER_MODE,
-        )
-
-
 class UnsupportedResourceCapabilityError(RunInputError):
-    """No mode remains because a prepared resource has no registered branch."""
+    """A prepared resource needs a capability the answering model does not have."""
 
     def __init__(self) -> None:
         super().__init__(
-            "This request needs a resource capability that no answer mode can provide.",
+            "This request needs a resource capability the answering model does not have.",
             error_kind=UNSUPPORTED_RESOURCE_CAPABILITY,
         )
 
@@ -152,23 +146,26 @@ def public_answer_failure(exc: BaseException) -> tuple[str, str]:
 __all__ = [
     "ACTIVE_RUN_LIMIT",
     "ACTIVE_RUN_LIMIT_MESSAGE",
+    "ANSWER_COMPACTION_FAILED",
+    "ANSWER_COMPACTION_FAILED_MESSAGE",
+    "ANSWER_CONTEXT_OVERFLOW",
+    "ANSWER_CONTEXT_OVERFLOW_MESSAGE",
     "ANSWER_IMAGE_CAPABILITY_UNKNOWN",
     "ANSWER_INPUT_OVERFLOW",
+    "ANSWER_OUTPUT_TRUNCATED",
+    "ANSWER_OUTPUT_TRUNCATED_MESSAGE",
     "ANSWER_STREAM_FAILED",
     "ANSWER_RESOURCE_INVALID",
     "CURRENT_IMAGES_UNSUPPORTED",
     "CURRENT_IMAGE_LIMIT_EXCEEDED",
     "INVALID_TOOL_CONFIGURATION",
-    "UNSUPPORTED_ANSWER_MODE",
     "UNSUPPORTED_ATTACHMENT_TYPE",
     "UNSUPPORTED_RESOURCE_CAPABILITY",
-    "ROUTING_FAILED",
     "SESSION_BUSY",
     "SESSION_BUSY_MESSAGE",
     "AnswerImageError",
     "AnswerResourceAdmissionError",
     "CurrentImagePayloadError",
-    "UnsupportedAnswerModeError",
     "UnsupportedAttachmentTypeError",
     "UnsupportedResourceCapabilityError",
     "classify_answer_error",

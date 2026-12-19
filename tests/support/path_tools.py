@@ -15,7 +15,6 @@ from dlightrag.engine.agent.tools.files import (
     edit_tool,
     find_tool,
     grep_tool,
-    ls_tool,
     read_tool,
     view_tool,
     write_tool,
@@ -35,5 +34,4 @@ def path_tools(
         write_tool(environment, scheduler),
         grep_tool(environment, scheduler),
         find_tool(environment, scheduler),
-        ls_tool(environment, scheduler),
     ]

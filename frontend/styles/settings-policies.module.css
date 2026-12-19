@@ -1,0 +1,136 @@
+/* Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0 */
+
+/* Settings → Runtime policies: the layout of what the design system's form, list and callout primitives hold.
+ * Colours, type and spacing are the system's tokens; nothing here draws a surface or a control of its own. */
+
+@layer features {
+  .head {
+    align-items: start;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-tight) var(--space-component);
+    justify-content: space-between;
+  }
+
+  .headText {
+    display: grid;
+    gap: var(--space-inline);
+    min-width: 0;
+  }
+
+  .title {
+    color: var(--color-text-primary);
+    font-size: var(--font-size-detail);
+    font-weight: 600;
+    line-height: var(--line-height-control);
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-inline);
+  }
+
+  .body,
+  .form,
+  .fields {
+    display: grid;
+    gap: var(--space-related);
+    min-width: 0;
+  }
+
+  .body {
+    border-block-start: 1px solid var(--color-border-subtle);
+    padding-block-start: var(--space-related);
+  }
+
+  /* Sentences in a callout, a line apart. */
+  .sentences {
+    display: grid;
+    gap: var(--space-inline);
+  }
+
+  .summary {
+    margin-block-start: calc(var(--space-tight) * -1);
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-tight);
+  }
+
+  /* A switch beside what it decides: the words take the row, the switch keeps its size. */
+  .switchRow {
+    align-items: center;
+    display: flex;
+    gap: var(--space-component);
+    justify-content: space-between;
+  }
+
+  .switchText {
+    display: grid;
+    gap: var(--space-inline);
+    min-width: 0;
+  }
+
+  .fieldTitle {
+    color: var(--color-text-muted);
+    font-size: var(--font-size-caption);
+    font-weight: 500;
+  }
+
+  .hint {
+    color: var(--color-text-secondary);
+  }
+
+  /* JSON as text: the one place a policy's own keys are typed, so they read in the monospace face. */
+  .json {
+    font-family: var(--font-mono);
+    min-height: 8rem;
+    width: 100%;
+  }
+
+  .historyBlock {
+    display: grid;
+    gap: var(--space-tight);
+    justify-items: start;
+  }
+
+  .historyBlock > div {
+    justify-self: stretch;
+  }
+
+  .changeHead {
+    align-items: baseline;
+    color: var(--color-text-secondary);
+    display: flex;
+    flex-wrap: wrap;
+    font-size: var(--font-size-caption);
+    gap: var(--space-inline) var(--space-component);
+    margin: 0;
+  }
+
+  /* What a change did, one line to a value: the place, what it was, what it became. */
+  .diff {
+    color: var(--color-text-primary);
+    display: grid;
+    font-size: var(--font-size-detail);
+    gap: var(--space-inline);
+    line-height: var(--line-height-control);
+    list-style: none;
+    margin: 0;
+    overflow-wrap: anywhere;
+    padding: 0;
+  }
+
+  /* The mark that says "becomes" is a block, so a line of before, mark and after is laid out as a wrapping row. */
+  .diff > li {
+    align-items: baseline;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-inline) var(--space-tight);
+  }
+}

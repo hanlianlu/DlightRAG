@@ -78,10 +78,7 @@ it('bounds the live trace and scrolls the history inside it', async () => {
   expect(Number.isFinite(bound) && bound > 0, 'the block states a max height').to.equal(true);
   expect(trace.clientHeight, 'the viewport never grows past its bound').to.be.at.most(bound + 1);
   expect(trace.scrollHeight, 'the history overflows the viewport').to.be.greaterThan(trace.clientHeight);
-  expect(
-    trace.querySelectorAll(`.${chatStyles.toolRow}`),
-    'every step is in the block, not only the visible ones',
-  ).to.have.length(PROCESS_TRACE_VISIBLE_ROWS * 3);
+  expect(trace.querySelectorAll(`.${chatStyles.toolRow}`).length, 'every step is in the block, not only the visible ones').to.equal(PROCESS_TRACE_VISIBLE_ROWS * 3);
 });
 
 it('holds the newest step in view while the turn works', async () => {
@@ -132,7 +129,7 @@ it('keeps a streaming thought inside the bounded block, never in the page flow',
 
   const trace = traceOf(list);
   const fold = trace.querySelector<HTMLDetailsElement>('[data-thinking]');
-  expect(fold, 'the thought is a row of the trace').to.not.equal(null);
+  expect(fold !== null, 'the thought is a row of the trace').to.equal(true);
   expect(trace.contains(fold)).to.equal(true);
   expect(trace.scrollHeight, 'the growing thought scrolls inside the block')
     .to.be.greaterThan(trace.clientHeight);

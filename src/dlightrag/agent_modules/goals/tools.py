@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The Goals Module's tools: the one surface through which an Agent talks about a goal (ADR 0060).
+"""The Goals Module's tools: the one surface through which an Agent talks about a goal (ADR 0077).
 
 The tools name no Skill. They bind to the Module's :class:`GoalService`, whose store is the only
 port an adapter implements; a Run composes them only when the deployment supplies that service. The
@@ -24,6 +24,8 @@ from dlightrag.agent_modules.goals.goal import (
     BLOCKED_AFTER_ROUNDS,
     DEFAULT_MAX_ROUNDS,
     GOAL_COMPLETION_UNATTESTED,
+    GOAL_NOT_FOUND,
+    GOAL_STALE_REVISION,
     Goal,
     GoalAction,
     GoalError,
@@ -58,6 +60,11 @@ class GoalHost:
     #: None means no delivery gate is bound; a reason string makes complete a refusal while the
     #: current Run's sealed Skill delivery is unattested.
     completion_refusal: Callable[[], str | None] | None = None
+    #: The goal this Run last saw as ``(id, revision)``: the one it was admitted with, or the one
+    #: the last ``create_goal``, ``get_goal`` or ``update_goal`` of this Run returned. An update is
+    #: compared against it, so the model never names either. ``None`` is a Run admitted with no
+    #: goal that has made or read none since: a goal that exists now is new to it.
+    seen: tuple[str, int] | None = None
 
 
 class CreateGoalArgs(BaseModel):
@@ -82,12 +89,6 @@ class GetGoalArgs(BaseModel):
 class UpdateGoalArgs(BaseModel):
     """Arguments for `update_goal`."""
 
-    goal_id: str = Field(description="The goal's id, as `create_goal` or `get_goal` returned it.")
-    revision: int = Field(
-        ge=1,
-        description="The goal's revision from `get_goal` in this turn; a stale revision is "
-        "refused, never merged.",
-    )
     action: GoalAction = Field(
         description="edit | pause | resume | complete | blocked. complete and blocked are the "
         "Agent's calls; edit, pause and resume act on a direct human turn. pause stops the goal "
@@ -164,12 +165,12 @@ def _result(goal: Goal, *, action: str) -> ToolResult:
     )
 
 
-def _refused(error: GoalError) -> ToolResult:
-    return ToolResult.text(
-        f"goal refused ({error.code}): {error}",
-        details={"goal_error": error.code},
-        is_error=True,
-    )
+def _refused(error: GoalError, *, now: Goal | None = None) -> ToolResult:
+    """A refusal, with the goal as it now stands when the refusal is that it moved."""
+    text = f"goal refused ({error.code}): {error}"
+    if now is not None:
+        text = f"{text}\n\nNow: {_goal_line(now)}"
+    return ToolResult.text(text, details={"goal_error": error.code}, is_error=True)
 
 
 _CREATE_DESCRIPTION = (
@@ -185,24 +186,25 @@ _CREATE_DESCRIPTION = (
     "goal: a completed goal may be replaced by a new one, while an unfinished goal must be paused, "
     "blocked or cleared before another takes its place. The objective is yours to state, but it "
     "must be the outcome the human asked for, not a weaker alternative invented to finish early — "
-    "do not append an escape hatch such as 'or deliver an unsealed memo'. A loaded Skill's "
-    "documents may inform how you scope it; the sealed delivery gate still refuses complete while "
-    "the Skill's required reads or verifier are not attested."
+    "do not append an escape hatch such as 'or deliver an unsealed memo'. Where a loaded Skill "
+    "says when its work is done, that is what the objective means by done; the host checks only "
+    "its sealed delivery, which refuses complete while the Skill's sealed artifact is not "
+    "attested in the Run, and a delivery that passes is not the work done."
 )
 
 _GET_DESCRIPTION = (
     "Read the goal this conversation is carrying, if any: its objective, phase, rounds and "
-    "revision. Read it before `update_goal` or before claiming completion, so the goal id and "
-    "revision you send are current."
+    "revision. `update_goal` needs no read first; read it to see where the goal stands."
 )
 
 _UPDATE_DESCRIPTION = (
-    "Update the goal this conversation carries; read it with `get_goal` first, because `goal_id` "
-    "and `revision` must be current and a stale revision is refused, never merged. complete and "
-    "blocked are yours to call: complete only once the objective is actually achieved and the Run's "
-    "loaded sealed Skill delivery is attested — a skipped required read, an unpassed verifier or a "
-    "refused seal makes complete a refusal that leaves the goal active; blocked only with the "
-    "concrete condition, and from a goal round only "
+    "Update the goal this conversation carries, as this Run last saw it (when the Run began, or "
+    "in its last `create_goal`, `get_goal` or `update_goal`). If the goal has changed elsewhere "
+    "since, the update is refused, never merged, and the result shows the goal as it now stands. "
+    "complete and blocked are yours to call: complete only once the objective is actually "
+    "achieved; while a Skill the Run loaded declares a sealed artifact that the Run has not "
+    "attested (its seal was refused or never made), complete is refused and the goal stays "
+    "active; blocked only with the concrete condition, and from a goal round only "
     f"after the threshold of {BLOCKED_AFTER_ROUNDS} started rounds. edit, pause and resume act on "
     "a direct human turn: edit changes the objective or the cap, pause stops the goal immediately "
     "and cancels the goal round already running, starts no next round, and a paused goal is resumed "
@@ -238,7 +240,7 @@ def update_goal_declaration() -> ToolDeclaration:
         description=_UPDATE_DESCRIPTION,
         input_model=UpdateGoalArgs,
         replay_policy="never",
-        contract_version=1,
+        contract_version=2,
     )
 
 
@@ -249,6 +251,9 @@ def goal_tool_declarations() -> tuple[ToolDeclaration, ...]:
 
 def goal_tools(*, host: GoalHost) -> list[AgentTool]:
     """Bind the three goal tools to one Run's identity and its turn's round context."""
+
+    def saw(goal: Goal) -> None:
+        host.seen = (goal.id, goal.revision)
 
     async def create(raw: BaseModel, runtime: ToolRuntime) -> ToolResult:
         args = CreateGoalArgs.model_validate(raw)
@@ -264,6 +269,7 @@ def goal_tools(*, host: GoalHost) -> list[AgentTool]:
             )
         except GoalError as error:
             return _refused(error)
+        saw(goal)
         return _result(goal, action="create")
 
     async def read(raw: BaseModel, runtime: ToolRuntime) -> ToolResult:
@@ -275,6 +281,7 @@ def goal_tools(*, host: GoalHost) -> list[AgentTool]:
                 "this conversation carries no goal",
                 details={"goal_id": "", "goal_action": "read"},
             )
+        saw(goal)
         return _result(goal, action="read")
 
     async def update(raw: BaseModel, runtime: ToolRuntime) -> ToolResult:
@@ -289,20 +296,32 @@ def goal_tools(*, host: GoalHost) -> list[AgentTool]:
                     "Fix the sealed delivery and complete in this Run, or call update_goal "
                     "action=blocked with the concrete condition; otherwise the platform will "
                     "continue the goal after this Run.",
-                    details={
-                        "goal_error": GOAL_COMPLETION_UNATTESTED,
-                        "goal_id": args.goal_id,
-                        "goal_action": "complete",
-                    },
+                    details={"goal_error": GOAL_COMPLETION_UNATTESTED, "goal_action": "complete"},
                     is_error=True,
                 )
+        current = await host.service.get(owner_id=host.owner_id, session_id=host.session_id)
+        if current is None:
+            return _refused(
+                GoalError(GOAL_NOT_FOUND, "this conversation carries no goal to update")
+            )
+        if host.seen is None:
+            saw(current)
+            return _refused(
+                GoalError(
+                    GOAL_STALE_REVISION,
+                    "this Run began with no goal and has not read the one this conversation "
+                    "carries now",
+                ),
+                now=current,
+            )
+        goal_id, revision = host.seen
         try:
             goal = await host.service.update(
                 owner_id=host.owner_id,
                 session_id=host.session_id,
                 run_id=host.run_id,
-                goal_id=args.goal_id,
-                revision=args.revision,
+                goal_id=goal_id,
+                revision=revision,
                 action=args.action,
                 objective=args.objective,
                 max_rounds=args.max_goal_rounds,
@@ -310,7 +329,15 @@ def goal_tools(*, host: GoalHost) -> list[AgentTool]:
                 goal_round=host.goal_round,
             )
         except GoalError as error:
-            return _refused(error)
+            if error.code not in {GOAL_STALE_REVISION, GOAL_NOT_FOUND}:
+                return _refused(error)
+            # The goal moved since this Run saw it: show where it stands, which this Run's next
+            # update then acts on.
+            latest = await host.service.get(owner_id=host.owner_id, session_id=host.session_id)
+            if latest is not None:
+                saw(latest)
+            return _refused(error, now=latest)
+        saw(goal)
         return _result(goal, action=args.action)
 
     return [

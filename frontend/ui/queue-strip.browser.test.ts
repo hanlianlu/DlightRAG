@@ -68,7 +68,7 @@ afterEach(() => {
 
 it('draws nothing while no message waits', async () => {
   const {strip} = await mount([]);
-  expect(strip.querySelector('.region')).to.equal(null);
+  expect(strip.querySelector('.region') === null).to.equal(true);
 });
 
 it('collapses to one line and opens the held words the reader can edit', async () => {
@@ -80,7 +80,7 @@ it('collapses to one line and opens the held words the reader can edit', async (
   const summary = strip.querySelector<HTMLButtonElement>('.summary')!;
   expect(summary.textContent).to.contain('2 queued after this run');
   expect(summary.getAttribute('aria-expanded')).to.equal('false');
-  expect(strip.querySelector('.list')).to.equal(null);
+  expect(strip.querySelector('.list') === null).to.equal(true);
 
   summary.click();
   await settle(strip);

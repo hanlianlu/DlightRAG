@@ -1,8 +1,8 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Research persistence contracts and the callbacks bound to a parent Run lease.
+"""Agent persistence contracts and the callbacks bound to a parent Run lease.
 
-The PostgreSQL adapter satisfies ResearchRunStore at composition. Tool-definition
-Hosts may remain unbound; live Research binds every callback through this contract.
+The PostgreSQL adapter satisfies AgentRunStore at composition. Tool-definition
+Hosts may remain unbound; a live Run binds every callback through this contract.
 JSON documents remain opaque here; method names, arguments and outcomes do not.
 """
 
@@ -187,8 +187,8 @@ class ListChildGuidance(Protocol):
     ) -> Awaitable[tuple[dict[str, Any], ...]]: ...
 
 
-class ResearchRunStore(Protocol):
-    """Required persistence for Research execution, distinct from generic RunStore."""
+class AgentRunStore(Protocol):
+    """Required persistence for the agent, distinct from generic RunStore."""
 
     async def upsert_child_session(
         self,

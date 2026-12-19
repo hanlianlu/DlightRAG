@@ -27,9 +27,11 @@ from dlightrag.application.notices.core_types import (
     NOTICES_OVERFLOW,
     OPERATOR_NOTE,
     SCHEDULE_FIRE_FAILED,
+    SCHEDULE_FLAGGED,
     SCHEDULE_PAUSED,
     OperatorNoteParams,
     ScheduleFireParams,
+    ScheduleFlaggedParams,
     ScheduleParams,
     core_registry,
 )
@@ -483,6 +485,49 @@ async def test_a_notice_is_read_until_it_opens_again_and_read_state_is_per_reade
     )
     await store.mark_all_read(dave, types=types, up_to_seq=2**62)
     assert (await store.unread(dave, types=types)).action == 0
+
+
+async def test_a_notice_that_is_over_once_seen_ends_with_its_reading_and_opens_again_on_the_next_raise(
+    pool: Any, store: PGNoticeStore
+) -> None:
+    service = _service(store)
+    dave = Reader("dave", deployment=False)
+    types = core_registry().names
+
+    def flagged(slot_hour: int):
+        return SCHEDULE_FLAGGED.draft(
+            DAVE,
+            "s1",
+            ScheduleFlaggedParams(
+                name="Watch",
+                slot=datetime(2026, 12, 7, slot_hour, tzinfo=UTC),
+                message=f"News at {slot_hour}.",
+            ),
+            target=Target.conversation("c1"),
+        )
+
+    await service.raise_notice(flagged(11))
+    await service.raise_notice(flagged(12))  # an occurrence: one row, counted, nobody told twice
+    (row,) = await _rows(pool)
+    assert row["occurrences"] == 2 and row["resolved_at"] is None
+    assert (await store.unread(dave, types=types)).action == 1
+
+    await service.mark_read(dave, str(row["notice_id"]))  # the owner opened it
+
+    (ended,) = await _rows(pool)
+    assert ended["resolved_at"] is not None and ended["resolved_by"] == "dave"
+    assert (await store.unread(dave, types=types)).action == 0
+    await service.raise_notice(flagged(13))  # the next Fire that flags: the same row, news again
+    (again,) = await _rows(pool)
+    assert again["notice_id"] == row["notice_id"]
+    assert again["resolved_at"] is None and again["opened_seq"] > row["opened_seq"]
+    assert (await store.unread(dave, types=types)).action == 1
+    assert json.loads(again["params"])["slot"].startswith("2026-12-07T13:00")
+
+    await service.mark_all_read(dave, up_to_seq=2**62)  # "Mark all read" ends it the same way
+
+    (last,) = await _rows(pool)
+    assert last["resolved_at"] is not None
 
 
 async def test_done_resolves_one_open_notice_once_and_records_who(

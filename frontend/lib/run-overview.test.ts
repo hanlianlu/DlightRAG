@@ -175,7 +175,7 @@ test('the token triple is what the record states, and a missing detail is null, 
   assert.deepEqual(runTokens(overview()), {total: 1500, main: 1000, children: 500});
   assert.deepEqual(runTokens(null), {total: null, main: null, children: null});
   assert.deepEqual(runTokens(overview({usage: null})), {total: null, main: null, children: null});
-  // A Fast Run stores only its root counters: the other two are unknown, not the root's value.
+  // A record that states only the main agent's counters: the other two are unknown, not the main agent's value.
   assert.deepEqual(
     runTokens(overview({usage: {usageDetails: {total_tokens: 900}} as unknown as RunOverview['usage']})),
     {total: null, main: 900, children: null},

@@ -21,7 +21,7 @@ from typing import Protocol
 from opensandbox.exceptions import SandboxException
 from opensandbox.models.sandboxes import SandboxFilter, SandboxInfo
 
-from dlightrag.adapters.opensandbox.provider import OpenSandboxProvider
+from dlightrag.adapters.opensandbox.provider import HOLDER_METADATA, OpenSandboxProvider
 from dlightrag.engine.runtime.records import RunRecord
 
 logger = logging.getLogger(__name__)
@@ -66,6 +66,10 @@ async def orphans(infos: Iterable[SandboxInfo], holds: RunHoldsSandbox) -> list[
     found: list[str] = []
     for info in infos:
         metadata = info.metadata or {}
+        if metadata.get(HOLDER_METADATA) == "check":
+            # A check holds no lease for a Run to lose: its sandbox is ended by the check that made it,
+            # and by the service's TTL when that check never got to.
+            continue
         run_id = metadata.get("run_id", "")
         try:
             epoch = int(metadata.get("fencing_epoch", ""))

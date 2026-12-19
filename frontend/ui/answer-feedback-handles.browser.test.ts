@@ -40,7 +40,7 @@ const answered: ConversationTurn = {
     }],
     sources: [], evidenceImages: [], linkCards: [], artifacts: [], artifactOutcome: {status: 'complete', issues: []},
   },
-  usage: {}, errorKind: null, errorMessage: null, childCount: 0, answerSequence: 7,
+  usage: {}, errorKind: null, errorMessage: null, answerSequence: 7,
   feedback: null, createdAt: '2026-01-01T00:00:00Z',
 };
 

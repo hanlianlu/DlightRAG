@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The knowledge base: the one tool every Research Run holds."""
+"""The knowledge base: the one tool every Run holds."""
 
 from __future__ import annotations
 

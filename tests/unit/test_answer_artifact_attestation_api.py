@@ -21,6 +21,7 @@ from dlightrag.adapters.http.server import create_app
 from dlightrag.application.access.principal import UserContext
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.runs import RunEvent, RunToolCall
+from dlightrag.engine.agent.skill_reads import Activation
 from dlightrag.engine.agent.tools.contracts import TOOL_SUBJECT_MAX_CHARS
 from tests.support.application_double import application_double
 from tests.unit.web.answer_run_fixtures import RUN_ID, answer_run, linked_turn, stored_result
@@ -46,12 +47,30 @@ def _event_log(*events: tuple[str, dict[str, Any]]) -> AsyncIterator[RunEvent]:
     return _iterate()
 
 
-def _load_events() -> list[tuple[str, dict[str, Any]]]:
-    """The records of a Run that loaded the Skill and never ran its declared verifier."""
+#: The two documents the neutral test Skill declares as required reading.
+_CARDS = ("references/gate-audit.md", "references/gate-grounding.md")
+
+
+def _load_events(
+    skill: str = _SKILL, cards: tuple[str, ...] = _CARDS
+) -> list[tuple[str, dict[str, Any]]]:
+    """The records of a Run that loaded the Skill and never ran its declared verifier.
+
+    The settlement states the activation, as a Run recorded since activations were stated does.
+    """
+    facts = Activation(skill, "builtin", "c" * 64, tuple((card, "d" * 64) for card in cards), True)
     return [
         ("tool_start", {"tool_name": "load_skill", "call_id": "c1"}),
-        ("tool_progress", {"tool_name": "load_skill", "call_id": "c1", "object_label": _SKILL}),
-        ("tool_end", {"tool_name": "load_skill", "call_id": "c1", "outcome": "succeeded"}),
+        ("tool_progress", {"tool_name": "load_skill", "call_id": "c1", "object_label": skill}),
+        (
+            "tool_end",
+            {
+                "tool_name": "load_skill",
+                "call_id": "c1",
+                "outcome": "succeeded",
+                "facts": facts.facts(),
+            },
+        ),
     ]
 
 
@@ -126,6 +145,7 @@ def _install(_app: FastAPI, config: DlightragConfig) -> Any:
     created.answers.artifacts.size.return_value = len(_CONTENT)
     created.answers.artifacts.open.side_effect = lambda **_: _stream(_CONTENT)
     created.runs.get.return_value = _settled_run()
+    created.runs.session_skill_records.return_value = ()
     created.web_conversations.turn_for_run.return_value = linked_turn(_settled_run())
     _replays(created)
     _app.state.application = created
@@ -156,8 +176,8 @@ async def test_rest_artifact_list_carries_the_derived_record(
     assert response.status_code == 200
     artifact = response.json()["artifacts"][0]
     assert artifact["status"] == "available"
-    # A Run whose loads carry no read fact shows the reads its Skill declares as missing.
-    assert artifact["attestation"]["required_reads_missing"]
+    # The Run activated the Skill and read none of the cards it declares, so both show as missing.
+    assert len(artifact["attestation"]["required_reads_missing"]) == 2
     assert artifact["attestation"] | {"required_reads_missing": None} == {
         "status": "attested",
         "skill": _SKILL,
@@ -272,21 +292,7 @@ async def test_both_transports_publish_the_reads_a_run_skipped_beside_its_artifa
     client: AsyncClient, application: Any
 ) -> None:
     """``interactive-html`` declares no verifier and a required read: the record exists for the read."""
-    hub = {
-        "tool_name": "load_skill",
-        "call_id": "c1",
-        "object_label": "interactive-html",
-        "skill_path": "SKILL.md",
-        "skill_window_start": 0,
-        "skill_window_end": 70,
-        "skill_document_chars": 70,
-    }
-    _replays(
-        application,
-        ("tool_start", {"tool_name": "load_skill", "call_id": "c1"}),
-        ("tool_progress", hub),
-        ("tool_end", {"tool_name": "load_skill", "call_id": "c1", "outcome": "succeeded"}),
-    )
+    _replays(application, *_load_events("interactive-html", cards=("references/fragment.md",)))
 
     listed = await client.get(f"/answer/{RUN_ID}/artifacts")
     presented = await client.get(f"/web/api/answer/{RUN_ID}/artifacts/{_RESOURCE}/presentation")
@@ -327,3 +333,34 @@ async def test_bytes_are_served_for_a_run_that_loaded_no_skill(
     assert response.status_code == 200
     assert response.content == _CONTENT
     assert application.runs.subscribe.call_count == 0
+
+
+async def test_a_run_recorded_before_activations_is_not_judged_on_its_reads(
+    client: AsyncClient, application: Any
+) -> None:
+    """A historical Run states a window fact and no activation: no ``not read`` line is drawn.
+
+    ``interactive-html`` declares a required read and no verifier, so what would have been drawn
+    for it is exactly the missing-read record; the answer the derivation gives is "cannot be told".
+    """
+    hub = {
+        "tool_name": "load_skill",
+        "call_id": "c1",
+        "object_label": "interactive-html",
+        "skill_path": "SKILL.md",
+        "skill_window_start": 0,
+        "skill_window_end": 70,
+        "skill_document_chars": 70,
+    }
+    _replays(
+        application,
+        ("tool_start", {"tool_name": "load_skill", "call_id": "c1"}),
+        ("tool_progress", hub),
+        ("tool_end", {"tool_name": "load_skill", "call_id": "c1", "outcome": "succeeded"}),
+    )
+
+    listed = await client.get(f"/answer/{RUN_ID}/artifacts")
+    presented = await client.get(f"/web/api/answer/{RUN_ID}/artifacts/{_RESOURCE}/presentation")
+
+    assert listed.json()["artifacts"][0]["attestation"] is None
+    assert presented.json()["artifacts"][0]["attestation"] is None

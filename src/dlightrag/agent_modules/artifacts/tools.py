@@ -37,7 +37,7 @@ from dlightrag.engine.agent.sealed_artifact import (
     attest_bytes,
     attest_refused,
 )
-from dlightrag.engine.agent.skill_delivery import DeliveryLedger, PageProvenance
+from dlightrag.engine.agent.skill_delivery import ChangedFile, DeliveryLedger, PageProvenance
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
 from dlightrag.engine.agent.skill_reads import FACT_SEALED_SKILL
 from dlightrag.engine.agent.tools.contracts import (
@@ -107,8 +107,9 @@ class AttachArtifactArgs(BaseModel):
         "generates it and the inputs it reads. They are published with it, are not deliverables "
         "of their own, and come back when a later turn reopens the published version. Name them "
         "for anything a program produced — a workbook, a Word file, a report — because those "
-        "cannot link to what made them, and the Run that made them does not outlive itself. How "
-        "many fit is the publication budget's to say, not this field's.",
+        "cannot link to what made them, and a later turn finds the files that made them only "
+        "while the Session's working copy still holds them. How many fit is the publication "
+        "budget's to say, not this field's.",
     )
 
     @model_validator(mode="after")
@@ -128,7 +129,8 @@ def attach_artifact_declaration() -> ToolDeclaration:
         "to artifacts/ under its filename. Files that an attached Markdown or HTML root links "
         "to are included automatically, so attach only the root. Name the files the deliverable "
         "was built from in sources: a product a program produced cannot link to its own script "
-        "and inputs, and the Run that wrote them is gone by the next turn. Place the returned "
+        "and inputs, and a later turn finds them only while the Session's working copy still "
+        "holds them. Place the returned "
         "Artifact link where it helps in the Answer; the Host adds an attached root at the end "
         "if the Answer omits it. The Answer links only roots attached in this Run and the files "
         "they link, so an earlier turn's Artifact it links is attached again. Restoring an "
@@ -146,13 +148,13 @@ def attach_artifact_tool(
     scheduler: AccessScheduler,
     limits: PublicationLimits,
     environment: ExecutionEnvironment | None = None,
-    admitted_bytes_reader: AdmittedBytesReader | None = None,
+    admitted_bytes_reader: AdmittedBytesReader[str] | None = None,
     protected_digests: Collection[str] = frozenset(),
     protected_index: Callable[[], ProtectedTextIndex] | None = None,
     delivery_ledger: DeliveryLedger | None = None,
     sealed_artifacts: Sequence[SealedArtifact] = (),
 ) -> AgentTool:
-    """Build the optional parent-Research publication-intent tool.
+    """Build the optional parent publication-intent tool.
 
     An earlier turn's Artifact is published again rather than linked across Runs: the new row
     pins the same content-addressed Blob, so the copy costs no bytes and the Answer outlives
@@ -408,7 +410,8 @@ def attach_artifact_tool(
         if delivery_ledger is not None:
             delivery_ledger.record_attachment(attachment.relative_path)
             record = delivery_ledger.preview_text(
-                page=_page_provenance(artifacts_root, attachment.relative_path)
+                page=_page_provenance(artifacts_root, attachment.relative_path),
+                changed_files=_changed_skill_files(environment, delivery_ledger),
             )
             # A delivery no Skill stands behind still has a reader record. Say it while the Run can
             # correct it, instead of leaving the attachment accepted and the reader met by an
@@ -435,6 +438,33 @@ def attach_artifact_tool(
         )
 
     return attach_artifact_declaration().bind(execute)
+
+
+def _changed_skill_files(
+    environment: ExecutionEnvironment | None, ledger: DeliveryLedger
+) -> tuple[ChangedFile, ...]:
+    """The files of the Skills this attempt activated whose workspace copy is not what the Skill holds.
+
+    Compared with what each activation recorded, the digest of its SKILL.md and of each required
+    document: a command that edited one leaves a copy no reading of counts as the Skill's own text. A
+    file the workspace does not hold (a document in a kit not yet laid down) is not a changed one. This
+    is a note on the attach and nothing is refused.
+    """
+    if environment is None:
+        return ()
+    changed: list[ChangedFile] = []
+    for activation in ledger.activations():
+        expected = {"SKILL.md": activation.skill_md, **dict(activation.required)}
+        for path, digest in expected.items():
+            try:
+                found = environment.read_bytes(
+                    environment.resolve(f"skills/{activation.skill}/{path}")
+                )
+            except OSError, PathRejected:
+                continue
+            if hashlib.sha256(found).hexdigest() != digest:
+                changed.append(ChangedFile(activation.skill, path))
+    return tuple(changed)
 
 
 def _page_provenance(artifacts_root: Path, relative_path: str) -> PageProvenance | None:

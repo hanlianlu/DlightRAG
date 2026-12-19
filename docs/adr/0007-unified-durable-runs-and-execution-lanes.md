@@ -2,19 +2,11 @@
 
 ## Status
 
-Accepted, implemented, and validated for the documented local control-plane evidence. Slice 1 established common
-Runtime and Answer, Slice 2 added top-level Retrieval, Slice 5 moved Corpus
-Mutation onto the same RunRuntime, and the [captured local campaign](../run-runtime.md#load-evidence)
-confirms the local worker bounds, the Corpus Mutation admission limit, and
-failure behavior. The Query admission limit remains a configured default, not a
-reached load-test boundary.
+Accepted and implemented. The [captured local campaign](../run-runtime.md#load-evidence) confirms the local worker bounds, the Corpus Mutation admission limit, and failure behavior; the Query admission limit is a configured default, not a reached load-test boundary.
 
 ## Context
 
-At decision time, DlightRAG split caller-awaited Retrieval, durable Answer Runs,
-and durable Ingest Jobs across different lifecycle and concurrency machinery.
-That split could not give a deployment one coherent overload, recovery,
-cancellation, or observation model for the recorded 10,000 local Query submissions.
+Caller-awaited Retrieval, durable Answer Runs, and durable Ingest Jobs on separate lifecycle and concurrency machinery cannot give a deployment one coherent overload, recovery, cancellation, or observation model, which the recorded 10,000 local Query submissions need.
 
 ## Decision
 
@@ -28,19 +20,8 @@ Across the deployment, at most one Corpus Mutation Run owns a given Workspace at
 
 ## Consequences
 
-The migration was sliced. Slice 1 removed the Answer-only lifecycle and moved
-Answer through the common Runtime. Slice 2 made top-level Retrieval durable on
-the same Query Lane while keeping Answer's internal Retrieval Stage direct.
-Slice 5 moved Corpus Mutation execution onto its dedicated lane in the same
-Runtime; Slice 6 validated the local worker bounds and the Corpus Mutation
-admission limit with controlled one-process fake-executor evidence, [recorded with
-its limits](../run-runtime.md#load-evidence); the
-Query admission limit was not reached. No parallel Answer, inline
-top-level Retrieval, or Ingest Job lifecycle
-is retained as a compatibility path. The implementation keeps the combined Application
-process topology and existing writer/reader capabilities: only writer-capable
-processes will claim Corpus Mutations, while operationally writable service
-processes may accept them durably. No ingress-only or worker-only process modes
-are introduced without evidence.
+Answer, top-level Retrieval and Corpus Mutation all run through the one Runtime: Retrieval is durable on the Query Lane, and an Answer's internal Retrieval Stage executes directly under the Answer's lease and capacity. Corpus Mutation has its own lane in the same Runtime, and its local worker bounds and admission limit are validated with controlled one-process fake-executor evidence, [recorded with its limits](../run-runtime.md#load-evidence). No parallel Answer, inline top-level Retrieval, or Ingest Job lifecycle exists.
+
+The Application is one process topology with writer and reader roles: only writer processes accept, claim and execute Corpus Mutations (a reader registers no Corpus Mutation executor and refuses a corpus write at acceptance). No ingress-only or worker-only process modes exist, and adding one needs evidence.
 
 This preserves ADR 0001's Application → Engine dependency direction: Runtime accepts generic prepared envelopes and injected executors rather than importing Answer or RAG request types.

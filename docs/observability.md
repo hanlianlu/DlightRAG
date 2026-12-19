@@ -16,7 +16,7 @@ A trace is one self-contained unit of work. The root observation is opened
 
 | Unit of work | Root | Opened by |
 | --- | --- | --- |
-| Answer Run (Fast or Research, root or Child) | `run-answer` (`agent`) | the claimed Run's executor, inside the worker that owns the lease; a Child Run is driven inside its parent's trace and opens no second root |
+| Answer Run | `run-answer` (`agent`) | the claimed Run's executor, inside the worker that owns the lease; a Child Session is driven inside its parent Run's trace and opens no root of its own |
 | Document ingestion | `ingest-documents` (`chain`) | the ingestion engine for the accepted document batch |
 | Retrieval Run | `run-retrieval` (`chain`) | the claimed Run's retrieval executor, inside the worker that owns the lease |
 
@@ -34,8 +34,8 @@ those model calls can surface as traces of their own.
 Capability checks are not a unit of work. The probes a process runs at start
 (whether the chat model accepts images, whether the embedding endpoint accepts an
 image query and a fused document), the same image probe when a published model
-catalogue makes it run again, and the sweep that resumes interrupted ingestion open
-no observation, so starting a container adds nothing to the trace list.
+catalogue makes it run again, a Model Connection's live check, and the sweep that resumes
+interrupted ingestion open no observation, so starting a container adds nothing to the trace list.
 
 Traces are grouped by **Agent Session** (`session_id`) and **owner**
 (`user_id`). A conversation is a session; each of its Runs is its own trace,
@@ -56,7 +56,7 @@ spend a reviewer would otherwise never see.
 
 The exporter owns an isolated OpenTelemetry TracerProvider, never the
 process-global one
-([ADR 0036](adr/0036-traces-hold-only-product-work-and-usage-counts-each-token-once.md)).
+([ADR 0040](adr/0040-observability-lands-in-clickstack.md)).
 The spans other libraries open (FastAPI's request span, the MCP SDK's, HTTP
 clients, database drivers) are therefore neither exported nor ancestors of an
 observation, and every observation DlightRAG opens is a child of one DlightRAG
@@ -73,18 +73,18 @@ requires a new registry entry, not a new string.
 
 | Name | Type | One observation covers | Metadata |
 | --- | --- | --- | --- |
-| `run-answer` | `agent` | One claimed Answer Run, start to settlement | `run_id`, `parent_run_id`, `workspaces` |
+| `run-answer` | `agent` | One claimed Answer Run, start to settlement | `run_id`, `parent_run_id` (the Run a follow-up or fork continues), `workspaces` |
 | `run-retrieval` | `chain` | One claimed Retrieval Run, start to settlement | `run_id`, `workspaces` |
-| `generate-answer` | `chain` | The Run's generation phase, after mode resolution | `resolved_mode`, `history_turns`, `query_image_count`, `semantic_highlights` |
-| `generate-agent-turn` | `generation` | One model invocation in the agent loop | `model`, `provider`, `endpoint_fingerprint`, `api_family`, `tool_names`, `tool_choice` |
+| `generate-answer` | `chain` | The Run's generation: its agent Operations from the first request to the answer read out, and the finishing of that answer (citations, sources, highlights, Artifacts) and the carrying of the Agentspace on to the Session; the setup before it (resources, the claim of the Agentspace) is outside | `history_messages` (the earlier messages the Run's request begins from, in the Session or as the caller supplied them), `query_image_count`, `semantic_highlights` |
+| `generate-agent-turn` | `generation` | One model invocation in the agent loop | `model`, `provider`, `endpoint_fingerprint`, `api_family`, `tool_names`, `tool_choice`, and `reasoning_requested` and `reasoning_effective` where the model takes a reasoning level |
 | `compact-session` | `generation` | The compaction summary invocation over a rich tool transcript | `model`, `provider`, `endpoint_fingerprint`, `api_family` |
 | `execute-agent-tool` | `tool` | One Tool call, including its arguments | `call_id`, `intent_id` |
-| `generate-completion` | `generation` | One non-agent provider completion (Fast answer, planner, highlights, ingest extraction) | `provider`, `endpoint_fingerprint`, `api_family`, request parameters |
+| `generate-completion` | `generation` | One non-agent provider completion (for example the query planner, highlights, ingest extraction) | `provider`, `endpoint_fingerprint`, `api_family`, request parameters |
 | `embed-text` | `embedding` | One embedding request | `context`, `modality`, `provider`, `endpoint_fingerprint`, `request_count`, `inline_image_bytes` |
 | `rerank-passages` | `span` | One rerank stage of a retrieval | `chunk_count`, `top_k` |
-| `call-rerank-model` | `span` | One rerank provider call inside that stage | `document_count`, `top_n` |
-| `retrieve-context` | `retriever` | One knowledge-base/web retrieval | `workspaces`, `top_k`, `chunk_top_k`, `has_filters`, `federated_rerank` |
-| `plan-retrieval` | `chain` | One query plan | `workspaces`, `history_messages` |
+| `call-rerank-model` | `span` | One rerank provider call inside that stage | `document_count`, `top_n`, `strategy` |
+| `retrieve-context` | `retriever` | One knowledge-base retrieval, over one Workspace or federated over several | `workspaces`, `top_k`, `chunk_top_k`, `has_filters`, `federated_rerank` |
+| `plan-retrieval` | `chain` | One query plan, made where a retrieval runs: inside the `execute-agent-tool` of the Agent's knowledge-base search, or inside a Retrieval Run | `workspaces`, `history_messages` |
 | `highlight-sources` | `chain` | One semantic-highlight enrichment | `source_count`, `text_chunk_count` |
 | `ingest-documents` | `chain` | One accepted document batch | `document_count`, `doc_ids` |
 
@@ -99,8 +99,8 @@ requires a new registry entry, not a new string.
   `generation` wrapping a whole loop: per-step reasoning, tokens, and cost must
   stay visible, and the step that blows up the context window must be
   identifiable.
-- **A Tool call is a `tool`, nested under the agent observation** that
-  orchestrated it, as a sibling of the `generation` that requested it. Its input
+- **A Tool call is a `tool`, nested under the Run's `generate-answer`**
+  observation, as a sibling of the `generation` that requested it. Its input
   is the arguments the model chose, bounded; its output is a summary, because
   the full result reaches the model as transcript text.
 - **Kinds come from the registry**, never from a call site (`SPAN_TYPES` in
@@ -123,12 +123,14 @@ requires a new registry entry, not a new string.
   registry describes, which **nest** rather than partition: `input` is the whole
   prompt, `cache_read_input_tokens` is the subset of it a provider-managed cache
   served (omitted when the provider reports no caching at all, which is a different
-  fact from a reported zero), `output` is the completion with its reasoning, and
+  fact from a reported zero), `cache_write_input_tokens` the subset the call wrote
+  to one (OpenAI states its own, Anthropic bills it apart; omitted when none was
+  written), `output` is the completion with its reasoning, and
   `total` is the total the provider states or, when it states none, `input +
   output`. The registry says `gen_ai.usage.input_tokens` *"SHOULD include all types
   of input tokens, including cached tokens"* and that
-  `gen_ai.usage.cache_read.input_tokens` *"SHOULD be included in
-  `gen_ai.usage.input_tokens`"*, so a consumer that sums `input` across spans gets
+  `gen_ai.usage.cache_read.input_tokens` and `gen_ai.usage.cache_write.input_tokens`
+  *"SHOULD be included in `gen_ai.usage.input_tokens`"*, so a consumer that sums `input` across spans gets
   the prompt total and one that wants the **fresh** prompt tokens — what a price
   table prices at the uncached rate — derives `input - cache_read_input_tokens`. A
   subset is never added to the whole it sits inside, or a cache hit is counted
@@ -171,7 +173,8 @@ deprecated `code.filepath`/`code.lineno` had shipped in place of the stable
   An agent, chain, retriever, or plain span keeps its kind and carries no
   operation.
 - The usage buckets become `gen_ai.usage.input_tokens`,
-  `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, and
+  `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`,
+  `gen_ai.usage.cache_write.input_tokens`, and
   `dlightrag.usage.total`; a charge a provider reported becomes
   `gen_ai.usage.cost`. Every one of those names is the registry's except
   `dlightrag.usage.total` and `gen_ai.usage.cost`, which are DlightRAG's and
@@ -243,6 +246,54 @@ writing to its console exactly as before.
   breaker's warning above all — stay on stdout, because a per-batch line about a
   failing export would itself be a record that fails to leave.
 
+### Reading the prompt cache
+
+Whether a provider's prompt cache pays, and how long an entry should live, is read
+from two places ([ADR 0015](adr/0015-prompt-prefix-stability-and-cache-anchored-accounting.md)).
+
+- **What each request read and wrote**, on its `generate-agent-turn` span:
+  `gen_ai.usage.input_tokens` (the whole prompt), `gen_ai.usage.cache_read.input_tokens`
+  (what a cache served) and `gen_ai.usage.cache_write.input_tokens` (what the call wrote to
+  one, which Anthropic bills at 1.25 times the input price for five minutes and 2 times for an
+  hour). Each is absent where its value is zero or the provider states none. The span carries
+  the write in total; Anthropic's response splits it by lifetime (`cache_creation.ephemeral_5m_input_tokens`
+  and `cache_creation.ephemeral_1h_input_tokens`), and the Run's stored usage keeps the split,
+  so a request whose endpoint ignored the ask for an hour shows only five-minute writes there.
+  The write's name is the GenAI registry's `cache_write`; the Python semantic-conventions
+  package installed with the product still has the older `cache_creation` for it.
+- **How long after the previous request each began**, which no span states, in one log record
+  per request, `prompt cache of one model request`, with `turn` (which model request of the
+  Run this is; `1` is its first, whose interval reaches back to the previous Run's last request,
+  so it measures a follow-up's wait), `interval_seconds` (from the start of the lane's previous
+  request to the start of this one; absent for a Session's first), `prompt_tokens`,
+  `cache_hit_tokens` and `cache_write_tokens`. The interval is the one a cache entry's lifetime
+  is spent against, because the lifetime runs from the start of the request that wrote or read
+  the entry, so the time a response takes to stream counts.
+
+Both are per request, and a Run's own totals are `trace.prompt_cache` in its result
+([Interfaces](interfaces.md#run-lifecycle-and-answer-endpoints)). The question the one-hour lifetime asks of them is
+how many requests follow a pause between five minutes and an hour, and how many follow a longer
+one, against the written tokens each costs. In ClickStack, over `otel_logs` (this query has not
+been run against a live stack):
+
+```sql
+SELECT multiIf(gap < 300, 'under 5 min', gap < 3600, '5 min to 1 h', 'over 1 h') AS pause,
+       count() AS requests,
+       sum(cache_read) AS cache_read_tokens,
+       sum(cache_written) AS cache_written_tokens
+FROM (
+  SELECT toFloat64OrZero(LogAttributes['interval_seconds']) AS gap,
+         toUInt64OrZero(LogAttributes['cache_hit_tokens']) AS cache_read,
+         toUInt64OrZero(LogAttributes['cache_write_tokens']) AS cache_written
+  FROM otel_logs
+  WHERE Body = 'prompt cache of one model request'
+    AND LogAttributes['interval_seconds'] != ''
+    AND LogAttributes['turn'] != '1'   -- inside a Run; drop it to count the wait before a follow-up
+)
+GROUP BY pause
+ORDER BY pause
+```
+
 ## Redaction
 
 One classifier decides what leaves the process, and monitoring is never switched
@@ -256,9 +307,8 @@ low-entropy secret is a brute-force oracle. An exportable value is exported, sti
 through the secret masker below.
 
 - **Private** is credentials and tokens, inline image bytes, the browser's DOM
-  text and input values, request and response bodies, console output, memory
-  record bodies — which were already exported as counts and character totals
-  rather than as records — and **a path that names a home directory**, because
+  text and input values, request and response bodies, console output, and
+  **a path that names a home directory**, because
   that path names the operator: the account name and the layout of a personal
   machine. It is private as *content*, not as a credential, so it is rendered by
   the ADR's content rule rather than redacted: the directory goes and the basename
@@ -273,9 +323,30 @@ through the secret masker below.
   provider identity, endpoint fingerprint, durations, status, usage, error kind
   and error text, span and workspace names, and a path that names nobody — and the
   product's bounded review content: the Run root's question (at most 2000
-  characters), its answer, a message list whose every text is bounded (4000
-  characters), and Tool summaries. A review starts at one tree per Run and the
-  trace table shows the question and the answer, which is why those two stay.
+  characters), its answer, the message list of a model call, whose every text is
+  bounded, and a Tool call's arguments as the model chose them (at most 2000 characters) and its
+  result summary. Every string in a payload is bounded at 4000 characters. A
+  review starts at one tree per Run and the trace table shows the question and
+  the answer, which is why those two stay, and the arguments stay so that a
+  trace can show what the agent asked for when its behaviour is investigated or
+  improved. The message list is the messages a completion, a planner, an
+  extraction or a highlight call was sent, each text bounded at 4000 characters,
+  so the words of a conversation that reach one of those calls reach the trace
+  too. A call made through the agent's tool model, which is the agent's own turns
+  and the summary of its transcript, states only how many messages it sent
+  (`message_count`); its transcript is the Session's and is read there.
+- **What the arguments hold is the owner's own words.** They are exported as
+  written, with no redaction beyond the credential and home-directory rules
+  above: the body of a memory the agent writes (`memory_remember`), the text it
+  sends to another conversation (`send_to_conversation`), the command line it runs
+  (`bash`), the query it searches for. They go to the deployment's own observing
+  stack, which the deployment's administrators own and read; they leave it only
+  where the operator points the OTLP export elsewhere. They are kept for the
+  stack's TTL (seven days as shipped, [retention](trust/retention.md)) and are
+  deleted with the owner: `dlightrag-owner-data erase` removes every span and
+  log record carrying the owner's `user.id` through
+  `observability.telemetry_erasure`, and refuses to write a receipt when that is
+  not configured ([ADR 0049](adr/0049-owner-export-and-erasure.md)).
 - The classifier is applied when an observation opens and when it updates, so a
   span cannot leak a query, an answer, or a Tool argument by updating later.
 - An observation that names its own level keeps it: the adapter maps an
@@ -312,10 +383,12 @@ through the secret masker below.
   and the failures in between are counted, not logged. A logging call never waits
   on the export, and a shutdown flushes under a timeout rather than waiting on a
   dead collector.
-- The document-conversion stack's ONNX runtime is told to report nothing: its 1DS telemetry is
-  on by default, and every DlightRAG process sets `ORT_DISABLE_TELEMETRY=1` before that runtime
-  initialises and calls the binding's own switch too, so the process creates no uploader, event,
-  or persistent device identifier. Sidecars that ship their own runtime are not covered here.
+- The ONNX runtime under the document-conversion stack is told to report nothing: its 1DS telemetry
+  is on by default, and `disable_model_telemetry()` (`engine/documents/converters.py`) sets
+  `ORT_DISABLE_TELEMETRY=1` and calls the binding's own switch before that runtime initialises, on
+  both paths that load it (document conversion and the Artifact media identifier), so the process
+  creates no uploader, event, or persistent device identifier. Sidecars that ship their own runtime
+  are not covered here.
 - Only DlightRAG's own observations are exported: the exporter runs on a tracer
   provider of its own, so no span another library opens in this process reaches the
   collector, and the HTTP client and database spans of those libraries cannot
@@ -342,7 +415,8 @@ passed through as `gen_ai.usage.cost` and outranks any derived price.
 
 The `observability` fields are in
 [Configuration](configuration.md#observability). Startup does not call a
-reachability check: tracing is enabled by configuration, and a failure to
-initialize degrades to no tracing rather than to a failed boot. Local stack
+reachability check: a process that names no OTLP endpoint starts with no-op
+telemetry and one info line, and a failure to initialize degrades to no tracing
+rather than to a failed boot. Local stack
 startup, the ingestion key, and the first-run administrator are in
 [Operations](operations.md#local-clickstack-observability).

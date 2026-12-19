@@ -9,6 +9,7 @@ import asyncio
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import cast
 
 from dlightrag.engine.agent.environment.execution import (
@@ -28,6 +29,7 @@ from dlightrag.engine.agent.run.agentspace import (
     session_heads_root,
     stage_session_head,
 )
+from dlightrag.engine.agent.run.check_state import CheckOverlay, lane_directory, load_overlay
 from dlightrag.engine.agent.run.session_notes import (
     SessionNotesBinding,
     SessionNotesPlane,
@@ -36,7 +38,9 @@ from dlightrag.engine.agent.run.session_notes import (
 from dlightrag.engine.runtime.agentspace import (
     AgentspaceHeadCommit,
     AgentspaceHeadReader,
+    AgentspaceSnapshotRecord,
     AgentspaceStore,
+    SessionAgentspaceHeadRecord,
     SessionNoteRecord,
     SessionNotesLimits,
 )
@@ -61,7 +65,6 @@ async def claim_run_agentspace(
     session: RunSession,
     workspace_store: AgentspaceStore | None,
     session_id: str | None,
-    research: bool = False,
     execution_environment: ExecutionMode,
     workspace_root: str | None,
     working_dir: str,
@@ -70,10 +73,8 @@ async def claim_run_agentspace(
 ) -> ClaimedAgentspace:
     """Bind this Run's Agent Workspace epoch and materialize the Session's notes.
 
-    Fast composes no tools, so its workspace is inert: it exists so a later
-    Research turn of the same Session can read what Fast's memory holds, and so
-    Fast's own compaction can name it. A disabled execution environment has no
-    root, so this returns nothing and there is no memory to materialize. Memory
+    A disabled execution environment has no root, so this returns nothing and there
+    is no memory to materialize. Memory
     degrades rather than failing the Run: an unreadable plane costs this Run the
     notes, not the answer. A workspace volume that does not answer defers the Run
     as a dependency outage; content recovery refuses fails it.
@@ -116,52 +117,49 @@ async def claim_run_agentspace(
         if session.workspace_epoch is None:
             binding = await plane.load()
             notes = binding.records
-    reader = (
-        cast(AgentspaceHeadReader, workspace_store)
-        if workspace_store is not None and hasattr(workspace_store, "load_session_agentspace_head")
-        else None
-    )
+    reader = _head_reader(workspace_store)
+    fork_snapshot: AgentspaceSnapshotRecord | None = None
+    if fork_point_run_id is not None and head_target is not None and reader is not None:
+        # A fork's lane takes the snapshot its fork point settled at as its head, in the claim of
+        # its first Run, whatever that Run does or however it ends. The head keeps the snapshot and
+        # is what the lane's next Run starts from; without it the lane would depend on the chain of
+        # parents back through the source conversation, which that conversation's deletion cuts.
+        fork_snapshot = await reader.adopt_fork_point_snapshot(
+            session_id=head_target.session_id, lane_id=lane_id, run_id=fork_point_run_id
+        )
     branch_head = None
-    if research and head_target is not None and reader is not None:
+    if head_target is not None and reader is not None:
         branch_head = await reader.load_session_agentspace_head(
             session_id=head_target.session_id, lane_id=lane_id
         )
         expected_head_run_id = branch_head.head_run_id if branch_head is not None else None
-    if (
-        research
-        and session.workspace_epoch is None
-        and head_target is not None
-        and reader is not None
-    ):
-        seed_run_id: str | None = None
-        seed_digest: str | None = None
-        if fork_point_run_id is not None:
-            # A fork branches from the snapshot of the Run it took its turn at; the
-            # branch head may be newer than that Run, so the fork point wins.
-            snapshot = await reader.load_run_agentspace_snapshot(run_id=fork_point_run_id)
-            if snapshot is not None:
-                seed_run_id = snapshot.run_id
-                seed_digest = snapshot.manifest_digest
-            else:
-                logger.warning(
-                    "Fork point %s has no workspace snapshot; using the branch head",
-                    fork_point_run_id,
-                )
-        if seed_run_id is None and parent_run_id is not None and branch_head is not None:
-            seed_run_id = branch_head.head_run_id
-            seed_digest = branch_head.manifest_digest
-        if seed_run_id is not None and seed_digest is not None:
+    if session.workspace_epoch is None and head_target is not None and reader is not None:
+        starting = await _starting_snapshot(
+            reader,
+            session_id=head_target.session_id,
+            run_id=session.run_id,
+            fork_point_run_id=fork_point_run_id,
+            fork_snapshot=fork_snapshot,
+            parent_run_id=parent_run_id,
+            branch_head=branch_head,
+        )
+        if starting is not None:
+            seed_run_id, seed_digest = starting
             seed = AgentspaceSeed(
                 head_run_id=seed_run_id,
                 manifest_digest=seed_digest,
                 workspace=head_run_agentspace(head_target.heads_root, seed_run_id),
+                overlay=(
+                    await _check_overlay(head_target.heads_root, lane_id, seed_run_id)
+                    if branch_head is not None and seed_run_id == branch_head.head_run_id
+                    else None
+                ),
             )
             lineage_parent = seed_run_id
     if head_target is not None:
         head_target = replace(
             head_target,
             expected_head_run_id=expected_head_run_id,
-            seeded_manifest_digest=(seed.manifest_digest if seed is not None else None),
             lane_id=lane_id,
             parent_run_id=lineage_parent,
         )
@@ -220,19 +218,122 @@ async def claim_run_agentspace(
             degraded_reason=(binding.degraded_reason or reason or bound.notes_degraded),
         )
         plane.rebind(workspace=bound.workspace, records=binding.records)
+    if head_target is not None and bound.seeded_manifest_digest is not None:
+        # What the Run's own changes are measured against: the head and what checks left over it.
+        head_target = replace(head_target, seeded_manifest_digest=bound.seeded_manifest_digest)
     return ClaimedAgentspace(bound, binding, plane, head_target)
 
 
+async def _starting_snapshot(
+    reader: AgentspaceHeadReader,
+    *,
+    session_id: str,
+    run_id: str,
+    fork_point_run_id: str | None,
+    fork_snapshot: AgentspaceSnapshotRecord | None,
+    parent_run_id: str | None,
+    branch_head: SessionAgentspaceHeadRecord | None,
+) -> tuple[str, str] | None:
+    """The snapshot a fresh epoch starts from, as the (Run id, manifest digest) of its tree.
+
+    A first Run starts with no carried files. A continuation of a branch carries the branch's
+    head. A fork carries what the Run it took its turn at settled at (``fork_snapshot``, which the
+    claim has already made its lane's head), and never the head of a branch that may be newer.
+
+    A Run that committed no snapshot (it failed, was cancelled, or left the files as it found
+    them) settled at the workspace it started with, so the answer for it, for a fork and for the
+    first continuation of a branch that has no head yet alike, is the nearest snapshot on its
+    chain of parents, the nearest the Session still keeps (ADR 0019). None when no Run on the
+    chain left one.
+    """
+    if fork_point_run_id is not None:
+        anchor = fork_point_run_id
+        snapshot = fork_snapshot
+    elif parent_run_id is None:
+        return None
+    elif branch_head is not None:
+        return branch_head.head_run_id, branch_head.manifest_digest
+    else:
+        anchor = parent_run_id
+        snapshot = await reader.load_settled_agentspace_snapshot(
+            session_id=session_id, run_id=anchor
+        )
+    if snapshot is None:
+        logger.info(
+            "Run %s starts with no carried files: no Run on the chain of %s committed a snapshot "
+            "the Session still keeps",
+            run_id,
+            anchor,
+        )
+        return None
+    if snapshot.run_id != anchor:
+        logger.info(
+            "Run %s starts from the snapshot of %s, the nearest Run on the chain of %s that "
+            "committed one",
+            run_id,
+            snapshot.run_id,
+            anchor,
+        )
+    return snapshot.run_id, snapshot.manifest_digest
+
+
+async def _check_overlay(heads_root: Path, lane_id: str, head_run_id: str) -> CheckOverlay | None:
+    """What checks left over this lane's head, for the Run to start from; none when it cannot be read.
+
+    A state that cannot be read costs the Run the files a check left, never the Run: the check
+    that wrote them runs again.
+    """
+    try:
+        return await asyncio.to_thread(
+            load_overlay, lane_directory(heads_root, lane_id), head_run_id
+        )
+    except Exception:
+        logger.warning("Could not read the check state over head %s", head_run_id, exc_info=True)
+        return None
+
+
+def _head_reader(workspace_store: AgentspaceStore | None) -> AgentspaceHeadReader | None:
+    """The store as the reader of Session heads it may also be, or nothing for one that is not."""
+    if workspace_store is not None and hasattr(workspace_store, "load_session_agentspace_head"):
+        return cast(AgentspaceHeadReader, workspace_store)
+    return None
+
+
 async def stage_run_session_head(
-    *, session: RunSession, bound: RunAgentspace, target: AgentspaceHeadTarget
+    *,
+    session: RunSession,
+    bound: RunAgentspace,
+    target: AgentspaceHeadTarget,
+    workspace_store: AgentspaceStore | None = None,
 ) -> None:
     """Copy this succeeded attempt's tree out as the Session's candidate head.
 
     The copy happens before the terminal transaction, so the pointer applied there can
     only ever name a tree that already exists; a failure here costs the next round its
     carry-over, never this answer, and leaves the previous head in place. A round that changed
-    nothing commits nothing: the head it read already carries the same bytes.
+    nothing commits nothing: the head it read already carries the same bytes. A Session whose row
+    is gone (the conversation was deleted while this Run was working) gets nothing written, and
+    no directory made: a head with no Session to name it is only a tree for the sweep to remove.
     """
+    reader = _head_reader(workspace_store)
+    if reader is not None:
+        try:
+            present = await reader.agent_session_present(session_id=target.session_id)
+        except Exception:
+            logger.warning(
+                "Could not tell whether Session %s still exists; staging its head for run %s",
+                target.session_id,
+                session.run_id,
+                exc_info=True,
+            )
+            present = True
+        if not present:
+            logger.info(
+                "Session %s no longer exists: run %s stages no workspace head",
+                target.session_id,
+                session.run_id,
+            )
+            return
     if target.seeded_manifest_digest is not None:
         try:
             current = await asyncio.to_thread(carried_manifest_digest, bound.workspace)

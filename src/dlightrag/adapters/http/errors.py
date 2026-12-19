@@ -43,6 +43,7 @@ from dlightrag.application.model_connections.publication import (
     ModelBindingsRevisionConflict,
 )
 from dlightrag.application.notices.errors import NoticesSchemaError
+from dlightrag.application.schedules.errors import ScheduleTriggerLimitError
 from dlightrag.application.web_conversations.models import WebConversationSchemaError
 from dlightrag.engine.agent.run.errors import InvalidToolConfigurationError, RunInputError
 from dlightrag.engine.ai.bindings import NoModelConfiguredError
@@ -174,6 +175,19 @@ def install_error_handlers(app: FastAPI) -> None:
         it is not the 503 an outage answers; a client retries once one of its Answers has ended.
         """
         return error_response(429, str(exc), error_kind=exc.error_kind)
+
+    @app.exception_handler(ScheduleTriggerLimitError)
+    async def schedule_trigger_limit(
+        request: Request,  # noqa: ARG001
+        exc: ScheduleTriggerLimitError,
+    ) -> JSONResponse:
+        """A Schedule triggered from outside more often than it allows -> 429, with when to try again."""
+        return error_response(
+            429,
+            str(exc),
+            error_kind=exc.error_kind,
+            headers={"Retry-After": str(max(1, math.ceil(exc.retry_after.total_seconds())))},
+        )
 
     @app.exception_handler(ApplicationConflictError)
     async def conflict(

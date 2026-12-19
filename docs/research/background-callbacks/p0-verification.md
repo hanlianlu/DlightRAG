@@ -44,7 +44,7 @@ Docs:
 - `docs/interfaces.md` Web route family: the new route and its read-only contract.
 - `docs/adr/0069-the-web-reads-run-activity-from-the-runs-it-keeps.md`; ADR index regenerated (68 entries).
 - `CONTEXT.md`: **run activity** defined.
-- Drift fix (separate, committed as 2d8eaea9): ADR 0060 amendment retires the `CheckpointProvider`
+- Drift fix (separate, committed as 2d8eaea9): an amendment to the goal-mode ADR (since merged into ADR 0077) retires the `CheckpointProvider`
   seam in favour of the in-run pre-delivery checkpoint; `CONTEXT.md` defines the pre-delivery
   checkpoint and no longer a checkpoint provider; the goal round carries the objective and number.
 

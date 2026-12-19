@@ -33,9 +33,11 @@ function turn(overrides: Partial<ChatTurnView> = {}): ChatTurnView {
 }
 
 test('phase labels map every server phase and reject unknowns', () => {
-  assert.equal(answerPhaseLabel('searching'), 'Searching knowledge base...');
+  assert.equal(answerPhaseLabel('working'), 'Working...');
   assert.equal(answerPhaseLabel('bogus'), null);
-  assert.ok(Object.keys(ANSWER_PHASE_LABELS).length >= 5);
+  // Retrieval says it is searching; an answer never does.
+  assert.equal(answerPhaseLabel('searching'), null);
+  assert.deepEqual(Object.keys(ANSWER_PHASE_LABELS), ['preparing', 'working', 'generating']);
 });
 
 test('tokens accumulate within a batch and settle the stream state', () => {
@@ -63,10 +65,10 @@ test('reset clears the stream back to pending', () => {
 
 test('progress applies known phases and ignores unknown ones', () => {
   const base = turn();
-  const known = applyAnswerEvent(base, {kind: 'progress', payload: {phase: 'searching'}}, 1000);
+  const known = applyAnswerEvent(base, {kind: 'progress', payload: {phase: 'working'}}, 1000);
   // The view keeps the source and the id; the component applies the words, so the
   // line follows a language change.
-  assert.deepEqual(known.activity, {kind: 'phase', phase: 'searching'});
+  assert.deepEqual(known.activity, {kind: 'phase', phase: 'working'});
   const ignored = applyAnswerEvent(known, {kind: 'progress', payload: {phase: 'bogus'}}, 1000);
   assert.equal(ignored, known);
 });

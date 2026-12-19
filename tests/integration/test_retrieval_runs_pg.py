@@ -82,6 +82,7 @@ def _prepared(*, query: str = "quarterly report") -> dict[str, Any]:
             ),
         ),
         context_policy_revision=CONTEXT_POLICY_REVISION,
+        model_bindings_revision="sha256:test",
         idempotency_fingerprint=run_request_fingerprint(
             {"query": query, "workspaces": ["finance"]}
         ),

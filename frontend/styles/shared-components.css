@@ -23,7 +23,6 @@ button[data-load-older][aria-disabled='true'] {
     opacity: 0.65;
 }
 
-
 .workspace-actions {
     border-top: 1px solid var(--color-border-subtle);
     margin-top: var(--space-section);
@@ -54,12 +53,6 @@ button[data-load-older][aria-disabled='true'] {
     flex-wrap: wrap;
     gap: var(--space-tight);
     padding-top: var(--space-tight);
-}
-
-.workspace-actions-note {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
 }
 
 /* === Workspace Dialog === */

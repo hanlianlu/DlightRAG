@@ -5,6 +5,7 @@
 
 import type {AcceptedAnswer, AnswerPresentation, ConversationSummary, ConversationTurn} from '../api/conversations.ts';
 import {defineDesignSystemElements} from '../design-system/index.ts';
+import {AGENT_EFFORT_STORAGE_KEY} from '../lib/agent-effort.ts';
 import {productionHandles} from '../stores/app-handles.ts';
 import '../ui/chat-composer.ts';
 import type {DlChatFeature} from '../ui/chat-feature.ts';
@@ -68,7 +69,6 @@ export function storedTurn(): ConversationTurn {
     usage: {},
     errorKind: null,
     errorMessage: null,
-    childCount: 0,
     answerSequence: null,
     feedback: null,
     createdAt: '2026-01-01T00:00:00Z',
@@ -128,8 +128,8 @@ export function restoreChatFeatureFixtures(): void {
     attachmentStore.clear();
     conversationStore.openNew();
     document.body.replaceChildren();
-    localStorage.removeItem('dlightrag.answerMode');
-    // Words a test left in the box would come back in the next composer.
+    // Words a test left in the box would come back in the next composer, and so would its effort.
     localStorage.removeItem(DRAFT_KEY);
+    localStorage.removeItem(AGENT_EFFORT_STORAGE_KEY);
   });
 }

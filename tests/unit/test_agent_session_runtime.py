@@ -11,7 +11,7 @@ from typing import Any, cast
 import pytest
 from pydantic import BaseModel
 
-from dlightrag.engine.agent.run.effects import ResearchRuntimeEffects
+from dlightrag.engine.agent.run.effects import RunRuntimeEffects
 from dlightrag.engine.agent.session.effects import ToolResultEntry
 from dlightrag.engine.agent.session.entries import (
     AssistantMessageEntry,
@@ -150,7 +150,7 @@ class _Effects:
 
     async def assemble_request(
         self, context: RuntimeContext, *, compaction_declined: bool = False
-    ) -> AssembledRequest[Any] | CompactionRequired:
+    ) -> AssembledRequest | CompactionRequired:
         # The Runtime states that this turn already declined a compaction, so the Run
         # proceeds instead of asking for the same one again.
         if not compaction_declined and self.compaction_required and not self._compacted:
@@ -379,6 +379,34 @@ async def test_a_settlement_says_so_only_when_the_runtime_cut_the_result(
 
 
 @pytest.mark.asyncio
+async def test_a_settlement_names_the_entry_of_the_session_its_result_was_committed_as() -> None:
+    """A compaction's boundary is an entry, so what a record says of a result is judged by it."""
+    tool = _agent_tool()
+    effects = _Effects(
+        [_assistant(ToolCall("ok", "lookup", {"value": "x"})), _assistant(text="done")]
+    )
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    events: list[AgentSessionEvent] = []
+    runtime = _runtime(store, effects, tool, events=events)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="run-entry",
+        content="question",
+        plan=_plan(tool),
+    )
+
+    await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+
+    (settlement,) = [event for event in events if event.kind == "tool_result_committed"]
+    snapshot = await store.load(session_id)
+    (result,) = [entry for entry in snapshot.entries if isinstance(entry, ToolResultMessageEntry)]
+    assert settlement.data["entry_id"] == result.entry_id.value
+    assert settlement.data["entry_sequence"] == result.sequence
+
+
+@pytest.mark.asyncio
 async def test_duplicate_provider_call_ids_fail_before_any_tool_executes() -> None:
     tool = _agent_tool()
     effects = _Effects(
@@ -469,7 +497,7 @@ async def test_settled_response_tool_batch_survives_restart_without_reexecution(
             context: RuntimeContext,
             *,
             compaction_declined: bool = False,
-        ) -> AssembledRequest[Any]:
+        ) -> AssembledRequest:
             del compaction_declined
             return AssembledRequest(
                 RequestSnapshot.from_values(
@@ -840,7 +868,7 @@ async def test_runtime_invariant_faults_session_and_rejects_new_work() -> None:
     class BrokenEffects(_Effects):
         async def assemble_request(
             self, context: RuntimeContext, *, compaction_declined: bool = False
-        ) -> AssembledRequest[Any]:
+        ) -> AssembledRequest:
             return AssembledRequest(
                 RequestSnapshot.from_values(
                     operation_id=context.operation_id,
@@ -1006,7 +1034,7 @@ async def test_a_compaction_the_host_ended_with_its_own_outcome_is_not_retried()
         async def compact(self, context: RuntimeContext, attempt: int) -> Any:
             del context
             self.compaction_attempts.append(attempt)
-            raise OperationEffectFailed("answer_failed", "the Host's own outcome")
+            raise OperationEffectFailed("context_overflow", "the Host's own outcome")
 
     effects = HostEndsIt([_assistant(text="unreachable")], compaction_required=True)
     store = MemoryAgentSessionRepository[dict[str, Any]]()
@@ -1023,7 +1051,7 @@ async def test_a_compaction_the_host_ended_with_its_own_outcome_is_not_retried()
     final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
 
     assert isinstance(final.state, OperationFailed)
-    assert (final.state.kind, final.state.detail) == ("answer_failed", "the Host's own outcome")
+    assert (final.state.kind, final.state.detail) == ("context_overflow", "the Host's own outcome")
     assert effects.compaction_attempts == [1]
     assert not any(
         record.ref.kind == "session_fault" for record in (await store.load(session_id)).registers
@@ -1896,7 +1924,7 @@ class _PoisonSnapshotEffects(_Effects):
 
     async def assemble_request(
         self, context: RuntimeContext, *, compaction_declined: bool = False
-    ) -> AssembledRequest[Any] | CompactionRequired:
+    ) -> AssembledRequest | CompactionRequired:
         return AssembledRequest(
             RequestSnapshot.from_values(
                 operation_id=context.operation_id,
@@ -2022,7 +2050,7 @@ async def test_a_declined_compaction_continues_the_run_instead_of_failing_it() -
 
         async def assemble_request(
             self, context: RuntimeContext, *, compaction_declined: bool = False
-        ) -> AssembledRequest[Any] | CompactionRequired:
+        ) -> AssembledRequest | CompactionRequired:
             if compaction_declined:
                 self.declined_assemblies += 1
                 # The Run proceeds only if THIS state's flag reaches the effect.
@@ -2065,6 +2093,252 @@ async def test_a_declined_compaction_continues_the_run_instead_of_failing_it() -
     assert effects.declined_assemblies == 1
     snapshot = await store.load(session_id)
     assert not any(isinstance(entry, CompactionEntry) for entry in snapshot.entries)
+
+
+@dataclass
+class _RefusedByTheProvider(_Effects):
+    """A provider that refuses the first ``refusals`` requests as over its context window, and a
+    history that can be compacted ``compactions_possible`` times before nothing is left."""
+
+    refusals: int = 1
+    compactions_possible: int = 0
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.provider_calls = 0
+        self.compaction_attempts: list[int] = []
+
+    async def call_provider(
+        self,
+        context: RuntimeContext,
+        request: RequestSnapshot,
+        attempt_id: AttemptId,
+        emit_ephemeral: Any,
+    ) -> AssistantTurn:
+        from dlightrag.engine.agent.session.runtime import ProviderContextOverflow
+
+        self.provider_calls += 1
+        if self.provider_calls <= self.refusals:
+            raise ProviderContextOverflow
+        return await super().call_provider(context, request, attempt_id, emit_ephemeral)
+
+    async def compact(self, context: RuntimeContext, attempt: int) -> Any:
+        from dlightrag.engine.agent.session.runtime import CompactionResult
+
+        self.compaction_attempts.append(attempt)
+        if len(self.compaction_attempts) <= self.compactions_possible:
+            return await super().compact(context, attempt)
+        return CompactionResult(declined="no complete exchanges to summarize")
+
+
+@pytest.mark.asyncio
+async def test_a_provider_overflow_with_nothing_to_summarize_ends_the_run_and_does_not_ask_again() -> (
+    None
+):
+    """The trigger's decline goes on; the provider's refusal would be refused again."""
+    tool = _agent_tool()
+    effects = _RefusedByTheProvider([_assistant(text="unreachable")])
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="overflow-first-turn",
+        content="question",
+        plan=_plan(tool),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+
+    assert isinstance(final.state, OperationFailed)
+    assert final.state.kind == "provider_context_overflow"
+    assert "no complete exchanges to summarize" in final.state.detail
+    # Refused once, asked to compact once, and never sent the same request again.
+    assert (effects.provider_calls, effects.compaction_attempts) == (1, [1])
+    assert not any(
+        record.ref.kind == "session_fault" for record in (await store.load(session_id)).registers
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_provider_overflow_that_a_compaction_fixes_asks_again_and_completes() -> None:
+    tool = _agent_tool()
+    effects = _RefusedByTheProvider([_assistant(text="answered")], compactions_possible=1)
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="overflow-compacted",
+        content="question",
+        plan=_plan(tool),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+
+    assert isinstance(final.state, OperationCompleted)
+    assert (effects.provider_calls, effects.compaction_attempts) == (2, [1])
+
+
+@pytest.mark.asyncio
+async def test_a_provider_that_refuses_again_after_a_compaction_ends_once_nothing_is_left() -> None:
+    tool = _agent_tool()
+    effects = _RefusedByTheProvider(
+        [_assistant(text="unreachable")], refusals=10, compactions_possible=1
+    )
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="overflow-twice",
+        content="question",
+        plan=_plan(tool),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+
+    assert isinstance(final.state, OperationFailed)
+    assert final.state.kind == "provider_context_overflow"
+    # Refused, summarized, refused again, and then there was nothing left to summarize.
+    assert (effects.provider_calls, effects.compaction_attempts) == (2, [1, 1])
+
+
+@pytest.mark.asyncio
+async def test_a_provider_overflow_that_every_compaction_attempt_fails_is_a_failed_compaction() -> (
+    None
+):
+    tool = _agent_tool()
+
+    @dataclass
+    class NeverSummarizes(_RefusedByTheProvider):
+        async def compact(self, context: RuntimeContext, attempt: int) -> Any:
+            self.compaction_attempts.append(attempt)
+            raise RuntimeError(f"attempt {attempt}: the summary was not valid")
+
+    effects = NeverSummarizes([_assistant(text="unreachable")])
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="overflow-uncompactable",
+        content="question",
+        plan=replace(_plan(tool), compaction_attempt_limit=2),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+
+    assert isinstance(final.state, OperationFailed)
+    assert final.state.kind == "compaction_failed"
+    assert (effects.provider_calls, effects.compaction_attempts) == (1, [1, 2])
+
+
+def test_a_request_snapshot_remembers_where_its_stable_prefix_ends() -> None:
+    """The boundary is part of the exact request persisted before an attempt, and a request that
+    states none (one a Session persisted before it existed) is read as stating none."""
+    from dlightrag.engine.agent.session.registers import RequestSnapshot, decode_register
+
+    messages = [{"role": "user", "content": "q"}, {"role": "user", "content": "tail"}]
+    request = RequestSnapshot.from_values(
+        operation_id=OperationId.new(),
+        turn_number=1,
+        plan_digest="a" * 64,
+        model_role="query",
+        messages=messages,
+        tools=[],
+        tool_choice="auto",
+        max_tokens=None,
+        stable_prefix=1,
+    )
+
+    assert decode_register(kind="request_snapshot", payload=request.canonical_payload()) == request
+    older = {k: v for k, v in request.canonical_payload().items() if k != "stable_prefix"}
+    decoded = decode_register(kind="request_snapshot", payload=older)
+    assert isinstance(decoded, RequestSnapshot) and decoded.stable_prefix is None
+    with pytest.raises(ValueError, match="stable prefix"):
+        replace(request, stable_prefix=3)
+
+
+@pytest.mark.parametrize("cause", ["trigger", "provider_context_overflow", "empty_output"])
+def test_a_pending_compaction_remembers_why_it_was_asked_for(cause: Any) -> None:
+    from dlightrag.engine.agent.session.operation import (
+        CompactionPending,
+        decode_operation_state,
+        operation_state_payload,
+    )
+
+    state = CompactionPending(
+        OperationId.new(), turn_count=2, attempt=1, max_attempts=3, cause=cause
+    )
+    payload = operation_state_payload(state)
+
+    # The trigger, which asks of any growing history, is the default and is not written down.
+    assert ("cause" in payload) is (cause != "trigger")
+    assert decode_operation_state(payload) == state
+
+
+@pytest.mark.asyncio
+async def test_a_turn_cut_off_before_any_text_that_no_compaction_can_help_ends_and_is_not_asked_again() -> (
+    None
+):
+    """The model's own output limit ended the turn: another request would end the same way."""
+    tool = _agent_tool()
+    effects = _RefusedByTheProvider(
+        [_assistant(text="", stop="length"), _assistant(text="unreachable")], refusals=0
+    )
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="cut-off-nothing-to-summarize",
+        content="question",
+        plan=_plan(tool),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+
+    assert isinstance(final.state, OperationFailed)
+    assert final.state.kind == "output_truncated"
+    assert (effects.provider_calls, effects.compaction_attempts) == (1, [1])
+    assert not any(
+        record.ref.kind == "session_fault" for record in (await store.load(session_id)).registers
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_turn_cut_off_again_after_a_compaction_ends_once_nothing_is_left_to_summarize() -> (
+    None
+):
+    tool = _agent_tool()
+    effects = _RefusedByTheProvider(
+        [_assistant(text="", stop="length"), _assistant(text="", stop="length")],
+        refusals=0,
+        compactions_possible=1,
+    )
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="cut-off-twice",
+        content="question",
+        plan=_plan(tool),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+
+    assert isinstance(final.state, OperationFailed)
+    assert final.state.kind == "output_truncated"
+    # Cut off, summarized, asked again (the one time a compaction that worked earns), cut off again.
+    assert (effects.provider_calls, effects.compaction_attempts) == (2, [1, 1])
 
 
 # -- Read-only calls of one Tool Batch ---------------------------------------
@@ -2955,7 +3229,7 @@ async def test_a_failed_attempt_that_streamed_reasoning_resets_the_streamed_draf
         agent_turn_count=0,
         trace={},
     )
-    effects = ResearchRuntimeEffects(
+    effects = RunRuntimeEffects(
         orchestrator=cast(Any, orchestrator),
         telemetry=cast(Any, object()),
         prepared=cast(Any, prepared),
@@ -2995,7 +3269,7 @@ async def test_a_failed_attempt_that_streamed_reasoning_resets_the_streamed_draf
 @pytest.mark.asyncio
 async def test_call_runtime_provider_forwards_a_reasoning_callback_to_a_streaming_model() -> None:
     """The orchestrator seam routes both callbacks through ``stream_turn`` when provided."""
-    from tests.unit.test_answer_orchestrator import _orchestrator
+    from tests.support.answer_service import build_orchestrator
 
     class _StreamingModel:
         def __init__(self) -> None:
@@ -3027,7 +3301,7 @@ async def test_call_runtime_provider_forwards_a_reasoning_callback_to_a_streamin
         tool_choice="auto",
         max_tokens=None,
     )
-    turn = await _orchestrator().call_runtime_provider(
+    turn = await build_orchestrator().call_runtime_provider(
         request,
         model_func=cast(Any, model),
         emit_text=emit_text,
@@ -3384,7 +3658,7 @@ async def test_a_connection_without_keys_keeps_its_kind_through_the_whole_runtim
 
     tool = _agent_tool()
     store = MemoryAgentSessionRepository[dict[str, Any]]()
-    effects = ResearchRuntimeEffects(
+    effects = RunRuntimeEffects(
         orchestrator=cast(
             Any,
             _KeylessConnectionOrchestrator(error if found == "at the model call" else None),

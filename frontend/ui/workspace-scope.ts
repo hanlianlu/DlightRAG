@@ -61,6 +61,7 @@ export class DlWorkspaceScope extends LightElement {
     return html`
       <button class="workspace-selector-trigger" id="workspace-trigger" type="button"
               aria-label=${msg(str`Choose search workspaces: ${this.#label}`, {id: 'workspaceScope.chooseSearchWorkspaces'})}
+              title=${this.#label}
               aria-haspopup="dialog"
               aria-expanded=${this.#popup.open ? 'true' : 'false'} aria-controls="workspace-popover"
               @click=${this.#popup.toggle}>

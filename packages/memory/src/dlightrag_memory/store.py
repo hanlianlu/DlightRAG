@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 from uuid import NAMESPACE_URL, uuid5
@@ -48,13 +48,21 @@ class MemoryStore(Protocol):
     async def get(self, *, owner_id: str, memory_id: str) -> MemoryRecord | None: ...
 
     async def list_standing(
-        self, *, owner_id: str, limit: int
+        self, *, owner_id: str, limit: int, scopes: Collection[str] | None = None
     ) -> tuple[tuple[MemoryRecord, ...], int]:
-        """The newest active standing records, and how many standing records there are."""
+        """The newest active standing records in ``scopes``, and how many there are.
+
+        ``scopes`` is what the caller says is in effect: a record with no scope is always
+        admitted and one with a scope only if it is named. ``None`` admits every scope, ``()``
+        only the records with none.
+        """
         ...
 
-    async def search(self, *, owner_id: str, query: str, limit: int) -> tuple[SearchCandidate, ...]:
-        """Active records of every kind each leg has evidence for, in per-leg rank order."""
+    async def search(
+        self, *, owner_id: str, query: str, limit: int, scopes: Collection[str] | None = None
+    ) -> tuple[SearchCandidate, ...]:
+        """Active records of every kind, in ``scopes`` (as ``list_standing``), each leg has
+        evidence for, in per-leg rank order; a record outside them is left out before the limit."""
         ...
 
     async def list_session_records(
@@ -107,12 +115,14 @@ def operation_fingerprint(operation: MemoryOperation) -> str:
         "supersedes_id": operation.supersedes_id,
         "target_change_id": operation.target_change_id,
     }
-    # Added only when present, so every fingerprint journaled before fuse or quotes existed
-    # still matches its own replay.
+    # Added only when present, so every fingerprint journaled before fuse, quotes or scopes
+    # existed still matches its own replay.
     if operation.source_ids:
         payload["source_ids"] = list(operation.source_ids)
     if operation.quote is not None:
         payload["quote"] = operation.quote
+    if operation.scope is not None:
+        payload["scope"] = operation.scope
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 

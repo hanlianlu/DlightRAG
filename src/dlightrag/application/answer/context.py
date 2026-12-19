@@ -1,0 +1,479 @@
+# Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
+"""Assemble one agent request from the run's memory under one capacity."""
+
+import asyncio
+import datetime
+from collections.abc import Callable, Sequence
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from dlightrag.agent_modules.profile_memory.memory import standing_memory_message
+from dlightrag.application.answer.prompts.agent import agent_control_prompt
+from dlightrag.application.answer.resources.admission import is_image_resource
+from dlightrag.engine.agent.context import ContextAuthority, ContextContribution, ContextProjector
+from dlightrag.engine.agent.run.continuation_handles import session_notes_message
+from dlightrag.engine.agent.run.errors import RunInputOverflowError
+from dlightrag.engine.agent.run.request_context import ComposedTurn
+from dlightrag.engine.agent.run.resources.models import ResourceManifestEntry
+from dlightrag.engine.agent.session.fold import PriorTurns, WorkingContextProjection
+from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ContextPolicy, ModelProfile
+from dlightrag.engine.ai.messages import carries_pixels
+from dlightrag.engine.ai.tokens import estimate_messages_tokens
+from dlightrag.engine.documents.converters import conversion_format
+from dlightrag.engine.evidence.ledger import EvidenceLedger
+from dlightrag.engine.runtime.agentspace import SessionNoteRecord
+from dlightrag.engine.sources import safe_source_filename
+
+#: The authorities whose messages every request of a Run repeats byte for byte: the system prompt,
+#: the conversation a caller supplied and the Session's own transcript.
+_STABLE_AUTHORITIES: frozenset[ContextAuthority] = frozenset({"system", "conversation", "working"})
+
+
+def _no_memory() -> str:
+    return ""
+
+
+def _utc_now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.UTC)
+
+
+def _clock_message(moment: datetime.datetime, zone_name: str | None) -> dict[str, Any]:
+    """The Run's date and time, to the minute: what to take "today" from.
+
+    In UTC always. Where the request named the zone its owner is in, that zone's own time comes
+    first, with its name, its offset at that moment and its weekday, so a date such as "today" or
+    "Friday" is the owner's and not the server's.
+    """
+    utc = moment.astimezone(datetime.UTC)
+    stated = f"{utc:%A %Y-%m-%d %H:%M} UTC"
+    zone = _zone(zone_name)
+    if zone is not None:
+        local = utc.astimezone(zone)
+        stated = f"{local:%A %Y-%m-%d %H:%M} {zone_name} (UTC{_offset(local)}), which is {stated}"
+    return {"role": "user", "content": f"Current date and time, when this Run began: {stated}."}
+
+
+def _zone(name: str | None) -> ZoneInfo | None:
+    """The named zone, or None where none is named or this server's database has lost it since."""
+    if not name:
+        return None
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError, ValueError, OSError:
+        return None
+
+
+def _offset(local: datetime.datetime) -> str:
+    """The offset from UTC of an aware time, as ``+08:00``: minutes kept, for the zones that have them."""
+    minutes = round((local.utcoffset() or datetime.timedelta()).total_seconds() / 60)
+    sign = "-" if minutes < 0 else "+"
+    hours, rest = divmod(abs(minutes), 60)
+    return f"{sign}{hours:02d}:{rest:02d}"
+
+
+class ContextAssembler:
+    """Build each turn of one request as an append-only transcript.
+
+    Every request is the previous request plus new material, and the first request of
+    a follow-up Run is the previous Run's last one plus new material. The Session fold
+    only appends, evidence text is frozen into the Tool result that admitted it, and
+    whatever one Run composes rides after the transcript, the date and time it began at
+    among it. That shape is what a provider prefix cache can reuse, and the system
+    prompt states no clock.
+
+    The former shape re-packed the whole evidence ledger after the growing fold on
+    every turn, which put the pack past every matched cache prefix: on this
+    deployment one Run was billed at 0% cache hits on all nine turns, and the turns
+    that did hit reused only the fold (7.7k-11k of a 76k-106k prompt) while the
+    65k-90k pack was charged at the full input rate again. The Run's question block
+    then did the same across Runs from the other end: it sat in front of the Session
+    fold, so each follow-up Run's first request reused only the system prompt and the
+    Tool definitions (0.8k-7.8k of 70k-244k tokens), and it repeated a question the
+    fold already held.
+
+    The terminal in-loop assistant text is the answer; citation and source
+    finalization remain deterministic outside model generation.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_profile: ModelProfile,
+        context_policy: ContextPolicy = CONTEXT_POLICY,
+        query: str,
+        history: PriorTurns,
+        query_images: list[dict[str, Any]] | None,
+        resource_manifest: tuple[ResourceManifestEntry, ...],
+        memory_text: Callable[[], str] = _no_memory,
+        contributions: tuple[ContextContribution, ...] = (),
+        system_sections: Sequence[str] = (),
+        run_notes: bool = False,
+        session_notes: Sequence[SessionNoteRecord] = (),
+        instructions: str = "",
+        references: Sequence[str] = (),
+        began: datetime.datetime | None = None,
+        timezone: str | None = None,
+    ) -> None:
+        self._model_profile = model_profile
+        self._context_policy = context_policy
+        self._input_limit = context_policy.hard_input_limit(model_profile)
+        self._history = history
+        #: The question as the Run's own User Entry states it.
+        self._query = query
+        #: Host instructions that hold for every request of this Session, stated with
+        #: the system prompt: a Child's role and scratch directory, for one.
+        self._instructions = instructions
+        manifest = _resource_manifest_context(resource_manifest)
+        #: What this Run adds to its question: the Resources it registered and the
+        #: pixels the caller attached. The Session records the question's text, and
+        #: none of this.
+        self._question_material: tuple[dict[str, Any], ...] = (
+            *(({"type": "text", "text": manifest},) if manifest else ()),
+            *(query_images or ()),
+        )
+        #: The recall block, read each time a request is composed or measured: the Skills the
+        #: Run has loaded decide what it holds, and they change while the Run goes on.
+        self._memory_text = memory_text
+        self._contributions = contributions
+        #: What the Run's Modules tell its model about the tools they gave it, in order.
+        self._system_sections = tuple(system_sections)
+        #: Whether the Run keeps notes, which is when its Session's are put in front of it.
+        self._run_notes = run_notes
+        #: What the Run's Modules say after the transcript of the tools they gave it: text from
+        #: outside the product, such as a Connection server's own instructions.
+        self._references = tuple(references)
+        self._session_notes = tuple(session_notes)
+        #: The instant the Run began, which the Run's own row holds: every request it makes, and
+        #: every attempt of it after a takeover or a restart, states the same words, so the clock
+        #: never makes one request differ from the one before it. A request composed outside a
+        #: Run (the measure acceptance takes of its first) states the moment it is composed at.
+        self._clock = _clock_message(began or _utc_now(), timezone)
+        #: Provider-anchored estimator correction; see ``observe_provider_input``.
+        self._estimated_bias_tokens = 0
+        self._last_measured_tokens: int | None = None
+        #: Whether the last measured request carried pixel blocks. The estimator
+        #: charges nothing for them by design, so their tokens would otherwise be
+        #: mistaken for the text undercount the anchor exists to correct.
+        self._last_measured_had_pixels = False
+
+    async def control_turn(
+        self,
+        *,
+        evidence: EvidenceLedger,
+        working: WorkingContextProjection,
+    ) -> ComposedTurn:
+        """Compose one request's messages. Tool-schema input is the caller's to add."""
+        return await asyncio.to_thread(self._compose_control_turn, evidence, working)
+
+    def repair_messages(self, findings: Sequence[str]) -> list[dict[str, Any]]:
+        """The append-only envelope that carries delivery evidence into one request.
+
+        It is not a Session turn: it is never persisted, never rendered as a user message,
+        and it leaves the system prompt and every earlier message byte-identical, so the
+        provider's prefix cache still covers the transcript. The original question is
+        restated because the envelope is the last message the model sees.
+        """
+        if not findings:
+            return []
+        evidence = "\n".join(findings)
+        return [
+            {
+                "role": "user",
+                "content": (
+                    "[internal repair request — not a new user turn]\n"
+                    f"The user's request: {self._query}\n\n"
+                    "These findings are requirements, not suggestions:\n"
+                    f"{evidence}\n\n"
+                    "Do the work they name with the tools available: read the declared documents; "
+                    "produce the input the verifier checks; run the verifier. Do not substitute "
+                    "hand calculations, prose, or a caveat for that work. If the work is "
+                    "impossible or the user's request forbids it, say so in user-facing terms. "
+                    "Only after that, write the final answer for the user, starting with the "
+                    "answer itself. Do not mention this check, the Skill, its gates, its "
+                    "validator, or the repair process."
+                ),
+            }
+        ]
+
+    def measure_control_input(
+        self,
+        *,
+        evidence: EvidenceLedger,
+        working: WorkingContextProjection,
+    ) -> int:
+        """Measure the exact control-turn messages without enforcing the limit."""
+        return estimate_messages_tokens(self._compose_control_turn(evidence, working).messages)
+
+    def accounted_input_tokens(
+        self,
+        *,
+        evidence: EvidenceLedger,
+        working: WorkingContextProjection,
+    ) -> int:
+        """Measure the request about to be sent, and remember it for the next anchor.
+
+        Only request assembly calls this. The remembered measure is the one the
+        provider is about to answer, so only this path may record it: a measurement
+        of a request that is never sent (a compaction's accounted-before, for
+        instance) would make the next anchor compare a billed count against
+        something the provider never saw.
+        """
+        messages = self._compose_control_turn(evidence, working).messages
+        measured = estimate_messages_tokens(messages)
+        self._last_measured_tokens = measured
+        self._last_measured_had_pixels = carries_pixels(messages)
+        return measured + self._estimated_bias_tokens
+
+    def corrected_input_tokens(
+        self,
+        *,
+        evidence: EvidenceLedger,
+        working: WorkingContextProjection,
+    ) -> int:
+        """Measure with the carried correction, without moving the next anchor."""
+        measured = self.measure_control_input(evidence=evidence, working=working)
+        return measured + self._estimated_bias_tokens
+
+    def observe_provider_input(
+        self,
+        prompt_tokens: int | None,
+        *,
+        tool_schema_tokens: int = 0,
+    ) -> None:
+        """Anchor the estimator on the provider's own count for the last request.
+
+        The character heuristic undercounts recorded Session content by a median of
+        8% and up to 46%, and the reservation policy deliberately carries no
+        safety margin for it, so the error has to be absorbed somewhere. The
+        provider states the exact input it billed; the difference against what this
+        assembler measured for that same request is the correction carried forward.
+
+        A request that carried pixels is skipped: the estimator charges no tokens
+        for image blocks by design, so its gap to the provider would measure the
+        provider's image accounting rather than the text undercount. The correction
+        never exceeds the raw estimate it corrects, so one bad anchor cannot more
+        than double the accounted input. The pixel fact is read from the messages
+        this assembler composed for that request, not from the provider's counters.
+        """
+        if (
+            prompt_tokens is None
+            or prompt_tokens <= 0
+            or self._last_measured_tokens is None
+            or self._last_measured_had_pixels
+        ):
+            return
+        billed_text = prompt_tokens - tool_schema_tokens
+        self._estimated_bias_tokens = min(
+            max(0, billed_text - self._last_measured_tokens),
+            self._last_measured_tokens,
+        )
+
+    def output_allowance(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        additional_input_tokens: int = 0,
+    ) -> int | None:
+        """Preflight one exact model request and return its provider output cap."""
+        if additional_input_tokens < 0:
+            raise ValueError("additional_input_tokens cannot be negative")
+        input_tokens = (
+            estimate_messages_tokens(messages)
+            + additional_input_tokens
+            + self._estimated_bias_tokens
+        )
+        self._check_input_tokens(input_tokens)
+        return self._context_policy.output_allowance(
+            self._model_profile,
+            input_tokens=input_tokens,
+        )
+
+    def _compose_control_turn(
+        self,
+        evidence: EvidenceLedger,
+        working: WorkingContextProjection,
+    ) -> ComposedTurn:
+        system = agent_control_prompt(self._system_sections)
+        contributions = [
+            ContextContribution(
+                source="answer.system",
+                authority="system",
+                messages=(
+                    {
+                        "role": "system",
+                        "content": f"{system}\n\n{self._instructions}"
+                        if self._instructions
+                        else system,
+                    },
+                ),
+            )
+        ]
+        if self._history.episodic_summary:
+            contributions.append(
+                ContextContribution(
+                    source="conversation.episodic",
+                    authority="conversation",
+                    messages=(
+                        {
+                            "role": "user",
+                            "content": self._history.episodic_summary,
+                        },
+                    ),
+                )
+            )
+        if self._history.messages:
+            contributions.append(
+                ContextContribution(
+                    source="conversation.tail",
+                    authority="conversation",
+                    messages=tuple(self._history.messages),
+                )
+            )
+        contributions.append(
+            ContextContribution(
+                source="agent.session",
+                authority="working",
+                messages=tuple(_stating_the_question(working, self._query)),
+            )
+        )
+        notes = session_notes_message(self._session_notes) if self._run_notes else ""
+        if notes:
+            contributions.append(
+                ContextContribution(
+                    source="answer.session_notes",
+                    authority="workspace",
+                    messages=({"role": "user", "content": notes},),
+                )
+            )
+        material = _material_message(self._question_material)
+        if material is not None:
+            contributions.append(
+                ContextContribution(
+                    source="answer.question",
+                    authority="user",
+                    messages=(material,),
+                )
+            )
+        memory_message = standing_memory_message(self._memory_text())
+        if memory_message is not None:
+            contributions.append(
+                ContextContribution(
+                    source="profile.memory",
+                    authority="profile",
+                    messages=(memory_message,),
+                )
+            )
+        visual_blocks = evidence.visual_blocks()
+        if visual_blocks:
+            contributions.append(
+                ContextContribution(
+                    source="answer.evidence_images",
+                    authority="visual",
+                    messages=({"role": "user", "content": visual_blocks},),
+                )
+            )
+        if self._references:
+            # External text is data from outside the product, so it rides after the transcript
+            # in its own reference message with the system prompt unchanged.
+            contributions.append(
+                ContextContribution(
+                    source="answer.references",
+                    authority="reference",
+                    messages=({"role": "user", "content": "\n\n".join(self._references)},),
+                )
+            )
+        contributions.extend(self._contributions)
+        contributions.append(
+            ContextContribution(
+                source="answer.clock", authority="environment", messages=(self._clock,)
+            )
+        )
+        # Authority order is the request order. The system prompt and the transcript
+        # lead, and the transcript states the question once, in its place, so a later
+        # request, of this Run or of the next one, extends an earlier one and a later
+        # steer still follows the question. Everything this Run composes comes after
+        # the transcript: the notes it holds and its question's material, which differ
+        # from one Run to the next; memory and skill context, byte-stable for the Run;
+        # the Run's date and time, read once and so byte-stable for it too; and last the
+        # visual lane, which re-renders per request (ADR 0015). Nothing is composed per
+        # turn: the loop-termination guidance lives in the system prompt, and both
+        # reference harnesses send no nudge either.
+        projected = ContextProjector().project(contributions)
+        # What the next request repeats is the system prompt and the transcript; the rest is this
+        # request's own, and stands after the transcript each time.
+        stable = sum(
+            len(item.messages) for item in contributions if item.authority in _STABLE_AUTHORITIES
+        )
+        return ComposedTurn(messages=list(projected.messages), stable_prefix=stable)
+
+    def _check_input_tokens(self, input_tokens: int) -> None:
+        if input_tokens > self._input_limit:
+            raise RunInputOverflowError(
+                "Answer input exceeds the resolved model input limit: "
+                f"{input_tokens} > {self._input_limit} estimated input tokens"
+            )
+
+
+def _stating_the_question(
+    working: WorkingContextProjection,
+    query: str,
+) -> list[dict[str, Any]]:
+    """Return the transcript with the Run's question in its place, stated once.
+
+    Acceptance records the question as the Run's own User Entry, so the transcript
+    already states it, before the Tool work it asked for and before any steer or
+    follow-up that came later. Where the transcript does not hold it — before that
+    Entry exists, as in the acceptance measure, or once a compaction has covered it —
+    it is restated where it stood: right after the summary that replaced the covered
+    prefix, so a later message still has the last word.
+    """
+    transcript = working.messages()
+    if any(
+        message.get("role") == "user" and message.get("content") == query for message in transcript
+    ):
+        return transcript
+    lead = 0 if working.summary is None else 1
+    return [*transcript[:lead], {"role": "user", "content": query}, *transcript[lead:]]
+
+
+def _material_message(material: tuple[dict[str, Any], ...]) -> dict[str, Any] | None:
+    """Return what this Run adds to its question, or nothing when it adds nothing.
+
+    The Resource manifest and the attached pixels belong to this Run alone and differ
+    from one Run to the next, so they follow the transcript rather than sit in it.
+    """
+    if not material:
+        return None
+    if len(material) == 1 and material[0].get("type") == "text":
+        return {"role": "user", "content": material[0]["text"]}
+    return {"role": "user", "content": list(material)}
+
+
+def _resource_manifest_context(manifest: tuple[ResourceManifestEntry, ...]) -> str:
+    if not manifest:
+        return ""
+    lines = ["## Registered run-scoped Resources"]
+    for entry in manifest:
+        filename = safe_source_filename(entry.filename or "resource")
+        mime = (entry.declared_mime or "").split(";", 1)[0].lower()
+        format_name = conversion_format(filename, entry.declared_mime)
+        if is_image_resource(filename=filename, mime_type=entry.declared_mime):
+            kind = "image; view"
+        elif format_name == "pdf":
+            kind = "PDF; read_resource for text or view physical pages"
+        elif format_name in {"docx", "pptx", "xlsx"}:
+            kind = f"{format_name.upper()}; read extracted text and embedded-image inventory"
+        else:
+            kind = mime or "resource; type verified on acquisition"
+        lines.append(f"- [resource: {entry.resource_id}] {filename} ({kind})")
+    lines.append(
+        "Use these opaque resource ids with read_resource for text or view for pixels. A "
+        "cursor printed by an earlier turn is historical; call read_resource or view on the "
+        "resource again for a current one. A resource id printed by an earlier turn may still "
+        "resolve here; only if read_resource or view refuses it must that document be "
+        "attached again."
+    )
+    return "\n".join(lines)
+
+
+__all__ = ["ContextAssembler"]

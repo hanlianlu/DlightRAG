@@ -45,7 +45,6 @@ class ToolModel:
         self.fingerprint = model_invocation_fingerprint(settings)
         self._scheduler = scheduler
         self._telemetry = telemetry
-        self._ordinary_model_kwargs = settings.model_kwargs_copy()
         self._agentic_model_kwargs = settings.agentic_model_kwargs_copy()
         self._provider: CompletionProvider = provider_for(settings)
 
@@ -57,6 +56,7 @@ class ToolModel:
         tool_choice: ToolChoice = "auto",
         max_tokens: int | None = None,
         model_profile: ModelProfile | None = None,
+        stable_prefix: int | None = None,
     ) -> AssistantTurn:
         asked = time.monotonic()
         return await self._scheduler.run(
@@ -67,6 +67,7 @@ class ToolModel:
                 max_tokens=max_tokens,
                 model_profile=model_profile,
                 asked=asked,
+                stable_prefix=stable_prefix,
             )
         )
 
@@ -80,6 +81,7 @@ class ToolModel:
         tool_choice: ToolChoice = "auto",
         max_tokens: int | None = None,
         model_profile: ModelProfile | None = None,
+        stable_prefix: int | None = None,
     ) -> AssistantTurn:
         """Run one tool-capable turn and forward native provider deltas."""
         asked = time.monotonic()
@@ -93,6 +95,7 @@ class ToolModel:
                 asked=asked,
                 emit_text=emit_text,
                 emit_reasoning=emit_reasoning,
+                stable_prefix=stable_prefix,
             )
         )
 
@@ -107,6 +110,7 @@ class ToolModel:
         asked: float,
         emit_text: Callable[[str], Awaitable[None]] | None = None,
         emit_reasoning: Callable[[str], Awaitable[None]] | None = None,
+        stable_prefix: int | None = None,
     ) -> AssistantTurn:
         # The scheduler starts this the moment it admits the request, so the time since the
         # caller asked is the time the request waited for a slot.
@@ -149,6 +153,10 @@ class ToolModel:
                     provider_kwargs["emit_text"] = emit_text
                     if emit_reasoning is not None:
                         provider_kwargs["emit_reasoning"] = emit_reasoning
+                if stable_prefix is not None and self._provider.marks_cache_prefix is True:
+                    # Only a wire that caches by marker is told where the stable prefix ends: the
+                    # others cache by the bytes they are sent and are sent nothing new.
+                    provider_kwargs["stable_prefix"] = stable_prefix
                 outbound = messages_for_model(messages, self.fingerprint)
                 sent_at = time.monotonic()
                 turn = await provider_method(outbound, self.settings.model, **provider_kwargs)
@@ -200,12 +208,13 @@ class ToolModel:
         model_profile: ModelProfile | None = None,
         call_holder: dict[str, Any] | None = None,
     ) -> AsyncGenerator[str]:
-        """Stream the compaction summary of a rich tool transcript.
+        """Stream the compaction summary of a rich tool transcript, in one attempt.
 
-        Explicit ``model_kwargs`` selects one attempt. Typed ``reasoning`` is
-        still resolved from the pinned profile and owns its provider fields.
-        ``call_holder`` receives, under ``call``, the model, parameters and timings of the
-        attempt that produced the text. A stream waits for its slot from the moment it is
+        ``model_kwargs`` are the provider fields of the call (its output cap among them) and
+        typed ``reasoning`` is resolved from the pinned profile and owns its provider fields;
+        a summary that is empty is an error, which the compaction counts as a failed attempt
+        and may ask again of the model. ``call_holder`` receives, under ``call``, the model,
+        parameters and timings of the call that produced the text. A stream waits for its slot from the moment it is
         requested, as the scheduler binds its owner then, and every caller reads it at once.
         """
         asked = time.monotonic()
@@ -237,21 +246,19 @@ class ToolModel:
         usage_details: dict[str, int | float] = {}
         cost_details: dict[str, int | float] = {}
         text_length = 0
-        attempts = 0
-        reasoning_attempts: list[dict[str, str]] = []
-        # What the wire said answered, kept from the attempt that produced the text.
-        served_model: str | None = None
         # An explicit output cap (compaction's) is the provider's max_tokens, not a raw
         # kwarg that only some wires would accept.
         explicit = None if model_kwargs is None else dict(model_kwargs)
         max_tokens = None if explicit is None else explicit.pop("max_tokens", None)
-        attempt_options = self._final_attempt_options(
-            model_kwargs=explicit,
-            reasoning=reasoning,
-            model_profile=model_profile,
+        resolved = self._resolve_reasoning(
+            reasoning if reasoning is not None else self.settings.reasoning,
+            model_profile,
         )
+        call_kwargs = self._merge_model_kwargs(explicit or {}, resolved)
         self._validate_image_inputs(messages, model_profile)
         prepared_messages = messages_for_model(messages, self.fingerprint)
+        # What the wire said answered, kept once the call has ended.
+        served_model: str | None = None
         async with self._telemetry.observe(
             "compact-session",
             input={"message_count": len(messages)},
@@ -265,52 +272,43 @@ class ToolModel:
             provider=self.fingerprint.provider,
         ) as observation:
             try:
-                for attempt_kwargs, resolved in attempt_options:
-                    attempts += 1
-                    if resolved is not None:
-                        reasoning_attempts.append(self._reasoning_metadata(resolved))
-                    attempt_usage: dict[str, Any] = {}
-                    substantive_text = False
-                    sent_at = time.monotonic()
-                    stream = self._provider.stream_tool_text(
-                        prepared_messages,
-                        self.settings.model,
+                call_usage: dict[str, Any] = {}
+                substantive_text = False
+                sent_at = time.monotonic()
+                stream = self._provider.stream_tool_text(
+                    prepared_messages,
+                    self.settings.model,
+                    temperature=self.settings.temperature,
+                    max_tokens=max_tokens,
+                    model_kwargs=call_kwargs,
+                    usage_holder=call_usage,
+                )
+                async with aclosing(stream):
+                    async for token in stream:
+                        text_length += len(token)
+                        substantive_text = substantive_text or bool(token.strip())
+                        streamed.append(token)
+                        yield token
+                took = time.monotonic() - sent_at
+                _accumulate_metrics(usage_details, call_usage.get("usage_details"))
+                _accumulate_metrics(cost_details, call_usage.get("cost_details"))
+                served_model = call_usage.get("served_model")
+                if not substantive_text:
+                    raise RuntimeError("The model returned an empty compaction summary")
+                if call_holder is not None:
+                    call_holder["call"] = ModelCall.of(
+                        self.fingerprint,
+                        served_model=served_model,
                         temperature=self.settings.temperature,
                         max_tokens=max_tokens,
-                        model_kwargs=attempt_kwargs,
-                        usage_holder=attempt_usage,
+                        tool_choice=None,
+                        response_format=None,
+                        reasoning=resolved,
+                        model_kwargs=call_kwargs,
+                        queued_seconds=queued,
+                        duration_seconds=took,
+                        connection_id=self.settings.connection_id,
                     )
-                    async with aclosing(stream):
-                        async for token in stream:
-                            text_length += len(token)
-                            substantive_text = substantive_text or bool(token.strip())
-                            streamed.append(token)
-                            yield token
-                    took = time.monotonic() - sent_at
-                    _accumulate_metrics(usage_details, attempt_usage.get("usage_details"))
-                    _accumulate_metrics(cost_details, attempt_usage.get("cost_details"))
-                    served_model = attempt_usage.get("served_model") or served_model
-                    if substantive_text:
-                        if call_holder is not None:
-                            call_holder["call"] = ModelCall.of(
-                                self.fingerprint,
-                                served_model=attempt_usage.get("served_model"),
-                                temperature=self.settings.temperature,
-                                max_tokens=max_tokens,
-                                tool_choice=None,
-                                response_format=None,
-                                reasoning=resolved,
-                                model_kwargs=attempt_kwargs,
-                                queued_seconds=queued,
-                                duration_seconds=took,
-                                connection_id=self.settings.connection_id,
-                            )
-                        return
-                    if attempts == 1 and len(attempt_options) > 1:
-                        logger.warning(
-                            "Agent final answer returned no text; retrying with ordinary model options"
-                        )
-                raise RuntimeError("Query model returned an empty final answer after retry")
             except asyncio.CancelledError, GeneratorExit:
                 raise
             except BaseException as exc:
@@ -321,9 +319,9 @@ class ToolModel:
                 )
                 raise
             finally:
-                output: dict[str, Any] = {"text_length": text_length, "attempts": attempts}
-                if reasoning_attempts:
-                    output["reasoning"] = reasoning_attempts
+                output: dict[str, Any] = {"text_length": text_length}
+                if resolved is not None:
+                    output["reasoning"] = [self._reasoning_metadata(resolved)]
                 output["text"] = "".join(streamed)
                 observation.update(
                     output=output,
@@ -331,27 +329,6 @@ class ToolModel:
                     cost_details=cost_details or None,
                     response_model=served_model,
                 )
-
-    def _final_attempt_options(
-        self,
-        *,
-        model_kwargs: dict[str, Any] | None,
-        reasoning: ReasoningLevel | None,
-        model_profile: ModelProfile | None,
-    ) -> tuple[tuple[dict[str, Any], ResolvedReasoning | None], ...]:
-        if model_kwargs is not None or reasoning is not None:
-            requested = reasoning if reasoning is not None else self.settings.reasoning
-            resolved = self._resolve_reasoning(requested, model_profile)
-            return ((self._merge_model_kwargs(model_kwargs or {}, resolved), resolved),)
-        agentic = self._resolve_reasoning(
-            self.settings.effective_agentic_reasoning,
-            model_profile,
-        )
-        ordinary = self._resolve_reasoning(self.settings.reasoning, model_profile)
-        return (
-            (self._merge_model_kwargs(self._agentic_model_kwargs, agentic), agentic),
-            (self._merge_model_kwargs(self._ordinary_model_kwargs, ordinary), ordinary),
-        )
 
     def _merge_model_kwargs(
         self,

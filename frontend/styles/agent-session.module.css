@@ -236,12 +236,6 @@
     outline-offset: 2px;
   }
 
-  .meta {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
-  }
-
   .history {
     display: grid;
     gap: var(--space-component);
@@ -278,11 +272,6 @@
     color: var(--color-text-secondary);
     font-size: var(--font-size-detail);
     font-weight: 500;
-  }
-
-  .goneHint {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
   }
 
 }

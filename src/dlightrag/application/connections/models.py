@@ -10,8 +10,8 @@ from typing import Any, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 from dlightrag.engine.agent.run.bindings import (
-    ResearchToolClaim,
     RunConnectionBinding,
+    RunToolClaim,
 )
 from dlightrag.engine.agent.tools.contracts import (
     ToolDeclaration,
@@ -41,7 +41,7 @@ class CredentialAccess:
 
 @dataclass(frozen=True, slots=True)
 class BoundConnectionSurface:
-    """One enabled Connection as a Research Run pins it for resources and guidance.
+    """One enabled Connection as a Run pins it for resources and guidance.
 
     Secret-free and display/authority metadata only: the connection identity the Run's pins
     already cover, the token the model names it by, its owner-visible label, and the bounded
@@ -69,7 +69,7 @@ class PinnedCatalogue:
 
 
 @dataclass(frozen=True, slots=True)
-class BoundResearchConnections:
+class BoundRunConnections:
     tools: tuple[ToolDeclaration, ...] = ()
     bindings: tuple[RunConnectionBinding, ...] = ()
     surface: tuple[BoundConnectionSurface, ...] = ()
@@ -174,7 +174,7 @@ class ConnectionView:
     credential_header: str | None = None
     credential_prefix: str | None = None
     authorization_status: str | None = None
-    #: The published catalogue's size and what its declarations cost one Research request,
+    #: The published catalogue's size and what its declarations cost one request,
     #: estimated with the same token estimator the runtime accounts with. None until a
     #: catalogue is published; a disabled Connection's cost is hypothetical and still shown.
     tool_count: int | None = None
@@ -441,23 +441,23 @@ class ConnectionsStore(SealedStore[StoredGrant], Protocol):
     async def dispatch_gate(
         self,
         *,
-        claim: ResearchToolClaim,
+        claim: RunToolClaim,
         bindings: tuple[RunConnectionBinding, ...],
         runtime: ToolRuntime,
         tool: CatalogueTool,
         arguments: dict[str, Any],
     ) -> DispatchCredentials: ...
     async def dispatch_alive(
-        self, *, claim: ResearchToolClaim, runtime: ToolRuntime, dispatch: DispatchCredentials
+        self, *, claim: RunToolClaim, runtime: ToolRuntime, dispatch: DispatchCredentials
     ) -> bool: ...
     async def observe_call(
         self, *, owner_id: str, dispatch: DispatchCredentials, error: str | None
     ) -> None: ...
     async def wait_dispatch_change(self, timeout: float) -> None: ...
 
-    async def research_catalogues(self, owner_id: str) -> tuple[PinnedCatalogue, ...]: ...
+    async def run_catalogues(self, owner_id: str) -> tuple[PinnedCatalogue, ...]: ...
     async def resource_gate(
-        self, *, claim: ResearchToolClaim, runtime: ToolRuntime, connection_id: str
+        self, *, claim: RunToolClaim, runtime: ToolRuntime, connection_id: str
     ) -> DispatchCredentials: ...
     async def pinned_catalogues(
         self, *, owner_id: str, run_id: str, bindings: tuple[RunConnectionBinding, ...]

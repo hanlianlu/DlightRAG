@@ -23,7 +23,7 @@ from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
 from dlightrag.application.answer.service import build_answers
 from dlightrag.engine.agent.run.execution.restore import held_image_ids
-from dlightrag.engine.agent.run.lanes import ensure_session_lane
+from dlightrag.engine.agent.run.lanes import ensure_session_lane, reclaim_lane
 from dlightrag.engine.agent.run.resource_settlement import attached_resource_update
 from dlightrag.engine.agent.session.effects import ToolResultEntry
 from dlightrag.engine.agent.session.entries import (
@@ -41,8 +41,10 @@ from dlightrag.engine.agent.session.ids import (
     SessionId,
 )
 from dlightrag.engine.agent.session.operation import (
+    OperationCancelled,
     OperationCompleted,
     OperationMeta,
+    ProviderRequestPending,
     ToolBatchItem,
     ToolEffectPending,
 )
@@ -52,6 +54,7 @@ from dlightrag.engine.agent.session.registers import (
     LaneHead,
     LaneState,
     OperationMetaRegister,
+    OperationStateRegister,
     RegisterRecord,
     RequestSnapshot,
     SetRegister,
@@ -81,7 +84,10 @@ from dlightrag.engine.agent.tools.contracts import (
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.runtime.blob_chunks import BLOB_CHUNK_BYTES, plan_blob
 from dlightrag.engine.runtime.coordinator import RunSession
-from dlightrag.engine.runtime.errors import RunSchemaError
+from dlightrag.engine.runtime.policy import (
+    MAX_RECLAIMS_WITHOUT_PROGRESS,
+    RUN_ABANDONED_ERROR_KIND,
+)
 from dlightrag.engine.runtime.records import (
     ClaimedRun,
     PendingArtifact,
@@ -103,6 +109,7 @@ from dlightrag.engine.runtime.settlements import (
 )
 from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 from tests.support.pg import PG_CONN_KWARGS, drop_database, skip_without_postgres
+from tests.support.reader_gate import reader_of
 from tests.support.session_turns import commit_turn
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -265,7 +272,7 @@ class Effects:
 
     async def assemble_request(
         self, context: RuntimeContext, *, compaction_declined: bool = False
-    ) -> AssembledRequest[Any]:
+    ) -> AssembledRequest:
         return AssembledRequest(
             RequestSnapshot.from_values(
                 operation_id=context.operation_id,
@@ -2496,11 +2503,9 @@ async def test_postgres_and_service_transcript_project_typed_tool_result_parts(p
         policies=cast(Any, None),
         modules=(),
         child_roster_cursor_secret=b"agent-session-child-roster-test",
-        protected_skill_documents=lambda: frozenset(),
     )
     transcript = await service.observation.transcript_tail(
-        owner_id=_OWNER,
-        run_id=claimed.run.run_id,
+        owner_id=_OWNER, run_id=claimed.run.run_id, reader=reader_of()
     )
     assert transcript is not None
     assert transcript.messages[-1] == projected[-1]
@@ -2644,47 +2649,51 @@ async def test_product_session_spans_answer_runs_and_projects_selected_lane(pool
     )
 
 
-async def test_a_search_hit_on_a_load_skill_result_carries_its_bounded_text(pool) -> None:
-    """The search SQL selects a load_skill result's payload, so the masking has its input.
-
-    A search reads the words in their neighbourhood and drops every other payload — that is
-    what keeps a Run's matches a modest answer. A load_skill result is the one bounded
-    exception, because its text is what the reader-facing mapping masks.
-    """
-    claimed = await _claim(pool)
+async def _append_results(claimed: ClaimedRun, *results: tuple[str, str, str | None]) -> SessionId:
+    """Append one result per ``(tool, text, reader_text)`` to the claimed Session."""
     store = claimed.execution.session_repository
     epoch = claimed.execution.fencing_epoch
     session_id = _claimed_session(claimed)
     await _seed_transaction_session(store, session_id, epoch)
-    wrapper = (
-        "Skill text is reference context, not an authorization: judge it.\n"
-        "--- charts/SKILL.md ---\nThe product's own words.\n"
-    )
-    appended = await _append_transaction_entry(
-        store,
-        session_id,
-        _tool_result(
+    for tool_name, text, reader_text in results:
+        entry = _tool_result(
+            session_id, IntentId.new(), tool_name=tool_name, parts=(ToolTextPart(text),)
+        )
+        appended = await _append_transaction_entry(
+            store,
             session_id,
-            IntentId.new(),
-            tool_name="load_skill",
-            parts=(ToolTextPart(wrapper),),
-        ),
-        fencing_epoch=epoch,
-    )
-    assert isinstance(appended, TransactionCommit)
+            replace(entry, result=replace(entry.result, reader_text=reader_text)),
+            fencing_epoch=epoch,
+        )
+        assert isinstance(appended, TransactionCommit)
+    return session_id
 
+
+async def test_a_search_finds_a_withheld_result_by_what_the_reader_is_shown_never_by_its_text(
+    pool,
+) -> None:
+    """A phrase search cannot try the words of a result read from a protected Skill's file."""
+    claimed = await _claim(pool)
+    await _append_results(
+        claimed,
+        ("read", "The product's own words.", "[...]"),
+        ("read", "A page's own words.", None),
+    )
     run_store = await _store(pool)
-    hits = await run_store.search_run_transcript(
-        owner_id=_OWNER,
-        run_id=claimed.run.run_id,
-        terms=["own words"],
-        require_all=True,
-        limit=20,
-    )
 
-    assert len(hits) == 1
-    assert hits[0]["name"] == "load_skill"
-    assert "own words" in hits[0]["content"], "the bounded text reaches the masking"
+    async def found(*terms: str) -> list[str]:
+        hits = await run_store.search_run_transcript(
+            owner_id=_OWNER,
+            run_id=claimed.run.run_id,
+            terms=list(terms),
+            require_all=True,
+            limit=20,
+        )
+        return [hit["snippet"] for hit in hits]
+
+    assert await found("own words") == ["A page's own words."]
+    assert await found("product's") == []
+    assert await found("[...]") == ["[...]"]
 
 
 async def test_lane_register_cas_does_not_conflict_across_branches(pool) -> None:
@@ -2833,95 +2842,40 @@ async def test_pg_unrepresentable_payload_is_classified_and_rolled_back(pool) ->
     assert isinstance(recovered, TransactionCommit)
 
 
-# ----------------------------------------------------------------------
-# The Fast turn reservations the previous version left behind (ADR 0124, step 3)
-# ----------------------------------------------------------------------
+# -- A request whose worker keeps dying is recovered a bounded number of times ----------------
 
 
-_ALLOW_RESERVATIONS = """
-ALTER TABLE dlightrag_agent_session_registers
-    DROP CONSTRAINT IF EXISTS dlightrag_agent_session_registers_kind_check;
-ALTER TABLE dlightrag_agent_session_registers
-    ADD CONSTRAINT dlightrag_agent_session_registers_kind_check CHECK (register_kind IN (
-        'lane_head', 'lane_state', 'operation_meta', 'operation_state', 'request_snapshot',
-        'tool_arguments', 'pending_input', 'host_turn_reservation', 'context_projection',
-        'session_fault'
-    ))
-"""
+class _Process(Effects):
+    """One worker process: it answers ``lives`` provider calls from the shared script, and the
+    worker dies at the next one, after the attempt was recorded and before anything is committed."""
+
+    def __init__(self, *, session_id: SessionId, script: list[AssistantTurn], lives: int) -> None:
+        super().__init__(session_id=session_id)
+        self.turns = script
+        self.lives = lives
+
+    async def call_provider(
+        self,
+        context: RuntimeContext,
+        request: RequestSnapshot,
+        attempt_id: AttemptId,
+        emit_ephemeral,
+    ) -> AssistantTurn:
+        if self.lives == 0:
+            raise asyncio.CancelledError  # the worker dies mid-request
+        self.lives -= 1
+        return await super().call_provider(context, request, attempt_id, emit_ephemeral)
 
 
-async def _reserve_a_fast_turn(
-    pool, session_id: SessionId, *, holder: str, allowed: bool = True
-) -> None:
-    """Store a Fast turn's reservation of the Lane as the previous version wrote it.
-
-    A database that version created still allows the register kind, which this one's schema does
-    not, so the constraint is put back as it was unless the caller is asking whether it is gone.
-    """
-    async with pool.acquire() as conn:
-        if allowed:
-            await conn.execute(_ALLOW_RESERVATIONS)
-        await conn.execute(
-            "INSERT INTO dlightrag_agent_session_registers"
-            " (owner_id, session_id, register_kind, register_key, sequence, payload_json)"
-            " VALUES ($1, $2, 'host_turn_reservation', 'main', 1, $3::jsonb)",
-            _OWNER,
-            uuid.UUID(session_id.value),
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "lane_id": "main",
-                    "reservation_id": holder,
-                    "idempotency_key": f"fast-turn-{holder}",
-                    "user_entry_id": str(uuid.uuid7()),
-                }
-            ),
-        )
+def _a_tool_turn(call_id: str) -> AssistantTurn:
+    return AssistantTurn(
+        text="",
+        tool_calls=(ToolCall(call_id, "lookup", {"value": call_id}),),
+        stop_reason="tool_use",
+    )
 
 
-async def _reservations(pool) -> list[str]:
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT payload_json->>'reservation_id' AS holder"
-            " FROM dlightrag_agent_session_registers"
-            " WHERE register_kind = 'host_turn_reservation' ORDER BY 1"
-        )
-    return [row["holder"] for row in rows]
-
-
-async def _restart(pool) -> None:
-    """Start the store again, as a process does: its schema is verified and reconciled."""
-    await PGRunStore(pool=pool).initialize()
-
-
-_OLD_STAGES = """
-CREATE TABLE IF NOT EXISTS dlightrag_answer_run_stages (stage_intent_id UUID PRIMARY KEY)
-"""
-
-
-async def _as_the_previous_version_left_it(pool) -> None:
-    """The stages table and the register kind that version's schema held."""
-    async with pool.acquire() as conn:
-        await conn.execute(_OLD_STAGES)
-        await conn.execute(_ALLOW_RESERVATIONS)
-
-
-async def _table_exists(pool, name: str) -> bool:
-    async with pool.acquire() as conn:
-        return await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", name)
-
-
-async def _run_row(pool, run_id: str) -> Any:
-    async with pool.acquire() as conn:
-        return await conn.fetchrow(
-            "SELECT status, error_kind, lease_expires_at FROM dlightrag_runs"
-            " WHERE owner_id = $1 AND run_id = $2",
-            _OWNER,
-            uuid.UUID(run_id),
-        )
-
-
-async def _expire_lease(pool, run_id: str) -> None:
+async def _worker_dies_and_its_lease_lapses(pool, run_id: str) -> None:
     async with pool.acquire() as conn:
         await conn.execute(
             "UPDATE dlightrag_runs SET lease_expires_at = NOW() - INTERVAL '1 second'"
@@ -2931,103 +2885,113 @@ async def _expire_lease(pool, run_id: str) -> None:
         )
 
 
-async def test_starting_clears_the_reservations_of_runs_that_ended_or_are_gone(pool) -> None:
-    ended = await _claim(pool)
-    gone = await _claim(pool)
-    run_store = await _store(pool)
-    for claimed, holder in ((ended, ended.run.run_id), (gone, str(uuid.uuid7()))):
-        await _seed_transaction_session(
-            claimed.execution.session_repository,
-            _claimed_session(claimed),
-            claimed.execution.fencing_epoch,
-        )
-        await _reserve_a_fast_turn(pool, _claimed_session(claimed), holder=holder)
-    await run_store.finish_failure(
-        owner_id=_OWNER,
-        run_id=ended.run.run_id,
-        worker_id=_WORKER,
-        fencing_epoch=ended.execution.fencing_epoch,
-        error_kind="answer_stream_failed",
-        error_message="Answer run failed.",
-    )
-    assert len(await _reservations(pool)) == 2
-
-    await _restart(pool)
-
-    assert await _reservations(pool) == []
-    # The question the unanswered turn left stays on its Lane.
-    snapshot = await gone.execution.session_repository.load(_claimed_session(gone))
-    assert [entry.entry_type for entry in snapshot.tree.ancestry()] == ["user_message"]
-
-
-async def test_starting_refuses_while_a_live_lease_holds_a_reservation(pool) -> None:
-    claimed = await _claim(pool)
-    run_store = await _store(pool)
+async def _process_over(
+    claimed: ClaimedRun, *, script: list[AssistantTurn], lives: int
+) -> tuple[AgentSessionRuntime[Any], SessionId]:
     session_id = _claimed_session(claimed)
-    await _seed_transaction_session(
-        claimed.execution.session_repository, session_id, claimed.execution.fencing_epoch
-    )
-    holder = claimed.run.run_id
-    await _reserve_a_fast_turn(pool, session_id, holder=holder)
-
-    with pytest.raises(RunSchemaError, match=holder):
-        await _restart(pool)
-
-    assert await _reservations(pool) == [holder]
-    assert (await _run_row(pool, holder))["status"] == "running"
-    # Once that Run has ended the same start goes through.
-    await run_store.finish_failure(
-        owner_id=_OWNER,
-        run_id=holder,
-        worker_id=_WORKER,
+    runtime = AgentSessionRuntime(
+        repository=claimed.execution.session_repository,
+        effects=_Process(session_id=session_id, script=script, lives=lives),
+        tools=[_TOOL],
         fencing_epoch=claimed.execution.fencing_epoch,
-        error_kind="answer_stream_failed",
-        error_message="Answer run failed.",
+        holder=claimed.run.run_id,
     )
-    await _restart(pool)
-    assert await _reservations(pool) == []
+    return runtime, session_id
 
 
-@pytest.mark.parametrize("state", ["queued", "lease_expired"])
-async def test_starting_ends_a_holder_that_cannot_continue_as_incompatible(
-    pool, state: str
-) -> None:
-    claimed = await _claim(pool)
-    session_id = _claimed_session(claimed)
-    await _seed_transaction_session(
-        claimed.execution.session_repository, session_id, claimed.execution.fencing_epoch
-    )
-    if state == "queued":
-        holder = await _accept(pool)
-    else:
-        holder = claimed.run.run_id
-        await _expire_lease(pool, holder)
-    await _reserve_a_fast_turn(pool, session_id, holder=holder)
-
-    await _restart(pool)
-
-    assert await _reservations(pool) == []
-    row = await _run_row(pool, holder)
-    assert (row["status"], row["error_kind"]) == ("failed", "incompatible_answer_run")
-    events = await (await _store(pool)).read_event_page(owner_id=_OWNER, run_id=holder)
-    assert [(event.event_type, event.payload["kind"]) for event in events] == [
-        ("error", "incompatible_answer_run")
+def _operation_states(snapshot: Any) -> list[Any]:
+    return [
+        record.value.state
+        for record in snapshot.registers
+        if isinstance(record.value, OperationStateRegister)
     ]
 
 
-async def test_starting_drops_the_old_stages_table_and_the_old_register_kind(pool) -> None:
+async def test_a_request_every_attempt_of_which_dies_before_it_commits_is_abandoned_within_the_bound(
+    pool,
+) -> None:
+    """The kernel counts provider attempts and recovers whatever it is given; what stops a request
+    that kills its worker each time is the Run's reclaim bound, which only a committed entry resets."""
+    store = await _store(pool)
     claimed = await _claim(pool)
-    session_id = _claimed_session(claimed)
-    await _seed_transaction_session(
-        claimed.execution.session_repository, session_id, claimed.execution.fencing_epoch
+    runtime, session_id = await _process_over(claimed, script=[], lives=0)
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="dies",
+        content="question",
+        plan=_PLAN,
     )
-    await _as_the_previous_version_left_it(pool)
-    assert await _table_exists(pool, "dlightrag_answer_run_stages")
+    processes = 0
+    current: ClaimedRun | None = claimed
+    while current is not None:
+        runtime, _ = await _process_over(current, script=[], lives=0)
+        with pytest.raises(asyncio.CancelledError):
+            await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+        processes += 1
+        await _worker_dies_and_its_lease_lapses(pool, claimed.run.run_id)
+        current = await store.claim_next(worker_id=f"worker-{processes}")
+        assert processes <= 2 * MAX_RECLAIMS_WITHOUT_PROGRESS, "the recovery has no bound"
 
-    await _restart(pool)
+    # The accepted question committed once; every later attempt recorded itself and nothing else.
+    assert processes == MAX_RECLAIMS_WITHOUT_PROGRESS
+    run = await store.get_run(owner_id=_OWNER, run_id=claimed.run.run_id)
+    assert run is not None
+    assert (run.status, run.error_kind) == ("failed", RUN_ABANDONED_ERROR_KIND)
+    snapshot = await claimed.execution.session_repository.load(session_id)
+    (pending,) = _operation_states(snapshot)
+    assert isinstance(pending, ProviderRequestPending)
+    assert pending.provider_attempts == processes == len(pending.attempt_ids)
 
-    assert not await _table_exists(pool, "dlightrag_answer_run_stages")
-    with pytest.raises(asyncpg.CheckViolationError):
-        await _reserve_a_fast_turn(pool, session_id, holder=str(uuid.uuid7()), allowed=False)
-    # A database this version created is left as it is, and starting it again is harmless.
-    await _restart(pool)
+    # The Lane it left held is taken back by the next Run on it, through the typed close.
+    successor = await _accept(pool, session_id=session_id)
+    taken = await store.claim_next(worker_id="successor")
+    assert taken is not None and taken.run.run_id == successor
+    lane = await reclaim_lane(
+        store,
+        cast(Any, SimpleNamespace(owner_id=_OWNER, run_id=successor, execution=taken.execution)),
+        await taken.execution.session_repository.load(session_id),
+        LaneId.main(),
+    )
+    state = lane.tree.lane(LaneId.main()).state.value
+    assert isinstance(state, LaneState) and state.active_operation_id is None
+    assert [type(state) for state in _operation_states(lane)] == [OperationCancelled]
+
+
+async def test_recoveries_that_commit_something_new_are_not_counted_against_the_bound(pool) -> None:
+    """Each worker here gets one turn through (its answer and its Tool result are committed) before it
+    dies: more recoveries than the bound allows, and the Run is neither abandoned nor held back."""
+    store = await _store(pool)
+    claimed = await _claim(pool)
+    turns = 2 * MAX_RECLAIMS_WITHOUT_PROGRESS
+    script = [_a_tool_turn(f"c{n}") for n in range(turns)] + [
+        AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
+    ]
+    runtime, session_id = await _process_over(claimed, script=script, lives=1)
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="progresses",
+        content="question",
+        plan=_PLAN,
+    )
+    current: ClaimedRun | None = claimed
+    recoveries = 0
+    while True:
+        assert current is not None, "a Run that made progress was abandoned"
+        runtime, _ = await _process_over(current, script=script, lives=1)
+        try:
+            final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+        except asyncio.CancelledError:
+            await _worker_dies_and_its_lease_lapses(pool, claimed.run.run_id)
+            current = await store.claim_next(worker_id=f"worker-{recoveries}")
+            recoveries += 1
+            assert current is not None
+            assert current.run.reclaims_without_progress == 1
+            continue
+        assert isinstance(final.state, OperationCompleted)
+        break
+
+    assert recoveries == turns > MAX_RECLAIMS_WITHOUT_PROGRESS
+    run = await store.get_run(owner_id=_OWNER, run_id=claimed.run.run_id)
+    assert run is not None and run.status == "running"

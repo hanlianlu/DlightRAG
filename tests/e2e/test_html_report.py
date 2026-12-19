@@ -1115,6 +1115,40 @@ def test_a_chart_label_is_never_outlined_white_in_dark_mode(tmp_path: Path, open
     assert any(label["fill"] == _PALETTE["dark"]["roles"]["text"] for label in labels)
 
 
+def test_a_scatter_label_and_a_mark_line_label_are_never_outlined_white_in_dark_mode(
+    tmp_path: Path, open_report
+) -> None:
+    """The point of a scatter and the line drawn across a chart (a price, a threshold) name themselves in a label of
+    their own, which the theme words as it does the labels of a bar: a stroke ECharts derives would be a white halo."""
+    fragment = tmp_path / "marks.html"
+    fragment.write_text(
+        '<figure class="chart" data-chart="marks"></figure>\n'
+        '<script type="application/json" id="chart-marks">\n'
+        '{"option": {"xAxis": {"type": "value"}, "yAxis": {"type": "value"}, "series": [{"type": "scatter", '
+        '"data": [{"name": "point", "value": [1, 2]}, {"name": "far", "value": [3, 4]}], "label": {"show": true, "formatter": "{b}"}, '
+        '"markLine": {"silent": true, "symbol": "none", "data": [{"xAxis": 2, '
+        '"label": {"show": true, "formatter": "line"}}]}}]}}\n'
+        "</script>\n",
+        encoding="utf-8",
+    )
+    report = tmp_path / "marks.out.html"
+    assert html_report.main(["build", str(fragment), str(report)]) == 0
+
+    page = open_report(report, 1280, scheme="light")
+    page.switch_color_mode("dark")
+    page.page.wait_for_timeout(600)
+    labels = page.eval(
+        "() => [...document.querySelectorAll('figure[data-chart=\"marks\"] svg text')]"
+        ".filter((t) => ['point', 'line'].includes(t.textContent))"
+        ".map((t) => ({text: t.textContent, fill: t.getAttribute('fill'), stroke: t.getAttribute('stroke'), "
+        "width: t.getAttribute('stroke-width')}))"
+    )
+
+    assert sorted(label["text"] for label in labels) == ["line", "point"]
+    assert all(label["stroke"] is None and label["width"] is None for label in labels)
+    assert all(label["fill"] == _PALETTE["dark"]["roles"]["text"] for label in labels)
+
+
 @pytest.mark.parametrize(("system", "product"), [("light", "dark"), ("dark", "light")])
 def test_the_report_wears_the_products_colour_mode_where_the_system_disagrees(
     built: dict[str, Path],

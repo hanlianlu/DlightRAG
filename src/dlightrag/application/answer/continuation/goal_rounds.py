@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Continue an active goal after a Run settles (ADR 0060, ADR 0077).
+"""Continue an active goal after a Run settles (ADR 0077).
 
 The driver is application orchestration. It hears the coordinator's settlement observer, and
 when a settled Answer Run leaves a Session whose durable goal is active, under its round cap and
@@ -29,10 +29,30 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from dlightrag.agent_modules.goals.goal import Goal, GoalError, GoalPhase
-from dlightrag.agent_modules.goals.goal_service import ActiveGoal, GoalService
+from dlightrag.agent_modules.goals.goal_service import (
+    ACCESS_LOST_REASON,
+    STANDING_EXPIRED_REASON,
+    STANDING_UNCONFIRMED_REASON,
+    ActiveGoal,
+    GoalService,
+)
+from dlightrag.application.answer.accepted_policies import (
+    POLICIES_KEY,
+    AcceptedPolicies,
+    accepted_under,
+)
 from dlightrag.application.answer.execution.input import AnswerRunRequest
-from dlightrag.application.answer.service.contracts import ActiveRunLimitError, AnswerRequest
+from dlightrag.application.answer.service.contracts import (
+    ActiveRunLimitError,
+    AnswerRequest,
+    StartedBy,
+)
 from dlightrag.application.answer.service.runs import AnswerRuns
+from dlightrag.application.errors import (
+    StandingExpiredError,
+    StandingUnconfirmedError,
+    WorkspaceAccessRevokedError,
+)
 from dlightrag.application.runs import (
     RunAdmissionLimitExceededError,
     RunService,
@@ -46,10 +66,6 @@ logger = logging.getLogger(__name__)
 
 #: The Run kind whose settlement can continue a goal; a retrieval or corpus run cannot.
 _ANSWER = "answer"
-
-#: A round is always research: the goal tools compose in that mode, and a round with no goal tools
-#: could neither complete nor block. A human fast turn never turns the goal into a fast chain.
-_ROUND_MODE = "research"
 
 #: The trace stop reason that means the model ended at its output token limit. DlightRAG's
 #: providers spell the condition ``length``; the reference shape calls it ``max-tokens``, and the
@@ -93,6 +109,7 @@ class GoalRoundTurns(Protocol):
         goal_id: str,
         goal_revision: int,
         goal_round: int,
+        policies: AcceptedPolicies | None = None,
     ) -> GoalRoundReservation | None: ...
 
     async def goal_round_pending(self, *, owner_id: str, parent_run_id: str) -> bool: ...
@@ -116,6 +133,9 @@ class GoalRoundTurns(Protocol):
         goal_id: str,
         goal_revision: int,
         goal_round: int,
+        independent: bool = False,
+        timezone: str | None = None,
+        started_by: StartedBy | None = None,
     ) -> bool: ...
 
     async def continue_session_goal(self, *, owner_id: str, session_id: str) -> bool: ...
@@ -214,14 +234,22 @@ class GoalRoundDriver:
         session_id: str,
         conversation_id: str,
         workspaces: tuple[str, ...] = (),
+        independent: bool = False,
+        timezone: str | None = None,
+        started_by: StartedBy | None = None,
     ) -> bool:
         """Start the next round of an active goal now, with no parent Run to continue from.
 
         The Web ``/goal`` create command calls this after the goal exists: the human asked for
         work immediately, and a fresh conversation has no Run whose settlement could start it.
         ``workspaces`` is the conversation's selected scope, so round 1 continues the same
-        workspaces the reader chose. A failed acceptance releases the admission and leaves the
-        goal active; the durable row is the record the next trigger retries from.
+        workspaces the reader chose. ``independent`` is the reader's choice for a conversation with no
+        turn yet, which this round is. ``timezone`` is the zone of the browser the command came from, which
+        the round states its start in and the rounds after it take from it. ``started_by`` is the person whose command this is, for whom the
+        Runtime Policies are read; without it (the recovery of a goal whose first round was lost) nobody
+        submits the round, which is then accepted under the values the conversation's newest Run was. A
+        failed acceptance releases the admission and leaves the goal active; the durable row is the record
+        the next trigger retries from.
         """
         if self._round_turns is None:
             return False
@@ -251,7 +279,14 @@ class GoalRoundDriver:
                 goal_id=started.id,
                 goal_revision=started.revision,
                 goal_round=round_number,
+                independent=independent,
+                timezone=timezone,
+                started_by=started_by,
             )
+        except WorkspaceAccessRevokedError as refusal:
+            await self._release(owner_id, session_id, "", started)
+            await self._block_access_lost(owner_id, session_id, started, refusal)
+            return False
         except Exception:
             await self._release(owner_id, session_id, "", started)
             logger.warning(
@@ -267,12 +302,20 @@ class GoalRoundDriver:
         return True
 
     async def continue_after_resume(
-        self, *, owner_id: str, session_id: str, parent_run_id: str
+        self,
+        *,
+        owner_id: str,
+        session_id: str,
+        parent_run_id: str,
+        policies: AcceptedPolicies | None = None,
+        workspaces: tuple[str, ...] | None = None,
     ) -> bool:
         """Start the next round when a human resume leaves an active goal with no Run advancing it.
 
         A Run already advancing the session keeps its priority: when it settles, the settlement
-        path starts the round.
+        path starts the round. The person who resumed is present: ``policies`` is what they are under now,
+        and the round is accepted under the narrower of that and what the Run it continues was, over the
+        ``workspaces`` they selected (the Run's own where they selected none).
         """
         try:
             goal = await self._goals.get(owner_id=owner_id, session_id=session_id)
@@ -286,7 +329,12 @@ class GoalRoundDriver:
             if not view.terminal:
                 return False
             return await self._start_round(
-                owner_id=owner_id, view=view, session_id=session_id, goal=goal
+                owner_id=owner_id,
+                view=view,
+                session_id=session_id,
+                goal=goal,
+                policies=policies,
+                workspaces=workspaces,
             )
         except Exception:
             logger.warning("Goal round driver failed after a human resume", exc_info=True)
@@ -490,9 +538,20 @@ class GoalRoundDriver:
     # -- starting one round ------------------------------------------------------------------
 
     async def _start_round(
-        self, *, owner_id: str, view: RunView, session_id: str, goal: Goal
+        self,
+        *,
+        owner_id: str,
+        view: RunView,
+        session_id: str,
+        goal: Goal,
+        policies: AcceptedPolicies | None = None,
+        workspaces: tuple[str, ...] | None = None,
     ) -> bool:
         """Reserve, admit and accept one round of an active, idle goal; False when it could not.
+
+        ``policies`` and ``workspaces`` are a person's, where a person's command made the round (a resume):
+        what they are under now, narrowing the record of the Run it continues, and what they selected. A
+        goal's own next round gives neither and continues the Run's.
 
         The Web continuation is **reserved before the round is admitted**: a settlement or the
         periodic recovery scan that interleaves between the two sees the pending row and stops,
@@ -510,7 +569,9 @@ class GoalRoundDriver:
             )
             return False
         round_number = current.rounds_started + 1
-        workspaces = tuple(str(item) for item in (view.request.get("workspaces") or ()))
+        workspaces = tuple(
+            str(item) for item in (workspaces or view.request.get("workspaces") or ())
+        )
         reservation: GoalRoundReservation | None = None
         # 1. Reserve the continuation. A row already present is another attempt's work (or its
         #    undelivered continuation): this attempt must not admit a round beside it.
@@ -532,13 +593,15 @@ class GoalRoundDriver:
                     goal_id=current.id,
                     goal_revision=current.revision + 1,
                     goal_round=round_number,
+                    policies=policies,
                 )
             except Exception:
                 logger.warning("Could not reserve a goal continuation", exc_info=True)
                 return False
             if reservation is None:
-                # Another reservation holds the row (it may be a legacy non-Web Run, which has
-                # no row): only the absent row may fall through to the plain Run path.
+                # Another reservation holds the row, or this Run has no Web conversation, as a
+                # Schedule's goal Run has none: only the absent row may fall through to the plain
+                # Run path.
                 try:
                     if await self._round_turns.goal_round_pending(
                         owner_id=owner_id, parent_run_id=view.run_id
@@ -598,6 +661,21 @@ class GoalRoundDriver:
         # The Web conversation stores a submission id as a UUID; derive one deterministically so a
         # retry of the same round replays instead of creating a second turn.
         key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"dlightrag-goal:{started.id}:{admitted_number}"))
+        # Nobody submits it: it is accepted under the values the Run it continues was, which that Run
+        # kept; one that kept none starts no round.
+        inherited = accepted_under(
+            AcceptedPolicies.from_json(view.request.get(POLICIES_KEY)), policies
+        )
+        if inherited is None:
+            await self._release(owner_id, session_id, view.run_id, started)
+            logger.warning(
+                "Goal round %s of %s was not started: Run %s kept no record of the Runtime Policy "
+                "values it was accepted under",
+                admitted_number,
+                started.id,
+                view.run_id,
+            )
+            return False
         try:
             await self._answers.create(
                 request=_round_request(
@@ -607,12 +685,18 @@ class GoalRoundDriver:
                     round_number=admitted_number,
                     session_id=session_id,
                     parent_run_id=view.run_id,
+                    workspaces=workspaces,
                 ),
                 owner_id=owner_id,
                 caller=None,
+                policies=inherited,
                 idempotency_key=key,
             )
             return True
+        except WorkspaceAccessRevokedError as refusal:
+            await self._release(owner_id, session_id, view.run_id, started)
+            await self._block_access_lost(owner_id, session_id, started, refusal)
+            return False
         except ActiveRunLimitError, RunAdmissionLimitExceededError, SessionWorkBusyError:
             # A transient refusal costs the goal its admission but not a round: give it back so
             # the next settlement (or a human turn) can try again from the durable row.
@@ -662,6 +746,32 @@ class GoalRoundDriver:
         except Exception:
             logger.warning("Could not release an admitted goal round of %s", goal.id, exc_info=True)
 
+    async def _block_access_lost(
+        self, owner_id: str, session_id: str, goal: Goal, refusal: WorkspaceAccessRevokedError
+    ) -> None:
+        """Block a goal whose round the access rules refused, so its owner is told and decides.
+
+        The round was released first, which moved the goal's revision, so the goal is read again. The
+        reason says which it was: the workspaces are no longer the owner's to query, or nobody has
+        confirmed who the goal runs for in too long.
+        """
+        try:
+            current = await self._goals.get(owner_id=owner_id, session_id=session_id)
+            if current is None or current.id != goal.id:
+                return
+            await self._goals.block_access_lost(
+                owner_id=owner_id,
+                session_id=session_id,
+                goal_id=current.id,
+                revision=current.revision,
+                reason=access_lost_reason(refusal),
+            )
+            logger.warning("Goal %s was blocked: %s", goal.id, refusal)
+        except Exception:
+            logger.warning(
+                "Could not block goal %s after its workspaces were refused", goal.id, exc_info=True
+            )
+
     async def _block_at_cap(
         self, *, owner_id: str, session_id: str, run_id: str, goal: Goal
     ) -> None:
@@ -678,6 +788,15 @@ class GoalRoundDriver:
             logger.warning(
                 "Could not mark goal %s blocked at its round cap", goal.id, exc_info=True
             )
+
+
+def access_lost_reason(refusal: WorkspaceAccessRevokedError) -> str:
+    """What a goal the access rules kept from starting a round carries as its reason, by what the rules said."""
+    if isinstance(refusal, StandingExpiredError):
+        return STANDING_EXPIRED_REASON.format(days=refusal.max_age_days)
+    if isinstance(refusal, StandingUnconfirmedError):
+        return STANDING_UNCONFIRMED_REASON
+    return ACCESS_LOST_REASON
 
 
 def _session_id(request: Mapping[str, Any]) -> str:
@@ -716,18 +835,19 @@ def _round_request(
     round_number: int,
     session_id: str,
     parent_run_id: str,
+    workspaces: tuple[str, ...],
 ) -> AnswerRequest:
     """The next Run asks for the same conversation, workspaces and retrieval as the one it continues.
 
     It carries the fields a round needs from the parent request — workspaces, retrieval controls,
-    requested Skill, the caller's effort and the lane — plus the goal identity this round serves.
+    requested Skill, the caller's effort and time zone, whether it asked to be independent and the lane — plus the goal identity this round serves.
     A field the projection does not carry is deliberately not replayed; attachments and history
     stay behind because the Session holds the conversation and a round re-reads the workspace.
     """
     projected = AnswerRunRequest.from_request(request)
     return AnswerRequest(
         query=prompt,
-        workspaces=tuple(str(workspace) for workspace in request.get("workspaces") or ()),
+        workspaces=workspaces,
         episodic_summary=projected.episodic_summary,
         retrieval=projected.retrieval,
         filters=(
@@ -736,11 +856,12 @@ def _round_request(
             else None
         ),
         semantic_highlights=projected.semantic_highlights,
-        mode=_ROUND_MODE,
         agent_session_id=session_id,
         agent_lane_id=projected.agent_lane_id,
         requested_skill=projected.requested_skill,
         effort=projected.effort,
+        timezone=projected.timezone,
+        independent=projected.independent,
         parent_run_id=parent_run_id,
         continuation_kind="goal_round",
         goal_id=goal.id,
@@ -760,8 +881,8 @@ def goal_round_prompt(*, goal: Goal, round_number: int) -> str:
         "conversation history, the committed workspace and the session notes are the context an "
         "earlier round left behind, so a round is a budget boundary, not a fresh start. Inspect "
         "the current state before acting and do not redo work an earlier round already completed. "
-        "Use only the workspace this Run is bound to: run `pwd` before file commands, use paths "
-        "relative to that root, and never reuse an absolute path copied from earlier-round "
+        "Use only the workspace this Run is bound to: every command starts in its root, so use "
+        "paths relative to that root, and never reuse an absolute path copied from earlier-round "
         "history, because a previous round's path may not exist in this Run. Read notes/goal.md "
         "when it exists; it is the handoff earlier rounds wrote for this one. If work remains "
         "when this round ends, write or refresh a terse notes/goal.md stating what "
@@ -769,15 +890,22 @@ def goal_round_prompt(*, goal: Goal, round_number: int) -> str:
         "be finished, call update_goal blocked with the concrete condition; do not hand-write a "
         "deliverable a loaded Skill produces with its own tools, though a plain note "
         "(notes/goal.md or the answer text) is allowed. A Skill loaded in an "
-        "earlier round is still context, but only a load_skill call in this Run plus the Skill's "
-        "own verification passing in this Run makes a delivery count; reload and re-run it only "
-        "when this Run itself must attach or attest the deliverable. Make concrete, "
-        "verifiable progress. Call get_goal before updating or completing the goal, and complete "
-        "only when the whole objective is achieved and verified; if work remains, leave the goal "
-        "active so the next round continues.",
+        "earlier round is still context, but its files under skills/ are not carried, so a "
+        "delivery counts only through a load_skill call in this Run (it lays the files down "
+        "again; read the Skill's required documents with read) plus the Skill's own "
+        "verification passing in this Run; load and re-run it only when this Run itself must "
+        "attach or attest the deliverable. Make concrete, "
+        "verifiable progress. Complete the goal only when the whole objective is achieved and "
+        "verified; if work remains, leave the goal active so the next round continues.",
         "</goal_round>",
     ]
     return "\n".join(lines)
 
 
-__all__ = ["GoalRoundDriver", "GoalRoundReservation", "GoalRoundTurns", "goal_round_prompt"]
+__all__ = [
+    "GoalRoundDriver",
+    "GoalRoundReservation",
+    "GoalRoundTurns",
+    "access_lost_reason",
+    "goal_round_prompt",
+]

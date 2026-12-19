@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse
 from dlightrag.adapters.http.browser.deps import (
     get_application,
     get_web_conversation_service,
+    request_reader,
 )
 from dlightrag.application.access.principal import (
     owner_id_from_user,
@@ -27,6 +28,7 @@ from dlightrag.application.access.principal import (
 from dlightrag.application.answer.service import Answers
 from dlightrag.application.answer.views.overview import RunAgentRollup, RunFinding, RunTotals
 from dlightrag.application.web_conversations.service import WebConversationService
+from dlightrag.engine.agent.skill_protection import ReaderView
 
 router = APIRouter()
 
@@ -35,14 +37,15 @@ router = APIRouter()
 _OVERVIEW_CACHE = {"Cache-Control": "private, no-cache"}
 
 
-def _etag(version: str) -> str:
-    """A strong validator over the derived index version the overview was served from.
+def _etag(version: str, reader: ReaderView) -> str:
+    """A strong validator over the derived index version and the view the overview was served in.
 
-    The overview's body is a function of the Run version alone — it states no page and takes no
-    narrowing — so the index version is the whole validator, and a Run that has not moved costs a
-    round trip and no body.
+    The overview's body is a function of the Run version and of who reads it — it states no page and
+    takes no narrowing — so the two are the whole validator. A Run that has not moved costs a round
+    trip and no body, and a reader whose role changed (or a Skill that became protected) is not
+    told 304 over the page the other view was shown.
     """
-    digest = hashlib.sha256(version.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(f"{version}\0{reader.tag}".encode()).hexdigest()
     return f'"{digest[:32]}"'
 
 
@@ -108,10 +111,13 @@ async def answer_run_overview(
         raise HTTPException(status_code=404, detail="Answer run not found")
     application = get_application(request)
     answers: Answers = application.answers
-    overview = await answers.observation.overview(owner_id=owner_id_from_user(user), run_id=run_id)
+    reader = await request_reader(request)
+    overview = await answers.observation.overview(
+        owner_id=owner_id_from_user(user), run_id=run_id, reader=reader
+    )
     if overview is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
-    headers = {**_OVERVIEW_CACHE, "ETag": _etag(overview.version)}
+    headers = {**_OVERVIEW_CACHE, "ETag": _etag(overview.version, reader)}
     if request.headers.get("if-none-match") == headers["ETag"]:
         return Response(status_code=304, headers=headers)
     return JSONResponse(

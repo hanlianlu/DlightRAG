@@ -5,6 +5,8 @@ from typing import Protocol
 
 from pydantic import BaseModel, Field
 
+from dlightrag.engine.evidence.access import Access
+
 _CHUNK_INDEX = r"[0-9]{1,9}"
 _NUMERIC_REF = r"[0-9]+"
 _ATTACHMENT_REF = r"att-[0-9]+"
@@ -60,6 +62,10 @@ class SourceReferencePayload(BaseModel):
     download_url: str | None = None
     cited_chunk_ids: list[str] | None = None
     chunks: list[ChunkSnippet] | None = None
+    #: How far the Run reached the source, when its result records it: it read the original, copied it
+    #: into its workspace, or saw an excerpt of it. A result settled before that was kept, and a source
+    #: of no public address, say nothing: the key is not there.
+    access: Access | None = Field(default=None, exclude_if=lambda value: value is None)
 
     model_config = {"extra": "forbid"}
 

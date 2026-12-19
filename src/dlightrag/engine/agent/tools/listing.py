@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Bounded, versioned directory-listing pages shared by read and ls."""
+"""Bounded, versioned directory-listing pages for ``read``."""
 
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ def directory_page(
     path: str,
     cursor: str | None,
     limit: int,
-    tool: str,
 ) -> ToolResult:
     """Render one stable page and reject cursors after listing changes."""
     items = tuple(entries)
@@ -59,7 +58,7 @@ def directory_page(
                 fingerprint=fingerprint,
                 offset=end,
             )
-            protected = f"{tool}(path={path!r}, cursor={next_cursor!r}, limit={limit})"
+            protected = f"read(path={path!r}, cursor={next_cursor!r}, limit={limit})"
             marker = f"[{len(items) - end} more entries; continue with {protected}]"
             if rows and _fits_result([*rows, marker]):
                 rows.append(marker)

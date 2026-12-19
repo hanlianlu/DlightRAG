@@ -4,9 +4,7 @@ DlightRAG exposes four visible code zones plus one private composition root: inb
 
 ## Status
 
-Accepted and implemented for source ownership and dependency direction. Pending product interfaces and persistence changes are governed by later ADRs without changing this decision.
-
-Amended by [ADR 0128](0128-the-agent-harness-owns-the-run-capabilities-plug-into-it-as-modules-and-answer-is-a-product-use-case-on-top.md) (2026-12-05): the zones are four, with the Modules between Application and Engine; Engine is the agent harness and its libraries, and Answer is an Application use case rather than an Engine owner; the Engine DAG is the one below. The request path, the Engine-to-Application prohibition, the composition root and the public facade stand.
+Accepted and implemented for source ownership and dependency direction. What the agent harness owns and how a Module plugs into it is decided in [ADR 0128](0128-the-agent-harness-owns-the-run-capabilities-plug-into-it-as-modules-and-answer-is-a-product-use-case-on-top.md); product interfaces and persistence are governed by their own ADRs without changing this decision.
 
 ## Decision
 
@@ -14,7 +12,7 @@ The installable product uses these zones:
 
 1. **Application** — product use cases (Answer is one of them, `application/answer`), authorization, caller-facing service projections, configuration, lifecycle, and health.
 2. **Modules** (`agent_modules/<name>`) — the capabilities a Run may hold, each behind the agent harness's Module contract.
-3. **Engine** — the agent harness (`engine/agent`, a kernel and the Run layer `engine/agent/run`) and the libraries it and the Modules are built on (`runtime`, `ai`, `rag`, `evidence`, `markdown`, `web_sources`), as sibling owners with an explicit dependency DAG.
+3. **Engine** — the agent harness (`engine/agent`, a kernel and the Run layer `engine/agent/run`) and the libraries it and the Modules are built on (`runtime`, `ai`, `rag`, `evidence`, `markdown`, `documents`, `web_sources`), as sibling owners with an explicit dependency DAG.
 4. **Adapters** — HTTP and MCP inbound protocols plus concrete outbound mechanisms such as PostgreSQL and observability.
 
 The ordinary request path is:
@@ -27,10 +25,11 @@ A private root composition module wires concrete Adapters into Application, buil
 
 Engine ownership remains a DAG rather than a directory hierarchy:
 
-- AI depends on no other product module;
-- RAG and Web sources depend on AI at most, Evidence on AI and the Markdown grammar, and the Markdown grammar on nothing;
-- Runtime depends on nothing above `engine.dependencies`;
-- the agent harness depends on AI, Runtime, Evidence, Markdown and Web sources, never on RAG.
+- AI depends on no other owner;
+- RAG and Web sources depend on AI at most, Evidence on AI and the Markdown grammar, Documents on AI, and the Markdown grammar on nothing;
+- Runtime depends on no other owner;
+- the agent harness depends on AI, Runtime, Evidence, Documents and Web sources, and on the Markdown grammar only through Evidence, never on RAG;
+- the small neutral leaves directly under `engine` (`dependencies`, `sources`, `public_http`, `network_admission` and the like) may be named by any owner and name no owner themselves.
 
 Of the Modules, only the corpus Module imports RAG; Application imports Engine and the Modules, RAG included.
 
@@ -42,6 +41,6 @@ Application is the only public in-process Python facade. REST is the public remo
 
 ## Consequences
 
-The source tree communicates ownership directly instead of introducing classification-only layers or feature-local copies of shared persistence. Fast and Research remain Answer strategies, the agent harness remains product-neutral, and RAG remains the Engine owner that composes upstream LightRAG behavior with DlightRAG-specific corpus semantics.
+The source tree communicates ownership directly instead of introducing classification-only layers or feature-local copies of shared persistence. The agent harness remains product-neutral, and RAG remains the Engine owner that composes upstream LightRAG behavior with DlightRAG-specific corpus semantics.
 
 This ADR intentionally does not freeze REST paths, lifecycle states, configuration keys, storage classes, or persistence schemas. Those contracts are governed by their owning decisions and may change without weakening the Application → Engine dependency direction or the Engine → Application prohibition recorded here.

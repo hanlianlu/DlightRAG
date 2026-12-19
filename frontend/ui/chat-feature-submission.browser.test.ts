@@ -5,6 +5,7 @@
 
 import {expect} from '@esm-bundle/chai';
 import {sendKeys} from '@web/test-runner-commands';
+import {browserTimeZone} from '../api/browser-time-zone.ts';
 import {AnswerSubmissionError} from '../api/web-command-error.ts';
 import {setLanguagePreference} from '../i18n/locale.ts';
 import {productionHandles} from '../stores/app-handles.ts';
@@ -17,6 +18,9 @@ import './chat-feature.ts';
 import type {DlChatComposer} from './chat-composer.ts';
 import type {DlChatFeature} from './chat-feature.ts';
 import type {ToastRequestDetail} from './toast.ts';
+
+/** The zone every command the page posts carries: the browser's own. */
+const BROWSER_ZONE = browserTimeZone();
 
 restoreChatFeatureFixtures();
 
@@ -140,6 +144,7 @@ function historyTurnWire(
     usage: {},
     error_kind: null,
     error_message: null,
+    quiet: false,
     created_at: '2026-01-01T00:00:00Z',
     ...overrides,
   };
@@ -166,6 +171,8 @@ function historyWire(
     }),
     turns: page.turns ?? [],
     commands: page.commands ?? [],
+    messages: [],
+    independent: false,
     next_cursor: page.nextCursor ?? null,
   };
 }
@@ -239,7 +246,7 @@ it('forces a submitted turn into view without forcing later stream updates', asy
   expect(scrollTop).to.equal(0);
 });
 
-it('Edit restores the original query, mode, workspaces, and attachment lease', async () => {
+it('Edit restores the original query, effort, workspaces, and attachment lease', async () => {
   workspaceStore.init([
     {workspace: 'alpha', displayName: 'Alpha', embeddingModel: '', changes: EVERY_CHANGE},
     {workspace: 'beta', displayName: 'Beta', embeddingModel: '', changes: EVERY_CHANGE},
@@ -262,6 +269,7 @@ it('Edit restores the original query, mode, workspaces, and attachment lease', a
   const feature = document.createElement('dl-chat-feature') as DlChatFeature;
   feature.attachmentPolicy = policy;
   feature.attachmentAccept = 'image/*,.md,.pdf';
+  feature.agentEffortOffer = {levels: ['low', 'high', 'max'], default: 'high'};
   feature.view = {
     kind: 'ready',
     conversationId: 'edit-intent',
@@ -273,9 +281,9 @@ it('Edit restores the original query, mode, workspaces, and attachment lease', a
 
   const composer = feature.querySelector('dl-chat-composer') as DlChatComposer;
   chooseFiles(composer, [new File(['notes'], 'notes.md', {type: 'text/markdown'})]);
-  composer.querySelector<HTMLButtonElement>('.composer-mode-trigger')?.click();
+  composer.querySelector<HTMLButtonElement>('.composer-effort-trigger')?.click();
   await composer.updateComplete;
-  composer.querySelector<HTMLButtonElement>('[data-mode="research"]')?.click();
+  composer.querySelector<HTMLButtonElement>('[data-effort="max"]')?.click();
   const input = composer.querySelector<HTMLTextAreaElement>('[aria-label="Message"]')!;
   input.value = 'Original question';
   input.dispatchEvent(new Event('input', {bubbles: true}));
@@ -284,6 +292,12 @@ it('Edit restores the original query, mode, workspaces, and attachment lease', a
   await waitFor(() => feature.turns.at(-1)?.state === 'failed');
 
   workspaceStore.select('beta');
+  // The reader moves on to another level before taking the message back; Edit gives back the one it asked for.
+  composer.querySelector<HTMLButtonElement>('.composer-effort-trigger')?.click();
+  await composer.updateComplete;
+  composer.querySelector<HTMLButtonElement>('[data-effort="low"]')?.click();
+  await composer.updateComplete;
+  expect(composer.querySelector('.composer-effort-label')?.textContent).to.equal('Low');
   const edit = Array.from(feature.querySelectorAll<HTMLButtonElement>('.submission-failure button'))
     .find((button) => button.textContent?.trim() === 'Edit')!;
   edit.click();
@@ -291,8 +305,7 @@ it('Edit restores the original query, mode, workspaces, and attachment lease', a
 
   expect(composer.querySelector<HTMLTextAreaElement>('[aria-label="Message"]')?.value)
     .to.equal('Original question');
-  expect(composer.querySelector<HTMLButtonElement>('.composer-mode-trigger')?.textContent?.trim())
-    .to.equal('Research');
+  expect(composer.querySelector('.composer-effort-label')?.textContent).to.equal('Max');
   expect(workspaceStore.active).to.deep.equal(['alpha']);
   expect(attachmentStore.list().map((item) => item.file.name)).to.deep.equal(['notes.md']);
 
@@ -491,7 +504,7 @@ it('keeps a new message in the box, and in storage, while an earlier one that fa
   // Once the earlier message is settled, the same words go.
   banner.querySelectorAll('button')[1]!.click();
   await settle(feature);
-  expect(feature.querySelectorAll('.submission-failure')).to.have.length(0);
+  expect(feature.querySelectorAll('.submission-failure').length).to.equal(0);
   await pressEnter(feature);
   await waitFor(() => posts.length === 2);
   expect(posts[1]).to.equal('The second question');
@@ -582,7 +595,7 @@ it('keeps the message in the box, and says so, while the conversation is still l
   }
 
   // When the conversation has arrived, the same words are sent.
-  history(jsonResponse(200, {conversation: conversationWire(summary), turns: [], commands: [], next_cursor: null}));
+  history(jsonResponse(200, {conversation: conversationWire(summary), turns: [], commands: [], messages: [], independent: false, next_cursor: null}));
   expect(await opening).to.equal('ready');
   feature.view = {kind: 'ready', conversationId: 'slow-conversation', lineage: null, history: []};
   await settle(feature);
@@ -646,7 +659,6 @@ it('delivers a message offered while a Run is active to the queue instead of ref
   const offer = new CustomEvent('dl-composer-submit', {
     detail: {
       query: 'Another question',
-      mode: null,
       requestedSkill: null,
       effort: null,
       delivery: 'queue',
@@ -674,7 +686,7 @@ it('refuses a message when a submission this page has not drawn holds the conver
   // An earlier message, failed, that the registry holds for the new chat; this page's view has not changed
   // since, so it is not the one the page tracks.
   submissions.start({
-    submissionId: 'held-submission', conversationId: null, query: 'Held', workspaces: [], mode: null,
+    submissionId: 'held-submission', conversationId: null, query: 'Held', workspaces: [],
   }, attachmentStore.leaseAll(), {
     submit: async () => { throw new AnswerSubmissionError(422, 'invalid_request', 'Revise this request'); },
     lookup: async () => null,
@@ -684,7 +696,7 @@ it('refuses a message when a submission this page has not drawn holds the conver
   chooseFiles(composer, [new File(['notes'], 'notes.md', {type: 'text/markdown'})]);
   const input = await typeInto(feature, 'Another question');
   const offer = new CustomEvent('dl-composer-submit', {
-    detail: {query: 'Another question', mode: null, requestedSkill: null, effort: null},
+    detail: {query: 'Another question', requestedSkill: null, effort: null},
     bubbles: true, composed: true, cancelable: true,
   });
   composer.dispatchEvent(offer);
@@ -795,6 +807,7 @@ it('runs a matched command on the server and draws the command it kept, never as
     name: 'goal',
     input: 'cap 7',
     workspaces: ['alpha'],
+    timezone: BROWSER_ZONE,
   });
   expect(requests.some((request) => request.url === '/web/api/answer')).to.equal(false);
   expect(feature.turns, 'a command starts no answer turn').to.have.length(0);
@@ -804,8 +817,7 @@ it('runs a matched command on the server and draws the command it kept, never as
     goalReadsBefore,
   );
 
-  expect(feature.querySelector('[data-command-id="command-cap"]'),
-    'a successful command is control-plane work, not a transcript row').to.equal(null);
+  expect(feature.querySelector('[data-command-id="command-cap"]') === null, 'a successful command is control-plane work, not a transcript row').to.equal(true);
   expect(toasts).to.deep.equal(['Goal cap raised.\nObjective: finish the sealed model\nRound: 3/7']);
 });
 
@@ -876,7 +888,7 @@ it('creates the conversation first, then starts the /goal round without a reload
     );
     expect(commandPost?.init?.method).to.equal('POST');
     expect(JSON.parse(String(commandPost?.init?.body)), 'the command carries the composer\'s scope')
-      .to.deep.equal({name: 'goal', input: 'ship it', workspaces: ['alpha']});
+      .to.deep.equal({name: 'goal', input: 'ship it', workspaces: ['alpha'], timezone: BROWSER_ZONE});
     expect(conversationStore.activeConversationId).to.equal('new-conv');
     const historyReads = requests.filter(
       (request) => request.url.endsWith('/conversations/new-conv/history'),
@@ -893,6 +905,69 @@ it('creates the conversation first, then starts the /goal round without a reload
     activity.wake = originalWake;
     window.history.replaceState(null, '', '/web');
   }
+});
+
+/** What the page posts when the reader's first action in a new conversation is `/goal ship it`, with the
+ *  top-bar choice to begin it independent of their other conversations made or not. */
+async function commandPostedFirst(chosen: boolean): Promise<Record<string, unknown>> {
+  workspaceStore.init([
+    {workspace: 'alpha', displayName: 'Alpha', embeddingModel: '', changes: EVERY_CHANGE},
+  ], ['alpha'], 'alpha');
+  const requests: {url: string; init?: RequestInit}[] = [];
+  window.fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method === undefined ? 'GET' : init.method;
+    requests.push({url, init});
+    if (method === 'GET' && url.startsWith('/web/api/conversations?')) {
+      return jsonResponse(200, {items: [], next_cursor: null});
+    }
+    if (method === 'POST' && url === '/web/api/conversations') {
+      return jsonResponse(200, {
+        conversation_id: 'new-conv', title: null,
+        created_at: '2026-10-25T00:00:00Z', updated_at: '2026-10-25T00:00:00Z',
+      });
+    }
+    if (method === 'GET' && url.endsWith('/conversations/new-conv/history')) {
+      return jsonResponse(200, historyWire('new-conv', {turns: [historyTurnWire(1, {status: 'running'})]}));
+    }
+    if (method === 'GET' && url.endsWith('/conversations/new-conv/goal')) return jsonResponse(200, null);
+    if (method === 'POST' && url === '/web/api/conversations/new-conv/commands') {
+      return jsonResponse(200, {command: commandWire({command_id: 'command-created', sequence: 1, input: 'ship it'})});
+    }
+    if (method === 'GET' && url.startsWith('/web/api/run-activity?')) return jsonResponse(200, {items: []});
+    throw new Error(`unexpected fetch: ${method} ${url}`);
+  };
+  const activity = productionHandles().runActivity;
+  const originalWake = activity.wake;
+  activity.wake = () => {};
+  const feature = document.createElement('dl-chat-feature') as DlChatFeature;
+  document.body.append(feature);
+  followConversationView(feature);
+  const toasts = toastsOf(feature);
+  await settle(feature);
+  try {
+    if (chosen) feature.toggleIndependent();
+    await typeInto(feature, '/goal ship it');
+    await pressEnter(feature);
+    await waitFor(() => toasts.length === 1);
+    const post = requests.find((request) => request.url === '/web/api/conversations/new-conv/commands');
+    return JSON.parse(String(post?.init?.body)) as Record<string, unknown>;
+  } finally {
+    activity.wake = originalWake;
+    window.history.replaceState(null, '', '/web');
+  }
+}
+
+it('begins the conversation a first /goal creates independent when the reader chose that', async () => {
+  expect(await commandPostedFirst(true)).to.deep.equal({
+    name: 'goal', input: 'ship it', workspaces: ['alpha'], independent: true, timezone: BROWSER_ZONE,
+  });
+});
+
+it('says nothing of independence on a first /goal the reader did not choose it for', async () => {
+  expect(await commandPostedFirst(false)).to.deep.equal({
+    name: 'goal', input: 'ship it', workspaces: ['alpha'], timezone: BROWSER_ZONE,
+  });
 });
 
 it('does not create a conversation for a bare /goal status command', async () => {
@@ -973,8 +1048,7 @@ it('localizes a goal command receipt through lit-localize', async () => {
     await pressEnter(feature);
     await waitFor(() => toasts.length === 1);
     expect(toasts[0]).to.equal('已阻塞的目标 · 轮次：3/7');
-    expect(feature.querySelector('[data-command-id="command-localized"]'),
-      'the success is a receipt, not a transcript card').to.equal(null);
+    expect(feature.querySelector('[data-command-id="command-localized"]') === null, 'the success is a receipt, not a transcript card').to.equal(true);
   } finally {
     await setLanguagePreference('en');
     await settle(feature);
@@ -1020,8 +1094,7 @@ it('draws a command the server kept even before the conversation history is read
   await waitFor(() => toasts.length === 1);
   expect(toasts[0]).to.contain('Blocked goal');
   expect(toasts[0]).to.contain('Round: 3/7');
-  expect(feature.querySelector('[data-command-id="command-status"]'),
-    'the goal state lives in the goal bar').to.equal(null);
+  expect(feature.querySelector('[data-command-id="command-status"]') === null, 'the goal state lives in the goal bar').to.equal(true);
   expect(conversationStore.commands.map((command) => command.commandId))
     .to.deep.equal(['command-status']);
 });
@@ -1068,7 +1141,7 @@ it('draws a command the server refused as a failed command, not as a model answe
   const card = feature.querySelector<HTMLElement>('[data-command-id="command-invalid"]')!;
   expect(card.getAttribute('data-tone')).to.equal('error');
   expect(card.textContent).to.contain('Add a positive number: /goal cap 5');
-  expect(card.querySelector('article, button'), 'a refused command is no model answer').to.equal(null);
+  expect(card.querySelector('article, button') === null, 'a refused command is no model answer').to.equal(true);
 });
 
 it('reloads a conversation with its commands interleaved among the turns by sequence', async () => {
@@ -1121,7 +1194,7 @@ it('reloads a conversation with its commands interleaved among the turns by sequ
     .to.deep.equal(['turn:turn-1', 'command:command-early', 'turn:turn-5', 'command:command-late']);
   expect(historyReads.at(-1)).to.contain('cursor=older-cursor');
   for (const card of feature.querySelectorAll('[data-command-id]')) {
-    expect(card.querySelector('article, button'), 'a stored command is no model answer').to.equal(null);
+    expect(card.querySelector('article, button') === null, 'a stored command is no model answer').to.equal(true);
   }
 });
 
@@ -1190,7 +1263,7 @@ it('a rejected submission shows the localized copy for its error kind', async ()
     message: 'Server wording',
     error_kind: 'unsupported_resource_capability',
   }));
-  expect(text).to.equal('This request needs a resource capability that no answer mode can provide.');
+  expect(text).to.equal('This request needs a resource capability the answering model does not have.');
 });
 
 it('an unmapped rejection shows the server reason', async () => {

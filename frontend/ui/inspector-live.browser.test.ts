@@ -667,7 +667,7 @@ it('falls back to the Run’s last screenshot when nothing is attached', async (
   socket.text(update({attached: true}));
   socket.frame(await jpeg(), 3);
   await waitFor(() => painted(dock) !== null);
-  expect(dock.querySelectorAll('img')).to.have.length(0);
+  expect(dock.querySelectorAll('img').length).to.equal(0);
 });
 
 it('falls back to the last screenshot when the session has ended', async () => {

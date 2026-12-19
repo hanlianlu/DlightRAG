@@ -2,6 +2,7 @@
 
 import * as v from 'valibot';
 import {type AgentId, readAgents } from '../lib/agent-id.ts';
+import {browserTimeZone} from './browser-time-zone.ts';
 import {csrfHeaders} from './csrf.ts';
 import {answerJudgement} from './feedback.ts';
 import {videoPlaybackLink} from './video-playback.ts';
@@ -65,7 +66,6 @@ const presentationImage = v.pipe(
     url: v.string(),
     thumbnail_url: v.string(),
     label: v.string(),
-    answer_image_sent: v.boolean(),
   }),
   v.transform((w) => ({
     id: w.id,
@@ -74,7 +74,6 @@ const presentationImage = v.pipe(
     url: w.url,
     thumbnailUrl: w.thumbnail_url,
     label: w.label,
-    answerImageSent: w.answer_image_sent,
   })),
 );
 export type PresentationImage = v.InferOutput<typeof presentationImage>;
@@ -190,7 +189,7 @@ const answerArtifact = v.pipe(
 );
 export type AnswerArtifact = v.InferOutput<typeof answerArtifact>;
 
-/** Page-declared video metadata (ADR 0026); playback permission is separate (ADR 0028). */
+/** Page-declared video metadata; playback permission is separate (ADR 0026). */
 const linkCard = v.pipe(
   v.object({
     url: v.string(),
@@ -241,12 +240,18 @@ const presentationSourceChunk = v.pipe(
   })),
 );
 
+/** How far a Run reached a source: it read the original, copied it into its workspace, or saw an excerpt. */
+const sourceAccess = v.picklist(['read', 'copied', 'excerpt']);
+export type SourceAccess = v.InferOutput<typeof sourceAccess>;
+
 const presentationSource = v.pipe(
   v.object({
     id: v.string(),
     title: v.string(),
     source_url: v.nullable(v.string()),
     download_url: v.nullable(v.string()),
+    // How far the Run reached the source; the server leaves the key out where its result records none.
+    access: v.optional(sourceAccess),
     chunks: v.array(presentationSourceChunk),
   }),
   v.transform((w) => ({
@@ -254,6 +259,7 @@ const presentationSource = v.pipe(
     title: w.title,
     sourceUrl: w.source_url,
     downloadUrl: w.download_url,
+    ...(w.access === undefined ? {} : {access: w.access}),
     chunks: w.chunks,
   })),
 );
@@ -719,9 +725,9 @@ const conversationTurn = v.pipe(
     usage: v.record(v.string(), v.unknown()),
     error_kind: v.nullable(v.string()),
     error_message: v.nullable(v.string()),
-    child_count: v.optional(v.number(), 0),
     answer_sequence: v.optional(v.nullable(v.number())),
     feedback: v.optional(v.nullable(answerJudgement)),
+    quiet: v.boolean(),
     created_at: v.string(),
   }),
   v.transform((w) => ({
@@ -739,13 +745,14 @@ const conversationTurn = v.pipe(
     usage: w.usage,
     errorKind: w.error_kind,
     errorMessage: w.error_message,
-    /** How many Child Sessions the turn's Run started. */
-    childCount: w.child_count,
     /** The `sequence` of the Run's final answer message in its main Session, which a judgement names; null
      *  while the Run has not answered. */
     answerSequence: w.answer_sequence ?? null,
     /** The reader's judgement of that message, null when they have given none. */
     feedback: w.feedback ?? null,
+    /** Present, and true, for a turn a Schedule's Fire started that told its owner nothing: the page folds it
+     *  into a quiet line. A turn that is not one carries no field. */
+    ...(w.quiet ? {quiet: true as const} : {}),
     createdAt: w.created_at,
   })),
 );
@@ -789,6 +796,34 @@ const conversationCommand = v.pipe(
   })),
 );
 export type ConversationCommand = v.InferOutput<typeof conversationCommand>;
+
+/** One message between two conversations of the same owner, in the record of the conversation that
+ *  shows it: `received` where it came to, `sent` where it was written. Its words are another
+ *  conversation's Agent's, so the page draws them as such and never as the reader's own. Its
+ *  `sequence` shares the ordering space of turns and commands. */
+const conversationMessage = v.pipe(
+  v.object({
+    message_id: v.string(),
+    sequence: v.number(),
+    direction: v.picklist(['received', 'sent']),
+    other_conversation_id: v.nullable(v.string()),
+    other_title: v.nullable(v.string()),
+    text: v.string(),
+    wake: v.boolean(),
+    created_at: v.string(),
+  }),
+  v.transform((w) => ({
+    messageId: w.message_id,
+    sequence: w.sequence,
+    direction: w.direction,
+    otherConversationId: w.other_conversation_id,
+    otherTitle: w.other_title,
+    text: w.text,
+    wake: w.wake,
+    createdAt: w.created_at,
+  })),
+);
+export type ConversationMessage = v.InferOutput<typeof conversationMessage>;
 
 export const acceptedAnswer = v.object({
   kind: v.literal('accepted'),
@@ -863,12 +898,18 @@ const conversationHistory = v.pipe(
     conversation: conversationSummary,
     turns: v.array(conversationTurn),
     commands: v.array(conversationCommand),
+    // The messages between the owner's conversations that this page's window of the record holds.
+    messages: v.array(conversationMessage),
+    // Whether the conversation began independent of the owner's others.
+    independent: v.boolean(),
     next_cursor: v.nullable(v.string()),
   }),
   v.transform((w) => ({
     conversation: w.conversation,
     turns: w.turns,
     commands: w.commands,
+    messages: w.messages,
+    independent: w.independent,
     nextCursor: w.next_cursor,
   })),
 );
@@ -949,10 +990,20 @@ const acceptedConversationCommand = v.pipe(
  *  command's result in the conversation's history. The returned command is the persisted one. */
 export async function postConversationCommand(
   conversationId: string,
-  command: {name: string; input: string; workspaces?: readonly string[]},
+  command: {
+    name: string;
+    input: string;
+    workspaces?: readonly string[];
+    /** Begin the conversation independent of the owner's others: asked of the command that starts a goal's
+     *  first round, whose Run is the conversation's first turn. */
+    independent?: boolean;
+  },
   signal?: AbortSignal,
 ): Promise<ConversationCommand> {
   const id = encodeURIComponent(conversationId);
+  // The zone this browser is in rides every command, as it rides an answer: the one that starts a
+  // goal's first round is the first thing a new conversation does, and its rounds state their start in it.
+  const timezone = browserTimeZone();
   const response = await fetch(`/web/api/conversations/${id}/commands`, {
     method: 'POST',
     headers: csrfHeaders('application/json'),
@@ -960,6 +1011,8 @@ export async function postConversationCommand(
       name: command.name,
       input: command.input,
       ...(command.workspaces === undefined ? {} : {workspaces: [...command.workspaces]}),
+      ...(command.independent === true ? {independent: true} : {}),
+      ...(timezone ? {timezone} : {}),
     }),
     signal,
   });

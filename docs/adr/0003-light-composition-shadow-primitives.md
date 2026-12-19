@@ -4,7 +4,7 @@ The Web application layer composes in Light DOM so MathJax, Mermaid, and sanitiz
 
 ## Status
 
-Accepted. AppHandles and the Light-composition contract have landed. Shadow primitives `dl-split-layout`, `dl-icon-button`, and `dl-menu` have shipped.
+Accepted and implemented. `AppHandles` and the Light composition are in use, and `dl-split-layout`, `dl-icon-button` and `dl-menu` are the Shadow primitives.
 
 ## Context
 
@@ -14,10 +14,10 @@ All-Shadow would force `::part` holes through the rich-content pipeline. All-Lig
 
 ## Decision
 
-- **Composition (Light DOM):** Shell, Web Features, lists, and any host of `mountRichHtml` / `typesetRichContent`. Application styles are Feature-owned CSS Modules in `@layer features`. `layout` CSS belongs to the Shell, not Inspector.
-- **Encapsulation (open Shadow DOM):** design-system primitives with no domain stores. `dl-split-layout` exists. `dl-icon-button` and `dl-menu` are the only additional Shadow primitives this decision authorizes. Tokens pierce via CSS variables, not per-control `::part`. Native `<dialog>` stays in Light DOM (focus and `::backdrop`).
+- **Composition (Light DOM):** Shell, Web Features, lists, and any host of `mountRichHtml` / `typesetRichContent`. A Feature's styles are its own CSS Modules in `@layer features`; the Shell's layout CSS (`styles/layout.css`) is the Shell's, not a Feature's.
+- **Encapsulation (open Shadow DOM):** design-system primitives with no domain stores. `dl-split-layout`, `dl-icon-button` and `dl-menu` are the Shadow primitives, and a further one needs its own decision. Tokens pierce via CSS variables, not per-control `::part`. Native `<dialog>` stays in Light DOM (focus and `::backdrop`).
 - **Rich HTML host:** sanitized HTML, MathJax, and Mermaid run only in Light DOM. A future card that needs rich rendering is a Feature, or a primitive that *slots* Light children. Typesetting inside `shadowRoot` requires a new ADR.
-- **Handles:** `main` / `dl-app` construct stores once and pass an `AppHandles` object. Primitives never receive it. A Feature takes its stores from its `handles` property, which is the page's bag until it is handed another, and follows whichever bag it holds; no store module holds an instance of its own.
+- **Handles:** `productionHandles()` constructs the page's one `AppHandles` bag on first use, and `dl-app` passes it to the Features it composes. Primitives never receive it. A Feature takes its stores from its `handles` property, which is the page's bag until it is handed another, and follows whichever bag it holds; no store module holds an instance of its own.
 
 ## Considered Options
 

@@ -11,6 +11,10 @@ from typing import Any
 
 import pytest
 
+from dlightrag.application.answer.execution.input import (
+    AnswerRunInput,
+    validate_active_answer_input,
+)
 from dlightrag.application.policies.service import (
     ACTIVE_ANSWER_RUNS,
     AGENT_EFFORT_CEILING,
@@ -18,10 +22,17 @@ from dlightrag.application.policies.service import (
     RuntimePolicies,
     StoredPolicy,
 )
+from dlightrag.engine.runtime.errors import IncompatibleActiveRunError
 from dlightrag.engine.runtime.records import RunCreation
+from tests.support.answer_service import (
+    ANSWER_OWNER,
+    FakeRunStore,
+    answer_run_request,
+    build_answer_service,
+    run_record,
+)
 from tests.support.callers import ANONYMOUS, signed_in
 from tests.support.policy_store import InMemoryPolicyStore
-from tests.unit.test_answer_service import _OWNER, _record, _request, _service, _Store
 
 _INTERN = signed_in("intern@example.com")
 _LEAD = signed_in("lead@example.com")
@@ -54,29 +65,54 @@ async def test_a_run_is_pinned_to_the_ceiling_its_caller_has_and_keeps_what_they
     caller, ceiling
 ) -> None:
     policies, _ = await _policies(**{AGENT_EFFORT_CEILING: _LOW_FOR_THE_INTERN})
-    store = _Store()
+    store = FakeRunStore()
 
-    await _service(store=store, policies=policies).runs.create(
-        request=_request(mode="research", effort="max"), owner_id=_OWNER, caller=caller
+    await build_answer_service(store=store, policies=policies).runs.create(
+        request=answer_run_request(effort="max"),
+        owner_id=ANSWER_OWNER,
+        caller=caller,
     )
 
     prepared = store.created[0]["prepared_input"]
     assert (prepared["effort"], prepared["effort_ceiling"]) == ("max", ceiling)
 
 
+async def test_a_stored_input_with_no_ceiling_is_incompatible_not_a_run_with_the_highest() -> None:
+    """Every accepted input states its ceiling, so one without is refused as an active Run."""
+    store = FakeRunStore()
+    await build_answer_service(store=store).runs.create(
+        request=answer_run_request(), owner_id=ANSWER_OWNER, caller=_LEAD
+    )
+    prepared = dict(store.created[0]["prepared_input"])
+    assert AnswerRunInput.from_prepared_input(prepared).effort_ceiling == prepared["effort_ceiling"]
+
+    del prepared["effort_ceiling"]
+
+    with pytest.raises(ValueError, match="effort ceiling"):
+        AnswerRunInput.from_prepared_input(prepared)
+    with pytest.raises(IncompatibleActiveRunError):
+        validate_active_answer_input(prepared)
+
+
 async def test_the_ceiling_is_no_part_of_what_a_caller_asked() -> None:
     """A policy that changes between a submission and its retry must not turn the retry into a
     conflict, so the fingerprint a key is compared by is the request's, never the ceiling's."""
     policies, _ = await _policies(**{AGENT_EFFORT_CEILING: {"default": "max"}})
-    store = _Store()
-    service = _service(store=store, policies=policies)
+    store = FakeRunStore()
+    service = build_answer_service(store=store, policies=policies)
 
     await service.runs.create(
-        request=_request(effort="high"), owner_id=_OWNER, caller=_LEAD, idempotency_key="k"
+        request=answer_run_request(effort="high"),
+        owner_id=ANSWER_OWNER,
+        caller=_LEAD,
+        idempotency_key="k",
     )
     await policies.write(AGENT_EFFORT_CEILING, {"default": "low"}, "admin")
     await service.runs.create(
-        request=_request(effort="high"), owner_id=_OWNER, caller=_LEAD, idempotency_key="k"
+        request=answer_run_request(effort="high"),
+        owner_id=ANSWER_OWNER,
+        caller=_LEAD,
+        idempotency_key="k",
     )
 
     first, second = store.created
@@ -92,11 +128,13 @@ async def test_the_ceiling_is_no_part_of_what_a_caller_asked() -> None:
 
 async def test_the_active_run_limit_is_a_condition_of_the_acceptance_and_is_not_stored() -> None:
     policies, _ = await _policies(**{ACTIVE_ANSWER_RUNS: _THREE_EXCEPT_THE_LEAD})
-    store = _Store()
-    service = _service(store=store, policies=policies)
+    store = FakeRunStore()
+    service = build_answer_service(store=store, policies=policies)
 
     for caller in (_INTERN, _LEAD):
-        await service.runs.create(request=_request(), owner_id=_OWNER, caller=caller)
+        await service.runs.create(
+            request=answer_run_request(), owner_id=ANSWER_OWNER, caller=caller
+        )
 
     limited, unlimited = store.created
     assert (limited["envelope"].active_run_limit, unlimited["envelope"].active_run_limit) == (
@@ -108,9 +146,11 @@ async def test_the_active_run_limit_is_a_condition_of_the_acceptance_and_is_not_
 
 
 async def test_an_unlimited_deployment_asks_the_store_for_no_limit() -> None:
-    store = _Store()
+    store = FakeRunStore()
 
-    await _service(store=store).runs.create(request=_request(), owner_id=_OWNER, caller=ANONYMOUS)
+    await build_answer_service(store=store).runs.create(
+        request=answer_run_request(), owner_id=ANSWER_OWNER, caller=ANONYMOUS
+    )
 
     assert store.created[0]["envelope"].active_run_limit is None
 
@@ -131,12 +171,12 @@ async def test_a_replay_is_answered_without_reading_a_policy() -> None:
     """A retried key returns its Run whatever the policies have become since: no limit refuses
     it and no unreadable document can."""
     policy_store = _CountingStore()
-    accepted = RunCreation(run=_record(run_id="accepted"), replayed=True)
-    store = _Store(replay=accepted)
-    service = _service(store=store, policies=RuntimePolicies(store=policy_store))
+    accepted = RunCreation(run=run_record(run_id="accepted"), replayed=True)
+    store = FakeRunStore(replay=accepted)
+    service = build_answer_service(store=store, policies=RuntimePolicies(store=policy_store))
 
     creation = await service.runs.create(
-        request=_request(), owner_id=_OWNER, caller=_INTERN, idempotency_key="k"
+        request=answer_run_request(), owner_id=ANSWER_OWNER, caller=_INTERN, idempotency_key="k"
     )
 
     assert creation.replayed and creation.run.run_id == "accepted"
@@ -149,14 +189,14 @@ async def test_a_submission_is_refused_while_a_policy_cannot_be_read(key: str) -
     policy_store = InMemoryPolicyStore()
     policy_store.rows[key] = StoredPolicy(
         value={"default": "everything"},
-        updated_at=_record().created_at,
+        updated_at=run_record().created_at,
         updated_by="admin",
     )
-    store = _Store()
-    service = _service(store=store, policies=RuntimePolicies(store=policy_store))
+    store = FakeRunStore()
+    service = build_answer_service(store=store, policies=RuntimePolicies(store=policy_store))
 
     with pytest.raises(PolicyUnreadableError) as refused:
-        await service.runs.create(request=_request(), owner_id=_OWNER, caller=_LEAD)
+        await service.runs.create(request=answer_run_request(), owner_id=ANSWER_OWNER, caller=_LEAD)
 
     assert key in str(refused.value)
     assert "everything" not in str(refused.value), "a document is named by where it is wrong only"
@@ -173,23 +213,22 @@ async def test_a_continuation_is_accepted_under_the_policies_of_whoever_continue
             ACTIVE_ANSWER_RUNS: _ONE_AT_A_TIME_FOR_THE_INTERN,
         }
     )
-    parent = _record(
+    parent = run_record(
         status="succeeded",
         result={"answer": "the parent's answer"},
         accepted_input={
             "query": "the parent's question",
             "workspaces": ["finance"],
-            "mode": "auto",
             "agent_session_id": "0199a0a0-0000-7000-8000-000000000099",
             "agent_lane_id": "main",
         },
     )
-    store = _Store(run=parent)
-    service = _service(store=store, policies=policies)
+    store = FakeRunStore(run=parent)
+    service = build_answer_service(store=store, policies=policies)
 
     for caller in (_INTERN, _LEAD):
         await getattr(service.runs, continuation)(
-            owner_id=_OWNER,
+            owner_id=ANSWER_OWNER,
             caller=caller,
             run_id="run-1",
             query="and then?",

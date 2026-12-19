@@ -6,7 +6,7 @@ from __future__ import annotations
 import base64
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -29,6 +29,7 @@ from dlightrag.application.access.control import (
     AccessSubject,
 )
 from dlightrag.application.access.principal import UserContext, owner_id_from_user
+from dlightrag.application.access.standing import StandingAge
 from dlightrag.application.config.sections import DEFAULT_PUSH_ENDPOINT_HOSTS, NoticesPushConfig
 from dlightrag.application.notices.core_types import CORE_TYPES
 from dlightrag.application.notices.model import (
@@ -42,7 +43,6 @@ from dlightrag.application.notices.model import (
 from dlightrag.application.notices.push import (
     PUSH_MAX_FAILURES,
     PUSH_MAX_PAYLOAD_BYTES,
-    PUSH_PRINCIPAL_MAX_AGE,
     PUSH_TTL_SECONDS,
     SUBSCRIPTION_SEAL_LABEL,
     VAPID_SEAL_BINDING,
@@ -66,6 +66,7 @@ from dlightrag.application.notices.registry import NoticeRegistry
 from dlightrag.application.notices.settings import NoticesSettings
 from dlightrag.application.policies.service import PolicyUnreadableError
 from dlightrag.engine.credential_cipher import CredentialCipher
+from tests.support.standing import age_of
 
 _BASE_TIME = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
 
@@ -108,6 +109,37 @@ class _RoleAccessControl:
         submitters: AbstractSet[str],
     ) -> set[str]:
         return set(submitters)
+
+    async def require_query(
+        self,
+        subject: AccessSubject,  # noqa: ARG002
+        /,
+        *,
+        workspaces: Sequence[str],  # noqa: ARG002
+    ) -> None:
+        return None
+
+    async def fingerprint(self) -> str:
+        return "role"
+
+    async def standing(
+        self,
+        subject: AccessSubject,  # noqa: ARG002
+        /,
+        *,
+        confirmed_at: datetime | None = None,  # noqa: ARG002
+    ) -> dict[str, object]:
+        return {}
+
+    async def readable(
+        self,
+        standing: Mapping[str, object],  # noqa: ARG002
+        /,
+        *,
+        owner_id: str,  # noqa: ARG002
+        workspaces: Sequence[str],
+    ) -> list[str]:
+        return list(workspaces)
 
 
 def _make_subscription_keys() -> tuple[ec.EllipticCurvePrivateKey, str, bytes, str]:
@@ -789,6 +821,7 @@ async def test_push_service_deployment_access_and_principal_age_and_eviction() -
         transport=transport,
         key_generator=PyWebPushKeyGenerator(),
         allowed_hosts=DEFAULT_PUSH_ENDPOINT_HOSTS,
+        standing_age=age_of(30),
     )
 
     vapid = await service.ensure_vapid_key()
@@ -831,8 +864,8 @@ async def test_push_service_deployment_access_and_principal_age_and_eviction() -
     assert [ep for ep, _ in transport.sent] == ["https://fcm.googleapis.com/fcm/send/admin"]
     assert subs.subs[member_sub_id].delivered_seq == 1
 
-    # Principal >= 30 days old stops receiving deployment notices.
-    subs.now = _BASE_TIME + PUSH_PRINCIPAL_MAX_AGE + timedelta(minutes=1)
+    # A principal more than 30 days old stops receiving deployment notices.
+    subs.now = _BASE_TIME + timedelta(days=30, minutes=1)
     subs.notices.append(
         _notice(
             2,
@@ -886,6 +919,7 @@ async def test_owner_scoped_uniqueness_and_preserved_subscription_id() -> None:
         transport=_RecordingTransport(),
         key_generator=PyWebPushKeyGenerator(),
         allowed_hosts=DEFAULT_PUSH_ENDPOINT_HOSTS,
+        standing_age=age_of(30),
     )
     _, p256dh, _, auth = _make_subscription_keys()
     alice = UserContext(user_id="alice", auth_mode="jwt")
@@ -969,6 +1003,7 @@ async def test_partial_batch_retry_records_plan_window_and_sent_count() -> None:
         transport=_SequenceTransport(),
         key_generator=PyWebPushKeyGenerator(),
         allowed_hosts=DEFAULT_PUSH_ENDPOINT_HOSTS,
+        standing_age=age_of(30),
     )
     await service.ensure_vapid_key()
     _, p256dh, _, auth = _make_subscription_keys()
@@ -1023,6 +1058,7 @@ async def test_push_service_fail_closed_without_cipher_or_unreadable_policy() ->
         transport=_RecordingTransport(),
         key_generator=PyWebPushKeyGenerator(),
         allowed_hosts=DEFAULT_PUSH_ENDPOINT_HOSTS,
+        standing_age=age_of(30),
     )
     assert await service.bootstrap_vapid_public_key() is None
     with pytest.raises(PushDisabledError):
@@ -1053,3 +1089,125 @@ def test_push_schema_owner_data_and_cli_parser() -> None:
     parser = build_parser()
     args = parser.parse_args(["rotate-push-key"])
     assert args.operation == "rotate-push-key"
+
+
+async def _admin_deployment_push(
+    age_days: int, *, age: Any = None
+) -> tuple[PushService, _FakeSubStore, _RecordingTransport]:
+    """A service whose one subscription is an administrator's, registered at the start of the day."""
+    subs = _FakeSubStore()
+    transport = _RecordingTransport()
+    service = PushService(
+        keys=_FakeKeyStore(subs),
+        subscriptions=subs,
+        registry=NoticeRegistry(CORE_TYPES),
+        access=_RoleAccessControl(admin_role="admin"),
+        settings=lambda: _async_settings(),
+        cipher=_make_cipher(),
+        transport=transport,
+        key_generator=PyWebPushKeyGenerator(),
+        allowed_hosts=DEFAULT_PUSH_ENDPOINT_HOSTS,
+        standing_age=age_of(age_days) if age is None else age,
+    )
+    await service.ensure_vapid_key()
+    _, p256dh, _, auth = _make_subscription_keys()
+    await service.register_subscription(
+        user=UserContext(user_id="admin-1", auth_mode="jwt", claims={"role": "admin"}),
+        endpoint="https://fcm.googleapis.com/fcm/send/admin",
+        p256dh=p256dh,
+        auth=auth,
+        locale="en",
+        origin="https://app.example.com",
+    )
+    return service, subs, transport
+
+
+async def _deployment_notice_at(subs: _FakeSubStore, seq: int, now: datetime) -> None:
+    subs.now = now
+    subs.notices.append(
+        _notice(
+            seq,
+            severity=Severity.ALERT,
+            audience=DEPLOYMENT,
+            notice_type="operator.note",
+            key=f"operator.note:{seq}",
+            params={"title": f"Note {seq}", "body": "x"},
+            opened_at=now,
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("days", [30, 5, 90])
+async def test_how_long_a_subscriptions_principal_is_trusted_is_the_access_sections_setting(
+    days: int,
+) -> None:
+    service, subs, transport = await _admin_deployment_push(days)
+
+    # Within the age the subscription's principal still receives the deployment's Notices ...
+    await _deployment_notice_at(subs, 1, _BASE_TIME + timedelta(days=days, minutes=-1))
+    assert await service.deliver_once() == 1
+    # ... and the moment it is more than that old it receives none, whatever it may read.
+    await _deployment_notice_at(subs, 2, _BASE_TIME + timedelta(days=days, minutes=1))
+    assert await service.deliver_once() == 0
+    assert len(transport.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_subscription_exactly_as_old_as_the_age_is_not_past_it() -> None:
+    """The one rule counts past the age, as a Schedule's identity and a conversation's standing are."""
+    service, subs, transport = await _admin_deployment_push(30)
+
+    await _deployment_notice_at(subs, 1, _BASE_TIME + timedelta(days=30))
+
+    assert await service.deliver_once() == 1
+    assert len(transport.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_how_long_a_principal_is_trusted_is_read_once_for_a_look_and_not_for_each_subscription() -> (
+    None
+):
+    class Counting:
+        reads = 0
+
+        async def __call__(self) -> StandingAge:
+            Counting.reads += 1
+            return StandingAge(days=30)
+
+    service, subs, _transport = await _admin_deployment_push(30, age=Counting())
+    for device in ("b", "c", "d"):
+        _, p256dh, _, auth = _make_subscription_keys()
+        await service.register_subscription(
+            user=UserContext(user_id="admin-1", auth_mode="jwt", claims={"role": "admin"}),
+            endpoint=f"https://fcm.googleapis.com/fcm/send/{device}",
+            p256dh=p256dh,
+            auth=auth,
+            locale="en",
+            origin="https://app.example.com",
+        )
+    await _deployment_notice_at(subs, 1, _BASE_TIME + timedelta(days=1))
+
+    assert await service.deliver_once() == 4  # four devices, each sent the Notice
+
+    assert Counting.reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_visit_that_renews_the_subscription_renews_its_principal() -> None:
+    service, subs, transport = await _admin_deployment_push(5)
+    _, p256dh, _, auth = _make_subscription_keys()
+    subs.now = _BASE_TIME + timedelta(days=4)
+    await service.register_subscription(  # the same device, on the Web again
+        user=UserContext(user_id="admin-1", auth_mode="jwt", claims={"role": "admin"}),
+        endpoint="https://fcm.googleapis.com/fcm/send/admin",
+        p256dh=p256dh,
+        auth=auth,
+        locale="en",
+        origin="https://app.example.com",
+    )
+
+    await _deployment_notice_at(subs, 1, _BASE_TIME + timedelta(days=8))
+
+    assert await service.deliver_once() == 1, "8 days after the first visit, 4 after the second"
+    assert len(transport.sent) == 1

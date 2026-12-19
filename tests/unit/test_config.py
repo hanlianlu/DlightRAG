@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Canonical ten-section configuration contracts."""
+"""Canonical configuration contracts."""
 
 import re
 from collections.abc import Callable
@@ -71,7 +71,7 @@ def test_nested_environment_loading(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_an_unknown_top_level_key_is_refused_from_every_source(
     source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A top-level key outside the ten sections is refused whichever source brings it."""
+    """A top-level key outside the configuration's sections is refused whichever source brings it."""
     monkeypatch.chdir(tmp_path)
     load: Callable[[], object] = DlightragConfig
     match source:
@@ -89,6 +89,35 @@ def test_an_unknown_top_level_key_is_refused_from_every_source(
 
     with pytest.raises(ValueError, match="(?i)unknown_setting"):
         load()
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "fcm.googleapis.com, Web.Push.Apple.com.",
+        '["fcm.googleapis.com", "web.push.apple.com"]',
+        "fcm.googleapis.com,,web.push.apple.com,",
+    ],
+)
+def test_the_push_hosts_are_read_from_the_environment_as_a_comma_list_or_a_json_array(
+    written: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DLIGHTRAG_NOTICES__PUSH__ENDPOINT_HOSTS", written)
+
+    assert DlightragConfig().notices.push.endpoint_hosts == (
+        "fcm.googleapis.com",
+        "web.push.apple.com",
+    )
+
+
+@pytest.mark.parametrize("written", ["https://fcm.googleapis.com", '["fcm.googleapis.com"'])
+def test_a_push_host_list_that_names_no_host_is_refused_from_the_environment(
+    written: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DLIGHTRAG_NOTICES__PUSH__ENDPOINT_HOSTS", written)
+
+    with pytest.raises(ValueError, match="(?i)endpoint_hosts|push endpoint host"):
+        DlightragConfig()
 
 
 def test_auxiliary_environment_is_not_misread_as_server_config(
@@ -141,75 +170,42 @@ def test_settings_are_deeply_immutable() -> None:
         nested["enabled"] = False  # type: ignore[index]
 
 
-#: The settings ADR 0127 moved into the database, and where a deployment may still be writing them.
-_RETIRED_VARIABLES = (
-    "DLIGHTRAG_MODELS__CHAT__DEFAULT__API_KEY",
-    *(
-        f"DLIGHTRAG_MODELS__CHAT__ROLES__{role}__API_KEY"
-        for role in ("EXTRACT", "KEYWORD", "QUERY", "VLM")
-    ),
-    "DLIGHTRAG_MODELS__EMBEDDING__API_KEY",
-    "DLIGHTRAG_MODELS__RERANK__API_KEY",
-    *(f"DLIGHTRAG_ANSWER__WEB_SOURCES__{name}__API_KEYS" for name in ("EXA", "TAVILY", "DEEPSEEK")),
-    # A whole section written as one JSON value, and the startup catalogue.
-    "DLIGHTRAG_MODELS__CHAT",
-    "DLIGHTRAG_MODELS__CATALOGUE",
-    "DLIGHTRAG_ANSWER__WEB_SOURCES",
-)
-
-
-@pytest.mark.parametrize("source", [".env", "environment"])
-@pytest.mark.parametrize("variable", _RETIRED_VARIABLES)
-def test_a_retired_model_or_web_variable_is_refused_naming_it_and_never_its_value(
-    variable: str, source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    secret = "retired-secret-value-0123"
-    monkeypatch.chdir(tmp_path)
-    load: Callable[[], object] = DlightragConfig
-    if source == ".env":
-        (tmp_path / ".env").write_text(f"{variable}={secret}\n", encoding="utf-8")
-        load = partial(load_config, tmp_path / ".env")
-    else:
-        monkeypatch.setenv(variable, secret)
-
-    with pytest.raises(ValueError, match="Retired DlightRAG environment variables") as refused:
-        load()
-
-    assert variable in str(refused.value)
-    assert secret not in str(refused.value)
-
-
-def test_only_the_retired_roots_are_named() -> None:
-    from dlightrag.application.config.sections import retired_variable_names
-
-    assert retired_variable_names(
-        [
-            "dlightrag_models__chat__default__api_key",
-            "DLIGHTRAG_MODELS__CHATTER",
-            "DLIGHTRAG_MODELS__MAX_CONCURRENCY",
-        ]
-    ) == ["DLIGHTRAG_MODELS__CHAT__DEFAULT__API_KEY"]
-
-
+@pytest.mark.parametrize("source", ["config.yaml", ".env", "environment"])
 @pytest.mark.parametrize(
-    ("document", "key"),
+    ("path", "yaml"),
     [
-        ("models:\n  chat:\n    default:\n      model: m\n", "models.chat"),
-        ("models:\n  embedding:\n    dim: 8\n", "models.embedding"),
-        ("models:\n  rerank:\n    enabled: false\n", "models.rerank"),
-        ("models:\n  catalogue: []\n", "models.catalogue"),
-        ("answer:\n  web_sources:\n    exa:\n      api_keys: [k]\n", "answer.web_sources"),
+        ("MODELS__NO_SUCH_SETTING", "models:\n  no_such_setting: {value}\n"),
+        (
+            "ANSWER__AGENT__SANDBOX__NO_SUCH__DEEP",
+            "answer:\n  agent:\n    sandbox:\n      no_such:\n        deep: {value}\n",
+        ),
     ],
+    ids=["one level down", "several levels down"],
 )
-def test_a_retired_model_or_web_key_in_config_yaml_is_refused_naming_it(
-    document: str, key: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_an_unknown_nested_key_is_refused_naming_it_and_never_its_value(
+    source: str, path: str, yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "config.yaml").write_text(document, encoding="utf-8")
+    """A setting a section does not have is refused whichever source brings it, so a removed one
+    needs no refusal of its own."""
+    secret = "nested-secret-value-0123"
+    variable = f"DLIGHTRAG_{path}"
     monkeypatch.chdir(tmp_path)
     monkeypatch.setitem(DlightragConfig.model_config, "env_file", None)
+    load: Callable[[], object] = DlightragConfig
+    match source:
+        case "config.yaml":
+            (tmp_path / "config.yaml").write_text(yaml.format(value=secret), encoding="utf-8")
+            load = load_config
+        case ".env":
+            (tmp_path / ".env").write_text(f"{variable}={secret}\n", encoding="utf-8")
+            load = partial(load_config, tmp_path / ".env")
+        case "environment":
+            monkeypatch.setenv(variable, secret)
 
-    with pytest.raises(ValueError, match=re.escape(key)):
-        load_config()
+    with pytest.raises(ValueError, match="(?i)no_such") as refused:
+        load()
+
+    assert secret not in str(refused.value)
 
 
 def test_model_provider_validation_and_mutable_provider_copy() -> None:

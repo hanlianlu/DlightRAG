@@ -4,7 +4,7 @@
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
 
-from dlightrag.engine.agent.session.plan import AgentRunPlan
+from dlightrag.engine.agent.session.plan import AGENT_RUN_PLAN_SCHEMA_VERSION, AgentRunPlan
 from dlightrag.engine.agent.tools.contracts import (
     AgentTool,
     ToolResult,
@@ -88,19 +88,9 @@ def test_agent_run_plan_digest_pins_provider_definition_and_execution_contract()
     assert first.tool_schema_tokens > 0
 
 
-def test_the_answer_shape_is_part_of_what_a_plan_pins() -> None:
-    fast = AgentRunPlan.from_tools(
-        (), model_role="query", context_policy_revision="policy-1", answer_shape="fast"
-    )
-    research = AgentRunPlan.from_tools((), model_role="query", context_policy_revision="policy-1")
+def test_a_plan_of_an_earlier_schema_version_is_refused() -> None:
+    plan = AgentRunPlan.from_tools((), model_role="query", context_policy_revision="policy-1")
+    stale = {**plan.canonical_payload(), "schema_version": AGENT_RUN_PLAN_SCHEMA_VERSION - 1}
 
-    assert (fast.answer_shape, research.answer_shape) == ("fast", "research")
-    assert fast.digest != research.digest
-    assert AgentRunPlan.from_payload(fast.canonical_payload()) == fast
-    with pytest.raises(ValueError, match="answer shape"):
-        AgentRunPlan.from_tools(
-            (),
-            model_role="query",
-            context_policy_revision="policy-1",
-            answer_shape="slow",  # type: ignore[arg-type]
-        )
+    with pytest.raises(ValueError, match="schema version is not current"):
+        AgentRunPlan.from_payload(stale)

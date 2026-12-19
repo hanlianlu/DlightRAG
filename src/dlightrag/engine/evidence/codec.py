@@ -9,6 +9,7 @@ none.
 from collections.abc import Mapping
 from typing import Any, cast
 
+from dlightrag.engine.evidence.access import SourceReach
 from dlightrag.engine.evidence.model import (
     ChildLineage,
     EvidenceItem,
@@ -50,7 +51,6 @@ def item_to_json(item: EvidenceItem) -> Json:
             "recorded": visual.recorded or visual.pixels,
             "sidecar_type": visual.sidecar_type,
             "sidecar_id": visual.sidecar_id,
-            "sent": visual.sent,
         },
         "workspace": item.provenance.workspace,
         "child": _child_json(item.provenance),
@@ -94,10 +94,32 @@ def graph_from_json(value: object) -> GraphItem:
     return GraphItem(item.kind, item.row, Provenance(item.workspace, _child(_get(data, "child"))))
 
 
+def reach_to_json(reach: SourceReach) -> Json:
+    return {
+        "resource_id": reach.resource_id,
+        "url": reach.url,
+        "access": reach.access,
+        "given_urls": list(reach.given_urls),
+    }
+
+
+def reach_from_json(value: object) -> SourceReach:
+    data = _mapping(value, "reach")
+    access = _get(data, "access")
+    if access not in ("read", "copied"):
+        raise ValueError("reach has an unknown access")
+    given = _get(data, "given_urls")
+    if not isinstance(given, list):
+        raise ValueError("evidence given_urls must be a list")
+    return SourceReach(
+        resource_id=_str(_get(data, "resource_id"), "resource_id"),
+        url=_str(_get(data, "url"), "url"),
+        access=access,
+        given_urls=tuple(_str(item, "given_urls") for item in cast(list[Any], given)),
+    )
+
+
 def _visual(data: Mapping[str, Any]) -> VisualRef:
-    sent = _get(data, "sent")
-    if sent is not None and not isinstance(sent, bool):
-        raise ValueError("visual.sent must be a boolean or null")
     recorded = _get(data, "recorded")
     if not isinstance(recorded, bool):
         raise ValueError("visual.recorded must be a boolean")
@@ -107,7 +129,6 @@ def _visual(data: Mapping[str, Any]) -> VisualRef:
         recorded=recorded,
         sidecar_type=_optional_str(_get(data, "sidecar_type"), "sidecar_type"),
         sidecar_id=_optional_str(_get(data, "sidecar_id"), "sidecar_id"),
-        sent=sent,
     )
 
 
@@ -166,4 +187,11 @@ def _optional_number(value: object, name: str) -> float | None:
     return value
 
 
-__all__ = ["Json", "graph_from_json", "item_to_json", "passage_from_json"]
+__all__ = [
+    "Json",
+    "graph_from_json",
+    "item_to_json",
+    "passage_from_json",
+    "reach_from_json",
+    "reach_to_json",
+]

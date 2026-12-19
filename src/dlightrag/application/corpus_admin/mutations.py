@@ -36,7 +36,6 @@ from dlightrag.engine.ai.bindings import (
     BindingsSource,
     ConnectionRevokedError,
     NoModelConfiguredError,
-    pinned_bindings,
     pinned_to,
 )
 from dlightrag.engine.dependencies import (
@@ -69,17 +68,22 @@ from dlightrag.engine.runtime.coordinator import (
 from dlightrag.engine.runtime.policy import CORPUS_MUTATION_RUN_RETENTION_SECONDS
 from dlightrag.engine.runtime.records import (
     Deferred,
-    DeletedRun,
     Failed,
     PreparedRunEnvelope,
     RunAccessScope,
+    RunDeletion,
     RunExecutionOutcome,
     Succeeded,
     WaitingForRepair,
     run_request_fingerprint,
 )
 from dlightrag.engine.runtime.records import RunCreation as RuntimeRunCreation
-from dlightrag.engine.runtime.store import RunExistenceReader
+from dlightrag.engine.runtime.store import RunSweepReader
+from dlightrag.engine.runtime.sweep_gate import (
+    TreeAudit,
+    database_matches_volume,
+    volume_mismatch,
+)
 
 from .errors import (
     CorpusMutationInputError,
@@ -928,8 +932,8 @@ class CorpusMutationExecutor(RunExecutor):
     async def _pin(
         self, action: CorpusMutationAction, raw: Mapping[str, Any], checkpoint: Mapping[str, Any]
     ) -> AbstractContextManager[None]:
-        """The pin this action's model calls run on: the revision it was accepted with, or the
-        head for a Run accepted before there was one. An action that calls no model needs none.
+        """The pin this action's model calls run on: the revision it was accepted with. An action
+        that calls no model needs none.
 
         Its extraction model and its embedding must be usable before the drain starts: LightRAG
         turns a refusal into a failed document, so a revoked Connection met inside it would show
@@ -937,7 +941,7 @@ class CorpusMutationExecutor(RunExecutor):
         settled only records its outcome, and needs no model."""
         if not _ACTIONS[action].calls_model or checkpoint.get("operation_settled") is True:
             return nullcontext()
-        bindings = await pinned_bindings(self._bindings, raw.get(MODEL_BINDINGS_REVISION))
+        bindings = await self._bindings.at(raw[MODEL_BINDINGS_REVISION])
         bindings.chat("extract")
         bindings.embedding()
         return pinned_to(bindings.revision)
@@ -1433,12 +1437,31 @@ class CorpusStageReclaimer:
         self._corpus_root = Path(corpus_root)
         self._now = now or (lambda: datetime.datetime.now(datetime.UTC))
 
-    async def reclaim(self, runs: Sequence[DeletedRun]) -> None:
+    async def reclaim(self, deletion: RunDeletion) -> None:
         """Nothing to do: the sweep after every retention pass finds these stages."""
 
-    async def sweep_orphans(self, store: RunExistenceReader) -> int:
+    async def sweep_orphans(self, store: RunSweepReader) -> int:
+        """Remove the stages of Runs that have ended, and unclaimed ones a day after they began.
+
+        A stage with no Run row is only an orphan once the grace has passed, so those are the stages
+        a database that is not this volume's would lose: with no Run in it at all, beside stages
+        past the grace, the sweep removes nothing and says why.
+        """
         removed = 0
-        for stage in await asyncio.to_thread(_list_run_stages, self._corpus_root):
+        stages = await asyncio.to_thread(_list_run_stages, self._corpus_root)
+        past_grace = self._past_grace(stages)
+
+        async def count_stages() -> int:
+            return len(past_grace)
+
+        if past_grace and not await database_matches_volume(
+            holds_any=store.any_run,
+            rows="Run",
+            trees="Corpus Run stage",
+            count_trees=count_stages,
+        ):
+            return 0
+        for stage in stages:
             began = _run_began(stage.name)
             if began is None:
                 continue
@@ -1463,6 +1486,62 @@ class CorpusStageReclaimer:
                 continue
             removed += 1
         return removed
+
+    async def audit(self, store: RunSweepReader, *, sample: int = 20) -> TreeAudit:
+        """Report the stages the sweep would judge, and the ones past the grace with no Run row. Removes nothing.
+
+        A database that holds no Run beside stages past the grace is reported as ``mismatch``,
+        as the sweep treats it. A stage whose Run has ended is the sweep's own to remove and is
+        not counted here: only a stage no Run row names is an orphan.
+        """
+        stages = [
+            stage
+            for stage in await asyncio.to_thread(_list_run_stages, self._corpus_root)
+            if _run_began(stage.name) is not None
+        ]
+        past_grace = self._past_grace(stages)
+        orphan_count = 0
+        orphans: list[str] = []
+        unreadable = 0
+        for stage in past_grace:
+            try:
+                record = await store.get_run_global(run_id=stage.name)
+            except Exception:
+                logger.warning(
+                    "Failed to read run %s during the Run stage audit", stage.name, exc_info=True
+                )
+                unreadable += 1
+                continue
+            if record is None:
+                orphan_count += 1
+                if len(orphans) < max(0, sample):
+                    orphans.append(stage.relative_to(self._corpus_root).as_posix())
+        mismatch = (
+            await volume_mismatch(
+                holds_any=store.any_run,
+                rows="Run",
+                trees="Corpus Run stage",
+                count=len(past_grace),
+            )
+            if past_grace
+            else None
+        )
+        return TreeAudit(
+            trees=len(stages),
+            orphan_count=orphan_count,
+            orphans=tuple(orphans),
+            unreadable=unreadable,
+            mismatch=mismatch,
+        )
+
+    def _past_grace(self, stages: Sequence[Path]) -> list[Path]:
+        """The stages whose request began longer ago than a request takes to accept its Run."""
+        return [
+            stage
+            for stage in stages
+            if (began := _run_began(stage.name)) is not None
+            and self._now() - began >= _UNACCEPTED_STAGE_GRACE
+        ]
 
 
 def _list_run_stages(corpus_root: Path) -> list[Path]:
@@ -1760,10 +1839,15 @@ def validate_corpus_mutation_prepared_input(
         allowed_field_sets.add(expected_fields - {"supersedes_run_id"})
     if action_spec.source_based:
         allowed_field_sets.add(expected_fields | {"sources"})
-    # The pin is no part of an action's shape, and the one field a Run accepted before it existed
-    # lacks (ADR 0127): a name, or ``None`` where the deployment had published none.
-    revision = raw.get(MODEL_BINDINGS_REVISION)
-    if revision is not None and (not isinstance(revision, str) or not revision):
+    # The pin is no part of an action's shape, and every Run carries it (ADR 0127): a name, or
+    # ``None`` for an action that calls no model, which has nothing to pin.
+    if MODEL_BINDINGS_REVISION not in raw:
+        raise ValueError("Corpus Mutation model_bindings_revision is missing")
+    revision = raw[MODEL_BINDINGS_REVISION]
+    if revision is None:
+        if action_spec.calls_model:
+            raise ValueError("Corpus Mutation model_bindings_revision is missing")
+    elif not isinstance(revision, str) or not revision:
         raise ValueError("Corpus Mutation model_bindings_revision is invalid")
     if frozenset(raw) - {MODEL_BINDINGS_REVISION} not in allowed_field_sets:
         raise ValueError("Corpus Mutation input fields do not match its action")

@@ -69,14 +69,6 @@
     line-height: var(--line-height-control);
 }
 
-.failed-file-recovery-copy span,
-.failed-file-row-copy span,
-.failed-file-row time {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
-}
-
 .failed-file-recovery-body {
     border-top: 1px solid var(--color-border-subtle);
 }
@@ -169,9 +161,6 @@
 }
 
 .failed-file-recovery-note {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
     padding: var(--space-tight) var(--space-component);
 }
 
@@ -191,8 +180,6 @@
 
 .failed-files-loading,
 .failed-files-unavailable {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
     margin-bottom: var(--space-related);
     padding: var(--space-tight) var(--space-component);
 }
@@ -209,6 +196,5 @@
         display: none;
     }
 }
-
 
 }

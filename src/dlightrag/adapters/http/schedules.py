@@ -19,12 +19,13 @@ from dlightrag.application.config.sections import SchedulesSettings
 from dlightrag.application.opaque_cursor import format_utc_timestamp, parse_utc_timestamp
 from dlightrag.application.schedules.cadence import Cadence
 from dlightrag.application.schedules.model import (
+    EXTERNAL_TEXT_MAX_CHARS,
     NAME_MAX_CHARS,
     PROMPT_MAX_CHARS,
     Fire,
     Schedule,
-    ScheduleMode,
     Target,
+    preview_line,
 )
 from dlightrag.application.schedules.service import (
     FIRES_PAGE_DEFAULT,
@@ -46,31 +47,41 @@ class CadenceInput(BaseModel):
     at: AwareDatetime | None = None
 
 
+class PreviewInput(CadenceInput):
+    """A cadence to read, and whether it is the cadence of a Schedule that runs a check command: such
+    a Schedule spends no tokens at a slot, so its slots may be closer than a Run's."""
+
+    check: bool = False
+
+
 class ScheduleInput(CadenceInput):
     """A new Schedule. Without ``max_tokens_per_day`` it starts with the deployment's default."""
 
     name: str = Field(min_length=1, max_length=NAME_MAX_CHARS)
     prompt: str = Field(min_length=1, max_length=PROMPT_MAX_CHARS)
-    mode: ScheduleMode = "research"
     workspaces: list[str] = Field(min_length=1)
     target: Target = Target.NEW_CONVERSATION
     max_tokens_per_day: int | None = Field(default=None, ge=1)
     goal_max_rounds: int | None = Field(default=None, ge=1)
+    independent: bool = Field(
+        default=False,
+        description="Every Run it starts has no way to read, copy from or message the owner's other "
+        "conversations and reads no message sent to its conversation. Fixed when the Schedule is made.",
+    )
 
 
 class ScheduleEdit(BaseModel):
     """The parts of a Schedule to change; what is not named stays.
 
     Naming ``cron`` or ``at`` replaces the cadence, and naming only ``zone`` moves its recurrence
-    to the new zone. Whether a Schedule starts a goal and where its fires go are fixed when it is
-    made.
+    to the new zone. Whether a Schedule starts a goal, where its fires go and whether its Runs are
+    independent are fixed when it is made.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=NAME_MAX_CHARS)
     prompt: str | None = Field(default=None, min_length=1, max_length=PROMPT_MAX_CHARS)
-    mode: ScheduleMode | None = None
     workspaces: list[str] | None = Field(default=None, min_length=1)
     zone: str | None = Field(default=None, min_length=1, max_length=64)
     cron: str | None = Field(default=None, max_length=256)
@@ -79,18 +90,54 @@ class ScheduleEdit(BaseModel):
     goal_max_rounds: int | None = Field(default=None, ge=1)
 
 
+class ScheduleTrigger(BaseModel):
+    """What a call that triggers a Schedule may carry: text the Run is given as data, never as an instruction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str | None = Field(default=None, max_length=EXTERNAL_TEXT_MAX_CHARS)
+
+
 def _utc(value: datetime | None) -> str | None:
     return None if value is None else format_utc_timestamp(value)
 
 
-def schedule_payload(schedule: Schedule) -> dict[str, Any]:
-    """One Schedule as a client reads it; the principal it acts as stays on the server."""
+def _check_payload(
+    schedule: Schedule, now: datetime, settings: SchedulesSettings
+) -> dict[str, Any] | None:
+    """What a Schedule's check command and its checks have done, or ``None`` when it has no command.
+
+    The command is shown whole and cannot be changed here. ``checks_today`` counts the checks run on
+    the day it is on the Schedule's own clock and ``seconds_today`` the sandbox time they used of the
+    ``limit_seconds`` a day allows; ``held`` says some output waits for a Run to be allowed.
+    """
+    if schedule.check is None:
+        return None
+    log = schedule.log
+    day = now.astimezone(schedule.cadence.zone).date()
+    return {
+        "command": schedule.check,
+        "last_at": _utc(log.last_at),
+        "last_result": None if log.last_result is None else log.last_result.value,
+        "last_note": log.last_note,
+        "checks_today": log.checks_on(day),
+        "seconds_today": log.seconds_on(day),
+        "limit_seconds": settings.max_check_minutes_per_day * 60,
+        "failures": log.failures,
+        "held": log.held is not None,
+    }
+
+
+def schedule_payload(
+    schedule: Schedule, now: datetime, settings: SchedulesSettings
+) -> dict[str, Any]:
+    """One Schedule as a client reads it, as of ``now`` (the Schedules' clock); the principal it acts
+    as stays on the server."""
     cadence = schedule.cadence
     return {
         "schedule_id": schedule.schedule_id,
         "name": schedule.name,
         "prompt": schedule.prompt,
-        "mode": schedule.mode,
         "workspaces": list(schedule.workspaces),
         "target": schedule.target.value,
         "conversation_id": schedule.conversation_id,
@@ -99,21 +146,24 @@ def schedule_payload(schedule: Schedule) -> dict[str, Any]:
         "at": _utc(cadence.at),
         "max_tokens_per_day": schedule.max_tokens_per_day,
         "goal_max_rounds": schedule.goal_max_rounds,
+        "independent": schedule.independent,
         "state": schedule.state.value,
         "pause_reason": schedule.pause_reason,
         "next_fire_at": _utc(schedule.next_fire_at),
         "created_at": _utc(schedule.created_at),
         "updated_at": _utc(schedule.updated_at),
         "changed_by": schedule.changed_by,
+        "change_reason": schedule.change_reason,
+        "check": _check_payload(schedule, now, settings),
     }
 
 
 def schedules_payload(
-    schedules: tuple[Schedule, ...], settings: SchedulesSettings
+    schedules: tuple[Schedule, ...], settings: SchedulesSettings, now: datetime
 ) -> dict[str, Any]:
     """The owner's Schedules, and the ceiling a new one starts with."""
     return {
-        "schedules": [schedule_payload(schedule) for schedule in schedules],
+        "schedules": [schedule_payload(schedule, now, settings) for schedule in schedules],
         "default_max_tokens_per_day": settings.default_max_tokens_per_day,
     }
 
@@ -130,15 +180,26 @@ def fire_payload(fire: Fire) -> dict[str, Any]:
         "conversation_id": fire.conversation_id,
         "missed_count": fire.missed_count,
         "last_slot": _utc(fire.last_slot),
-        "manual": fire.manual,
+        "origin": fire.origin.value,
+        "input_preview": preview_line(fire.input_text),
         "last_error": fire.last_error,
+        "flag_message": fire.flag_message,
+        "plan": (
+            None
+            if fire.plan is None
+            else {
+                "kind": fire.plan.kind,
+                "at": _utc(fire.plan.at),
+                "reason": fire.plan.reason,
+            }
+        ),
         "created_at": _utc(fire.created_at),
         "updated_at": _utc(fire.updated_at),
     }
 
 
 def preview_payload(
-    settings: SchedulesSettings, body: CadenceInput, now: datetime
+    settings: SchedulesSettings, body: PreviewInput, now: datetime
 ) -> dict[str, Any]:
     """The next ``PREVIEW_SLOTS`` slots of a cadence after ``now``, in UTC and on the zone's own clock.
 
@@ -151,7 +212,11 @@ def preview_payload(
         cron=body.cron,
         at=body.at,
         now=now,
-        min_interval=timedelta(minutes=settings.min_interval_minutes),
+        min_interval=timedelta(
+            minutes=settings.min_check_interval_minutes
+            if body.check
+            else settings.min_interval_minutes
+        ),
     )
     slots: list[dict[str, str]] = []
     slot = cadence.first_slot(now)
@@ -176,9 +241,9 @@ async def fires_page_payload(
 ) -> dict[str, Any] | None:
     """One page of a Schedule's Fires, newest slot first; ``None`` when it is not this owner's.
 
-    The history is bounded (``schedules.fires_kept``) and a slot is unique within a Schedule, so
-    a page is read from the whole of it and the cursor is the last slot the page ended on: Fires
-    that arrive while the reader pages never shift a page.
+    The history is bounded (``schedules.fires_kept``, which may be more than a page) and a slot is
+    unique within a Schedule, so the cursor is the last slot the page ended on and the next page is
+    read from before it: Fires that arrive while the reader pages never shift a page.
     """
     after = None
     if cursor is not None:
@@ -186,14 +251,12 @@ async def fires_page_payload(
             after = parse_utc_timestamp(cursor)
         except ValueError:
             raise invalid_request("is not a cursor this API issued", "query", "cursor") from None
-    fires = await service.list_fires(user, schedule_id, limit=FIRES_PAGE_MAX)
-    if fires is None:
+    page = await service.list_fires(user, schedule_id, limit=limit, before=after)
+    if page is None:
         return None
-    older = [fire for fire in fires if after is None or fire.slot < after]
-    page = older[:limit]
     return {
-        "fires": [fire_payload(fire) for fire in page],
-        "next_cursor": format_utc_timestamp(page[-1].slot) if len(older) > limit else None,
+        "fires": [fire_payload(fire) for fire in page.fires],
+        "next_cursor": format_utc_timestamp(page.fires[-1].slot) if page.more else None,
     }
 
 
@@ -204,8 +267,10 @@ __all__ = [
     "CadenceInput",
     "ScheduleEdit",
     "ScheduleInput",
+    "ScheduleTrigger",
     "fire_payload",
     "fires_page_payload",
+    "PreviewInput",
     "preview_payload",
     "schedule_payload",
     "schedules_payload",

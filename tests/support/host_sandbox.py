@@ -49,7 +49,7 @@ class HostProcessSandbox:
         self._active_empty.set()
         self._closing = False
 
-    async def aclose(self) -> None:
+    async def aclose(self) -> bool:
         """Stop accepting processes, terminate active groups, and await their cleanup."""
         async with self._spawn_lock:
             self._closing = True
@@ -57,7 +57,7 @@ class HostProcessSandbox:
         for process in active:
             self._terminate_group(process)
         if not active:
-            return
+            return True
         try:
             await asyncio.wait_for(
                 asyncio.shield(self._active_empty.wait()), timeout=_CLOSE_CEILING_SECONDS
@@ -66,6 +66,7 @@ class HostProcessSandbox:
             for process in active:
                 self._terminate_group(process)
             await asyncio.gather(*(process.wait() for process in active), return_exceptions=True)
+        return True
 
     async def run(
         self,

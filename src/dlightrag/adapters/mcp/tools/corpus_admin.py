@@ -87,7 +87,7 @@ async def list_workspaces_tool() -> dict[str, Any]:
         "effective_max_images (max images the answer model accepts; 0 means send none), "
         "configured_ceiling, and model — query images reach the answer model only when "
         "status is 'supported'. Also returns answer_agent_effort_levels, the agent "
-        "efforts this deployment offers the current caller for a Research run; a "
+        "efforts this deployment offers the current caller for a Run; a "
         "request's `effort` outside that set is never refused: it runs at the nearest "
         "level that applies, or is ignored."
     ),

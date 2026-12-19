@@ -7,16 +7,22 @@ import asyncio
 import socket
 import threading
 from collections.abc import Callable
+from importlib.metadata import version
 from typing import Any
 
+import httpx
 import pytest
 
+from dlightrag.engine.agent.environment.errors import TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES
 from dlightrag.engine.agent.run.agent_browser.contracts import (
     AgentBrowserError,
     RenderedPage,
     browser_failure,
 )
-from dlightrag.engine.agent.run.resources.formatting import format_resource_read
+from dlightrag.engine.agent.run.resources.formatting import (
+    format_resource_find,
+    format_resource_read,
+)
 from dlightrag.engine.agent.run.resources.models import (
     RenderedReadTargetError,
     ResourceAdmissionError,
@@ -26,6 +32,7 @@ from dlightrag.engine.agent.run.resources.models import (
     ResourceDecodeError,
     ResourceInput,
     ResourceNotFoundError,
+    ResourceOffsetError,
     ResourceRegistryError,
 )
 from dlightrag.engine.agent.run.resources.registry import (
@@ -42,6 +49,7 @@ from dlightrag.engine.agent.run.resources.registry import (
     ResourceRegistry as _ResourceRegistry,
 )
 from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
+from dlightrag.engine.agent.run.resources.text import find_lines
 from dlightrag.engine.agent.session.ids import IntentId
 from dlightrag.engine.documents.converters import (
     ConversionLimitError,
@@ -60,6 +68,7 @@ from dlightrag.engine.web_sources.contracts import (
 from tests.support.agent_browser import RecordingRenderer
 from tests.support.dns import public_dns
 from tests.support.evidence import passages
+from tests.support.public_http import serve_public_http
 
 
 class ResourceRegistry(_ResourceRegistry):
@@ -70,7 +79,8 @@ class ResourceRegistry(_ResourceRegistry):
         resource_id: str,
         *,
         max_window_tokens: int = 100,
-        focus: str | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
         cursor: str | None = None,
         rendered: bool = False,
         effect_owner: ResourceEffectOwner | None = None,
@@ -78,7 +88,8 @@ class ResourceRegistry(_ResourceRegistry):
         return await super().read(
             resource_id,
             max_window_tokens=max_window_tokens,
-            focus=focus,
+            offset=offset,
+            limit=limit,
             cursor=cursor,
             rendered=rendered,
             effect_owner=effect_owner,
@@ -471,43 +482,226 @@ async def test_cursor_is_bound_to_its_resource() -> None:
         await registry.read(small_id, cursor=first.next_cursor)
 
 
-async def test_cursor_inherits_focus_and_rejects_a_conflict() -> None:
+def _numbered(count: int = 400) -> tuple[str, list[str]]:
+    lines = [f"record {index:04d} " + "x" * 30 + "\n" for index in range(1, count + 1)]
+    return "".join(lines), lines
+
+
+async def test_offset_reads_from_that_line_and_the_cursor_reads_on_without_a_gap() -> None:
+    text, lines = _numbered()
+    registry = ResourceRegistry()
+    resource_id = registry.register(ResourceInput(content=text.encode()))
+
+    page = await registry.read(resource_id, offset=150)
+
+    assert page.locator is not None and page.locator.start == 150
+    assert page.content == "".join(lines[149 : page.locator.end])
+    assert f"lines 150-{page.locator.end}" in format_resource_read(page)
+    # The window is as large as one from the start: a read from a line only moves its first line.
+    start = await registry.read(resource_id)
+    assert start.locator is not None
+    assert page.locator.end - 150 >= start.locator.end - 2
+    chunks = [page.content]
+    while page.has_more:
+        page = await registry.read(resource_id, cursor=page.next_cursor)
+        chunks.append(page.content)
+    assert "".join(chunks) == "".join(lines[149:])
+
+
+async def test_limit_stops_after_that_many_lines_and_a_cursor_continues() -> None:
+    text, lines = _numbered()
+    registry = ResourceRegistry()
+    resource_id = registry.register(ResourceInput(content=text.encode()))
+
+    page = await registry.read(resource_id, offset=10, limit=3)
+    assert page.content == "".join(lines[9:12])
+    assert page.has_more
+    assert (await registry.read(resource_id, cursor=page.next_cursor)).content.startswith(lines[12])
+    # A limit alone starts at the first line.
+    assert (await registry.read(resource_id, limit=2)).content == "".join(lines[:2])
+    # A limit past the end reads to the end.
+    tail = await registry.read(resource_id, offset=399, limit=1000)
+    assert tail.content == "".join(lines[398:]) and not tail.has_more
+
+
+async def test_an_offset_without_a_limit_is_one_default_page_as_a_workspace_read_has() -> None:
+    registry = ResourceRegistry()
+
+    async def read_from(text: str, offset: int):
+        resource_id = registry.register(ResourceInput(content=text.encode()))
+        return await registry.read(resource_id, offset=offset, max_window_tokens=200_000)
+
+    by_bytes = await read_from("".join(f"{n:05d} {'x' * 90}\n" for n in range(3_000)), 10)
+    by_lines = await read_from("x\n" * 5_000, 1)
+    by_characters = await read_from("y" * 200_000 + "\ntail\n", 1)
+
+    assert 0 < len(by_bytes.content.encode()) <= TOOL_RESULT_MAX_BYTES and by_bytes.has_more
+    assert by_bytes.content.startswith("00009 ")
+    assert by_lines.content == "x\n" * TOOL_RESULT_MAX_LINES and by_lines.has_more
+    assert by_characters.content == "y" * TOOL_RESULT_MAX_BYTES and by_characters.has_more
+
+
+async def test_an_offset_past_the_last_line_is_refused_with_the_line_count() -> None:
+    text, _ = _numbered(12)
+    registry = ResourceRegistry()
+    resource_id = registry.register(ResourceInput(content=text.encode()))
+
+    with pytest.raises(ResourceOffsetError, match="offset 13 is past the end.*12 lines"):
+        await registry.read(resource_id, offset=13)
+    assert (await registry.read(resource_id, offset=12, limit=1)).content == _numbered(12)[1][11]
+
+
+async def test_a_line_that_alone_exceeds_the_budget_is_read_by_characters_from_its_start() -> None:
+    payload = '{"data":[' + ",".join(f'"{"v" * 40}"' for _ in range(2000)) + "]}"
+    text = "first\n" + payload + "\nlast\n"
+    registry = ResourceRegistry()
+    resource_id = registry.register(ResourceInput(content=text.encode()))
+
+    page = await registry.read(resource_id, offset=2)
+
+    assert page.locator is not None and (page.locator.start, page.locator.end) == (2, 2)
+    assert page.locator.char_start == 1 and page.has_more
+    chunks = [page.content]
+    while page.has_more:
+        page = await registry.read(resource_id, cursor=page.next_cursor)
+        chunks.append(page.content)
+    assert "".join(chunks) == payload + "\nlast\n"
+
+
+async def test_find_lists_the_matching_lines_with_their_numbers_and_the_total() -> None:
+    text = "".join(
+        f"row {n}: {'Legal Proceedings' if n in (3, 70) else 'nothing'} here\n"
+        for n in range(1, 101)
+    )
+    registry = ResourceRegistry()
+    resource_id = registry.register(ResourceInput(content=text.encode()))
+
+    found = await registry.find(resource_id, "legal PROCEEDINGS", max_window_tokens=1_000)
+
+    assert found.resource_id == resource_id
+    assert found.lines == (
+        (3, "row 3: Legal Proceedings here"),
+        (70, "row 70: Legal Proceedings here"),
+    )
+    assert (found.matching_lines, found.total_lines) == (2, 100)
+    shown = format_resource_find(found)
+    assert shown.splitlines()[1:3] == [
+        "3:row 3: Legal Proceedings here",
+        "70:row 70: Legal Proceedings here",
+    ]
+    assert "2 matching lines of 100" in shown and "offset=<line>, limit=<lines>" in shown
+
+
+async def test_find_takes_any_white_space_for_a_space_and_returns_the_line_as_written() -> None:
+    text = "Item\xa03.\u2003Legal  Proceedings\nItem 3.\nLegal Proceedings\n"
+    registry = ResourceRegistry()
+    resource_id = registry.register(ResourceInput(content=text.encode()))
+
+    found = await registry.find(resource_id, "Item 3. Legal Proceedings", max_window_tokens=1_000)
+
+    # The first line matches through its no-break and em spaces; a match never spans two lines.
+    assert found.lines == ((1, "Item\xa03.\u2003Legal  Proceedings"),)
+    assert found.matching_lines == 1
+
+
+async def test_find_reads_full_width_and_compatibility_forms_as_their_plain_ones() -> None:
+    text = "营收 ２０２４年（同比增长）达到 12%\nStraße and ﬁnance\nplain\n"
+    registry = ResourceRegistry()
+    resource_id = registry.register(ResourceInput(content=text.encode()))
+
+    async def lines(needle: str) -> list[int]:
+        found = await registry.find(resource_id, needle, max_window_tokens=1_000)
+        return [number for number, _ in found.lines]
+
+    assert await lines("2024") == await lines("２０２４") == [1]
+    assert await lines("(同比增长)") == await lines("（同比增长）") == [1]
+    assert await lines("FINANCE") == await lines("strasse") == [2]
+    assert await lines("２０２４年 （同比") == []
+    found = await registry.find(resource_id, "2024", max_window_tokens=1_000)
+    assert found.lines == ((1, "营收 ２０２４年（同比增长）达到 12%"),)
+
+
+def test_find_cuts_around_the_match_in_the_line_as_written_whatever_folding_did_to_its_width() -> (
+    None
+):
+    # Each ligature folds to two characters, so the match sits at a different offset when folded.
+    line = "ﬁ" * 150 + "２０２４" + "z" * 150
+    shown = find_lines(f"{line}\n", "2024").shown
+    assert shown == ((1, "…" + "ﬁ" * 100 + "２０２４" + "z" * 100 + "…"),)
+    with pytest.raises(ValueError, match="needle"):
+        find_lines("a", "")
+
+
+async def test_find_is_literal_and_says_so_when_nothing_matches() -> None:
+    registry = ResourceRegistry()
+    resource_id = registry.register(ResourceInput(content=b"a.c\nabc\n(x)\n"))
+
+    dot = await registry.find(resource_id, "a.c", max_window_tokens=1_000)
+    paren = await registry.find(resource_id, "(x)", max_window_tokens=1_000)
+    none = await registry.find(resource_id, "zzz", max_window_tokens=1_000)
+
+    assert [line for line, _ in dot.lines] == [1]
+    assert [line for line, _ in paren.lines] == [3]
+    assert (none.lines, none.matching_lines) == ((), 0)
+    assert format_resource_find(none).splitlines() == [
+        f"[resource: {resource_id} | find 'zzz' | no matching lines of 3]"
+    ]
+    empty = registry.register(ResourceInput(filename="empty.txt", content=b""))
+    nothing = await registry.find(empty, "x", max_window_tokens=1_000)
+    assert (nothing.lines, nothing.total_lines) == ((), 0)
+
+
+async def test_find_lists_at_most_fifty_lines_and_counts_them_all() -> None:
+    text = "".join(f"needle {n}\n" for n in range(1, 121))
+    registry = ResourceRegistry()
+    resource_id = registry.register(ResourceInput(content=text.encode()))
+
+    found = await registry.find(resource_id, "needle", max_window_tokens=100_000)
+
+    assert [line for line, _ in found.lines] == list(range(1, 51))
+    assert found.matching_lines == 120
+    shown = format_resource_find(found)
+    assert "50 of 120 matching lines shown (give a more specific text, or materialize" in shown
+
+
+async def test_find_cuts_a_long_line_around_the_match_and_counts_a_line_once() -> None:
+    line = "a" * 500 + "MATCH" + "b" * 500 + "match"
+    registry = ResourceRegistry()
+    resource_id = registry.register(ResourceInput(content=f"{line}\nshort match\r\n".encode()))
+
+    found = await registry.find(resource_id, "match", max_window_tokens=10_000)
+
+    (first_number, first), (second_number, second) = found.lines
+    assert (first_number, second_number, found.matching_lines) == (1, 2, 2)
+    assert first == "…" + "a" * 100 + "MATCH" + "b" * 100 + "…"
+    assert second == "short match"
+
+
+async def test_find_trims_its_lines_to_the_budget_but_not_its_count() -> None:
+    from dlightrag.engine.ai.tokens import estimate_tokens
+
+    text = "".join(f"needle {n} " + "x" * 80 + "\n" for n in range(1, 41))
+    registry = ResourceRegistry()
+    resource_id = registry.register(ResourceInput(content=text.encode()))
+
+    found = await registry.find(resource_id, "needle", max_window_tokens=200)
+
+    assert 0 < len(found.lines) < 40 and found.matching_lines == 40
+    assert estimate_tokens(format_resource_find(found)) <= 200
+    with pytest.raises(ResourceAdmissionError):
+        await registry.find(resource_id, "needle", max_window_tokens=5)
+
+
+async def test_a_cursor_whose_cached_plan_no_longer_fits_the_text_is_refused() -> None:
     registry = ResourceRegistry()
     text = "\n".join(f"line {index} " + "x" * 30 for index in range(2000))
     resource_id = registry.register(ResourceInput(content=text.encode("utf-8")))
-
-    first = await registry.read(resource_id, focus="line 1999")
-    assert first.next_cursor is not None
-    second = await registry.read(resource_id, cursor=first.next_cursor)
-    assert second.content
+    first = await registry.read(resource_id)
+    (key,) = registry._cursor_plans
+    registry._cursor_plans[key] = (10,)
 
     with pytest.raises(ResourceCursorError):
-        await registry.read(resource_id, focus="different", cursor=first.next_cursor)
-
-
-async def test_focused_cursor_order_survives_a_smaller_window_budget() -> None:
-    registry = ResourceRegistry()
-    lines = [f"record {index:03d} value\n" for index in range(200)]
-    lines[150] = "record 150 unique-needle\n"
-    text = "".join(lines)
-    resource_id = registry.register(ResourceInput(content=text.encode("utf-8")))
-
-    current = await registry.read(
-        resource_id,
-        focus="unique-needle",
-        max_window_tokens=100,
-    )
-    assert "unique-needle" in current.content
-    chunks = [current.content]
-    while current.has_more:
-        current = await registry.read(
-            resource_id,
-            cursor=current.next_cursor,
-            max_window_tokens=40,
-        )
-        chunks.append(current.content)
-
-    assert sorted("".join(chunks).splitlines(keepends=True)) == sorted(lines)
+        await registry.read(resource_id, cursor=first.next_cursor)
 
 
 async def test_cursor_is_isolated_across_registries() -> None:
@@ -737,6 +931,57 @@ async def test_failed_agent_read_can_retry_with_new_presentation_headers(serve) 
         "First/1",
         "Second/2",
     ]
+
+
+async def _user_agents_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    urls: dict[str, PublicHttpPresentation],
+    registry: ResourceRegistry,
+) -> list[str]:
+    """Read each URL through the registry over a stub transport; the User-Agent each request carried."""
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers["user-agent"])
+        return httpx.Response(200, text="hello")
+
+    serve_public_http(monkeypatch, handler)
+    for url, presentation in urls.items():
+        await registry.read(registry.register_agent_url(url, presentation=presentation))
+    return sent
+
+
+async def test_a_link_read_names_this_product_unless_the_agent_names_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = await _user_agents_sent(
+        monkeypatch,
+        {
+            "https://data.example.com/a.txt": PublicHttpPresentation(),
+            "https://data.example.com/b.txt": PublicHttpPresentation(user_agent="Mine/1"),
+        },
+        ResourceRegistry(),
+    )
+
+    assert sent == [f"DlightRAG/{version('dlightrag')}", "Mine/1"]
+
+
+async def test_a_registered_header_goes_to_its_domain_and_to_no_other_site(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    operator = "research-client admin@example.com"
+    sent = await _user_agents_sent(
+        monkeypatch,
+        {
+            "https://data.sec.gov/a.json": PublicHttpPresentation(),
+            "https://www.example.com/b.html": PublicHttpPresentation(),
+            "https://www.sec.gov/c.html": PublicHttpPresentation(user_agent="Mine/1"),
+        },
+        ResourceRegistry(public_http_headers={"sec.gov": {"user-agent": operator}}),
+    )
+
+    assert sent == [operator, f"DlightRAG/{version('dlightrag')}", "Mine/1"]
 
 
 async def test_a_redirect_and_a_direct_read_of_its_page_share_one_representation(
@@ -1096,6 +1341,37 @@ async def test_exhausted_extract_returns_no_evidence_and_does_not_pin_failure(se
     assert fetch.calls == 2
 
 
+async def test_an_offset_past_a_failed_fetch_keeps_the_extraction_status_and_note(serve) -> None:
+    serve(_Fetch(b"\x00\x01\x02\x03binary\x00\x00"))
+    registry = ResourceRegistry(extract_chain=(HostedExtract(_CountingFallback(None)),))
+    resource_id = registry.register_agent_url("https://data.example.com/report.txt")
+
+    with pytest.raises(ResourceOffsetError) as past:
+        await registry.read(resource_id, offset=50)
+
+    message = str(past.value)
+    assert "offset 50 is past the end of the text: it has 1 line;" in message
+    assert "extraction_status=unavailable" in message and "Web acquisition degraded" in message
+
+
+async def test_the_page_after_an_offset_page_is_a_whole_page() -> None:
+    text = "".join(f"line {number:04d} " + "x" * 90 + "\n" for number in range(1, 2001))
+    registry = ResourceRegistry()
+    resource_id = registry.register(ResourceInput(content=text.encode()))
+
+    first = await registry.read(resource_id, max_window_tokens=1_000)
+    # An offset that sits between two of the plan's windows, then every page that follows it.
+    page = await registry.read(resource_id, offset=7, max_window_tokens=1_000)
+    pages = [page]
+    while page.next_cursor is not None:
+        page = await registry.read(resource_id, cursor=page.next_cursor, max_window_tokens=1_000)
+        pages.append(page)
+
+    assert [len(page.content) for page in pages[:-1]] == [len(pages[0].content)] * (len(pages) - 1)
+    assert len(pages[0].content) == len(first.content)
+    assert "".join(page.content for page in pages) == text[text.index("line 0007") :]
+
+
 async def test_fallback_text_windows_are_cursor_paginated(serve) -> None:
     big = "\n".join(f"line {index} " + "x" * 30 for index in range(2000))
     fallback = _CountingFallback(big)
@@ -1209,7 +1485,7 @@ async def test_inline_read_does_not_double_count() -> None:
     assert registry._total_bytes == before
 
 
-async def test_text_decode_windowing_and_focus_ranking_run_off_the_event_loop(
+async def test_text_decode_windowing_and_line_search_run_off_the_event_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import threading
@@ -1230,7 +1506,8 @@ async def test_text_decode_windowing_and_focus_ranking_run_off_the_event_loop(
     monkeypatch.setattr(
         registry_module, "build_text_windows", record(registry_module.build_text_windows)
     )
-    monkeypatch.setattr(registry_module, "bm25_rank", record(registry_module.bm25_rank))
+    monkeypatch.setattr(registry_module, "find_lines", record(registry_module.find_lines))
+    monkeypatch.setattr(registry_module, "line_window", record(registry_module.line_window))
 
     registry = ResourceRegistry()
     text = "\n".join(f"line {index} " + "x" * 30 for index in range(2000))
@@ -1238,10 +1515,11 @@ async def test_text_decode_windowing_and_focus_ranking_run_off_the_event_loop(
         ResourceInput(filename="notes.txt", content=text.encode("utf-8"))
     )
 
-    result = await registry.read(resource_id, focus="line 1999")
+    result = await registry.read(resource_id, offset=999)
+    found = await registry.find(resource_id, "line 999", max_window_tokens=1_000)
 
-    assert result.content
-    assert len(worker_threads) >= 3
+    assert result.content and found.lines
+    assert len(worker_threads) >= 4
     assert loop_thread not in worker_threads
     await registry.aclose()
 

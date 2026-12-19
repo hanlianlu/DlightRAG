@@ -80,9 +80,8 @@ class TestCompactionSummary:
     def test_render_without_the_tools_drops_the_calls_and_keeps_the_summary(self) -> None:
         """A Run that owns no `read` tool must not be told to make a re-read call.
 
-        The stored summary is the Run that wrote it; rendering is a projection. Fast
-        composes no tools, so its view of a Research Run's summary states the content
-        and omits calls it cannot make.
+        The stored summary is the Run that wrote it; rendering is a projection. A Run that
+        holds no tools sees a summary that states the content and omits calls it cannot make.
         """
         summary = CompactionSummary(
             goal="Keep the decision.",

@@ -148,7 +148,7 @@ describe('Connections', () => {
     expect(first).to.contain('openrouter.example.test').and.to.contain('Key a1b2c3').and.to.contain('failed (the key was refused)')
       .and.to.contain('Used by Chat and Web search #1');
     expect(second).to.contain('The provider\'s own endpoint').and.to.contain('Not tested yet').and.to.contain('Used by Embedding');
-    expect(connections.querySelectorAll('input[type="password"]')).to.have.length(0);
+    expect(connections.querySelectorAll('input[type="password"]').length).to.equal(0);
   });
 
   it('says where a Connection is used as the head says, which is the server\'s count and not the page\'s', async () => {
@@ -181,7 +181,7 @@ describe('Connections', () => {
     expect([toast.request?.message, connections.querySelector('[data-notice]')], 'it went through, so the toast says so and nothing stays at the form').to.deep.equal(['Added DeepSeek.', null]);
     await waitFor(() => sent('GET', '/models/connections').length === 2);
     expect(document.activeElement === connections.querySelector('[data-add]'), 'focus returns to the Add button').to.equal(true);
-    expect(connections.querySelectorAll('input[type="password"]')).to.have.length(0);
+    expect(connections.querySelectorAll('input[type="password"]').length).to.equal(0);
   });
 
   it('removes a key or a header row without touching what is typed in the others, and keeps password managers away', async () => {
@@ -233,7 +233,7 @@ describe('Connections', () => {
     expect([notice.textContent, notice.getAttribute('role'), notice.className]).to.deep.equal([
       'The new key was saved, but its check failed (Chat and Chat · Extract: the key was refused, Embedding: it timed out).', 'alert', 'dl-field-error',
     ]);
-    expect(connections.querySelector('form[data-form]')).to.equal(null);
+    expect(connections.querySelector('form[data-form]') === null).to.equal(true);
   });
 
   it('shows every key tag on a multi-key Connection and lets the administrator replace, remove, or append one key without re-entering the rest', async () => {
@@ -270,7 +270,7 @@ describe('Connections', () => {
     buttonNamed(form, 'Add another key')!.click();
     await connections.updateComplete;
     const inputs = [...form.querySelectorAll<HTMLInputElement>('[name="key"]')];
-    expect(inputs).to.have.length(3);
+    expect(inputs.length).to.equal(3);
     inputs[2]!.value = 'sk-exa-fourth-new';
 
     form.requestSubmit();
@@ -343,7 +343,7 @@ describe('Connections', () => {
     dialog.querySelector<HTMLButtonElement>('[value="revoke"]')!.click();
     await waitFor(() => toast.request?.message === 'Revoked OpenRouter.');
     expect(sent('POST', '/revoke')).to.have.length(1);
-    expect(connections.querySelector('[data-notice]'), 'the refusal that came before is gone with the next command').to.equal(null);
+    expect(connections.querySelector('[data-notice]') === null, 'the refusal that came before is gone with the next command').to.equal(true);
     // The Revoke button goes with the key, so focus waits on the card's heading.
     expect(document.activeElement === connections.querySelector(`[data-connection="${OPENROUTER}"] [data-heading]`)).to.equal(true);
   });
@@ -429,7 +429,7 @@ describe('Roles', () => {
     await roles.updateComplete;
     expect(roles.querySelector<HTMLInputElement>('#models-chat-default-model')!.value).to.equal('theirs');
     expect(document.activeElement === roles.querySelector('#models-publish-title'), 'the button that was pressed is gone, so focus waits on the Publish card').to.equal(true);
-    expect(roles.querySelector('[data-failure]')).to.equal(null);
+    expect(roles.querySelector('[data-failure]') === null).to.equal(true);
   });
 
   it('shows the reason of any other 409, and is not told a head moved; and takes publishing what is published as done', async () => {
@@ -586,7 +586,7 @@ describe('Roles', () => {
     enter(extract.querySelector('#models-chat-roles-extract-model_kwargs'), '{');
     extract.querySelector<HTMLInputElement>('input[value="inherit"]')!.click();
     await roles.updateComplete;
-    expect(roles.querySelector('[data-changes]')).to.equal(null);
+    expect(roles.querySelector('[data-changes]') === null).to.equal(true);
     enter(roles.querySelector('#models-chat-default-model'), 'other');
     await roles.updateComplete;
     expect(publish.disabled).to.equal(false);
@@ -614,7 +614,7 @@ describe('Roles', () => {
     const rerankCard = roles.querySelector('[data-card="rerank"]')!;
     choose(rerankCard, 'strategy', 'voyage_reranker');
     await roles.updateComplete;
-    expect(roles.querySelector('[data-role="scorer"]')).to.equal(null);
+    expect(roles.querySelector('[data-role="scorer"]') === null).to.equal(true);
     enter(roles.querySelector('#models-rerank-model'), 'rerank-test');
     choose(rerankCard, 'connection', VOYAGE);
 
@@ -804,7 +804,7 @@ describe('History', () => {
     // The head is what is published: it has nothing to restore.
     history.querySelector<HTMLElement>(`[data-revision="${REVISION}"] [data-view]`)!.click();
     await waitFor(() => history.querySelector('[data-revision] [data-changes], [data-revision] .dl-note') !== null);
-    expect(history.querySelector('[data-restore]')).to.equal(null);
+    expect(history.querySelector('[data-restore]') === null).to.equal(true);
 
     older.querySelector<HTMLElement>('[data-view]')!.click();
     await waitFor(() => older.querySelector('[data-changes]') !== null);

@@ -242,7 +242,7 @@ def test_usage_is_the_runs_own_record_or_none() -> None:
     # A record that states an empty usage states no usage: it is unknown, not free.
     assert run_usage({"usage": {}}) is None
     assert run_usage({"usage": triple}) == triple
-    # A Fast Run's record may hold only the root counters; whatever it states is passed through.
+    # A record may hold only the root counters; whatever it states is passed through.
     assert run_usage({"usage": {"usage_details": {"total_tokens": 5}}}) == {
         "usage_details": {"total_tokens": 5}
     }

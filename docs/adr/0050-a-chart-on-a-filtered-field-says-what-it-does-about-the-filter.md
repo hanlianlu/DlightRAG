@@ -1,10 +1,9 @@
 # ADR 0050 — a chart that sits on a filtered field says what it does about the filter
 
-A slicer was wired to a chart only when the chart's `filters` named it, and nothing checked the
-converse: a chart whose rows carried the slicer's field and did not name it built green. The
-contract is now that the slicer reaches every such chart and each of them declares itself, either
-in `filters` or in `unfiltered`, and that the build refuses anything else and shows the author
-what the filter does to the chart before it ships.
+A slicer is wired to a chart only when the chart's `filters` names it, so the build checks the
+converse too: a chart whose rows carry the slicer's field must declare itself, either in `filters`
+or in `unfiltered`. The build refuses anything else and shows the author what the filter does to
+the chart before it ships.
 
 ## Status
 
@@ -65,7 +64,7 @@ than in a claim about them.
   impossible, but it would silently collapse the charts that compare across the sliced dimension —
   one bar per region becoming one bar — and over-wiring is invisible in exactly the way omission
   was. The declaration is explicit, and the exemption is the small, deliberate case.
-- A report build now prepares each chart once more per slicer it lists, and `--preview` writes up to
+- A report build prepares each chart once more per slicer it lists, and `--preview` writes up to
   one more picture per chart per slicer. Both are the same order of work the build already did.
 - The check binds only where it can bite: a filter slicer (never a metric switch or a slider), a
   field the chart's own rows carry, and a slicer the reader can reach from where the chart stands.

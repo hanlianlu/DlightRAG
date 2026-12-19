@@ -457,7 +457,7 @@ class DlSettingsModelsRoles extends LightElement {
     const head = this.head;
     this.#gaps = missingOf(this.draft);
     return html`<div class=${styles.root}>
-      ${head?.revision != null && head.document === null ? html`<p class=${shared.note} role="alert" data-unreadable>${msg(
+      ${head?.revision != null && head.document === null ? html`<p class="dl-callout" data-tone="alert" role="alert" data-unreadable>${msg(
         'The published configuration can no longer be read by this version. Publishing a new one replaces it.', {id: 'models.unreadable'})}</p>` : nothing}
       ${head?.revision === null ? html`<p class="dl-note">${msg('No models are configured yet. Choose a default chat model and an embedding model, then publish.', {id: 'models.unconfigured'})}</p>` : nothing}
       ${this.#chat()}${this.#embedding()}${this.#rerank()}

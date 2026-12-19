@@ -934,7 +934,7 @@ export class DlInspectorTraces extends LightElement {
     const total = `${entries.length}${this.#pager.hasOlder ? '+' : ''}`;
     const running = entries.filter((child) => child.status === 'running').length;
     return html`
-      <div class=${styles.toolbar}>
+      <div class="dl-note ${styles.toolbar}">
         <span>${entries.length === 1 && !this.#pager.hasOlder
           ? msg('1 child', {id: 'tracesPanel.oneChild'})
           : msg(str`${total} children`, {id: 'tracesPanel.children'})}</span>

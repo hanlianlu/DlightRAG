@@ -176,7 +176,7 @@ it('keeps the authoritative state after a failed toggle, and says so', async () 
   expect(rowOf(settings, 'pdf-extract').textContent).not.to.contain('Disabled');
   expect(status(settings).short).to.equal('2/3');
   // The switch that was held for the request gets focus back.
-  expect(document.activeElement).to.equal(toggle);
+  expect(document.activeElement === toggle).to.equal(true);
 });
 
 it('asks before deleting: nothing is sent on Cancel, and one DELETE is sent on confirm', async () => {
@@ -298,7 +298,7 @@ it('reads a Skill\'s SKILL.md once, shows it as plain text, and does not read it
   const view = viewOf(settings, 'pdf-extract');
   expect(view.getAttribute('aria-label')).to.equal('View pdf-extract');
   expect(view.getAttribute('aria-expanded')).to.equal('false');
-  expect(rowOf(settings, 'pdf-extract').querySelector('pre')).to.equal(null);
+  expect(rowOf(settings, 'pdf-extract').querySelector('pre') === null).to.equal(true);
 
   view.click();
   await waitFor(() => rowOf(settings, 'pdf-extract').querySelector('pre') !== null);
@@ -306,7 +306,7 @@ it('reads a Skill\'s SKILL.md once, shows it as plain text, and does not read it
   expect(view.getAttribute('aria-expanded')).to.equal('true');
   // The file's own words, markup and all, as text: nothing in it is a tag, a heading, or bold.
   expect(pre.textContent).to.equal(text);
-  expect(pre.children).to.have.length(0);
+  expect(pre.children.length).to.equal(0);
   expect(pre.getAttribute('role')).to.equal('region');
   expect(pre.getAttribute('aria-label')).to.equal('SKILL.md of pdf-extract');
   expect(pre.tabIndex).to.equal(0);
@@ -336,7 +336,7 @@ it('says when a SKILL.md could not be read, and reads it again from Retry', asyn
   const row = rowOf(settings, 'pdf-extract');
   await waitFor(() => buttonNamed(row, 'Retry') !== null);
   expect(row.textContent).to.contain('Could not load SKILL.md.');
-  expect(row.querySelector('pre')).to.equal(null);
+  expect(row.querySelector('pre') === null).to.equal(true);
 
   const retry = buttonNamed(row, 'Retry')!;
   retry.focus();
@@ -379,7 +379,7 @@ it('shows loading, then a failed first read in its own note with Retry, and read
   release(new Response('unavailable', {status: 503}));
   await waitFor(() => buttonNamed(page(settings), 'Retry') !== null);
   expect(page(settings).textContent).to.contain('Could not load skills.');
-  expect(page(settings).querySelector('[role=alert]')).not.to.equal(null);
+  expect(page(settings).querySelector('[role=alert]') !== null).to.equal(true);
   expect(status(settings)).to.deep.equal({short: '', detail: ''});
 
   const retry = buttonNamed(page(settings), 'Retry')!;

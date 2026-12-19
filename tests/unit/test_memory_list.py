@@ -6,6 +6,7 @@ Service paging over a real store runs in tests/integration/test_memory_pg.py.
 
 import datetime
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -40,6 +41,7 @@ from dlightrag.application.memory.memory_list import (
 from dlightrag.application.memory.projections import memory_receipt_payload
 from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER, ProtectedTextIndex
 from tests.support.application_double import application_double
+from tests.support.reader_gate import gate_ordinary_readers, protection_of, reader_of
 
 _UTC = datetime.UTC
 
@@ -172,7 +174,7 @@ def list_memories(request):
 
 async def test_http_returns_page_with_next_cursor(list_memories, application: Any) -> None:
     memory = application.memory
-    record = _record(owner="deployment")
+    record = replace(_record(owner="deployment"), scope="report-writing")
     cursor = MemoryListCursor(
         updated_at=datetime.datetime(2026, 3, 4, tzinfo=_UTC),
         memory_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
@@ -190,6 +192,7 @@ async def test_http_returns_page_with_next_cursor(list_memories, application: An
             "kind": record.kind,
             "body": record.body,
             "origin_kind": record.provenance.origin_kind,
+            "scope": "report-writing",
         }
     ]
     assert response["next_cursor"] == memory.memory_list_cursor_codec.encode(cursor)
@@ -282,7 +285,8 @@ async def test_http_names_each_change_with_the_writer_that_made_it(
 ) -> None:
     memory = application.memory
     by_agent = _change("add", "answer_run", body="Prefers tables first.")
-    by_pass = _change("update", "session_pass", body="Lives in Munich.", kind="fact")
+    by_pass = _change("update", "session_pass", body="Needs a header.", kind="experience")
+    by_pass = replace(by_pass, record=replace(by_pass.record, scope="report-writing"))
     merged = _change("fuse", "session_pass", body="Likes terse answers.")
     memory.run_changes.return_value = (by_agent, by_pass, merged)
 
@@ -294,6 +298,7 @@ async def test_http_names_each_change_with_the_writer_that_made_it(
                 "memory_id": change.record.memory_id,
                 "kind": change.record.kind,
                 "body": change.record.body,
+                "scope": change.record.scope,
                 "action": change.action,
                 "change_id": change.change_id,
                 "writer": writer,
@@ -305,6 +310,7 @@ async def test_http_names_each_change_with_the_writer_that_made_it(
             )
         ]
     }
+    assert [change["scope"] for change in response["changes"]] == [None, "report-writing", None]
     memory.run_changes.assert_awaited_once_with(
         owner_id=owner_id_from_user(_user()), run_id="run-1"
     )
@@ -338,7 +344,7 @@ def _protected_index() -> ProtectedTextIndex:
 
 def _gate_application(application: Any) -> None:
     """Give the double a populated reader gate, the way a composed process carries one."""
-    application.skill_protection = SimpleNamespace(mask=_protected_index().mask)
+    gate_ordinary_readers(application, _protected_index().mask)
 
 
 async def test_http_masks_protected_text_in_a_memory_body(list_memories, application: Any) -> None:
@@ -355,6 +361,34 @@ async def test_http_masks_protected_text_in_a_memory_body(list_memories, applica
     body = response["memories"][0]["body"]
     assert _PROTECTED_PARAGRAPH not in body
     assert body == f"Kept:\n{MASK_PLACEHOLDER}"
+
+
+async def test_http_shows_an_administrator_a_memory_body_whole(
+    list_memories, application: Any
+) -> None:
+    """A deployment with no access rules has one operator, who holds every Action (ADR 0061)."""
+    application.memory.list_active_page.return_value = MemoryListPage(
+        records=(_record(owner="deployment", body=f"Kept:\n{_PROTECTED_PARAGRAPH}"),),
+        next_cursor=None,
+    )
+    application.skill_protection = protection_of(_protected_index().mask)
+
+    response = await list_memories(_request(application))
+
+    assert response["memories"][0]["body"] == f"Kept:\n{_PROTECTED_PARAGRAPH}"
+
+
+async def test_http_shows_an_administrator_a_run_change_body_whole(
+    run_changes, application: Any
+) -> None:
+    application.memory.run_changes.return_value = (
+        _change("add", "answer_run", body=f"Copied:\n{_PROTECTED_PARAGRAPH}"),
+    )
+    application.skill_protection = protection_of(_protected_index().mask)
+
+    response = await run_changes("run-1", _request(application))
+
+    assert response["changes"][0]["body"] == f"Copied:\n{_PROTECTED_PARAGRAPH}"
 
 
 async def test_http_masks_protected_text_in_a_run_change_body(
@@ -385,8 +419,8 @@ def test_a_receipt_projection_masks_protected_text_in_the_body() -> None:
         body=_PROTECTED_PARAGRAPH,
     )
 
-    assert memory_receipt_payload(receipt)["body"] == _PROTECTED_PARAGRAPH
+    assert memory_receipt_payload(receipt, reader=reader_of())["body"] == _PROTECTED_PARAGRAPH
 
-    masked = memory_receipt_payload(receipt, mask_reader_text=_protected_index().mask)
+    masked = memory_receipt_payload(receipt, reader=reader_of(_protected_index()))
     assert masked["body"] == MASK_PLACEHOLDER
     assert masked["memory_ids"] == ["memory-1"]

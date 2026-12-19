@@ -78,13 +78,13 @@ it('captures its private Escape signal before hostile Artifact listeners', async
 it('leaves the Escape that cancels an IME composition to the composition, and leaves the preview for the next', async () => {
   const frame = document.createElement('dl-active-artifact-frame') as DlActiveArtifactFrame;
   frame.active = true;
-  // Chromium marks the key of a composition; WebKit sends it after it ended, as keyCode 229. Every
-  // press is followed by a message, which reaches the page after the Escape the frame forwards, if any.
+  // Chromium marks the key of a composition; WebKit sends it after it ended, as keyCode 229. The frame sends the
+  // Escape once the press has been dispatched, so the message that closes the round is sent after a pause.
   frame.source = '<script>addEventListener("message",event=>{' +
     'if(event.data!=="dl-test-press")return;' +
     'for(const init of [{isComposing:true},{keyCode:229},{}])' +
     'document.body.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true,composed:true,...init}));' +
-    'parent.postMessage("dl-test-pressed","*")});' +
+    'setTimeout(()=>parent.postMessage("dl-test-pressed","*"),50)});' +
     'parent.postMessage("dl-test-press-ready","*")</script>';
   let escapes = 0;
   frame.addEventListener('dl-artifact-frame-escape', () => { escapes += 1; });
@@ -98,6 +98,75 @@ it('leaves the Escape that cancels an IME composition to the composition, and le
   await pressed;
 
   expect(escapes).to.equal(1);
+});
+
+/**
+ * A frame whose page handles the Escapes `handled` says (`preventDefault`, as a popover of its own does) and reports each press
+ * it is told to make with its key; `press(key)` presses it and resolves once the frame has had time to forward.
+ */
+async function pressesInto(handled: 'none' | 'every'): Promise<{
+  press: (key: string) => Promise<void>;
+  click: () => Promise<void>;
+  escapes: () => number;
+}> {
+  const frame = document.createElement('dl-active-artifact-frame') as DlActiveArtifactFrame;
+  frame.active = true;
+  frame.source = '<script>' +
+    (handled === 'every' ? 'document.addEventListener("keydown",e=>{if(e.key==="Escape")e.preventDefault()});' : '') +
+    'addEventListener("message",event=>{' +
+    'if(typeof event.data!=="string")return;' +
+    'const [kind,key]=event.data.split(":");' +
+    'if(kind==="press")document.body.dispatchEvent(new KeyboardEvent("keydown",{key,bubbles:true,cancelable:true,composed:true}));' +
+    'if(kind==="click")document.body.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,composed:true}));' +
+    'setTimeout(()=>parent.postMessage("dl-test-done","*"),50)});' +
+    'parent.postMessage("dl-test-ready","*")</script>';
+  let escapes = 0;
+  frame.addEventListener('dl-artifact-frame-escape', () => { escapes += 1; });
+  const ready = messageFromFrame('dl-test-ready');
+  document.body.appendChild(frame);
+  await frame.updateComplete;
+  await ready;
+  const send = async (message: string): Promise<void> => {
+    const done = messageFromFrame('dl-test-done');
+    frame.shadowRoot?.querySelector('iframe')?.contentWindow?.postMessage(message, '*');
+    await done;
+  };
+  return {press: (key) => send(`press:${key}`), click: () => send('click'), escapes: () => escapes};
+}
+
+it('does not leave for an Escape the page handled, and leaves for the next one', async () => {
+  const page = await pressesInto('every');
+
+  await page.press('Escape');
+  expect(page.escapes()).to.equal(0);
+  await page.press('Escape');
+  expect(page.escapes()).to.equal(1);
+});
+
+it('leaves for an Escape the page did not handle, every time', async () => {
+  const page = await pressesInto('none');
+
+  await page.press('Escape');
+  await page.press('Escape');
+
+  expect(page.escapes()).to.equal(2);
+});
+
+it('lets a page hold the reader for one Escape and no more, and counts again after a key or a press between', async () => {
+  const page = await pressesInto('every');
+
+  await page.press('Escape');
+  await page.press('Escape');
+  await page.press('Escape');
+  expect(page.escapes()).to.equal(1);
+  await page.press('Escape');
+  expect(page.escapes()).to.equal(2);
+  await page.press('Escape');
+  await page.press('a');
+  await page.press('Escape');
+  await page.click();
+  await page.press('Escape');
+  expect(page.escapes()).to.equal(2);
 });
 
 it('uses an opaque script-disabled iframe for the operator-disabled fallback', async () => {
@@ -122,7 +191,7 @@ it('destroy removes the iframe and its browser-held bytes', async () => {
   frame.destroy();
   await frame.updateComplete;
 
-  expect(frame.shadowRoot?.querySelector('iframe')).to.equal(null);
+  expect(frame.shadowRoot?.querySelector('iframe') === null).to.equal(true);
   expect(frame.source).to.equal(null);
 });
 

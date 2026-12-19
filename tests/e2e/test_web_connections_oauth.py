@@ -69,6 +69,7 @@ BOOTSTRAP = {
     "agent_effort": {"levels": ["low", "high", "max"], "default": "high"},
     "answer_feedback_enabled": True,
     "can_manage_models": False,
+    "can_manage_runtime_policies": False,
     "push_enabled": False,
     "push_vapid_public_key": None,
 }

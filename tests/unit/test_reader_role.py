@@ -2,7 +2,8 @@
 """Unit tests for the corpus-read-only reader role."""
 
 import asyncio
-from collections.abc import Iterator
+import functools
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, cast
@@ -23,6 +24,7 @@ from dlightrag.application.config.sections import (
     PostgresSettings,
     StorageSettings,
 )
+from tests.support.ddl_columns import DdlColumn, required_columns, tables_of
 
 
 def _config(*, service_role: str = "writer", **overrides) -> DlightragConfig:
@@ -149,8 +151,12 @@ class _SchemaConn:
     """Fake connection answering ledger and catalog reads; records every write.
 
     Catalog answers echo the scope's own requirement descriptor, so these tests
-    prove the no-DDL dispatch and the ledger rules. Whether the catalog queries
-    match real PostgreSQL is proven in ``tests/integration/test_reader_role_pg.py``.
+    prove the no-DDL dispatch and the ledger rules. The columns a table holds that an
+    insert must fill are read from the baselines' own ``CREATE TABLE`` statements
+    (``_baseline_columns``), never listed here, and ``stale`` adds the columns a database an
+    earlier revision created would hold besides. Whether the catalog queries match real
+    PostgreSQL, and the columns read from the DDL are the ones it reports, is proven in
+    ``tests/integration/test_reader_role_pg.py``.
     """
 
     def __init__(
@@ -159,9 +165,11 @@ class _SchemaConn:
         tables: tuple[Any, ...] = (),
         *,
         ledger_exists: bool = True,
+        stale: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         self.applied = applied
         self.ledger_exists = ledger_exists
+        self._stale = dict(stale or {})
         self.executed: list[str] = []
         self._tables = {table.name: table for table in tables}
         self._oids = {name: 900 + index for index, name in enumerate(self._tables)}
@@ -205,6 +213,11 @@ class _SchemaConn:
                 if applied_scope == scope
             ]
         table = self._table_for(*args)
+        if "attnotnull" in sql:
+            # The columns an insert must fill that the requirement does not declare.
+            required = required_columns(_baseline_columns()[table.name])
+            required |= set(self._stale.get(table.name, ()))
+            return [{"name": name} for name in sorted(required - set(args[1]))]
         if "attisdropped" in sql:
             return [{"name": name} for name in table.columns]
         if "pg_index" in sql:
@@ -237,6 +250,17 @@ class _SchemaConn:
     async def execute(self, sql: str, *args: Any) -> str:
         self.executed.append(sql)
         return "OK"
+
+
+@functools.cache
+def _baseline_columns() -> dict[str, dict[str, DdlColumn]]:
+    """Every table the four domain baselines create, with its columns as the DDL states them."""
+    return tables_of(
+        statement
+        for _scope, migrations, *_rest in _required_domain_scopes()
+        for migration in migrations
+        for statement in migration.statements
+    )
 
 
 def _required_domain_scopes() -> list[
@@ -328,6 +352,29 @@ async def test_reader_startup_validates_domain_schema_without_ddl(scope_index: i
     )
 
     with _domain_pool_routed_to(conn):
+        await store_cls().initialize(validate_only=True)
+
+    assert conn.executed == []
+
+
+@pytest.mark.parametrize("scope_index", range(4))
+async def test_reader_startup_refuses_a_table_an_earlier_revision_left_a_required_column_in(
+    scope_index: int,
+) -> None:
+    """Every table that declares its columns is judged by what its baseline holds beyond them: a
+    column an insert would have to fill and no revision writes any more is refused, naming it."""
+    scope, migrations, tables, store_cls, schema_error = _required_domain_scopes()[scope_index]
+    judged = next(table.name for table in tables if table.columns)
+    conn = _SchemaConn(
+        {(scope, migration.version) for migration in migrations} | _prerequisite_versions(scope),
+        tables + _prerequisite_tables(scope),
+        stale={judged: ["requested_mode"]},
+    )
+
+    with (
+        _domain_pool_routed_to(conn),
+        pytest.raises(schema_error, match=rf"{judged}\.requested_mode"),
+    ):
         await store_cls().initialize(validate_only=True)
 
     assert conn.executed == []

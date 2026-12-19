@@ -56,10 +56,14 @@ the title. The second keeps one truth and makes the page's poll a projection.
   is away and permission is already granted, and a goal round is never announced per round: it is
   activity in the projection (the conversation runs across rounds and the last round leaves the
   unread marker), but announcing each round would claim the conversation finished while the goal is
-  still active and duplicate the goal bar. A goal-level completion notice is a later,
-  goal-state-aware step (P0.5). A closed tab, a service worker, Web Push, email, and webhooks are
-  out of this decision: each is separate delivery infrastructure, and the projection does not depend
-  on one.
+  still active and duplicate the goal bar. The goal's own end is announced once, from the goal's
+  state rather than from the projection: after a goal round settles, the notifier reads the goal
+  (`readConversationGoal`), and a phase of `complete` or `blocked` earns one notice (a human turn
+  that itself ends the goal gets it beside its answer notice); a blocked goal is left to Notices
+  Web Push when this browser holds a subscription
+  ([ADR 0131](0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)).
+  Delivery to a closed tab (Web Push, email, webhooks) is separate delivery infrastructure and is
+  not this decision's: the projection does not depend on it.
 
 ## Considered options
 
@@ -75,9 +79,10 @@ the title. The second keeps one truth and makes the page's poll a projection.
   because a conversation summary would then carry another aggregate's state, and a run that
   outlives the conversation's newest page would be invisible. The Run is the unit the reader is
   watching.
-- **Service worker and Web Push in P0:** rejected as new infrastructure with its own registration,
-  VAPID, and browser-permission surface. Best-effort while the page is open is the honest first
-  slice; the projection is what a push would read.
+- **A service worker and Web Push in this read:** rejected as new infrastructure with its own
+  registration, VAPID, and browser-permission surface. Best-effort while the page is open is what the
+  page can honestly promise; delivery to a device that is not looking at the page is the typed
+  Notices of ADR 0131.
 
 ## Consequences
 
@@ -87,9 +92,9 @@ the title. The second keeps one truth and makes the page's poll a projection.
   when the browser suspends the page, not until the reader returns; the conversation list's unread
   marker is then what tells them.
 - A goal round's settlement is silent by design; the goal bar and the conversation's unread marker
-  are what show it, and a goal-level notice would need the goal state the projection does not
-  carry (P0.5).
-- The open conversation's notice now also comes from the poll, so it can arrive up to one interval
+  are what show it, and the goal's own end is announced once, from the goal's state, because the
+  projection carries only whether a Run is a goal round.
+- The open conversation's notice also comes from the poll, so it can arrive up to one interval
   after the Run settles rather than from its SSE: one owner and one timer are the simplicity the
   product gains in exchange.
 - A second device does not inherit unread. Moving unread to the server later is additive: the

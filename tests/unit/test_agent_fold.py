@@ -13,15 +13,12 @@ from dlightrag.engine.agent.session.entries import (
     DeliveryWarningEntry,
     ToolResultMessageEntry,
     UserMessageEntry,
-    decode_entry_payload,
 )
 from dlightrag.engine.agent.session.fold import (
     WorkingContextProjection,
-    conversation_messages,
-    exchange_starts,
+    compaction_starts,
     fold_assistant_message,
     fold_entries,
-    host_turn_starts,
     project_session_messages,
     select_compaction_boundary,
     superseded_questions,
@@ -33,7 +30,6 @@ from dlightrag.engine.agent.session.projection import (
     projection_source_digest,
 )
 from dlightrag.engine.ai.messages import ToolCall
-from dlightrag.engine.ai.tokens import estimate_messages_tokens
 
 
 def _now():
@@ -82,93 +78,6 @@ def test_a_replayed_turn_carries_its_provider_state_in_one_key_order() -> None:
     assert json.dumps(fold_assistant_message(in_memory)) == json.dumps(
         fold_assistant_message(reloaded)
     )
-
-
-def test_conversation_messages_leave_out_the_work_between_turns() -> None:
-    image_question = [
-        {"type": "text", "text": "and this one?"},
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
-    ]
-    messages = [
-        {"role": "user", "content": "find me a video"},
-        {
-            "role": "assistant",
-            "content": "Searching.",
-            "tool_calls": [{"id": "call-1", "type": "function"}],
-            "provider_state": {"opaque": 1},
-        },
-        {"role": "tool", "tool_call_id": "call-1", "name": "search_web", "content": "x" * 50_000},
-        {"role": "assistant", "content": "Here are three videos.", "provider_state": {"opaque": 2}},
-        {"role": "assistant", "content": ""},
-        {"role": "user", "content": image_question},
-    ]
-
-    assert conversation_messages(messages) == [
-        {"role": "user", "content": "find me a video"},
-        {"role": "assistant", "content": "Here are three videos."},
-        {"role": "user", "content": image_question},
-    ]
-
-
-def test_conversation_messages_keep_what_a_turn_viewed_on_the_question_it_answered() -> None:
-    """Once tool work left Fast's history, a Fast follow-up after a Research turn sent
-    none of the pixels that turn viewed. They are what the earlier answer saw, so they
-    stay, as attachments of the question it answered; the question's words do not
-    change."""
-    page = {"resource_id": "res-1", "media_type": "image/png", "content_digest": "a" * 64}
-    overview = {**page, "resource_id": "res-2"}
-
-    def view(call_id: str, attachment: dict[str, str]) -> list[dict[str, object]]:
-        return [
-            {"role": "assistant", "content": "", "tool_calls": [{"id": call_id}]},
-            {
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": "a page",
-                "attachments": [attachment],
-            },
-        ]
-
-    messages = [
-        {"role": "user", "content": "what does page 3 show?"},
-        *view("call-1", page),
-        *view("call-2", overview),
-        {"role": "assistant", "content": "A rising revenue chart."},
-        {"role": "user", "content": "and page 4?"},
-        *view("call-3", page),
-    ]
-
-    conversation = conversation_messages(messages)
-
-    assert conversation == [
-        {"role": "user", "content": "what does page 3 show?", "attachments": [page, overview]},
-        {"role": "assistant", "content": "A rising revenue chart."},
-        # A turn that stopped before its answer still keeps what it viewed.
-        {"role": "user", "content": "and page 4?", "attachments": [page]},
-    ]
-    # The Run hydrates the view's own copies, not the projection it was read from.
-    assert conversation[0]["attachments"][0] is not page
-
-
-def test_viewed_images_join_the_latest_user_message_and_never_an_empty_one() -> None:
-    page = {"resource_id": "res-1", "media_type": "image/png", "content_digest": "a" * 64}
-    tool = {"role": "tool", "tool_call_id": "call-1", "content": "a page", "attachments": [page]}
-
-    # Viewed after an answer's words, the images still join the message it answered.
-    assert conversation_messages(
-        [
-            {"role": "user", "content": "what does page 3 show?"},
-            {"role": "assistant", "content": "Looking."},
-            tool,
-        ]
-    ) == [
-        {"role": "user", "content": "what does page 3 show?", "attachments": [page]},
-        {"role": "assistant", "content": "Looking."},
-    ]
-    # With no user message before them, no empty turn is made to carry them.
-    assert conversation_messages([tool, {"role": "assistant", "content": "Done."}]) == [
-        {"role": "assistant", "content": "Done."}
-    ]
 
 
 def test_fold_projects_only_conversation_semantics_in_source_order() -> None:
@@ -287,40 +196,12 @@ def test_the_newest_question_is_never_left_out_whether_or_not_it_is_answered() -
 
 
 def test_work_after_the_current_question_does_not_make_an_earlier_one_current() -> None:
-    """A Research Operation's own turns follow its question; the unanswered one before still goes."""
+    """An Operation's own turns follow its question; the unanswered one before still goes."""
     lost, current = _asked("lost"), _asked("current")
     working = [lost, _asked("lost again"), current, _answered("calling a tool")]
 
     assert _said(working) == ["lost again", "current", "calling a tool"]
     assert superseded_questions([lost, current, _answered("done")]) == frozenset()
-
-
-def test_what_a_session_of_the_earlier_release_stored_folds_by_the_same_rule() -> None:
-    """Host turns written before the rule carry an ``acceptance_id`` the fold no longer reads."""
-    stored = [
-        (UserMessageEntry, "user_message", {"content": "q1", "acceptance_id": "run-1"}),
-        (
-            AssistantMessageEntry,
-            "assistant_message",
-            {"content": "a1", "stop_reason": "stop", "acceptance_id": "run-1"},
-        ),
-        (UserMessageEntry, "user_message", {"content": "why (failed)", "acceptance_id": "run-2"}),
-        (UserMessageEntry, "user_message", {"content": "try that again", "acceptance_id": "run-3"}),
-    ]
-    entries = [
-        decode_entry_payload(
-            entry_type=entry_type,
-            entry_id=EntryId.new(),
-            session_id=_SESSION,
-            sequence=index,
-            timestamp=_now(),
-            payload=payload,
-        )
-        for index, (_, entry_type, payload) in enumerate(stored, start=1)
-    ]
-
-    assert _said(entries) == ["q1", "a1", "why (failed)", "try that again"]
-    assert "acceptance_id" not in entries[0].canonical_payload()
 
 
 def test_a_failed_question_is_judged_over_what_an_active_projection_retains() -> None:
@@ -355,25 +236,6 @@ def test_a_failed_question_is_judged_over_what_an_active_projection_retains() ->
     assert covering_the_answer[0]["content"] == covering_the_lost[0]["content"]
 
 
-def test_the_question_being_answered_does_not_spend_the_retained_tail() -> None:
-    """Fast compacts before it answers, and the request it sends accounts for its question."""
-    old_question, old_answer = _asked("old question " * 50), _answered("old answer " * 50)
-    recent_question, recent_answer = _asked("recent " * 20), _answered("recent answer " * 20)
-    current = _asked("the question being answered " * 40)
-    entries = [old_question, old_answer, recent_question, recent_answer, current]
-    starts = host_turn_starts(entries)
-    exchange = estimate_messages_tokens(fold_entries([recent_question, recent_answer]))
-    budget = exchange + 5
-
-    assert select_compaction_boundary(entries, retained_tail_tokens=budget, starts=starts) == 4
-    assert (
-        select_compaction_boundary(
-            entries, retained_tail_tokens=budget, starts=starts, count_open_question=False
-        )
-        == 2
-    )
-
-
 def test_exchange_boundaries_never_split_assistant_from_ordered_results() -> None:
     session_id = SessionId.new()
     entries = (
@@ -394,31 +256,88 @@ def test_exchange_boundaries_never_split_assistant_from_ordered_results() -> Non
         _result(session_id, "c1", 0),
         _result(session_id, "c2", 1),
     )
-    assert exchange_starts(entries) == (1,)
+    assert compaction_starts(entries) == (0, 1)
     assert select_compaction_boundary(entries, retained_tail_tokens=0) == 1
 
 
-def test_direct_host_turns_are_complete_compaction_exchanges() -> None:
-    session_id = SessionId.new()
-    entries = (
-        UserMessageEntry(
-            entry_id=EntryId.new(), session_id=session_id, timestamp=_now(), content="old"
-        ),
-        AssistantMessageEntry(
-            entry_id=EntryId.new(),
-            session_id=session_id,
-            timestamp=_now(),
-            content="answer",
-            stop_reason="stop",
-        ),
-        UserMessageEntry(
-            entry_id=EntryId.new(), session_id=session_id, timestamp=_now(), content="current"
-        ),
+def _asked_at(session_id: SessionId, text: str) -> UserMessageEntry:
+    return UserMessageEntry(
+        entry_id=EntryId.new(), session_id=session_id, timestamp=_now(), content=text
     )
 
-    starts = host_turn_starts(entries)
-    assert starts == (0, 2)
-    assert select_compaction_boundary(entries, retained_tail_tokens=0, starts=starts) == 2
+
+def _says_at(session_id: SessionId, text: str, *calls: ToolCall) -> AssistantMessageEntry:
+    return AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=_now(),
+        content=text,
+        stop_reason="tool_use" if calls else "stop",
+        tool_calls=tuple(calls),
+    )
+
+
+def test_a_conversation_answered_without_tools_is_cut_at_a_turns_question() -> None:
+    """No assistant entry carries a call, yet the conversation has boundaries: each question."""
+    sid = SessionId.new()
+    words = "restated " * 400
+    entries = (
+        _asked_at(sid, "first"),
+        _says_at(sid, words),
+        _asked_at(sid, "second"),
+        _says_at(sid, words),
+        _asked_at(sid, "third"),
+    )
+
+    assert compaction_starts(entries) == (0, 2, 4)
+    # Room for the last question and one turn before it: the first turn is what is summarized.
+    assert select_compaction_boundary(entries, retained_tail_tokens=1_200) == 2
+    # Room for all of it: nothing is covered. Room for none: only the question being answered stays.
+    assert select_compaction_boundary(entries, retained_tail_tokens=100_000) == 0
+    assert select_compaction_boundary(entries, retained_tail_tokens=0) == 4
+
+
+def test_a_conversation_of_both_kinds_is_cut_at_a_question_or_at_an_exchange() -> None:
+    sid = SessionId.new()
+    words = "restated " * 400
+    entries = (
+        _asked_at(sid, "searches"),
+        _says_at(sid, "", ToolCall("c1", "lookup", {"value": "x"})),
+        _result(sid, "c1", 0),
+        _says_at(sid, "found it"),
+        _asked_at(sid, "restate"),
+        _says_at(sid, words),
+        _asked_at(sid, "searches again"),
+        _says_at(sid, "", ToolCall("c2", "lookup", {"value": "y"})),
+        _result(sid, "c2", 0),
+    )
+
+    assert compaction_starts(entries) == (0, 1, 4, 6, 7)
+    # Whatever the budget, a tool call stays with its result.
+    for budget in (0, 50, 500, 1_200, 100_000):
+        boundary = select_compaction_boundary(entries, retained_tail_tokens=budget)
+        assert boundary in compaction_starts(entries)
+        assert not isinstance(entries[boundary], ToolResultMessageEntry)
+
+
+def test_a_question_that_arrives_inside_a_batch_of_calls_is_not_a_boundary() -> None:
+    """A steer or a follow-up can be stored between a call and its result; it does not split them."""
+    sid = SessionId.new()
+    entries = (
+        _asked_at(sid, "question"),
+        _says_at(
+            sid,
+            "",
+            ToolCall("c1", "lookup", {"value": "x"}),
+            ToolCall("c2", "lookup", {"value": "y"}),
+        ),
+        _result(sid, "c1", 0),
+        _asked_at(sid, "while that ran"),
+        _result(sid, "c2", 1),
+        _asked_at(sid, "afterwards"),
+    )
+
+    assert compaction_starts(entries) == (0, 1, 5)
 
 
 def test_projection_is_bound_to_physical_branch_entry_identity() -> None:

@@ -56,6 +56,9 @@ CONTEXT_ASSISTANT_CHARS = 500
 
 VerdictAction = Literal["add", "update", "fuse"]
 
+#: What a verdict answers for an experience that holds in any work the Agent does for the owner.
+GENERAL_SCOPE = "*"
+
 
 class VerdictWrite(BaseModel):
     """One write the model proposes; a drop is simply not proposed."""
@@ -93,6 +96,13 @@ class VerdictWrite(BaseModel):
             "newest part; omitted when the owner did not say it."
         ),
     )
+    scope: str | None = Field(
+        default=None,
+        description=(
+            "For an experience, when scopes are listed: one listed name, the work it was "
+            f'learned in, or "{GENERAL_SCOPE}" when it holds in any work. Omitted otherwise.'
+        ),
+    )
 
 
 class ConsolidationVerdict(BaseModel):
@@ -121,6 +131,9 @@ class PlannedWrite:
     target_ids: tuple[str, ...] = ()
     #: The owner's words behind the write, as the host verified them; None when it has none.
     quote: str | None = None
+    #: The work a new experience holds in, as ``resolved_scope`` settled it; None for everything
+    #: else, a correction and a merge included, which the store gives the scope of their sources.
+    scope: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -129,6 +142,7 @@ class PlannedWrite:
             "body": self.body,
             "target_ids": list(self.target_ids),
             "quote": self.quote,
+            "scope": self.scope,
         }
 
     @classmethod
@@ -144,6 +158,8 @@ class PlannedWrite:
             body=str(value["body"]),
             target_ids=tuple(str(item) for item in value.get("target_ids", ())),
             quote=str(value["quote"]) if value["quote"] is not None else None,
+            # A plan stored before scopes existed has no key, and its writes hold everywhere.
+            scope=str(value["scope"]) if value.get("scope") is not None else None,
         )
 
 
@@ -188,7 +204,19 @@ Three kinds, nothing else:
   that saves effort next time — a quirk of a site, tool or source the owner's work
   uses — stated as a general rule, without the file names, paths or contents of the
   current task. The Agent's own workspace (what is installed in it, what survives
-  between runs) is the same for every owner and is nobody's memory.
+  between runs) is the same for every owner and is nobody's memory. A refusal, an error or a limit
+  that a tool, a skill, the deployment or a site's status code caused (a 403, a blocked domain, a
+  missing tool) is the state of that one run's environment, not knowledge of the world or of a
+  source, so it is no experience: an experience says what a source provides and how to read it.
+
+An experience also says where it holds. When the request lists scopes (the named
+procedures the Agent loaded for this conversation), give every experience a "scope":
+the listed name whose kind of work the experience was learned in and is about — that
+procedure's rules and checks, the sources and tools as that work uses them. It is then
+shown again only where that procedure is loaded. Answer "*" only for an experience that
+would hold in any work the Agent does for this owner, whatever procedure it follows. A
+limit that a procedure's own rule or check imposed belongs to that scope, never to "*".
+Preferences and facts take no scope, and with no scopes listed nothing does.
 
 Prefer the owner's own words over the Agent's: a statement the Agent made is
 evidence only for experience, and a tool result or citation is evidence for none.
@@ -236,6 +264,7 @@ Answer with one JSON object and nothing else, in exactly this shape:
   with: an add leaves it empty, an update puts in it the one memory it refines, a fuse
   the two or more it merges.
 - kind is one of "preference", "fact", "experience".
+- scope, on an experience and only when scopes are listed: one listed name, or "*".
 - body is one third-person statement.
 - With nothing to remember, answer {{"writes": []}}.
 
@@ -256,6 +285,10 @@ Answer: {{"writes": []}}
 Conversation: "这次先别跑测试，直接部署。"
 Existing: (none)
 Answer: {{"writes": []}}
+
+Conversation: "[user] 帮我看看这家公司的最新年报。 [assistant] sec.gov 这次返回了 403，这个域名被拒绝，读不到申报原文。"
+Existing: (none)
+Answer: {{"writes": []}}
 """
 
 
@@ -274,6 +307,9 @@ class ConsolidationRequest:
     #: What the owner said in the part being judged, one entry per [user] turn: the only text a
     #: quote may be a stretch of. Like ``handles``, it is read by ``plan_consolidation`` and not stored.
     owner_words: tuple[str, ...]
+    #: The scopes the request listed, latest last: the only names a verdict's scope may take.
+    #: Read by ``plan_consolidation`` too, and not stored.
+    scopes: tuple[str, ...] = ()
 
 
 _CONTEXT_HEADING = (
@@ -281,6 +317,9 @@ _CONTEXT_HEADING = (
     "newest part restates or relies on it):"
 )
 _NEWEST_HEADING = "Newest part of this conversation — the part to judge (oldest first):"
+_SCOPES_HEADING = (
+    "Scopes this conversation worked in (the named procedures the Agent loaded, latest last):"
+)
 
 
 def consolidation_request(
@@ -290,6 +329,7 @@ def consolidation_request(
     session_records: Sequence[MemoryRecord],
     record_limit: int,
     context_turns: Sequence[ConversationTurn] = (),
+    scopes: Sequence[str] = (),
 ) -> ConsolidationRequest:
     """The model request for one pass: its rules, then the material and the profile.
 
@@ -299,6 +339,10 @@ def consolidation_request(
     whole, an assistant turn cut to its first ``CONTEXT_ASSISTANT_CHARS`` characters under
     a trailing ellipsis. That cut lives here and only here; with no context turns, the
     section is omitted.
+
+    ``scopes`` are the named procedures the conversation loaded, the host's, latest last; they
+    follow the newest part as a list a verdict's experiences answer for, and with none the
+    section is omitted and no scope can be given.
 
     The memories are numbered continuously through both lists, in the order shown; a
     record in both is listed once, with the conversation's own.
@@ -317,6 +361,10 @@ def consolidation_request(
     lines.append(_NEWEST_HEADING)
     lines.extend(f"[{turn.role}] {turn.text}" for turn in turns)
     lines.append("")
+    if scopes:
+        lines.append(_SCOPES_HEADING)
+        lines.extend(f"- {scope}" for scope in scopes)
+        lines.append("")
     lines.append(f"Existing memories that may bear on it ({RECALL_TIME_NOTE}):")
     lines.extend(_listed(others, first=1))
     lines.append("")
@@ -334,6 +382,7 @@ def consolidation_request(
         ],
         handles=handles,
         owner_words=tuple(turn.text for turn in turns if turn.role == "user"),
+        scopes=tuple(scopes),
     )
 
 
@@ -374,12 +423,27 @@ def verified_quote(quote: str | None, owner_words: Sequence[str]) -> str | None:
     return candidate
 
 
+def resolved_scope(kind: MemoryKind, stated: str | None, scopes: Sequence[str]) -> str | None:
+    """The scope a new record is given, from what the verdict stated and what the request listed.
+
+    Only an experience has one, and only when the conversation loaded something. It is none when
+    the verdict answered ``GENERAL_SCOPE`` in so many words, the listed name when it named one,
+    and otherwise the last one listed: the two mistakes are not alike, since an experience wrongly
+    general is put in front of every kind of work unasked and believed, while one wrongly scoped
+    is only missing where it would have helped, so a verdict that did not say is read as narrow.
+    """
+    if kind != "experience" or not scopes or stated == GENERAL_SCOPE:
+        return None
+    return stated if stated in scopes else scopes[-1]
+
+
 def plan_consolidation(
     verdict: ConsolidationVerdict,
     *,
     handles: Mapping[int, str],
     record_limit: int,
     owner_words: Sequence[str],
+    scopes: Sequence[str],
 ) -> tuple[PlannedWrite, ...]:
     """The writes a verdict becomes, in its order, within what a pass may do.
 
@@ -394,7 +458,9 @@ def plan_consolidation(
     every source it names.
 
     A write keeps its quote only if ``verified_quote`` accepts it against ``owner_words``; one
-    it refuses costs the write its quote and nothing more.
+    it refuses costs the write its quote and nothing more. An add takes its scope from
+    ``resolved_scope`` over the ``scopes`` the request listed; a correction and a merge are
+    planned with none, because the store gives them the scope of the records they replace.
     """
     adds = 0
     claimed: set[str] = set()
@@ -419,6 +485,11 @@ def plan_consolidation(
                 body=write.body,
                 target_ids=targets,
                 quote=verified_quote(write.quote, owner_words),
+                scope=(
+                    resolved_scope(write.kind, write.scope, scopes)
+                    if write.action == "add"
+                    else None
+                ),
             )
         )
     return tuple(planned)
@@ -453,13 +524,15 @@ def planned_operation(
     }
     if write.action == "fuse":
         return MemoryOperation(action="fuse", source_ids=write.target_ids, **common)
-    supersedes_id = write.target_ids[0] if write.action == "update" else None
-    return MemoryOperation(action="remember", supersedes_id=supersedes_id, **common)
+    if write.action == "update":
+        return MemoryOperation(action="remember", supersedes_id=write.target_ids[0], **common)
+    return MemoryOperation(action="remember", scope=write.scope, **common)
 
 
 __all__ = [
     "CONTEXT_ASSISTANT_CHARS",
     "CONTEXT_ROUNDS",
+    "GENERAL_SCOPE",
     "PASS_MUTATION_LIMIT",
     "ConsolidationRequest",
     "ConsolidationVerdict",
@@ -469,5 +542,6 @@ __all__ = [
     "consolidation_request",
     "plan_consolidation",
     "planned_operation",
+    "resolved_scope",
     "verified_quote",
 ]

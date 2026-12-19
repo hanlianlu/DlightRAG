@@ -8,7 +8,8 @@ one for each Session.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from dlightrag.engine.agent.context import ContextContribution
@@ -19,12 +20,27 @@ from dlightrag.engine.evidence.ledger import EvidenceLedger
 from dlightrag.engine.runtime.agentspace import SessionNoteRecord
 
 
+@dataclass(frozen=True, slots=True)
+class ComposedTurn:
+    """One request's messages, and where what stays the same from request to request ends.
+
+    ``stable_prefix`` counts the leading messages that a Run's next request repeats byte for byte:
+    the system prompt, the conversation and the transcript. What follows is what the Run composes
+    for the request alone (its notes, memory, references, date and time, and the pictures it
+    re-renders), which stands after the transcript each time and moves as the transcript grows.
+    A provider that caches by marker marks the end of the prefix, never the tail.
+    """
+
+    messages: list[dict[str, Any]]
+    stable_prefix: int
+
+
 class RequestContext(Protocol):
     """One Session's request, composed turn by turn and measured as it goes."""
 
     async def control_turn(
         self, *, evidence: EvidenceLedger, working: WorkingContextProjection
-    ) -> list[dict[str, Any]]: ...
+    ) -> ComposedTurn: ...
 
     def repair_messages(self, findings: Sequence[str]) -> list[dict[str, Any]]: ...
 
@@ -59,7 +75,9 @@ class RequestContextFactory(Protocol):
         history: PriorTurns,
         query_images: list[dict[str, Any]] | None,
         resource_manifest: tuple[ResourceManifestEntry, ...],
-        memory_text: str = "",
+        # The recall block as it stands when a request is composed: it follows the Skills the
+        # Run has loaded, so it is read for each request and never held by the composer.
+        memory_text: Callable[[], str],
         contributions: tuple[ContextContribution, ...] = (),
         system_sections: Sequence[str] = (),
         run_notes: bool = False,
@@ -69,4 +87,4 @@ class RequestContextFactory(Protocol):
     ) -> RequestContext: ...
 
 
-__all__ = ["RequestContext", "RequestContextFactory"]
+__all__ = ["ComposedTurn", "RequestContext", "RequestContextFactory"]

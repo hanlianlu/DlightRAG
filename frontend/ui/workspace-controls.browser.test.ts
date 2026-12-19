@@ -89,8 +89,8 @@ it('owns a native expanded trigger and closes after typed creation intent', asyn
   await scope.updateComplete;
   const popover = scope.querySelector<HTMLElement>('[role="dialog"][aria-label="Workspaces"]')!;
   expect(popover.hidden).to.equal(false);
-  expect(popover.querySelector('[role="option"]')).to.equal(null);
-  expect(popover.querySelector('dl-workspace-create')).not.to.equal(null);
+  expect(popover.querySelector('[role="option"]') === null).to.equal(true);
+  expect(popover.querySelector('dl-workspace-create') !== null).to.equal(true);
   expect(trigger.getAttribute('aria-expanded')).to.equal('true');
   const createButton = scope.querySelector<HTMLButtonElement>('[aria-label="Create workspace"]')!;
   expect(createButton.textContent?.trim()).to.equal('');
@@ -107,7 +107,7 @@ it('owns a native expanded trigger and closes after typed creation intent', asyn
   expect(scope.textContent).to.contain('Research');
   expect(popover.hidden).to.equal(true);
   expect(trigger.getAttribute('aria-expanded')).to.equal('false');
-  expect(document.activeElement).to.equal(trigger);
+  expect(document.activeElement === trigger).to.equal(true);
 });
 
 it('creates a workspace on Enter, and leaves the Enter of an IME composition to the composition', async () => {
@@ -215,7 +215,7 @@ it('preserves typed confirmation and focus after a failed corpus reset', async (
 
   expect(input.value).to.equal('Default');
   expect(scope.querySelector<HTMLDialogElement>('#workspace-action-dialog')?.open).to.equal(true);
-  expect(document.activeElement).to.equal(input);
+  expect(document.activeElement === input).to.equal(true);
 });
 
 it('keeps submitted creation connected while its popover is dismissed', async () => {
@@ -238,7 +238,7 @@ it('keeps submitted creation connected while its popover is dismissed', async ()
   const composer = document.createElement('textarea');
   document.body.appendChild(composer);
   composer.focus();
-  expect(scope.querySelector('dl-workspace-create')).not.to.equal(null);
+  expect(scope.querySelector('dl-workspace-create') !== null).to.equal(true);
   expect(scope.querySelector<HTMLElement>('[role="dialog"][aria-label="Workspaces"]')?.hidden)
     .to.equal(true);
   resolveCreate(new Response(JSON.stringify({
@@ -249,7 +249,7 @@ it('keeps submitted creation connected while its popover is dismissed', async ()
 
   expect(requestSignal?.aborted).to.equal(false);
   expect(workspaceStore.records.some((record) => record.workspace === 'research')).to.equal(true);
-  expect(document.activeElement).to.equal(composer);
+  expect(document.activeElement === composer).to.equal(true);
 });
 
 it('aborts a submitted creation only when its Feature disconnects', async () => {
@@ -408,7 +408,7 @@ it('uses native dialog popover controls and restores ingest-trigger focus', asyn
   await ingest.updateComplete;
   const trigger = ingest.querySelector<HTMLButtonElement>('#ingest-target-trigger')!;
   expect(trigger.tagName).to.equal('BUTTON');
-  expect(ingest.querySelector('.ingest-target-label')).to.equal(null);
+  expect(ingest.querySelector('.ingest-target-label') === null).to.equal(true);
   expect(trigger.textContent?.trim()).to.equal('Default');
   expect(trigger.getAttribute('aria-haspopup')).to.equal('dialog');
   expect(trigger.getAttribute('aria-controls')).to.equal('ingest-target-popover');
@@ -419,10 +419,8 @@ it('uses native dialog popover controls and restores ingest-trigger focus', asyn
     '[role="dialog"][aria-label="Select ingest workspace"]',
   )!;
   expect(popover.hidden).to.equal(false);
-  expect(popover.querySelector('[role="option"]')).to.equal(null);
-  expect(document.activeElement).to.equal(
-    popover.querySelector('[data-ingest-workspace-choice][aria-current="true"]'),
-  );
+  expect(popover.querySelector('[role="option"]') === null).to.equal(true);
+  expect(document.activeElement === popover.querySelector('[data-ingest-workspace-choice][aria-current="true"]'),).to.equal(true);
 
   document.dispatchEvent(new KeyboardEvent('keydown', {
     key: 'Escape', bubbles: true, cancelable: true,
@@ -445,8 +443,8 @@ it('resets the search popover across reconnect and exposes no reset action', asy
   await scope.updateComplete;
   scope.querySelector<HTMLButtonElement>('#workspace-trigger')!.click();
   await scope.updateComplete;
-  expect(scope.querySelector('[data-reset-workspace]')).to.equal(null);
-  expect(scope.querySelector('dialog')).to.equal(null);
+  expect(scope.querySelector('[data-reset-workspace]') === null).to.equal(true);
+  expect(scope.querySelector('dialog') === null).to.equal(true);
   expect(scope.textContent).not.to.contain('Reset Corpus');
   scope.remove();
   document.body.appendChild(scope);
@@ -529,7 +527,7 @@ it('restores the Files action focus when reset is cancelled', async () => {
   await waitFor(() => document.activeElement === trigger);
 
   expect(scope.querySelector<HTMLDialogElement>('#workspace-action-dialog')?.open).to.equal(false);
-  expect(document.activeElement).to.equal(trigger);
+  expect(document.activeElement === trigger).to.equal(true);
 });
 
 it('loads more workspaces with coalescing, dedup, retry, and exhaustion', async () => {
@@ -626,7 +624,7 @@ it('renders an accessible load-more workspaces control in the picker', async () 
   await scope.updateComplete;
 
   const control = scope.querySelector<HTMLButtonElement>('[data-load-older="workspaces"]');
-  expect(control).not.to.equal(null);
+  expect(control !== null).to.equal(true);
   expect(control!.type).to.equal('button');
   expect(control!.textContent?.trim()).to.equal('Load more workspaces');
 
@@ -635,7 +633,7 @@ it('renders an accessible load-more workspaces control in the picker', async () 
   await waitFor(() => scope.querySelector('[data-load-older-status="workspaces"]')?.textContent
     ?.includes('Loaded more workspaces.') ?? false);
 
-  expect(scope.querySelector('[data-load-older="workspaces"]')).to.equal(null);
+  expect(scope.querySelector('[data-load-older="workspaces"]') === null).to.equal(true);
   expect(scope.querySelector('[data-load-older-status="workspaces"]')?.textContent).to.contain(
     'Loaded more workspaces.',
   );
@@ -826,9 +824,9 @@ it('keeps the deployment default workspace resettable but not deletable', async 
   initTwoWorkspaces();
   const panel = await mountFilesFor('default', () => null);
 
-  expect(panel.querySelector('[data-delete-workspace]')).to.equal(null);
-  expect(panel.querySelector('[data-reset-workspace]')).not.to.equal(null);
-  expect(panel.querySelector('.workspace-actions-note')?.textContent?.trim())
+  expect(panel.querySelector('[data-delete-workspace]') === null).to.equal(true);
+  expect(panel.querySelector('[data-reset-workspace]') !== null).to.equal(true);
+  expect(panel.querySelector('.workspace-actions-body .dl-note')?.textContent?.trim())
     .to.equal('The default workspace can be reset but not deleted.');
 });
 

@@ -13,6 +13,10 @@ A Fire that is retried first asks whether its Run already exists, and records it
 it does: the rules judge a Run that has not been made, never one that has. A Fire the Schedule's
 owner paused or deleted before it started is cancelled, unless the owner asked for it (Run now).
 
+A Schedule that carries a check command is claimed for a check in place of a Fire: the look hands
+it to the checker (``checks.py``), which writes a Fire only for a check that started a Run or
+failed, and starts that Run through ``start`` below, under the same rules.
+
 Starting a Run applies the rules in one order, and the first that holds ends the Fire:
 
 1. the Schedule's identity must still be its owner, and still be recent enough to trust;
@@ -26,8 +30,9 @@ Starting a Run applies the rules in one order, and the first that holds ends the
 A goal Schedule's fire makes its Goal (the prompt is the objective), admits round 1, and starts
 that round as the Run through the same admission and prompt the ``/goal`` command uses, so the goal
 driver settles it as any round: a failed first round blocks the goal, and a good one goes on to the
-next. The goal's id comes from the Fire's key, so a retried Fire finds the goal it made and neither
-makes a second nor admits a second round.
+next. The goal's id is the Fire's own (``fire_goal_id``), so a retried Fire finds the goal it made and
+neither makes a second nor admits a second round, and any round of the goal says which Fire it is
+for.
 
 Nothing here retries a failed Run, and a Fire that does not start is never queued: the next slot
 is the next chance.
@@ -40,11 +45,13 @@ import logging
 import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from dlightrag.agent_modules.goals.goal import Goal, GoalError, GoalPhase
+from dlightrag.agent_modules.schedules.flag import fire_goal_id
 from dlightrag.application.access.control import AccessAction, AccessControl
 from dlightrag.application.access.principal import UserContext, owner_id_from_user
+from dlightrag.application.access.standing import StandingAgeSource
 from dlightrag.application.access.workspaces import AccessGate
 from dlightrag.application.answer.continuation.goal_rounds import goal_round_prompt
 from dlightrag.application.answer.service.contracts import ActiveRunLimitError
@@ -60,6 +67,7 @@ from dlightrag.application.runs import (
 from dlightrag.application.schedules.model import (
     Clock,
     Fire,
+    FireOrigin,
     FireState,
     Schedule,
     ScheduledConversation,
@@ -67,6 +75,8 @@ from dlightrag.application.schedules.model import (
     ScheduledTurn,
     ScheduleState,
     Target,
+    event_of,
+    plan_check,
     plan_due,
     retry_window,
     scheduled_turn_text,
@@ -75,10 +85,15 @@ from dlightrag.application.schedules.notices import (
     fire_failed_draft,
     paused_draft,
     resolve_fire_failed,
+    resolve_unconfirmed,
+    unconfirmed_draft,
 )
 from dlightrag.application.schedules.store import DueFire, ScheduleStore
 from dlightrag.application.web_conversations.models import ConversationSubmissionConflict
 from dlightrag.engine.runtime.coordinator import SettledRun
+
+if TYPE_CHECKING:
+    from dlightrag.application.schedules.checks import ScheduleChecker
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +108,17 @@ _SPEND_WINDOW = timedelta(hours=24)
 _SETTLEMENT_PATIENCE = timedelta(minutes=5)
 
 _NAMESPACE = "dlightrag-schedule-fire"
+
+#: The id no Fire has, for a question that excludes none.
+_NO_FIRE = "00000000-0000-0000-0000-000000000000"
+
+#: How many checks run at once in one process: each is a sandbox, and the look claims no more
+#: Schedules for a check than it has room to run, so none waits behind another with its lease running.
+_CHECK_CONCURRENCY = 4
+
+#: How long past its own time limit a check holds its Schedule: the time to set the sandbox up and
+#: to keep what the check changed.
+CHECK_LEASE_MARGIN = timedelta(seconds=90)
 
 
 class ScheduledTurns(Protocol):
@@ -114,10 +140,16 @@ class ScheduledTurns(Protocol):
         conversation_id: str | None,
         query: str,
         workspaces: tuple[str, ...],
-        mode: str,
         title: str,
+        timezone: str | None = None,
         goal: ScheduledGoalRound | None = None,
+        independent: bool = False,
+        confirmed_at: datetime | None = None,
     ) -> ScheduledTurn: ...
+
+    async def mark_quiet(self, *, owner_id: str, run_id: str) -> None:
+        """Keep on the turn of ``run_id`` that it told its owner nothing."""
+        ...
 
 
 class FireRuns(Protocol):
@@ -150,6 +182,18 @@ class SessionGoals(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class Authority:
+    """What a Schedule may do right now: the workspaces its owner still reads, or why it may do nothing."""
+
+    workspaces: tuple[str, ...]
+    refusal: str | None = None
+    #: Why it waits for its owner without being refused: the identity it acts as was last confirmed too long ago
+    #: (the Runtime Policy ``standing``). A refusal is for a reason only the owner can change and pauses the
+    #: Schedule; this is not one: the owner confirms it, or the age is raised, and it goes on by itself.
+    unconfirmed: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _RoundOne:
     """A goal fire that has made its goal and admitted round 1, ready to start that round."""
 
@@ -170,12 +214,6 @@ def fire_key(schedule_id: str, slot: datetime) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{_NAMESPACE}:{schedule_id}:{stamp}"))
 
 
-def _goal_id(schedule: Schedule, fire: Fire) -> str:
-    """The id of the goal one Fire makes: the same Fire always names the same goal."""
-    key = fire_key(schedule.schedule_id, fire.slot)
-    return f"goal-{uuid.uuid5(uuid.NAMESPACE_URL, f'{_NAMESPACE}-goal:{key}')}"
-
-
 class ScheduleFirer:
     """Start the Runs of due Schedules and record how each Fire went."""
 
@@ -188,6 +226,7 @@ class ScheduleFirer:
         goals: SessionGoals,
         access: AccessControl,
         settings: SchedulesSettings,
+        standing_age: StandingAgeSource,
         clock: Clock | None = None,
         notices: NoticeSink = NO_NOTICES,
     ) -> None:
@@ -197,9 +236,34 @@ class ScheduleFirer:
         self._goals = goals
         self._access = access
         self._settings = settings
+        #: How long the identity a Schedule acts as is trusted without its owner: the one rule and the one
+        #: Runtime Policy (``standing``) a conversation's recorded standing and a push subscription's principal
+        #: are held to as well, asked for when a Fire is judged and never held.
+        self._standing_age = standing_age
         self._notices = notices
         self._clock = store.now if clock is None else clock
         self._tasks: set[asyncio.Task[None]] = set()
+        self._checks: ScheduleChecker | None = None
+        #: The checks under way in this process, by Schedule: a Schedule has at most one.
+        self._checking: dict[str, asyncio.Task[None]] = {}
+
+    def bind_checks(self, checks: ScheduleChecker) -> None:
+        """Give the look the checker a Schedule that carries a check command is handed to.
+
+        It is bound after construction because the checker starts Runs through this firer.
+        """
+        self._checks = checks
+
+    async def wait_for_checks(self) -> None:
+        """Wait for the checks the look has started to end: for a caller that must see what they did."""
+        await asyncio.gather(*tuple(self._checking.values()), return_exceptions=True)
+
+    async def stop_checks(self) -> None:
+        """End the checks still running: the process is stopping, and a check is tried again."""
+        tasks = tuple(self._checking.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     # -- the look ----------------------------------------------------------------------------
 
@@ -217,13 +281,49 @@ class ScheduleFirer:
             claim = await self._store.claim_due(
                 now,
                 limit=_CLAIM_BATCH,
+                check_slots=max(_CHECK_CONCURRENCY - len(self._checking), 0),
                 fires_kept=self._settings.fires_kept,
-                plan=lambda schedule: plan_due(schedule.cadence, schedule.next_fire_at or now, now),
+                check_lease=timedelta(seconds=self._settings.check_timeout_seconds)
+                + CHECK_LEASE_MARGIN,
+                plan=lambda schedule: (
+                    plan_check(schedule.cadence, now)
+                    if schedule.check is not None
+                    else plan_due(schedule.cadence, schedule.next_fire_at or now, now)
+                ),
             )
             for due in claim.due:
                 await self._start_guarded(due)
+            for schedule in claim.checks:
+                self._begin_check(schedule)
             if claim.schedules < _CLAIM_BATCH:
                 return
+
+    def _begin_check(self, schedule: Schedule) -> None:
+        """Run one Schedule's check beside the look: it may take a while, and the look must go on.
+
+        A Schedule is checked once at a time in a process: one whose check is still under way (its
+        lease ran out first, and another look claimed it again) is left to that check, and the lease
+        the new claim took runs out by itself.
+        """
+        checks = self._checks
+        if checks is None or schedule.schedule_id in self._checking:
+            return
+
+        async def run() -> None:
+            try:
+                await checks.check(schedule)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "The check of Schedule %s failed to run; the next slot tries again",
+                    schedule.schedule_id,
+                    exc_info=True,
+                )
+
+        task = asyncio.get_running_loop().create_task(run())
+        self._checking[schedule.schedule_id] = task
+        task.add_done_callback(lambda _: self._checking.pop(schedule.schedule_id, None))
 
     async def _retry_pending(self, now: datetime) -> None:
         """Start the Fires a process wrote and died before starting, while their slot is still worth it."""
@@ -248,7 +348,9 @@ class ScheduleFirer:
             )
         except ApplicationNotFoundError:
             return
-        await self._clear_goal(schedule.owner_id, conversation.session_id, _goal_id(schedule, fire))
+        await self._clear_goal(
+            schedule.owner_id, conversation.session_id, fire_goal_id(fire.fire_id)
+        )
 
     async def _settle_lost(self, now: datetime) -> None:
         """Settle the Fires whose Run ended without the settlement observer reaching this process.
@@ -321,7 +423,9 @@ class ScheduleFirer:
             )
             if existing is not None:
                 return await self._started(fire, existing)
-            if now - fire.slot > retry_window(due.schedule.cadence, fire.slot, manual=fire.manual):
+            if now - fire.slot > retry_window(
+                due.schedule.cadence, fire.slot, manual=fire.own_slot
+            ):
                 return await self._expire(due)
         schedule, stopped = await self._reread(due)
         if schedule is None:
@@ -329,26 +433,13 @@ class ScheduleFirer:
         if stopped is not None:
             return await self._cancel(fire, stopped)
         principal = schedule.principal
-        if owner_id_from_user(principal) != schedule.owner_id:
-            return await self._refuse(
-                fire, "the identity this Schedule runs as no longer belongs to its owner"
-            )
-        max_age = timedelta(days=self._settings.principal_max_age_days)
-        if principal.auth_mode == "jwt" and now - schedule.principal_stamped_at > max_age:
-            return await self._refuse(
-                fire,
-                f"the sign-in this Schedule acts under was last confirmed more than "
-                f"{self._settings.principal_max_age_days} days ago; open the Schedule and resume "
-                "it to renew it",
-            )
-        gate = AccessGate(self._access, principal)
-        readable = await gate.authorized_workspace_ids(
-            AccessAction.WORKSPACE_QUERY, schedule.workspaces
-        )
-        workspaces = tuple(name for name in schedule.workspaces if name in readable)
-        if not workspaces:
-            return await self._refuse(fire, "its owner can no longer read any of its workspaces")
-        if busy := await self._previous_work(schedule, fire):
+        authority = await self.authority(schedule, now)
+        if authority.refusal is not None:
+            return await self.refuse(fire, authority.refusal)
+        if authority.unconfirmed is not None:
+            return await self.skip_unconfirmed(fire, authority.unconfirmed)
+        workspaces = authority.workspaces
+        if busy := await self.previous_work(schedule, fire.slot, exclude=fire.fire_id):
             return await self._end(
                 fire, FireState.SKIPPED_BUSY, reason=busy, expected=(FireState.PENDING,)
             )
@@ -362,7 +453,7 @@ class ScheduleFirer:
             schedule.owner_id, schedule.schedule_id, since=now - _SPEND_WINDOW
         )
         if spent >= schedule.max_tokens_per_day:
-            return await self._refuse(
+            return await self.refuse(
                 fire,
                 f"it used {spent} tokens in the last 24 hours, at or over its ceiling of "
                 f"{schedule.max_tokens_per_day}",
@@ -387,12 +478,18 @@ class ScheduleFirer:
                 idempotency_key=key,
                 conversation_id=conversation_id,
                 query=scheduled_turn_text(
-                    name=schedule.name, slot=fire.slot, cadence=schedule.cadence, prompt=prompt
+                    name=schedule.name,
+                    slot=fire.slot,
+                    cadence=schedule.cadence,
+                    prompt=prompt,
+                    event=event_of(fire),
                 ),
                 workspaces=workspaces,
-                mode=schedule.mode,
                 title=_title(schedule, fire),
+                timezone=schedule.cadence.zone_name,
                 goal=goal,
+                independent=schedule.independent,
+                confirmed_at=schedule.principal_stamped_at,
             )
         except SessionWorkBusyError:
             await self._drop_goal(schedule, round_one)
@@ -415,13 +512,44 @@ class ScheduleFirer:
             )
             if existing is not None:
                 return await self._started(fire, existing)
-            return await self._refuse(
+            return await self.refuse(
                 fire, "the key of its run was already used by a different request"
             )
         except (ApplicationInputError, ApplicationNotFoundError) as refused:
             await self._drop_goal(schedule, round_one)
-            return await self._refuse(fire, str(refused))
+            return await self.refuse(fire, str(refused))
         return await self._started(fire, turn)
+
+    async def authority(self, schedule: Schedule, now: datetime) -> Authority:
+        """Whether the Schedule may still act as the identity it holds, and what it may read.
+
+        The first two rules of a start, asked before a Run is made and before a check command is
+        run alike: the identity must still be its owner and recent enough to trust, and the owner
+        must still read at least one of its workspaces. The answer is read now, never remembered.
+        """
+        principal = schedule.principal
+        if owner_id_from_user(principal) != schedule.owner_id:
+            return Authority(
+                (), "the identity this Schedule runs as no longer belongs to its owner"
+            )
+        if principal.auth_mode == "jwt":
+            age = await self._standing_age()
+            if age.expired(schedule.principal_stamped_at, now):
+                return Authority(
+                    (),
+                    unconfirmed=(
+                        f"the sign-in this Schedule acts under was last confirmed more than "
+                        f"{age.days} days ago; edit it, or pause and resume it, to renew it"
+                    ),
+                )
+        gate = AccessGate(self._access, principal)
+        readable = await gate.authorized_workspace_ids(
+            AccessAction.WORKSPACE_QUERY, schedule.workspaces
+        )
+        workspaces = tuple(name for name in schedule.workspaces if name in readable)
+        if not workspaces:
+            return Authority((), "its owner can no longer read any of its workspaces")
+        return Authority(workspaces)
 
     async def _reread(self, due: DueFire) -> tuple[Schedule | None, str | None]:
         """The Schedule as it stands now, and why this Fire may no longer start (None if it may).
@@ -482,7 +610,7 @@ class ScheduleFirer:
         own, whose id the Fire's key decides. A retry finds that goal and does not make or admit
         another: it admits round 1 only when no round has been admitted.
         """
-        owner_id, goal_id = schedule.owner_id, _goal_id(schedule, fire)
+        owner_id, goal_id = schedule.owner_id, fire_goal_id(fire.fire_id)
         conversation = await self._turns.ensure_scheduled_conversation(
             caller=schedule.principal,
             idempotency_key=fire_key(schedule.schedule_id, fire.slot),
@@ -567,8 +695,10 @@ class ScheduleFirer:
         except Exception:
             logger.warning("Could not clear the goal %s of a fire that did not start", goal_id)
 
-    async def _previous_work(self, schedule: Schedule, fire: Fire) -> str | None:
-        """Why the previous Fire's work keeps this one from starting, or ``None`` when it is done.
+    async def previous_work(
+        self, schedule: Schedule, slot: datetime, *, exclude: str | None = None
+    ) -> str | None:
+        """Why the previous Fire's work keeps one at ``slot`` from starting, or ``None`` when it is done.
 
         Work is done when the previous Run has settled and the goal its Session carries is no
         longer active. A Run that settled without its Fire hearing of it is settled here. An
@@ -576,12 +706,10 @@ class ScheduleFirer:
         about to exist, and starting this one beside it would be two at once.
         """
         if await self._store.earlier_pending_fire(
-            schedule.owner_id, schedule.schedule_id, fire.slot, exclude=fire.fire_id
+            schedule.owner_id, schedule.schedule_id, slot, exclude=exclude or _NO_FIRE
         ):
             return "an earlier fire of this Schedule is still starting"
-        previous = await self._store.previous_fire(
-            schedule.owner_id, schedule.schedule_id, fire.slot
-        )
+        previous = await self._store.previous_fire(schedule.owner_id, schedule.schedule_id, slot)
         if previous is None or previous.run_id is None:
             return None
         view = await self._runs.get(owner_id=schedule.owner_id, run_id=previous.run_id)
@@ -627,7 +755,10 @@ class ScheduleFirer:
 
     async def _settle(self, fire: Fire, view: RunView) -> Fire | None:
         if view.status == "succeeded":
-            return await self._end(fire, FireState.SUCCEEDED, expected=(FireState.STARTED,))
+            ended = await self._end(fire, FireState.SUCCEEDED, expected=(FireState.STARTED,))
+            if ended is not None:
+                await self._keep_quiet(ended)
+            return ended
         if view.status == "cancelled":
             return await self._end(
                 fire,
@@ -646,7 +777,18 @@ class ScheduleFirer:
 
     # -- endings -----------------------------------------------------------------------------
 
-    async def _refuse(self, fire: Fire, reason: str) -> Fire | None:
+    async def skip_unconfirmed(self, fire: Fire, reason: str) -> Fire | None:
+        """End a Fire the identity's age kept from starting: skipped with its reason, never counted as a failure.
+
+        Nothing paused: lowering the age must not stop every Schedule of the deployment at the next slot with only
+        a hand to start it again. The Schedule goes on by itself once its owner confirms it (an edit, or a pause
+        and a resume) or the age is raised, and its owner is told once for as long as the Fires keep being skipped.
+        """
+        return await self._end(
+            fire, FireState.SKIPPED_STANDING, reason=reason, expected=(FireState.PENDING,)
+        )
+
+    async def refuse(self, fire: Fire, reason: str) -> Fire | None:
         """End a Fire refused for a reason only the owner can change: the Schedule pauses."""
         return await self._end(
             fire,
@@ -683,6 +825,37 @@ class ScheduleFirer:
             await self._tell_owner(ended, error_kind)
         return ended
 
+    async def _keep_quiet(self, fire: Fire) -> None:
+        """Keep on the turn that its Run told its owner nothing, when that is so, as the Run settles.
+
+        Only a turn the clock started, in the one conversation of a Schedule that is not a
+        goal, and that did not mark its result with ``flag_for_owner``, is quiet. A Run the owner
+        asked for ("Run now"), one an outside call or a check's output started, a round of a goal,
+        and a Run in a conversation of its own are what the owner is waiting to read, and show as
+        any turn does. Never a reason for the Fire not to end: the turn is shown as it would be.
+        """
+        if (
+            fire.origin is not FireOrigin.CLOCK
+            or fire.flag_message is not None
+            or fire.run_id is None
+        ):
+            return
+        try:
+            schedule = await self._store.get(fire.owner_id, fire.schedule_id)
+            if (
+                schedule is None
+                or schedule.target is not Target.SAME_CONVERSATION
+                or schedule.goal_max_rounds is not None
+            ):
+                return
+            await self._turns.mark_quiet(owner_id=fire.owner_id, run_id=fire.run_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "Could not keep that the turn of fire %s was quiet", fire.fire_id, exc_info=True
+            )
+
     async def _tell_owner(self, fire: Fire, error_kind: str | None) -> None:
         """Tell the owner how the ended Fire went, now that it is stored (ADR 0131).
 
@@ -691,16 +864,28 @@ class ScheduleFirer:
         Schedule's one Notice, and a failure that paused nothing is a lesser one. Nothing here
         can fail the Fire: the owner not being told costs the telling, never the Fire.
         """
-        if fire.state in (FireState.STARTED, FireState.PENDING):
+        if fire.state is FireState.PENDING:
             return
         try:
+            if fire.state is FireState.STARTED:
+                # A Run started: whatever kept the Fires from starting is over.
+                await resolve_unconfirmed(self._notices, fire.owner_id, fire.schedule_id)
+                return
             if fire.state is FireState.SUCCEEDED:
                 await resolve_fire_failed(self._notices, fire.owner_id, fire.schedule_id)
                 return
             schedule = await self._store.get(fire.owner_id, fire.schedule_id)
             if schedule is None:
                 return
-            if schedule.state is ScheduleState.PAUSED and schedule.pause_reason is not None:
+            if fire.state is FireState.SKIPPED_STANDING and schedule.state is ScheduleState.ACTIVE:
+                # Told when the skipping begins, and not again for each slot it goes on: what the
+                # Schedule's own Fires say is the record of whether its owner has been.
+                (previous,) = await self._store.list_fires(
+                    fire.owner_id, fire.schedule_id, limit=1, before=fire.slot
+                ) or [None]
+                if previous is None or previous.state is not FireState.SKIPPED_STANDING:
+                    await self._notices.raise_notice(unconfirmed_draft(schedule))
+            elif schedule.state is ScheduleState.PAUSED and schedule.pause_reason is not None:
                 await self._notices.raise_notice(paused_draft(schedule))
                 await resolve_fire_failed(self._notices, fire.owner_id, fire.schedule_id)
             elif fire.state in (FireState.FAILED, FireState.REFUSED):
@@ -723,6 +908,8 @@ def _title(schedule: Schedule, fire: Fire) -> str:
 
 
 __all__ = [
+    "CHECK_LEASE_MARGIN",
+    "Authority",
     "FireRuns",
     "ScheduleFirer",
     "ScheduledTurns",

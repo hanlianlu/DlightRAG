@@ -173,6 +173,6 @@ it('reads each answered turn of a conversation opened later once, and only the o
   await settle(feature);
 
   expect(remote.asked.sort()).to.deep.equal(['run-a', 'run-b']);
-  expect(feature.querySelectorAll('dl-memory-notice [aria-haspopup]')).to.have.length(1);
-  expect(feature.querySelector('[data-turn-id="turn-a"]')).to.not.equal(null);
+  expect(feature.querySelectorAll('dl-memory-notice [aria-haspopup]').length).to.equal(1);
+  expect(feature.querySelector('[data-turn-id="turn-a"]') !== null).to.equal(true);
 });

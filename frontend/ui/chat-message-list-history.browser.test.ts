@@ -150,7 +150,7 @@ it('Message List exposes child-agent progress and roster intent through public s
   );
   expect(actions.length).to.equal(1);
   // The live Run's entry carries the dot that its settled form does not.
-  expect(actions[0].querySelectorAll('svg')).to.have.length(1);
+  expect(actions[0].querySelectorAll('svg').length).to.equal(1);
   actions[0].click();
   expect(action).to.deep.equal({action: 'traces', runId: 'run-with-child'});
 });
@@ -199,7 +199,7 @@ it('Message List announces image state and prunes it with the owning turns', asy
   await list.updateComplete;
   list.turns = [imageTurn];
   await list.updateComplete;
-  expect(list.querySelector('[role="alert"]')).to.equal(null);
+  expect(list.querySelector('[role="alert"]') === null).to.equal(true);
   expect(Array.from(list.querySelectorAll<HTMLElement>('[role="status"]')).some(
     (element) => element.textContent?.includes('Loading Chart'),
   )).to.equal(true);
@@ -232,7 +232,7 @@ it('Message List exposes an accessible retryable Load older messages control', a
   expect(list.querySelector('[data-load-older-status="messages"]')?.textContent).to.contain(
     'could not be loaded',
   );
-  expect(button.closest('[role="log"]')).to.equal(null);
+  expect(button.closest('[role="log"]') === null).to.equal(true);
 });
 
 it('Message List keeps the final older-page announcement and moves focus into the log', async () => {
@@ -254,11 +254,11 @@ it('Message List keeps the final older-page announcement and moves focus into th
   await list.updateComplete;
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
-  expect(list.querySelector('[data-load-older="messages"]')).to.equal(null);
+  expect(list.querySelector('[data-load-older="messages"]') === null).to.equal(true);
   expect(list.querySelector('[data-load-older-status="messages"]')?.textContent).to.contain(
     'Loaded older messages',
   );
-  expect(document.activeElement).to.equal(list.querySelector('#chat-messages'));
+  expect(document.activeElement === list.querySelector('#chat-messages')).to.equal(true);
 
   list.view = {
     kind: 'ready', conversationId: 'another-page', history: [storedTurn()], lineage: null,

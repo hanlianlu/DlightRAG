@@ -67,9 +67,6 @@ class RetrieveRequest(QueryWorkspaceSelection, RetrieveRequestContract):
 
 class AnswerRequest(QueryWorkspaceSelection, AnswerRequestContract):
     filters: MetadataFilterRequest | None = None
-    """Prior conversation turns supplied by the caller. Stateless: the client
-    owns persistence and re-sends history each request; DlightRAG never stores
-    it. Feeds the planner's standalone-query rewrite and answer generation."""
 
 
 class DeleteRequest(ClientContractModel):
@@ -176,7 +173,6 @@ class EvidenceImageResponse(ClientContractModel):
     url: str
     thumbnail_url: str
     label: str
-    answer_image_sent: bool = True
 
 
 class LinkCardResponse(ClientContractModel):

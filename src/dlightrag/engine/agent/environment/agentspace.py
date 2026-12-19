@@ -8,6 +8,7 @@ read-write (ADR 0122). Only ``run`` crosses the process port.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import stat
 import tempfile
@@ -296,9 +297,74 @@ class AgentspaceEnvironment:
         self._usage_bytes = proposed_bytes
         self._quota_violation = None
 
-    async def aclose(self) -> None:
-        """Kill the Run's sandbox, if its first process created one."""
-        await self._sandbox.aclose()
+    def write_files(self, files: Sequence[tuple[Path, int, Callable[[], bytes]]]) -> None:
+        """Write several files together or none, each from the bytes its callable makes.
+
+        Each entry is a target, the size its bytes must have, and what produces them. The quota is
+        judged once for all of them before anything is read. Every file is then written to a
+        temporary file beside its target, one at a time, so only one file's bytes are held; the
+        targets are replaced only when every file has been staged. A producer that raises (its
+        source is gone), bytes of another size, or a failed write removes every temporary file and
+        every directory this call made, so no part of the set is left in the workspace.
+        """
+        targets = [target for target, _size, _produce in files]
+        for target in targets:
+            if target.is_symlink():
+                raise PathRejected("path tools never follow symbolic links")
+            if target.is_dir():
+                raise PathRejected("cannot overwrite a directory")
+        missing = {
+            directory
+            for target in targets
+            for directory in self._missing_parent_directories(target.parent)
+        }
+        replaced = sum(target.stat().st_size for target in targets if target.is_file())
+        if error := self._quota_error(
+            entries=self._usage_entries
+            + len(missing)
+            + sum(1 for target in targets if not target.is_file()),
+            total_bytes=self._usage_bytes
+            - replaced
+            + sum(size for _target, size, _produce in files),
+        ):
+            raise AgentspaceQuotaExceeded(error)
+        staged: list[tuple[Path, Path]] = []
+        made: list[Path] = []
+        try:
+            for target, size, produce in files:
+                data = produce()
+                if len(data) != size:
+                    raise OSError(f"{target.name} is not the size it was listed with")
+                for directory in self._missing_parent_directories(target.parent):
+                    if directory not in made:
+                        made.append(directory)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                descriptor, tmp_name = tempfile.mkstemp(
+                    prefix=".dlightrag-write-", dir=target.parent
+                )
+                staged.append((Path(tmp_name), target))
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            for tmp, target in staged:
+                tmp.replace(target)
+            for directory in {target.parent for _tmp, target in staged}:
+                self._fsync_directory(directory)
+        except BaseException:
+            for tmp, _target in staged:
+                tmp.unlink(missing_ok=True)
+            for directory in reversed(made):
+                with contextlib.suppress(OSError):
+                    directory.rmdir()
+            self.refresh_integrity()
+            raise
+        self._usage_entries, self._usage_bytes = self._scan_agentspace_usage()
+        self._quota_violation = None
+
+    async def aclose(self) -> bool:
+        """Kill the Run's sandbox, if its first process created one; whether it is known gone."""
+        return await self._sandbox.aclose()
 
     async def run(
         self,

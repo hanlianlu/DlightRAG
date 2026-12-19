@@ -5,7 +5,7 @@
  * The server taxonomy lives in `src/dlightrag/application/answer/errors.py`.
  * Kinds whose public message is static map to catalog copy whose English
  * source is the server message without its bracketed marker; kinds with
- * dynamic payloads (filenames, limits, mode names) keep the server message so
+ * dynamic payloads (filenames, limits) keep the server message so
  * no detail is lost. Unknown kinds and unmapped payloads fall back to the
  * server message, then to the localized generic failure copy.
  * tests/unit/test_run_error_kind_vocabulary.py locks the keys to the server.
@@ -34,13 +34,13 @@ export function answerErrorText(
 
 const RUN_ERROR_KIND_COPY: Record<string, string> = {
   unsupported_resource_capability:
-    'This request needs a resource capability that no answer mode can provide.',
-  ANSWER_RESOURCE_INVALID: 'An answer attachment or link could not be admitted safely.',
+    'This request needs a resource capability the answering model does not have.',
+  answer_resource_invalid: 'An answer attachment or link could not be admitted safely.',
   invalid_tool_configuration: 'Answer tooling is misconfigured.',
-  ANSWER_IMAGE_CAPABILITY_UNKNOWN:
+  answer_image_capability_unknown:
     'Answer-model image capability is unknown: the startup probe did not confirm image '
     + 'support. Provide a vision-capable query model or retry once the model is reachable.',
-  CURRENT_IMAGES_UNSUPPORTED:
+  current_images_unsupported:
     'Current model does not support image input. Use a vision-capable model or remove images.',
   active_run_limit:
     'You have as many answers in progress as you may run at once. '
@@ -49,6 +49,15 @@ const RUN_ERROR_KIND_COPY: Record<string, string> = {
     'Another answer in this conversation was using the agent lane. This answer did not run. '
     + 'Retry; if the other answer is still working, send this message again and it will be '
     + 'queued after that answer.',
+  answer_context_overflow:
+    'This conversation no longer fits the context window of the model, and none of its earlier '
+    + 'part can be summarized to make room. Start a new conversation, or send a shorter message.',
+  answer_compaction_failed:
+    'This conversation grew past what the model can read, and summarizing its earlier part '
+    + 'failed. Try again; if it fails again, start a new conversation.',
+  answer_output_truncated:
+    'The model reached its output limit before it wrote any answer. Try again, or ask again at '
+    + 'a lower effort.',
 };
 
 function kindSource(kind: string | null): {kind: string; source: string} | null {

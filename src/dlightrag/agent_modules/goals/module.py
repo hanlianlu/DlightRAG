@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 
 from dlightrag.agent_modules.goals.goal import BLOCKED_AFTER_ROUNDS, DEFAULT_MAX_ROUNDS, GoalPhase
@@ -16,7 +17,7 @@ from dlightrag.agent_modules.goals.tools import (
     goal_tools,
 )
 from dlightrag.engine.agent.run.agentspace import RunAgentspace, archive_carried_agentspace
-from dlightrag.engine.agent.run.bindings import ResearchToolClaim
+from dlightrag.engine.agent.run.bindings import RunToolClaim
 from dlightrag.engine.agent.run.contract import (
     NO_FACTS,
     Accepted,
@@ -28,11 +29,12 @@ from dlightrag.engine.agent.run.contract import (
     Door,
     NoFacts,
     PromptSection,
-    RunFacts,
     RunServices,
     Shape,
 )
+from dlightrag.engine.agent.run.protected_files import is_protected_file
 from dlightrag.engine.agent.run.published_artifacts import artifact_resource_id
+from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
 from dlightrag.engine.runtime.coordinator import RunSession
 from dlightrag.engine.runtime.records import PendingPublication
 
@@ -64,17 +66,23 @@ in front of you: inspect the current state instead of redoing work an earlier ro
 remains, leave a short `notes/goal.md` handoff — what is done, what is next, and any value the \
 next round cannot cheaply re-derive — and read it before continuing a round.
 
-A Skill you loaded is reference context: its documents may describe what a complete deliverable \
-looks like, which can help you scope an objective you can verify. They are not a contract, but \
-their sealed delivery gate is enforced: a skipped required read, a verifier that did not pass, or \
-a refused seal makes `update_goal complete` a refusal and leaves the goal active. A `load_skill` \
-from an earlier round remains context for this one, but delivery attestation comes from this Run's \
-own records: load the Skill again only when this Run must attach a deliverable it should attest.
+A Skill you loaded may say in its own words when its work is done; for a goal of that work, \
+that is what achieved means, and the objective you state names it. The host can check one part of \
+it, the sealed delivery: while a Skill you loaded declares a sealed artifact that this Run has \
+not attested, because its seal was refused or never made, `update_goal complete` is a refusal and \
+leaves the goal active. A delivery that passes is not the work done. A `load_skill` \
+from an earlier round remains context for this one, but its files under `skills/` are not carried: \
+load the Skill again when this Run must read or run its files or attach a deliverable it should \
+attest; that load repeats SKILL.md only if it changed. A document a Skill requires you to read \
+counts as read for the whole conversation once `read` has reached its last line, so a round does \
+not read it again; a note names only a required document no round has read yet. Delivery \
+attestation (the verifier, the seal) comes from this Run's own records.
 
-Call `get_goal` before `update_goal` — and before claiming completion — so the `goal_id` and \
-`revision` you send are current. Mark the goal complete only when the objective is actually \
-achieved and the Run's loaded sealed Skill delivery is attested; a skipped required read or an \
-unpassed verifier is a refusal to complete, not a warning to answer around; call it before you \
+`update_goal` acts on the goal as this Run last saw it, so it needs no `get_goal` first; if a human \
+changed the goal meanwhile it is refused and shows the goal as it now stands. Mark the goal complete only when the objective is actually \
+achieved (as a loaded Skill says its work is done, where it does) and the Run's loaded sealed \
+Skill delivery is attested; a refused or missing seal is a \
+refusal to complete, not a warning to answer around; call it before you \
 answer in the Run that finishes it, otherwise the platform continues with another round. Mark it blocked only when the same blocking condition has persisted \
 across at least {BLOCKED_AFTER_ROUNDS} goal rounds, put that concrete condition in \
 `blocked_reason`, and do not block before that threshold has started; difficulty, uncertainty, or \
@@ -87,16 +95,12 @@ conversation, not a new request from the user.
 
 
 @dataclass(frozen=True, slots=True)
-class GoalRound:
-    """The turn is a round the goal driver started, and the number of that round."""
+class GoalTurn:
+    """What a turn knows of its goal: the goal it was admitted with, and its round number when the
+    goal driver started it (a direct human turn has none)."""
 
-    number: int
-
-
-def goal_round(facts: RunFacts) -> int | None:
-    """The round this turn is, or ``None`` for a direct human turn."""
-    resolved = facts.resolved.get(GoalsModule.key)
-    return resolved.number if isinstance(resolved, GoalRound) else None
+    round: int | None
+    goal: tuple[str, int] | None
 
 
 class GoalsModule:
@@ -109,24 +113,47 @@ class GoalsModule:
         self._service = service
 
     async def admit(self, door: Door) -> Admission[NoFacts]:
-        return Admission(NO_FACTS if self._service is not None else None)
+        """A turn is admitted with the goal as it stands, which is what the Run has seen: a goal
+        that moves before the Run's first goal call is the Run's to be refused, not to overwrite.
+        A goal round already carries the goal its driver admitted it with."""
+        if self._service is None:
+            return Admission(None)
+        if door.continuation_kind == "goal_round" or not door.agent_session_id:
+            return Admission(NO_FACTS)
+        goal = await self._service.get(owner_id=door.owner_id, session_id=door.agent_session_id)
+        if goal is None:
+            return Admission(NO_FACTS)
+        return Admission(NO_FACTS, {"goal_id": goal.id, "goal_revision": goal.revision})
 
-    async def resolve(self, accepted: Accepted, claim: ResearchToolClaim) -> GoalRound | None:
-        """A goal round is a Run the round driver started from the durable goal, and the goal
-        tools read its number. A direct human turn has none."""
-        if (
-            self._service is None
-            or not accepted.research
-            or accepted.prepared.get("continuation_kind") != "goal_round"
-        ):
+    async def resolve(self, accepted: Accepted, claim: RunToolClaim) -> GoalTurn | None:
+        """The goal the Run was admitted with, and for a goal round its number, which the goal
+        tools read."""
+        if self._service is None:
             return None
-        current = await self._service.get(
-            owner_id=claim.owner_id,
-            session_id=str(accepted.prepared.get("agent_session_id") or ""),
+        goal_id, revision = accepted.prepared.get("goal_id"), accepted.prepared.get("goal_revision")
+        admitted = (
+            (goal_id, revision) if isinstance(goal_id, str) and isinstance(revision, int) else None
         )
+        session_id = str(accepted.prepared.get("agent_session_id") or "")
+        # A Run recovered after it changed the goal itself has seen that change: what it was
+        # admitted with is the goal as it stood when the Run began, and holding its next update to
+        # that would refuse the Run for a revision it wrote. A goal anyone else wrote since is not
+        # its own, and the admitted pair stays what it is held to.
+        own = (
+            await self._service.written_by(
+                owner_id=claim.owner_id, session_id=session_id, run_id=claim.run_id
+            )
+            if session_id
+            else None
+        )
+        if own is not None:
+            admitted = (own.id, own.revision)
+        if accepted.prepared.get("continuation_kind") != "goal_round":
+            return GoalTurn(None, admitted)
+        current = await self._service.get(owner_id=claim.owner_id, session_id=session_id)
         # Fail closed: a round whose goal is gone is still a round, so the human-only actions
         # stay refused even though there is no row to check.
-        return GoalRound(1 if current is None else current.rounds_started)
+        return GoalTurn(1 if current is None else current.rounds_started, admitted)
 
     def restore(self, accepted: Accepted, run: RunServices) -> NoFacts | None:
         return NO_FACTS if self._service is not None else None
@@ -143,13 +170,16 @@ class GoalsModule:
     def bind(self, pin: NoFacts, shape: Shape, run: RunServices) -> Bound:
         if shape.child or self._service is None:
             return Bound({})
+        resolved = run.facts.resolved.get(self.key)
+        turn = resolved if isinstance(resolved, GoalTurn) else None
         host = GoalHost(
             service=self._service,
             owner_id=run.facts.owner_id,
             run_id=run.facts.run_id,
             session_id=run.facts.session_id,
-            goal_round=goal_round(run.facts),
+            goal_round=None if turn is None else turn.round,
             completion_refusal=run.completion_refusal,
+            seen=None if turn is None else turn.goal,
         )
         return Bound({tool.name: lambda tool=tool: tool for tool in goal_tools(host=host)})
 
@@ -160,6 +190,8 @@ async def archive_completed_goal(
     bound: RunAgentspace,
     session_id: str,
     goal_service: GoalService | None,
+    protected_digests: Collection[str] = frozenset(),
+    protected_index: Callable[[], ProtectedTextIndex] | None = None,
 ) -> None:
     """Publish the finished goal's carried workspace as one Resource.
 
@@ -167,6 +199,9 @@ async def archive_completed_goal(
     rather than the process: archive exactly what a Session head carries (no scratch, no
     memory) under the Artifact handle namespace, so a later Run of this Session can adopt
     the finished state. A goal that completes without files has nothing to archive.
+
+    The archive is a download, so each file in it passes the check an Artifact does and one that
+    fails it is left out and named in the archive's note (ADR 0046).
     """
     if goal_service is None:
         return
@@ -182,7 +217,16 @@ async def archive_completed_goal(
     if goal is None or goal.phase != GoalPhase.COMPLETE:
         return
     try:
-        archive = await asyncio.to_thread(archive_carried_agentspace, bound.workspace)
+        archive = await asyncio.to_thread(
+            archive_carried_agentspace,
+            bound.workspace,
+            withheld=lambda name, data: is_protected_file(
+                name,
+                data,
+                protected_digests=protected_digests,
+                protected_index=protected_index() if protected_index else None,
+            ),
+        )
     except Exception:
         logger.warning(
             "Could not archive the completed goal workspace of run %s",

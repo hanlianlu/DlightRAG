@@ -5,7 +5,7 @@ import json
 import math
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaMode
@@ -63,6 +63,7 @@ class ToolModelFunc(Protocol):
         tools: list[ToolDefinition],
         tool_choice: ToolChoice = "auto",
         max_tokens: int | None = None,
+        stable_prefix: int | None = None,
     ) -> AssistantTurn: ...
 
 
@@ -114,6 +115,25 @@ class EvidenceSourceFact:
     source_uri: str
     title: str
     attributes: tuple[tuple[str, str], ...] = ()
+    passages: tuple[str, ...] = ()
+    """Contiguous excerpts as read, without tool instructions or cursor tokens."""
+
+
+@dataclass(frozen=True, slots=True)
+class SourceReachFact:
+    """How a call reached one Resource that has a public address: it read the original or copied it.
+
+    A call states this only when it did either; a search hit is not stated here, because the
+    Evidence a search admitted already says the Resource was seen as an excerpt. The address is the
+    Resource's own, in the form the registry holds it, and ``given_urls`` are the other addresses the
+    Run named the same Resource by (the address before a redirect), so a reader of the record finds
+    it under the one it cited.
+    """
+
+    resource_id: str
+    url: str
+    access: Literal["read", "copied"]
+    given_urls: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +154,15 @@ class ResourceAttachmentBytes:
 
 
 @dataclass(frozen=True, slots=True)
+class ResourceCopy:
+    """An explicit request to acquire a Resource for the Agentspace."""
+
+    resource_id: str | None
+    url: str | None
+    format: Literal["original", "markdown"]
+
+
+@dataclass(frozen=True, slots=True)
 class AdmittedBytes:
     """The bytes a Host's Resource admitted, as materialize copies them."""
 
@@ -146,6 +175,10 @@ class AdmittedBytes:
     sources: tuple[DeclaredSource, ...] = ()
     """What a published product was built from. Only a product attached with declared sources
     carries any, and only reopening it reads them (ADR 0052)."""
+    attachments: tuple[ResourceAttachmentBytes, ...] = ()
+    """The conversion view to settle when the copy asked for extracted text."""
+    reach: SourceReachFact | None = None
+    """That the copy reached a Resource with a public address; none for bytes with no such address."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,24 +189,21 @@ class ToolEffects:
     workspace_inventory: AgentspaceInventoryFacts | None = None
     evidence_sources: tuple[EvidenceSourceFact, ...] = ()
     attached_resources: tuple[ResourceAttachmentBytes, ...] = ()
+    reached: tuple[SourceReachFact, ...] = ()
 
 
 TOOL_SUBJECT_MAX_CHARS = 64
 """Longest Tool Subject one producer may report; the browser edge keeps its own cap."""
 
-TOOL_PROGRESS_FACT_KEYS = frozenset(
-    {"skill_path", "skill_window_start", "skill_window_end", "skill_document_chars", "sealed_skill"}
-)
+TOOL_PROGRESS_FACT_KEYS = frozenset({"sealed_skill"})
 """The scalar facts a Tool may report on an update through ``ToolResult.details``.
 
 The Runtime forwards exactly these onto the durable ``tool_progress`` event, beside the Tool's
 subject; anything else in ``details`` is never forwarded, so a Tool cannot widen what the event
-log holds by putting a key there. The keys are today ``load_skill``'s read fact — the document
-a call answered and the window of it (``engine/agent/skill_reads.py`` names and reads them) —
-and ``sealed_skill``, which ``attach_artifact`` records when a Skill's gate attests a sealed
-artifact: no other event in the log says the gate ran, so a resumed attempt can recover that
-conclusion from nowhere else. A key is added here only for a fact a reader of the record needs and
-cannot recover from anywhere else. A value must be a string, an integer or a boolean, and a string
+log holds by putting a key there. The one key today is ``sealed_skill``, which ``attach_artifact``
+records when a Skill's gate attests a sealed artifact: no other event in the log says the gate ran,
+so a resumed attempt can recover that conclusion from nowhere else. A key is added here only for a
+fact a reader of the record needs and cannot recover from anywhere else. A value must be a string, an integer or a boolean, and a string
 is bounded by ``TOOL_PROGRESS_FACT_MAX_CHARS``.
 """
 
@@ -362,6 +392,13 @@ class ToolResult:
     they say about themselves — which Web search provider answered, and what the search cost. A
     key the Runtime already owns is the Runtime's.
     """
+    reader_text: str | None = None
+    """What a reader surface shows where this result stood, when it is a protected Skill's text.
+
+    The model reads the result whole and the settled Entry keeps it whole; every projection for a
+    user or an Inspector shows this instead (ADR 0046, ADR 0061). The Tool sets it from the path
+    it read (``skill_withholding``); a Tool that says nothing leaves the fingerprint gate alone.
+    """
     facts: Mapping[str, Any] | None = None
     """Bounded structured facts this call states, for the reader's step card.
 
@@ -389,6 +426,7 @@ class ToolResult:
         is_error: bool = False,
         effects: ToolEffects = ToolEffects(),
         telemetry: Mapping[str, Any] | None = None,
+        reader_text: str | None = None,
         facts: Mapping[str, Any] | None = None,
     ) -> ToolResult:
         """Build the common text-only result without weakening typed content."""
@@ -401,6 +439,7 @@ class ToolResult:
             is_error=is_error,
             effects=effects,
             telemetry=telemetry,
+            reader_text=reader_text,
             facts=facts,
         )
 
@@ -476,8 +515,10 @@ class ToolRuntime:
 
 type ToolExecute = Callable[[BaseModel, ToolRuntime], Awaitable["ToolResult"]]
 
-type AdmittedBytesReader = Callable[[str, ToolRuntime], Awaitable[AdmittedBytes | ToolResult]]
-"""A Host's way to the bytes of one resource_id; a ToolResult it returns is its refusal."""
+type AdmittedBytesReader[Target = str | ResourceCopy] = Callable[
+    [Target, ToolRuntime], Awaitable[AdmittedBytes | ToolResult]
+]
+"""A bare handle restores held bytes only. ResourceCopy can acquire new ones."""
 
 
 def _without_titles(node: Any) -> Any:
@@ -584,7 +625,9 @@ __all__ = [
     "ExecutedTurn",
     "OBSERVED_TRUNCATED_DETAIL",
     "ResourceAttachmentBytes",
+    "ResourceCopy",
     "SourceOrder",
+    "SourceReachFact",
     "TOOL_FACTS_MAX_BYTES",
     "TOOL_FACTS_MAX_CHARS",
     "TOOL_FACTS_MAX_DEPTH",

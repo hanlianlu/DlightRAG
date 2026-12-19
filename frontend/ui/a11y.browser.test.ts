@@ -23,6 +23,8 @@ import {
   wireFire,
   wireSchedule,
 } from '../testing/schedules.ts';
+import {newRule} from '../lib/policy-draft.ts';
+import {ceilingPolicy, everythingPolicy, feedbackPolicy, limitPolicy, PolicyServer, standingPolicy} from '../testing/policies.ts';
 import {
   agentAccountsView,
   memoryPage,
@@ -52,6 +54,7 @@ import type {DlInspector} from './inspector.ts';
 import './run-dialogs.ts';
 import type {DlContinuationDialog} from './run-dialogs.ts';
 import './settings.ts';
+import type {DlSettingsPolicies} from './settings-policies.ts';
 import './theme.ts';
 import type {DlThemeControl} from './theme.ts';
 import './workspace-scope.ts';
@@ -78,7 +81,7 @@ const answerWire = {
   })),
   evidence_images: [{
     id: 'image-1', chunk_id: 'chunk-1', source_ref: '2', url: SAFE_PNG, thumbnail_url: SAFE_PNG,
-    label: 'Figure 1', answer_image_sent: true,
+    label: 'Figure 1',
   }],
   artifacts: [],
   artifact_outcome: {status: 'complete', issues: []},
@@ -187,23 +190,16 @@ it('composer has no serious axe violations with the skill menu open and a skill 
   });
 });
 
-describe('the composer\'s other menus', () => {
-  for (const picker of [
-    {name: 'answer mode', trigger: '#composer-mode', menu: '#composer-mode-menu'},
-    {name: 'agent effort', trigger: '#composer-effort', menu: '#composer-effort-menu'},
-  ]) {
-    it(`has no serious axe violations with the ${picker.name} menu open`, async () => {
-      const composer = mountInApp(document.createElement('dl-chat-composer') as DlChatComposer);
-      composer.agentEffortOffer = {levels: ['low', 'high', 'max'], default: 'high'};
-      await composer.updateComplete;
-      composer.querySelector<HTMLButtonElement>(picker.trigger)!.click();
-      await composer.updateComplete;
+it('the composer\'s agent effort menu has no serious axe violations while open', async () => {
+  const composer = mountInApp(document.createElement('dl-chat-composer') as DlChatComposer);
+  composer.agentEffortOffer = {levels: ['low', 'high', 'max'], default: 'high'};
+  await composer.updateComplete;
+  composer.querySelector<HTMLButtonElement>('#composer-effort')!.click();
+  await composer.updateComplete;
 
-      expect(composer.querySelector<HTMLElement>(picker.menu)!.hidden).to.equal(false);
-      expect(composer.querySelector(picker.trigger)!.getAttribute('aria-expanded')).to.equal('true');
-      expect(await seriousViolations(composer)).to.deep.equal([]);
-    });
-  }
+  expect(composer.querySelector<HTMLElement>('#composer-effort-menu')!.hidden).to.equal(false);
+  expect(composer.querySelector('#composer-effort')!.getAttribute('aria-expanded')).to.equal('true');
+  expect(await seriousViolations(composer)).to.deep.equal([]);
 });
 
 it('theme menu has no serious axe violations while open', async () => {
@@ -398,7 +394,7 @@ describe('what the reader presses to judge an answer', () => {
     const up = list.querySelector('[data-thumb="up"]')!.getBoundingClientRect();
     const down = list.querySelector('[data-thumb="down"]')!.getBoundingClientRect();
     const group = list.querySelector('[role="group"]')!.getBoundingClientRect();
-    const usage = list.querySelector('[class*="runUsage"]')!.getBoundingClientRect();
+    const usage = list.querySelector('[data-run-usage]')!.getBoundingClientRect();
     // The thumbs share Fork's line, before the token count on it; the reasons are the line under.
     expect(Math.abs((up.top + up.bottom) / 2 - (fork.getBoundingClientRect().top + fork.getBoundingClientRect().bottom) / 2))
       .to.be.lessThan(3);
@@ -412,7 +408,7 @@ describe('what the reader presses to judge an answer', () => {
     await setViewport({width: 1280, height: 1600});
     const list = await ratedAnswerWithReasons();
     const pair = list.querySelector<HTMLElement>('[data-layout="row"]')!;
-    const usage = list.querySelector<HTMLElement>('[class*="runUsage"]')!;
+    const usage = list.querySelector<HTMLElement>('[data-run-usage]')!;
     const fork = [...list.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Fork')!;
     const divider = (element: Element): string => {
       const style = getComputedStyle(element);
@@ -814,7 +810,7 @@ it('Agent traces has no serious axe violations as a list, narrow, with the Run q
     expect(details.getAttribute('tabindex')).to.equal('0');
     expect(details.getAttribute('aria-label')).to.equal('Run details');
     details.focus();
-    expect(document.activeElement, 'the region takes focus').to.equal(details);
+    expect(document.activeElement === details, 'the region takes focus').to.equal(true);
     expect(await seriousViolations(inspector), 'expanded').to.deep.equal([]);
   });
 });
@@ -831,7 +827,7 @@ it('Agent traces keeps its Run composition accessible when it is grouped by agen
     expect(bar.getAttribute('role')).to.equal('group');
     expect(bar.getAttribute('aria-labelledby')).to.equal('run-overview-composition');
     const current = inspector.querySelectorAll('[data-bar-segment][aria-current="true"]');
-    expect(current, 'one segment names the shown agent').to.have.length(1);
+    expect(current.length, 'one segment names the shown agent').to.equal(1);
     expect(await seriousViolations(inspector)).to.deep.equal([]);
   });
 });
@@ -846,7 +842,7 @@ it('the main agent\'s page, with its answer, evidence and earlier steps to show,
       presentation: answer, usage: {usage_details: {total_tokens: 9400}},
     }));
     await waitFor(() => inspector.querySelector('dl-agent-session dl-activity ol') !== null);
-    expect(inspector.querySelector('dl-agent-session [data-load-older="activity"]')).to.not.equal(null);
+    expect(inspector.querySelector('dl-agent-session [data-load-older="activity"]') !== null).to.equal(true);
     inspector.querySelector<HTMLElement>('dl-agent-session summary:has(+ pre)')!.click();
     inspector.querySelector<HTMLDetailsElement>('dl-agent-session details')!.open = true;
     // The Run panel's quality detail is part of the wide dock's surface, folded and open.
@@ -882,8 +878,8 @@ it('what a settled child answered can be judged from its page: the thumbs and re
       'dl-agent-session [data-thumb], dl-agent-session [data-reason], dl-agent-session [data-send]',
     )];
     // Two thumbs, five reasons and the note's Send, each as easy to hit as the dock's other controls.
-    expect(pressed).to.have.length(8);
-    expect(pressed.filter((button) => pressArea(button).height < hit - 0.5)).to.deep.equal([]);
+    expect(pressed.length).to.equal(8);
+    expect(pressed.filter((button) => pressArea(button).height < hit - 0.5).map((button) => button.outerHTML.slice(0, 80))).to.deep.equal([]);
     expect(inspector.querySelector('dl-agent-session [data-reason="too_verbose"]')!.getAttribute('aria-pressed')).to.equal('true');
     expect(await seriousViolations(inspector)).to.deep.equal([]);
   });
@@ -896,8 +892,8 @@ it('a running child with its question and activity has no serious axe violations
     await waitFor(() => inspector.querySelector('dl-agent-session dl-activity') !== null);
     await waitFor(() => inspector.querySelector('[data-switcher-current]')!.textContent!.includes('Child 1'));
     // The running child's question is a state, not a box: the Inspector only reads.
-    expect(inspector.querySelector('dl-agent-session [data-draft], dl-agent-session form')).to.equal(null);
-    expect(buttonNamed(inspector, 'Answer instead')).to.equal(null);
+    expect(inspector.querySelector('dl-agent-session [data-draft], dl-agent-session form') === null).to.equal(true);
+    expect(buttonNamed(inspector, 'Answer instead') === null).to.equal(true);
     // Every kind of step is on the page, one of them open to its whole result.
     const fold = inspector.querySelector<HTMLDetailsElement>('dl-agent-session dl-activity details');
     if (fold !== null) fold.open = true;
@@ -918,8 +914,8 @@ it('a settled child with every fold open, and a child the reader cancelled, have
     const settled = await seriousViolations(inspector);
     rowForMain(inspector);
     await open('c5');
-    expect(inspector.querySelector('dl-agent-session input[type="checkbox"]')).to.equal(null);
-    expect(inspector.querySelector('dl-agent-session form')).to.equal(null);
+    expect(inspector.querySelector('dl-agent-session input[type="checkbox"]') === null).to.equal(true);
+    expect(inspector.querySelector('dl-agent-session form') === null).to.equal(true);
     expect([...settled, ...await seriousViolations(inspector)]).to.deep.equal([]);
   });
 });
@@ -1044,6 +1040,113 @@ it('the Settings Models panes at the width of a phone have no serious violations
     for (const pane of ['connections', 'roles', 'history'] as const) {
       await panes[pane]();
       expect(await seriousViolations(dialog), `${pane} on a phone`).to.deep.equal([]);
+    }
+  } finally {
+    window.fetch = originalFetch;
+    await setViewport(originalViewport);
+  }
+});
+
+/** The Runtime policies page as an administrator reads it, every shape of form open, a refusal, a conflict, a
+ *  history and the question before a default is restored all showing: judged as one page at the width the test has. */
+async function policiesPageOpen(): Promise<{dialog: HTMLDialogElement; step: Record<'forms' | 'refusal' | 'conflict' | 'history' | 'restore', () => Promise<void>>}> {
+  const server = new PolicyServer([
+    standingPolicy({version: 'v0', policy: {max_age_days: 7}, updated_at: '2026-10-09T08:00:00Z', updated_by: 'ops@example.com'}),
+    feedbackPolicy({policy: {default: true, rules: [newRule('email', 'intern@example.com', false)]}}),
+    limitPolicy(),
+    ceilingPolicy(),
+    everythingPolicy(),
+    standingPolicy({...{key: 'gone'}, title: 'Unreadable', policy: null, unreadable: 'gone: max_age_days: wrong'}),
+  ]);
+  server.refuse.set('standing', 'max_age_days: Input should be greater than or equal to 1');
+  window.fetch = wire(server.routes()).fetch;
+  const {settings} = mountSettings();
+  settings.canManagePolicies = true;
+  const dialog = await openSettings(settings, 'policies');
+  const page = settings.querySelector<DlSettingsPolicies>('dl-settings-policies')!;
+  await waitFor(() => page.querySelector('[data-policy]') !== null);
+  const item = (key: string) => page.querySelector<HTMLElement>(`[data-policy="${key}"]`)!;
+  const open = async (key: string) => {
+    if (item(key).querySelector('form') === null) item(key).querySelector<HTMLButtonElement>('[data-open]')!.click();
+    await waitFor(() => item(key).querySelector('form') !== null);
+  };
+  return {dialog, step: {
+    forms: async () => {
+      for (const key of ['answer_feedback', 'active_answer_runs', 'agent_effort_ceiling', 'everything', 'gone']) await open(key);
+      const rule = item('answer_feedback').querySelector<HTMLInputElement>('ul[aria-label=Rules] li input')!;
+      rule.value = 'someone@example.com';
+      rule.dispatchEvent(new Event('input', {bubbles: true}));
+      await page.updateComplete;
+    },
+    refusal: async () => {
+      await open('standing');
+      const days = item('standing').querySelector<HTMLInputElement>('input[type=number]')!;
+      days.value = '0';
+      days.dispatchEvent(new Event('input', {bubbles: true}));
+      await page.updateComplete;
+      item('standing').querySelector<HTMLButtonElement>('[data-save]')!.click();
+      await waitFor(() => item('standing').querySelector('[data-refusal]') !== null);
+    },
+    conflict: async () => {
+      server.refuse.delete('standing');
+      server.writeElsewhere('standing', {max_age_days: 9});
+      item('standing').querySelector<HTMLButtonElement>('[data-save]')!.click();
+      await waitFor(() => item('standing').querySelector('[data-conflict]') !== null);
+    },
+    history: async () => {
+      item('standing').querySelector<HTMLButtonElement>('[data-history-toggle]')!.click();
+      await waitFor(() => item('standing').querySelector('[data-change]') !== null);
+    },
+    restore: async () => {
+      item('standing').querySelector<HTMLButtonElement>('[data-restore]')!.click();
+      await waitFor(() => settings.querySelector<HTMLDialogElement>('#policies-restore')!.open);
+    },
+  }};
+}
+
+it('the Settings Runtime policies page, with its forms, a refusal, a conflict and a history open, has no serious violations', async () => {
+  const originalFetch = window.fetch;
+  try {
+    const {dialog, step} = await policiesPageOpen();
+    await step.forms();
+    expect(await seriousViolations(dialog), 'every shape of form').to.deep.equal([]);
+    await step.refusal();
+    expect(await seriousViolations(dialog), 'a refusal').to.deep.equal([]);
+    await step.conflict();
+    expect(await seriousViolations(dialog), 'a conflict').to.deep.equal([]);
+    await step.history();
+    expect(await seriousViolations(dialog), 'a history').to.deep.equal([]);
+    await step.restore();
+    expect(await seriousViolations(dialog.querySelector<HTMLElement>('#policies-restore')!), 'the question before a default is restored').to.deep.equal([]);
+  } finally {window.fetch = originalFetch;}
+});
+
+it('Profile Memory\'s note while it is off and Privacy\'s statements, the design system\'s asides, have no serious violations', async () => {
+  const originalFetch = window.fetch;
+  try {
+    window.fetch = wire({
+      'GET /web/api/memory/settings': () => memorySettings(false),
+      'GET /web/api/privacy/settings': () => privacySettings(false),
+    }).fetch;
+    const {settings} = mountSettings();
+    const dialog = await openSettings(settings, 'memory');
+    await waitFor(() => settings.querySelector('dl-settings-memory .dl-aside') !== null);
+    expect(await seriousViolations(dialog), 'Profile Memory off').to.deep.equal([]);
+    await openSettings(settings, 'privacy');
+    await waitFor(() => settings.querySelector('dl-settings-privacy .dl-aside--terms') !== null);
+    expect(await seriousViolations(dialog), 'Privacy').to.deep.equal([]);
+  } finally {window.fetch = originalFetch;}
+});
+
+it('the Settings Runtime policies page at the width of a phone has no serious violations', async () => {
+  const originalFetch = window.fetch;
+  const originalViewport = {width: window.innerWidth, height: window.innerHeight};
+  try {
+    await setViewport({width: 360, height: 780});
+    const {dialog, step} = await policiesPageOpen();
+    for (const name of ['forms', 'refusal', 'conflict', 'history'] as const) {
+      await step[name]();
+      expect(await seriousViolations(dialog), `${name} on a phone`).to.deep.equal([]);
     }
   } finally {
     window.fetch = originalFetch;

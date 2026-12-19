@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse
 from dlightrag.adapters.http.browser.deps import (
     get_application,
     get_web_conversation_service,
+    request_reader,
 )
 from dlightrag.application.access.principal import (
     owner_id_from_user,
@@ -127,6 +128,7 @@ async def answer_run_step_search(
         query=q,
         limit=limit,
         before=boundary,
+        reader=await request_reader(request),
     )
     if read is None:
         raise HTTPException(status_code=404, detail="Answer run not found")

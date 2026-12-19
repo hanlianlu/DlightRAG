@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""How one Research Run leases, shares, and gives back its Agent Browser."""
+"""How one Run leases, shares, and gives back its Agent Browser."""
 
 from __future__ import annotations
 

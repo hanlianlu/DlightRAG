@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from dlightrag.engine.agent.run.bindings import ResearchToolClaim
+from dlightrag.engine.agent.run.bindings import RunToolClaim
 from dlightrag.engine.agent.session.ids import IntentId
 from dlightrag.engine.agent.session.runtime import AssembledRequest
 from dlightrag.engine.agent.tools.contracts import (
@@ -49,8 +49,8 @@ async def dispatch_fixture(
             ),
         )
     mcp.call = AsyncMock(return_value=ToolResult.text("written"))
-    bound = await service.bind_research(owner_id="a")
-    envelope = run_envelope("answer", key=key, owner="a", mode="research")
+    bound = await service.bind_run(owner_id="a")
+    envelope = run_envelope("answer", key=key, owner="a")
     envelope = replace(
         envelope,
         payload={
@@ -64,8 +64,8 @@ async def dispatch_fixture(
     claimed = await runs.claim_next(worker_id=worker)
     assert claimed is not None
     run = claimed.run
-    claim = ResearchToolClaim("a", run.run_id, worker, run.fencing_epoch, AsyncMock())
-    (tool,) = await service.restore_research(bindings=bound.bindings, claim=claim)
+    claim = RunToolClaim("a", run.run_id, worker, run.fencing_epoch, AsyncMock())
+    (tool,) = await service.restore_run(bindings=bound.bindings, claim=claim)
     runtime = ToolRuntime(
         call_id="call",
         tool_name=tool.name,
@@ -184,7 +184,7 @@ async def test_dispatch_authority_denials_send_zero_calls(denial):
         if denial == "owner":
             # Trusted claim is not replaced with any argument-supplied owner.
             with pytest.raises(ValueError):
-                await service.restore_research(
+                await service.restore_run(
                     bindings=bound.bindings, claim=replace(claim, owner_id="b")
                 )
             assert mcp.call.await_count == 0
@@ -447,7 +447,7 @@ async def test_real_pg_runtime_restart_settles_unknown_never_redispatches(crash_
             claim, worker_id="replacement", fencing_epoch=reclaimed.run.fencing_epoch
         )
         fresh = Connections(store=store, mcp=mcp, cipher=CredentialCipher(None))
-        (restored,) = await fresh.restore_research(bindings=bound.bindings, claim=fresh_claim)
+        (restored,) = await fresh.restore_run(bindings=bound.bindings, claim=fresh_claim)
         effects = Effects(
             [_assistant(text="Could not complete the requested external write; outcome unknown.")]
         )
@@ -621,14 +621,14 @@ async def test_owner_gate_reaches_real_sdk_fake_http_static_call(monkeypatch):
 
         client = PersonalMcpClient(transport_factory=lambda: httpx2.MockTransport(handler))
         fresh = Connections(store=store, mcp=client, cipher=CredentialCipher(SecretStr(KEYRING)))
-        (restored,) = await fresh.restore_research(bindings=bound.bindings, claim=claim)
+        (restored,) = await fresh.restore_run(bindings=bound.bindings, claim=claim)
         result = await restored.execute(restored.input_model.model_validate({"path": "x"}), runtime)
         assert result.text_content == "written [redacted]"
         assert len(requests) == 1
 
 
 @pytest.mark.asyncio
-async def test_research_runtime_continues_other_tools_and_reports_unavailable_part():
+async def test_a_run_continues_other_tools_and_reports_unavailable_part():
     from pydantic import BaseModel
 
     from dlightrag.adapters.postgres.answer.session_repository import PGAgentSessionRepository
@@ -880,8 +880,8 @@ async def test_resource_gate_pins_the_accepted_generation_and_live_run_fence():
 
     async with isolated_run_runtime("resource_gate") as (runs, pool):
         service, store, _mcp, view = await enabled_connection(pool)
-        bound = await service.bind_research(owner_id="a")
-        envelope = run_envelope("answer", key="rg", owner="a", mode="research")
+        bound = await service.bind_run(owner_id="a")
+        envelope = run_envelope("answer", key="rg", owner="a")
         envelope = replace(
             envelope,
             payload={
@@ -897,7 +897,7 @@ async def test_resource_gate_pins_the_accepted_generation_and_live_run_fence():
         claimed = await runs.claim_next(worker_id="worker")
         assert claimed is not None
         run = claimed.run
-        claim = ResearchToolClaim("a", run.run_id, "worker", run.fencing_epoch, AsyncMock())
+        claim = RunToolClaim("a", run.run_id, "worker", run.fencing_epoch, AsyncMock())
         runtime = ToolRuntime(
             call_id="call",
             tool_name="mcp_list_resources",

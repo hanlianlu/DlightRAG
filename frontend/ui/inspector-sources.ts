@@ -3,7 +3,7 @@
 import {msg, str} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import {repeat} from 'lit/directives/repeat.js';
-import type {PresentationSource} from '../api/conversations.ts';
+import type {PresentationSource, SourceAccess} from '../api/conversations.ts';
 import {icon} from '../design-system/index.ts';
 import {raise} from '../lib/dom.ts';
 import {LightElement} from '../lib/lit-host.ts';
@@ -126,11 +126,30 @@ export class DlInspectorSources extends LightElement {
     this.onlyChunk = null;
   }
 
+  /** What the reader is told of how far the Run reached a source: the mark, and what it means. */
+  #access(access: SourceAccess): {label: string; hint: string} {
+    switch (access) {
+      case 'read': return {
+        label: msg('Read in full', {id: 'inspectorSources.access.read'}),
+        hint: msg('The page itself was opened and read.', {id: 'inspectorSources.accessHint.read'}),
+      };
+      case 'copied': return {
+        label: msg('Copied', {id: 'inspectorSources.access.copied'}),
+        hint: msg("The page was copied into the Run's workspace.", {id: 'inspectorSources.accessHint.copied'}),
+      };
+      case 'excerpt': return {
+        label: msg('Excerpt only', {id: 'inspectorSources.access.excerpt'}),
+        hint: msg('Only the excerpts a search returned were seen.', {id: 'inspectorSources.accessHint.excerpt'}),
+      };
+    }
+  }
+
   #source(source: PresentationSource): TemplateResult {
     const expanded = this.showAll || this.expandedRef === source.id;
     const download = safeSameOriginHref(source.downloadUrl);
     const external = safeExternalHttpHref(source.sourceUrl);
     const s = sourceStyles;
+    const access = source.access === undefined ? null : this.#access(source.access);
     return html`
       <div class=${`${s['source-doc']}${expanded ? ` ${s.expanded}` : ''}`}
            data-ref=${source.id} ?data-expanded=${expanded}>
@@ -140,8 +159,12 @@ export class DlInspectorSources extends LightElement {
             <span class=${s['collapse-icon']}>${icon('disclosure', {size: 'xs'})}</span>
             <span class=${s['source-doc-title']}>${source.title}</span>
             <span class=${s['source-doc-badge']}>${source.id}</span>
-            <span class=${s['source-doc-count']}>${source.chunks.length}</span>
+            <span class="dl-note ${s['source-doc-count']}">${source.chunks.length}</span>
           </button>
+          ${access === null ? nothing : html`
+            <span class=${`dl-tag ${s['source-doc-access']}`} data-source-access=${source.access}
+                  title=${access.hint}>${access.label}</span>
+          `}
           ${download ? html`
             <a href=${download} class=${s['source-action-icon']}
                title=${msg('Download source', {id: 'inspectorSources.downloadSource'})}
@@ -173,7 +196,7 @@ export class DlInspectorSources extends LightElement {
                 <div class=${`${s['source-chunk']}${active ? ` ${s.active}` : ''}`} data-ref=${source.id}
                      data-chunk=${key} ?hidden=${hidden}>
                   <div class=${s['source-chunk-header']}>
-                    <span class=${s['source-chunk-page']}>
+                    <span class="dl-note">
                       ${chunk.pageNumber === null ? `#${key}` : `p.${chunk.pageNumber}`}
                     </span>
                   </div>

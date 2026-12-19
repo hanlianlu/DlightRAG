@@ -64,9 +64,9 @@ it('offers playback for a metadata-free prose link without requesting a player b
     return new Response(JSON.stringify(wire), {headers: {'Content-Type': 'application/json'}});
   };
   const element = await mount();
-  expect(element.querySelector('[data-video-play]')).not.to.equal(null);
+  expect(element.querySelector('[data-video-play]') !== null).to.equal(true);
   expect(element.querySelector('a')?.href).to.equal(url);
-  expect(element.querySelector('iframe')).to.equal(null);
+  expect(element.querySelector('iframe') === null).to.equal(true);
   expect(calls).to.deep.equal(['/fixture']);
 });
 
@@ -119,7 +119,7 @@ it('selecting B across Answers cancels A and a late A resolution cannot steal pl
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   // A's late answer drew nothing: no player exists but B's. Whether B's own is still there is not
   // asked, since Firefox reports the frame this page's CSP blocks as an error that removes it.
-  expect(a.querySelector('iframe')).to.equal(null);
+  expect(a.querySelector('iframe') === null).to.equal(true);
   expect([...document.querySelectorAll('iframe')].every((frame) => b.contains(frame))).to.equal(true);
   b.remove();
   expect(frameB.isConnected).to.equal(false);
@@ -134,7 +134,7 @@ it('unrelated presentation updates preserve the player and selecting another rem
   a.presentation = {...a.presentation!, linkCards: []};
   await a.updateComplete;
   await a.querySelector('dl-video-playback')?.updateComplete;
-  expect(a.querySelector('iframe')).to.equal(frame);
+  expect(a.querySelector('iframe') === frame).to.equal(true);
   const b = await mount();
   b.querySelector<HTMLButtonElement>('[data-video-play]')!.click();
   expect(frame.isConnected).to.equal(false);
@@ -153,10 +153,10 @@ it('keeps published citation occurrences and code out of playback while upgradin
   const element = await mount();
   expect(element.querySelectorAll('[data-video-play]').length).to.equal(1);
   expect(element.querySelectorAll('[data-video-card]').length).to.equal(1);
-  expect(element.querySelector('[data-video-open]')?.closest('[data-video-card]')).not.to.equal(null);
+  expect(element.querySelector('[data-video-open]')?.closest('[data-video-card]') !== null).to.equal(true);
   expect(element.querySelector('.answer-citation-link')?.textContent).to.equal('9');
-  expect(element.querySelector('.answer-citation-link')?.closest('dl-video-playback')).to.equal(null);
-  expect(element.querySelector('.citation-badge')?.closest('dl-video-playback')).to.equal(null);
+  expect(element.querySelector('.answer-citation-link')?.closest('dl-video-playback') === null).to.equal(true);
+  expect(element.querySelector('.citation-badge')?.closest('dl-video-playback') === null).to.equal(true);
   expect(element.querySelector('code')?.textContent).to.equal(url);
 });
 
@@ -171,7 +171,7 @@ it('restores the original preview card and cover when B takes over', async () =>
   const frameA = await until('iframe', a);
   expect(a.querySelector('strong')?.textContent).to.equal('Film');
   expect(a.querySelector('[data-video-media]')?.contains(frameA)).to.equal(true);
-  expect(a.querySelector('[data-video-media] img')).to.equal(null);
+  expect(a.querySelector('[data-video-media] img') === null).to.equal(true);
   expect(a.querySelector('[data-video-open]')?.getAttribute('href')).to.equal(url);
   b.querySelector<HTMLButtonElement>('[data-video-play]')!.click();
   expect(frameA.isConnected).to.equal(false);
@@ -179,7 +179,7 @@ it('restores the original preview card and cover when B takes over', async () =>
   await until('iframe', b);
   expect(a.querySelector('img')?.getAttribute('src')).to.equal(cover);
   expect(a.querySelector('strong')?.textContent).to.equal('Film');
-  expect(a.querySelector('[data-video-play]')).not.to.equal(null);
+  expect(a.querySelector('[data-video-play]') !== null).to.equal(true);
   expect(document.querySelectorAll('iframe').length).to.equal(1);
 });
 
@@ -194,7 +194,7 @@ it('can retry a failed request and replay after Stop without losing the preview 
   await until('[role="alert"]', element);
   element.querySelector<HTMLButtonElement>('[data-video-play]')!.click();
   const first = await until('iframe', element);
-  expect(element.querySelector('[role="alert"]')).to.equal(null);
+  expect(element.querySelector('[role="alert"]') === null).to.equal(true);
   element.querySelector<HTMLButtonElement>('[data-video-stop]')!.click();
   await until('[data-video-play]', element);
   element.querySelector<HTMLButtonElement>('[data-video-play]')!.click();
@@ -218,8 +218,8 @@ it('clearing an Answer cancels a pending resolver and cannot resurrect its remov
   expect(signal?.aborted).to.equal(true);
   complete(result());
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-  expect(element.querySelector('dl-video-playback')).to.equal(null);
-  expect(document.querySelector('iframe')).to.equal(null);
+  expect(element.querySelector('dl-video-playback') === null).to.equal(true);
+  expect(document.querySelector('iframe') === null).to.equal(true);
 });
 
 it('shares ownership with a Markdown Artifact Canvas and closing the Canvas tears its player down', async () => {
@@ -248,8 +248,8 @@ it('shares ownership with a Markdown Artifact Canvas and closing the Canvas tear
   canvas.close();
   await canvas.updateComplete;
   expect(frame.isConnected).to.equal(false);
-  expect(document.querySelector('iframe')).to.equal(null);
-  expect(answer.querySelector('[data-video-play]')).not.to.equal(null);
+  expect(document.querySelector('iframe') === null).to.equal(true);
+  expect(answer.querySelector('[data-video-play]') !== null).to.equal(true);
 });
 
 it('plays a registry publisher outside the three examples using the selected link permissions', async () => {
@@ -263,7 +263,7 @@ it('plays a registry publisher outside the three examples using the selected lin
     }))
     : new Response(JSON.stringify({embed_url: player, aspect_ratio: 16 / 9}));
   const element = await mount();
-  expect(element.querySelector('iframe')).to.equal(null);
+  expect(element.querySelector('iframe') === null).to.equal(true);
   element.querySelector<HTMLButtonElement>('[data-video-play]')!.click();
   const frame = await until('iframe', element) as HTMLIFrameElement;
   expect(frame.src).to.equal(player);
@@ -277,9 +277,9 @@ it('rejects an unsafe wire destination and leaves the source link and retry avai
   const element = await mount();
   element.querySelector<HTMLButtonElement>('[data-video-play]')!.click();
   await until('[role="alert"]', element);
-  expect(element.querySelector('iframe')).to.equal(null);
+  expect(element.querySelector('iframe') === null).to.equal(true);
   expect(element.querySelector('a')?.href).to.equal(url);
-  expect(element.querySelector('[data-video-play]')).not.to.equal(null);
+  expect(element.querySelector('[data-video-play]') !== null).to.equal(true);
 });
 
 function press(control: HTMLElement, key: string): void {
@@ -299,15 +299,15 @@ it('activates playback from the card cover in place without Try playback copy', 
   expect(element.textContent).to.not.include('Try playback here');
   expect(element.querySelector('[data-video-play]')?.textContent).to.not.include('Try playback here');
   const media = element.querySelector('[data-video-media]') as HTMLElement | null;
-  expect(media).not.to.equal(null);
+  expect(media !== null).to.equal(true);
   const preview = media!.querySelector('img');
   expect(preview?.getAttribute('src')).to.equal(cover);
   const play = media!.querySelector<HTMLButtonElement>('button[data-video-play]');
-  expect(play).not.to.equal(null);
+  expect(play !== null).to.equal(true);
   expect(play!.type).to.equal('button');
-  expect(play!.querySelector('a, button')).to.equal(null);
+  expect(play!.querySelector('a, button') === null).to.equal(true);
   expect(play!.getAttribute('aria-label')?.startsWith('Play')).to.equal(true);
-  expect(media!.closest('[data-video-card]')).not.to.equal(null);
+  expect(media!.closest('[data-video-card]') !== null).to.equal(true);
   const title = element.querySelector('strong');
   expect(title?.textContent).to.equal('Film');
   preview!.click();
@@ -316,7 +316,7 @@ it('activates playback from the card cover in place without Try playback copy', 
   expect(title?.isConnected).to.equal(true);
   expect(title?.textContent).to.equal('Film');
   expect(element.querySelector('[data-video-open]')?.getAttribute('href')).to.equal(url);
-  expect(element.querySelector('iframe')?.closest('[data-video-media]')).to.equal(media);
+  expect(element.querySelector('iframe')?.closest('[data-video-media]') === media).to.equal(true);
 });
 
 it('gives metadata-free links a modest card, a native Play button, and a source link that does not play', async () => {
@@ -327,21 +327,21 @@ it('gives metadata-free links a modest card, a native Play button, and a source 
   };
   const element = await mount();
   expect(element.textContent).to.not.include('Try playback here');
-  expect(element.querySelector('dl-video-playback img')).to.equal(null);
-  expect(element.querySelector('[data-video-card] [data-video-media] [data-video-preview]')).not.to.equal(null);
+  expect(element.querySelector('dl-video-playback img') === null).to.equal(true);
+  expect(element.querySelector('[data-video-card] [data-video-media] [data-video-preview]') !== null).to.equal(true);
   expect(element.textContent).to.include('Watch this');
   expect(element.textContent).to.include('YouTube');
   const play = element.querySelector<HTMLButtonElement>('[data-video-card] [data-video-media] button[data-video-play]');
-  expect(play).not.to.equal(null);
+  expect(play !== null).to.equal(true);
   expect(play!.type).to.equal('button');
-  expect(play!.querySelector('a, button')).to.equal(null);
+  expect(play!.querySelector('a, button') === null).to.equal(true);
   play!.focus();
-  expect(element.ownerDocument.activeElement).to.equal(play);
+  expect(element.ownerDocument.activeElement === play).to.equal(true);
   const beforeKeys = calls.length;
   press(play!, 'Enter');
   press(play!, ' ');
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-  expect(element.querySelector('iframe')).to.equal(null);
+  expect(element.querySelector('iframe') === null).to.equal(true);
   expect(play!.isConnected).to.equal(true);
   expect(calls.length).to.equal(beforeKeys);
   play!.click();
@@ -355,6 +355,6 @@ it('gives metadata-free links a modest card, a native Play button, and a source 
   const beforeOpen = calls.length;
   open.click();
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-  expect(element.querySelector('iframe')).to.equal(null);
+  expect(element.querySelector('iframe') === null).to.equal(true);
   expect(calls.length).to.equal(beforeOpen);
 });

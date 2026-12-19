@@ -1,11 +1,11 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The Run shapes a Research Run is composed in, and what each one declares and binds.
+"""The shapes a Run is composed in, and what each one declares and binds.
 
 A shape is one combination of capabilities. ``declared`` and ``bound`` compose it through the
 registry's Modules, and the tool-order record, made before the Modules existed, is what they
-must reproduce (ADR 0124, step 2). The flags are the ones a Run is accepted with: a Research Run
-always holds Resources and Child Sessions, and the sandbox gives it the environment's tools and
-Artifacts together.
+must reproduce (ADR 0124). The flags are the ones a Run is accepted with: a Run always holds
+Resources and Child Sessions, and the sandbox gives it the environment's tools and Artifacts
+together.
 """
 
 from __future__ import annotations
@@ -44,17 +44,24 @@ class ToolShape:
     memory: bool = False
     goals: bool = False
     schedules: bool = False
+    #: A Run a Schedule's Fire started: it holds the tool that marks its result for the owner, and
+    #: never the Schedules, which only a turn a person started holds.
+    fire: bool = False
     skills: Literal["none", "load", "publish"] = "none"
     child: bool = False
     narrow: tuple[str, ...] | None = None
 
+    def __post_init__(self) -> None:
+        if self.fire and self.schedules:
+            raise ValueError("no Run is started by a person and by a clock")
+
     @property
     def at_the_door(self) -> bool:
-        """A person's research turn can be accepted with this shape.
+        """A person's turn can be accepted with this shape.
 
-        A Child has no door, a Run without Resources or Child Sessions is not a Research Run, and
-        the vertical's research tools are only ever offered with the Schedules, to a turn a
-        person started.
+        A Child has no door, a Run without Resources or Child Sessions is not one a person's turn
+        is accepted as, and the vertical's research tools are only ever offered with the
+        Schedules, to a turn a person started. A Run a Fire started comes through the same door, as ``scheduled``.
         """
         reachable = not self.child and self.resources and self.subagents
         return reachable
@@ -126,6 +133,7 @@ SHAPES: dict[str, ToolShape] = {
     "memory": ToolShape(memory=True),
     "goals": ToolShape(goals=True),
     "schedules": ToolShape(schedules=True),
+    "fire_started": replace(EVERYTHING, schedules=False, fire=True),
     "skills_to_load": ToolShape(skills="load"),
     "skills_to_publish": ToolShape(skills="publish"),
     "everything": EVERYTHING,

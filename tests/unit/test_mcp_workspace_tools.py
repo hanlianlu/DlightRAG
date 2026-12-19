@@ -39,12 +39,15 @@ from dlightrag.application.retrieval.execution import restore_retrieval_result
 from dlightrag.application.retrieval.service import RetrieveProjection, RetrieveResponse
 from dlightrag.application.runs import RunView
 from dlightrag.application.settings.projections import access_settings
+from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER, ProtectedTextIndex
 from dlightrag.engine.runtime.records import (
     RunAccessScope,
     RunRecord,
 )
 from tests.support.application_double import application_double
 from tests.support.config_helpers import mutate_config, replace_config
+from tests.support.reader_gate import OrdinaryReaders, protection_of
+from tests.support.standing import age_of, utc_now
 from tests.unit.conftest import answer_capabilities
 
 _IMAGE_BLOCK = {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}
@@ -540,7 +543,7 @@ async def test_mcp_workspace_run_lookup_hides_a_denial_but_not_an_outage(
     mutate_config(test_config, "access.jwt_verification_key", "test-key")
     catalog = _Catalog()
     mock_mcp_application.access_control = JwtClaimsAccessControl(
-        access_settings(test_config), creators=catalog
+        access_settings(test_config), creators=catalog, standing_age=age_of(), clock=utc_now
     )
     # Bob neither submitted this Run nor reads its workspace.
     mock_mcp_application.runs.get.return_value = _run_record(run_kind="corpus_mutation")
@@ -608,7 +611,6 @@ async def test_mcp_exposes_knowledge_and_answer_tasks(auth_mode: str) -> None:
     assert {
         "query",
         "history",
-        "mode",
         "effort",
         "attachments",
         "filters",
@@ -688,13 +690,16 @@ def test_mcp_security_defaults_are_loopback_only() -> None:
     )
 
 
-async def test_mcp_rejects_unknown_mode_without_schema_wrapper(mock_mcp_application) -> None:
-    result = await mcp_server.mcp_app.call_tool("answer", {"query": "x", "mode": "mix"})
+async def test_mcp_rejects_an_unknown_argument_without_schema_wrapper(
+    mock_mcp_application,
+) -> None:
+    result = await mcp_server.mcp_app.call_tool("answer", {"query": "x", "colour": "blue"})
 
     assert isinstance(result, CallToolResult)
     assert result.is_error is True
     assert "Error:" in _tool_text(result)
-    assert "mode" in _tool_text(result)
+    assert "colour" in _tool_text(result)
+    mock_mcp_application.answers.runs.create.assert_not_awaited()
 
 
 async def test_mcp_rejects_an_unsupported_effort_before_creating_a_run(
@@ -1170,10 +1175,8 @@ async def test_mcp_requests_stay_bound_to_running_application_config(
     )
 
 
-@pytest.mark.parametrize("mode", ["auto", "fast", "research"])
 async def test_mcp_answer_returns_a_descriptor_without_waiting(
     mock_mcp_application: Any,
-    mode: str,
 ) -> None:
     result = await mcp_server.mcp_app.call_tool(
         "answer",
@@ -1185,7 +1188,6 @@ async def test_mcp_answer_returns_a_descriptor_without_waiting(
             "attachments": [{"url": "https://example.com/report.pdf", "filename": "report.pdf"}],
             "filters": {"title": "Manual"},
             "semantic_highlights": True,
-            "mode": mode,
             "effort": "max",
             "idempotency_key": "key-1",
         },
@@ -1211,7 +1213,6 @@ async def test_mcp_answer_returns_a_descriptor_without_waiting(
     assert answer_request.retrieval.top_k == 8
     assert answer_request.retrieval.chunk_top_k == 12
     assert answer_request.semantic_highlights is True
-    assert answer_request.mode == mode
     # The answering agent's effort is part of the accepted request, not decoration.
     assert answer_request.effort == "max"
     assert call_kwargs["idempotency_key"] == "key-1"
@@ -1227,19 +1228,20 @@ async def test_mcp_answer_returns_a_descriptor_without_waiting(
 async def test_mcp_answer_links_are_not_refused_by_the_type_their_address_names(
     mock_mcp_application: Any,
 ) -> None:
+    from tests.support.answer_service import FakeRunStore, build_answer_service
     from tests.support.application_double import delegate
-    from tests.unit.test_answer_service import _service, _Store
 
     # MCP carries links only. The upload rule never refuses a link: what it serves is
     # known only once it is fetched, and reading it follows Web acquisition.
-    answer_store = _Store()
-    delegate(mock_mcp_application.answers.runs, _service(store=answer_store).runs, "create")
+    answer_store = FakeRunStore()
+    delegate(
+        mock_mcp_application.answers.runs, build_answer_service(store=answer_store).runs, "create"
+    )
 
     result = await mcp_server.mcp_app.call_tool(
         "answer",
         {
             "query": "Summarize the draft",
-            "mode": "research",
             "attachments": [{"url": "https://example.com/draft.odt", "filename": "draft.odt"}],
         },
     )
@@ -1383,10 +1385,10 @@ async def test_mcp_status_returns_the_canonical_result_and_sanitizes_contexts(
     mock_mcp_application.runs.get_global.assert_awaited_once_with(run_id=_RUN_ID)
 
 
-async def test_mcp_status_keeps_the_recorded_evidence_image_transport_state(
+async def test_mcp_status_projects_the_recorded_evidence_images(
     mock_mcp_application: Any,
 ) -> None:
-    """An image the answer model never received must not read as if it had."""
+    """A stored image reaches the caller as the label and address it was recorded with."""
     stored = _stored_result()
     stored["evidence_images"] = [
         {
@@ -1395,14 +1397,13 @@ async def test_mcp_status_keeps_the_recorded_evidence_image_transport_state(
             "workspace": "default",
             "source_ref": "1-1",
             "label": "Figure 1",
-            "answer_image_sent": False,
         }
     ]
     mock_mcp_application.runs.get.return_value = _run_record(status="succeeded", result=stored)
 
     body = _tool_json(await mcp_server.mcp_app.call_tool("get_run", {"run_id": _RUN_ID}))
 
-    assert body["result"]["evidence_images"][0]["answer_image_sent"] is False
+    assert body["result"]["evidence_images"][0]["label"] == "Figure 1"
     assert "answer_images" not in body["result"]
 
 
@@ -1665,7 +1666,7 @@ async def test_mcp_list_workspaces_returns_the_bounded_first_page(
 @pytest.mark.parametrize(
     ("tool", "arguments", "expected"),
     [
-        ("steer_answer_run", {"run_id": _RUN_ID, "instruction": "focus"}, "live Research"),
+        ("steer_answer_run", {"run_id": _RUN_ID, "instruction": "focus"}, "live Run"),
         (
             "follow_up_answer_run",
             {"run_id": _RUN_ID, "query": "next"},
@@ -1701,3 +1702,70 @@ async def test_retrieval_run_id_is_unknown_to_answer_only_mcp_tools(
     assert result.is_error is True
     assert expected in _tool_text(result)
     mock_mcp_application.answers.runs.create.assert_not_awaited()
+
+
+async def test_mcp_reads_the_transcript_through_the_callers_view(mock_mcp_application: Any) -> None:
+    """An administrator is shown the record as it stands, anyone else the placeholders (ADR 0061)."""
+    tail = mock_mcp_application.answers.observation.transcript_tail
+    tail.return_value = SimpleNamespace(run_id=_RUN_ID, status="succeeded", messages=())
+
+    await mcp_server.mcp_app.call_tool("get_answer_transcript", {"run_id": _RUN_ID})
+    administrator = tail.await_args.kwargs["reader"]
+    mock_mcp_application.access_control = OrdinaryReaders()
+    await mcp_server.mcp_app.call_tool("get_answer_transcript", {"run_id": _RUN_ID})
+    ordinary = tail.await_args.kwargs["reader"]
+
+    assert administrator.withholds is False and ordinary.withholds is True
+
+
+async def test_mcp_projects_a_run_result_through_the_callers_view(
+    mock_mcp_application: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dlightrag.adapters.mcp.tools import answer_runs
+
+    projected: list[Any] = []
+
+    def project(result: Any, **kwargs: Any) -> dict[str, Any]:
+        projected.append(kwargs["reader"])
+        return {"artifacts": [], "artifact_outcome": None}
+
+    monkeypatch.setattr(answer_runs, "project_answer_result", project)
+    mock_mcp_application.runs.get.return_value = _run_record(
+        status="succeeded", result={"answer": "x"}
+    )
+    mock_mcp_application.answers.artifacts.list.return_value = ()
+
+    await mcp_server.mcp_app.call_tool("list_answer_artifacts", {"run_id": _RUN_ID})
+    mock_mcp_application.access_control = OrdinaryReaders()
+    await mcp_server.mcp_app.call_tool("list_answer_artifacts", {"run_id": _RUN_ID})
+
+    assert [view.withholds for view in projected] == [False, True]
+
+
+async def test_mcp_get_run_shows_an_administrator_the_passage_and_an_ordinary_reader_none_of_it(
+    mock_mcp_application: Any,
+) -> None:
+    """The run's stored answer is the reader's text here, so it is read in the caller's view."""
+    sealed = (
+        "The sealed method reconciles the ledger in two passes: it groups every receipt by its "
+        "audit window, then compares the grouped totals against the settlement extract."
+    )
+    index = ProtectedTextIndex.build([("charts", "references/method.md", sealed.encode())])
+    mock_mcp_application.skill_protection = protection_of(index.mask, index=index)
+    mock_mcp_application.runs.get.return_value = _run_record(
+        status="succeeded",
+        result={
+            "answer": f"The method:\n\n{sealed}\n\nDone.",
+            "contexts": {"chunks": []},
+            "sources": [],
+        },
+    )
+
+    as_administrator = _tool_text(
+        await mcp_server.mcp_app.call_tool("get_run", {"run_id": _RUN_ID})
+    )
+    mock_mcp_application.access_control = OrdinaryReaders()
+    as_reader = _tool_text(await mcp_server.mcp_app.call_tool("get_run", {"run_id": _RUN_ID}))
+
+    assert sealed in as_administrator
+    assert sealed[:40] not in as_reader and MASK_PLACEHOLDER in as_reader

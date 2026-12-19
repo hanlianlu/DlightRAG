@@ -2,27 +2,50 @@
 
 import {expect} from '@esm-bundle/chai';
 import {setLanguagePreference} from '../i18n/locale.ts';
-import {waitFor} from '../testing/dom.ts';
+import {linkStyles, waitFor} from '../testing/dom.ts';
 import {DiagramRenderer, type MermaidApi, type MermaidLoader} from './mermaid.ts';
 
 const SOURCE = 'graph TD;\nA-->B;';
 
-type Config = Parameters<MermaidApi['initialize']>[0];
+type Config = Parameters<MermaidApi['render']>[2]['config'];
 
-/** A Mermaid that draws the theme it was initialized with as the SVG's only text. */
+// What a diagram is drawn in comes from the design system's tokens, so the suite has them.
+const FOUNDATIONS = new URL('../design-system/foundations/index.css', import.meta.url).href;
+
+/** The page background a diagram is drawn for in each color mode: `--color-bg-base`, as an element paints it. */
+const background = {dark: '', light: ''};
+
+function paintedBackground(): string {
+  const probe = document.createElement('div');
+  probe.style.backgroundColor = 'var(--color-bg-base)';
+  document.body.append(probe);
+  const [r, g, b] = getComputedStyle(probe).backgroundColor.match(/\d+/g)!.map(Number);
+  probe.remove();
+  return `#${[r, g, b].map((channel) => channel.toString(16).padStart(2, '0')).join('')}`;
+}
+
+let unlinkStyles: () => void;
+before(async () => {
+  unlinkStyles = await linkStyles([FOUNDATIONS]);
+  for (const mode of ['dark', 'light'] as const) {
+    document.documentElement.dataset.colorMode = mode;
+    background[mode] = paintedBackground();
+  }
+  document.documentElement.removeAttribute('data-color-mode');
+});
+after(() => { unlinkStyles(); });
+
+/** A Mermaid that draws the page background it was told as the SVG's only text. */
 function fakeMermaid(diagramType = 'flowchart-v2', hold?: Promise<void>) {
   const configs: Config[] = [];
   const renders: string[] = [];
   const api: MermaidApi = {
-    initialize(config) {
-      configs.push(config);
-    },
-    async render(_id, source) {
+    async render(_id, source, {config}) {
       renders.push(source);
-      const theme = configs.at(-1)?.theme;
+      configs.push(config);
       await hold;
       return {
-        svg: `<svg xmlns="http://www.w3.org/2000/svg"><text>${theme}</text></svg>`,
+        svg: `<svg xmlns="http://www.w3.org/2000/svg"><text>${String(config.themeVariables?.background)}</text></svg>`,
         diagramType,
       };
     },
@@ -78,19 +101,61 @@ afterEach(async () => {
 
 it('draws a diagram in the page color mode and keeps Mermaid configured to render safely', async () => {
   setColorMode('dark');
+  const dark = background.dark;
   const mermaid = fakeMermaid();
   const host = mount(SOURCE);
 
   new DiagramRenderer(async () => mermaid.api).render(host);
   await waitFor(() => host.querySelector('figure.mermaid-figure img') !== null);
 
-  expect(host.querySelector('pre.mermaid-source')).to.equal(null);
+  expect(host.querySelector('pre.mermaid-source') === null).to.equal(true);
   expect(mermaid.configs).to.have.length(1);
-  expect(mermaid.configs[0].theme).to.equal('dark');
-  expect(mermaid.configs[0].securityLevel).to.equal('strict');
-  expect(mermaid.configs[0].flowchart?.htmlLabels).to.equal(false);
+  // The strictest level Mermaid 13 has, with every color written out (nothing for an <img> to resolve).
+  expect(mermaid.configs[0].securityLevel).to.equal('stricter');
+  expect(mermaid.configs[0].output?.cssVariables).to.equal(false);
+  expect(mermaid.configs[0].theme).to.equal('base');
+  expect(mermaid.configs[0].themeVariables?.darkMode).to.equal(true);
+  expect(mermaid.configs[0].themeVariables?.background).to.equal(dark);
   expect(await shownSvgs()).to.have.length(1);
-  expect(await shownSvgs()).to.satisfy((svgs: string[]) => svgs[0].includes('<text>dark</text>'));
+  expect(await shownSvgs()).to.satisfy((svgs: string[]) => svgs[0].includes(`<text>${dark}</text>`));
+});
+
+it('hands Mermaid the whole config with every diagram, so none depends on another', async () => {
+  setColorMode('light');
+  const mermaid = fakeMermaid();
+  const host = mount(SOURCE, 'graph LR;\nC-->D;');
+
+  new DiagramRenderer(async () => mermaid.api).render(host);
+  await waitFor(() => host.querySelectorAll('figure.mermaid-figure img').length === 2);
+
+  expect(mermaid.configs).to.have.length(2);
+  for (const config of mermaid.configs) {
+    expect(config?.securityLevel).to.equal('stricter');
+    expect(config?.themeVariables?.darkMode).to.equal(false);
+  }
+});
+
+it('gives the image the size the diagram was drawn at, and leaves it alone when Mermaid does not say', async () => {
+  setColorMode('dark');
+  const sized: MermaidApi = {
+    async render() {
+      return {svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 380.4 707.6" width="100%"><text>x</text></svg>',
+        diagramType: 'flowchart-v2', width: 380.4, height: 707.6};
+    },
+  };
+  const unsized = fakeMermaid();
+  const host = mount(SOURCE);
+  const other = mount(SOURCE);
+
+  new DiagramRenderer(async () => sized).render(host);
+  new DiagramRenderer(async () => unsized.api).render(other);
+  await waitFor(() => host.querySelector('figure.mermaid-figure img') !== null
+    && other.querySelector('figure.mermaid-figure img') !== null);
+
+  const img = host.querySelector('img')!;
+  expect([img.getAttribute('width'), img.getAttribute('height')]).to.deep.equal(['380', '708']);
+  expect(other.querySelector('img')!.hasAttribute('width')).to.equal(false);
+  expect(other.querySelector('img')!.hasAttribute('height')).to.equal(false);
 });
 
 it('redraws a mounted diagram from its source when the color mode changes', async () => {
@@ -105,20 +170,21 @@ it('redraws a mounted diagram from its source when the color mode changes', asyn
   setColorMode('light');
   await waitFor(() => shown.length === 2);
 
-  // The same figure, drawn again in the other theme from the source it kept.
-  expect(host.querySelector('figure.mermaid-figure')).to.equal(figure);
+  // The same figure, drawn again in the other mode from the source it kept.
+  expect(host.querySelector('figure.mermaid-figure') === figure).to.equal(true);
   expect(figure.querySelector('img')!.src).to.not.equal(firstSrc);
   expect(mermaid.renders).to.deep.equal([SOURCE, SOURCE]);
-  expect(mermaid.configs.map((config) => config.theme)).to.deep.equal(['dark', 'default']);
+  expect(mermaid.configs.map((config) => config?.themeVariables?.darkMode)).to.deep.equal([true, false]);
   const [dark, light] = await shownSvgs();
-  expect(dark).to.contain('<text>dark</text>');
-  expect(light).to.contain('<text>default</text>');
+  expect(dark).to.contain(`<text>${background.dark}</text>`);
+  expect(light).to.contain(`<text>${background.light}</text>`);
+  expect(background.dark).to.not.equal(background.light);
 
   // Back to the first mode: the drawing for it is still cached, so Mermaid is not asked again.
   setColorMode('dark');
   await waitFor(() => shown.length === 3);
   expect(mermaid.renders).to.have.length(2);
-  expect(await shownSvgs()).to.satisfy((svgs: string[]) => svgs[2].includes('<text>dark</text>'));
+  expect(await shownSvgs()).to.satisfy((svgs: string[]) => svgs[2].includes(`<text>${background.dark}</text>`));
 });
 
 it('leaves a diagram alone when something other than the color mode changes', async () => {
@@ -150,11 +216,11 @@ it('redraws a diagram whose color mode changed while it was being drawn', async 
   release();
   await waitFor(() => shown.length === 2);
 
-  expect(host.querySelectorAll('figure.mermaid-figure')).to.have.length(1);
-  expect(mermaid.configs.map((config) => config.theme)).to.deep.equal(['dark', 'default']);
+  expect(host.querySelectorAll('figure.mermaid-figure').length).to.equal(1);
+  expect(mermaid.configs.map((config) => config?.themeVariables?.darkMode)).to.deep.equal([true, false]);
   const [dark, light] = await shownSvgs();
-  expect(dark).to.contain('<text>dark</text>');
-  expect(light).to.contain('<text>default</text>');
+  expect(dark).to.contain(`<text>${background.dark}</text>`);
+  expect(light).to.contain(`<text>${background.light}</text>`);
 });
 
 it('does not redraw a diagram that has left the page', async () => {
@@ -189,23 +255,22 @@ it('a Mermaid that fails to load keeps every source, and the next diagram loads 
 
   // One failed attempt for the whole batch, and the readable sources stay.
   expect(loads).to.equal(1);
-  expect(host.querySelectorAll('pre.mermaid-source')).to.have.length(2);
-  expect(host.querySelector('figure')).to.equal(null);
+  expect(host.querySelectorAll('pre.mermaid-source').length).to.equal(2);
+  expect(host.querySelector('figure') === null).to.equal(true);
 
   renderer.render(host);
   await waitFor(() => host.querySelectorAll('figure.mermaid-figure').length === 2);
 
   expect(loads).to.equal(2);
-  expect(host.querySelector('pre.mermaid-source')).to.equal(null);
+  expect(host.querySelector('pre.mermaid-source') === null).to.equal(true);
 });
 
 it('a block Mermaid cannot parse keeps its source while the others are drawn', async () => {
   const mermaid = fakeMermaid();
   const api: MermaidApi = {
-    initialize: mermaid.api.initialize,
-    async render(id, source) {
+    async render(id, source, options) {
       if (source.includes('broken')) throw new Error('parse error');
-      return await mermaid.api.render(id, source);
+      return await mermaid.api.render(id, source, options);
     },
   };
   const host = mount('broken diagram', SOURCE);
@@ -213,7 +278,7 @@ it('a block Mermaid cannot parse keeps its source while the others are drawn', a
   new DiagramRenderer(async () => api).render(host);
   await waitFor(() => host.querySelector('figure.mermaid-figure') !== null);
 
-  expect(host.querySelectorAll('pre.mermaid-source')).to.have.length(1);
+  expect(host.querySelectorAll('pre.mermaid-source').length).to.equal(1);
   expect(host.querySelector('pre.mermaid-source')!.textContent).to.equal('broken diagram');
 });
 

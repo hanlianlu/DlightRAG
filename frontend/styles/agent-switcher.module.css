@@ -50,9 +50,7 @@
   }
 
   .currentState {
-    color: var(--color-text-muted);
     flex: none;
-    font-size: var(--font-size-caption);
     white-space: nowrap;
   }
 
@@ -65,9 +63,7 @@
   }
 
   .currentObjective {
-    color: var(--color-text-muted);
     flex: 1 1 auto;
-    font-size: var(--font-size-caption);
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -161,22 +157,16 @@
 
   .switcherMeta {
     align-items: center;
-    color: var(--color-text-muted);
     display: flex;
     flex-wrap: wrap;
-    font-size: var(--font-size-caption);
     gap: var(--space-tight);
   }
 
   .switcherSummary {
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 1;
-    color: var(--color-text-muted);
     display: -webkit-box;
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
     overflow: hidden;
-    overflow-wrap: anywhere;
   }
 
   .switcherPill {
@@ -195,8 +185,6 @@
 
 
   .empty {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
     margin: 0;
     padding: var(--space-tight) var(--space-inline);
   }

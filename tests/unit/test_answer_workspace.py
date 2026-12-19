@@ -29,14 +29,16 @@ from dlightrag.engine.agent.run.agentspace import (
     reclaim_discovered_run_root,
     reclaim_run_agentspace,
     run_root,
+    session_heads_root,
     write_spill_file,
 )
 from dlightrag.engine.agent.run.session_notes import SessionNotesPlane
 from dlightrag.engine.runtime.agentspace import CommittedSpillRecord, SessionNoteRecord
 from dlightrag.engine.runtime.coordinator import LeaseLostError
-from dlightrag.engine.runtime.records import DeletedRun
+from dlightrag.engine.runtime.records import DeletedRun, DeletedSession, RunDeletion
 from dlightrag.engine.runtime.settlements import InventoryPathRecord
 from tests.support.host_sandbox import HostSandboxProvider, bind_run_agentspace
+from tests.support.sweep_store import SweepStoreRows
 from tests.support.workspace_store import InMemoryWorkspaceStore
 
 
@@ -587,7 +589,7 @@ async def test_orphan_sweep_deletes_a_directory_with_no_run_row_and_keeps_one_wh
         path.mkdir(parents=True)
         (path / "marker.txt").write_text("x", encoding="utf-8")
 
-    class _Store:
+    class _Store(SweepStoreRows):
         async def get_run_global(self, *, run_id: str) -> object | None:
             if run_id == live_id:
                 return object()
@@ -627,7 +629,7 @@ async def test_a_finished_run_past_the_clock_loses_its_whole_tree(tmp_path: Path
     now = datetime.datetime(2026, 10, 11, tzinfo=datetime.UTC)
     record = SimpleNamespace(terminal=True, finished_at=now - datetime.timedelta(days=7))
 
-    class _Store:
+    class _Store(SweepStoreRows):
         async def get_run_global(self, *, run_id: str) -> object | None:
             return record
 
@@ -661,7 +663,7 @@ async def test_a_tree_is_kept_until_its_clock_says_otherwise(tmp_path: Path) -> 
         ),
     }
 
-    class _Store:
+    class _Store(SweepStoreRows):
         async def get_run_global(self, *, run_id: str) -> object | None:
             return records[run_id]
 
@@ -683,7 +685,7 @@ async def test_a_record_that_states_no_finish_keeps_its_tree(tmp_path: Path) -> 
     (workspace / "tmp").mkdir(parents=True)
     (workspace / "tmp" / "left.py").write_text("x", encoding="utf-8")
 
-    class _Store:
+    class _Store(SweepStoreRows):
         async def get_run_global(self, *, run_id: str) -> object | None:
             return SimpleNamespace(terminal=True, finished_at=None)
 
@@ -724,14 +726,47 @@ async def test_the_production_reclaimer_removes_an_answer_runs_bytes(tmp_path: P
         (root / "note.txt").write_text("x", encoding="utf-8")
 
     await AgentspaceReclaimer(tmp_path).reclaim(
-        (
-            DeletedRun(owner_id=owner, run_id=answer_id, run_kind="answer"),
-            DeletedRun(owner_id=owner, run_id=retrieval_id, run_kind="retrieval"),
+        RunDeletion(
+            runs=2,
+            artifacts=0,
+            deleted=(
+                DeletedRun(owner_id=owner, run_id=answer_id, run_kind="answer"),
+                DeletedRun(owner_id=owner, run_id=retrieval_id, run_kind="retrieval"),
+            ),
         )
     )
 
     assert not run_root(tmp_path, owner, answer_id).exists()
     assert run_root(tmp_path, owner, retrieval_id).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_retention_prune_reclaims_the_head_trees_of_the_sessions_it_removed(
+    tmp_path: Path,
+) -> None:
+    """The prune deletes a Session's rows and, with them, the files its heads carried.
+
+    Only the Sessions it names go: a surviving Session of the same owner, and another owner's
+    Session with the same id, keep their trees.
+    """
+    owner, other_owner = "owner", "other-owner"
+    gone, kept = str(uuid.uuid4()), str(uuid.uuid4())
+    gone_tree = session_heads_root(tmp_path, owner, gone)
+    kept_tree = session_heads_root(tmp_path, owner, kept)
+    others_tree = session_heads_root(tmp_path, other_owner, gone)
+    for tree in (gone_tree, kept_tree, others_tree):
+        (tree / "run-1" / "workspace").mkdir(parents=True)
+        (tree / "run-1" / "workspace" / "model.py").write_text("x", encoding="utf-8")
+
+    await AgentspaceReclaimer(tmp_path).reclaim(
+        RunDeletion(
+            runs=0, artifacts=0, sessions=(DeletedSession(owner_id=owner, session_id=gone),)
+        )
+    )
+
+    assert not gone_tree.exists()
+    assert (kept_tree / "run-1" / "workspace" / "model.py").is_file()
+    assert (others_tree / "run-1" / "workspace" / "model.py").is_file()
 
 
 @pytest.mark.asyncio
@@ -751,13 +786,19 @@ async def test_a_failed_reclaim_is_retried_by_the_next_orphan_sweep(
             raise PermissionError("simulated undeletable workspace")
         real_rmtree(path, *args, **kwargs)
 
-    class _Store:
+    class _Store(SweepStoreRows):
         async def get_run_global(self, *, run_id: str) -> object | None:
             return None
 
     reclaimer = AgentspaceReclaimer(tmp_path)
     monkeypatch.setattr(agentspace_module.shutil, "rmtree", fail_this_tree)
-    await reclaimer.reclaim((DeletedRun(owner_id=owner, run_id=run_id, run_kind="answer"),))
+    await reclaimer.reclaim(
+        RunDeletion(
+            runs=1,
+            artifacts=0,
+            deleted=(DeletedRun(owner_id=owner, run_id=run_id, run_kind="answer"),),
+        )
+    )
     assert root.exists()
 
     monkeypatch.setattr(agentspace_module.shutil, "rmtree", real_rmtree)
@@ -775,7 +816,7 @@ async def test_the_sweep_walks_every_page_of_orphans(tmp_path: Path) -> None:
         root.mkdir(parents=True)
         (root / "note.txt").write_text("x", encoding="utf-8")
 
-    class _Store:
+    class _Store(SweepStoreRows):
         async def get_run_global(self, *, run_id: str) -> object | None:
             return None
 
@@ -783,6 +824,99 @@ async def test_the_sweep_walks_every_page_of_orphans(tmp_path: Path) -> None:
 
     assert removed == 3
     assert all(not run_root(tmp_path, owner, run_id).exists() for run_id in run_ids)
+
+
+def _orphan_roots(tmp_path: Path, count: int) -> list[Path]:
+    roots = [run_root(tmp_path, "owner", str(uuid.uuid4())) for _ in range(count)]
+    for root in roots:
+        root.mkdir(parents=True)
+        (root / "note.txt").write_text("x", encoding="utf-8")
+    return roots
+
+
+@pytest.mark.asyncio
+async def test_a_database_with_no_run_at_all_sweeps_no_run_root_and_says_why(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A volume on an empty or wrong database: every root reads as an orphan, and a root with no row
+    goes at once, so without the question one sweep would take every Run's workspace."""
+    roots = _orphan_roots(tmp_path, 3)
+    asked: list[str] = []
+
+    class _Store(SweepStoreRows):
+        async def any_run(self) -> bool:
+            return False
+
+        async def get_run_global(self, *, run_id: str) -> object | None:
+            asked.append(run_id)
+            return None
+
+    with caplog.at_level("WARNING"):
+        removed = await AgentspaceReclaimer(tmp_path, page_size=2).sweep_orphans(_Store())
+
+    assert removed == 0 and asked == []
+    assert all(root.is_dir() for root in roots)
+    (record,) = [r for r in caplog.records if "holds no Run" in r.getMessage()]
+    # Counted across pages, not the first page's.
+    assert "3 Agent Workspace run root(s)" in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_a_root_with_no_row_goes_at_once_when_the_database_holds_runs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No age condition: a root only ever follows its Run's row, so one with none belongs to a Run
+    that was deleted."""
+    (root,) = _orphan_roots(tmp_path, 1)
+    questions: list[str] = []
+
+    class _Store(SweepStoreRows):
+        async def any_run(self) -> bool:
+            questions.append("any_run")
+            return True
+
+        async def get_run_global(self, *, run_id: str) -> object | None:
+            return None
+
+    with caplog.at_level("WARNING"):
+        assert await AgentspaceReclaimer(tmp_path).sweep_orphans(_Store()) == 1
+
+    assert not root.exists() and questions == ["any_run"]
+    assert not [r for r in caplog.records if "holds no Run" in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_a_database_that_cannot_say_whether_it_holds_runs_sweeps_no_run_root(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    roots = _orphan_roots(tmp_path, 2)
+
+    class _Store(SweepStoreRows):
+        async def any_run(self) -> bool:
+            raise RuntimeError("database down")
+
+        async def get_run_global(self, *, run_id: str) -> object | None:
+            return None
+
+    with caplog.at_level("WARNING"):
+        assert await AgentspaceReclaimer(tmp_path).sweep_orphans(_Store()) == 0
+
+    assert all(root.is_dir() for root in roots)
+    assert any("Failed to read Runs before" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_volume_with_no_run_roots_never_asks_whether_the_database_holds_runs(
+    tmp_path: Path,
+) -> None:
+    class _Store(SweepStoreRows):
+        async def any_run(self) -> bool:
+            raise AssertionError("nothing on the volume to judge")
+
+        async def get_run_global(self, *, run_id: str) -> object | None:
+            raise AssertionError("nothing on the volume to judge")
+
+    assert await AgentspaceReclaimer(tmp_path).sweep_orphans(_Store()) == 0
 
 
 def test_reclaim_refuses_a_path_outside_the_shard_layout(tmp_path: Path) -> None:
@@ -958,53 +1092,6 @@ async def test_a_sessions_notes_outlive_the_run_that_wrote_them(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_an_inert_hop_holds_the_memory_for_the_next_research_turn(tmp_path: Path) -> None:
-    """Fast composes no tools: it materializes memory and promotes nothing.
-
-    A hop that bound an empty workspace would pass a two-Research chain and fail this
-    one, because the note would be missing from the working copy the next turn reads.
-    """
-    owner = "owner"
-    session = "01930000-0000-7000-8000-0000000000d0"
-    research_id = "01930000-0000-7000-8000-0000000000d1"
-    fast_id = "01930000-0000-7000-8000-0000000000d2"
-    plane: dict[str, dict[str, bytes]] = {}
-    payload = b"the error was ECONNRESET on shard 4"
-    digest = hashlib.sha256(payload).hexdigest()
-
-    research_store = _claim_over(plane)
-    research = await bind_run_agentspace(
-        workspace_root=tmp_path,
-        owner_id=owner,
-        run_id=research_id,
-        fencing_epoch=1,
-        recorded_epoch=None,
-        store=research_store,
-    )
-    (research.workspace / "notes").mkdir(exist_ok=True)
-    (research.workspace / "notes" / "plan.md").write_bytes(payload)
-    notes = SessionNotesPlane(store=research_store, session_id=session)
-    notes.rebind(workspace=research.workspace, records=())
-    assert await notes.reconcile() is None
-
-    fast_store = _claim_over(plane)
-    fast = await bind_run_agentspace(
-        workspace_root=tmp_path,
-        owner_id=owner,
-        run_id=fast_id,
-        fencing_epoch=1,
-        recorded_epoch=None,
-        store=fast_store,
-        notes=await fast_store.load_session_notes(session_id=session),
-    )
-
-    fast_inventory = await fast_store.load_inventory()
-    assert [item.relative_path for item in fast_inventory] == ["notes/plan.md"]
-    assert fast_inventory[0].content_digest == digest
-    assert (fast.workspace / "notes" / "plan.md").read_bytes() == payload
-
-
-@pytest.mark.asyncio
 async def test_first_bind_records_the_materialized_notes_as_its_inventory(tmp_path: Path) -> None:
     """The epoch's Inventory is the observation of the bytes materialization wrote."""
     owner = "owner"
@@ -1087,16 +1174,44 @@ async def test_the_audit_reports_orphans_and_deletes_nothing(tmp_path: Path) -> 
         async def get_run_global(self, *, run_id: str) -> object | None:
             return object() if run_id == live_id else None
 
+        async def any_run(self) -> bool:
+            return True
+
     report = await audit_run_agentspaces(
         workspace_root=tmp_path, store=_Store(), page_size=1, sample=5
     )
 
-    assert report.roots == 2
+    assert report.trees == 2
     assert report.unreadable == 0
+    assert report.orphan_count == 1 and report.mismatch is None
     assert report.orphans == (f"{owner_shard(owner)}/{dead_id}",)
     # Nothing was deleted, and the audit said so by leaving both roots in place.
     assert run_root(tmp_path, owner, live_id).exists()
     assert run_root(tmp_path, owner, dead_id).exists()
+
+
+@pytest.mark.asyncio
+async def test_the_audit_counts_every_orphan_though_it_lists_a_sample_and_says_when_the_database_is_empty(
+    tmp_path: Path,
+) -> None:
+    from dlightrag.engine.agent.run.agentspace import audit_run_agentspaces
+
+    for _ in range(3):
+        run_root(tmp_path, "owner", str(uuid.uuid4())).mkdir(parents=True)
+
+    class _EmptyDatabase:
+        async def get_run_global(self, *, run_id: str) -> object | None:
+            return None
+
+        async def any_run(self) -> bool:
+            return False
+
+    report = await audit_run_agentspaces(workspace_root=tmp_path, store=_EmptyDatabase(), sample=1)
+
+    assert (report.trees, report.orphan_count, len(report.orphans)) == (3, 3, 1)
+    assert report.mismatch is not None
+    assert "holds no Run" in report.mismatch and "3 Agent Workspace run root(s)" in report.mismatch
+    assert "may not belong together" in report.mismatch
 
 
 def test_the_root_rule_follows_a_named_path_whatever_the_execution_mode(

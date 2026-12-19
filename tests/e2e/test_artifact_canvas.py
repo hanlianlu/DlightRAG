@@ -7,6 +7,8 @@ from urllib.parse import urlparse
 import pytest
 from playwright.sync_api import Page, Route, expect
 
+from tests.support.reader_gate import reader_of
+
 pytestmark = pytest.mark.e2e
 
 _TIMESTAMP = "2026-08-20T12:00:00Z"
@@ -141,6 +143,7 @@ def test_unpublished_link_becomes_one_unavailable_card_in_place(page: Page, tmp_
         downloadable_workspaces=None,
         visual_workspaces=None,
         run_id=_RUN_ID,
+        reader=reader_of(),
     )
     assert done.presentation is not None
     _install_history(page, done.presentation.model_dump())
@@ -204,6 +207,7 @@ def test_finalized_answer_preserves_citation_context_in_browser(page: Page) -> N
         downloadable_workspaces={"default"},
         visual_workspaces={"default"},
         run_id=_RUN_ID,
+        reader=reader_of(),
     )
     assert done.presentation is not None
     _install_history(page, done.presentation.model_dump())

@@ -19,7 +19,6 @@ from opensandbox.exceptions import (
 from opensandbox.models.sandboxes import SandboxInfo
 
 from dlightrag.adapters.opensandbox import (
-    HostSource,
     OpenSandboxProvider,
     SandboxSweeper,
     VolumeSource,
@@ -199,43 +198,12 @@ def test_the_host_backend_refuses_a_link_in_a_trees_path_as_the_volume_backend_d
     ]
 
 
-def test_a_tree_no_volume_or_host_source_holds_is_refused_at_startup(tmp_path: Path) -> None:
+def test_a_tree_no_volume_holds_is_refused_at_startup(tmp_path: Path) -> None:
     settings = host_settings(backend="volume", volumes=(VolumeSource("a", tmp_path / "a"),))
 
     require_mountable(tmp_path / "a" / "inside", settings)
     with pytest.raises(MountRefused, match="no configured volume"):
         require_mountable(tmp_path / "elsewhere", settings)
-
-
-def test_a_tree_the_host_provides_is_bound_from_the_docker_hosts_own_path(tmp_path: Path) -> None:
-    app_skills = tmp_path / "skills"
-    app_skills.mkdir()
-    workspace = tmp_path / "agentspaces" / "ws"
-    workspace.mkdir(parents=True)
-    settings = host_settings(
-        backend="volume",
-        volumes=(VolumeSource("agentspaces", tmp_path / "agentspaces"),),
-        hosts=(HostSource(app_skills, Path("/Users/me/.dlightrag/skills")),),
-    )
-    spec = _spec(workspace, DeclaredLayer(path=app_skills / "pack", capability="skills"))
-
-    _, skills = build_volumes(spec, settings)
-
-    assert skills.host is not None and skills.host.path == "/Users/me/.dlightrag/skills/pack"
-    assert skills.mount_path == str((app_skills / "pack").resolve())
-
-
-def test_a_layer_the_deployment_provides_no_source_for_is_left_out_of_every_sandbox(
-    tmp_path: Path,
-) -> None:
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
-    absent = (tmp_path / "global-skills").resolve()
-    spec = _spec(workspace, DeclaredLayer(path=absent, capability="skills (operator-global)"))
-
-    volumes = build_volumes(spec, host_settings(unmounted=frozenset({absent})))
-
-    assert [v.name for v in volumes] == ["agentspace"]
 
 
 # -- failures ---------------------------------------------------------------------------------
@@ -325,6 +293,19 @@ async def test_a_sandbox_is_killed_exactly_when_its_run_no_longer_holds_it() -> 
     ]
 
 
+async def test_a_sandbox_a_check_holds_is_left_to_the_check_and_the_services_ttl() -> None:
+    async def holds(run_id: str, epoch: int) -> bool:
+        raise AssertionError("a check holds no lease for a Run to lose")
+
+    check = SandboxBinding(
+        run_id="check-1", owner_id="o", fencing_epoch=0, egress="open", holder="check"
+    )
+    metadata = sandbox_metadata(check, host_settings())
+
+    assert metadata["holder"] == "check"
+    assert await orphans([_info("a-check", metadata)], holds) == []
+
+
 async def test_the_sweeper_lists_by_the_role_sandboxes_are_made_with_and_production_is_agent_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -397,36 +378,24 @@ async def test_a_run_holds_its_sandbox_only_while_running_with_a_live_lease_at_t
 def test_composition_projects_the_compose_volume_layout(
     test_config: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The Compose layout: each tree is the mount point of a volume, and the Skills are the host's."""
+    """The Compose layout: each tree a sandbox mounts is the mount point of a volume."""
     from dlightrag._compose import agent_layers, sandbox_settings
     from dlightrag.application.config.sections import SandboxStorageConfig
     from tests.support.config_helpers import replace_config
 
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
-    storage = SandboxStorageConfig(
-        backend="volume", global_skills_host_path="/Users/me/.dlightrag/skills"
-    )
-    replace_config(test_config, "answer.agent.sandbox.storage", storage)
-
-    settings = sandbox_settings(test_config, agent_layers(test_config, ()))
-
-    mounts = {volume.name: volume.root.resolve() for volume in settings.volumes}
-    assert mounts["dlightrag-agentspaces"] == (home / ".dlightrag/agent_workspaces").resolve()
-    assert mounts["dlightrag-owner-skills"] == (home / ".dlightrag/owner_skills").resolve()
-    (host,) = settings.hosts
-    assert host.root == (home / ".dlightrag/skills").resolve()
-    assert host.host_root == Path("/Users/me/.dlightrag/skills")
-    assert settings.unmounted == frozenset()
-    assert settings.state == "opensandbox:docker"
-
-    # Without the host's path the operator-global Skills have no source: they are left out, stated.
     replace_config(
         test_config, "answer.agent.sandbox.storage", SandboxStorageConfig(backend="volume")
     )
-    assert sandbox_settings(test_config, agent_layers(test_config, ())).unmounted == frozenset(
-        {(home / ".dlightrag/skills").resolve()}
-    )
+
+    settings = sandbox_settings(test_config, agent_layers(test_config, ()))
+
+    # Only the Agentspaces are mounted: a Run's Skills are copied into its workspace, so neither
+    # the owner's Skill shard nor the operator-global root has a volume or a host path here.
+    mounts = {volume.name: volume.root.resolve() for volume in settings.volumes}
+    assert mounts == {"dlightrag-agentspaces": (home / ".dlightrag/agent_workspaces").resolve()}
+    assert settings.state == "opensandbox:docker"
 
 
 @pytest.mark.parametrize(

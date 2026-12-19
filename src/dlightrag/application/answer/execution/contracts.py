@@ -14,7 +14,7 @@ from typing import Any, Protocol
 
 from dlightrag.application.answer.highlights import SemanticHighlightSettings
 from dlightrag.application.answer.records.routing import AnswerRoutingStore
-from dlightrag.engine.agent.run.children.persistence import ResearchRunStore
+from dlightrag.engine.agent.run.children.persistence import AgentRunStore
 from dlightrag.engine.agent.run.children.subagents import DEFAULT_CHILD_CONCURRENCY
 from dlightrag.engine.agent.run.execution.lineage import LineageResourceStore
 from dlightrag.engine.agent.run.execution.restore import RestoreStore
@@ -45,13 +45,26 @@ class AnswerExecutionStore(
     ArtifactReader,
     AnswerRoutingStore,
     EventReader,
-    ResearchRunStore,
+    AgentRunStore,
     LineageResourceStore,
     LaneStore,
     RestoreStore,
     Protocol,
 ):
-    """Answer execution persistence, including required Research child operations."""
+    """Answer execution persistence, including required child operations."""
+
+    async def branch_loaded_skills(
+        self, *, owner_id: str, session_id: str, run_id: str
+    ) -> tuple[str, ...]:
+        """The Skills the Runs before ``run_id``, on the branch of its Session it continues, loaded,
+        in the order each was last loaded."""
+        ...
+
+    async def session_skill_records(
+        self, *, owner_id: str, run_id: str, session_id: str
+    ) -> tuple[tuple[tuple[str, Mapping[str, Any]], ...], ...]:
+        """What the Runs before ``run_id``, on the branch of its Session it continues, recorded."""
+        ...
 
 
 type WorkspaceWarmer = Callable[[Sequence[str]], None]
@@ -70,7 +83,6 @@ class RawRetrieval(Protocol):
         filters: MetadataFilter | None = None,
         query_images: Sequence[Mapping[str, Any]] = (),
         image_descriptions: Sequence[str] = (),
-        preserve_query: bool | None = None,
         model_profile: ModelProfile | None = None,
     ) -> RetrievalResult: ...
 

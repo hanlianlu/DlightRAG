@@ -281,9 +281,24 @@ class AgentspaceHeadReader(Protocol):
         self, *, session_id: str, lane_id: str = "main"
     ) -> SessionAgentspaceHeadRecord | None: ...
 
-    async def load_run_agentspace_snapshot(
-        self, *, run_id: str
+    async def load_settled_agentspace_snapshot(
+        self, *, session_id: str, run_id: str
     ) -> AgentspaceSnapshotRecord | None: ...
+
+    async def adopt_fork_point_snapshot(
+        self, *, session_id: str, lane_id: str, run_id: str
+    ) -> AgentspaceSnapshotRecord | None:
+        """What the fork point ``run_id`` settled at, written as the head of ``lane_id`` if it has none.
+
+        The same answer as ``load_settled_agentspace_snapshot``. The lane's head is what keeps the
+        snapshot and what the lane's later Runs start from, in place of the fork point's chain of
+        parents, which the deletion of the conversation it came from cuts.
+        """
+        ...
+
+    async def agent_session_present(self, *, session_id: str) -> bool:
+        """Whether the Session still has a row, for the owner this adapter reads as."""
+        ...
 
     async def load_session_snapshot_run_ids(self, *, session_id: str) -> tuple[str, ...]: ...
 

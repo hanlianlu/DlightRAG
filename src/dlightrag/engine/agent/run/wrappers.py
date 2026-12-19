@@ -34,17 +34,21 @@ def apply_traits(tool: AgentTool, traits: ToolTraits, run: RunServices) -> Agent
         tool = ledger_backed(tool, run.evidence, traits.evidence)
     if traits.spill_bounded:
         tool = bounded_injected_result(tool, run.spill)
-    if traits.records_execution:
-        tool = recording_execution(tool, run.delivery_ledger)
+    if traits.records_delivery:
+        tool = recording_delivery(tool, run.delivery_ledger)
     return tool
 
 
-def recording_execution(tool: AgentTool, ledger: DeliveryLedger | None) -> AgentTool:
-    """Record one execution Tool's command for the delivery preview, and run it unchanged.
+def recording_delivery(tool: AgentTool, ledger: DeliveryLedger | None) -> AgentTool:
+    """Record the command an execution Tool ran for the delivery preview, and run it unchanged.
 
     The wrapper adds no behaviour: the Tool's declaration, result, effects and replay policy are
-    the Tool's own. Only the command line reaches the ledger, because a command that names a
-    declared verifier is the one in-loop fact a preview can state about it (ADR 0058).
+    the Tool's own. Only the command line of an execution Tool reaches the ledger here, because a
+    command that names a declared verifier is the one in-loop fact a preview can state about it
+    (ADR 0058). The facts of a ``load_skill`` and of a ``read`` (what a Skill was activated with,
+    whether its declared document was read, ADR 0057) are not recorded here: the Runtime may cut
+    the result to the model's residual capacity after the Tool returns, and the cut is part of the
+    record, so the settlement records them (``RunOrchestrator.record_settlement``).
     """
     if ledger is None:
         return tool
@@ -103,18 +107,13 @@ def ledger_backed(tool: AgentTool, evidence: EvidenceLedger, backing: EvidenceBa
         if admission.items:
             await runtime.in_source_order()
             # This Tool's own result already carries each passage's body, the excerpt's text
-            # for `read` and its pixels for `view`, so the ledger labels the passage where it
+            # for `read_resource` and its pixels for `view`, so the ledger labels the passage where it
             # stands rather than carrying it twice in one request.
             evidence.add(admission, carried_by_tool=True)
             await evidence.aflush_images()
         return result
 
     return replace(tool, execute=execute)
-
-
-#: The label of a read that continues by cursor: its text ends in a marker that is not the
-#: Resource's.
-_CONTINUED_READ = "read"
 
 
 def resource_evidence(backing: EvidenceBacking, result: ToolResult) -> Admission:
@@ -125,18 +124,15 @@ def resource_evidence(backing: EvidenceBacking, result: ToolResult) -> Admission
     source = result.effects.evidence_sources[0]
     resource_id = source.resource_id
     kind = source.source_type
+    # The handle is the Resource the Tool read, the one ``read_resource`` takes again: a search
+    # hit's own handle is written by its tool, and a corpus document has none.
     metadata = {
         "source_uri": source.source_uri,
         "source_download_locator": source.source_uri,
         "title": source.title,
+        "resource_id": resource_id,
         **dict(source.attributes),
     }
-    evidence_key = result.text_content
-    if label == _CONTINUED_READ:
-        content, marker, cursor = evidence_key.rpartition("\n[more text available; cursor=")
-        if marker and cursor.endswith("]"):
-            evidence_key = content
-    identity = hashlib.sha256(f"{label}\0{evidence_key}".encode()).hexdigest()[:16]
     ref = SourceRef(
         kind,
         str(metadata.get("title") or resource_id),
@@ -159,17 +155,14 @@ def resource_evidence(backing: EvidenceBacking, result: ToolResult) -> Admission
             page=page,
         )
 
-    if not backing.visual:
-        return Admission(
-            (
-                passage(
-                    f"{resource_id}::{label}::{identity}",
-                    f"{label}:{identity}",
-                    evidence_key if label == _CONTINUED_READ else result.text_content,
-                ),
-            )
-        )
     items: list[EvidenceItem] = []
+    if not backing.visual:
+        for text in filter(str.strip, source.passages):
+            identity = hashlib.sha256(f"{label}\0{text}".encode()).hexdigest()[:16]
+            items.append(
+                passage(f"{resource_id}::{label}::{identity}", f"{label}:{identity}", text)
+            )
+        return Admission(tuple(items))
     for attachment in tool_content_attachments(result.parts):
         viewed = attachment.source
         if viewed is None:
@@ -189,6 +182,6 @@ __all__ = [
     "apply_traits",
     "bounded_injected_result",
     "ledger_backed",
-    "recording_execution",
+    "recording_delivery",
     "resource_evidence",
 ]

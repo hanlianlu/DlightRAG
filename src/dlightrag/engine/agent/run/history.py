@@ -29,13 +29,10 @@ class HistoryProjectionTarget:
     profile: ModelProfile
     measure_input: HistoryInputMeasure
     proactive_compaction: bool = False
-    require_full_dynamic_reserve: bool = False
 
     def __post_init__(self) -> None:
         if not self.name.strip():
             raise ValueError("history projection target name must be non-empty")
-        if self.require_full_dynamic_reserve and not self.proactive_compaction:
-            raise ValueError("a full dynamic reserve requires proactive compaction")
 
     def acceptance_limit(self, context_policy: ContextPolicy = CONTEXT_POLICY) -> int:
         """The input this call is accepted and compacted against.
@@ -45,10 +42,7 @@ class HistoryProjectionTarget:
         any other call may use its model's whole hard input limit.
         """
         if self.proactive_compaction:
-            return context_policy.compaction_trigger(
-                self.profile,
-                require_full_dynamic_reserve=self.require_full_dynamic_reserve,
-            )
+            return context_policy.compaction_trigger(self.profile)
         return context_policy.hard_input_limit(self.profile)
 
 
@@ -195,10 +189,7 @@ def _resolve_target(
     allowance = max(
         0,
         min(
-            context_policy.history_allowance_cap(
-                target.profile,
-                require_full_dynamic_reserve=target.require_full_dynamic_reserve,
-            ),
+            context_policy.history_allowance_cap(target.profile),
             acceptance_limit - fixed_input,
         ),
     )

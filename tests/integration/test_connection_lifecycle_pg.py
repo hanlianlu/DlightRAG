@@ -295,8 +295,8 @@ async def test_maintenance_retains_pins_then_run_cascade_releases_tombstone():
 
     async with isolated_run_runtime("connection_gc") as (runs, pool):
         service, store, mcp, view = await enabled_connection(pool)
-        bound = await service.bind_research(owner_id="a")
-        envelope = run_envelope("answer", key="pin", owner="a", mode="research")
+        bound = await service.bind_run(owner_id="a")
+        envelope = run_envelope("answer", key="pin", owner="a")
         envelope = replace(
             envelope,
             payload={
@@ -497,7 +497,7 @@ async def test_sdk_effect_refresh_is_fenced_before_and_after_remote_io(outcome, 
             )
 
         a, b = worker(), worker()
-        (tool,) = await a.restore_research(bindings=bound.bindings, claim=claim)
+        (tool,) = await a.restore_run(bindings=bound.bindings, claim=claim)
         if outcome == "revoked-first":
             await a.change(
                 owner_id="a",
@@ -522,9 +522,7 @@ async def test_sdk_effect_refresh_is_fenced_before_and_after_remote_io(outcome, 
                     key="second",
                     worker="second-worker",
                 )
-                (second_tool,) = await b.restore_research(
-                    bindings=second[4].bindings, claim=second[5]
-                )
+                (second_tool,) = await b.restore_run(bindings=second[4].bindings, claim=second[5])
                 other = asyncio.ensure_future(
                     second_tool.execute(
                         second_tool.input_model.model_validate({"path": "x"}), second[7]
@@ -724,7 +722,7 @@ async def test_in_flight_http_call_tracks_authorization_not_secret_version(
             cipher=ring,
             oauth=PersonalOAuthClient(transport_factory=lambda: httpx2.MockTransport(remote)),
         )
-        (tool,) = await a.restore_research(bindings=bound.bindings, claim=claim)
+        (tool,) = await a.restore_run(bindings=bound.bindings, claim=claim)
         task = asyncio.ensure_future(
             tool.execute(tool.input_model.model_validate({"path": "x"}), runtime)
         )
@@ -749,7 +747,7 @@ async def test_in_flight_http_call_tracks_authorization_not_secret_version(
                         transport_factory=lambda: httpx2.MockTransport(remote)
                     ),
                 )
-                (second_tool,) = await worker.restore_research(
+                (second_tool,) = await worker.restore_run(
                     bindings=second[4].bindings, claim=second[5]
                 )
                 result = await second_tool.execute(
@@ -817,7 +815,7 @@ async def test_in_flight_http_call_tracks_authorization_not_secret_version(
                 result = await asyncio.wait_for(task, 2)
                 assert result.is_error and "unknown" in result.text_content
                 assert closed.is_set()
-                (restored,) = await a.restore_research(bindings=bound.bindings, claim=claim)
+                (restored,) = await a.restore_run(bindings=bound.bindings, claim=claim)
                 denied = await restored.execute(
                     restored.input_model.model_validate({"path": "x"}), runtime
                 )

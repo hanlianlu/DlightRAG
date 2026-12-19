@@ -54,18 +54,26 @@ class CompletedProcess:
     timed_out: bool = False
 
 
+#: What holds a sandbox: a Run, whose claim the sweeper checks, or a check, a command a Schedule runs
+#: with no Run behind it, which ends its own sandbox and has the service's TTL for the case it never
+#: got to.
+type SandboxHolder = Literal["run", "check"]
+
+
 @dataclass(frozen=True, slots=True)
 class SandboxBinding:
     """Who a sandbox belongs to: the Run, the claim that holds it, and the egress it was accepted with.
 
     The sweeper kills a sandbox whose Run no longer holds a live lease at this epoch, so the
-    epoch is part of the sandbox's identity and not only its metadata.
+    epoch is part of the sandbox's identity and not only its metadata. A check's sandbox names
+    itself in ``run_id`` and holds no lease: the sweeper leaves it to its holder.
     """
 
     run_id: str
     owner_id: str
     fencing_epoch: int
     egress: EgressProfile
+    holder: SandboxHolder = "run"
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,8 +127,13 @@ class ProcessSandbox(Protocol):
         on_output: ProcessOutputSink | None = None,
     ) -> CompletedProcess: ...
 
-    async def aclose(self) -> None:
-        """Kill the sandbox, if one was created. Idempotent; the Run settles after it."""
+    async def aclose(self) -> bool:
+        """Kill the sandbox, if one was created. Idempotent; the Run settles after it.
+
+        ``True`` when none is left: there never was one, or the service has it gone. ``False`` when
+        a kill was not confirmed, which a Run only logs and a check, whose process could still be
+        changing its files, does not forgive.
+        """
         ...
 
 
@@ -172,6 +185,7 @@ __all__ = [
     "ProcessSandbox",
     "SandboxBinding",
     "SandboxCommandError",
+    "SandboxHolder",
     "SandboxProvider",
     "SandboxRefused",
     "SandboxSpec",

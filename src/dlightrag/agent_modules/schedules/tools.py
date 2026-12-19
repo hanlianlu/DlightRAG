@@ -86,7 +86,6 @@ class ScheduleRecord:
     schedule_id: str
     name: str
     prompt: str
-    mode: str
     target: str
     workspaces: tuple[str, ...]
     zone: str
@@ -97,6 +96,10 @@ class ScheduleRecord:
     next_fire_at: datetime | None
     #: Set only on a goal Schedule the owner made; the tools never set or change it.
     goal_max_rounds: int | None = None
+    #: The command each slot runs in place of a run, when the Schedule carries one.
+    check: str | None = None
+    #: Whether every run it starts is independent of the owner's other conversations; fixed when it is made.
+    independent: bool = False
 
 
 class RunSchedules(Protocol):
@@ -115,8 +118,9 @@ class RunSchedules(Protocol):
         zone: str,
         cron: str | None,
         at: datetime | None,
-        mode: str,
         target: str,
+        check: str | None,
+        independent: bool,
     ) -> ScheduleRecord: ...
 
     async def update(
@@ -128,11 +132,11 @@ class RunSchedules(Protocol):
         name: str | None,
         prompt: str | None,
         workspaces: Sequence[str] | None,
-        mode: str | None,
         zone: str | None,
         cron: str | None,
         at: datetime | None,
         paused: bool | None,
+        check: str | None,
     ) -> ScheduleRecord: ...
 
     async def delete(self, *, owner_id: str, run_id: str, schedule_id: str) -> ScheduleRecord: ...
@@ -170,6 +174,9 @@ class ScheduleHost:
     #: Whether this Run has made its one Schedule. Text the Run read can ask for a recurring
     #: instruction, so a second one waits for the user to say so.
     created: bool = False
+    #: Whether this Run was accepted independent of the owner's other conversations: a Schedule it makes is
+    #: too, whatever the call asks, so no Run can start work that reaches what it was kept from.
+    independent: bool = False
 
 
 class When(BaseModel):
@@ -200,6 +207,22 @@ class When(BaseModel):
         return self
 
 
+#: A check command is a line of shell the Agent wrote, normally the call of a script it keeps in the
+#: workspace. It is stored and shown whole, so it is bounded.
+CHECK_COMMAND_MAX_CHARS = 2_000
+
+#: What the model reads of a check command, where it sets one: what runs, when a run starts, and how to
+#: write one that can be trusted to stay quiet: the same advice a monitor script is given.
+_CHECK_FIELD = (
+    "A shell command each slot runs instead of a run, in this conversation's workspace, with no "
+    "model call; a run starts only when it prints, and is given the output as data. Print only "
+    "what needs handling, and print failures too (an unreadable source, an error): silence reads "
+    "as nothing to do. Retry transient network failures inside it; keep its state in workspace "
+    "files. Needs same_conversation and a recurrence; the first run is an ordinary "
+    "one: write and test the script there, then attach it."
+)
+
+
 class ListSchedulesArgs(BaseModel):
     """Arguments for `list_schedules`; it takes none."""
 
@@ -218,14 +241,22 @@ class CreateScheduleArgs(BaseModel):
         description="Narrow the workspaces each run reads to some of this conversation's own. "
         "Leave it out to use all of them.",
     )
-    mode: Literal["research", "fast"] = Field(
-        default="research", description="research is the default; fast answers in one pass."
-    )
     target: Literal["new_conversation", "same_conversation"] = Field(
         default="new_conversation",
-        description="new_conversation opens a conversation for each run; same_conversation opens "
-        "one conversation at the first run (not this chat) and makes each run its next turn, so "
-        "notes and memory carry from run to run.",
+        description="new_conversation: each run is in a conversation of its own. "
+        "same_conversation: one conversation, opened at the first run (not this chat), each run "
+        "its next turn, so files, notes and memory carry over; choose it when a run should build "
+        "on the last.",
+    )
+    check: str | None = Field(
+        default=None, max_length=CHECK_COMMAND_MAX_CHARS, description=_CHECK_FIELD
+    )
+    independent: bool = Field(
+        default=False,
+        description="true: every run it starts has no way to read, copy from or message the user's "
+        "other conversations and reads no message sent to its conversation. It is fixed when the "
+        "Schedule is made, and a Schedule made in an independent run is always independent: false "
+        "does not change that.",
     )
 
 
@@ -243,10 +274,15 @@ class UpdateScheduleArgs(BaseModel):
     workspaces: list[str] | None = Field(
         default=None, description="The workspaces each run reads, from this conversation's own."
     )
-    mode: Literal["research", "fast"] | None = Field(default=None, description="The new mode.")
     paused: bool | None = Field(
         default=None,
         description="true pauses the Schedule, false resumes it. Leave it out to keep it.",
+    )
+    check: str | None = Field(
+        default=None,
+        max_length=CHECK_COMMAND_MAX_CHARS,
+        description="The check command to set or replace; an empty string removes it. "
+        + _CHECK_FIELD,
     )
 
 
@@ -260,7 +296,7 @@ _WEEKDAYS = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "
 _DAY_LIST = re.compile(r"[0-7](,[0-7])*")
 
 
-def _local(instant: datetime, zone: str) -> str:
+def local_time(instant: datetime, zone: str) -> str:
     return f"{instant.astimezone(ZoneInfo(zone)):%a %Y-%m-%d %H:%M} {zone}"
 
 
@@ -291,7 +327,7 @@ def _cron_words(cron: str) -> str | None:
 def describe_cadence(record: ScheduleRecord) -> str:
     """The cadence in words, with its zone, so the model can say it back to the user."""
     if record.cron is None:
-        return f"once, on {_local(record.at, record.zone)}" if record.at else "at no set time"
+        return f"once, on {local_time(record.at, record.zone)}" if record.at else "at no set time"
     words = _cron_words(record.cron)
     spelled = f'cron "{record.cron}"'
     if words is None:
@@ -299,13 +335,14 @@ def describe_cadence(record: ScheduleRecord) -> str:
     return f"{words}, {record.zone} time ({spelled})"
 
 
-def _next_run(record: ScheduleRecord) -> str:
+def next_run_words(record: ScheduleRecord) -> str:
+    """When the Schedule next runs, in words, or why it does not."""
     if record.state == "active" and record.next_fire_at is not None:
-        return f"{_local(record.next_fire_at, record.zone)} ({record.next_fire_at.astimezone(UTC):%Y-%m-%d %H:%M} UTC)"
+        return f"{local_time(record.next_fire_at, record.zone)} ({record.next_fire_at.astimezone(UTC):%Y-%m-%d %H:%M} UTC)"
     if record.state == "paused":
         reason = f": {record.pause_reason}" if record.pause_reason else ""
         return f"none while it is paused{reason}"
-    return "none, its one time has passed"
+    return "none, it is done"
 
 
 def _where(record: ScheduleRecord) -> str:
@@ -315,9 +352,20 @@ def _where(record: ScheduleRecord) -> str:
         if record.goal_max_rounds is not None
         else ""
     )
+    checked = (
+        f"; each slot runs the check `{record.check[:200]}` and a run starts only when it prints"
+        if record.check is not None
+        else ""
+    )
+    alone = (
+        "; each run is independent: it reads, copies from and messages none of the user's other "
+        "conversations, which no edit changes"
+        if record.independent
+        else ""
+    )
     return (
-        f"Each run goes into {each}, in {record.mode} mode, over workspace(s) "
-        f"{', '.join(record.workspaces)}{goal}."
+        f"Each run goes into {each}, over workspace(s) "
+        f"{', '.join(record.workspaces)}{goal}{checked}{alone}."
     )
 
 
@@ -331,7 +379,7 @@ def _saved(record: ScheduleRecord, verb: str) -> ToolResult:
     text = (
         f'{verb} the Schedule "{record.name}" (id {record.schedule_id}).\n'
         f"Runs: {describe_cadence(record)}.\n"
-        f"Next run: {_next_run(record)}.\n"
+        f"Next run: {next_run_words(record)}.\n"
         f"{_where(record)} {_SEEN_BY_USER} Tell the user its name, when it runs and the next run."
     )
     return ToolResult.text(
@@ -344,11 +392,13 @@ def _saved(record: ScheduleRecord, verb: str) -> ToolResult:
 def _listed(record: ScheduleRecord) -> str:
     return (
         f'- {record.schedule_id}: "{record.name}", {record.state}; {describe_cadence(record)}; '
-        f"next run: {_next_run(record)}; prompt: {record.prompt[:160]!r}"
+        f"next run: {next_run_words(record)}; prompt: {record.prompt[:160]!r}"
+        + (f"; check: {record.check[:160]!r}" if record.check is not None else "")
+        + ("; independent" if record.independent else "")
     )
 
 
-def _refused(code: str, message: str) -> ToolResult:
+def refusal_result(code: str, message: str) -> ToolResult:
     return ToolResult.text(
         f"schedule refused ({code}): {message}",
         details={"schedule_error": code},
@@ -356,7 +406,7 @@ def _refused(code: str, message: str) -> ToolResult:
     )
 
 
-def _instant(text: str, zone: str | None) -> datetime:
+def read_instant(text: str, zone: str | None) -> datetime:
     """The one time ``at`` names; without an offset it is the wall clock of ``zone``.
 
     With no zone either, as in an edit that names only a time, it stays naive and is read on the
@@ -410,12 +460,18 @@ _CREATE_DESCRIPTION = (
     "time zone is the user's to state: ask when you do not know it. The same rules bind you as bind "
     "the user: a recurrence closer than the deployment's minimum interval, an invalid cadence or "
     "zone, and more active Schedules than the owner may hold are refused. A Schedule you create "
-    "has no goal and no spend ceiling of its own; the deployment's default ceiling applies, and "
+    "is independent when this run is, and when you ask for it (`independent`) when the user wants "
+    "its runs kept from their other conversations; it cannot be made independent later, or "
+    "undone. It has no goal and no spend ceiling of its own; the deployment's default ceiling applies, and "
     "only the owner changes it. A turn creates at most one: for another, ask the user to confirm, "
     "and use `list_schedules` and `update_schedule` for the one made. If a call ends in an error "
-    "and you cannot tell whether it saved, call `list_schedules` before creating again. When it is "
-    "saved, tell the user its name, when it runs in words with the zone, and the next run time. "
-    + _SEEN_BY_USER
+    "and you cannot tell whether it saved, call `list_schedules` before creating again. To watch "
+    "for something, put the condition in `prompt`: each run checks first and ends in one "
+    "sentence when nothing changed; when something needs the user it tells them with "
+    "`flag_for_owner` and one line, and before it ends it may set when to look next with "
+    "`update_schedule`. A condition a command can test belongs in `check` instead: "
+    "while it prints nothing no run starts and nothing is spent. When it is saved, tell the user its name, when it runs in words with the zone, and "
+    "the next run time. " + _SEEN_BY_USER
 )
 
 _UPDATE_DESCRIPTION = (
@@ -424,8 +480,10 @@ _UPDATE_DESCRIPTION = (
     "at least one must be named. A one-time Schedule that has run takes no edit. You cannot change "
     "its spend ceiling, and you cannot change or resume a Schedule that starts a goal (you can "
     "rename or pause it); the owner does that in the Scheduled list. Edits and a pause or resume "
-    "are applied in that order; when the second is refused, the result says what was saved. Tell "
-    "the user what changed and the next run time. " + _SEEN_BY_USER
+    "are applied in that order; when the second is refused, the result says what was saved. A "
+    "watch keeps its condition and its `flag_for_owner` call in `prompt`, or in a `check` command "
+    "that starts a run only when it prints. Tell the user what changed and the next run time. "
+    + _SEEN_BY_USER
 )
 
 _DELETE_DESCRIPTION = (
@@ -495,7 +553,7 @@ def schedule_tools(*, host: ScheduleHost) -> list[AgentTool]:
         try:
             records = await host.service.list(owner_id=host.owner_id, run_id=host.run_id)
         except ScheduleRefusal as error:
-            return _refused(error.code, str(error))
+            return refusal_result(error.code, str(error))
         if not records:
             return ToolResult.text(
                 "the user has no Schedules", details={"schedule_action": "list", "count": 0}
@@ -510,7 +568,7 @@ def schedule_tools(*, host: ScheduleHost) -> list[AgentTool]:
         del runtime  # the identity is the host's, not the call's
         when = args.when
         if host.created:
-            return _refused(
+            return refusal_result(
                 SCHEDULE_LIMIT,
                 "this turn has already made a Schedule; ask the user to confirm another, and use "
                 "list_schedules and update_schedule for the one made",
@@ -534,12 +592,13 @@ def schedule_tools(*, host: ScheduleHost) -> list[AgentTool]:
                 workspaces=_own_workspaces(host, args.workspaces),
                 zone=when.zone,
                 cron=when.cron,
-                at=None if when.at is None else _instant(when.at, when.zone),
-                mode=args.mode,
+                at=None if when.at is None else read_instant(when.at, when.zone),
                 target=args.target,
+                check=args.check,
+                independent=host.independent or args.independent,
             )
         except ScheduleRefusal as error:
-            return _refused(error.code, str(error))
+            return refusal_result(error.code, str(error))
         host.created = True
         return _saved(record, "Saved")
 
@@ -548,13 +607,13 @@ def schedule_tools(*, host: ScheduleHost) -> list[AgentTool]:
         del runtime
         when = args.when
         if (
-            all(value is None for value in (args.name, args.prompt, args.workspaces, args.mode))
+            all(value is None for value in (args.name, args.prompt, args.workspaces, args.check))
             and args.paused is None
             and (when is None or (when.cron, when.at, when.zone) == (None, None, None))
         ):
-            return _refused(
+            return refusal_result(
                 SCHEDULE_INVALID,
-                "name at least one change: name, prompt, when, workspaces, mode or paused",
+                "name at least one change: name, prompt, when, workspaces, check or paused",
             )
         try:
             zone = None if when is None else when.zone
@@ -567,14 +626,14 @@ def schedule_tools(*, host: ScheduleHost) -> list[AgentTool]:
                 workspaces=None
                 if args.workspaces is None
                 else _own_workspaces(host, args.workspaces),
-                mode=args.mode,
                 zone=zone,
                 cron=None if when is None else when.cron,
-                at=None if when is None or when.at is None else _instant(when.at, zone),
+                at=None if when is None or when.at is None else read_instant(when.at, zone),
                 paused=args.paused,
+                check=args.check,
             )
         except ScheduleRefusal as error:
-            return _refused(error.code, str(error))
+            return refusal_result(error.code, str(error))
         return _saved(record, "Updated")
 
     async def delete(raw: BaseModel, runtime: ToolRuntime) -> ToolResult:
@@ -585,7 +644,7 @@ def schedule_tools(*, host: ScheduleHost) -> list[AgentTool]:
                 owner_id=host.owner_id, run_id=host.run_id, schedule_id=args.schedule_id
             )
         except ScheduleRefusal as error:
-            return _refused(error.code, str(error))
+            return refusal_result(error.code, str(error))
         return ToolResult.text(
             f'Deleted the Schedule "{record.name}" (id {record.schedule_id}). It will not run again; '
             "the conversations its runs wrote stay.",
@@ -602,6 +661,7 @@ def schedule_tools(*, host: ScheduleHost) -> list[AgentTool]:
 
 
 __all__ = [
+    "CHECK_COMMAND_MAX_CHARS",
     "HUMAN_STARTED_CONTINUATIONS",
     "SCHEDULES_UNAVAILABLE",
     "SCHEDULE_INVALID",
@@ -624,6 +684,10 @@ __all__ = [
     "create_schedule_declaration",
     "delete_schedule_declaration",
     "describe_cadence",
+    "local_time",
+    "next_run_words",
+    "read_instant",
+    "refusal_result",
     "list_schedules_declaration",
     "schedule_tool_declarations",
     "schedule_tools",

@@ -80,7 +80,7 @@ async def test_planner_fits_a_complete_request_without_root_imports() -> None:
         current_image_descriptions=["A report cover"],
     )
 
-    assert plan.standalone_query == "find Ada's report"
+    assert plan.standalone_query == "find her report"
     assert plan.bm25_query == "Ada report"
     assert plan.metadata_filter is not None
     assert plan.metadata_filter.author == "Ada"
@@ -347,24 +347,22 @@ class TestPlanWithLLM:
 
         assert plan.standalone_query == "what is X"
 
-    async def test_rewrite_with_history(self):
-        llm = AsyncMock(
-            return_value=json.dumps(
-                {
-                    "standalone_query": "What is the GDP of France in 2023?",
-                    "filters": {},
-                }
-            )
-        )
-        planner = RetrievalPlanner(llm_func=llm, model_profile=_TEST_PROFILE)
-        history = [
-            {"role": "user", "content": "Tell me about France"},
-            {"role": "assistant", "content": "France is a country in Europe."},
-        ]
-        plan = await planner.plan("what about GDP in 2023?", conversation_history=history)
-        assert plan.standalone_query == "What is the GDP of France in 2023?"
-
-    async def test_no_history_preserves_query_and_only_derives_retrieval_hints(self):
+    @pytest.mark.parametrize(
+        "history",
+        [
+            pytest.param(None, id="no_history"),
+            pytest.param(
+                [
+                    {"role": "user", "content": "Tell me about France"},
+                    {"role": "assistant", "content": "France is a country in Europe."},
+                ],
+                id="with_history",
+            ),
+        ],
+    )
+    async def test_the_query_is_kept_as_stated_and_the_planner_only_derives_retrieval_hints(
+        self, history
+    ):
         captured_messages: list[dict[str, object]] = []
 
         async def llm_func(**kwargs):
@@ -379,7 +377,7 @@ class TestPlanWithLLM:
 
         planner = RetrievalPlanner(llm_func=llm_func, model_profile=_TEST_PROFILE)
 
-        plan = await planner.plan("agent chosen terms")
+        plan = await planner.plan("agent chosen terms", conversation_history=history)
 
         payload = json.loads(str(captured_messages[1]["content"]))
         assert payload["preserve_query"] is True

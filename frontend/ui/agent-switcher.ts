@@ -262,7 +262,7 @@ export class DlAgentSwitcher extends LightElement {
             <span class=${styles.switcherName}>${main
               ? agentName(agent)
               : row?.objective || agentName(agent)}</span>
-            <span class=${styles.switcherMeta}>
+            <span class="dl-note ${styles.switcherMeta}">
               <span>${meta}</span>
               ${(row?.pendingQuestions ?? 0) > 0
                 ? html`<span class=${styles.switcherPill}>
@@ -273,10 +273,10 @@ export class DlAgentSwitcher extends LightElement {
                 : nothing}
             </span>
             ${main && row?.objective
-              ? html`<span class=${styles.switcherSummary}>${row.objective}</span>`
+              ? html`<span class="dl-note ${styles.switcherSummary}">${row.objective}</span>`
               : nothing}
             ${!main && row?.summary && row.status !== 'running' && row.status !== 'cancelled'
-              ? html`<span class=${styles.switcherSummary}>${row.summary}</span>`
+              ? html`<span class="dl-note ${styles.switcherSummary}">${row.summary}</span>`
               : nothing}
           </span>
         </button>
@@ -304,7 +304,7 @@ export class DlAgentSwitcher extends LightElement {
                    @input=${this.#filtered}>
           </label>
           ${rows.length === 0
-            ? html`<p class=${styles.empty}>${this.#filter.trim() === ''
+            ? html`<p class="dl-note ${styles.empty}">${this.#filter.trim() === ''
               ? msg('No agent holds those words.', {id: 'tracesPanel.switcherEmpty'})
               : msg('No agent matches that filter.', {id: 'tracesPanel.switcherNoMatch'})}</p>`
             : html`<ul class=${styles.rows} role="list">${rows.map((agent) => this.#row(agent))}</ul>`}
@@ -339,9 +339,9 @@ export class DlAgentSwitcher extends LightElement {
     return html`
       ${row === null ? nothing : agentGlyph(row)}
       <span class=${styles.currentName} data-switcher-name>${name}</span>
-      ${state === '' ? nothing : html`<span class=${styles.currentState}>${state}</span>`}
+      ${state === '' ? nothing : html`<span class="dl-note ${styles.currentState}">${state}</span>`}
       ${elapsed === '' ? nothing : html`<span class=${styles.currentElapsed}>${elapsed}</span>`}
-      ${!row?.objective ? nothing : html`<span class=${styles.currentObjective}>${row.objective}</span>`}
+      ${!row?.objective ? nothing : html`<span class="dl-note ${styles.currentObjective}">${row.objective}</span>`}
       ${icon('disclosure', {size: 'xs', className: styles.chevron})}
     `;
   }

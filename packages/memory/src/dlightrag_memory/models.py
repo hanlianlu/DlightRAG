@@ -56,6 +56,10 @@ class MemoryRecord:
     #: A short verbatim excerpt of what the owner said, the words this record's current form
     #: rests on; None where the owner did not say it, or the writer gave none.
     quote: str | None = None
+    #: The kind of work the record holds in: an opaque host-supplied name, given once when the
+    #: record is added and kept by whatever replaces it. A record with a scope is recalled only
+    #: where the caller says that scope is in effect; None holds everywhere.
+    scope: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +95,10 @@ class MemoryOperation:
     #: The owner's own words behind the record a ``remember`` or ``fuse`` writes (see
     #: ``MemoryRecord.quote``); the policy admits one only where it can stand.
     quote: str | None = None
+    #: The kind of work a newly added record holds in (see ``MemoryRecord.scope``); only a plain
+    #: ``remember`` states one, because a correction keeps the scope of what it replaces and a
+    #: merge keeps the scope its sources share.
+    scope: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

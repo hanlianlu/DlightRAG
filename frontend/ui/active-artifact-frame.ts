@@ -52,6 +52,12 @@ function wrapperDocument(
   // hands the colour mode over as the root attribute the report's stylesheet keys off, and keeps it
   // current with a message after the reader switches. The same two checks as `isImeKey` keep the
   // Escape that cancels an IME composition with the composition, not with the reader leaving.
+  //
+  // The Escape is read in the capture phase, before any listener of the Artifact, so the Artifact cannot
+  // stop it. It is sent after the press has been dispatched, and not sent when the page handled it
+  // (`preventDefault`: a layer of its own, a popover, took this Escape), once: the next Escape in a row,
+  // with no other key or press between, is sent whatever the page does with it, so an Artifact that
+  // handles every Escape holds the reader no longer than one press.
   const bridge = active
     ? `<script>(()=>{const token=${JSON.stringify(escapeToken)};` +
       'document.currentScript.remove();window.addEventListener("message",event=>{' +
@@ -60,9 +66,12 @@ function wrapperDocument(
       'const mode=event.data.mode==="light"?"light":"dark";' +
       'document.documentElement.setAttribute("data-color-mode",mode);' +
       'document.documentElement.style.colorScheme=mode;},true);' +
+      'let held=false;window.addEventListener("pointerdown",()=>{held=false},true);' +
       'window.addEventListener("keydown",event=>{' +
-      'if(event.key==="Escape"&&!event.isComposing&&event.keyCode!==229)' +
-      `parent.postMessage({type:"${ESCAPE_MESSAGE}",token},"*");` +
+      'if(event.key!=="Escape"){held=false;return}' +
+      'if(event.isComposing||event.keyCode===229)return;' +
+      'setTimeout(()=>{if(event.defaultPrevented&&!held){held=true;return}held=false;' +
+      `parent.postMessage({type:"${ESCAPE_MESSAGE}",token},"*")},0)` +
       '},true);})();</script>'
     : '';
   return `<!doctype html><html data-color-mode="${colorMode}"><head><meta charset="utf-8">` +

@@ -14,9 +14,15 @@ class FakeGoalStore:
         self.rows: dict[tuple[str, str], Goal] = {}
         #: The Run a restart resumes each Session from; a real store reads it from the run rows.
         self.parent_runs: dict[tuple[str, str], str | None] = {}
+        #: The Run that wrote each row's current revision, as the row's ``written_by_run_id`` does.
+        self.written_by: dict[tuple[str, str], str] = {}
 
     async def load(self, *, owner_id: str, session_id: str) -> Goal | None:
         return self.rows.get((owner_id, session_id))
+
+    async def load_written_by(self, *, owner_id: str, session_id: str, run_id: str) -> Goal | None:
+        key = (owner_id, session_id)
+        return self.rows.get(key) if self.written_by.get(key) == run_id else None
 
     async def list_active(self) -> tuple[ActiveGoal, ...]:
         return tuple(
@@ -33,10 +39,10 @@ class FakeGoalStore:
     async def insert(
         self, *, owner_id: str, session_id: str, goal: Goal, run_id: str
     ) -> Goal | None:
-        del run_id
         if (owner_id, session_id) in self.rows:
             return None
         self.rows[(owner_id, session_id)] = goal
+        self.written_by[(owner_id, session_id)] = run_id
         return goal
 
     async def delete(self, *, owner_id: str, session_id: str, previous: Goal) -> bool:
@@ -55,11 +61,11 @@ class FakeGoalStore:
         goal: Goal,
         run_id: str,
     ) -> Goal | None:
-        del run_id
         current = self.rows.get((owner_id, session_id))
         if current is None or current.id != previous.id or current.revision != previous.revision:
             return None
         self.rows[(owner_id, session_id)] = goal
+        self.written_by[(owner_id, session_id)] = run_id
         return goal
 
     async def replace_completed(
@@ -72,7 +78,6 @@ class FakeGoalStore:
         run_id: str,
     ) -> Goal | None:
         """Replace a completed row atomically; any other phase refuses like the PostgreSQL adapter."""
-        del run_id
         current = self.rows.get((owner_id, session_id))
         if (
             current is None
@@ -82,6 +87,7 @@ class FakeGoalStore:
         ):
             return None
         self.rows[(owner_id, session_id)] = goal
+        self.written_by[(owner_id, session_id)] = run_id
         return goal
 
 

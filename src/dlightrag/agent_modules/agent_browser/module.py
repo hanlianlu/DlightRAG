@@ -106,4 +106,11 @@ def browser_host(run: RunServices) -> BrowserToolHost:
     browsing, registry, reader = run.browsing, run.registry, run.registry_reader
     if browsing is None or registry is None or reader is None:
         raise RuntimeError("a Run that holds the browser has a browsing session and a registry")
-    return BrowserToolHost(browsing.browser, registry, reader, browsing.accounts)
+    return BrowserToolHost(
+        browsing.browser,
+        registry,
+        reader,
+        browsing.accounts,
+        protected_digests=run.protected_digests,
+        protected_index=run.protected_index,
+    )

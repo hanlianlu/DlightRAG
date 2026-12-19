@@ -114,10 +114,10 @@ it('announces that status once: a redraw of the same turn, frame after frame, le
 it('lets a phase the server names replace the in-progress line, and the stream tail stay silent', async () => {
   const list = await mount(turn());
 
-  list.turns = [turn({state: 'streaming', activity: {kind: 'phase', phase: 'searching'}, streamText: 'Revenue'})];
+  list.turns = [turn({state: 'streaming', activity: {kind: 'phase', phase: 'working'}, streamText: 'Revenue'})];
   await list.updateComplete;
 
-  expect(status(list)?.textContent?.trim()).to.equal('Searching knowledge base...');
+  expect(status(list)?.textContent?.trim()).to.equal('Working...');
   expect(list.querySelector('.stream-tail')?.getAttribute('aria-live')).to.equal('off');
 });
 
@@ -145,8 +145,7 @@ it('gathers a live turn\'s calls into one line that names the work, counts it, a
   expect(text).to.contain('Searching the web', 'the newest call names what the turn is doing');
   expect(text).to.contain('3 tool calls', 'every call the viewer saw is counted');
   expect(text, 'the clock runs from the first call the viewer saw').to.match(/1[12]\.\ds/);
-  expect(list.querySelectorAll('[data-phase]'), 'the phase line stands down for the group')
-    .to.have.length(0);
+  expect(list.querySelectorAll('[data-phase]').length, 'the phase line stands down for the group').to.equal(0);
 });
 
 it('keeps the reader\'s shut as the turn works, and opens on the rows again when it is pressed', async () => {
@@ -192,7 +191,7 @@ it('counts every call the turn took, not only the rows the list still holds', as
     processEntries: entriesOf(rows),
   }));
 
-  expect(group(list)!.querySelectorAll(`.${chatStyles.toolRow}`)).to.have.length(MAX_TOOL_ROWS);
+  expect(group(list)!.querySelectorAll(`.${chatStyles.toolRow}`).length).to.equal(MAX_TOOL_ROWS);
   expect(summaryText(list)).to.contain(`${MAX_TOOL_ROWS + 4} tool calls`);
 });
 
@@ -212,8 +211,8 @@ it('keeps every step of a live trace, so the block can scroll back through the R
   expect(trace.dataset.live, 'a running turn says its trace is live').to.equal('true');
   expect(traceKinds(list), 'the whole history is in the block, folds and rows alike')
     .to.deep.equal(['thinking', 'tool', 'thinking', 'tool', 'thinking', 'thinking']);
-  expect(trace.querySelectorAll('[data-thinking]')).to.have.length(4);
-  expect(trace.querySelectorAll(`.${chatStyles.toolRow}`)).to.have.length(2);
+  expect(trace.querySelectorAll('[data-thinking]').length).to.equal(4);
+  expect(trace.querySelectorAll(`.${chatStyles.toolRow}`).length).to.equal(2);
 });
 
 it('redraws the group\'s clock once a second while the turn works', async () => {
@@ -235,11 +234,11 @@ it('redraws the group\'s clock once a second while the turn works', async () => 
 });
 
 it('keeps the phase line while no call has landed, with no group to open', async () => {
-  const list = await mount(turn({state: 'streaming', activity: {kind: 'phase', phase: 'searching'}}));
+  const list = await mount(turn({state: 'streaming', activity: {kind: 'phase', phase: 'working'}}));
 
   expect(group(list)).to.equal(null);
   expect(list.querySelector('[data-phase]')?.getAttribute('data-phase'))
-    .to.equal('Searching knowledge base...');
+    .to.equal('Working...');
 });
 
 it('keeps a succeeded turn to its answer, with no process group left behind', async () => {
@@ -250,7 +249,7 @@ it('keeps a succeeded turn to its answer, with no process group left behind', as
   }));
 
   expect(group(list), 'the Run going quiet is the product taste this keeps').to.equal(null);
-  expect(list.querySelector('dl-answer-presentation')).to.not.equal(null);
+  expect(list.querySelector('dl-answer-presentation') !== null).to.equal(true);
 });
 
 it('keeps a failed turn to its words, with no process group to open', async () => {
@@ -337,8 +336,8 @@ it('draws the folds where they happened among the tool rows, the newest fold ope
   expect(folds.map((fold) => fold.getAttribute('aria-live')), 'reasoning grows every frame, so it is not read out')
     .to.deep.equal(['off', 'off']);
   // The trace is the one list under the line, inside the process group and the conversation log.
-  expect(group.querySelectorAll(`.${chatStyles.toolRow}`), 'the Tool row is the same row as before').to.have.length(1);
-  expect(group.closest('[role="log"]')).to.not.equal(null);
+  expect(group.querySelectorAll(`.${chatStyles.toolRow}`).length, 'the Tool row is the same row as before').to.equal(1);
+  expect(group.closest('[role="log"]') !== null).to.equal(true);
 });
 
 it('opens a running turn\'s thinking inside its process group, with the line naming it before any call', async () => {
@@ -367,12 +366,12 @@ it('opens a running turn\'s thinking inside its process group, with the line nam
 it('names the server\'s phase on the thinking line while no call has landed', async () => {
   const list = await mount(turn({
     state: 'streaming',
-    activity: {kind: 'phase', phase: 'researching'},
+    activity: {kind: 'phase', phase: 'working'},
     processEntries: [{kind: 'thinking', text: 'Reading the filings.', open: true}],
   }));
 
-  expect(summaryText(list)).to.equal('Researching sources...');
-  expect(list.querySelector('[data-phase]'), 'the phase line stands down for the group').to.equal(null);
+  expect(summaryText(list)).to.equal('Working...');
+  expect(list.querySelector('[data-phase]') === null, 'the phase line stands down for the group').to.equal(true);
 });
 
 it('keeps the process line but clears its live trace once the turn has settled', async () => {
@@ -388,9 +387,8 @@ it('keeps the process line but clears its live trace once the turn has settled',
   const settled = group(list);
   expect(settled, 'the settled turn still says what it did').to.not.equal(null);
   expect(summaryText(list)).to.contain('2 tool calls');
-  expect(settled!.querySelectorAll(`.${chatStyles.toolRow}`), 'no live row survives the settle')
-    .to.have.length(0);
-  expect(settled!.querySelector('[data-thinking]'), 'and no thinking fold does').to.equal(null);
+  expect(settled!.querySelectorAll(`.${chatStyles.toolRow}`).length, 'no live row survives the settle').to.equal(0);
+  expect(settled!.querySelector('[data-thinking]') === null, 'and no thinking fold does').to.equal(true);
   expect(list.textContent).to.contain('Stopped');
 });
 

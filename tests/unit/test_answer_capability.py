@@ -17,6 +17,7 @@ from dlightrag.application.answer.capabilities import (
     AnswerCapabilityCoordinator,
     AnswerCapabilityView,
 )
+from dlightrag.application.answer.context import ContextAssembler
 from dlightrag.application.answer.image_capability import (
     AnswerImageCapability,
     derive_effective_max_images,
@@ -27,6 +28,7 @@ from dlightrag.application.settings.projections import (
     answer_capability_settings,
     answer_resource_settings,
 )
+from dlightrag.engine.agent.session.fold import PriorTurns, WorkingContextProjection
 from dlightrag.engine.ai import vision
 from dlightrag.engine.ai.capacity import ModelProfile
 from dlightrag.engine.ai.catalog import model_profile_for
@@ -40,8 +42,9 @@ from dlightrag.engine.ai.vision import (
     ImageProbeOutcome,
     ModelImageCapabilities,
 )
+from dlightrag.engine.evidence.ledger import EvidenceLedger
 from tests.support.config_helpers import mutate_config
-from tests.support.evidence import admission
+from tests.support.evidence import add_rows
 from tests.support.model_connections import StaticBindings
 
 
@@ -264,25 +267,9 @@ async def test_confirmed_image_context_refreshes_the_query_profile_after_reprobe
     assert capability is not None and capability.status == "supported"
 
 
-async def test_reprobe_updates_the_composers_image_budget(
+async def test_reprobe_updates_the_image_budget_a_run_is_given(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from dlightrag.application.answer.fast.composer import FastComposer
-
-    buffer = io.BytesIO()
-    Image.new("RGB", (2, 2), "white").save(buffer, format="PNG")
-    contexts = {
-        "chunks": [
-            {
-                "chunk_id": "visual-1",
-                "file_path": "chart.png",
-                "content": "chart",
-                "image_data": base64.b64encode(buffer.getvalue()).decode("ascii"),
-            }
-        ],
-        "entities": [],
-        "relationships": [],
-    }
     image_capabilities, _resolve = _stub_capabilities(
         monkeypatch,
         "unknown",
@@ -293,26 +280,46 @@ async def test_reprobe_updates_the_composers_image_budget(
     )
     await coordinator.probe_answer(bindings)
     old_profile = coordinator.model_profile(bindings, "query")
-    composer = FastComposer(
-        image_policy=coordinator.answer_image_policy(old_profile),
-        model_profile=old_profile,
-    )
 
-    before = composer.compose("question", admission(**contexts))
+    async def images_sent(profile: ModelProfile) -> int:
+        """The picture blocks of the request a Run holding a visual passage sends, composed by the
+        assembler with the image budget the capability gives that profile."""
+        buffer = io.BytesIO()
+        Image.new("RGB", (2, 2), "white").save(buffer, format="PNG")
+        ledger = EvidenceLedger(image_budget=coordinator.answer_image_policy(profile).new_budget())
+        add_rows(
+            ledger,
+            [
+                {
+                    "chunk_id": "visual-1",
+                    "file_path": "chart.png",
+                    "content": "chart",
+                    "image_data": base64.b64encode(buffer.getvalue()).decode("ascii"),
+                }
+            ],
+        )
+        await ledger.aflush_images()
+        composed = await ContextAssembler(
+            model_profile=profile,
+            query="question",
+            history=PriorTurns(),
+            query_images=None,
+            resource_manifest=(),
+        ).control_turn(evidence=ledger, working=WorkingContextProjection())
+        messages = composed.messages
+        return sum(
+            block.get("type") == "image_url"
+            for message in messages
+            if isinstance(message["content"], list)
+            for block in message["content"]
+        )
+
+    before = await images_sent(old_profile)
     await coordinator.refresh_answer(bindings)
-    refreshed_profile = coordinator.model_profile(bindings, "query")
-    refreshed = FastComposer(
-        image_policy=coordinator.answer_image_policy(refreshed_profile),
-        model_profile=refreshed_profile,
-    )
-    after = refreshed.compose("question", admission(**contexts))
+    after = await images_sent(coordinator.model_profile(bindings, "query"))
 
-    def images_sent(prepared: Any) -> int:
-        return sum(block["type"] == "image_url" for block in prepared.messages[-1]["content"])
-
-    assert images_sent(before) == 0
-    assert refreshed is not composer
-    assert images_sent(after) == 1
+    assert before == 0
+    assert after == 1
 
 
 @pytest.mark.parametrize(

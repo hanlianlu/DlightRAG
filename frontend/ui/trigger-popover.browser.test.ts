@@ -57,7 +57,7 @@ async function openProbe(): Promise<{probe: PopoverProbe; trigger: HTMLButtonEle
   await probe.updateComplete;
   const input = probe.querySelector('input')!;
   await probe.updateComplete;
-  expect(document.activeElement).to.equal(input);
+  expect(document.activeElement === input).to.equal(true);
   return {probe, trigger, input};
 }
 
@@ -74,7 +74,7 @@ it('closes on Escape from a field inside it and gives the trigger focus back', a
   await probe.updateComplete;
 
   expect(probe.popup.open).to.equal(false);
-  expect(document.activeElement).to.equal(trigger);
+  expect(document.activeElement === trigger).to.equal(true);
 });
 
 // Chromium marks the keys of a composition; WebKit sends them after it ended, as keyCode 229.
@@ -90,7 +90,7 @@ for (const [name, init] of [['isComposing', {isComposing: true}], ['keyCode 229'
     expect(composing.defaultPrevented, 'the composition keeps its key').to.equal(false);
     expect(reached, 'the field still hears it').to.deep.equal(['field']);
     expect(probe.popup.open).to.equal(true);
-    expect(probe.querySelector('input')).to.equal(input);
+    expect(probe.querySelector('input') === input).to.equal(true);
 
     expect(pressEscape(input).defaultPrevented).to.equal(true);
     await probe.updateComplete;

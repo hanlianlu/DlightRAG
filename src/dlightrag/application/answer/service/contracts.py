@@ -3,6 +3,7 @@
 
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal, Protocol
 
 from dlightrag.application.answer.capabilities import AnswerCapabilities, RequestModelContext
@@ -104,6 +105,49 @@ class Caller(Protocol):
     def claims(self) -> Mapping[str, object]: ...
 
 
+class RunAccess(Protocol):
+    """What the access rules say of whoever an Answer is accepted for: may they query these workspaces, what
+    they look at of them, and whether that still reads a Run's workspaces.
+
+    Stated here, like ``Caller`` and ``RunPolicies``, because Answer imports nothing of access. A transport
+    resolves the workspaces a person names, and the one acceptance asks the rules about every set it takes
+    (``require_query``), so an entrance that forgets to ask cannot start a Run on what the person may not
+    read. It keeps what the rules looked at (``standing``) in the Run, and a Run that is not a person's own
+    submission asks the rules again with it (``readable``), now, so a rule withdrawn since reaches that Run
+    and not only a person's turn.
+    """
+
+    async def require_query(
+        self, caller: Caller | None, /, *, workspaces: Sequence[str]
+    ) -> None: ...
+
+    async def fingerprint(self) -> str: ...
+
+    async def standing(
+        self, caller: Caller | None, /, *, confirmed_at: datetime | None = None
+    ) -> Mapping[str, object]: ...
+
+    async def readable(
+        self,
+        standing: Mapping[str, object],
+        /,
+        *,
+        owner_id: str,
+        workspaces: Sequence[str],
+    ) -> Sequence[str]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class StartedBy:
+    """A person's command starts this Run, so the Runtime Policies are read for them as for their message.
+
+    ``caller`` is ``None`` where the deployment tells no one apart. A Run with no ``StartedBy`` is one
+    nobody submitted, and is accepted under the values the Run it continues was accepted under.
+    """
+
+    caller: Caller | None
+
+
 class RunPolicies(Protocol):
     """What the Runtime Policies decide about an Answer, read for whoever submits it.
 
@@ -137,7 +181,6 @@ class AnswerRequest:
     semantic_highlights: bool = False
     resources: tuple[ResourceInput, ...] = ()
     history_resources: tuple[AnswerHistoryResource, ...] = ()
-    mode: str | None = None
     parent_run_id: str | None = None
     continuation_kind: str | None = None
     #: The goal identity of a goal round, so its settlement can tell which goal it served.
@@ -150,6 +193,11 @@ class AnswerRequest:
     requested_skill: str | None = None
     #: The caller's own agent effort for this run, when one was chosen.
     effort: AnswerEffort | None = None
+    #: The IANA time zone of whoever the run is for, when it is known: the Run states its start in
+    #: that zone as well as in UTC. A fact of this request, not a setting of its owner.
+    timezone: str | None = None
+    #: The run is asked to read nothing of the owner's other conversations (ADR 0019).
+    independent: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,7 +234,7 @@ class RunResourceDescriptor:
 
 @dataclass(frozen=True, slots=True)
 class AgentControlReceipt:
-    """One ordered control accepted for a live Research session."""
+    """One ordered control accepted for a live Run."""
 
     run_id: str
     control_sequence: int
@@ -588,6 +636,5 @@ class AnswerResourcePreparer(Protocol):
             [RequestModelContext],
             Awaitable[tuple[RequestModelContext, AnswerImageCapability | None]],
         ],
-        holds_tools: bool,
         resource_identity: str | None = None,
     ) -> ResolvedAnswerResources: ...

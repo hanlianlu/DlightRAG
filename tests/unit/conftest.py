@@ -11,6 +11,7 @@ import pytest
 from dlightrag_observability.otlp import (
     DLIGHTRAG_TOTAL,
     GEN_AI_USAGE_CACHE_READ,
+    GEN_AI_USAGE_CACHE_WRITE,
     GEN_AI_USAGE_INPUT,
     GEN_AI_USAGE_OUTPUT,
     OtlpTelemetry,
@@ -100,6 +101,16 @@ def answer_capabilities(answer: AnswerImageCapability | None = None) -> AnswerCa
 
 
 @pytest.fixture(autouse=True)
+def _a_request_states_the_same_moment_in_every_test(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Run's request states its date and time; the default clock of a request a test builds by
+    hand is the instant the answer path's other clocks are frozen at, so no test depends on when
+    it runs or on a minute turning over."""
+    from tests.support.answer_driver import FROZEN_NOW
+
+    monkeypatch.setattr("dlightrag.application.answer.context._utc_now", lambda: FROZEN_NOW)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_json_schema_transport_cache():
     """Keep the process-wide json_schema transport cache out of test verdicts."""
     JSON_SCHEMA_TRANSPORT_CACHE.clear()
@@ -146,6 +157,7 @@ class OtlpExport:
         for bucket, attribute in (
             ("input", GEN_AI_USAGE_INPUT),
             ("cache_read_input_tokens", GEN_AI_USAGE_CACHE_READ),
+            ("cache_write_input_tokens", GEN_AI_USAGE_CACHE_WRITE),
             ("output", GEN_AI_USAGE_OUTPUT),
         ):
             value = attributes.get(attribute)

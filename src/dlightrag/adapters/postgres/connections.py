@@ -44,8 +44,8 @@ from dlightrag.application.connections.models import (
 from dlightrag.application.connections.naming import name_catalogue
 from dlightrag.application.connections.policy import ConnectionPolicy, GrantKind, StatedHeaders
 from dlightrag.engine.agent.run.bindings import (
-    ResearchToolClaim,
     RunConnectionBinding,
+    RunToolClaim,
     StaleConnectionBindingError,
     decode_connection_bindings,
 )
@@ -447,7 +447,7 @@ class PGConnectionsStore(PostgresOperationRunner):
 
         return await self._run(operation)
 
-    async def research_catalogues(self, owner_id: str) -> tuple[PinnedCatalogue, ...]:
+    async def run_catalogues(self, owner_id: str) -> tuple[PinnedCatalogue, ...]:
         async def operation(conn: Any) -> tuple[PinnedCatalogue, ...]:
             rows = await conn.fetch(
                 """SELECT h.connection_id,h.head_generation,h.activation_epoch,h.label,
@@ -553,7 +553,7 @@ class PGConnectionsStore(PostgresOperationRunner):
         self,
         conn: Any,
         *,
-        claim: ResearchToolClaim,
+        claim: RunToolClaim,
         runtime: ToolRuntime,
         binding: RunConnectionBinding,
     ) -> DispatchCredentials:
@@ -625,7 +625,7 @@ class PGConnectionsStore(PostgresOperationRunner):
     async def dispatch_gate(
         self,
         *,
-        claim: ResearchToolClaim,
+        claim: RunToolClaim,
         bindings: tuple[RunConnectionBinding, ...],
         runtime: ToolRuntime,
         tool: CatalogueTool,
@@ -709,7 +709,7 @@ class PGConnectionsStore(PostgresOperationRunner):
 
     @staticmethod
     async def _live_execution(
-        conn: Any, *, claim: ResearchToolClaim, runtime: ToolRuntime, lock: bool
+        conn: Any, *, claim: RunToolClaim, runtime: ToolRuntime, lock: bool
     ) -> bool:
         # Ownership, not the clock: the same worker at the same epoch on a running, uncancelled Run
         # (or Child) still holds the execution after its lease window lapsed, because only a reclaim
@@ -757,7 +757,7 @@ class PGConnectionsStore(PostgresOperationRunner):
         )
 
     async def resource_gate(
-        self, *, claim: ResearchToolClaim, runtime: ToolRuntime, connection_id: str
+        self, *, claim: RunToolClaim, runtime: ToolRuntime, connection_id: str
     ) -> DispatchCredentials:
         """Authorize one on-demand resource read against the Run's pinned generation.
 
@@ -796,7 +796,7 @@ class PGConnectionsStore(PostgresOperationRunner):
         return await self._run_once(operation)
 
     async def dispatch_alive(
-        self, *, claim: ResearchToolClaim, runtime: ToolRuntime, dispatch: DispatchCredentials
+        self, *, claim: RunToolClaim, runtime: ToolRuntime, dispatch: DispatchCredentials
     ) -> bool:
         # Gate-first effects retain authorization across routine secret changes.
         # The gate/preflight and write CAS still fence credential versions.
@@ -2004,8 +2004,6 @@ class PGConnectionPinWriter:
     ) -> None:
         if decode_connection_bindings(payload.get("run_connection_bindings", [])) != bindings:
             raise ValueError("Run Connection input and normalized pins differ")
-        if bindings and payload.get("mode") == "fast":
-            raise ValueError("Run Connections require Research acceptance")
         ordered = sorted(bindings, key=lambda b: (b.owner_id, b.connection_id))
         heads = []
         # All heads precede generations/Grants; revoke and publication use the

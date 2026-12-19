@@ -1,8 +1,11 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 
 import {LOCALE_STATUS_EVENT, msg} from '@lit/localize';
+import type {InitializeConfig} from 'mermaid';
 import {sanitizeSvg} from '../lib/safe-html.ts';
 import type {ColorMode} from '../lib/theme.ts';
+import {readableText} from './mermaid-readable.ts';
+import {lookInks, type MermaidLook, mermaidLook} from './mermaid-theme.ts';
 
 // Mermaid fences arrive as <pre class="mermaid-source">…escaped source…</pre>
 // (see src/dlightrag/adapters/http/browser/markdown.py). Mermaid itself is imported lazily on the
@@ -18,12 +21,13 @@ const MERMAID_SELECTOR = 'pre.mermaid-source';
 const FIGURE_SELECTOR = 'figure.mermaid-figure';
 const MAX_CACHE = 60;
 
-type MermaidModule = typeof import('mermaid').default;
-
 /** The part of Mermaid this module uses. Injected so a test can hold a load that fails. */
 export type MermaidApi = {
-  initialize: MermaidModule['initialize'];
-  render(id: string, source: string): Promise<{svg: string; diagramType?: string}>;
+  render(
+    id: string,
+    source: string,
+    options: {config: InitializeConfig},
+  ): Promise<{svg: string; diagramType?: string; width?: number; height?: number}>;
 };
 
 export type MermaidLoader = () => Promise<MermaidApi>;
@@ -34,21 +38,17 @@ function colorMode(): ColorMode {
   return document.documentElement.dataset.colorMode === 'dark' ? 'dark' : 'light';
 }
 
-// Isolated diagrams cannot inherit page CSS, so the font is read from the
-// --font-body token (design-system/foundations/type.css) — the same source the
-// body uses — keeping diagrams visually consistent with the answer text.
-function bodyFontStack(): string {
-  const token = getComputedStyle(document.documentElement).getPropertyValue('--font-body');
-  return token.trim() || 'sans-serif';
-}
-
-function mermaidConfig(mode: ColorMode): Parameters<MermaidApi['initialize']>[0] {
+/** What Mermaid is told for one diagram. Every call carries its whole config, so no diagram depends on
+ *  the one drawn before it and none on a global that another could change. The look is the design system's
+ *  (`mermaid-theme.ts`); the rest is what makes a drawing safe to show. */
+function mermaidConfig(look: MermaidLook): InitializeConfig {
   return {
-    startOnLoad: false,
-    securityLevel: 'strict', // strips scripts/handlers and disables click binding
-    theme: mode === 'dark' ? 'dark' : 'default',
-    fontFamily: bodyFontStack(),
-    flowchart: {htmlLabels: false}, // SVG-native <text> labels, no <foreignObject>
+    // The strictest level Mermaid 13 has: it keeps relative links only and drops every absolute one.
+    securityLevel: 'stricter',
+    // Colors are written out, not as CSS variables and color functions to resolve in the image: no host
+    // can restyle an <img>, and a literal paints in every browser.
+    output: {cssVariables: false},
+    ...look,
   };
 }
 
@@ -89,6 +89,8 @@ function diagramLabel(source: string, diagramType: string): string {
 interface Drawing {
   svg: string;
   diagramType: string;
+  /** The size the diagram is drawn at, in pixels, when Mermaid says: its own, before any fitting to a column. */
+  size: {width: number; height: number} | null;
   /** The color mode the SVG was drawn in. */
   mode: ColorMode;
 }
@@ -111,6 +113,13 @@ function showDiagram(img: HTMLImageElement, source: string, drawing: Drawing): v
   img.onload = release;
   img.onerror = release;
   img.alt = diagramLabel(source, drawing.diagramType);
+  // The diagram's own size, so that an image of SVG, which has no size of its own to speak of (Mermaid writes
+  // `width="100%"`), is not stretched to the column: a small diagram stays as drawn and a wide one is fitted to
+  // the column by the host's `max-width: 100%` and `height: auto`, in proportion.
+  if (drawing.size) {
+    img.width = Math.round(drawing.size.width);
+    img.height = Math.round(drawing.size.height);
+  }
   img.src = url;
 }
 
@@ -128,8 +137,6 @@ function diagramFigure(source: string, drawing: Drawing): HTMLElement {
 export class DiagramRenderer {
   readonly #load: MermaidLoader;
   #mermaid: Promise<MermaidApi> | null = null;
-  #initializedFor: ColorMode | null = null;
-  #queue: Promise<unknown> = Promise.resolve();
   #observer: MutationObserver | null = null;
   // Identical source in the same mode -> identical SVG, so the done-event re-render and history
   // restore reuse the result instead of re-parsing.
@@ -159,30 +166,24 @@ export class DiagramRenderer {
     return this.#mermaid;
   }
 
-  // Mermaid keeps one global config, so the mode is chosen, applied and drawn in one step that no
-  // other draw interleaves with.
-  #draw(source: string): Promise<Drawing> {
-    const task = async (): Promise<Drawing> => {
-      const mermaid = await this.#ensureMermaid();
-      const mode = colorMode();
-      const key = `${mode}\n${source}`;
-      let drawn = this.#cache.get(key);
-      if (drawn === undefined) {
-        if (this.#initializedFor !== mode) {
-          mermaid.initialize(mermaidConfig(mode));
-          this.#initializedFor = mode;
-        }
-        idSeq += 1;
-        const result = await mermaid.render(`mermaid-${idSeq}`, source);
-        drawn = {svg: sanitizeSvg(result.svg), diagramType: result.diagramType ?? ''};
-        if (this.#cache.size >= MAX_CACHE) this.#cache.clear();
-        this.#cache.set(key, drawn);
-      }
-      return {...drawn, mode};
-    };
-    const drawing = this.#queue.then(task);
-    this.#queue = drawing.catch(() => undefined);
-    return drawing;
+  // The mode and the look it means are read in one synchronous step, so a drawing is in the mode it is
+  // cached under even if the page changes mode while Mermaid works.
+  async #draw(source: string): Promise<Drawing> {
+    const mermaid = await this.#ensureMermaid();
+    const mode = colorMode();
+    const key = `${mode}\n${source}`;
+    let drawn = this.#cache.get(key);
+    if (drawn === undefined) {
+      idSeq += 1;
+      const look = mermaidLook(mode);
+      const result = await mermaid.render(`mermaid-${idSeq}`, source, {config: mermaidConfig(look)});
+      const size = result.width && result.height ? {width: result.width, height: result.height} : null;
+      // What the author coloured is kept, and made readable where it is not (mermaid-readable.ts).
+      drawn = {svg: sanitizeSvg(readableText(result.svg, lookInks(look))), diagramType: result.diagramType ?? '', size};
+      if (this.#cache.size >= MAX_CACHE) this.#cache.clear();
+      this.#cache.set(key, drawn);
+    }
+    return {...drawn, mode};
   }
 
   async #upgradeAll(blocks: HTMLElement[]): Promise<void> {

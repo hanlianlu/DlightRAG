@@ -8,6 +8,7 @@ from typing import Any, cast
 from urllib.parse import quote, unquote, urlsplit
 
 from dlightrag.engine.ai.telemetry import safe_log_text
+from dlightrag.engine.evidence.access import Access
 from dlightrag.engine.evidence.citations.contracts import SourceReference, SourceReferencePayload
 from dlightrag.engine.evidence.model import REQUEST_OWNED_WORKSPACES
 
@@ -133,8 +134,13 @@ def project_source_payloads(
     resolver: SourceDownloadLinkBuilder | None,
     downloadable_workspaces: set[str] | None = None,
     visual_workspaces: set[str] | None = None,
+    access: Mapping[str, Access] | None = None,
 ) -> list[SourceReferencePayload]:
-    """Convert internal sources into the strict public source contract."""
+    """Convert internal sources into the strict public source contract.
+
+    ``access`` is how far the Run reached each address its sources are known by; a source it does not
+    name has no access stated.
+    """
     projected: list[SourceReferencePayload] = []
     for source in sources:
         safe_source_id = safe_log_text(source.id)
@@ -190,6 +196,7 @@ def project_source_payloads(
                 download_url=download_url,
                 cited_chunk_ids=source.cited_chunk_ids,
                 chunks=chunks,
+                access=(access or {}).get(source.source_uri),
             )
         )
     return projected

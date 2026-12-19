@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The tools and the system prompt each Run shape is composed with, held in order (ADR 0124, step 2).
+"""The tools and the system prompt each Run shape is composed with, held in order (ADR 0124).
 
 The plan sorts its tools by name, so its digest alone would not see a reordering, and a provider
 request carries the tools in the order composition gives them. Each record holds, for one shape,

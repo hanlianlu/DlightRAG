@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 from uuid import UUID
 
+from dlightrag.application.answer.accepted_policies import AcceptedPolicies
 from dlightrag.application.answer.errors import SESSION_BUSY_MESSAGE
 from dlightrag.application.answer.feedback import Judgement
 from dlightrag.application.answer.records.routing import RoutingAcceptance
@@ -27,6 +28,7 @@ from dlightrag.application.runs import RunView
 from dlightrag.engine.agent.run.bindings import RunConnectionBinding
 from dlightrag.engine.runtime.contracts import RunPhase, RunStatus
 from dlightrag.engine.runtime.records import (
+    DeletedSession,
     PendingArtifact,
     PendingArtifactReference,
     PreparedRunEnvelope,
@@ -43,9 +45,6 @@ class LinkedTurn:
     created_at: datetime.datetime
     run: RunView
     conversation_id: str = ""
-    #: How many Child Sessions this turn's Run has spawned, so a settled turn can
-    #: tell whether it has children to open. A turn just accepted has none.
-    child_count: int = 0
     #: The Session ``sequence`` of the message the Run answered with, which is what a reader
     #: names to judge it: the Run's last assistant message when that carries no tool calls and
     #: says something. None until the Run has answered, and for a turn just accepted.
@@ -53,6 +52,9 @@ class LinkedTurn:
     #: The owner's judgement of that message, None while they have given none.
     feedback: Judgement | None = None
     steering_messages: tuple[str, ...] = ()
+    #: A turn a Schedule's Fire started that told its owner nothing: the page folds it into a
+    #: quiet line (ADR 0103 Decision 16).
+    quiet: bool = False
 
     @property
     def answer_run_id(self) -> str:
@@ -71,6 +73,9 @@ class ConversationHead:
     updated_at: datetime.datetime
     agent_session_id: str
     agent_lane_id: str
+    #: Its newest turn's Run was accepted asked to be independent of the owner's other conversations,
+    #: and so is every turn that follows it; a conversation with no turn yet has not chosen.
+    independent: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +169,11 @@ class QueuedMessage:
     content: str
     position: int
     created_at: datetime.datetime
+    #: What the Runtime Policies and the access rules said of the person when they queued it, who was present:
+    #: delivered later, the turn is accepted under the narrower of these and the conversation's record, so
+    #: words that waited are not read for an identity older than the one that sent them. ``None`` for a row
+    #: queued before the values were kept (and for one that is only being listed).
+    policies: AcceptedPolicies | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +185,13 @@ class SubmissionSeed:
     #: The conversation's newest turn's Run: what this submission follows in its
     #: conversation. It is lineage, not a memory transport (ADR 0022).
     parent_run_id: str | None = None
+    #: What the Runtime Policies said when that Run was accepted, which a Run nobody submits is accepted
+    #: under; ``None`` where the conversation has no turn or that Run kept no readable record of them.
+    policies: AcceptedPolicies | None = None
+    #: The IANA zone that Run was accepted in, which a Run nobody submits is accepted in as well: it is
+    #: started for whoever asked last, so it states the date and time as they would read them. ``None``
+    #: where the conversation has no turn or that Run named none.
+    timezone: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +236,8 @@ class WebRunActivity:
     state and ``phase`` the executor-owned string, both authoritative on every poll.
     ``goal_round`` states the one continuation fact the page needs: this Run continues a
     goal, so its settlement is activity rather than a per-answer completion notice.
+    ``quiet`` says the Run is a Schedule's Fire's that told its owner nothing, so it is activity
+    that is no news: no unread mark and no notice.
     """
 
     run_id: str
@@ -230,6 +249,7 @@ class WebRunActivity:
     started_at: datetime.datetime | None
     finished_at: datetime.datetime | None
     goal_round: bool
+    quiet: bool = False
 
 
 class ConversationCursorError(ApplicationInputError):
@@ -328,6 +348,26 @@ class ConversationHistoryPageRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class ConversationMessage:
+    """One message between two conversations of one owner, as the record of one of them shows it.
+
+    ``received`` is the one in the record of the conversation a message was sent to and ``sent`` the
+    one in the sender's; ``other`` is the conversation at the far end, with its title as it was when
+    the message was sent. The words are another conversation's Agent's: data, never the owner's.
+    """
+
+    message_id: str
+    sequence: int
+    direction: Literal["received", "sent"]
+    other_conversation_id: str | None
+    other_title: str | None
+    text: str
+    wake: bool
+    chain_step: int
+    created_at: datetime.datetime
+
+
+@dataclass(frozen=True, slots=True)
 class ConversationHistoryPage:
     """Chronological presentation page with an older-page continuation.
 
@@ -342,6 +382,9 @@ class ConversationHistoryPage:
     fetched_rows: int
     #: Commands are a newer durable event than turns; a page without them is compatible.
     commands: tuple[ConversationCommand, ...] = ()
+    #: The messages whose sequence falls inside the page's window of the shared counter: they ride
+    #: with the page that holds the turns around them and never count toward its limit.
+    messages: tuple[ConversationMessage, ...] = ()
 
 
 class ConversationCursorCodec:
@@ -436,6 +479,42 @@ class GoalRoundRequest:
     goal_revision: int = 0
     goal_round: int = 0
     created_at: datetime.datetime | None = None
+    #: What the Runtime Policies and the access rules said of the person whose command made this round (a
+    #: ``/goal`` command, a resume): delivered later, the round is accepted under the narrower of these and the
+    #: conversation's record. ``None`` for a round nobody triggered: the goal's own next one.
+    policies: AcceptedPolicies | None = None
+    #: The zone of the browser that command came from, which the round states its start in. ``None`` where the
+    #: conversation's own newest Run says it.
+    timezone: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WaitingCursor:
+    """Where one page of waiting turns ends: the next begins after this (since, conversation) pair."""
+
+    since: datetime.datetime
+    conversation_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class WaitingTurn:
+    """A conversation whose next turn nobody has started: what it holds back, and since when.
+
+    Only a conversation that could be started is one: its Session has no Run working, and its newest
+    Run kept the Runtime Policy values a Run nobody submits is accepted under. ``held`` is the reader's
+    queued messages or a goal's next round, which a settlement delivers first; ``wake`` is a message
+    that asked for a turn, which it delivers last.
+    """
+
+    conversation_id: str
+    waiting_since: datetime.datetime
+    held: bool
+    wake: bool
+
+    @property
+    def cursor(self) -> WaitingCursor:
+        """Where the page after this one begins when this is its last."""
+        return WaitingCursor(since=self.waiting_since, conversation_id=self.conversation_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -547,6 +626,20 @@ class AgentspaceFileVersion:
     change: AgentspaceChange
 
 
+@dataclass(frozen=True, slots=True)
+class ConversationDeletion:
+    """What deleting conversations removed, as the disk needs to hear it.
+
+    ``sessions`` names the Agent Sessions whose rows this deletion itself removed, because no
+    routed Run references them any more, with the owner each belonged to (a sweep of empty
+    conversations spans owners). A Session a fork still routes to is not among them: its heads,
+    and the files they carry, belong to the fork until the fork goes too.
+    """
+
+    conversations: int
+    sessions: tuple[DeletedSession, ...] = ()
+
+
 class ConversationSubmissionConflict(ApplicationConflictError):
     """One principal reused a submission id for different accepted input."""
 
@@ -597,24 +690,24 @@ class WebConversationSchemaError(RuntimeError):
 
 
 class SessionHeadReclaimer(Protocol):
-    """Removes a Session's committed workspace trees after its conversation is gone.
+    """Removes a Session's committed workspace trees once the Session or its workspace is gone.
 
-    The pointer row cascades with the Session; the trees on disk need an owner that
-    knows the layout. Reclamation is best-effort: a failed deletion of files must not
-    make the conversation deletion fail, and the next sweep retries it.
+    The pointer rows cascade with the Session; the trees on disk need an owner that knows the
+    layout. Reclamation is best-effort: a failed deletion of files must not make the
+    conversation deletion fail, and it is logged with the Session it left; the orphan sweep
+    (which removes the head trees of a Session whose row is gone) finishes it after its threshold.
     """
 
     async def reclaim_session(self, *, owner_id: str, session_id: str) -> None: ...
-
-    async def reclaim_owner(self, *, owner_id: str) -> None: ...
 
 
 class WebConversationStore(Protocol):
     """Persistence operations owned by Web Conversations."""
 
-    async def prune_empty_conversations(self, *, batch_size: int = 500) -> int: ...
+    async def prune_empty_conversations(self, *, batch_size: int = 500) -> ConversationDeletion: ...
     async def create_conversation(self, principal_id: str) -> dict[str, Any]: ...
     async def ensure_conversation(self, principal_id: str, conversation_id: str) -> None: ...
+    async def mark_turn_quiet(self, principal_id: str, run_id: str) -> None: ...
     async def list_conversations(
         self,
         principal_id: str,
@@ -642,16 +735,14 @@ class WebConversationStore(Protocol):
     async def reset_session_agentspace(
         self, principal_id: str, conversation_id: str
     ) -> str | None: ...
-    async def conversation_agent_session(
-        self, principal_id: str, conversation_id: str
-    ) -> str | None: ...
     async def conversation_for_session(self, principal_id: str, session_id: str) -> str | None: ...
     async def newest_answer_workspaces(
         self, principal_id: str, conversation_id: str
     ) -> tuple[str, ...] | None: ...
-    async def agent_sessions(self, principal_id: str) -> tuple[str, ...]: ...
-    async def delete_conversation(self, principal_id: str, conversation_id: str) -> bool: ...
-    async def delete_all_conversations(self, principal_id: str) -> int: ...
+    async def delete_conversation(
+        self, principal_id: str, conversation_id: str
+    ) -> ConversationDeletion: ...
+    async def delete_all_conversations(self, principal_id: str) -> ConversationDeletion: ...
     async def history_page(
         self,
         principal_id: str,
@@ -673,11 +764,30 @@ class WebConversationStore(Protocol):
     async def live_answer_run(
         self, principal_id: str, conversation_id: str
     ) -> LiveAnswerRun | None: ...
+    async def waiting_turns(
+        self,
+        principal_id: str,
+        *,
+        limit: int,
+        after: WaitingCursor | None = None,
+        refused_under: Sequence[str] = (),
+    ) -> tuple[WaitingTurn, ...]: ...
+    async def owners_with_waiting_turns(
+        self, *, refused_under: Sequence[str] = ()
+    ) -> tuple[str, ...]: ...
+    async def mark_turn_refused(
+        self, principal_id: str, conversation_id: str, *, run_id: str | None, under: str
+    ) -> bool: ...
     async def queue_messages(
         self, principal_id: str, conversation_id: str
     ) -> tuple[QueuedMessage, ...] | None: ...
     async def append_queued_message(
-        self, principal_id: str, conversation_id: str, *, content: str
+        self,
+        principal_id: str,
+        conversation_id: str,
+        *,
+        content: str,
+        policies: AcceptedPolicies,
     ) -> QueuedMessage | None: ...
     async def edit_queued_message(
         self,
@@ -728,6 +838,8 @@ class WebConversationStore(Protocol):
         goal_id: str,
         goal_revision: int,
         goal_round: int,
+        policies: AcceptedPolicies | None = None,
+        timezone: str | None = None,
     ) -> bool: ...
     async def pending_goal_round(
         self, principal_id: str, conversation_id: str
@@ -743,6 +855,9 @@ class WebConversationStore(Protocol):
     async def submission_exists(
         self, principal_id: str, conversation_id: str, submission_id: str
     ) -> bool: ...
+    async def run_policies(
+        self, principal_id: str, run_ids: Sequence[str]
+    ) -> Mapping[str, AcceptedPolicies | None]: ...
     async def create_answer_turn(
         self,
         *,
@@ -778,8 +893,10 @@ __all__ = [
     "ConversationCursor",
     "ConversationCursorCodec",
     "ConversationCursorError",
+    "ConversationDeletion",
     "ConversationGoal",
     "ConversationHead",
+    "ConversationMessage",
     "ConversationHistoryCursor",
     "ConversationHistoryCursorCodec",
     "ConversationHistoryPage",
@@ -799,6 +916,8 @@ __all__ = [
     "SessionHeadReclaimer",
     "SubmissionSeed",
     "UnknownConversationCommand",
+    "WaitingCursor",
+    "WaitingTurn",
     "WebConversationSchemaError",
     "WebConversationStore",
     "WebConversationUnavailableError",

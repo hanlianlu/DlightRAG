@@ -20,9 +20,8 @@ enabled = false
 # which multiprocessing's locks and queues need.
 extra_writable = ["/home/app/.dlightrag/agent_workspaces", "/dev/shm"]
 # The image's interpreter and packages (the venv is first on PATH), and the layers a Run's
-# capabilities declare, mounted read-only.
+# capabilities declare, mounted read-only. A Skill's files are not among them: they are copied into
+# the Run's workspace.
 extra_readable = [
     "/app/.venv",
-    "/home/app/.dlightrag/skills",
-    "/home/app/.dlightrag/owner_skills",
 ]

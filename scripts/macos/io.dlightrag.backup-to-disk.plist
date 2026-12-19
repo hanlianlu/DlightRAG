@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.dlightrag.backup-to-disk</string>
+
+    <!-- scripts/macos/install-backup-agent.sh fills in the double-underscore placeholders below, with
+         XML-escaped values. The launcher and a stable copy of backup-to-disk.sh live in the app directory,
+         so that this job does not depend on a path in a checkout or a worktree that a branch switch or a
+         removal can take away. The launcher is the binary that holds Full Disk Access
+         (docs/operations.md, Backup To An External Disk); it runs the script as a child. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>__APP_DIR__/backup-launcher</string>
+        <string>__APP_DIR__/backup-to-disk.sh</string>
+        <string>--auto</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>BACKUP_DISK_VOLUME_NAME</key>
+        <string>__VOLUME_NAME__</string>
+        <key>BACKUP_DISK_CHECKOUT</key>
+        <string>__CHECKOUT__</string>
+        <key>BACKUP_DISK_STATE_DIR</key>
+        <string>__APP_DIR__</string>
+    </dict>
+
+    <!-- Every time any volume mounts. Nothing is scheduled: the script checks that the disk is the one
+         named above and that the last backup is old enough, and exits quietly otherwise. -->
+    <key>StartOnMount</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>__APP_DIR__/launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>__APP_DIR__/launchd.log</string>
+</dict>
+</plist>

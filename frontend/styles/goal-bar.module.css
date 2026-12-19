@@ -248,13 +248,6 @@
     font-weight: 600;
   }
 
-  .capPromptCopy,
-  .capPromptHint {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    line-height: var(--line-height-control);
-  }
-
   .capPromptRow {
     align-items: center;
     display: flex;

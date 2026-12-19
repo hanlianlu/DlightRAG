@@ -2,11 +2,8 @@
 
 import * as v from 'valibot';
 import type {AgentEffort} from './agent-effort.ts';
-import {
-  buildAnswerRequest,
-  type AnswerDelivery,
-  type AnswerMode,
-} from './answer-request.ts';
+import {buildAnswerRequest, type AnswerDelivery} from './answer-request.ts';
+import {browserTimeZone} from './browser-time-zone.ts';
 import {
   acceptedAnswer as acceptedAnswerSchema,
   answerSubmissionResponse as answerSubmissionResponseSchema,
@@ -21,10 +18,11 @@ export interface AnswerSubmissionIntent {
   readonly conversationId: string | null;
   readonly query: string;
   readonly workspaces: readonly string[];
-  readonly mode: AnswerMode | null;
   readonly requestedSkill?: string | null;
   /** The caller's own agent effort; omitted runs use the deployment default. */
   readonly effort?: AgentEffort | null;
+  /** Begin this conversation independent of the owner's others; only a first turn may ask. */
+  readonly independent?: boolean;
   /** The delivery the reader chose for a send that arrives while a Run is live. */
   readonly delivery?: AnswerDelivery;
 }
@@ -47,19 +45,28 @@ export interface AnswerSubmissionAdapter {
 }
 
 export class BrowserAnswerSubmissionAdapter implements AnswerSubmissionAdapter {
+  /** `timeZone` is read once per submission; a test names its own so the request does not depend on the machine. */
+  readonly #timeZone: () => string | undefined;
+
+  constructor(timeZone: () => string | undefined = browserTimeZone) {
+    this.#timeZone = timeZone;
+  }
+
   async submit(
     intent: AnswerSubmissionIntent,
     files: readonly File[],
     signal: AbortSignal,
   ): Promise<AnswerSubmissionResponse> {
+    const timezone = this.#timeZone();
     const {body, headers} = buildAnswerRequest({
       query: intent.query,
       workspaces: [...intent.workspaces],
       conversationId: intent.conversationId,
       submissionId: intent.submissionId,
-      ...(intent.mode ? {mode: intent.mode} : {}),
       ...(intent.requestedSkill ? {requestedSkill: intent.requestedSkill} : {}),
       ...(intent.effort ? {effort: intent.effort} : {}),
+      ...(timezone ? {timezone} : {}),
+      ...(intent.independent ? {independent: true} : {}),
       ...(intent.delivery ? {delivery: intent.delivery} : {}),
     }, [...files]);
     let response: Response;

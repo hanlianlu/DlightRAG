@@ -45,6 +45,7 @@ from dlightrag.application.settings.projections import access_settings
 from dlightrag.engine.agent.skills import SkillCatalog, builtin_skills_root, owner_skill_root
 from tests.support.application_double import application_double
 from tests.support.config_helpers import mutate_config
+from tests.support.standing import age_of, utc_now
 from tests.unit.conftest import answer_capabilities
 
 CONVERSATION_ID = "11111111-1111-4111-8111-111111111111"
@@ -337,7 +338,7 @@ async def test_answer_rejects_unknown_requested_skill(
     assert response.json()["kind"] == "invalid_request"
 
 
-async def test_answer_with_requested_skill_forces_research_mode(
+async def test_answer_with_requested_skill_hands_the_skill_to_the_service(
     client, mock_application, test_config: DlightragConfig, tmp_path: Path
 ) -> None:
     mutate_config(test_config, "answer.agent.skills_root", str(tmp_path / "global"))
@@ -356,15 +357,60 @@ async def test_answer_with_requested_skill_forces_research_mode(
             "query": "Check this plan",
             "workspaces": ["default"],
             "submission_id": SUBMISSION_ID,
-            "mode": "auto",
             "requested_skill": "review",
         },
     )
 
     assert response.status_code == 404  # service returns None → conversation_missing
     call = mock_application.web_conversations.start_answer.await_args
-    assert call.kwargs["mode"] == "research"
     assert call.kwargs["requested_skill"] == "review"
+
+
+async def test_without_an_execution_environment_the_list_and_the_admission_offer_the_same_skills(
+    client, mock_application, test_config: DlightragConfig, tmp_path: Path
+) -> None:
+    """A Skill that needs a workspace is neither listed nor admitted where the Run has none."""
+    mutate_config(test_config, "answer.agent.skills_root", str(tmp_path / "global"))
+    mutate_config(test_config, "answer.agent.owner_skills_root", str(tmp_path / "owners"))
+    for name, extra in (
+        ("plain", ""),
+        ("with-kit", "kit: scripts\n"),
+        ("with-read", "required_reads:\n  - path: references/a.md\n    when: before\n"),
+    ):
+        skill = tmp_path / "global" / name
+        (skill / "references").mkdir(parents=True)
+        (skill / "scripts").mkdir()
+        (skill / "references" / "a.md").write_text("a", encoding="utf-8")
+        (skill / "scripts" / "run.py").write_text("print(1)", encoding="utf-8")
+        (skill / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: d\n{extra}---\nbody", encoding="utf-8"
+        )
+    mock_application.web_conversations.start_answer.return_value = None
+
+    async def admitted(name: str) -> bool:
+        response = await client.post(
+            "/web/api/answer",
+            json={
+                "query": "Check this plan",
+                "workspaces": ["default"],
+                "submission_id": SUBMISSION_ID,
+                "requested_skill": name,
+            },
+        )
+        return response.status_code != 422
+
+    async def listed() -> set[str]:
+        skills = (await client.get("/web/api/skills")).json()["skills"]
+        return {skill["name"] for skill in skills if skill["source"] == "global"}
+
+    assert await listed() == {"plain", "with-kit", "with-read"}
+    assert all([await admitted(name) for name in ("plain", "with-kit", "with-read")])
+
+    mutate_config(test_config, "answer.agent.execution_environment", "disabled")
+
+    assert await listed() == {"plain"}
+    assert await admitted("plain")
+    assert not await admitted("with-kit") and not await admitted("with-read")
 
 
 @pytest.fixture
@@ -1096,6 +1142,8 @@ async def test_a_person_lists_the_default_and_their_own_workspaces_with_their_ch
     mock_application.access_control = access_control_from_settings(
         access_settings(test_config),
         creators=_Creators({"alice_notes": alice, "bob_notes": "bob"}),
+        standing_age=age_of(),
+        clock=utc_now,
     )
     mock_application.corpora.list_workspace_records_page.return_value = WorkspaceCatalogPage(
         items=tuple(
@@ -1172,6 +1220,7 @@ class TestWebBootstrap:
             },
             "answer_feedback_enabled": True,
             "can_manage_models": True,
+            "can_manage_runtime_policies": True,
             "push_enabled": False,
             "push_vapid_public_key": None,
         }
@@ -1208,7 +1257,10 @@ class TestWebBootstrap:
                 ),
             )
             mock_application.access_control = access_control_from_settings(
-                access_settings(test_config), creators=_Creators({})
+                access_settings(test_config),
+                creators=_Creators({}),
+                standing_age=age_of(),
+                clock=utc_now,
             )
             response = await client.get(
                 "/web/api/bootstrap", headers={"Authorization": f"Bearer {token}"}

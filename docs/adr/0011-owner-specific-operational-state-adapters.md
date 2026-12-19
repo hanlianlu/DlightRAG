@@ -13,7 +13,7 @@ Operational State contains distinct authorities: Runs, Agent Sessions, Web Conve
 
 ## Decision
 
-Each owner retains a narrow semantic persistence port such as `RunStore`, `AgentSessionRepository`, `ConversationStore`, `MemoryStore`, or `WorkspaceRegistry`. The private composition root selects a coherent Operational Adapter Family, currently PostgreSQL. Cross-owner atomicity is represented only by purpose-built narrow transaction seams, such as accepting a Web turn and its Run together; callers never receive a universal CRUD or transaction Interface.
+Each owner retains a narrow semantic persistence port such as `RunStore`, `AgentSessionRepository`, `WebConversationStore`, `MemoryStore`, or `WorkspaceCatalog`. The private composition root selects a coherent Operational Adapter Family, currently PostgreSQL. Cross-owner atomicity is represented only by purpose-built narrow transaction seams, such as accepting a Web turn and its Run together; callers never receive a universal CRUD or transaction Interface.
 
 ## Consequences
 

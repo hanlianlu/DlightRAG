@@ -2,7 +2,7 @@
 """What a reader observes of one owned Answer."""
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 from uuid import UUID
@@ -61,6 +61,7 @@ from dlightrag.application.answer.views.timeline_index import (
     TimelineIndex,
     TimelineIndexCache,
 )
+from dlightrag.engine.agent.skill_protection import ReaderView
 from dlightrag.engine.runtime.records import RunRecord
 
 
@@ -72,15 +73,8 @@ class AnswerObservation:
         *,
         store: AnswerRunRepository,
         child_roster_cursor_secret: bytes,
-        protected_skill_documents: Callable[[], frozenset[tuple[str, str]]],
-        protected_text: Callable[[str], str] | None = None,
     ) -> None:
         self._store = store
-        self._protected_skill_documents = protected_skill_documents
-        # The content gate behind every reader-facing transcript surface. None in a
-        # process composed without one (tests, a tool-only slice): the header fast path
-        # still masks a load_skill result, and nothing else is replaced.
-        self._protected_text = protected_text
         self._child_roster_codec = ChildRosterCursorCodec(child_roster_cursor_secret)
         # The Run's derived index is built once per Run version here and shared by the overview
         # and the step search; the cache is bounded and disposable, and a page pays for its own
@@ -93,6 +87,7 @@ class AnswerObservation:
         owner_id: str,
         run_id: str,
         page: ChildRosterPageRequest | None = None,
+        reader: ReaderView,
     ) -> ChildRosterPage | None:
         """Return one bounded newest-first child-roster page, or None if unknown."""
         if await get_answer_run(self._store, owner_id=owner_id, run_id=run_id) is None:
@@ -116,10 +111,7 @@ class AnswerObservation:
                 child_session_id=UUID(str(last["child_session_id"])),
             )
         return ChildRosterPage(
-            children=tuple(
-                public_child_status(row, mask_reader_text=self._protected_text)
-                for row in result.children
-            ),
+            children=tuple(public_child_status(row, reader=reader) for row in result.children),
             next_cursor=next_cursor,
             fetched_rows=result.fetched_rows,
         )
@@ -132,6 +124,7 @@ class AnswerObservation:
         child_session_id: str,
         limit: int = 20,
         with_transcript: bool = True,
+        reader: ReaderView,
     ) -> ChildObservation | None:
         """Return one bounded child observation, or None if unknown.
 
@@ -170,30 +163,20 @@ class AnswerObservation:
         child_subjects = await self._tool_subjects(
             owner_id=owner_id, run_id=run_id, messages=transcript
         )
-        # Once per page, not once per message: discovery is a directory read, and a page of
-        # thirty messages would otherwise pay for thirty of them on every follow poll.
-        protected = self._protected_skill_documents()
         return ChildObservation(
             run_id=run_id,
-            child=public_child_status(row, mask_reader_text=self._protected_text),
+            child=public_child_status(row, reader=reader),
             transcript=tuple(
                 public_transcript_message(
                     message,
-                    protected_skill_documents=protected,
                     tool_subjects=child_subjects,
-                    mask_reader_text=self._protected_text,
+                    reader=reader,
                 )
                 for message in transcript
             ),
-            controls=tuple(
-                public_control_record(item, mask_reader_text=self._protected_text)
-                for item in controls
-            ),
-            questions=tuple(
-                public_question_record(item, mask_reader_text=self._protected_text)
-                for item in questions
-            ),
-            result=child_result_lineage(row, mask_reader_text=self._protected_text),
+            controls=tuple(public_control_record(item, reader=reader) for item in controls),
+            questions=tuple(public_question_record(item, reader=reader) for item in questions),
+            result=child_result_lineage(row, reader=reader),
         )
 
     async def _tool_subjects(
@@ -224,7 +207,7 @@ class AnswerObservation:
         )
         if row is None:
             return None
-        return child_session_id, public_child_status(row)["status"] == "running"
+        return child_session_id, str(row.get("status") or "") == "running"
 
     async def activity_page(
         self,
@@ -235,6 +218,7 @@ class AnswerObservation:
         before: int | None = None,
         limit: int = ACTIVITY_PAGE_DEFAULT_LIMIT,
         since: int | None = None,
+        reader: ReaderView,
     ) -> ActivityPage | None:
         """One page of a Run's main Session or of a Child Session, or None if unknown.
 
@@ -275,17 +259,14 @@ class AnswerObservation:
         tool_subjects = await self._tool_subjects(
             owner_id=owner_id, run_id=run_id, messages=messages
         )
-        # One discovery per page; see ``child``.
-        protected = self._protected_skill_documents()
         # The Inspector draws a step's thinking in its activity pane; this is the one reader
         # surface that states it, masked and bounded at the projection. The gate walks the page's
         # whole text, so the projection runs off the event loop.
         projected = await asyncio.to_thread(
             project_activity_messages,
             messages,
-            protected=protected,
             tool_subjects=tool_subjects,
-            mask_reader_text=self._protected_text,
+            reader=reader,
         )
         return ActivityPage(
             messages=projected,
@@ -334,21 +315,26 @@ class AnswerObservation:
         self._timeline_indexes.put(owner_id, run_id, index)
         return index
 
-    def _labelled(self, page: Sequence[RunTimelineStep]) -> tuple[RunTimelineStep, ...]:
+    @staticmethod
+    def _labelled(
+        page: Sequence[RunTimelineStep], reader: ReaderView
+    ) -> tuple[RunTimelineStep, ...]:
         """The page's steps with each agent's roster label gated for the reader."""
-        if self._protected_text is None:
-            return tuple(page)
-        return tuple(
-            replace(step, agent_label=self._protected_text(step.agent_label)) for step in page
-        )
+        return tuple(replace(step, agent_label=reader(step.agent_label)) for step in page)
 
-    async def overview(self, *, owner_id: str, run_id: str) -> RunOverview | None:
+    async def overview(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        reader: ReaderView,
+    ) -> RunOverview | None:
         """One Run's whole-Run overview: its totals, its agents, and its capped findings.
 
         The read reuses the derived index the step list reads, so the panel's numbers are the same
         facts the steps state, and every number is the whole Run's rather than a page's. Only the
         capped findings' entries are loaded — the excerpt is the one text a finding carries — and
-        they are projected through the same reader content gate every transcript surface applies;
+        they are projected through the same reader view every transcript surface applies;
         the roster's labels are gated at emission too, so a Skill root that becomes protected
         reaches a cached label.
 
@@ -364,13 +350,7 @@ class AnswerObservation:
         index = await self._timeline_index(owner_id=owner_id, run_id=run_id)
         if index is None:
             return None
-        agents = (
-            tuple(index.agents)
-            if self._protected_text is None
-            else tuple(
-                replace(agent, label=self._protected_text(agent.label)) for agent in index.agents
-            )
-        )
+        agents = tuple(replace(agent, label=reader(agent.label)) for agent in index.agents)
         findings, findings_total = findings_of(index.steps, index.marks, FINDINGS_MAX)
         if findings:
             messages = await self._store.load_timeline_entries(
@@ -378,16 +358,10 @@ class AnswerObservation:
                 run_id=run_id,
                 keys=tuple((finding.session_id, finding.sequence) for finding in findings),
             )
-            # One discovery per read; the same gate the transcript surfaces apply, so a dossier
-            # states no more of a protected document than an agent's own page does. A cold read's
-            # gate walks the loaded text, so the projection runs off the event loop.
-            protected = self._protected_skill_documents()
-            projected = await asyncio.to_thread(
-                project_timeline_messages,
-                messages,
-                protected=protected,
-                mask_reader_text=self._protected_text,
-            )
+            # The same gate the transcript surfaces apply, so a dossier states no more of a
+            # protected document than an agent's own page does. A cold read's gate walks the
+            # loaded text, so the projection runs off the event loop.
+            projected = await asyncio.to_thread(project_timeline_messages, messages, reader=reader)
             # The projection keys a message by its lower-cased Session; a step carries the
             # Session as its row stated it.
             excerpts = {
@@ -418,6 +392,7 @@ class AnswerObservation:
         query: str,
         limit: int,
         before: RunTimelinePosition | None = None,
+        reader: ReaderView,
     ) -> RunStepSearch | None:
         """The Run's steps whose messages hold a search's words, as a paged list read.
 
@@ -444,7 +419,9 @@ class AnswerObservation:
         match = "all"
         shown: tuple[RunTimelineStep, ...] = ()
         if words:
-            searched = await self.search_traces(owner_id=owner_id, run_id=run_id, query=words)
+            searched = await self.search_traces(
+                owner_id=owner_id, run_id=run_id, query=words, reader=reader
+            )
             if searched is None:
                 return None
             terms, hits, _total, match = searched
@@ -458,23 +435,17 @@ class AnswerObservation:
         page, has_older = page_of(shown, limit=limit, before=before, agents=index.agents)
         # The roster's objective is reader text like any other: it is gated at emission, not when
         # the index was built, so a Skill root that becomes protected reaches a cached label too.
-        page = self._labelled(page)
+        page = self._labelled(page, reader)
         if page:
             messages = await self._store.load_timeline_entries(
                 owner_id=owner_id,
                 run_id=run_id,
                 keys=tuple((step.session_id, step.sequence) for step in page),
             )
-            # One discovery per read; the same gate the transcript surfaces apply, so a search
-            # row states no more than an agent's own page does. A cold page's gate walks the
-            # loaded text, so the projection runs off the event loop.
-            protected = self._protected_skill_documents()
-            projected = await asyncio.to_thread(
-                project_timeline_messages,
-                messages,
-                protected=protected,
-                mask_reader_text=self._protected_text,
-            )
+            # The same gate the transcript surfaces apply, so a search row states no more than an
+            # agent's own page does. A cold page's gate walks the loaded text, so the projection
+            # runs off the event loop.
+            projected = await asyncio.to_thread(project_timeline_messages, messages, reader=reader)
             page = with_page_content(page, projected)
         return RunStepSearch(
             page=page,
@@ -491,6 +462,7 @@ class AnswerObservation:
         owner_id: str,
         run_id: str,
         query: str,
+        reader: ReaderView,
     ) -> tuple[tuple[str, ...], tuple[Mapping[str, Any], ...], int, str] | None:
         """Every message of every agent of one Run that holds the words of ``query``.
 
@@ -517,17 +489,9 @@ class AnswerObservation:
             if found:
                 break
         total = int(found[0].get("total") or len(found)) if found else 0
-        protected = self._protected_skill_documents()
         return (
             terms,
-            tuple(
-                public_search_hit(
-                    hit,
-                    protected=protected,
-                    mask_reader_text=self._protected_text,
-                )
-                for hit in found
-            ),
+            tuple(public_search_hit(hit, reader=reader) for hit in found),
             total,
             "any" if loose else "all",
         )
@@ -538,7 +502,12 @@ class AnswerObservation:
         return self._child_roster_codec
 
     async def transcript_tail(
-        self, *, owner_id: str, run_id: str, limit: int = 20
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        limit: int = 20,
+        reader: ReaderView,
     ) -> AgentTranscriptTail | None:
         """Return a bounded transport-neutral transcript projection."""
         record = await get_answer_run(self._store, owner_id=owner_id, run_id=run_id)
@@ -557,7 +526,6 @@ class AnswerObservation:
                 scope="lane",
             )
             if canonical:
-                protected = self._protected_skill_documents()
                 return AgentTranscriptTail(
                     run_id=run_id,
                     status=record.status,
@@ -565,8 +533,7 @@ class AnswerObservation:
                         masked_store_message(
                             # A tail states no reasoning: the field is the activity page's alone.
                             without_reasoning(message),
-                            protected=protected,
-                            mask_reader_text=self._protected_text,
+                            reader=reader,
                         )
                         for message in canonical
                     ),
@@ -584,7 +551,6 @@ class AnswerObservation:
         answer = str(result.get("answer") or "")
         if answer:
             messages.append({"role": "assistant", "content": answer})
-        protected = self._protected_skill_documents()
         return AgentTranscriptTail(
             run_id=run_id,
             status=record.status,
@@ -592,8 +558,7 @@ class AnswerObservation:
                 masked_store_message(
                     # An accepted invocation's history is a stored message too: no reasoning here.
                     without_reasoning(message),
-                    protected=protected,
-                    mask_reader_text=self._protected_text,
+                    reader=reader,
                 )
                 for message in messages[-cap:]
             ),

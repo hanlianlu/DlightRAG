@@ -8,22 +8,23 @@ import struct
 
 import pytest
 
-from dlightrag.application.answer.research.context import _resource_manifest_context
+from dlightrag.application.answer.context import _resource_manifest_context
 from dlightrag.engine.agent.run.resources.models import ResourceCursorError, ResourceManifestEntry
-from dlightrag.engine.agent.run.resources.registry import ResourceRegistry, _CursorState
+from dlightrag.engine.agent.run.resources.registry import (
+    _CURSOR_VERSION,
+    ResourceRegistry,
+    _CursorState,
+)
 from dlightrag.engine.documents.converters import conversion_format
 
 
 def test_shared_cursor_codec_preserves_distinct_wire_domains_and_payloads():
     registry = ResourceRegistry(cursor_secret=b"generated-cursor-secret")
-    state = _CursorState("source", 1000, 2, 300, 200)
+    state = _CursorState("source", 1000, 300)
     read = registry._mint_cursor(state)
     assert registry._resolve_cursor(read, resource_id="source") == state
-    payload = struct.pack(">BIIII", 1, 1000, 2, 300, 200)
     # Read payload version is independent of the visual cursor's four-byte index.
-    from dlightrag.engine.agent.run.resources.registry import _CURSOR_VERSION
-
-    payload = bytes([_CURSOR_VERSION]) + payload[1:]
+    payload = struct.pack(">BII", _CURSOR_VERSION, 1000, 300)
     signature = hmac.new(b"generated-cursor-secret", b"source|" + payload, hashlib.sha256).digest()[
         :8
     ]
@@ -46,7 +47,7 @@ def test_shared_cursor_codec_preserves_distinct_wire_domains_and_payloads():
 @pytest.mark.parametrize("damage", ["truncate", "append", "signature", "unicode", "padding"])
 def test_shared_cursor_codec_rejects_malformed_or_tampered_tokens(damage):
     registry = ResourceRegistry(cursor_secret=b"generated-cursor-secret")
-    read = registry._mint_cursor(_CursorState("source", 1000, 2, 300, 200))
+    read = registry._mint_cursor(_CursorState("source", 1000, 300))
     visual = registry.visual_cursor("source", 2, "overview")
 
     def damage_token(token):

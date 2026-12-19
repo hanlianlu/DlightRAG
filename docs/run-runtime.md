@@ -46,11 +46,14 @@ descriptors, never headers, temporary paths, projected URLs, secrets, or
 execution output.
 
 The prepared input pins what execution needs to behave the same after a crash.
-Retrieval pins its normalized request, authorized Workspace set, model
-fingerprints and profiles, and model-catalogue and context-policy revisions. It
+Retrieval pins its normalized request, authorized Workspace set, the fingerprints
+and profiles of the models it calls, and the context-policy and Model Bindings
+revisions. It
 keeps query-image bytes only while nonterminal; its terminal envelope keeps
 their count and SHA-256 digests. Answer also pins routing, its Agent Session and
-Lane, history, Resources, image descriptions, its Agent Plan, and a random
+Lane, history, Resources, image descriptions, its Agent Plan, the effort it asked
+for and the ceiling its Runtime Policy allowed, the time zone the request named,
+whether it is independent of the owner's other conversations, and a random
 resource identity that mints every Resource handle and cursor of the Run, and the
 sandbox egress profile its Runtime Policy named when it was accepted, so a recovered
 attempt opens its sandbox with the network access the Run was accepted with.
@@ -117,7 +120,7 @@ what tells it the Run stated something — a tool step, a phase, the end — and
 pages it reads for those carry the Entries, while a batch of tokens or reasoning
 costs it no read at all, because the chat draws those words and a row already
 counts its own time. The log states no child agent's work: a Run's own agent streams, and a
-child's pane comes from the pages again until a child has a stream of its own. An Answer that resumes after it
+child's pane is drawn from the pages it reads. An Answer that resumes after it
 committed events emits `reset` just before its first new token, so a recovery
 that streams nothing emits none.
 
@@ -129,7 +132,7 @@ permissions and never rewrites what is stored.
 
 An Answer's routing row maps the Run to one Agent Session and Lane. Session
 Entries are immutable and parent-linked, and Lane registers select a branch head
-without copying shared history. Research recovery restores the persisted typed
+without copying shared history. Recovery restores the persisted typed
 `OperationState` and drives the same pure `next_action` interpreter as live
 execution; only the transient flag that a compaction was declined is not
 persisted, so a recovery right after one asks again.
@@ -158,12 +161,15 @@ That record takes no part in usage, cost, a Plan or acceptance digest, or any
 check that decides whether an active Run may resume. Tool clearance, effect
 settlement, ToolResult placement, Host deltas, and progress then commit under
 the lease and epoch. A model call interrupted before settlement, compaction
-included, runs again and records the attempt that settles. Compaction keeps
-or removes whole assistant and Tool exchanges. A Research compaction summary
+included, runs again and records the attempt that settles. Compaction cuts only
+where a unit of history begins: at a turn's question (a user or control entry with no
+call open) or at an assistant's tool exchange, which ends after the results that
+answer its calls. It keeps or removes whole units, so an assistant's calls are never split from
+their results, and the newest unit is always kept. A compaction summary
 carries the twenty newest committed spills and up to eight published-Artifact
 handles, read from their rows, then Evidence citation handles from the Run's
 ledger, forty handles at most in all, plus up to eight note paths from the Run's
-Agentspace Inventory; a Fast compaction carries only the notes
+Agentspace Inventory
 ([ADR 0018](adr/0018-run-notes-and-one-continuation-narrative.md)).
 
 A call runs alone unless its Tool declares it read-only. Up to sixteen adjacent
@@ -179,7 +185,8 @@ receives canonical text and calls
 A model that re-issues an identical `bash` or `search_web` call after it
 returned is refused: the duplicate settles as a synthetic `repeated_call`
 ToolResult against the previous two turns' calls instead of executing again, so
-one retry cannot burn a Run. The guard is also bounded: after three repeated calls
+one retry cannot burn a Run. Any other Tool is refused the same way only when its
+identical call failed in those turns. The guard is also bounded: after three repeated calls
 refused in a row, whichever calls they were (one call re-issued, or several
 alternating), a fourth fails the Operation
 (`kind: repeated_call_loop`) rather than being refused again. The bound is
@@ -205,8 +212,8 @@ and a missing or mismatched attachment blob fails the Run.
 A Run's processes run in one sandbox of its own, created when its first process starts and
 killed before the Run settles ([ADR 0122](adr/0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)).
 No process state is durable: a recovered attempt starts a new sandbox on first need, over
-the same Agentspace epoch, and the process tools are `never` effects, so a call interrupted by
-the crash settles `outcome_unknown`. A sandbox service that does not answer defers the Run as an
+the same Agentspace epoch; `bash` is a `never` effect, so a call interrupted by
+the crash settles `outcome_unknown` (`grep` and `find` also run in the sandbox but are replayable reads). A sandbox service that does not answer defers the Run as an
 `agent_sandbox` outage. A sandbox whose Run no longer holds a live lease at the epoch it was
 made for is killed by a periodic sweep, and its TTL ends it if nothing else does.
 
@@ -226,17 +233,6 @@ a handoff commits, so the next claim copies the recorded epoch again, and a copy
 no handoff recorded is discarded. Content recovery refuses (a link or special
 file, a copy unlike its stable source, or a committed spill missing or unlike
 its record) fails the Run as `workspace_integrity_error`.
-
-Fast is an Answer with no tools and one model call, driven by this Runtime under
-its own Plan. Retrieval is part of assembling its request: compaction is decided
-first, through the Runtime's own compaction states, then retrieval runs and the
-Request Snapshot commits in one transaction with the packed evidence it was built
-from. A crash before that commit repeats an assembly that only reads; a crash
-after it sends the same request again and finalizes the answer against the same
-evidence, with no second retrieval. A failure ends the Operation with the public
-kind and message the Answer fails with, keeps the unanswered question on the
-Lane, and never faults the Session. A Fast model call is asked once: a transient
-provider failure defers the Run instead of asking again.
 
 ## Lanes
 
@@ -290,7 +286,21 @@ submission key has been answered, the store counts the owner's `answer` Runs tha
 `active_run_limit` when the count has reached the limit. Racing submissions of one owner
 therefore admit exactly the limit, a keyed retry of an accepted Run is still answered, an
 accepted Run is never cancelled because a limit dropped, and a Run that ended makes room. The
-policy is read once and the limit is not stored with the Run. The count is served by
+policy is read once, at acceptance, and the value is kept in the Run's accepted input
+(`policies.active_run_limit`) so that what follows the Run is held to it: a turn nobody submits
+(the reader's messages queued behind a Run, a goal's next round, a turn a message woke) is
+accepted under the values of the Run it continues and counted against that limit like any Answer
+([ADR 0042](adr/0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md)). A turn the
+limit refuses stays where it was (the words queued, the round pending, the wake unanswered) and
+starts when a place is free: when any Run of the owner settles, fails or is cancelled, the
+conversation of the owner's that has waited longest starts one turn for the place, and the first
+turn the limit refuses ends that look, so a newer turn does not pass an older one. The goal
+recovery sweep makes the same look for every owner each time it runs
+([`deployment.goal_recovery`](configuration.md)), so a settlement that no process observed does
+not leave a turn waiting. A conversation whose newest Run kept no `policies` starts nothing on its own
+until a person's turn, and neither does one whose newest Run's access standing no rule can be shown to
+satisfy (the deployment had no access rules when the Run was accepted and has some now) or was last
+confirmed more than `standing.max_age_days` ago. A goal created in a conversation with no turn while the owner is at the limit is held the same way, as a pending round written with the person's values, so the sweep sees it. The look pages its candidates by `(waiting since, id)`, leaves out the conversations whose waiting was already refused under the rules in force (that mark is also what makes the owner told once), and stops at the first turn that the owner's limit or the lane's admission limit refuses. An unanswered wake is a column the message sets (`wake_since`), not a scan of the messages. The count is served by
 `idx_dlightrag_runs_owner_active`, a partial index over the queued and running Answers, so
 it reads the owner's active Runs and not the lane's or the owner's history. Under `none` and
 `simple` authentication every caller is one owner, so the limit there is the deployment's.
@@ -328,14 +338,20 @@ Every process that hosts Web conversations and has `deployment.schedules` on loo
    while nothing was looking are one `missed` Fire; only the latest slot may still run, and only
    within half its interval (at most six hours; an hour for a single time). The Schedule's Fires
    beyond `schedules.fires_kept` are trimmed in the same transaction. `now` is the database's
-   clock, not the process's, so replicas whose clocks differ agree on what is due.
+   clock, not the process's, so replicas whose clocks differ agree on what is due. A Schedule that
+   carries a check command is claimed in the same way and writes no Fire: its slot is a
+   [check](#checks), the slots that passed while nothing was looking are one check now, and the claim
+   holds it for `schedules.check_timeout_seconds` and 90 seconds more, so no look takes its next slot
+   while a check runs. A process claims no more of them than it has room to check, four at once, and
+   checks a Schedule once at a time.
 
 Then each pending Fire is decided, and the first rule that holds ends it:
 
 | Rule | Fire ends | Schedule |
 |---|---|---|
 | The Schedule was paused or deleted after the Fire was written (a Fire the owner asked for is exempt) | `cancelled` | as it was |
-| The identity it acts as is no longer its owner, or, for a signed-in identity, was last confirmed more than `schedules.principal_max_age_days` ago (creating, editing or resuming the Schedule renews it), or the owner reads none of its workspaces (unreadable ones are dropped from the turn) | `refused` | paused with the reason |
+| The identity it acts as is no longer its owner, or the owner reads none of its workspaces (unreadable ones are dropped from the turn) | `refused` | paused with the reason |
+| For a signed-in identity, it was last confirmed more than `standing.max_age_days` ago (creating, editing or resuming the Schedule renews it, as of when its owner presented the identity: the Agent's and the deployment's own are as old as the turn they took it from) | `skipped_standing` (not a failure) | stays active, its owner is told once, and it goes on when the age is raised or the owner confirms it; a one-time Schedule waits paused |
 | The previous Fire's Run is still working, or the goal that Run started is still `active`, or an earlier Fire of the Schedule is still starting | `skipped_busy` | stays active |
 | The Runs of its Fires, their Children and their goal rounds used `max_tokens_per_day` in the last 24 hours | `refused` | paused with the reason |
 | A goal Schedule's conversation holds a goal that is `active` | `skipped_busy` | stays active |
@@ -349,13 +365,30 @@ Then each pending Fire is decided, and the first rule that holds ends it:
 The Run's user message is one line naming the Schedule and the slot's local time, then the owner's
 prompt, and the turn is accepted as the Schedule's identity, so the Runtime Policies are read for
 it at the door like any turn's. A Fire's Run that fails ends `failed` with its error; nothing
-retries it. Three consecutive Fires that ended `failed` or `refused`, counted from the last time
-the Schedule was resumed, pause the Schedule; a success or a cancellation ends the count.
+retries it. `schedules.failure_streak` (3) consecutive Fires that ended `failed` or `refused`,
+counted from the last time the Schedule was resumed, pause the Schedule; a success or a
+cancellation ends the count, and a skipped Fire or a missed gap with no error behind it is neither.
 
 Run now is a Fire of its own, flagged manual, whose slot is the moment it was asked for. It goes
 through the rules above as the owner who asked, on a paused or completed Schedule too, and it does
 not resume the Schedule or change what is waiting. It is refused while the Schedule has any Fire
 still starting or working, and a manual Fire is worth starting for at least five minutes.
+
+A call from outside the product (`POST /schedules/{schedule_id}/run` on the REST interface, under
+its own authentication) is a Fire of origin `external` that meets the same rules as the identity the
+call was made with, read at that moment. It is refused (409) while the Schedule has a Fire starting or
+working and while the Schedule is paused or completed, which only its owner's Run now restarts. A
+Schedule takes `schedules.external_triggers_per_hour` such calls an hour, and the next is refused
+(429): they are counted from the Schedule's own record of its triggers, written under its row lock, so
+neither the trimming of Fires to `schedules.fires_kept` nor calls made at once change the count. The call may
+carry text of at most 8,000 characters (a longer one is refused, never cut), which the Run is given
+as data after the prompt, between two marker lines that name the Fire's id
+([Security](security.md#agent-schedules)).
+
+A turn the clock started in a Schedule's one conversation (a Schedule that starts no goal), whose Run
+succeeded and did not call `flag_for_owner`, is kept as a
+[Quiet Turn](domain-language.md#schedules) when the Run settles; a Run now, an external call, a
+check's Run, a failed Run and a goal's round never are.
 
 A single time is done only when its Fire started a Run. One whose Fire started nothing (refused,
 missed, skipped, cancelled) leaves the Schedule paused with that reason, with no time to wait for:
@@ -378,6 +411,48 @@ total is read as its prompt tokens, cache reads and writes included, plus its ou
 that failed or was cancelled states no total, so it is counted from the model calls it made, each
 stated by the assistant message that call wrote. It is checked before a Run starts and does not
 cut a running Run short.
+
+### Checks
+
+A Schedule's check command runs at each slot in place of a Run, with no model call
+([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md) Decision 17;
+what bounds it is in [Security](security.md#agent-schedules)). Each step must hold, and the first that
+does not ends the check:
+
+1. The check takes its claim's lease again, compare-and-swap; if the lease ran out and another look
+   claimed the Schedule, the check is not made.
+2. A Schedule whose conversation does not exist yet has no workspace to check in, so its slot is an
+   ordinary Fire: a Run that can write the script and attach it.
+3. The Schedule's identity and the owner's access to its workspaces are asked as for a Run, before any
+   code runs: a check that fails them ends as a `refused` Fire and pauses the Schedule with the reason.
+4. A conversation that is gone also makes the slot an ordinary Fire, which finds that out and pauses the
+   Schedule. A deployment with no execution environment fails the check.
+5. A Schedule whose checks used `schedules.max_check_minutes_per_day` of sandbox time on its own day is
+   skipped until the next, and its owner is told once that day.
+6. A check that finds a Run of the Schedule, or anything else in its conversation, working is skipped,
+   never queued.
+7. The command runs in a scratch copy of the conversation's carried files (the committed head is never
+   written), in the sandbox a Run's `bash` runs in, under the egress profile the owner's Runtime
+   Policy names at that moment, for at most `schedules.check_timeout_seconds`.
+8. When it ends, the conversation must be where it was: a head that moved or a Run that began voids
+   the check, which keeps nothing and is made again at the next slot. A sandbox service or volume
+   that is out is a skip, not a failure.
+
+What the command printed is the event, at most 8,000 characters. Nothing printed is a quiet check: no
+Fire, no Run, no tokens, only the Schedule's record. Something printed writes a Fire of origin `check` and
+starts the Schedule's Run through the look's rules, with the text as data after the prompt. A Run
+starts no sooner than `schedules.min_interval_minutes` after the Schedule's last one, whatever started
+it; output that may not start one yet waits on the Schedule (at most 16,000 characters, each
+printing stamped with its time) and goes to the Run of the next check that may, and so does the text of
+a start that a rule above refused. The files the command changed (at most 1,000 files and 64 MiB, over
+one head) are kept only once the record of the check is written.
+
+A check fails when it did not end in time, left unsafe entries or too much change in the workspace,
+could not be given its workspace, or exited with a non-zero status and printed nothing; it then writes
+a `check_failed` Fire and counts toward a streak of its own, kept apart from the Runs':
+`schedules.failure_streak` of them in a row pause the Schedule. A check that ran to the end (quiet,
+started a Run or held output) ends that streak, a skipped one leaves it, and a command that exits
+cleanly and prints nothing is never a failure.
 
 ## Corpus Mutations
 
@@ -552,31 +627,61 @@ event stream with 410 while its status still carries the result.
 Deleting a Run cascades its events, turns, and artifact references. A blob goes
 only when no reference of its owner survives, so blobs have no retention clock
 of their own ([ADR 0010](adr/0010-separate-run-blob-plane-from-operational-state.md)).
-An Agent Session goes when no routed Run references it. A pruned Answer Run's
+An Agent Session goes when no routed Run references it, and its committed head trees
+(`workspace_root/<owner shard>/<owner tag>/_session-heads/<session id>`) go with it: the retention
+pass that removes the Session's last Run removes them right after its transaction commits, and a
+Session a fork still routes to keeps them. A pruned Answer Run's
 Agentspace root (`workspace_root/<owner shard>/<run id>`) goes with it, and
-an orphan sweep removes roots whose Run row is gone. The sweep follows the
+an orphan sweep removes roots whose Run row is gone. The same sweep removes head trees whose
+Session has no row (for any owner) and which nothing has touched for seven days: a crash or a
+failed removal between the commit and the files, a tree a Run still working when its Session was
+deleted wrote. It deletes only a directory it can prove is one:
+canonical shard, owner tag and Session id, no link on the way, and a path that stays under the
+root; a page of Sessions the database cannot answer for is left alone. The sweep follows the
 configured root, not the execution mode, so turning execution off still
 reclaims trees earlier Runs left.
 
-The tree itself has a shorter clock than the Run. Nothing reads a finished Run's
-Agentspace tree: its notes are the Session's rows, which the next Run materializes; a
-published Artifact is a Blob its row pins, so the Answer and a later Run reach the
-bytes without the tree; a spilled Tool result is read only by the Run that wrote
-it, and a terminal Run never runs again. What is left is what the Run's processes
-generated on the way — a script, a chart preview, a downloaded page, a fetched
-library — so the same sweep that removes orphan roots removes the root of a Run
-that has been over for seven days, while the row and its events keep the
-retention above. A Run still working keeps its tree however long it has been at
+Every one of these sweeps judges a tree by "no row names it", which is true of every tree when the
+database is empty or is not the volume's (another connection, or a volume restored without its
+database). So each asks one question first, and only when it has a tree to judge: does the database
+hold any row of the kind it judges by (any Agent Session for the head trees, any Run for the run
+roots and for the Corpus Mutation stages past their grace)? None, or no answer, means it removes
+nothing, logs a warning that says how many trees it left and that the database and the volume may
+not belong together, and asks again an hour later. A deployment that deleted its last Run or Session
+and failed to remove the files is told the same until a new one appears, which is the price of not
+taking an empty database for permission. No run root is judged by age: a root is made only by the
+claim of a Run that already has its row, so one with no row belonged to a Run that was deleted.
+
+A head is also read by the owner's other conversations: a Run with a workspace holds
+`read_conversation` and `copy_from_conversation` when it was accepted with them (the prepared input
+carries `conversation_tools_offered`, which every Run is accepted with and a Run without it is refused
+as incompatible, with the limits on waking conversations the Runtime Policy `conversation_messages` set, which a Run without them is
+refused for too), and through them lists the owner's conversations, reads another one's record and copies a file or a directory of its
+head into its own workspace, and sends a message to one (ADR 0019). The head is read through
+its snapshot's manifest and never written: its row, its tree and its clock stay as they were.
+
+The tree itself has a shorter clock than the Run. No Run reads a finished Run's
+Agentspace tree: its notes are the Session's rows, which the next Run materializes; the
+files it carried on were copied out of it when the Run succeeded, as the Session's head
+(`_session-heads`, which lives and dies with the Session, not with the Run), and the
+next Run of the Session, or a fork of it, starts from a copy of that head; a published
+Artifact is a Blob its row pins, so the Answer and a later Run reach the bytes without
+the tree; a spilled Tool result is read only by the Run that wrote it, and a terminal
+Run never runs again. What is left is what the Run's processes generated on the way —
+a script, a chart preview, a downloaded page, a fetched library — so the same sweep
+that removes orphan roots removes the root of a Run that has been over for seven days,
+while the row and its events keep the retention above. A Run still working keeps its tree however long it has been at
 it, and the Agentspace quota is what bounds one that grows: past
 `WORKSPACE_MAX_ENTRIES` or `WORKSPACE_MAX_BYTES` a write is refused rather than a
 directory emptied under an agent that is using it.
 
 On a writer the same pass removes Corpus
 Mutation stages no Run will read again: one whose Run has ended, and one with no
-Run a day after its request began.
+Run a day after its request began (unless the database holds no Run at all, as above).
 
 A Web conversation turn lives and dies with its Answer Run; conversations do
-not extend retention. An hourly sweep deletes conversations left with no turns,
+not extend retention. An hourly sweep deletes conversations left with no turns
+and no message another conversation sent them,
 and a conversation reused after retention emptied it starts a fresh `main` Lane
 and Agent Session. Deleting a conversation deletes its Runs in the same
 transaction, so no worker can append to them afterwards.
@@ -593,22 +698,27 @@ together, and row locks keep two processes from claiming one Run. A process
 starts claiming only once its cancellation listener is listening
 ([Operations](operations.md#runruntime-and-durable-query-and-corpus-mutation-runs)).
 
-Before it starts claiming, a process checks every active Retrieval and Answer
-Run for what this release must still be able to execute: its stored input
-reads, it pins all five model selectors, and its context policy is this
-release's. A Retrieval that fails stops startup until it is drained or
+Before it starts claiming, a process checks every active Run for what this
+release must still be able to execute: its stored input reads; an Answer pins all
+five model selectors, a Retrieval its `extract` role and `vlm` when it carries query
+images; its context policy is this release's, and an Answer's Evidence schema is. A
+Retrieval or Corpus Mutation that fails stops startup until it is drained or
 cancelled. An incompatible Answer does not: it fails when claimed, before any
-effect, and Research re-checks its Agent Plan before every provider and Tool
-effect. Which models a Run uses is not checked: a Run pins the Model Bindings
+effect, and a Run re-checks its Agent Plan before every provider and Tool
+effect. A queued or running Answer Run whose Plan, Evidence schema or context policy this
+release does not execute is refused as incompatible at its next claim and settles
+`incompatible_answer_run`, so an upgrade drains the in-flight Answer Runs first
+([Operations](operations.md#upgrading-from-the-previous-release)). Which models a Run uses is not checked: a Run pins the Model Bindings
 revision at its door and resolves every model, rerank and Web use through it to
 the end ([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)),
 so a publication moves only the Runs accepted after it and needs no draining.
 Keys are not pinned: a rotation reaches a Run's next call, a Connection revoked
 since ends it as `model_connection_revoked`, and keys the key ring cannot open
-defer it with the usual backoff. A Run accepted before the pin existed resolves
-at the head, and ends as `incompatible_answer_run` or
-`retrieval_input_incompatible` ("start a new Run") where the head's models are
-not the ones it was accepted with.
+defer it with the usual backoff. Every Run carries its revision, and there is no
+head for a Run without one to fall back to: an Answer or Retrieval input that
+names none is an incompatible active Run (`incompatible_answer_run`,
+`retrieval_input_incompatible`: "start a new Run"), and so is a Corpus Mutation
+that calls a model and names none.
 
 ### Leases And Fencing
 
@@ -623,7 +733,11 @@ fails to answer is retried, not taken as lease loss.
 
 A free worker reclaims a `running` Run whose lease expired.
 `durable_progress_version` advances with each fenced settlement: a model turn,
-a compaction, an effect, or a Corpus Mutation checkpoint. The
+a compaction, an effect, or a Corpus Mutation checkpoint. A write that commits no
+entry (the record that a provider attempt began, the phase a Run is in) is not
+progress, so a request that kills its worker every time it is sent is recovered
+three times and abandoned at the fourth reclaim, and the Operation's recorded
+provider attempts say how often it was sent. The
 fourth consecutive reclaim without progress in between fails the Run as
 `run_abandoned`, so a long Run that keeps settling progress survives more
 restarts; the bound is fixed. The sweeper runs every second without a slot: it
@@ -645,7 +759,7 @@ Deployment configuration owns the process count, and so total active capacity:
 worker bounds limit each process, and admission limits the deployment. Leases,
 claims, and Workspace order live in PostgreSQL, so processes on several hosts
 share one primary. They share one POSIX `deployment.working_dir` mounted at the
-same absolute path, and every process executing Research shares one
+same absolute path, and every process executing an Answer Run shares one
 `answer.agent.workspace_root`, because a reclaimed Run resumes wherever it is
 claimed ([Architecture](architecture.md#deployment-and-storage)).
 
@@ -658,8 +772,8 @@ DlightRAG does not inspect an orchestrator or infer capacity.
 ### Load Evidence
 
 `make load-runtime`, part of `make validate-runtime` and outside CI, submits
-10,000 Query Runs (Retrieval over 1, 10, 50, and 100 Workspaces, Fast, and
-Research) and 1,000 Corpus Mutation Runs spread over 100 Workspaces to fake
+10,000 Query Runs (Retrieval over 1, 10, 50, and 100 Workspaces, and
+Answer) and 1,000 Corpus Mutation Runs spread over 100 Workspaces to fake
 executors, in one process against one database, with 16 Query and two Corpus
 Mutation slots. It passes only when every accepted Run is stored and drains with
 exactly one terminal event, both lanes fill their slots, Workspace FIFO holds,

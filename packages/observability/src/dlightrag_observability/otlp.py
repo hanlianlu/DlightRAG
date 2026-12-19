@@ -88,6 +88,12 @@ GEN_AI_USAGE_OUTPUT: Final[str] = "gen_ai.usage.output_tokens"
 #: The cache-read counter. The name is the registry's; ``input_cached_tokens`` was
 #: never one, in any revision.
 GEN_AI_USAGE_CACHE_READ: Final[str] = "gen_ai.usage.cache_read.input_tokens"
+#: The cache-write counter: "the number of input tokens written to a provider-managed
+#: cache", which the registry says SHOULD be included in the input counter, as the read
+#: is. The name is the one the GenAI registry carries today; the Python semantic
+#: conventions package of the same date still names it ``cache_creation``, which the
+#: registry no longer has.
+GEN_AI_USAGE_CACHE_WRITE: Final[str] = "gen_ai.usage.cache_write.input_tokens"
 GEN_AI_USAGE_COST: Final[str] = "gen_ai.usage.cost"
 #: Required on an ``execute_tool`` span, and the column HyperDX's LLM view reads
 #: for the tool. It is emitted at span creation, where the call site knows it.
@@ -211,14 +217,15 @@ def _rendered_provider(provider: str) -> str:
 #: ``input`` is the *inclusive* prompt — the registry says
 #: :data:`GEN_AI_USAGE_INPUT` "SHOULD include all types of input tokens, including
 #: cached tokens" — while ``cache_read.input_tokens`` is the subset of it a
-#: provider-managed cache served. A consumer that wants the fresh count derives
-#: ``input - cache_read``; that derivation is the only place the exclusive number
-#: exists now, which is what keeps the sum of ``input_tokens`` across spans an
-#: honest prompt total.
+#: provider-managed cache served and ``cache_write.input_tokens`` the subset it wrote
+#: there. A consumer that wants the fresh count derives ``input - cache_read``; that
+#: derivation is the only place the exclusive number exists now, which is what keeps
+#: the sum of ``input_tokens`` across spans an honest prompt total.
 _USAGE_ATTRIBUTES: Final[Mapping[str, str]] = {
     "input": GEN_AI_USAGE_INPUT,
     "output": GEN_AI_USAGE_OUTPUT,
     "cache_read_input_tokens": GEN_AI_USAGE_CACHE_READ,
+    "cache_write_input_tokens": GEN_AI_USAGE_CACHE_WRITE,
     # Not a convention key: the registry states cost and usage as metrics rather
     # than putting a total on the span. It is DlightRAG's own counter and stays
     # because a provider's *stated* total is a fact no consumer can derive when
@@ -1129,6 +1136,7 @@ __all__ = [
     "GEN_AI_RESPONSE_MODEL",
     "GEN_AI_TOOL_NAME",
     "GEN_AI_USAGE_CACHE_READ",
+    "GEN_AI_USAGE_CACHE_WRITE",
     "GEN_AI_USAGE_COST",
     "GEN_AI_USAGE_INPUT",
     "GEN_AI_USAGE_OUTPUT",

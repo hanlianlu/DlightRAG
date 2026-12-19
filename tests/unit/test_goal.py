@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The session goal is a compare-and-set state machine and nothing else (ADR 0060, 0077)."""
+"""The session goal is a compare-and-set state machine and nothing else (ADR 0077)."""
 
 from __future__ import annotations
 

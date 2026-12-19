@@ -5,11 +5,9 @@
 // form carrying the same envelope fields plus repeated `attachments` file parts
 // in user order. The server contract (parse_web_answer_request) reads exactly
 // these names: query, workspaces, optional conversation_id, submission_id,
-// attachments, optional mode, requested_skill, effort.
+// attachments, optional requested_skill, effort, timezone, independent, delivery.
 
 import type {AgentEffort} from './agent-effort.ts';
-
-export type AnswerMode = 'auto' | 'fast' | 'research';
 
 /** How a send reaches a conversation whose Run is already live: held for the next turn, or
  *  injected into the live one. Absent means the server's default, which is the queue. */
@@ -20,9 +18,12 @@ interface AnswerEnvelope {
     workspaces: string[];
     conversationId: string | null;
     submissionId: string;
-    mode?: AnswerMode;
     requestedSkill?: string;
     effort?: AgentEffort;
+    /** The IANA time zone of the person asking, so the Run states the date and time as they read them. */
+    timezone?: string;
+    /** Begin the conversation with no way to read or message the owner's other conversations. */
+    independent?: boolean;
     delivery?: AnswerDelivery;
 }
 
@@ -43,9 +44,10 @@ export function buildAnswerRequest(
                 workspaces: envelope.workspaces,
                 conversation_id: envelope.conversationId,
                 submission_id: envelope.submissionId,
-                ...(envelope.mode ? {mode: envelope.mode} : {}),
                 ...(envelope.requestedSkill ? {requested_skill: envelope.requestedSkill} : {}),
                 ...(envelope.effort ? {effort: envelope.effort} : {}),
+                ...(envelope.timezone ? {timezone: envelope.timezone} : {}),
+                ...(envelope.independent ? {independent: true} : {}),
                 ...(envelope.delivery ? {delivery: envelope.delivery} : {}),
             }),
         };
@@ -55,9 +57,10 @@ export function buildAnswerRequest(
     form.append('workspaces', JSON.stringify(envelope.workspaces));
     if (envelope.conversationId) form.append('conversation_id', envelope.conversationId);
     form.append('submission_id', envelope.submissionId);
-    if (envelope.mode) form.append('mode', envelope.mode);
     if (envelope.requestedSkill) form.append('requested_skill', envelope.requestedSkill);
     if (envelope.effort) form.append('effort', envelope.effort);
+    if (envelope.timezone) form.append('timezone', envelope.timezone);
+    if (envelope.independent) form.append('independent', 'true');
     if (envelope.delivery) form.append('delivery', envelope.delivery);
     for (const file of attachments) form.append('attachments', file, file.name);
     return {body: form};

@@ -9,7 +9,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
@@ -34,8 +34,8 @@ from dlightrag.application.answer.image_capability import (
     check_answer_image_capability,
     check_answer_image_count,
 )
-from dlightrag.application.answer.mode import resource_role
 from dlightrag.application.answer.model_runtime import AnswerModelRuntime
+from dlightrag.application.answer.resources.admission import is_image_resource
 from dlightrag.engine.agent.run.execution.lineage import RunBlobReader
 from dlightrag.engine.agent.run.images import RunImageBudget
 from dlightrag.engine.agent.run.resources.models import (
@@ -91,10 +91,13 @@ class AnswerResourceResolver:
         settings: AnswerResourceSettings,
         models: AnswerModelRuntime,
         capabilities: AnswerCapabilityCoordinator,
+        public_http_headers: Mapping[str, Mapping[str, str]] | None = None,
     ) -> None:
         self._settings = settings
         self._models = models
         self._capabilities = capabilities
+        #: Per domain, the headers a Module registers for reads of that domain (ADR 0128).
+        self._public_http_headers = public_http_headers
 
     async def pin_current_image_links(
         self,
@@ -106,10 +109,10 @@ class AnswerResourceResolver:
         if len(request.attachments) != len(attachment_bytes):
             raise ValueError("current attachment references and bytes must have equal length")
         image_count = sum(
-            resource_role(filename=attachment.filename, mime_type=attachment.mime_type) == "image"
+            is_image_resource(filename=attachment.filename, mime_type=attachment.mime_type)
             for attachment in request.attachments
         ) + sum(
-            resource_role(filename=link.filename or link.url, mime_type=link.mime_type) == "image"
+            is_image_resource(filename=link.filename or link.url, mime_type=link.mime_type)
             for link in request.links
         )
         if image_count:
@@ -124,12 +127,9 @@ class AnswerResourceResolver:
         pinned_link_attachments: list[AttachmentReference] = []
         pinned_link_bytes: list[bytes] = []
         for link in request.links:
-            if (
-                resource_role(
-                    filename=link.filename or link.url,
-                    mime_type=link.mime_type,
-                )
-                != "image"
+            if not is_image_resource(
+                filename=link.filename or link.url,
+                mime_type=link.mime_type,
             ):
                 links.append(link)
                 continue
@@ -186,28 +186,23 @@ class AnswerResourceResolver:
             Awaitable[tuple[RequestModelContext, AnswerImageCapability | None]],
         ],
         fetched_bytes_sink: FetchedBytesSink | None = None,
-        holds_tools: bool,
         resource_identity: str | None = None,
         page_renderer: PageRenderer | None = None,
     ) -> ResolvedAnswerResources:
         """Resolve resource capabilities and image transport.
 
         ``resource_identity`` is the Run's recorded salt; every handle and cursor
-        the registry mints comes from it. ``holds_tools`` is whether the Run composes
-        Modules' tools, as a Research Run does: only such a Run renders pages in a
-        browser, and only its tools read the current images by resource.
-        ``page_renderer`` is the Run's Agent Browser, which only a Run that holds tools
-        and has one is given.
+        the registry mints comes from it. ``page_renderer`` is the Run's Agent Browser, which
+        a Run is given when the deployment has one.
         """
         declared_image_count = sum(
             1
             for resource in resources or ()
             if resource.loader is None
-            and resource_role(
+            and is_image_resource(
                 filename=resource.filename or resource.url,
                 mime_type=resource.declared_mime,
             )
-            == "image"
         )
         image_capability: AnswerImageCapability | None = None
         if declared_image_count:
@@ -236,7 +231,6 @@ class AnswerResourceResolver:
             fetched_bytes_sink=fetched_bytes_sink,
             resource_identity=resource_identity,
             page_renderer=page_renderer,
-            browser_expected=holds_tools,
         )
         try:
             current_image_resource_ids = (
@@ -250,7 +244,7 @@ class AnswerResourceResolver:
                 await self.budget_agent_images(
                     current_images,
                     image_budget,
-                    current_image_resource_ids if holds_tools else (),
+                    current_image_resource_ids,
                 )
                 or None
             )
@@ -287,23 +281,15 @@ class AnswerResourceResolver:
                 continue
             if resource.content is not None:
                 data = resource.content
-            elif (
-                resource.url is not None
-                and resource_role(
-                    filename=resource.filename or resource.url,
-                    mime_type=resource.declared_mime,
-                )
-                == "image"
+            elif resource.url is not None and is_image_resource(
+                filename=resource.filename or resource.url,
+                mime_type=resource.declared_mime,
             ):
                 data = await self.materialize_link_image(resource.url)
             if data is None:
-                if (
-                    resource.url is not None
-                    and resource_role(
-                        filename=resource.filename or resource.url,
-                        mime_type=resource.declared_mime,
-                    )
-                    == "image"
+                if resource.url is not None and is_image_resource(
+                    filename=resource.filename or resource.url,
+                    mime_type=resource.declared_mime,
                 ):
                     raise CurrentImagePayloadError(
                         f"current image {resource.filename or resource.url} "
@@ -318,12 +304,9 @@ class AnswerResourceResolver:
                     max_pixels=self._settings.image_max_pixels,
                 )
             except ValueError as exc:
-                if (
-                    resource_role(
-                        filename=resource.filename or resource.url,
-                        mime_type=resource.declared_mime,
-                    )
-                    == "image"
+                if is_image_resource(
+                    filename=resource.filename or resource.url,
+                    mime_type=resource.declared_mime,
                 ):
                     raise CurrentImagePayloadError(
                         f"current image {resource.filename or len(images) + 1} {exc}"
@@ -379,11 +362,10 @@ class AnswerResourceResolver:
         fetched_bytes_sink: FetchedBytesSink | None = None,
         resource_identity: str | None = None,
         page_renderer: PageRenderer | None = None,
-        browser_expected: bool = False,
     ) -> ResourceRegistry:
         """Register the admitted resources for read and view.
 
-        The registry always exists in Research-capable composition so ``read(url=...)``
+        The registry always exists so ``read_resource(url=...)``
         does not depend on an Execution Environment or a configured provider. Its
         handles and cursors are minted from the Run's ``resource_identity`` and from
         nothing the deployment holds, so a resume mints the handles the Run already
@@ -393,13 +375,12 @@ class AnswerResourceResolver:
             max_attachments=self._settings.max_attachments,
             max_attachment_bytes=self._settings.max_attachment_bytes,
             max_total_attachment_bytes=self._settings.max_total_attachment_bytes,
-            extract_chain=self._extract_chain(
-                extract_positions, web_sources, page_renderer, browser_expected
-            ),
+            extract_chain=self._extract_chain(extract_positions, web_sources, page_renderer),
             page_renderer=page_renderer,
             fetched_bytes_sink=fetched_bytes_sink,
             resource_secret=_run_secret(resource_identity, b"answer-resource-identity"),
             cursor_secret=_run_secret(resource_identity, b"answer-resource-cursor"),
+            public_http_headers=self._public_http_headers,
         )
         try:
             for resource in resources or []:
@@ -414,16 +395,14 @@ class AnswerResourceResolver:
         positions: tuple[WebStep, ...],
         web_sources: WebChains | None,
         page_renderer: PageRenderer | None,
-        browser_expected: bool,
     ) -> tuple[ExtractStep, ...]:
         """The pinned Extract chain as steps this Run can take.
 
         Consecutive hosted positions are one step, so the browser sits where the chain puts it. The
-        browser takes a step only when the Run has one. Fast has none by design, and skips the
-        position without a word. A Research Run that has none (a process without a configured
-        pool, or a browser the deployment has since turned off) finds the position unavailable like
-        any other it cannot reach: it stays in the hosted step it sits in, where the walk passes it
-        over and the step's note names it.
+        browser takes a step only when the Run has one. A Run that has none (a process without a
+        configured pool, or a browser the deployment has since turned off) finds the position
+        unavailable like any other it cannot reach: it stays in the hosted step it sits in, where
+        the walk passes it over and the step's note names it.
         """
         steps: list[ExtractStep] = []
         hosted: list[WebStep] = []
@@ -434,12 +413,10 @@ class AnswerResourceResolver:
             hosted.clear()
 
         for position in positions:
-            if not isinstance(position, BrowserStep):
-                hosted.append(position)
-            elif page_renderer is not None:
+            if isinstance(position, BrowserStep) and page_renderer is not None:
                 flush()
                 steps.append(AgentBrowserRender())
-            elif browser_expected:
+            else:
                 hosted.append(position)
         flush()
         return tuple(steps)

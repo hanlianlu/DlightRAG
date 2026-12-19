@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from dlightrag.engine.agent.run.contract import (
+    SKILLS,
     Accepted,
     Admission,
     Bound,
@@ -15,7 +16,9 @@ from dlightrag.engine.agent.run.contract import (
     Door,
     RunServices,
     Shape,
+    ToolTraits,
 )
+from dlightrag.engine.agent.skill_reads import LOAD_SKILL_TOOL
 from dlightrag.engine.agent.skills import (
     SkillsBundleFactory,
     delete_skill_declaration,
@@ -36,7 +39,7 @@ class SkillsPin:
 class SkillsModule:
     """What the process has configured: the roots Skills are read from and published to."""
 
-    key = "skills"
+    key = SKILLS
     #: Publishing is the Run's, whether it attaches a file or publishes a Skill. This Module
     #: words the group; Artifacts put attach_artifact in it.
     child_exclusions = (
@@ -74,7 +77,8 @@ class SkillsModule:
     def declare(self, pin: SkillsPin, shape: Shape) -> Declared:
         return Declared(
             tuple(
-                DeclaredTool(tool)
+                # What an activation recorded is what a document's reading is judged against.
+                DeclaredTool(tool, ToolTraits(records_delivery=tool.name == LOAD_SKILL_TOOL))
                 for tool in skill_declarations(
                     load=pin.load, publish=pin.publish, child=shape.child
                 )
@@ -87,10 +91,15 @@ class SkillsModule:
         tools = run.skills.tools(
             child=shape.child,
             delivery_ledger=run.delivery_ledger,
-            # The model whose window a result is, and the workspace surface ``write_to`` copies
-            # through: the environment and scheduler the file tools are bound to, so a Skill's
-            # write is accounted exactly as ``write`` is.
-            model_profile=run.model_profile,
+            # What the Session's own model was handed of SKILL.md: a Child, which has its own context,
+            # is handed it afresh.
+            shown_bodies=(
+                run.delivery_ledger.record.shown
+                if run.delivery_ledger is not None and not shape.child
+                else None
+            ),
+            # The workspace surface a Skill's files are laid down through: the environment and
+            # scheduler the file tools are bound to, so the writes are accounted as ``write`` is.
             environment=run.environment,
             scheduler=run.access,
             # Only the parent's kit tool holds the preparations; a Child has no such tool.

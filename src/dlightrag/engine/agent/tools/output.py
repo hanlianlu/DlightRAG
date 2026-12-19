@@ -12,11 +12,19 @@ from dlightrag.engine.agent.tools.contracts import CommittedOutput
 
 _SINGLE_CHARACTER_LINE_BREAKS = frozenset("\v\f\x1c\x1d\x1e\x85\u2028\u2029")
 
+WITHHELD_SPILL_MARK = "_withheld"
+"""What ends the resource id of a spill whose output is a protected Skill's text (ADR 0061): the
+pages read back through it are withheld from a reader as the first one was. The id is what every
+copy of the spill keeps, so the mark cannot be lost between epochs."""
+
 
 class OutputStage(Protocol):
     """One uncommitted full-output staging object."""
 
     def append(self, data: bytes) -> None: ...
+
+    def withhold(self) -> None:
+        """Mark what is staged as a protected Skill's text, before it is committed."""
 
     async def commit(self) -> CommittedOutput: ...
 
@@ -75,6 +83,11 @@ class StreamingToolOutput:
             total_lines=self._total_lines,
             truncated=self._is_truncated,
         )
+
+    def withhold(self) -> None:
+        """The output is a protected Skill's text: its spill, if it has one, is marked so."""
+        if self._stage is not None:
+            self._stage.withhold()
 
     def abort(self) -> None:
         """Discard staging synchronously; safe on cancellation paths."""
@@ -164,4 +177,4 @@ def _bounded_complete_line_tail(text: str, *, max_bytes: int, max_lines: int) ->
     return "".join(lines)
 
 
-__all__ = ["OutputStage", "StreamingToolOutput", "ToolOutputSnapshot"]
+__all__ = ["WITHHELD_SPILL_MARK", "OutputStage", "StreamingToolOutput", "ToolOutputSnapshot"]

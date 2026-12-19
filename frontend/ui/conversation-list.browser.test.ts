@@ -86,11 +86,11 @@ it('marks a conversation a Schedule wrote with a clock before its title, named f
   expect(mark.title).to.equal('Weekly review');
   expect(mark.getAttribute('role')).to.equal('img');
   expect(mark.getAttribute('aria-label')).to.equal('Scheduled: Weekly review');
-  expect(mark.querySelector('.dl-icon')).not.to.equal(null);
+  expect(mark.querySelector('.dl-icon') !== null).to.equal(true);
   // The clock stands before the title, inside the control that opens the conversation.
-  expect(marked.firstElementChild).to.equal(mark);
+  expect(marked.firstElementChild === mark).to.equal(true);
   expect(marked.textContent!.trim()).to.equal('Conversation scheduled');
-  expect(list.querySelector('[data-conversation-id="typed"] .conversation-schedule-mark')).to.equal(null);
+  expect(list.querySelector('[data-conversation-id="typed"] .conversation-schedule-mark') === null).to.equal(true);
 });
 
 it('renders accessible checkbox labels without nested buttons in select mode', async () => {
@@ -120,15 +120,15 @@ it('renders accessible checkbox labels without nested buttons in select mode', a
   document.body.appendChild(list);
   await list.updateComplete;
 
-  expect(list.querySelector('.conversation-actions-button')).to.equal(null);
+  expect(list.querySelector('.conversation-actions-button') === null).to.equal(true);
   const checkboxes = [...list.querySelectorAll<HTMLInputElement>('input[type="checkbox"].dl-checkbox')];
-  expect(checkboxes).to.have.length(2);
+  expect(checkboxes.length).to.equal(2);
   expect(checkboxes[0]!.checked).to.equal(true);
   expect(checkboxes[1]!.checked).to.equal(false);
   for (const box of checkboxes) {
     const label = box.closest('label');
-    expect(label).not.to.equal(null);
-    expect(label?.querySelector('button')).to.equal(null);
+    expect(label !== null).to.equal(true);
+    expect(label?.querySelector('button') === null).to.equal(true);
   }
 
   const toggled: Array<{conversationId: string; selected: boolean}> = [];

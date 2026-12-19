@@ -32,8 +32,12 @@ from dlightrag.application.notices.core_types import (
     GOAL_BLOCKED,
     MODELS_EMBEDDING_MISMATCH,
     MODELS_UNAVAILABLE,
+    SCHEDULE_CHECK_CAPPED,
+    SCHEDULE_CHECK_PAUSED,
+    SCHEDULE_CHECK_SET,
     SCHEDULE_FIRE_FAILED,
     SCHEDULE_PAUSED,
+    SCHEDULE_UNCONFIRMED,
     core_registry,
 )
 from dlightrag.application.notices.model import DEPLOYMENT, Audience, Severity, TargetKind
@@ -92,7 +96,13 @@ async def test_resuming_a_schedule_resolves_its_paused_notice() -> None:
 
     await service.resume(DAVE, schedule.schedule_id)
 
-    assert sink.resolved == [(AUDIENCE, SCHEDULE_PAUSED.key(schedule.schedule_id))]
+    # Whichever of its two pause Notices (runs, or the check command) it had, it has no more.
+    assert sink.resolved == [
+        (AUDIENCE, SCHEDULE_PAUSED.key(schedule.schedule_id)),
+        (AUDIENCE, SCHEDULE_CHECK_PAUSED.key(schedule.schedule_id)),
+        # Resuming is the owner confirming who the Schedule acts as: what asked them to is over.
+        (AUDIENCE, SCHEDULE_UNCONFIRMED.key(schedule.schedule_id)),
+    ]
 
 
 async def test_resuming_one_that_is_not_paused_resolves_nothing() -> None:
@@ -119,7 +129,11 @@ async def test_deleting_a_schedule_resolves_what_it_told_and_a_missing_one_resol
 
     assert sink.resolved == [
         (AUDIENCE, SCHEDULE_PAUSED.key(schedule.schedule_id)),
+        (AUDIENCE, SCHEDULE_CHECK_PAUSED.key(schedule.schedule_id)),
         (AUDIENCE, SCHEDULE_FIRE_FAILED.key(schedule.schedule_id)),
+        (AUDIENCE, SCHEDULE_UNCONFIRMED.key(schedule.schedule_id)),
+        (AUDIENCE, SCHEDULE_CHECK_SET.key(schedule.schedule_id)),
+        (AUDIENCE, SCHEDULE_CHECK_CAPPED.key(schedule.schedule_id)),
     ]
 
 
@@ -143,9 +157,14 @@ async def test_reconciling_tells_every_schedule_the_platform_paused_and_no_other
 
     await service.reconcile_notices()
 
-    ((notice_type, drafts),) = sink.reconciled
-    assert notice_type == SCHEDULE_PAUSED.name
-    assert [draft.key for draft in drafts] == [SCHEDULE_PAUSED.key(platform.schedule_id)]
+    # One reconciliation for each of the two pause types, each stating only its own.
+    assert [name for name, _ in sink.reconciled] == [
+        SCHEDULE_PAUSED.name,
+        SCHEDULE_CHECK_PAUSED.name,
+    ]
+    (_, paused), (_, check_paused) = sink.reconciled
+    assert [draft.key for draft in paused] == [SCHEDULE_PAUSED.key(platform.schedule_id)]
+    assert check_paused == []
     assert store.schedules[platform.schedule_id].state is ScheduleState.PAUSED
 
 
@@ -299,6 +318,19 @@ async def test_a_sink_or_lookup_that_fails_never_changes_the_goal_write():
         conversation_of=broken,
     )
     assert await quiet.insert(owner_id=OWNER, session_id=SESSION, goal=blocked, run_id="r1")
+
+
+async def test_the_store_that_tells_the_owner_still_answers_who_wrote_a_goal():
+    goals = _Goals(RecordingSink())
+    goal = _goal()
+    await goals.store.insert(owner_id=OWNER, session_id=SESSION, goal=goal, run_id="r1")
+
+    assert (
+        await goals.store.load_written_by(owner_id=OWNER, session_id=SESSION, run_id="r1") == goal
+    )
+    assert (
+        await goals.store.load_written_by(owner_id=OWNER, session_id=SESSION, run_id="r2") is None
+    )
 
 
 async def test_a_goal_with_no_conversation_has_nowhere_to_point_and_is_not_raised():

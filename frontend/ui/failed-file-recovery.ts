@@ -163,13 +163,13 @@ export class DlFailedFileRecovery extends LightElement {
   protected override render(): TemplateResult | typeof nothing {
     if (!this.active) return nothing;
     if (this.loading && this.page === null) {
-      return html`<div class=${recoveryStyles['failed-files-loading']} role="status">
+      return html`<div class="dl-note ${recoveryStyles['failed-files-loading']}" role="status">
         ${msg('Checking document status…', {id: 'inspectorFiles.recovery.loading'})}
       </div>`;
     }
     if (this.error && this.page === null) {
       return html`
-        <div class=${recoveryStyles['failed-files-unavailable']} role="alert">
+        <div class="dl-note ${recoveryStyles['failed-files-unavailable']}" role="alert">
           <span>${localizedText(this.error)}</span>
           <button class=${recoveryStyles['failed-files-retry-load']} type="button"
                   @click=${() => { void this.refresh(); }}> 
@@ -205,7 +205,7 @@ export class DlFailedFileRecovery extends LightElement {
             <span class=${recoveryStyles['failed-file-recovery-mark']} aria-hidden="true">!</span>
             <span class=${recoveryStyles['failed-file-recovery-copy']}>
               <strong>${heading}</strong>
-              <span>${recoveryActive
+              <span class="dl-note">${recoveryActive
                 ? msg('You can close this panel while recovery continues.', {
                   id: 'inspectorFiles.recovery.continues',
                 })
@@ -227,11 +227,11 @@ export class DlFailedFileRecovery extends LightElement {
                         <span class=${recoveryStyles['failed-file-row-mark']} aria-hidden="true">!</span>
                         <span class=${recoveryStyles['failed-file-row-copy']}>
                           <strong title=${item.fileName}>${item.fileName}</strong>
-                          <span>${msg('Processing did not finish.', {
+                          <span class="dl-note">${msg('Processing did not finish.', {
                             id: 'inspectorFiles.recovery.processingFailed',
                           })}</span>
                         </span>
-                        <time datetime=${item.updatedAt}>${dateTime(item.updatedAt, getLocale())}</time>
+                        <time class="dl-note" datetime=${item.updatedAt}>${dateTime(item.updatedAt, getLocale())}</time>
                       </summary>
                       <div class=${recoveryStyles['failed-file-technical']}>
                         <span>${msg('Technical details', {
@@ -269,11 +269,11 @@ export class DlFailedFileRecovery extends LightElement {
               buttonClass: recoveryStyles['failed-file-more-button'],
             })}
             ${repairRun ? html`
-              <div class=${recoveryStyles['failed-file-recovery-note']} role="status">
+              <div class="dl-note ${recoveryStyles['failed-file-recovery-note']}" role="status">
                 ${corpusRepairNotice(repairRun)}
               </div>
             ` : html`
-              <div class=${recoveryStyles['failed-file-recovery-note']}>
+              <div class="dl-note ${recoveryStyles['failed-file-recovery-note']}">
                 ${msg('Retry uses stored sources. Parsing, embedding, and model usage may apply.', {
                   id: 'inspectorFiles.recovery.usageNotice',
                 })}

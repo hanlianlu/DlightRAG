@@ -70,21 +70,13 @@ def test_only_the_named_scalar_facts_reach_the_progress_event() -> None:
     result = ToolResult.text(
         "",
         details={
-            "skill_path": "references/gotchas.md",
-            "skill_window_start": 0,
-            "skill_window_end": 400,
-            "skill_document_chars": 1000,
+            "sealed_skill": "sealed-report",
             "observed_truncated": True,  # the Runtime's own key: not a progress fact
             "anything_else": "never forwarded",
         },
     )
 
-    assert result.progress_facts == {
-        "skill_path": "references/gotchas.md",
-        "skill_window_start": 0,
-        "skill_window_end": 400,
-        "skill_document_chars": 1000,
-    }
+    assert result.progress_facts == {"sealed_skill": "sealed-report"}
     assert set(result.progress_facts) <= TOOL_PROGRESS_FACT_KEYS
     assert ToolResult.text("").progress_facts == {}
 
@@ -92,15 +84,14 @@ def test_only_the_named_scalar_facts_reach_the_progress_event() -> None:
 def test_a_fact_that_is_not_a_scalar_or_is_too_long_is_not_forwarded() -> None:
     result = ToolResult.text(
         "",
-        details={
-            "skill_path": ["references/gotchas.md"],
-            "skill_window_start": {"nested": 1},
-            "skill_window_end": 12,
-            "skill_document_chars": "x" * (TOOL_PROGRESS_FACT_MAX_CHARS + 1),
-        },
+        details={"sealed_skill": ["sealed-report"]},
     )
 
-    assert result.progress_facts == {"skill_window_end": 12}
+    assert result.progress_facts == {}
+    too_long = ToolResult.text(
+        "", details={"sealed_skill": "x" * (TOOL_PROGRESS_FACT_MAX_CHARS + 1)}
+    )
+    assert too_long.progress_facts == {}
     assert ToolResult.text(
-        "", details={"skill_path": "x" * TOOL_PROGRESS_FACT_MAX_CHARS}
-    ).progress_facts == {"skill_path": "x" * TOOL_PROGRESS_FACT_MAX_CHARS}
+        "", details={"sealed_skill": "x" * TOOL_PROGRESS_FACT_MAX_CHARS}
+    ).progress_facts == {"sealed_skill": "x" * TOOL_PROGRESS_FACT_MAX_CHARS}

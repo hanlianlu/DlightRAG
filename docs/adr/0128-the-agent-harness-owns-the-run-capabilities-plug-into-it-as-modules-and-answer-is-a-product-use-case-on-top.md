@@ -1,338 +1,257 @@
 # ADR 0128 — the agent harness owns the Run, capabilities plug into it as Modules, and Answer is a product use case on top
 
+**Summary / 摘要**
+
+The agent harness is the Engine owner `engine/agent`, in two parts: the Agent kernel (Session, Plan, tools, Skills,
+environment), which is product-neutral, and the Run layer `engine/agent/run`, which is what a Run is made of and
+how it runs (the Module contract and its composer, the executor's parts, Child Sessions, the orchestrator and the
+Run's substrate). It names no product, no Module and no RAG. Every capability a Run may hold is a Module, one package
+under `agent_modules/` behind the harness's contract, whoever ships it. A Module imports Engine and
+`dlightrag_memory` only, no Module imports another, and only the corpus Module imports RAG. Answer is a product
+use case, `application/answer`: it composes the harness's parts into its own executor and the Modules into its Runs,
+and the harness has no template executor for it. The zones run Adapters, Application, Modules, Engine, in one
+direction. `engine.runtime` is a sibling library that the harness depends on and that depends on nothing of it.
+Import-linter contracts hold each direction.
+
+agent harness 是 Engine 的 owner `engine/agent`，分两部分：agent 内核（Session、Plan、工具、Skills、环境）保持与产品无关；
+Run 层 `engine/agent/run` 是 Run 由什么组成、怎样运行（Module 契约和 composer、执行器的零件、Child Session、orchestrator 和 Run 的底座）。
+它不认识任何产品、任何 Module 和 RAG。Run 可以持有的每种能力都是 Module：`agent_modules/` 下的一个包，插进 harness 的契约，
+无论谁提供。Module 只 import Engine 和 `dlightrag_memory`，Module 之间互不 import，只有语料 Module 碰 RAG。Answer 是产品用例，
+放在 `application/answer`：它用 harness 给的零件拼出自己的执行器，用 Module 拼出每个 Run，harness 里没有给它用的模板执行器。
+分区的依赖方向是单向的：Adapters、Application、Modules、Engine。`engine.runtime` 是兄弟库，harness 依赖它，它不依赖 harness。
+依赖方向由 import-linter 契约守住。
+
 ## Status
 
-Accepted, 2026-12-05, revised the same day after two independent design reviews (one on ownership and
-seams, one on the mechanics and the export). It amends
-[ADR 0124](0124-the-agent-is-the-core-capabilities-join-a-run-as-modules-and-fast-is-a-plan.md) §2 (where the
-Module contract and the core's Modules live) and §4 (what Answer keeps), and
-[ADR 0001](0001-application-engine-adapters-architecture.md) (the zones and the Engine owners). Everything
-else in ADR 0124 stands: the contract's shape, the registry as one ordered tuple, typed Evidence, one runtime
-with an answer shape per plan. All five parts have landed; [As built](#as-built) lists where the landing
-differs from the plan.
-
-**摘要**：ADR 0124 让内核跑每一个 Answer、把能力做成 Module，依赖方向是对的（内核和 RAG 都不依赖 Answer），但归属放错了：
-Module 契约和注册表、Run 底座、执行器零件全放在 `engine/answer`，于是 `engine/answer` 有 130 个文件、38,364 行，其中约
-1.9 万行是 harness、约 1 万行是能力实现，产品策略只有约 9 千行。Answer 拥有 Run，agent 只是它底下的零件，架构图也就画成了
-Answer 在上、runtime/agent/RAG 在下。**决定**：(a) 分区改为 Adapters → Application → Modules → Engine；(b) `engine/agent`
-就是 agent harness：内核不动，搬来的 Run 层和底座统一放在 `engine/agent/run`，不认识 Answer、任何 Module 和 RAG；
-(c) 所有能力实现（core 和 vertical）放 `dlightrag/agent_modules/<名>`，插进 harness 的契约，Module 之间互不 import，除语料 Module
-外都不碰 RAG；(d) Answer 是产品用例，放 `application/answer`，自己用 harness 给的零件拼执行器，不另抽模板骨架；(e)
-`engine.runtime` 留作兄弟包，倒转三处 import 后由 harness 单向依赖。只做搬家和依赖反转：不改行为、请求字节、持久化名字、
-公开错误和 span 名，不加插件机制。
+Accepted and implemented.
 
 ## Context
 
-ADR 0124 made the kernel run every Answer and gave each capability a Module, and every step kept the provider
-request bytes and canonical results of its step 0. The dependency direction it left is right: `engine.agent`
-imports neither `engine.answer` nor `engine.rag`, and `engine.rag` imports neither.
+The harness is the centre of the architecture, and an Answer is one product use of it, next to Schedules, Goals and
+the API. Who owns the Run decides who depends on whom. Answer composes Modules (it runs goal rounds, recalls memory,
+validates publication), so it cannot be an Engine owner: Engine never imports a Module, and that rule is what makes
+the harness a harness that capabilities plug into. The Module contract, the Run's substrate and the executor's parts
+are not product policy, so they belong to the harness and not to Answer. What is Answer's is its door,
+its prompts and its results.
 
-The ownership is not. ADR 0124 §2 put the Module contract in `engine.answer` and named the Run's substrate as
-Answer's; §4 kept in Answer "the Module contract and registry, the Run substrate"; step 4 split the executor
-there. An inventory of `engine/answer` on 2026-12-05 (130 files, 38,364 lines) classes them by what the code
-does:
-
-| Owner | Lines | Examples |
-|---|---|---|
-| Harness | ~19,000 | `agentspace.py`, `resources/` (the registry and its converters), `agent_browser/` (ports, leases), `execution/{operations,restore,lineage,agentspace_claim,connection_binding}.py`, `modules/{contract,composer,wrappers}.py`, `research/{children,effects,persistence}.py`, `tools/subagents.py`, `orchestration/`, `compaction.py`, `history.py`, `lanes.py`, `images.py`, `execution_settings.py`, `resource_settlement.py`, `prompts/compaction.py` |
-| Capability Modules | ~10,000 | `tools/*` but subagents, `modules/<capability>.py`, `publication.py`, `goal*.py`, `memory.py`, `corpus_evidence.py`, `execution/mcp_resource_host.py` |
-| Answer product policy | ~9,000 | `mode.py`, `router.py`, `client_contracts.py`, `results.py`, `runs/`, `prompts/{identity,answer,highlight}.py`, `fast/`, `research/{context,driver}.py`, `execution/{executor,acceptance,input,mode_resolution,resources,assembly,finish,shape,contracts}.py`, `resources/{admission,images,links}.py`, `image_capability.py`, `synthesis_context.py`, `model_runtime.py` |
-| Neutral citation rendering | ~380 | `reference.py`, `markdown.py`, `media.py` |
-
-So Answer owns the Run and the agent sits below it as a part, which is what the step-4 diagram drew. ADR
-0124 §4's title ("Answer becomes the thin layer it is meant to be") is not what it describes.
-
-The product's positioning settles the target. DlightRAG is the open, self-hosted agent harness, retrieval
-and memory as first-class Modules; DlightRAG is the vertical product on it. The harness is the centre; an
-Answer is one product use of it, next to Schedules, Goals and the API.
+[ADR 0124](0124-the-agent-is-the-core-one-kernel-runs-every-answer-capabilities-join-a-run-as-modules-and-evidence-is-typed-and-source-neutral.md) decides what a Run is
+made of: the Module contract, typed Evidence and the one kind of Run. This record decides which owner holds each part and
+what may import what. [Architecture](../architecture.md#the-harness-the-modules-and-answer) lists the files part by
+part.
 
 ## Decision
 
 ### 1. Four zones, one direction
 
-- **Engine** is the agent harness (`engine/agent`) and the libraries it and the Modules are built on:
-  `engine/runtime`, `engine/ai`, `engine/rag`, `engine/evidence`, `engine/markdown`, `engine/web_sources`,
-  and a neutral leaf `engine/sources.py` (§4). Engine imports neither Modules nor Application.
-- **Modules** (`src/dlightrag/agent_modules/<name>`) are the capabilities a Run may hold, core and vertical alike,
-  each behind the harness's Module contract. A Module imports Engine and `dlightrag_memory`; it does not
-  import Application, another Module, an adapter, the composition root or a driver (`asyncpg`, `fastapi`,
-  `mcp`, `playwright`, `opensandbox`). Of the Modules, only the corpus Module imports `engine.rag`.
-- **Application** holds the product's use cases. Answer is one of them (`application/answer`); it imports
-  Engine and Modules, RAG included.
-- **Adapters** stay as ADR 0001 has them. The composition root builds the registry and wires adapters.
+The zones are those of [ADR 0001](0001-application-engine-adapters-architecture.md).
 
-ADR 0001's Engine DAG is rewritten: AI depends on nothing; RAG, Evidence, Markdown and Web sources on AI at
-most; Runtime on nothing above `engine.dependencies`; Agent on AI, Runtime, Evidence, Markdown and Web
-sources. "Answer may depend on AI, Agent, RAG and Runtime" leaves Engine.
+- **Engine** is the agent harness (`engine/agent`) and the libraries it and the Modules are built on:
+  `engine/runtime`, `engine/ai`, `engine/rag`, `engine/evidence`, `engine/markdown`, `engine/documents`,
+  `engine/web_sources`, and the neutral leaves directly under `engine` (`dependencies`, `sources`, `public_http`,
+  `network_admission` and the like). Engine imports neither Modules nor Application
+  (`engine-does-not-import-agent-modules`, `engine-application-direction`).
+- **Modules** (`src/dlightrag/agent_modules`, one package per Module) are the capabilities a Run may hold, each
+  behind the harness's Module contract. A Module imports Engine and `dlightrag_memory`; it does not import
+  Application, another Module, an adapter, the composition root or a driver (`asyncpg`, `fastapi`, `mcp`,
+  `playwright`, `opensandbox`). Of the Modules, only the corpus Module imports `engine.rag`.
+- **Application** holds the product's use cases. Answer is one of them (`application/answer`); it imports Engine
+  and the Modules, RAG included.
+- **Adapters** implement narrow ports owned by Application, a Module or Engine. The composition root (`_compose.py`)
+  builds the registry of Modules and wires the adapters.
+
+The Engine owners form a DAG. AI depends on no other owner; the Markdown grammar on nothing; RAG, Web sources and
+Documents on AI at most; Evidence on AI and the Markdown grammar; Runtime on nothing above the neutral leaves; the
+harness on AI, Runtime, Evidence, Web sources and Documents, and never on RAG. The harness reaches the Markdown
+grammar only through Evidence.
 
 ### 2. `engine/agent` is the harness
 
-- **The kernel** stays where it is (`session`, `tools`, `skills*`, `environment`, `context`, `tool_content`)
-  and stays pure: it imports nothing of `engine.agent.run`, `engine.runtime` or `engine.evidence`.
-- **Everything moved in goes under `engine/agent/run`**, so one rule keeps the kernel below it:
-  - the Module contract, composer and wrappers, and the connection binding;
-  - the pieces a Run executor is made of: the Fork Point record, the Agentspace claim and session-head stage,
-    closing execution resources, the `ShapeDriver` Protocol and `ShapeResult`;
-  - Lanes, restore, operations, lineage; Child Sessions whole (`tools/subagents.py` and the children and
-    persistence modules: they are how a Run runs, ADR 0124 §2), the Research effects host, the orchestrator;
-  - the substrate: the resource registry and its converters, the browsing ports and leases, the Agentspace,
-    history and compaction, session notes, continuation handles, attachment replay, the image budget, the
-    execution settings.
-- **It names no product.** The kernel's `AnswerShape` becomes `RunShape`; harness classes named for Answer
-  are renamed for what they are (`AnswerOrchestrator` → `RunOrchestrator`, `AnswerImageBudget` →
-  `RunImageBudget`, the input errors → `RunInputError` and its overflow subclass). Persisted and public names
-  do not change: the plan's `answer_shape` key and its values, `RunKind = "answer"`, every error kind and its
-  public text, every span name (`run-answer`, `generate-answer`) and every class name a golden records
-  (`type(exc).__name__`). Answer's error classification and the HTTP and MCP handlers test the harness's base
-  class, so an input error raised by the harness keeps its public kind and message.
-- It imports `engine.ai`, `engine.runtime`, `engine.evidence`, `engine.markdown`, `engine.web_sources` and
-  `engine.sources`; never `engine.rag`, `dlightrag_memory` or `lightrag`.
+- **The kernel** is `session`, `tools`, `environment`, `context`, `tool_content` and the Skills files
+  (`skills.py`, `skill_*.py`, `sealed_artifact.py`, `builtin_skills`) of `engine/agent`. It is pure: it imports
+  nothing of `engine.agent.run`, `engine.runtime` or `engine.evidence` (`agent-kernel-below-the-run-layer`).
+- **The Run layer** is `engine/agent/run`, so one rule keeps the kernel below it. It holds:
+  - the Module contract and its composer (`engine/agent/run/contract.py`, `engine/agent/run/composer.py`), the
+    wrappers that apply a tool's traits (`engine/agent/run/wrappers.py`) and the connection binding
+    (`engine/agent/run/bindings.py`);
+  - the parts a Run executor is made of (`engine/agent/run/execution`): the Agentspace claim and the Session-head
+    stage, closing a Run's resources, lineage, driving an Agent Operation, and restoring what a Run's records hold;
+    and Lanes, with the Session's boundary and the Fork Point a
+    Run records (`engine/agent/run/lanes.py`);
+  - Child Sessions whole (`engine/agent/run/children`; they are how a Run runs and not something it holds), the
+    effects host (`engine/agent/run/effects.py`) and the orchestrator that composes a Run's tools
+    (`engine/agent/run/orchestrator.py`), which is handed its request composer through a Protocol
+    (`RequestContextFactory`) and so names nothing of Answer's;
+  - the substrate: the Resource registry and its models (`engine/agent/run/resources`), the browsing ports and
+    leases (`engine/agent/run/agent_browser`), the Agentspace, history and compaction, session notes, continuation
+    handles, attachment replay, the image budget and the execution settings, one module each in `engine/agent/run`.
+- **It names no product.** The harness's classes are named for what they
+  are (`RunOrchestrator`, `RunImageBudget`, `RunImagePolicy`, `RunRuntimeControls`, `RunInputError` and its overflow
+  subclass `RunInputOverflowError`). Persisted and public names say Answer where they are data: `RunKind = "answer"`,
+  every error kind and its public text, every span name (`run-answer`, `generate-answer`) and every class name a
+  golden records (`type(exc).__name__`). Answer's error
+  classification and the HTTP and MCP handlers test the harness's base class `RunInputError`, so an input error the
+  harness raises keeps its public kind and message. A name with Answer in it is about the answer: `PGAnswerGoalStore`
+  (the adapter's store of the goal rows), and `FinalizedAnswer` in `engine/evidence/citations`, which holds the answer
+  text.
+- **It imports** `engine.ai`, `engine.runtime`, `engine.evidence`, `engine.web_sources`, `engine.documents` and the
+  neutral leaves, and never `engine.rag`, `dlightrag_memory`, `lightrag`, an
+  Application package, a Module or an adapter (`agent-module-independence`).
 
 ### 3. The executor is Answer's, built from the harness's parts
 
-There is one kind of agent Run today, the Answer. The harness does not grow a template executor with hooks
-for it: it offers the parts listed in §2, and `application/answer`'s executor composes them, as step 4 left
-it. The trace shell, the `run-answer` span, the error-to-outcome mapping, mode resolution, assembly, the two
-shape drivers and finishing stay Answer's. A second kind of agent Run, when there is one, is the time to see
-what a shared executor would hold.
+There is one kind of agent Run, the Answer. The harness has no template executor with hooks for it. It offers the
+parts of §2, and the executor in `application/answer/execution/executor.py` composes them. One attempt of one Run is,
+in order: pin the bindings, read the Session, assemble the Run, restore its attachments, open the Lane, claim the
+Agentspace, run the driver inside the `generate-answer` span, finish. The executor also owns how each way
+an attempt can end becomes an outcome. The trace shell and the `run-answer` span, assembly, the driver
+(`AgentRunDriver`) and finishing are Answer's. What a Run hands its driver is a frozen `RunContext`
+(`application/answer/execution/driver.py`).
 
 ### 4. A Module's per-Run inputs
 
-`RunServices` holds what the harness can name. Web chains and the browsing session are substrate (ADR 0124
-§2), so `RunServices` carries them in the harness's own types, and the Web Search, Resources and Agent
-Browser Modules build their tool hosts in `bind` and read "is there a browser" from the substrate, which is
-also what their `restore` reads. Retrieval is the one capability whose closure the harness cannot type (it
-returns RAG's result) and only the product can build (it closes over the Run's workspace, filters, live
-history and query images). It travels in `RunServices.hosts`, a mapping keyed by a host class the corpus
-Module defines; the Module reads it with `services.hosts.get(CorpusHost)`, typed by the key, and Answer's
-assembly fills it. A missing host for an admitted corpus Module is a programming error at bind. The mapping
-is a typed dictionary, not a service locator: a second entry needs the same reason this one has.
+`RunServices` holds what the harness can name. The Web chains and the browsing session are substrate, so it carries
+them in the harness's own types; the Web Search, Resources and Agent Browser Modules build their tool hosts in
+`bind` and read whether a browser exists from the substrate (`RunServices.browser_available`), which is also what
+their `restore` reads where it needs it. Retrieval is the one capability whose closure the harness cannot type (it
+returns RAG's result) and only the product can build (it closes over the Run's workspace, filters, live history and
+query images). It travels in `RunServices.hosts`, a typed mapping (`Hosts`, built with `Hosts.of`, read with a
+typed `get`) keyed by a host class the corpus Module defines (`CorpusHost`). The corpus Module reads it with
+`services.hosts.get(CorpusHost)`, and Answer's assembly fills it. A missing host for an admitted corpus Module is a
+programming error at `bind`. The mapping is a typed dictionary, not a service locator: a second entry needs the same
+reason this one has.
 
-### 5. `engine.runtime` stays a sibling, and the harness depends on it
+### 5. `engine.runtime` is a sibling of the harness, and the harness depends on it
 
-`engine.runtime` also runs corpus mutations and retrieval, which must not depend on the agent harness. It
-stops importing `engine.agent`, which it does in three places, all in `records.py`:
-
-- `ClaimedRun.pinned_session_id` is read and written nowhere: it is deleted.
-- `RunExecutionContext`'s Session repository is typed by a small Protocol in `engine.runtime` that the
-  kernel's repository satisfies.
-- `DeclaredSource` (path and resource id) moves with `safe_source_filename` to the neutral leaf
-  `engine/sources.py`, which the kernel, the runtime and RAG all import. Its serialized keys do not change.
-
-A `runtime-independence` contract that forbids `engine.agent` holds the inversion. The runtime's
-agent-specific records (`settlements.py`, `agentspace.py`) stay where they are; see Later.
+`engine.runtime` also runs corpus mutations and retrieval, which must not depend on the agent harness: it imports
+nothing of the harness, Evidence, RAG, Web sources, Documents or a Module (`runtime-independence`). Its Session store
+is typed by a small Protocol (`SessionRepository` in `engine/runtime/records.py`) that the kernel's repository
+satisfies. `DeclaredSource` (a published product's source path and resource id) and `safe_source_filename` are in
+the neutral leaf `engine/sources.py`, which the harness, the runtime and RAG all import. The runtime's agent-specific
+records (`engine/runtime/settlements.py`, `engine/runtime/agentspace.py`) are in `engine/runtime`, because the Run
+store's ports name them.
 
 ### 6. Answer is `application/answer`
 
-What stays Answer is product policy: the public Answer Mode and router; the door (acceptance, prepared
-input, mode resolution, Run resources admission and its attachment, image and link conversions); the
-executor (§3); the request composers and prompts (Fast's composer, Research's context, identity, stance,
-highlight, Fast's evidence packing); the two shape drivers and Fast's effects; finishing (publication plan,
-products, storing the result); results and routing records; client contracts; model capabilities and model
-runtime; feedback, highlights and link cards. It imports no Application package that imports it back.
+What is Answer's is product policy: the door (Module admission and re-admission and the Plan the Run is accepted
+with, in `application/answer/service/runs.py`; the history budget and `accept_history` in
+`application/answer/execution/acceptance.py`; prepared input in the rest of `application/answer/execution`; and Run
+resources admission, with its image and link conversions and the resolver that
+builds a Run's registry, in `application/answer/resources`); the executor (§3); the request context and prompts
+(the context assembler in `application/answer/context.py`, the identity, answer and highlight prompts in
+`application/answer/prompts`); the driver; finishing
+(`application/answer/execution/finish.py`: the publication plan, the products, the stored result); the records Answer
+owns (`application/answer/records`: the accepted input envelope, the routing record, source snapshots); results and
+client contracts; model capabilities and model runtime; feedback, highlights and link cards. It imports Engine and the
+Modules, and no Application package that imports it back (`answer-independence`).
 
-Of the three files already in `application/answer`, `goal_rounds.py` and `queued_turns.py` orchestrate Runs
-through `answer_runs` and move there; `provenance.py` reads configuration and the Skills bundle, which
-`answer_runs`' own contract forbids, so it becomes `application/provenance.py`.
+What a caller does with an Answer is five services in `application/answer/service`, which `build_answers` builds
+into one `Answers` (what `Application.answers` is): `runs` (accept a Run, continue it, follow it to its result),
+`artifacts` (Published Artifacts and a Run's resources), `control` (steering and Child control), `observation` (the
+roster, transcripts, overview and searches) and `feedback` (`AnswerJudgements`, over the record
+`AnswerFeedback` of `application/answer/feedback.py`). Their request, receipt and port types are in
+`application/answer/service/contracts.py`, the masking and projection of transcripts in
+`application/answer/service/transcript.py`, and the one lookup they all start from (`get_answer_run`) in
+`application/answer/service/lookup.py`. What a reader sees of a Run is `application/answer/views` (timeline,
+overview, Child roster, Published Artifacts), and what follows a settled Run is `application/answer/continuation`
+(goal rounds, goal notices, queued turns). `application/provenance.py` derives from a Run's stored records whether a
+Skill attested what it published, and reads the Skills catalog; Answer does not import it (`answer-independence`), and
+the adapters that present a Run do.
 
 ### 7. What goes where among the Modules and below
 
-- `publication.py` serves the Artifacts tool first: it moves to the Artifacts Module; the three pieces the
-  harness reads (`PublicationLimits`, `artifact_read_call`, `artifact_resource_id`) move into the harness, and
-  Answer's finishing imports the Module's validator.
-- `tools/search.py` splits into the corpus half and the Web half; `WebSearchInput` stops inheriting the corpus
-  input, with its fields in the same order, so the tool schemas do not change.
-- `corpus_evidence.py` maps a RAG result to Evidence: it is the corpus Module's.
-- Goal archiving at the end of a Run is the Goals Module's; Answer's executor calls it.
-- Each Module's guidance sentence in `prompts/agent.py` moves to that Module; the order the prompt assembles
-  them in does not change.
-- `reference.py`, `markdown.py`, `media.py` render citations and depend only on `engine.evidence`: they move
-  to `engine/evidence/citations`.
+- Each package under `agent_modules` holds its Module (`agent_modules/corpus/module.py`) and, where the capability has
+  tools of its own, its tools in files of its own (`agent_modules/corpus/tools.py`), beside what it owns: publication
+  in `agent_modules/artifacts/publication.py`, the map from a retrieval result to Evidence in
+  `agent_modules/corpus/evidence.py`, the goal state and service in `agent_modules/goals/goal.py` and
+  `agent_modules/goals/goal_service.py`, recall in `agent_modules/profile_memory/memory.py`, the MCP resource host in
+  `agent_modules/connections/mcp_resource_host.py`. Environment, Skills and Child Sessions have no tools of their own:
+  their tools are the kernel's and the harness's, which the Module admits and declares.
+- Publication validation serves the Artifacts tool first, so it is the Artifacts Module's. The three pieces the
+  harness reads (`PublicationLimits`, `artifact_read_call`, `artifact_resource_id`) are the harness's, in
+  `engine/agent/run/published_artifacts.py`, and Answer's finishing imports the Module's validator.
+- The knowledge-base search (`agent_modules/corpus/tools.py`) and Web search (`agent_modules/web_search/tools.py`)
+  are separate tools, and `WebSearchInput` does not inherit the corpus input.
+- Goal archiving at the end of a Run is the Goals Module's (`archive_completed_goal`); Answer's executor calls it.
+- Each Module's guidance sentence is its own `PromptSection`; `application/answer/prompts/agent.py` holds only the
+  fixed parts of the agent's prompt, around the sections the Run's Modules offer.
+- What a parent reads of a running Child is Child Session rendering that only the Child tools use
+  (`engine/agent/run/children/activity.py`), so it is the harness's.
+- Citation parsing, indexing, rendering and finalization are `engine/evidence/citations`, which the harness and
+  Answer share. `defer_cancellation` is in `engine/dependencies.py`, `carries_pixels` in `engine/ai/messages.py` and
+  `writes_run_notes` in the harness's continuation handles, so no owner takes them from a higher one.
+- **Web sources** (the Tavily, Exa and DeepSeek clients) are an Engine library, `engine/web_sources`, which the Web
+  Search Module and callers with no Run both use. **Documents** (`engine/documents`: the conversion of PDF, Office,
+  HTML and CSV files to text and images, and `declared_charset`) is a library on AI in the same way: the Resource
+  registry, Answer's admission and the Modules use it, and the registry raises its own `ResourceConversionError`
+  (`ResourceConversionRefusedError` for a terminal refusal) from the library's `DocumentConversionError`, with the
+  same message, at its one call (`_snapshot_of`).
+
+### 8. The contracts that hold it
+
+The directions above are import-linter contracts in `pyproject.toml`, run by `uv run lint-imports`:
+
+- the harness: `agent-module-independence` (the libraries, but not RAG, a Module, a product or an adapter) and
+  `agent-kernel-below-the-run-layer`; `tools-below-agent` (tools are composed per Run: no Module file that declares tools
+  and no Child tool file imports the orchestrator, the connection binding, the executor's parts, the request
+  context, the Connections' resource host, Answer's execution or Answer's records) and `resources-below-tools`
+  (the resource domain imports no Child code and no Module);
+- the libraries: `ai-module-independence`, `markdown-grammar-independence`, `rag-module-independence`,
+  `evidence-independence`, `web-sources-independence`, `documents-independence` and `runtime-independence`, which
+  forbids the harness;
+- the Modules zone: `engine-does-not-import-agent-modules`, `agent-modules-below-composition`,
+  `agent-modules-are-independent` and `only-the-corpus-module-imports-rag`;
+- Answer: `answer-independence` and `answer-executor-is-the-top` (nothing in Answer imports the executor, which
+  assembles a Run out of the modules below it), with `application-no-adapters-or-inbound-transports` keeping every
+  adapter out of Application.
+
+
+The contracts that list their source modules by hand (`agent-kernel-below-the-run-layer`, `tools-below-agent`) do so
+because the wheel gate (`scripts/verify_workspace_wheels.py`) applies a `forbidden` contract's `source_modules` as
+written; `tests/unit/test_import_contracts.py` fails when a kernel module, or a Module file that declares tools (a `tools` module,
+or any file that builds a `ToolDeclaration`), is not named.
+`agent-modules-are-independent` is of type `independence`, which the wheel gate does not read, so it is checked in
+source only. The gate also checks that the installed wheel's orchestrator, Answer's executor and driver,
+its context assembler and the corpus and Goals Modules are the classes of the modules named above. The
+fresh-interpreter probes (`tests/unit/test_fresh_interpreter_imports.py`) check what an import loads, and those that
+name a module path check that it exists, so a module that moves fails a probe and does not leave one matching
+nothing.
 
 ### What this is not
 
-The same limits as ADR 0124: no entry points, discovery, version negotiation, isolation or hot loading; the
-registry stays one ordered tuple in the composition root. It is a move and an inversion of dependencies.
+The limits of [ADR 0124](0124-the-agent-is-the-core-one-kernel-runs-every-answer-capabilities-join-a-run-as-modules-and-evidence-is-typed-and-source-neutral.md) hold:
+no entry points, discovery, version negotiation, isolation or hot loading, and the registry is one ordered tuple
+in the composition root.
 
 ## Considered options
 
-### Leave the layout and redraw the diagram — rejected
-
-The diagram drew the code. A harness-centred picture over an Answer that owns the Run would be a wrong
-picture instead of wrong code.
-
-### A new `engine/harness` beside `engine/agent` — rejected
-
-The kernel and the Run layer are one owner seen from outside. A second Engine owner would make readers learn
-which "agent" is which; a subpackage and one rule keep the kernel below the Run layer.
-
-### Modules under `engine/modules` — rejected
-
-Modules depend on Engine and plug into it. Inside Engine, "Engine never imports a Module" would be a rule
-inside one zone. One zone holds the core's Modules and the vertical's, which today sits in
-`src/dlightrag/modules`; the zone is named `agent_modules` after the term it holds, so it does not read as
-Python's modules, and the vertical's package moves into it in 5d.
-
-### Web sources inside the Web Search Module — rejected
-
-The Tavily, Exa and DeepSeek clients are also used without a Run, by callers that have none and by the
-model-connection checks. Like `engine/rag` behind the corpus Module and `engine/ai` behind every model call, they are an
-Engine library, `engine/web_sources`, and the Web Search Module is the agent's handle on them.
-
-### Answer stays an Engine owner, renamed — rejected
-
-Answer composes Modules: it runs goal rounds, recalls memory, validates publication. Engine may not import a
-Module, so Answer in Engine would need an exception to the rule that makes the harness a harness.
-
-### A template executor in the harness — rejected
-
-It would generalise over one kind of Run, and its hooks (the door, the store, the driver factory, the trace
-attributes) would be shaped by that one kind. The parts are what is shared today (§3).
-
-### A typed host per capability — rejected
-
-Web and browsing are substrate the harness can type; hosts for them would have Modules import each other to
-learn whether a browser exists. Only retrieval needs a host.
-
-### Merge `engine.runtime` into the harness — rejected
-
-Corpus mutations and retrieval run on it without an agent.
+- **A new `engine/harness` beside `engine/agent`** is not adopted because the kernel and the Run layer are one owner
+  seen from outside; a second Engine owner would make readers learn which "agent" is which, and a subpackage with
+  one rule keeps the kernel below the Run layer.
+- **Modules under `engine/modules`** are not adopted because Modules depend on Engine and plug into it; inside
+  Engine, "Engine never imports a Module" would be a rule inside one zone. One zone, named `agent_modules` after the
+  term it holds so it does not read as Python's modules, holds every Module.
+- **Web sources inside the Web Search Module** are not adopted because their clients are also used without a Run, by
+  callers that have none and by the model-connection checks. Like `engine/rag` behind the corpus Module and
+  `engine/ai` behind every model call, they are an Engine library, and the Web Search Module is the agent's handle
+  on them.
+- **Answer as an Engine owner** is not adopted because Answer composes Modules, and Engine may not import a Module;
+  Answer in Engine would need an exception to the rule that makes the harness a harness.
+- **A template executor in the harness** is not adopted because it would generalise over one kind of Run, and its
+  hooks (the door, the store, the driver factory, the trace attributes) would be shaped by that one kind. The
+  parts are what is shared (§3); a second kind of agent Run is when to see what a shared executor would hold.
+- **A typed host per capability** is not adopted because Web and browsing are substrate the harness can type, and
+  hosts for them would have Modules import each other to learn whether a browser exists. Only retrieval needs a host.
+- **Merging `engine.runtime` into the harness** is not adopted because corpus mutations and retrieval run on it
+  without an agent.
 
 ## Consequences
 
-### Landing order
-
-One branch, in parts, each behaviour-preserving and checked against ADR 0124's records (the 21 answer
-goldens, the core and vertical tool-order records) before the next starts:
-
-- **5a, inversions in place.** First, temporary `forbidden` contracts written against today's paths: the
-  files bound for the harness may not import those bound for Answer or a Module, and the files bound for a
-  Module may not import those bound for another Module or for Answer. They make 5a checkable by machine and
-  go when the packages exist. Then: the runtime's three imports and `engine/sources.py`; the host slot and
-  the substrate fields of §4; the pieces moved down or across (§2, §7); `tools/search.py`, `errors.py`,
-  `prompts/agent.py` and the executor files cut along the owner line; Protocols for what Lanes and restore
-  read of Answer's store and request; `mode.ResolvedMode` replaced by the kernel's shape type. No file
-  changes owner yet.
-- **5b, the harness moves** into `engine/agent/run`, with the renames of §2.
-- **5c, Answer moves** to `application/answer`, the three existing files as §6 says, the citation pieces to
-  `engine/evidence/citations`. Answer moves before the Modules because it imports them: with Modules still in
-  Engine, "Engine never depends on Application" already keeps every Module from importing Answer.
-- **5d, the Modules move** to `src/dlightrag/agent_modules/<name>`, the vertical's package with them, and `web_sources` to `engine/web_sources`.
-- **5e, the record.** The contracts, ADR 0001 and ADR 0124 where they name the old owners, the architecture
-  documents and the diagram redrawn with the harness at the centre.
-
-Every import-linter contract that names `engine.answer` keeps its rule: each forbids both new homes
-(`engine.agent.run`, `application.answer`, and `dlightrag.agent_modules` where tools were meant). A contract
-whose subject disappears (`tools-below-agent`, `resources-below-tools`, `answer-executor-is-the-top`) is
-rewritten for the new paths, not dropped. The contracts that define the Modules zone
-(`engine-does-not-import-agent-modules`, `agent-modules-below-composition`) leave the vertical block, with
-only the vertical's own line marked, so the core export and DlightRAG keep them; new ones hold "Modules do not
-import Application or each other" and "only the corpus Module imports RAG". The same goes for the places that
-check paths without failing loudly: pyright's strict list, the fresh-interpreter probes that match
-`sys.modules` by prefix, the release gate's wheel check, and the tests that hard-code source paths. The
-export's vertical path narrows to the vertical's own package directory, written with its trailing slash.
-
-`make core-check` runs once on the finished branch, with `make test-vertical` beside it because the vertical's
-Module changes its imports. Before and after the branch, the OpenAPI document and the MCP tool schemas are
-exported and compared; they must be equal.
-
-### What a reader sees
-
-`engine/agent` is the largest owner and the centre of the diagram; `src/dlightrag/agent_modules` lists every
-capability a Run can hold; `application/answer` is about 9,000 lines of product policy. Logger names follow
-module paths and change; no alert filters on them. DlightRAG receives the same layout in its next export.
-
-### What this costs
-
-About 130 source files move; about 77 source files and 210 test files outside `engine/answer` change their
-imports, about 74 of them through string paths in `monkeypatch.setattr`; 20 import-linter contracts change.
-The moves are mechanical. The risk sits in 5a's cuts and the substrate fields, which is why 5a lands and is
-checked first.
-
-### As built
-
-The rules of §1–§7 hold as written. The landing differs from the plan in these places:
-
-- **Order.** `engine/web_sources` and `engine/evidence/citations` moved in 5b with the harness, not in 5d and
-  5c; the harness imports both.
-- **The Run layer is flat.** `engine/agent/run` holds `contract.py`, `composer.py`, `wrappers.py`,
-  `bindings.py` (the connection binding), `orchestrator.py`, `request_context.py`, `lanes.py`, `effects.py`,
-  `execution/` (the executor's parts: `agentspace_claim`, `close`, `driver`, `lineage`, `operations`,
-  `restore`), `children/` and the substrate (`resources/`, `agent_browser/`, `agentspace.py`, `history.py`,
-  `compaction.py` and their neighbours). There is no `orchestration/` package. The orchestrator is handed its
-  request composer through a Protocol (`RequestContextFactory`), so it names nothing of Answer's.
-- **`child_activity` is the harness's.** What a parent reads of a running Child is Child Session rendering
-  that only the Child tools use: `run/children/activity.py`. The inventory's `tools/*` would have left it among
-  the Modules.
-- **Web needs no host.** `RunServices.hosts` is a typed mapping (`Hosts`, built with `Hosts.of`, read with a
-  typed `get`) and holds one entry, `CorpusHost`. Web Search builds its tool host in `bind` from the Run's Web
-  chains. Web Search and Resources read `RunServices.browser_available` in `bind` (to word a refusal and the
-  read tool), and only Agent Browser's `restore` reads it too; Web Search's `restore` reads
-  `run.web.search_enabled` and Resources' reads `run.resource_reader`.
-- **Renames beyond §2's list.** `AnswerImagePolicy` became `RunImagePolicy` and `AnswerRuntimeControls`
-  `RunRuntimeControls`. In 5e the Goals Module's `AnswerGoalService` became `GoalService`, the Schedules
-  Module's port `AnswerScheduleService` became `RunSchedules`, and the harness's `answer_runtime_event_sink`
-  and `drive_answer_operation` became `run_tool_event_sink` and `drive_run_operation`. Names that still say
-  Answer say the Answer: the persisted and public names §2 lists, `PGAnswerGoalStore` (the adapter's store of
-  the goal rows), `FinalizedAnswer` and `AnswerStream` in `engine/evidence/citations` (they hold the answer
-  text). `PreparedRun` and `OrchestratorRun` never said Answer and keep their names, and `mode.ResolvedMode`,
-  which 5a kept as an alias of the kernel's shape type, was removed: Answer's modules name `RunShape`.
-- **Cuts beyond §7's list.** `writes_run_notes` moved from the Environment Module to the harness's
-  continuation handles; `defer_cancellation`, which the executor used from RAG, moved to
-  `engine/dependencies.py` and RAG imports it there; `carries_pixels`, a check on the block types of a
-  request's messages, moved to `engine/ai/messages.py`, so the Research effects host and the Child runner
-  import it there instead of taking it from Answer's request context.
-- **A package per Module.** Each package under `agent_modules` has `module.py` (the Module) and, where the
-  capability has tools of its own, `tools.py`, beside what it owns: `artifacts/publication.py`,
-  `corpus/evidence.py`, `goals/goal.py` and `goal_service.py`, `profile_memory/memory.py`,
-  `connections/mcp_resource_host.py`. Environment, Skills and Child Sessions have no `tools.py`: their tools
-  are the kernel's and the harness's, which the Module admits and declares. The vertical's package is one
-  more, with its own file names.
-- **The Engine DAG, exactly.** §1 says RAG, Evidence, Markdown and Web sources depend on AI at most. As built:
-  AI imports nothing of the others; RAG and Web sources import AI; Evidence imports AI and the Markdown
-  grammar; Markdown imports nothing; Runtime imports only the neutral leaves (`engine.dependencies`,
-  `engine.sources`); the harness imports AI, Runtime, Evidence, Markdown and Web sources.
-- **Document conversion moved out after landing.** `resources/converters.py` and `docx_assets.py` are
-  `engine/documents`, an Engine library on AI like `engine/web_sources`: code with no Run, Answer's admission
-  and the Modules use it as the registry does, so it is not the
-  harness's. The registry raises its own `ResourceConversionError` (`ResourceConversionRefusedError` for a
-  terminal refusal) from the library's `DocumentConversionError`, with the same message, at its one call
-  (`_snapshot_of`); `declared_charset` moved with it, and `decode_text` and the text windows stay. The contract
-  is `documents-independence`.
-- **Contracts.** The rules are import-linter contracts: `agent-module-independence` (the harness uses the
-  libraries but not RAG, a Module, a product or an adapter), `agent-kernel-below-the-run-layer` (every
-  `engine.agent` module but `run` imports nothing of `engine.agent.run`, `engine.runtime` or `engine.evidence`),
-  `runtime-independence` (which now forbids the harness), `web-sources-independence`, `documents-independence`,
-  `engine-does-not-import-agent-modules` and `agent-modules-below-composition` (outside the vertical block,
-  with only the vertical's own line marked), `agent-modules-are-independent`,
-  `only-the-corpus-module-imports-rag`, and, for Answer, `answer-independence` and
-  `answer-executor-is-the-top`. The temporary ownership contracts of 5a are gone. Each fresh-interpreter probe
-  checks that the path it forbids exists, and the wheel gate names the new packages and the retired ones.
-  `agent-kernel-below-the-run-layer` and `tools-below-agent` list their source modules by hand, because the
-  wheel gate reads a `forbidden` contract's `source_modules` as written; `tests/unit/test_import_contracts.py`
-  fails when a kernel module or a Module's `tools` module is not named. `agent-modules-are-independent` is of
-  type `independence`, which the wheel gate does not read: it is checked in source only.
-- **One package for Answer.** `application/answer_runs` was the same use case under a second name, and "runs"
-  named four things (the generic `RunService`, that package, `answer/runs` and Answer's run records). It is
-  gone. The service is `application/answer/service/`, five services that `build_answers` builds into one
-  `Answers` (what `Application.answers` is): `runs` (accept, continue and follow a Run), `artifacts` (Published
-  Artifacts and a Run's resources), `control` (steering and Child control), `observation` (the roster,
-  transcripts, overview and searches) and `feedback` (`AnswerJudgements`: the record it keeps is
-  `answer/feedback.AnswerFeedback`). Their request, receipt and port types are `service/contracts.py`, the
-  masking and projection of transcripts `service/transcript.py`, and the one lookup they all start from
-  (`get_answer_run`) `service/lookup.py`. What a reader sees of a Run is `answer/views` (`timeline`,
-  `timeline_index`, `overview`, `child_roster`, `artifacts`), `goal_rounds` and `queued_turns` are
-  `answer/continuation`, the records Answer owns are `answer/records` (`envelope`, `routing`, `snapshots`, before
-  `answer/runs`) and the resource resolver joined admission, images and links as `answer/resources/resolver`.
-  `answer-service-independence` is deleted: `answer-independence` covers the whole package, and
-  `application-no-adapters-or-inbound-transports` keeps every adapter out of it; `tools-below-agent` forbids `answer.records` where it forbade `answer.runs`; `resources-below-tools`
-  ignores the resolver's one edge to the model runtime, whose Fast composer reads a Module.
-- **Records.** After each part the twenty-one Answer goldens and the tool-order records were byte for byte as
-  step 0 recorded them. Logger names follow module paths and changed.
-
-### Later
-
-- `engine.runtime`'s agent-specific records (`settlements.py`, `agentspace.py`) could move into the harness
-  once `RunStore`'s ports no longer name them.
-- The plan's persisted `answer_shape` key could be renamed with the next plan schema change.
-- A second kind of agent Run decides whether the executor's parts become a shared executor (§3).
+- `engine/agent` is the centre of the architecture diagram (`docs/diagrams/architecture.svg`), `agent_modules` lists
+  every capability a Run can hold, and `application/answer` is product policy over both.
+- What a Run sends a provider does not depend on which owner holds a part: the goldens of
+  [ADR 0124](0124-the-agent-is-the-core-one-kernel-runs-every-answer-capabilities-join-a-run-as-modules-and-evidence-is-typed-and-source-neutral.md) pin the requests
+  and canonical results of whole Answers, the tool-order record pins the tools and prompts of each recorded
+  composition, and the
+  import contracts above fail a part that imports from an owner it may not.
+- Persisted data carries Answer's vocabulary: the Run kind is `answer` (§2). The
+  runtime's agent-specific records are in `engine/runtime` (§5).

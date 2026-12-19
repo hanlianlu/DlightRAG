@@ -67,11 +67,12 @@ class PooledBrowserProvider:
     """Leases a Run one browser of the pool, headless or headed.
 
     A member that runs a headed browser runs a display server beside it, so the pool holds
-    the same endpoint set with two launch options and the second set of endpoints those
-    headed members answer on. A Run leases a headed browser only where the deployment
-    configures one, and the lease is the whole of the state: the pool keeps no record of
-    what a Run has leased before, so a Run that already holds a headed browser asking again
-    is a Run whose lease is already headed.
+    two sets of members: the headed ones, which answer a headed lease alone, and the rest,
+    which answer a headless one. A headless lease never takes a headed member, so one is free
+    for the Run that asks for a display however busy the headless members are. A Run leases a
+    headed browser only where the deployment configures one, and the lease is the whole of
+    the state: the pool keeps no record of what a Run has leased before, so a Run that
+    already holds a headed browser asking again is a Run whose lease is already headed.
     """
 
     def __init__(
@@ -86,6 +87,9 @@ class PooledBrowserProvider:
     ) -> None:
         self._endpoints = tuple(endpoints)
         self._headed = tuple(headed_endpoints)
+        self._headless = tuple(
+            endpoint for endpoint in self._endpoints if endpoint not in self._headed
+        )
         self._options = {
             headed: _launch_options_header(
                 egress_proxy, sandbox=chromium_sandbox, headless=not headed
@@ -113,12 +117,17 @@ class PooledBrowserProvider:
         cannot be reached leaves the pool as unreachable as members that are down do. A
         headed lease is a lease of the pool's headed members, launched with a display; a
         deployment that configures none reports it as not configured rather than guessing.
+        A headless lease is a lease of the other members and waits for one of them, busy
+        when none frees in time, however free a headed member is.
         """
         if self._closed:
             raise browser_failure("not_configured")
         if headed and not self._headed:
             raise browser_failure("not_configured")
-        endpoints = self._headed if headed else self._endpoints
+        endpoints = self._headed if headed else self._headless
+        if not endpoints:
+            # Every member is headed: nothing is left to answer a headless lease.
+            raise browser_failure("not_configured")
         await self._register_endpoints()
         deadline = time.monotonic() + wait_seconds
         excluded: list[str] = []

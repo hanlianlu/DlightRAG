@@ -91,8 +91,8 @@ it('renders accessible permission intent', async () => {
   await element.updateComplete;
 
   expect(element.hidden).to.equal(false);
-  expect(buttonNamed(element, 'Enable')).not.to.equal(null);
-  expect(buttonNamed(element, 'Not now')).not.to.equal(null);
+  expect(buttonNamed(element, 'Enable') !== null).to.equal(true);
+  expect(buttonNamed(element, 'Not now') !== null).to.equal(true);
 });
 
 it('does not offer what was already answered, nor when permission is granted', async () => {

@@ -40,6 +40,19 @@ FROM pg_catalog.pg_attribute a
 WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
 """
 
+# A column the table holds that its requirement does not declare, which every insert must then
+# fill: NOT NULL with no default, not generated, not an identity. The mark a database an earlier
+# revision created carries once a revision drops a column from its baseline (a recorded version
+# never re-runs, so the old column stays), found without naming the column.
+_TABLE_REQUIRED_UNDECLARED_COLUMNS = """SELECT a.attname AS name
+FROM pg_catalog.pg_attribute a
+LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+  AND a.attnotnull AND d.adbin IS NULL AND a.attgenerated = '' AND a.attidentity = ''
+  AND NOT (a.attname = ANY($2::text[]))
+ORDER BY a.attnum
+"""
+
 _TABLE_INDEXES = """SELECT c.relname AS name
 FROM pg_catalog.pg_index i
 JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
@@ -218,6 +231,7 @@ async def apply_migrations(
                 f"Schema migration scope '{scope}' is missing: {'; '.join(absent)}; reset the "
                 "development database before starting this revision"
             )
+        await _refuse_columns_of_an_earlier_revision(conn, scope, tables, schema_error)
     finally:
         await conn.execute("SELECT pg_advisory_unlock($1)", lock_key)
 
@@ -268,6 +282,42 @@ async def verify_migrations(
             f"Schema migration scope '{scope}' records every version but is missing: "
             f"{'; '.join(absent)}; apply DlightRAG migrations on a writer instance "
             "before starting a reader"
+        )
+    await _refuse_columns_of_an_earlier_revision(conn, scope, tables, schema_error)
+
+
+async def _refuse_columns_of_an_earlier_revision(
+    conn: Any,
+    scope: str,
+    tables: tuple[TableRequirement, ...],
+    schema_error: type[RuntimeError],
+) -> None:
+    """Refuse a table that holds a column this revision does not write and cannot leave empty.
+
+    A baseline is edited in place, so a column a revision drops stays in the database an earlier
+    revision created; when it is NOT NULL with no default, every insert this revision makes into
+    the table fails, long after start. Only a table that declares its columns is judged, and
+    only by what the catalog holds beyond them, so the rule names no column and needs no change
+    when a revision drops another.
+    """
+    stale: list[str] = []
+    for table in tables:
+        if not table.columns:
+            continue
+        oid = await conn.fetchval(_TABLE_OID, table.name)
+        if oid is None:
+            continue
+        undeclared = await _names(
+            conn, _TABLE_REQUIRED_UNDECLARED_COLUMNS, oid, list(table.columns)
+        )
+        stale += [f"{table.name}.{name}" for name in sorted(undeclared)]
+    if stale:
+        raise schema_error(
+            f"Schema migration scope '{scope}' finds columns this revision does not write and "
+            f"that cannot stay empty: {', '.join(stale)}. The database was created by an earlier "
+            'revision: alter it with the statements of docs/postgresql.md ("Altering a live '
+            'database by hand for an edited baseline") before starting this revision, or reset '
+            "the development database"
         )
 
 
@@ -346,8 +396,8 @@ async def _absent_partition_objects(conn: Any, table: TableRequirement, oid: Any
     return absent
 
 
-async def _names(conn: Any, query: str, oid: Any) -> set[str]:
-    return {str(row["name"]) for row in await conn.fetch(query, oid)}
+async def _names(conn: Any, query: str, oid: Any, *arguments: Any) -> set[str]:
+    return {str(row["name"]) for row in await conn.fetch(query, oid, *arguments)}
 
 
 def _columns(table: str, columns: tuple[str, ...]) -> str:

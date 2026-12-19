@@ -5,8 +5,8 @@
 /* Semantic typography and line-height foundations. */
 
 :root {
-  /* Single source of truth for the app body font; mermaid diagrams read this
-     token because isolated SVG output cannot inherit page CSS. */
+  /* Single source of truth for the app body font; Mermaid diagrams are told this
+     token's value (ui/mermaid-theme.ts) because an isolated <img> of SVG cannot inherit page CSS. */
   /* stylelint-disable-next-line value-keyword-case */
   --font-body: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
     'Helvetica Neue', sans-serif;

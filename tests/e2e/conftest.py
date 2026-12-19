@@ -85,6 +85,7 @@ from dlightrag.engine.ai.settings import MODEL_ROLE_NAMES
 from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION
 from tests.support.application_double import application_double, delegate
 from tests.support.config_helpers import mutate_config
+from tests.support.plans import agent_run_plan
 from tests.support.resource_ids import attachment_ordinal
 
 MOCK_WORKSPACES = [
@@ -140,7 +141,9 @@ def _run_request(
             )
             for role in MODEL_ROLE_NAMES
         ),
+        agent_run_plan=agent_run_plan(),
         context_policy_revision=CONTEXT_POLICY_REVISION,
+        model_bindings_revision="sha256:e2e",
         evidence_schema_revision=EVIDENCE_SCHEMA_REVISION,
         idempotency_fingerprint=idempotency_fingerprint,
         resource_identity=new_resource_identity(),
@@ -372,7 +375,6 @@ class E2EConversationService:
         query: str,
         workspaces: Any,
         attachments: Any = (),
-        mode: str | None = None,
         requested_skill: str | None = None,
         effort: AnswerEffort | None = None,
         delivery: Literal["queue", "steer"] | None = None,
@@ -406,7 +408,6 @@ class E2EConversationService:
                     conversation_id, live.run_id, query=query, delivery=delivery
                 )
             run_id = str(uuid4())
-            requested_mode = mode or "auto"
             request = _run_request(
                 query=query,
                 workspaces=workspaces,
@@ -426,7 +427,6 @@ class E2EConversationService:
             value["updated_at"] = datetime.now(UTC)
             self._runs[run_id] = {
                 "conversation_id": conversation_id,
-                "requested_mode": requested_mode,
                 "requested_effort": effort,
                 "bytes": {
                     attachment.ordinal: (attachment.attachment_bytes, attachment.mime_type)
@@ -657,7 +657,7 @@ def e2e_base_url(
 
         async def _iterate() -> Any:
             log: list[RunEvent] = [
-                _event(1, "progress", {"phase": "planning"}),
+                _event(1, "progress", {"phase": "preparing"}),
                 _event(2, "progress", {"phase": "generating"}),
                 *(
                     _event(3 + index, "token", {"text": token})

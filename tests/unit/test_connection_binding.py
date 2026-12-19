@@ -8,22 +8,22 @@ from pydantic import BaseModel
 
 from dlightrag.application.answer.execution.input import AnswerRunInput
 from dlightrag.application.answer.service.contracts import AnswerConnectionsChangedError
-from dlightrag.application.connections.models import BoundResearchConnections
+from dlightrag.application.connections.models import BoundRunConnections
 from dlightrag.engine.agent.run.bindings import (
     RunConnectionBinding,
     StaleConnectionBindingError,
     decode_connection_bindings,
 )
 from dlightrag.engine.agent.tools.contracts import ToolDeclaration
-from tests.support.callers import ANONYMOUS as _ANON
-from tests.unit.test_answer_service import (
-    _record,
-    _request,
-    _Resources,
-    _Retrieval,
-    _service,
-    _Store,
+from tests.support.answer_service import (
+    FakeResources,
+    FakeRetrieval,
+    FakeRunStore,
+    answer_run_request,
+    build_answer_service,
+    run_record,
 )
+from tests.support.callers import ANONYMOUS as _ANON
 
 
 class Arguments(BaseModel):
@@ -31,7 +31,7 @@ class Arguments(BaseModel):
 
 
 def bound(generation=1):
-    return BoundResearchConnections(
+    return BoundRunConnections(
         tools=(
             ToolDeclaration(
                 name="mcp_fixture",
@@ -44,13 +44,12 @@ def bound(generation=1):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["auto", "research"])
-async def test_acceptance_pins_tools_and_input_for_research_capable_modes(mode):
-    store = _Store()
+async def test_acceptance_pins_tools_and_input():
+    store = FakeRunStore()
     binding = bound()
     binder = AsyncMock(return_value=binding)
-    await _service(store=store, bind_research=binder).runs.create(
-        request=_request(mode=mode), owner_id="owner-1", caller=_ANON
+    await build_answer_service(store=store, bind_run=binder).runs.create(
+        request=answer_run_request(), owner_id="owner-1", caller=_ANON
     )
     binder.assert_awaited_once_with(owner_id="owner-1")
     accepted = store.created[0]
@@ -68,23 +67,13 @@ async def test_acceptance_pins_tools_and_input_for_research_capable_modes(mode):
 
 
 @pytest.mark.asyncio
-async def test_fast_never_binds_and_keyed_replay_keeps_original_pins():
+async def test_keyed_replay_keeps_original_pins():
     binder = AsyncMock(side_effect=AssertionError("must not bind"))
-    store = _Store()
-    service = _service(store=store, bind_research=binder)
-    await service.runs.create(request=_request(mode="fast"), owner_id="owner-1", caller=_ANON)
-    assert store.created[0]["connection_bindings"] == ()
-    assert (
-        AnswerRunInput.from_prepared_input(
-            store.created[0]["prepared_input"]
-        ).run_connection_bindings
-        == ()
-    )
     from dlightrag.engine.runtime.records import RunCreation
 
-    replay_store = _Store(replay=RunCreation(run=_record(), replayed=True))
-    await _service(store=replay_store, bind_research=binder).runs.create(
-        request=_request(mode="research"),
+    replay_store = FakeRunStore(replay=RunCreation(run=run_record(), replayed=True))
+    await build_answer_service(store=replay_store, bind_run=binder).runs.create(
+        request=answer_run_request(),
         owner_id="owner-1",
         idempotency_key="original",
         caller=_ANON,
@@ -96,7 +85,7 @@ async def test_fast_never_binds_and_keyed_replay_keeps_original_pins():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("churn", [False, True])
 async def test_stale_binding_rebuild_is_bounded_and_does_not_repeat_resource_preparation(churn):
-    class ChurningStore(_Store):
+    class ChurningStore(FakeRunStore):
         attempts = 0
 
         async def accept_run(self, **kwargs):
@@ -106,20 +95,20 @@ async def test_stale_binding_rebuild_is_bounded_and_does_not_repeat_resource_pre
             return await super().accept_run(**kwargs)
 
     store = ChurningStore()
-    resources = _Resources()
-    retrieval = _Retrieval()
+    resources = FakeResources()
+    retrieval = FakeRetrieval()
     binder = AsyncMock(side_effect=[bound(1), bound(2)])
-    service = _service(store=store, resources=resources, retrieval=retrieval, bind_research=binder)
+    service = build_answer_service(
+        store=store, resources=resources, retrieval=retrieval, bind_run=binder
+    )
     if churn:
         with pytest.raises(AnswerConnectionsChangedError):
             await service.runs.create(
-                request=_request(mode="research"), owner_id="owner-1", caller=_ANON
+                request=answer_run_request(), owner_id="owner-1", caller=_ANON
             )
         assert not store.created
     else:
-        await service.runs.create(
-            request=_request(mode="research"), owner_id="owner-1", caller=_ANON
-        )
+        await service.runs.create(request=answer_run_request(), owner_id="owner-1", caller=_ANON)
         accepted = store.created[0]
         assert accepted["connection_bindings"] == bound(2).bindings
         plan = AnswerRunInput.from_prepared_input(accepted["prepared_input"]).agent_run_plan
@@ -156,35 +145,31 @@ def test_binding_wire_is_bounded_and_rejects_duplicates():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["fast", "research"])
-async def test_only_research_offers_connection_tools_restored_under_the_session_claim(
-    mode, tmp_path
-):
-    """Research restores its pinned Connection tools under the claim of the worker running it.
+async def test_the_run_offers_connection_tools_restored_under_the_session_claim(tmp_path):
+    """A Run restores its pinned Connection tools under the claim of the worker running it.
 
     The claim comes from the RunSession, never from prepared input a caller or model could
-    shape, and the restored tools are what the Research model is offered. A Run routed to
-    Fast never restores them.
+    shape, and the restored tools are what the model is offered.
     """
     from dlightrag.agent_modules.connections.module import ConnectionsModule
+    from tests.support.answer_service import build_answer_executor
     from tests.support.model_connections import static_source
     from tests.support.modules import registry_of, replacing
-    from tests.support.research_run import research_rig
+    from tests.support.run_rig import run_rig
     from tests.support.tool_shapes import ToolShape
-    from tests.unit.test_answer_executor import _executor
 
     binding = bound()
     resolver = AsyncMock(return_value=tuple(tool.bind(AsyncMock()) for tool in binding.tools))
-    rig = research_rig(tmp_path=tmp_path, planning=_Retrieval(), mode=mode)
+    rig = run_rig(tmp_path=tmp_path)
     modules = replacing(
         registry_of(ToolShape(environment=True), tmp_path),
         ConnectionsModule(AsyncMock(return_value=binding), restore_tools=resolver),
     )
-    executor = _executor(**rig.collaborators, bindings=static_source(), modules=modules)
-    accepted_store = _Store()
+    executor = build_answer_executor(**rig.collaborators, bindings=static_source(), modules=modules)
+    accepted_store = FakeRunStore()
     # Acceptance pins the Agent Plan these Modules compose, as the composition root wires it.
-    service = _service(store=accepted_store, modules=modules)
-    await service.runs.create(request=_request(mode="research"), owner_id="owner-1", caller=_ANON)
+    service = build_answer_service(store=accepted_store, modules=modules)
+    await service.runs.create(request=answer_run_request(), owner_id="owner-1", caller=_ANON)
     payload = {
         **accepted_store.created[0]["prepared_input"],
         "owner_id": "model-forged",
@@ -196,37 +181,33 @@ async def test_only_research_offers_connection_tools_restored_under_the_session_
     offered = rig.offered
 
     assert len(offered) == 1, "the Run never reached its model"
-    if mode == "fast":
-        resolver.assert_not_awaited()
-        assert offered == [{}]
-    else:
-        resolver.assert_awaited_once()
-        assert resolver.await_args is not None
-        claim = resolver.await_args.kwargs["claim"]
-        assert (claim.owner_id, claim.run_id, claim.worker_id, claim.fencing_epoch) == (
-            "owner-1",
-            "trusted-run",
-            "trusted-worker",
-            7,
-        )
-        assert claim.check_cancelled is session.check_cancelled
-        assert resolver.await_args.kwargs["bindings"] == binding.bindings
-        assert "mcp_fixture" in offered[0]
+    resolver.assert_awaited_once()
+    assert resolver.await_args is not None
+    claim = resolver.await_args.kwargs["claim"]
+    assert (claim.owner_id, claim.run_id, claim.worker_id, claim.fencing_epoch) == (
+        "owner-1",
+        "trusted-run",
+        "trusted-worker",
+        7,
+    )
+    assert claim.check_cancelled is session.check_cancelled
+    assert resolver.await_args.kwargs["bindings"] == binding.bindings
+    assert "mcp_fixture" in offered[0]
 
 
 @pytest.mark.asyncio
 async def test_concurrent_key_winner_replays_before_stale_rebind():
     from dlightrag.engine.runtime.records import RunCreation
 
-    class ConcurrentStore(_Store):
+    class ConcurrentStore(FakeRunStore):
         async def accept_run(self, **kwargs):
-            self._replay = RunCreation(run=_record(), replayed=True)
+            self._replay = RunCreation(run=run_record(), replayed=True)
             raise StaleConnectionBindingError("A concurrent original acceptance won")
 
     store = ConcurrentStore()
     binder = AsyncMock(side_effect=[bound(), AssertionError("Replay must not rebind")])
-    result = await _service(store=store, bind_research=binder).runs.create(
-        request=_request(mode="research"),
+    result = await build_answer_service(store=store, bind_run=binder).runs.create(
+        request=answer_run_request(),
         owner_id="owner-1",
         idempotency_key="same",
         caller=_ANON,
@@ -247,7 +228,7 @@ class _HeadLocks:
         return None
 
 
-async def _validate_pins(conn: _HeadLocks, *, mode: str, pinned: bool) -> None:
+async def _validate_pins(conn: _HeadLocks, *, pinned: bool) -> None:
     from dlightrag.adapters.postgres.connections import PGConnectionPinWriter
 
     bindings = bound().bindings if pinned else ()
@@ -255,7 +236,6 @@ async def _validate_pins(conn: _HeadLocks, *, mode: str, pinned: bool) -> None:
         conn,
         owner_id="owner-1",
         payload={
-            "mode": mode,
             "run_connection_bindings": [binding.as_json() for binding in bindings],
         },
         bindings=bindings,
@@ -263,25 +243,10 @@ async def _validate_pins(conn: _HeadLocks, *, mode: str, pinned: bool) -> None:
 
 
 @pytest.mark.asyncio
-async def test_pin_writer_refuses_pins_for_a_fast_acceptance():
-    """Answer acceptance never binds for a Fast Run, so pins that arrive anyway are
-    refused before any head is locked; the same acceptance without pins is an ordinary
-    Run and passes untouched.
-    """
-    refused = _HeadLocks()
-    with pytest.raises(ValueError, match="require Research acceptance"):
-        await _validate_pins(refused, mode="fast", pinned=True)
-    assert refused.statements == []
-    unpinned = _HeadLocks()
-    await _validate_pins(unpinned, mode="fast", pinned=False)
-    assert unpinned.statements == []
-
-
-@pytest.mark.asyncio
-async def test_pin_writer_checks_a_research_acceptance_against_its_heads():
+async def test_pin_writer_checks_an_acceptance_against_its_heads():
     heads = _HeadLocks()
     with pytest.raises(StaleConnectionBindingError):
-        await _validate_pins(heads, mode="research", pinned=True)
+        await _validate_pins(heads, pinned=True)
     assert len(heads.statements) == 1
 
 
@@ -303,9 +268,9 @@ async def test_a_pinned_surface_accepts_the_shared_resource_tools_and_keeps_its_
     binder = AsyncMock(
         return_value=replace(bound(), surface=surface, resource_tools_available=True)
     )
-    store = _Store()
-    await _service(store=store, bind_research=binder).runs.create(
-        request=_request(mode="research"), owner_id="owner-1", caller=_ANON
+    store = FakeRunStore()
+    await build_answer_service(store=store, bind_run=binder).runs.create(
+        request=answer_run_request(), owner_id="owner-1", caller=_ANON
     )
 
     decoded = AnswerRunInput.from_prepared_input(store.created[0]["prepared_input"])

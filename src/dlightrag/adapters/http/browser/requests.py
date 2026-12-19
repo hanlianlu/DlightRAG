@@ -4,8 +4,11 @@
 from typing import Literal
 from uuid import UUID
 
-from dlightrag.application.answer.client_contracts import AnswerEffort, ClientContractModel
-from dlightrag.application.answer.mode import AnswerMode
+from dlightrag.application.answer.client_contracts import (
+    AnswerEffort,
+    ClientContractModel,
+    ReportedTimezone,
+)
 
 
 class WebAnswerRequest(ClientContractModel):
@@ -13,9 +16,10 @@ class WebAnswerRequest(ClientContractModel):
     workspaces: list[str] | None = None
     conversation_id: UUID | None = None
     submission_id: UUID
-    mode: AnswerMode | None = None
     requested_skill: str | None = None
     effort: AnswerEffort | None = None
+    timezone: ReportedTimezone = None
+    independent: bool = False
     delivery: Literal["queue", "steer"] | None = None
 
 

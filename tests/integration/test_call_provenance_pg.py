@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import collections
-import datetime
 import json
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -36,9 +35,7 @@ from dlightrag.adapters.postgres.web.web_conversations import PGWebConversationS
 from dlightrag.application.access.principal import (
     owner_id_from_user,
 )
-from dlightrag.application.answer.fast.composer import FastComposer
-from dlightrag.application.answer.fast.effects import FastAnswer
-from dlightrag.application.answer.research.context import ContextAssembler
+from dlightrag.application.answer.context import ContextAssembler
 from dlightrag.application.config.loading import set_config
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.web_conversations.service import WebConversationService
@@ -47,11 +44,9 @@ from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
 from dlightrag.engine.agent.session.entries import AssistantMessageEntry
 from dlightrag.engine.agent.session.ids import SessionId
 from dlightrag.engine.agent.session.plan import AgentRunPlan
-from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
-from dlightrag.engine.ai.completion import CompletionModel
+from dlightrag.engine.ai.capacity import ModelProfile
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.reasoning import best_effort_reasoning_profile
-from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.rag.retrieval.results import (
@@ -64,6 +59,7 @@ from tests.integration.test_answer_run_api_pg import _ANON, _store_backed_applic
 from tests.integration.test_answer_run_coordinator_pg import (
     _answer_run_request,
     _answer_runtime,
+    _plan_of,
     _wait_for_status,
 )
 from tests.support.model_provider import (
@@ -73,10 +69,8 @@ from tests.support.model_provider import (
     tool_model_over,
     untimed,
 )
-from tests.support.modules import PORTLESS_MODULES, RESEARCH_ACCEPTED, corpus_hosts
+from tests.support.modules import ACCEPTED, PORTLESS_MODULES, corpus_hosts
 from tests.support.pg import PG_CONN_KWARGS, drop_database, notification_hub, skip_without_postgres
-from tests.support.plans import fast_run_plan
-from tests.unit.conftest import answer_image_policy, answer_model_profile
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -310,7 +304,7 @@ async def scratch_deployment() -> AsyncIterator[Scratch]:
 
 @dataclass
 class Finished:
-    """A Research Run that spawned a Child on another model, run to its end."""
+    """A Run that spawned a Child on another model, run to its end."""
 
     db: Scratch
     run_id: str
@@ -380,7 +374,7 @@ async def finished(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncIter
 
         orchestrator = RunOrchestrator(
             modules=PORTLESS_MODULES,
-            accepted=RESEARCH_ACCEPTED,
+            accepted=ACCEPTED,
             hosts=corpus_hosts(_retrieve),
             context_factory=ContextAssembler,
             model_func=query_model,
@@ -390,12 +384,8 @@ async def finished(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncIter
             subagent_host=SubagentHost(),
             child_model_resolver=resolve_child,
         )
-        plan = AgentRunPlan.from_tools(
-            orchestrator.prepare_run("why").tools,
-            model_role="query",
-            context_policy_revision=CONTEXT_POLICY_REVISION,
-        )
-        request = _answer_run_request(mode="research", agent_run_plan=plan)
+        plan = _plan_of(orchestrator)
+        request = _answer_run_request(agent_run_plan=plan)
         request["agent_session_id"] = session_id
         application, coordinator = _answer_runtime(db.store, orchestrator=orchestrator)
         creation = await db.store.create_run(owner_id=_OWNER, request=request)
@@ -634,7 +624,7 @@ async def test_deleting_the_conversation_leaves_no_call_behind(finished: Finishe
 
     deleted = await finished.db.web_store.delete_conversation(_OWNER, finished.session_id)
 
-    assert deleted is True
+    assert deleted.conversations == 1
     assert await finished.db.calls_stored() == 0
     for table in ("dlightrag_agent_session_entries", "dlightrag_agent_sessions"):
         assert await finished.db.pool.fetchval(f"SELECT count(*) FROM {table}") == 0, table
@@ -698,135 +688,6 @@ async def test_steps_written_before_the_call_existed_are_read_everywhere_and_con
     assert all("call" not in payload for payload in payloads[:-1])
 
 
-# ── Fast ─────────────────────────────────────────────────────────────────────────────────
-
-
-class _Clock:
-    """``datetime`` as the Fast composer reads it, standing still at one moment."""
-
-    def __init__(self, moment: datetime.datetime) -> None:
-        self._moment = moment
-
-    def now(self, tz: datetime.tzinfo | None = None) -> datetime.datetime:
-        return self._moment if tz is None else self._moment.astimezone(tz)
-
-
-async def _fast_run(
-    db: Scratch,
-    monkeypatch: pytest.MonkeyPatch,
-    provider: RecordingProvider,
-    *,
-    settings: ModelSettings,
-    clock: datetime.datetime,
-) -> tuple[str, str]:
-    """One Fast Run to its end over a real composer and ``CompletionModel``."""
-    monkeypatch.setattr(
-        "dlightrag.engine.ai.providers.get_provider", lambda *_args, **_kwargs: provider
-    )
-    monkeypatch.setattr("dlightrag.application.answer.fast.composer.datetime", _Clock(clock))
-    model = CompletionModel(
-        settings, scheduler=ModelScheduler(max_concurrency=2), telemetry=NOOP_TELEMETRY
-    )
-    profile = answer_model_profile()
-
-    async def retrieve(query: str, _history: Any) -> RetrievalResult:
-        return await _retrieve(query)
-
-    fast = FastAnswer(
-        composer=FastComposer(image_policy=answer_image_policy(), model_profile=profile),
-        complete=model,
-        retrieve=retrieve,
-        targets=(),
-        model_profile=profile,
-        query_images=None,
-        image_budget=None,
-    )
-    session_id = str(uuid.uuid7())
-    request = _answer_run_request(mode="fast")
-    request["agent_session_id"] = session_id
-    application, coordinator = _answer_runtime(db.store, fast=fast)
-    creation = await db.store.create_run(owner_id=_OWNER, request=request)
-    try:
-        await coordinator.start()
-        coordinator.wake()
-        await _wait_for_status(
-            db.store, owner_id=_OWNER, run_id=creation.run.run_id, status="succeeded", timeout=30.0
-        )
-    finally:
-        await coordinator.aclose()
-        await application.aclose()
-        await model.aclose()
-    return creation.run.run_id, session_id
-
-
-async def test_a_fast_answer_states_the_call_that_wrote_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    provider = RecordingProvider(
-        text="The figure was 12 [1].", served_model="fast-model-3", delay=_REQUEST_SECONDS
-    )
-    settings = _query_settings(model="fast-model", reasoning=None)
-    async with scratch_deployment() as db:
-        run_id, session_id = await _fast_run(
-            db,
-            monkeypatch,
-            provider,
-            settings=settings,
-            clock=datetime.datetime(2026, 10, 10, 9, 30, tzinfo=datetime.UTC),
-        )
-        [turn] = await db.assistant_payloads(session_id)
-        run = await db.store.get_run(owner_id=_OWNER, run_id=run_id)
-
-    [request] = provider.requests
-    assert request.max_tokens is not None
-    # The Run's Fast plan states it. It has no tools, so `tools` digests the empty list and no
-    # tool choice is stated. It answers on the query role.
-    assert untimed(turn["call"]) == expected_call(
-        request,
-        role="query",
-        endpoint=_QUERY_ENDPOINT,
-        plan_digest=fast_run_plan().digest,
-        answer_shape="fast",
-        reasoning=None,
-        served_model="fast-model-3",
-        options={"top_p": 0.9, "api_key": "[redacted]"},
-    )
-    # The stream's own timings reach the entry too: it took the provider's 50 ms.
-    assert turn["call"]["duration_ms"] >= 45 and turn["call"]["queued_ms"] >= 0
-    # The usage is what the provider stated, and the Run's totals sum nothing else.
-    assert turn["usage"] == {"prompt_tokens": 7, "completion_tokens": 3}
-    assert run is not None and run.result is not None
-    assert run.result["trace"]["usage"] == {
-        "usage_details": {"prompt_tokens": 7, "completion_tokens": 3}
-    }
-    for secret in _SECRETS:
-        assert secret not in json.dumps(turn)
-        assert secret not in json.dumps(run.result)
-    assert "fast-model-3" not in json.dumps(run.result)
-
-
-async def test_a_fast_answers_system_and_tools_do_not_move_with_the_clock(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    settings = _query_settings(model="fast-model", reasoning=None)
-    async with scratch_deployment() as db:
-        calls = []
-        for moment in (
-            datetime.datetime(2026, 10, 10, 9, 30, tzinfo=datetime.UTC),
-            datetime.datetime(2027, 3, 1, 21, 5, tzinfo=datetime.UTC),
-        ):
-            provider = RecordingProvider(text="The figure was 12 [1].")
-            _, session_id = await _fast_run(
-                db, monkeypatch, provider, settings=settings, clock=moment
-            )
-            [turn] = await db.assistant_payloads(session_id)
-            calls.append(turn["call"])
-
-    early, late = calls
-    assert early["prompt"]["system"] == late["prompt"]["system"]
-    assert early["prompt"]["tools"] == late["prompt"]["tools"]
-    # The question states the time, so the whole request is not the same request.
-    assert early["prompt"]["request"] != late["prompt"]["request"]
-
-
 # ── a Run reclaimed after its configuration moved ───────────────────────────────────────
 
 
@@ -845,7 +706,7 @@ async def test_a_reclaimed_run_records_the_temperature_it_was_reclaimed_under(
     def orchestrator_for(model: Any) -> RunOrchestrator:
         return RunOrchestrator(
             modules=PORTLESS_MODULES,
-            accepted=RESEARCH_ACCEPTED,
+            accepted=ACCEPTED,
             hosts=corpus_hosts(_retrieve),
             context_factory=ContextAssembler,
             model_func=model,
@@ -859,12 +720,8 @@ async def test_a_reclaimed_run_records_the_temperature_it_was_reclaimed_under(
         first_provider = RecordingProvider(reply=first_worker)
         first_model = tool_model_over(monkeypatch, first_provider, _query_settings())
         first = orchestrator_for(first_model)
-        plan = AgentRunPlan.from_tools(
-            first.prepare_run("why").tools,
-            model_role="query",
-            context_policy_revision=CONTEXT_POLICY_REVISION,
-        )
-        request = _answer_run_request(mode="research", agent_run_plan=plan)
+        plan = _plan_of(first)
+        request = _answer_run_request(agent_run_plan=plan)
         session_id = request["agent_session_id"]
         first_app, first_coordinator = _answer_runtime(db.store, orchestrator=first)
         creation = await db.store.create_run(owner_id=_OWNER, request=request)

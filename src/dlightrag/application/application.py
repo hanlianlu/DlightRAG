@@ -164,6 +164,8 @@ class _ApplicationComponents:
     #: One look for due Schedules (ADR 0103), repeated by the process that hosts Web conversations
     #: while ``deployment.schedules`` is on; a components value built without one starts no look.
     look_schedules: Callable[[], Awaitable[None]] = _noop_close_process
+    #: Ends the check commands the look started and that are still running, as the process stops.
+    stop_schedule_checks: Callable[[], Awaitable[None]] = _noop_close_process
     #: The owner-facing Schedule service; None only where none was composed.
     schedules: ScheduleService | None = None
     #: What needs an owner or an administrator (ADR 0131); None only where none was composed.
@@ -818,7 +820,9 @@ class Application:
         try:
             await task
         except asyncio.CancelledError:
-            return
+            pass
+        # The checks the look started run beside it, so stopping the look does not stop them.
+        await self._components.stop_schedule_checks()
 
     async def _initialize_web_conversations(self) -> None:
         if not self._web_enabled:

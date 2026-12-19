@@ -1,8 +1,9 @@
 # A workspace's creator holds it
 
 Each workspace records the owner that created it. Once Access Rules apply, that
-creator holds `editor`, `workspace.reset`, and `workspace.delete` on the workspace
-beyond what they grant. Everything else still comes from the rules.
+creator holds the common-user actions (read, ingest, update metadata, delete files)
+and `workspace.reset` and `workspace.delete` on the workspace (`CREATOR_ACTIONS`)
+beyond what any rule grants. Everything else still comes from the rules.
 
 ## Status
 
@@ -10,12 +11,12 @@ Accepted and implemented.
 
 ## Context
 
-One deployment can now serve several people. Each person signs in at an edge
+One deployment can serve several people. Each person signs in at an edge
 such as Cloudflare Access and becomes their own owner. Their Sessions, Profile
-Memory, and Connections are already private. Workspaces were not: Access Rules
-match claims to workspace patterns, so no rule could say "the workspaces this
-person made". A person either saw every workspace a pattern covered, or an
-operator wrote one rule per person per workspace.
+Memory, and Connections are private. Workspaces are not: Access Rules
+match claims to workspace patterns, so no rule can say "the workspaces this
+person made". A person either sees every workspace a pattern covers, or an
+operator writes one rule per person per workspace.
 
 The deployment that motivated this wants three things. An administrator holds
 everything. Everyone reads the default workspace. Each person creates

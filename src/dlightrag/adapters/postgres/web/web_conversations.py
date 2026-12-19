@@ -12,9 +12,9 @@ finalizer, or reconnect has to commit it afterwards.
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -41,6 +41,14 @@ from dlightrag.adapters.postgres.runtime.run_store import (
     run_columns,
     run_record,
 )
+from dlightrag.adapters.postgres.web.conversation_messages import (
+    CREATE_MESSAGE_INDEXES,
+    CREATE_MESSAGES,
+    MESSAGES_PAGE,
+    MESSAGES_REQUIREMENT,
+    independence_sql,
+)
+from dlightrag.application.answer.accepted_policies import AcceptedPolicies
 from dlightrag.application.answer.records.envelope import accepted_input_envelope
 from dlightrag.application.answer.records.routing import RoutingAcceptance
 from dlightrag.application.runs import RunView
@@ -58,10 +66,12 @@ from dlightrag.application.web_conversations.models import (
     CommandTone,
     ConversationCommand,
     ConversationCursor,
+    ConversationDeletion,
     ConversationHead,
     ConversationHistoryCursor,
     ConversationHistoryPage,
     ConversationHistoryPageRequest,
+    ConversationMessage,
     ConversationPageRequest,
     ConversationQueueConflict,
     ConversationRowPage,
@@ -73,6 +83,8 @@ from dlightrag.application.web_conversations.models import (
     QueuedDeliveryGuard,
     QueuedMessage,
     SubmissionSeed,
+    WaitingCursor,
+    WaitingTurn,
     WebConversationSchemaError,
     WebConversationUnavailableError,
     WebRunActivity,
@@ -82,6 +94,7 @@ from dlightrag.engine.agent.run.bindings import RunConnectionBinding
 from dlightrag.engine.runtime.contracts import RunStatus
 from dlightrag.engine.runtime.errors import RunSchemaError
 from dlightrag.engine.runtime.records import (
+    DeletedSession,
     IdempotencyKeyConflict,
     PendingArtifact,
     PendingArtifactReference,
@@ -102,6 +115,14 @@ CREATE TABLE IF NOT EXISTS web_conversations (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     forked_from_conversation_id UUID,
+    -- When the oldest message that asked for a turn arrived that no turn of the conversation has followed: the
+    -- state the sweep looks for, kept as the messages and turns change so that it never scans them.
+    wake_since TIMESTAMPTZ,
+    -- What the access rules (or a missing record) refused of what waits here, and under which rules, with the
+    -- conversation's newest Run then: what is known not to start, which a look skips until the newest Run, the
+    -- rules or what waits changes, and which says whether its owner was told.
+    refused_run_id UUID,
+    refused_under TEXT,
     PRIMARY KEY (principal_id, conversation_id),
     CHECK (title IS NULL OR char_length(title) BETWEEN 1 AND 120)
 )
@@ -121,6 +142,11 @@ CREATE TABLE IF NOT EXISTS web_conversation_turns (
     submission_id UUID NOT NULL,
     answer_run_id UUID NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- Set when the Run settled, by the Schedule that started it: the turn told its owner nothing.
+    quiet BOOLEAN NOT NULL DEFAULT FALSE,
+    -- The furthest message of the conversation's own (web_conversation_messages.sequence) this turn's
+    -- Run took into its context; the next Run reads from after the furthest one a finished Run took.
+    messages_read_through BIGINT,
     PRIMARY KEY (principal_id, conversation_id, turn_id),
     UNIQUE (principal_id, conversation_id, turn_number),
     FOREIGN KEY (principal_id, conversation_id)
@@ -165,6 +191,9 @@ _CREATE_CONVERSATION_INDEXES = (
     "ON web_conversations (principal_id, updated_at DESC, conversation_id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_web_conversations_updated "
     "ON web_conversations (updated_at, principal_id, conversation_id)",
+    # The conversations with a wake waiting, which the sweep reads for every owner each time it runs.
+    "CREATE INDEX IF NOT EXISTS idx_web_conversations_wake_waiting "
+    "ON web_conversations (principal_id, wake_since, conversation_id) WHERE wake_since IS NOT NULL",
 )
 
 _CREATE_TURN_INDEXES = (
@@ -201,9 +230,16 @@ CREATE TABLE IF NOT EXISTS web_conversation_goal_rounds (
     goal_revision   BIGINT      NOT NULL DEFAULT 0,
     goal_round      INTEGER     NOT NULL DEFAULT 0,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- What the person whose command made the round was under (the Runtime Policy values and the access
+    -- standing), for the delivery to narrow the conversation's record with; NULL for a goal's own next round.
+    policies        JSONB,
+    -- The zone of the browser that command came from.
+    timezone        TEXT,
     PRIMARY KEY (principal_id, conversation_id),
     FOREIGN KEY (principal_id, conversation_id)
         REFERENCES web_conversations (principal_id, conversation_id) ON DELETE CASCADE,
+    CONSTRAINT web_conversation_goal_rounds_policies_check
+        CHECK (policies IS NULL OR jsonb_typeof(policies) = 'object'),
     CONSTRAINT web_conversation_goal_rounds_content_check
         CHECK (length(content) BETWEEN 1 AND 20000),
     CONSTRAINT web_conversation_goal_rounds_digest_check
@@ -214,15 +250,15 @@ CREATE TABLE IF NOT EXISTS web_conversation_goal_rounds (
 _ENQUEUE_GOAL_ROUND = """
 INSERT INTO web_conversation_goal_rounds
     (principal_id, conversation_id, request_id, content, prompt_digest, workspaces,
-     goal_id, goal_revision, goal_round)
-VALUES ($1, $2::text::uuid, $3::uuid, $4, $5, $6::text[], $7, $8, $9)
+     goal_id, goal_revision, goal_round, policies, timezone)
+VALUES ($1, $2::text::uuid, $3::uuid, $4, $5, $6::text[], $7, $8, $9, $10::jsonb, $11)
 ON CONFLICT (principal_id, conversation_id) DO NOTHING
 RETURNING request_id::text AS request_id
 """
 
 _PENDING_GOAL_ROUND = """
 SELECT request_id::text AS request_id, content, prompt_digest, workspaces,
-       goal_id, goal_revision, goal_round, created_at
+       goal_id, goal_revision, goal_round, created_at, policies::text AS policies, timezone
 FROM web_conversation_goal_rounds
 WHERE principal_id = $1 AND conversation_id = $2::text::uuid
 """
@@ -314,11 +350,16 @@ CREATE TABLE IF NOT EXISTS web_conversation_queue (
     content TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- What the person who queued it was under (the Runtime Policy values and the access standing), kept
+    -- for the delivery to narrow the conversation's record with.
+    policies JSONB,
     PRIMARY KEY (principal_id, conversation_id, message_id),
     UNIQUE (principal_id, conversation_id, position),
     FOREIGN KEY (principal_id, conversation_id)
       REFERENCES web_conversations (principal_id, conversation_id)
       ON DELETE CASCADE,
+    CONSTRAINT web_conversation_queue_policies_check
+      CHECK (policies IS NULL OR jsonb_typeof(policies) = 'object'),
     CONSTRAINT web_conversation_queue_content_check
       CHECK (char_length(content) BETWEEN 1 AND 20000),
     CONSTRAINT web_conversation_queue_position_check CHECK (position >= 1)
@@ -336,6 +377,8 @@ WEB_CONVERSATION_MIGRATIONS = (
             *_CREATE_TURN_INDEXES,
             _CREATE_COMMANDS,
             *_CREATE_COMMAND_INDEXES,
+            CREATE_MESSAGES,
+            *CREATE_MESSAGE_INDEXES,
             _CREATE_QUEUE,
             _CREATE_GOAL_ROUNDS,
         ),
@@ -355,11 +398,15 @@ WEB_CONVERSATION_SCHEMA_TABLES = (
             "created_at",
             "updated_at",
             "forked_from_conversation_id",
+            "wake_since",
+            "refused_run_id",
+            "refused_under",
         ),
         primary_key=("principal_id", "conversation_id"),
         indexes=(
             "idx_web_conversations_principal_updated",
             "idx_web_conversations_updated",
+            "idx_web_conversations_wake_waiting",
         ),
     ),
     TableRequirement(
@@ -372,6 +419,8 @@ WEB_CONVERSATION_SCHEMA_TABLES = (
             "submission_id",
             "answer_run_id",
             "created_at",
+            "quiet",
+            "messages_read_through",
         ),
         primary_key=("principal_id", "conversation_id", "turn_id"),
         unique=(("principal_id", "conversation_id", "turn_number"),),
@@ -413,6 +462,7 @@ WEB_CONVERSATION_SCHEMA_TABLES = (
         ),
         indexes=("idx_web_conversation_commands_principal_conversation",),
     ),
+    MESSAGES_REQUIREMENT,
     TableRequirement(
         name="web_conversation_queue",
         columns=(
@@ -423,10 +473,12 @@ WEB_CONVERSATION_SCHEMA_TABLES = (
             "content",
             "created_at",
             "updated_at",
+            "policies",
         ),
         primary_key=("principal_id", "conversation_id", "message_id"),
         unique=(("principal_id", "conversation_id", "position"),),
         checks=(
+            "web_conversation_queue_policies_check",
             "web_conversation_queue_content_check",
             "web_conversation_queue_position_check",
         ),
@@ -449,9 +501,12 @@ WEB_CONVERSATION_SCHEMA_TABLES = (
             "goal_revision",
             "goal_round",
             "created_at",
+            "policies",
+            "timezone",
         ),
         primary_key=("principal_id", "conversation_id"),
         checks=(
+            "web_conversation_goal_rounds_policies_check",
             "web_conversation_goal_rounds_content_check",
             "web_conversation_goal_rounds_digest_check",
         ),
@@ -486,6 +541,98 @@ ORDER BY r.created_at DESC, r.run_id DESC
 LIMIT 1
 """
 
+# The conversations whose next turn nobody has started, the one that waited longest first: the reader's
+# queued messages, a goal's next round, a message that asked for a turn. ``$1`` is the owner, or NULL for
+# every owner. A conversation counts only when something could start its turn and nothing is known to stop it:
+# no Run works in its Session (that Run's settlement delivers what is held back there); what waits carries the
+# values of the person who made it, or the newest turn's Run kept the Runtime Policy values and standing a Run
+# nobody submits is accepted under (without either none is started, so looking again is no use); and the access
+# rules have not already refused it under the rules in force (``$2``: the fingerprints that still hold, the
+# newest Run being the one that was refused), until its newest Run, the rules or what waits changes.
+_WAITING_TURNS_FROM = """
+FROM (
+    SELECT q.principal_id, q.conversation_id, min(q.created_at) AS since, TRUE AS held, FALSE AS wake,
+           bool_or(q.policies IS NOT NULL) AS alone
+    FROM web_conversation_queue AS q
+    WHERE ($1::text IS NULL OR q.principal_id = $1)
+    GROUP BY q.principal_id, q.conversation_id
+    UNION ALL
+    SELECT g.principal_id, g.conversation_id, g.created_at, TRUE, FALSE, g.policies IS NOT NULL
+    FROM web_conversation_goal_rounds AS g
+    WHERE ($1::text IS NULL OR g.principal_id = $1)
+    UNION ALL
+    SELECT w.principal_id, w.conversation_id, w.wake_since, FALSE, TRUE, FALSE
+    FROM web_conversations AS w
+    WHERE w.wake_since IS NOT NULL AND ($1::text IS NULL OR w.principal_id = $1)
+) AS waiting
+JOIN web_conversations AS c
+  ON c.principal_id = waiting.principal_id AND c.conversation_id = waiting.conversation_id
+LEFT JOIN LATERAL (
+    SELECT t.answer_run_id AS run_id,
+           jsonb_typeof(run.accepted_input_json #> '{policies,standing}') = 'object' AS kept
+    FROM web_conversation_turns AS t
+    JOIN dlightrag_runs AS run
+      ON run.owner_id = t.principal_id AND run.run_id = t.answer_run_id
+    WHERE t.principal_id = c.principal_id AND t.conversation_id = c.conversation_id
+    ORDER BY t.turn_number DESC
+    LIMIT 1
+) AS tip ON TRUE
+WHERE NOT EXISTS (
+    SELECT 1 FROM dlightrag_session_work_heads AS work
+    WHERE work.owner_id = c.principal_id
+      AND work.session_id = c.agent_session_id
+      AND work.active_run_id IS NOT NULL
+)
+  AND (waiting.alone OR COALESCE(tip.kept, FALSE))
+  AND (
+      c.refused_under IS NULL
+      OR NOT (c.refused_under = ANY($2::text[]))
+      OR c.refused_run_id IS DISTINCT FROM tip.run_id
+  )
+"""
+
+# ``$3`` is how many a page reads, and ``$4`` and ``$5`` the (since, conversation) after which it begins.
+_WAITING_TURNS = f"""
+SELECT waiting.conversation_id::text AS conversation_id,
+       min(waiting.since) AS since,
+       bool_or(waiting.held) AS held,
+       bool_or(waiting.wake) AS wake
+{_WAITING_TURNS_FROM}
+GROUP BY waiting.principal_id, waiting.conversation_id
+HAVING $4::timestamptz IS NULL
+    OR (min(waiting.since), waiting.conversation_id::text) > ($4::timestamptz, $5::text)
+ORDER BY since, waiting.conversation_id
+LIMIT $3
+"""  # noqa: S608 - interpolates only trusted SQL fragments
+
+_OWNERS_WITH_WAITING_TURNS = f"""
+SELECT DISTINCT waiting.principal_id
+{_WAITING_TURNS_FROM}
+"""  # noqa: S608 - interpolates only trusted SQL fragments
+
+# What the access rules refused of what waits in a conversation (``$3`` the newest Run then, ``$4`` the rules),
+# and whether that is news: it is where nothing was known before, or what was known was about another Run.
+_MARK_REFUSED = """
+WITH before AS (
+    SELECT refused_under, refused_run_id FROM web_conversations
+    WHERE principal_id = $1 AND conversation_id = $2::text::uuid
+    FOR UPDATE
+), marked AS (
+    UPDATE web_conversations
+    SET refused_run_id = $3::uuid, refused_under = $4
+    WHERE principal_id = $1 AND conversation_id = $2::text::uuid
+    RETURNING 1
+)
+SELECT (before.refused_under IS NULL OR before.refused_run_id IS DISTINCT FROM $3::uuid) AS fresh
+FROM before, marked
+"""
+
+# What waits has changed (a message queued, a round made): what was known of it is no longer.
+_CLEAR_REFUSED = """
+UPDATE web_conversations SET refused_run_id = NULL, refused_under = NULL
+WHERE principal_id = $1 AND conversation_id = $2::text::uuid AND refused_under IS NOT NULL
+"""
+
 #: One Session admits one live Run at a time. The claim runs in the same transaction
 #: that links the conversation turn, so a settlement and an acceptance can never both
 #: believe the Session is theirs; a slot already re-admitted to a successor is untouched.
@@ -507,9 +654,26 @@ FROM dlightrag_session_work_heads
 WHERE owner_id = $1 AND session_id = $2::text::uuid
 """
 
-_RELEASE_SESSION_WORK_ROWS = """
-DELETE FROM dlightrag_session_work_heads
-WHERE owner_id = $1 AND session_id = $2::text::uuid
+#: A work slot names the Run that holds it. A deletion that removes the Session, or the very Run the
+#: slot names, leaves a slot nothing can release, so it goes. A slot whose Run still exists belongs
+#: to that Run (a fork's, in a Session the deletion left alive): releasing it would let the next
+#: submission, or a workspace reset, pass the busy check beneath a live Run.
+_RELEASE_STALE_SESSION_WORK = """
+DELETE FROM dlightrag_session_work_heads AS work
+WHERE (work.owner_id, work.session_id) IN (SELECT * FROM unnest($1::text[], $2::uuid[]))
+  AND (
+      NOT EXISTS (
+          SELECT 1 FROM dlightrag_agent_sessions AS sessions
+          WHERE sessions.owner_id = work.owner_id AND sessions.session_id = work.session_id
+      )
+      OR (
+          work.active_run_id IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM dlightrag_runs AS runs
+              WHERE runs.owner_id = work.owner_id AND runs.run_id = work.active_run_id
+          )
+      )
+  )
 """
 
 _CONVERSATION_EXISTS = (
@@ -517,7 +681,7 @@ _CONVERSATION_EXISTS = (
 )
 
 _QUEUE_ROWS = (
-    "SELECT message_id::text AS message_id, content, position, created_at "
+    "SELECT message_id::text AS message_id, content, position, created_at, policies::text AS policies "
     "FROM web_conversation_queue "
     "WHERE principal_id = $1 AND conversation_id = $2::text::uuid "
     "ORDER BY position"
@@ -525,12 +689,12 @@ _QUEUE_ROWS = (
 
 _APPEND_QUEUED_MESSAGE = """
 INSERT INTO web_conversation_queue
-    (principal_id, conversation_id, message_id, position, content)
+    (principal_id, conversation_id, message_id, position, content, policies)
 VALUES ($1, $2::text::uuid, $3::text::uuid,
         COALESCE((SELECT MAX(position) FROM web_conversation_queue
                   WHERE principal_id = $1 AND conversation_id = $2::text::uuid), 0) + 1,
-        $4)
-RETURNING message_id::text AS message_id, content, position, created_at
+        $4, $5::jsonb)
+RETURNING message_id::text AS message_id, content, position, created_at, policies::text AS policies
 """
 
 _EDIT_QUEUED_MESSAGE = """
@@ -539,7 +703,7 @@ SET content = $4, updated_at = NOW()
 WHERE principal_id = $1
   AND conversation_id = $2::text::uuid
   AND message_id = $3::text::uuid
-RETURNING message_id::text AS message_id, content, position, created_at
+RETURNING message_id::text AS message_id, content, position, created_at, policies::text AS policies
 """
 
 _REMOVE_QUEUED_MESSAGE = """
@@ -732,27 +896,7 @@ ORDER BY conversation_id
 LIMIT $3
 """
 
-_DELETE_AGENT_SESSION_IF_UNREFERENCED = """
-DELETE FROM dlightrag_agent_sessions AS sessions
-WHERE sessions.owner_id = $1 AND sessions.session_id = $2::text::uuid
-  AND NOT EXISTS (
-      SELECT 1 FROM dlightrag_answer_run_routing AS routing
-      WHERE routing.owner_id = sessions.owner_id
-        AND routing.agent_session_id = sessions.session_id
-  )
-"""
-
-_DELETE_AGENT_SESSION_BATCH_IF_UNREFERENCED = """
-DELETE FROM dlightrag_agent_sessions AS sessions
-WHERE sessions.owner_id = $1 AND sessions.session_id = ANY($2::uuid[])
-  AND NOT EXISTS (
-      SELECT 1 FROM dlightrag_answer_run_routing AS routing
-      WHERE routing.owner_id = sessions.owner_id
-        AND routing.agent_session_id = sessions.session_id
-  )
-"""
-
-_GET_CONVERSATION = """
+_GET_CONVERSATION = f"""
 SELECT
     principal_id,
     conversation_id::text AS conversation_id,
@@ -761,11 +905,13 @@ SELECT
     content_revision,
     title,
     created_at,
-    updated_at
+    updated_at,
+    -- Whether its newest turn's Run was accepted as independent: every later turn is too.
+    {independence_sql("web_conversations.principal_id", "web_conversations.conversation_id")} AS independent
 FROM web_conversations
 WHERE principal_id = $1
   AND conversation_id = $2::text::uuid
-"""
+"""  # noqa: S608 - interpolates only a trusted SQL fragment
 
 # What the Run answered and how its owner judged it. The main agent's Session holds every Run of
 # its conversation, so the lookup is anchored on the Run's own entries (owner, run, sequence): an
@@ -782,6 +928,20 @@ _TURN_ANSWER_COLUMN = answer_message_column(
     agent="'main'",
 )
 
+# A turn a Schedule's clock started that told its owner nothing is quiet: the page folds it into a
+# quiet line and does not count it as news (ADR 0103 Decision 16). Whether it is, is decided when
+# the Run settles, by the Schedule that started it, and kept on the turn itself (``mark_turn_quiet``),
+# so that trimming the Schedule's Fires, deleting the Schedule or changing its mode never rewrites what
+# the page showed. A turn that is running or failed has not been marked.
+_QUIET_COLUMN = "t.quiet AS quiet"
+
+_MARK_TURN_QUIET = """
+UPDATE web_conversation_turns
+SET quiet = TRUE
+WHERE principal_id = $1
+  AND answer_run_id = $2::text::uuid
+"""
+
 _TURN_COLUMNS = f"""
 t.turn_id::text AS turn_id,
 t.turn_number,
@@ -789,12 +949,9 @@ t.submission_id::text AS submission_id,
 t.answer_run_id::text AS answer_run_id,
 t.conversation_id::text AS turn_conversation_id,
 t.created_at AS turn_created_at,
-(SELECT count(*)::int
- FROM dlightrag_answer_child_sessions AS child
- WHERE child.owner_id = t.principal_id AND child.run_id = t.answer_run_id
-) AS child_count,
-{_TURN_ANSWER_COLUMN}
-"""  # noqa: S608 - interpolates only the trusted _TURN_ANSWER_COLUMN constant
+{_TURN_ANSWER_COLUMN},
+{_QUIET_COLUMN}
+"""  # noqa: S608 - interpolates only the trusted column constants
 
 #: The user's own steering of one run, oldest first: the parent's inbox entries, not
 #: a Child's targeted control nor a message the parent wrote itself.
@@ -920,6 +1077,38 @@ ORDER BY t.turn_number DESC
 LIMIT 1
 """
 
+# What the Runtime Policies said when the newest turn's Run was accepted: its accepted input keeps it,
+# which outlives the Run's execution. A Run accepted before the record was kept has none.
+_GET_TIP_POLICIES = """
+SELECT run.accepted_input_json -> 'policies' AS policies
+FROM web_conversation_turns AS t
+JOIN dlightrag_runs AS run
+  ON run.owner_id = t.principal_id AND run.run_id = t.answer_run_id
+WHERE t.principal_id = $1
+  AND t.conversation_id = $2::text::uuid
+ORDER BY t.turn_number DESC
+LIMIT 1
+"""
+
+# What the Runtime Policies and the access rules said when each of these Runs was accepted (``$2``).
+_RUN_POLICIES = """
+SELECT run_id::text AS run_id, accepted_input_json -> 'policies' AS policies
+FROM dlightrag_runs
+WHERE owner_id = $1 AND run_id = ANY($2::uuid[])
+"""
+
+# The zone the newest turn's Run was accepted in, from its accepted input as the policies are.
+_GET_TIP_TIMEZONE = """
+SELECT run.accepted_input_json ->> 'timezone' AS timezone
+FROM web_conversation_turns AS t
+JOIN dlightrag_runs AS run
+  ON run.owner_id = t.principal_id AND run.run_id = t.answer_run_id
+WHERE t.principal_id = $1
+  AND t.conversation_id = $2::text::uuid
+ORDER BY t.turn_number DESC
+LIMIT 1
+"""
+
 _GET_CARRIED_ATTACHMENTS = """
 SELECT
     t.answer_run_id::text AS run_id,
@@ -991,7 +1180,8 @@ SELECT
     r.created_at,
     r.started_at,
     r.finished_at,
-    COALESCE(r.accepted_input_json ->> 'continuation_kind', '') = 'goal_round' AS goal_round
+    COALESCE(r.accepted_input_json ->> 'continuation_kind', '') = 'goal_round' AS goal_round,
+    t.quiet AS quiet
 FROM web_conversation_turns AS t
 JOIN dlightrag_runs AS r
   ON r.owner_id = t.principal_id
@@ -1009,7 +1199,8 @@ _TOUCH_CONVERSATION = f"""
 UPDATE web_conversations
 SET content_revision = content_revision + 1,
     title = COALESCE(title, $3),
-    updated_at = NOW()
+    updated_at = NOW(),
+    wake_since = NULL
 WHERE principal_id = $1
   AND conversation_id = $2::text::uuid
 RETURNING {_SUMMARY_COLUMNS}
@@ -1043,6 +1234,14 @@ WHERE NOT EXISTS (
     FROM web_conversation_turns AS turns
     WHERE turns.principal_id = conversations.principal_id
       AND turns.conversation_id = conversations.conversation_id
+)
+  -- A message another conversation sent is content, and the only copy of it the sender's record
+  -- does not hold: a conversation that has only messages is not empty.
+  AND NOT EXISTS (
+    SELECT 1
+    FROM web_conversation_messages AS messages
+    WHERE messages.principal_id = conversations.principal_id
+      AND messages.conversation_id = conversations.conversation_id
 )
 ORDER BY updated_at, principal_id, conversation_id
 LIMIT $1
@@ -1081,6 +1280,7 @@ def _conversation_head(row: Any) -> ConversationHead:
         updated_at=row["updated_at"],
         agent_session_id=str(row["agent_session_id"]),
         agent_lane_id=str(row["agent_lane_id"]),
+        independent=bool(row["independent"]),
     )
 
 
@@ -1093,10 +1293,26 @@ def _linked_turn(row: Any) -> LinkedTurn:
         created_at=row["turn_created_at"],
         run=RunView.from_runtime(run_record(row)),
         conversation_id=str(row["turn_conversation_id"]),
-        child_count=int(row["child_count"]),
         answer_sequence=answer_sequence,
         feedback=feedback,
         steering_messages=tuple(row["steering_messages"] or ()),
+        quiet=bool(row["quiet"]),
+    )
+
+
+def _message(row: Any) -> ConversationMessage:
+    return ConversationMessage(
+        message_id=str(row["message_id"]),
+        sequence=int(row["sequence"]),
+        direction=cast(Literal["received", "sent"], str(row["direction"])),
+        other_conversation_id=(
+            None if row["other_conversation_id"] is None else str(row["other_conversation_id"])
+        ),
+        other_title=None if row["other_title"] is None else str(row["other_title"]),
+        text=str(row["body"]),
+        wake=bool(row["wake"]),
+        chain_step=int(row["chain_step"]),
+        created_at=row["created_at"],
     )
 
 
@@ -1130,6 +1346,14 @@ def _command_tone(value: str) -> CommandTone:
     raise RuntimeError("conversation command row carried an unknown tone")
 
 
+def _policies_of(raw: Any) -> AcceptedPolicies | None:
+    """The values a row kept of the person who made it, or ``None`` where it kept none a Run could be accepted
+    under (a row from before they were kept, or one that cannot be read whole)."""
+    if raw is None:
+        return None
+    return AcceptedPolicies.from_json(json.loads(raw) if isinstance(raw, str) else raw)
+
+
 def _queued_message(row: Any) -> QueuedMessage:
     """Map one queue row; its order is the conversation's, never a run's."""
     return QueuedMessage(
@@ -1137,6 +1361,7 @@ def _queued_message(row: Any) -> QueuedMessage:
         content=str(row["content"]),
         position=int(row["position"]),
         created_at=row["created_at"],
+        policies=_policies_of(row["policies"]),
     )
 
 
@@ -1154,6 +1379,7 @@ def _run_activity(row: Any) -> WebRunActivity:
         started_at=row["started_at"],
         finished_at=row["finished_at"],
         goal_round=bool(row["goal_round"]),
+        quiet=bool(row["quiet"]),
     )
 
 
@@ -1247,6 +1473,14 @@ class PGWebConversationStore(PostgresOperationRunner):
             return _row_dict(row)
 
         return await self._run_write(_operation)
+
+    async def mark_turn_quiet(self, principal_id: str, run_id: str) -> None:
+        """Keep on the turn of this Run that it told its owner nothing; a Run with no turn is left."""
+
+        async def _operation(conn: Any) -> None:
+            await conn.execute(_MARK_TURN_QUIET, principal_id, run_id)
+
+        await self._run_write(_operation)
 
     async def ensure_conversation(self, principal_id: str, conversation_id: str) -> None:
         """Make ``conversation_id`` exist, with its Session, and leave it alone if it does.
@@ -1354,15 +1588,17 @@ class PGWebConversationStore(PostgresOperationRunner):
         *,
         principal_id: str,
         conversation_id: str,
-    ) -> None:
+    ) -> set[DeletedSession]:
         """Delete one locked conversation's run links with bounded metadata.
 
         Run deletion cascades each selected turn, so repeatedly reading the
         first ordered page advances without OFFSET. Re-reading a selected id is
         a fail-closed progress violation: it catches a malformed or partial run
         store result before the conversation row could cascade a leftover turn.
+        Returns the Agent Sessions the run deletions removed along the way.
         """
         previous_ids: frozenset[str] = frozenset()
+        removed_sessions: set[DeletedSession] = set()
         while True:
             rows = await conn.fetch(
                 _SELECT_CONVERSATION_RUN_BATCH,
@@ -1374,7 +1610,7 @@ class PGWebConversationStore(PostgresOperationRunner):
                 raise RuntimeError("conversation run deletion exceeded its batch bound")
             run_ids = [self._canonical_delete_id(row["answer_run_id"], kind="run") for row in rows]
             if not run_ids:
-                return
+                return removed_sessions
             if run_ids != sorted(run_ids) or len(set(run_ids)) != len(run_ids):
                 raise RuntimeError("conversation run deletion returned unstable identities")
             if previous_ids.intersection(run_ids):
@@ -1393,7 +1629,43 @@ class PGWebConversationStore(PostgresOperationRunner):
                 or deletion.artifacts < 0
             ):
                 raise RuntimeError("run store returned an invalid deletion result")
+            removed_sessions.update(self._canonical_deleted_sessions(deletion.sessions))
             previous_ids = frozenset(run_ids)
+
+    @staticmethod
+    def _canonical_deleted_sessions(sessions: Iterable[DeletedSession]) -> set[DeletedSession]:
+        return {
+            DeletedSession(
+                owner_id=session.owner_id,
+                session_id=PGWebConversationStore._canonical_delete_id(
+                    session.session_id, kind="Agent Session"
+                ),
+            )
+            for session in sessions
+        }
+
+    async def _settle_sessions(
+        self, conn: Any, sessions: Iterable[tuple[str, str]]
+    ) -> set[DeletedSession]:
+        """Settle the Sessions a deletion of conversations may have left behind, and name the ones
+        whose rows went.
+
+        Deleting a Session row is the run store's one statement, and a Session a fork still routes
+        to survives it, so every path that deletes conversations hands the Sessions it touched here
+        and reclaims, on disk, exactly the ones this returns. The work slot of a Session whose row
+        went, or whose recorded Run went with the deletion, is released with them; one a live Run
+        holds is left alone.
+        """
+        ordered = sorted(set(sessions))
+        if not ordered:
+            return set()
+        deleted = await self._run_store.delete_unreferenced_sessions_in(conn, sessions=ordered)
+        await conn.execute(
+            _RELEASE_STALE_SESSION_WORK,
+            [owner for owner, _session in ordered],
+            [session for _owner, session in ordered],
+        )
+        return self._canonical_deleted_sessions(deleted)
 
     @staticmethod
     async def _conversation_session(
@@ -1645,7 +1917,12 @@ class PGWebConversationStore(PostgresOperationRunner):
         return await self._run_read(_operation)
 
     async def reset_session_agentspace(self, principal_id: str, conversation_id: str) -> str | None:
-        """Forget this conversation's workspace: heads, snapshots and the disk trees' owner id.
+        """Forget the files of this conversation's Session: every lane's head and every snapshot.
+
+        The reset is the Session's, not one lane's: a fork shares its parent's Session, so the
+        conversations of the tree (the one reset, the forks taken from it and the one it was
+        forked from) all lose their files. The Web's confirmation says so; clearing one lane would
+        leave in the forks a copy the reader believes is gone. The caller removes the trees on disk.
 
         Refused while the Session is working: reset is a human control for a line of work that
         is at rest, and deleting state out from under a live Run would make the next phase seed
@@ -1690,23 +1967,6 @@ class PGWebConversationStore(PostgresOperationRunner):
 
         return await self._run_write(_operation)
 
-    async def conversation_agent_session(
-        self, principal_id: str, conversation_id: str
-    ) -> str | None:
-        """The Session a conversation owns, read before its row and trees are deleted."""
-        await self._ensure_initialized()
-
-        async def _operation(conn: Any) -> str | None:
-            row = await conn.fetchval(
-                "SELECT agent_session_id::text FROM web_conversations"
-                " WHERE principal_id = $1 AND conversation_id = $2::text::uuid",
-                principal_id,
-                conversation_id,
-            )
-            return None if row is None else str(row)
-
-        return await self._run_read(_operation)
-
     async def conversation_for_session(self, principal_id: str, session_id: str) -> str | None:
         """The conversation that owns a Session, or None when this owner has none.
 
@@ -1739,25 +1999,11 @@ class PGWebConversationStore(PostgresOperationRunner):
 
         return await self._run_read(_operation)
 
-    async def agent_sessions(self, principal_id: str) -> tuple[str, ...]:
-        """Every Session this owner's conversations own, read before a delete-all."""
-        await self._ensure_initialized()
-
-        async def _operation(conn: Any) -> tuple[str, ...]:
-            rows = await conn.fetch(
-                "SELECT DISTINCT agent_session_id::text AS session_id"
-                " FROM web_conversations WHERE principal_id = $1",
-                principal_id,
-            )
-            return tuple(str(row["session_id"]) for row in rows)
-
-        return await self._run_read(_operation)
-
     async def delete_conversation(
         self,
         principal_id: str,
         conversation_id: str,
-    ) -> bool:
+    ) -> ConversationDeletion:
         """Delete one owned conversation, its turns, and the runs they linked.
 
         The conversation is locked before its run ids are read, so a submission
@@ -1769,18 +2015,21 @@ class PGWebConversationStore(PostgresOperationRunner):
         surviving run still references. Runs are deleted before the conversation
         so this path takes the run lock before the turn lock, exactly as run
         retention does; the reverse order deadlocks against a concurrent prune.
+
+        The result names the Agent Sessions this transaction removed: a Session a fork
+        still routes to survives, and so do the files its heads carry.
         """
         await self._ensure_initialized()
 
-        async def _operation(conn: Any) -> bool:
+        async def _operation(conn: Any) -> ConversationDeletion:
             async with conn.transaction():
                 summary_row = await conn.fetchrow(_LOCK_CONVERSATION, principal_id, conversation_id)
                 if summary_row is None:
-                    return False
+                    return ConversationDeletion(conversations=0)
                 agent_session_id = self._canonical_delete_id(
                     summary_row["agent_session_id"], kind="Agent Session"
                 )
-                await self._delete_linked_runs_in_batches(
+                removed_sessions = await self._delete_linked_runs_in_batches(
                     conn,
                     principal_id=principal_id,
                     conversation_id=conversation_id,
@@ -1790,21 +2039,16 @@ class PGWebConversationStore(PostgresOperationRunner):
                 )
                 if str(deleted_session_id) != agent_session_id:
                     raise RuntimeError("locked conversation was not deleted exactly once")
-                await conn.execute(
-                    _DELETE_AGENT_SESSION_IF_UNREFERENCED,
-                    principal_id,
-                    agent_session_id,
+                removed_sessions |= await self._settle_sessions(
+                    conn, [(principal_id, agent_session_id)]
                 )
-                await conn.execute(
-                    _RELEASE_SESSION_WORK_ROWS,
-                    principal_id,
-                    str(deleted_session_id),
+                return ConversationDeletion(
+                    conversations=1, sessions=_ordered_sessions(removed_sessions)
                 )
-                return True
 
         return await self._run_write(_operation)
 
-    async def delete_all_conversations(self, principal_id: str) -> int:
+    async def delete_all_conversations(self, principal_id: str) -> ConversationDeletion:
         """Delete every owned conversation in bounded locked batches, atomically.
 
         The outer transaction deliberately spans every batch. A submission to
@@ -1812,12 +2056,16 @@ class PGWebConversationStore(PostgresOperationRunner):
         either included before that row is drained or observes its deletion;
         no accepted turn is orphaned. Concurrent owner-wide deleters wait on the
         first UUID rather than skipping it and all acquire UUIDs in one order.
+
+        The result names the Agent Sessions the transaction removed. One that a Run outside
+        every conversation still routes to survives, with the files its heads carry.
         """
         await self._ensure_initialized()
 
-        async def _operation(conn: Any) -> int:
+        async def _operation(conn: Any) -> ConversationDeletion:
             async with conn.transaction():
                 deleted_count = 0
+                removed_sessions: set[DeletedSession] = set()
                 while True:
                     rows = await conn.fetch(
                         _LOCK_PRINCIPAL_CONVERSATION_BATCH,
@@ -1836,7 +2084,10 @@ class PGWebConversationStore(PostgresOperationRunner):
                         for row in rows
                     ]
                     if not conversations:
-                        return deleted_count
+                        return ConversationDeletion(
+                            conversations=deleted_count,
+                            sessions=_ordered_sessions(removed_sessions),
+                        )
                     conversation_ids = [conversation_id for conversation_id, _ in conversations]
                     if conversation_ids != sorted(conversation_ids) or len(
                         set(conversation_ids)
@@ -1862,7 +2113,7 @@ class PGWebConversationStore(PostgresOperationRunner):
                         raise RuntimeError("linked conversation scan returned unstable identities")
 
                     for conversation_id in linked_conversation_ids:
-                        await self._delete_linked_runs_in_batches(
+                        removed_sessions |= await self._delete_linked_runs_in_batches(
                             conn,
                             principal_id=principal_id,
                             conversation_id=conversation_id,
@@ -1887,10 +2138,9 @@ class PGWebConversationStore(PostgresOperationRunner):
                     expected_conversations = conversations
                     if deleted_conversations != expected_conversations:
                         raise RuntimeError("locked conversations were not deleted exactly once")
-                    await conn.execute(
-                        _DELETE_AGENT_SESSION_BATCH_IF_UNREFERENCED,
-                        principal_id,
-                        [session_id for _, session_id in deleted_conversations],
+                    removed_sessions |= await self._settle_sessions(
+                        conn,
+                        [(principal_id, session_id) for _, session_id in deleted_conversations],
                     )
                     deleted_count += len(deleted_conversations)
 
@@ -1903,12 +2153,13 @@ class PGWebConversationStore(PostgresOperationRunner):
         *,
         page: ConversationHistoryPageRequest,
     ) -> ConversationHistoryPage | None:
-        """Read one chronological limit+1 page of turns and commands under a coherent head.
+        """Read one chronological limit+1 page of turns, commands and messages under a coherent head.
 
-        Commands and turns allocate their ordering number from the conversation's one
-        counter, so a page fetches up to ``limit + 1`` of each before the cursor, merges
-        them by that shared sequence descending, and keeps the newest ``limit`` together.
-        The continuation is the oldest retained sequence, whichever stream it came from.
+        Commands, messages and turns allocate their ordering number from the conversation's one
+        counter, so a page fetches up to ``limit + 1`` of each before the cursor, merges them
+        by that shared sequence descending, and keeps the newest ``limit`` together: a message
+        counts in the page's size as a turn does. The continuation is the oldest retained
+        sequence, whichever stream it came from.
         """
         validated = ConversationHistoryPageRequest(limit=page.limit, cursor=page.cursor)
         if (
@@ -1938,12 +2189,23 @@ class PGWebConversationStore(PostgresOperationRunner):
                     before_sequence,
                     validated.limit + 1,
                 )
-                merged: list[tuple[int, LinkedTurn | ConversationCommand]] = [
+                message_rows = await conn.fetch(
+                    MESSAGES_PAGE,
+                    principal_id,
+                    conversation_id,
+                    before_sequence,
+                    validated.limit + 1,
+                )
+                merged: list[tuple[int, LinkedTurn | ConversationCommand | ConversationMessage]] = [
                     (int(turn_row["turn_number"]), _linked_turn(turn_row)) for turn_row in turn_rows
                 ]
                 merged.extend(
                     (int(command_row["sequence"]), _command(command_row))
                     for command_row in command_rows
+                )
+                merged.extend(
+                    (int(message_row["sequence"]), _message(message_row))
+                    for message_row in message_rows
                 )
                 merged.sort(key=lambda entry: entry[0], reverse=True)
                 retained = merged[: validated.limit]
@@ -1968,8 +2230,13 @@ class PGWebConversationStore(PostgresOperationRunner):
                         for _sequence, item in chronological
                         if isinstance(item, ConversationCommand)
                     ),
+                    messages=tuple(
+                        item
+                        for _sequence, item in chronological
+                        if isinstance(item, ConversationMessage)
+                    ),
                     next_cursor=next_cursor,
-                    fetched_rows=len(turn_rows) + len(command_rows),
+                    fetched_rows=len(turn_rows) + len(command_rows) + len(message_rows),
                 )
 
         return await self._run_read(_operation)
@@ -2054,6 +2321,72 @@ class PGWebConversationStore(PostgresOperationRunner):
 
         return await self._run_read(_operation)
 
+    async def waiting_turns(
+        self,
+        principal_id: str,
+        *,
+        limit: int,
+        after: WaitingCursor | None = None,
+        refused_under: Sequence[str] = (),
+    ) -> tuple[WaitingTurn, ...]:
+        """The owner's conversations whose next turn nobody has started and something could start,
+        the one that waited longest first (at most ``limit``, after ``after``).
+
+        One the access rules were already asked about is left out while their answer holds
+        (``refused_under`` names the rules in force and what else is known not to start), so a page is
+        read past what only waits, and the next page begins after this one's last.
+        """
+        await self._ensure_initialized()
+
+        async def _operation(conn: Any) -> tuple[WaitingTurn, ...]:
+            rows = await conn.fetch(
+                _WAITING_TURNS,
+                principal_id,
+                list(refused_under),
+                limit,
+                None if after is None else after.since,
+                None if after is None else after.conversation_id,
+            )
+            return tuple(
+                WaitingTurn(
+                    conversation_id=str(row["conversation_id"]),
+                    waiting_since=row["since"],
+                    held=bool(row["held"]),
+                    wake=bool(row["wake"]),
+                )
+                for row in rows
+            )
+
+        return await self._run_read(_operation)
+
+    async def owners_with_waiting_turns(
+        self, *, refused_under: Sequence[str] = ()
+    ) -> tuple[str, ...]:
+        """The owners that have such a conversation: where the recovery sweep looks."""
+        await self._ensure_initialized()
+
+        async def _operation(conn: Any) -> tuple[str, ...]:
+            rows = await conn.fetch(_OWNERS_WITH_WAITING_TURNS, None, list(refused_under))
+            return tuple(str(row["principal_id"]) for row in rows)
+
+        return await self._run_read(_operation)
+
+    async def mark_turn_refused(
+        self, principal_id: str, conversation_id: str, *, run_id: str | None, under: str
+    ) -> bool:
+        """Keep that what waits in the conversation was refused under ``under`` with ``run_id`` its newest Run.
+
+        True where that is news (nothing was known of this Run before), so its owner is told once however
+        many processes look and however often they restart: the answer is in the row, not in a process.
+        """
+        await self._ensure_initialized()
+
+        async def _operation(conn: Any) -> bool:
+            fresh = await conn.fetchval(_MARK_REFUSED, principal_id, conversation_id, run_id, under)
+            return bool(fresh)
+
+        return await self._run_write(_operation)
+
     async def enqueue_goal_round(
         self,
         principal_id: str,
@@ -2066,11 +2399,15 @@ class PGWebConversationStore(PostgresOperationRunner):
         goal_id: str,
         goal_revision: int,
         goal_round: int,
+        policies: AcceptedPolicies | None = None,
+        timezone: str | None = None,
     ) -> bool:
         """Hold one goal continuation for the conversation; a conversation must exist.
 
         The row names the goal and the admitted round it belongs to, so the delivery path can
-        refuse a continuation whose goal was cleared, replaced, or has already moved past it.
+        refuse a continuation whose goal was cleared, replaced, or has already moved past it. A
+        round a person's command made keeps what that person was under (``policies``) and the
+        zone of their browser; one nobody triggered keeps neither.
         """
         await self._ensure_initialized()
 
@@ -2079,6 +2416,7 @@ class PGWebConversationStore(PostgresOperationRunner):
                 exists = await conn.fetchval(_CONVERSATION_EXISTS, principal_id, conversation_id)
                 if exists is None:
                     return False
+                await conn.execute(_CLEAR_REFUSED, principal_id, conversation_id)
                 claimed = await conn.fetchval(
                     _ENQUEUE_GOAL_ROUND,
                     principal_id,
@@ -2090,6 +2428,8 @@ class PGWebConversationStore(PostgresOperationRunner):
                     goal_id,
                     goal_revision,
                     goal_round,
+                    None if policies is None else json.dumps(policies.as_json()),
+                    timezone,
                 )
                 return claimed is not None
 
@@ -2114,6 +2454,8 @@ class PGWebConversationStore(PostgresOperationRunner):
                 goal_revision=int(row["goal_revision"]),
                 goal_round=int(row["goal_round"]),
                 created_at=row["created_at"],
+                policies=_policies_of(row["policies"]),
+                timezone=row["timezone"],
             )
 
         return await self._run_read(_operation)
@@ -2159,6 +2501,23 @@ class PGWebConversationStore(PostgresOperationRunner):
 
         return await self._run_read(_operation)
 
+    async def run_policies(
+        self, principal_id: str, run_ids: Sequence[str]
+    ) -> Mapping[str, AcceptedPolicies | None]:
+        """What the Runtime Policies and the access rules said when each of these Runs was accepted.
+
+        A Run that is gone, or that kept no record a Run could be accepted under, maps to ``None``.
+        """
+        await self._ensure_initialized()
+        wanted = [UUID(run_id) for run_id in run_ids]
+
+        async def _operation(conn: Any) -> Mapping[str, AcceptedPolicies | None]:
+            rows = await conn.fetch(_RUN_POLICIES, principal_id, wanted)
+            kept = {str(row["run_id"]): _policies_of(row["policies"]) for row in rows}
+            return {run_id: kept.get(run_id) for run_id in run_ids}
+
+        return await self._run_read(_operation)
+
     async def queue_messages(
         self, principal_id: str, conversation_id: str
     ) -> tuple[QueuedMessage, ...] | None:
@@ -2175,9 +2534,17 @@ class PGWebConversationStore(PostgresOperationRunner):
         return await self._run_read(_operation)
 
     async def append_queued_message(
-        self, principal_id: str, conversation_id: str, *, content: str
+        self,
+        principal_id: str,
+        conversation_id: str,
+        *,
+        content: str,
+        policies: AcceptedPolicies,
     ) -> QueuedMessage | None:
-        """Append one message under the conversation's row lock; None when it is not owned."""
+        """Append one message under the conversation's row lock; None when it is not owned.
+
+        The person who queues it is present: what they are under now is kept with it, for the delivery.
+        """
         await self._ensure_initialized()
         message_id = str(uuid4())
 
@@ -2186,12 +2553,14 @@ class PGWebConversationStore(PostgresOperationRunner):
                 owned = await conn.fetchrow(_LOCK_CONVERSATION, principal_id, conversation_id)
                 if owned is None:
                     return None
+                await conn.execute(_CLEAR_REFUSED, principal_id, conversation_id)
                 row = await conn.fetchrow(
                     _APPEND_QUEUED_MESSAGE,
                     principal_id,
                     conversation_id,
                     message_id,
                     content,
+                    json.dumps(policies.as_json()),
                 )
                 if row is None:
                     raise RuntimeError("queued message insert returned no row")
@@ -2294,6 +2663,8 @@ class PGWebConversationStore(PostgresOperationRunner):
                 if row is None:
                     return None
                 tip_run_id = await conn.fetchval(_GET_TIP_RUN, principal_id, conversation_id)
+                tip_policies = await conn.fetchval(_GET_TIP_POLICIES, principal_id, conversation_id)
+                tip_timezone = await conn.fetchval(_GET_TIP_TIMEZONE, principal_id, conversation_id)
                 attachment_rows = (
                     await conn.fetch(
                         _GET_CARRIED_ATTACHMENTS,
@@ -2319,6 +2690,10 @@ class PGWebConversationStore(PostgresOperationRunner):
                     head=_conversation_head(row),
                     attachments=attachments,
                     parent_run_id=(str(tip_run_id) if tip_run_id is not None else None),
+                    policies=AcceptedPolicies.from_json(
+                        json.loads(tip_policies) if isinstance(tip_policies, str) else tip_policies
+                    ),
+                    timezone=tip_timezone or None,
                 )
 
         return await self._run_read(_operation)
@@ -2667,39 +3042,43 @@ class PGWebConversationStore(PostgresOperationRunner):
 
         return await self._run_read(_operation)
 
-    async def prune_empty_conversations(self, *, batch_size: int = 500) -> int:
-        """Delete one skip-locked batch of conversations with no turns left.
+    async def prune_empty_conversations(self, *, batch_size: int = 500) -> ConversationDeletion:
+        """Delete one skip-locked batch of conversations with no turns and no messages left.
 
         Turns live and die with their Answer runs: run retention deletes a
         terminal run after its retention floor and the turn cascade empties the
-        conversation. A conversation row with no turns carries no content, so
-        this sweep reclaims it.
+        conversation. A conversation row with no turns and no messages carries no content, so
+        this sweep reclaims it; one that only holds messages other conversations sent it stays.
+
+        The result names the Agent Sessions whose rows the batch removed, for whichever owners
+        they belonged to, so the caller reclaims their files as every other deletion does.
         """
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
         await self._ensure_initialized()
 
-        async def _operation(conn: Any) -> int:
+        async def _operation(conn: Any) -> ConversationDeletion:
             async with conn.transaction():
                 rows = await conn.fetch(_SELECT_EMPTY_CONVERSATIONS, batch_size)
                 if not rows:
-                    return 0
+                    return ConversationDeletion(conversations=0)
                 principals = [str(row["principal_id"]) for row in rows]
                 conversation_ids = [row["conversation_id"] for row in rows]
                 session_mappings = {
                     (str(row["principal_id"]), str(row["agent_session_id"])) for row in rows
                 }
                 deleted = await conn.fetchrow(_DELETE_CONVERSATIONS, principals, conversation_ids)
-                for principal, session_id in session_mappings:
-                    await conn.execute(
-                        _DELETE_AGENT_SESSION_IF_UNREFERENCED,
-                        principal,
-                        session_id,
-                    )
-                    await conn.execute(_RELEASE_SESSION_WORK_ROWS, principal, session_id)
-                return int(deleted["count"]) if deleted is not None else 0
+                removed = await self._settle_sessions(conn, session_mappings)
+                return ConversationDeletion(
+                    conversations=int(deleted["count"]) if deleted is not None else 0,
+                    sessions=_ordered_sessions(removed),
+                )
 
         return await self._run_write(_operation)
+
+
+def _ordered_sessions(sessions: Iterable[DeletedSession]) -> tuple[DeletedSession, ...]:
+    return tuple(sorted(sessions, key=lambda session: (session.owner_id, session.session_id)))
 
 
 __all__ = [

@@ -10,6 +10,8 @@ from dlightrag_memory.models import MEMORY_KINDS, MemoryOperation
 from dlightrag_memory.normalize import single_spaced
 
 MEMORY_BODY_LIMIT = 500
+# A scope names the kind of work a record holds in; to this package it is an opaque host token.
+MEMORY_SCOPE_LIMIT = 64
 # The owner's own words behind a memory: a short excerpt, never the whole turn.
 MEMORY_QUOTE_LIMIT = 120
 # One recall fills its relevant section first — at most RECALL_TOP_K records of
@@ -18,7 +20,7 @@ MEMORY_QUOTE_LIMIT = 120
 # RECALL_CHAR_BUDGET, from at most STANDING_FETCH_LIMIT newest standing records.
 # Budgets count rendered lines: each record's body plus RECALL_LINE_OVERHEAD,
 # which every renderer's bullet, label and line break must fit inside, and for a record that has
-# one, its quote plus RECALL_QUOTE_OVERHEAD.
+# one, its quote plus RECALL_QUOTE_OVERHEAD and its scope plus RECALL_SCOPE_OVERHEAD.
 RECALL_TOP_K = 10
 RECALL_CHAR_BUDGET = 8000
 RELEVANT_CHAR_BUDGET = RECALL_CHAR_BUDGET // 2
@@ -32,10 +34,14 @@ RECALL_LINE_OVERHEAD = 34
 # A record's quote is the line under it: two spaces, "owner said:", a space, the words between
 # double quotes, and a line break - 2 + 11 + 1 + 1 + 1 + 1 = 17 characters around the words.
 RECALL_QUOTE_OVERHEAD = 17
+# A scoped record's label reads "(experience for <scope>, time)": the scope and the " for " in front
+# of it, 5 characters, are all a scope adds to a line.
+RECALL_SCOPE_OVERHEAD = 5
 MEMORY_SUPERSEDE_RETENTION_DAYS = 365
 MEMORY_FUSE_MIN_SOURCES = 2
 MEMORY_FUSE_MAX_SOURCES = 10
 
+_SCOPE = re.compile(rf"[A-Za-z0-9._:-]{{1,{MEMORY_SCOPE_LIMIT}}}")
 _CITATION_MARK = re.compile(r"\[\d+(?:-\d+)?\]")
 _PRIVATE_KEY_MARK = re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", re.IGNORECASE)
 _TOKEN_MARK = re.compile(
@@ -63,6 +69,15 @@ def evaluate_memory_operation(operation: MemoryOperation) -> None:
     body = operation.body.strip()
     if operation.action != "fuse" and operation.source_ids:
         raise MemoryWriteRejectedError("Only fuse names source records.")
+    if operation.scope is not None:
+        # A correction keeps the scope of what it replaces and a merge the scope its sources
+        # share, so a scope is stated once, by the add that gives a record its life.
+        if operation.action != "remember" or operation.supersedes_id is not None:
+            raise MemoryWriteRejectedError("Only a plain remember states a scope.")
+        if not is_storable_scope(operation.scope):
+            raise MemoryWriteRejectedError(
+                f"A scope is 1 to {MEMORY_SCOPE_LIMIT} characters of letters, digits and . _ : -."
+            )
     if operation.quote is not None:
         if operation.action not in ("remember", "fuse"):
             raise MemoryWriteRejectedError("Only remember and fuse carry a quote.")
@@ -137,6 +152,11 @@ def is_storable_quote(quote: str) -> bool:
     )
 
 
+def is_storable_scope(scope: str) -> bool:
+    """Whether ``scope`` may name the work a record holds in: a short token with no spaces."""
+    return _SCOPE.fullmatch(scope) is not None
+
+
 def _require_storable_body(body: str) -> None:
     """The checks every body a record will carry must pass, whoever wrote it."""
     if not body:
@@ -154,10 +174,12 @@ __all__ = [
     "MEMORY_FUSE_MAX_SOURCES",
     "MEMORY_FUSE_MIN_SOURCES",
     "MEMORY_QUOTE_LIMIT",
+    "MEMORY_SCOPE_LIMIT",
     "MEMORY_SUPERSEDE_RETENTION_DAYS",
     "RECALL_CHAR_BUDGET",
     "RECALL_LINE_OVERHEAD",
     "RECALL_QUOTE_OVERHEAD",
+    "RECALL_SCOPE_OVERHEAD",
     "RECALL_TIME_FORMAT",
     "RECALL_TIME_NOTE",
     "RECALL_TOP_K",
@@ -165,4 +187,5 @@ __all__ = [
     "STANDING_FETCH_LIMIT",
     "evaluate_memory_operation",
     "is_storable_quote",
+    "is_storable_scope",
 ]

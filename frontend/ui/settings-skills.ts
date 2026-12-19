@@ -249,14 +249,14 @@ export class DlSettingsSkills extends LightElement {
     if (read?.state === 'failed') {
       return html`
         <div class=${shared.failed}>
-          <p class=${shared.note} role="alert">${msg('Could not load SKILL.md.', {id: 'settings.skills.documentFailed'})}</p>
+          <p class="dl-callout" data-tone="alert" role="alert">${msg('Could not load SKILL.md.', {id: 'settings.skills.documentFailed'})}</p>
           <button type="button" class="dl-btn" data-document=${name}
             @click=${(event: Event) => { void this.#fetchDocument(name, event.currentTarget as HTMLElement); }}>
             ${msg('Retry', {id: 'settings.skills.retry'})}
           </button>
         </div>`;
     }
-    return html`<p class=${shared.hint} role="status">${msg('Loading SKILL.md…', {id: 'settings.skills.documentLoading'})}</p>`;
+    return html`<p class="dl-note" role="status">${msg('Loading SKILL.md…', {id: 'settings.skills.documentLoading'})}</p>`;
   }
 
   #row(skill: OwnerSkill): TemplateResult {
@@ -271,7 +271,7 @@ export class DlSettingsSkills extends LightElement {
               <span id=${nameId} class="${shared.rowLabel} ${styles.name} ${skill.enabled ? '' : shared.rowLabelMuted}">${skill.name}</span>
               ${skill.enabled ? nothing : html`<span class="dl-tag">${msg('Disabled', {id: 'settings.skills.disabled'})}</span>`}
             </span>
-            <p class="${shared.rowCaption} ${styles.description} ${open ? styles.whole : ''}">${skill.description}</p>
+            <p class="dl-note ${styles.description} ${open ? styles.whole : ''}">${skill.description}</p>
           </div>
           <button class="dl-switch dl-switch--dense" type="button" role="switch" data-switch=${skill.name}
             aria-checked=${String(skill.enabled)} aria-labelledby=${nameId} ?disabled=${pending}
@@ -300,7 +300,7 @@ export class DlSettingsSkills extends LightElement {
         <span class=${shared.emptyIcon}>${icon('skills', {size: 'md'})}</span>
         <h4 id="skills-empty-title" class=${shared.emptyTitle} tabindex="-1">${
           msg('No skills of your own yet', {id: 'settings.skills.emptyTitle'})}</h4>
-        <span class=${shared.emptyBody}>${msg(
+        <span class="dl-note ${shared.emptyBody}">${msg(
           'Ask the agent to create one and it will appear here.',
           {id: 'settings.skills.emptyBody'},
         )}</span>
@@ -310,7 +310,7 @@ export class DlSettingsSkills extends LightElement {
   #page(skills: readonly OwnerSkill[]): TemplateResult {
     return html`
       <div class=${shared.stack}>
-        <p class=${shared.hint}>${msg(str`${skills.length} of ${this.limit} skills`, {id: 'settings.skills.quota'})}</p>
+        <p class="dl-note">${msg(str`${skills.length} of ${this.limit} skills`, {id: 'settings.skills.quota'})}</p>
         ${skills.length === 0 ? this.#empty() : html`
           <ul class="dl-list-card" role="list">
             ${repeat(skills, (skill) => skill.name, (skill) => this.#row(skill))}

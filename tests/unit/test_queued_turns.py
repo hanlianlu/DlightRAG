@@ -26,6 +26,12 @@ class FakeTurns:
     raises: Exception | None = None
     calls: list[dict[str, Any]] = field(default_factory=list)
     order: list[str] | None = None
+    #: The owners the sweep finds turns waiting for, and what looking for each one's was asked.
+    owners: tuple[str, ...] = ()
+    owners_raise: Exception | None = None
+    looks: list[tuple[str, int | None]] = field(default_factory=list)
+    #: Owners whose look fails; the others' go on.
+    failing_owners: frozenset[str] = frozenset()
 
     async def accept_queued_turn(
         self,
@@ -45,6 +51,25 @@ class FakeTurns:
             return self.results.pop(0)
         return self.result
 
+    async def wake_after_settlement(self, owner_id: str, *, parent_run_id: str) -> bool:
+        del owner_id, parent_run_id
+        if self.order is not None:
+            self.order.append("wake")
+        return False
+
+    async def start_waiting_turns(self, owner_id: str, *, at_most: int | None = None) -> int:
+        self.looks.append((owner_id, at_most))
+        if self.order is not None:
+            self.order.append("waiting")
+        if owner_id in self.failing_owners:
+            raise RuntimeError("storage unavailable")
+        return 0
+
+    async def owners_with_waiting_turns(self) -> tuple[str, ...]:
+        if self.owners_raise is not None:
+            raise self.owners_raise
+        return self.owners
+
 
 @dataclass
 class FakeRuns:
@@ -60,6 +85,11 @@ class FakeGoalRounds:
     order: list[str] = field(default_factory=list)
     settled: list[SettledRun] = field(default_factory=list)
     cancelled: list[Any] = field(default_factory=list)
+    resumed: int = 0
+
+    async def resume_after_restart(self) -> None:
+        self.resumed += 1
+        self.order.append("goal-recovery")
 
     async def settle(self, settled: SettledRun) -> None:
         self.settled.append(settled)
@@ -102,8 +132,9 @@ async def test_a_settled_run_delivers_the_queue_before_the_goal_continues() -> N
 
     await driver.settle(_settled())
 
-    assert order == ["queue", "goal", "queue"], (
-        "human words, then the goal's settlement, then the continuation attempt"
+    assert order == ["queue", "goal", "queue", "wake", "waiting"], (
+        "human words, then the goal's settlement, then the continuation attempt, then a message's wake, "
+        "and last what another conversation of the owner has waited on a place for"
     )
     assert turns.calls[0] == {
         "owner_id": _OWNER,
@@ -200,3 +231,86 @@ async def test_a_continuation_request_for_another_run_is_not_delivered() -> None
 
     assert await driver.deliver_pending_goal_round(_OWNER, "run-gone") is False
     assert turns.calls == []
+
+
+async def test_a_settlement_starts_at_most_one_waiting_turn_for_the_place_it_frees() -> None:
+    turns = FakeTurns()
+    driver = _driver(turns=turns, runs=FakeRuns(view=_view()), goals=FakeGoalRounds())
+
+    await driver.settle(_settled())
+
+    assert turns.looks == [(_OWNER, 1)]
+
+
+async def test_a_failed_run_frees_its_place_too() -> None:
+    turns = FakeTurns()
+    driver = _driver(turns=turns, runs=FakeRuns(view=_view()), goals=FakeGoalRounds())
+
+    await driver.settle(_settled(status="failed"))
+
+    assert turns.looks == [(_OWNER, 1)]
+
+
+async def test_a_run_without_a_conversation_frees_its_place_for_the_owners_other_conversations() -> (
+    None
+):
+    turns = FakeTurns()
+    driver = _driver(turns=turns, runs=FakeRuns(view=None), goals=FakeGoalRounds())
+
+    await driver.settle(_settled())
+
+    assert turns.looks == [(_OWNER, 1)]
+
+
+async def test_a_run_that_is_not_an_answer_frees_no_place_an_answer_holds() -> None:
+    turns = FakeTurns()
+    driver = _driver(turns=turns, runs=FakeRuns(view=_view(run_kind="retrieval")), goals=None)
+
+    driver.run_settled(_settled(run_kind="retrieval"))
+    await asyncio.sleep(0)
+
+    assert turns.looks == []
+
+
+async def test_a_cancelled_run_frees_its_place_too() -> None:
+    turns = FakeTurns()
+    view = _view()
+
+    await _driver(turns=turns, runs=FakeRuns(view=view), goals=FakeGoalRounds()).run_cancelled(view)
+
+    assert turns.looks == [(_OWNER, 1)]
+
+
+async def test_a_failure_looking_for_waiting_turns_never_reaches_the_run() -> None:
+    turns = FakeTurns(failing_owners=frozenset({_OWNER}))
+    goals = FakeGoalRounds()
+    driver = _driver(turns=turns, runs=FakeRuns(view=_view()), goals=goals)
+
+    await driver.settle(_settled())
+
+    assert goals.settled == [_settled()]
+    assert turns.looks == [(_OWNER, 1)]
+
+
+async def test_the_sweep_starts_what_every_owner_has_waiting_with_no_bound_but_the_limit() -> None:
+    turns = FakeTurns(
+        owners=("owner-1", "owner-2", "owner-3"), failing_owners=frozenset({"owner-1"})
+    )
+    goals = FakeGoalRounds()
+    driver = _driver(turns=turns, runs=FakeRuns(), goals=goals)
+
+    await driver.resume_after_restart()
+
+    # The sweep that continues an active goal is this one, and it goes first.
+    assert goals.resumed == 1 and goals.order == ["goal-recovery"]
+    # One owner's failure costs that owner's pass; and a sweep is not bound to one turn per place.
+    assert turns.looks == [("owner-1", None), ("owner-2", None), ("owner-3", None)]
+
+
+async def test_a_sweep_that_cannot_read_the_owners_costs_the_pass_not_the_process() -> None:
+    turns = FakeTurns(owners_raise=RuntimeError("storage unavailable"))
+    driver = _driver(turns=turns, runs=FakeRuns(), goals=None)
+
+    await driver.resume_after_restart()
+
+    assert turns.looks == []

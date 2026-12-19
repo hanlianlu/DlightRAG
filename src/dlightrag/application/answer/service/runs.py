@@ -5,23 +5,25 @@ import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from functools import partial
 from typing import Any, cast
 
 from dlightrag.agent_modules.profile_memory.memory import memory_enabled
 from dlightrag.agent_modules.schedules.tools import schedule_tools_offered
+from dlightrag.application.answer.accepted_policies import POLICIES_KEY, AcceptedPolicies
 from dlightrag.application.answer.capabilities import AnswerCapabilities
 from dlightrag.application.answer.client_contracts import (
     ANSWER_EFFORT_LEVELS,
     AnswerEffort,
     offered_answer_efforts,
 )
+from dlightrag.application.answer.errors import UnsupportedResourceCapabilityError
 from dlightrag.application.answer.execution.acceptance import (
+    AgentSeed,
     AnswerHistoryBudget,
-    ResearchSeed,
     accept_history,
     reserved_memory_text,
-    routing_resources,
 )
 from dlightrag.application.answer.execution.input import (
     AnswerRunInput,
@@ -35,18 +37,12 @@ from dlightrag.application.answer.execution.input import (
     model_reasoning_settings,
     new_resource_identity,
 )
-from dlightrag.application.answer.mode import (
-    AnswerMode,
-    ModeCapability,
-    ModeResource,
-    canonical_answer_mode,
-    require_supported_mode,
-    resource_role,
-    valid_modes,
-)
 from dlightrag.application.answer.records.envelope import accepted_input_envelope
 from dlightrag.application.answer.records.routing import RoutingAcceptance
-from dlightrag.application.answer.resources.admission import require_readable_attachment
+from dlightrag.application.answer.resources.admission import (
+    is_image_resource,
+    require_readable_attachment,
+)
 from dlightrag.application.answer.resources.images import prepare_query_images
 from dlightrag.application.answer.results import AnswerResult, restore_answer_result
 from dlightrag.application.answer.service.contracts import (
@@ -67,11 +63,12 @@ from dlightrag.application.answer.service.contracts import (
     Caller,
     QueryImageRuntime,
     RetrievalPlanning,
+    RunAccess,
     RunPolicies,
     RunScheduler,
 )
 from dlightrag.application.answer.service.lookup import get_answer_run, list_answer_artifacts
-from dlightrag.application.errors import require_head
+from dlightrag.application.errors import WorkspaceAccessRevokedError, require_head
 from dlightrag.application.runs import (
     RunAdmission,
     RunCancelledError,
@@ -80,6 +77,7 @@ from dlightrag.application.runs import (
     RunFailedError,
     RunRuntimeUnavailableError,
 )
+from dlightrag.engine.agent.environment.sandbox import EgressProfile
 from dlightrag.engine.agent.run.bindings import (
     ConnectionSurface,
     StaleConnectionBindingError,
@@ -90,8 +88,7 @@ from dlightrag.engine.agent.run.contract import Door
 from dlightrag.engine.agent.run.execution.lineage import RunBlobReader
 from dlightrag.engine.agent.run.resources.models import ResourceInput
 from dlightrag.engine.agent.session.ids import LaneId, SessionId
-from dlightrag.engine.agent.session.plan import AgentRunPlan, RunShape
-from dlightrag.engine.agent.tools.contracts import ToolDeclaration
+from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.ai.bindings import Bindings, BindingsSource
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
 from dlightrag.engine.ai.fingerprints import model_invocation_fingerprint
@@ -118,9 +115,7 @@ class _AcceptanceProjection:
     episodic_summary: str
     image_descriptions: tuple[str, ...]
     pinned_models: tuple[PinnedModelProfile, ...]
-    agent_run_plan: AgentRunPlan | None
-    fast_run_plan: AgentRunPlan | None
-    valid_modes: frozenset[RunShape]
+    agent_run_plan: AgentRunPlan
     connection_surface: tuple[ConnectionSurface, ...]
     admitted: Admitted
 
@@ -128,13 +123,6 @@ class _AcceptanceProjection:
 def _attachment_bytes(resources: Sequence[ResourceInput]) -> list[bytes]:
     """Return the inline bytes an accepted run must persist with its input."""
     return [resource.content for resource in resources if resource.content is not None]
-
-
-def _prepared_input_payload(run_input: Any, *, requested_mode: str) -> dict[str, Any]:
-    """Encode one accepted run with its canonical Session/Lane mapping."""
-    payload = dict(run_input.as_request())
-    payload["mode"] = requested_mode
-    return payload
 
 
 def _require_readable_uploads(uploads: Sequence[tuple[str | None, str | None, bytes]]) -> None:
@@ -189,7 +177,6 @@ def _normalized_request(request: AnswerRequest) -> AnswerRunRequest:
         semantic_highlights=request.semantic_highlights,
         links=tuple(links),
         attachments=tuple(attachments),
-        mode=request.mode or "auto",
         parent_run_id=request.parent_run_id,
         continuation_kind=request.continuation_kind,
         goal_id=request.goal_id,
@@ -200,6 +187,8 @@ def _normalized_request(request: AnswerRequest) -> AnswerRunRequest:
         source_lane_id=request.source_lane_id,
         requested_skill=request.requested_skill,
         effort=request.effort,
+        timezone=request.timezone,
+        independent=request.independent,
         history_attachments=tuple(
             AttachmentReference(
                 digest=resource.digest,
@@ -257,6 +246,7 @@ class AnswerRuns:
         bindings: BindingsSource,
         policies: RunPolicies,
         modules: Registry,
+        access: RunAccess | None = None,
         run_retention_seconds: int = 365 * 24 * 3600,
     ) -> None:
         self._store = store
@@ -272,6 +262,9 @@ class AnswerRuns:
         #: The capabilities a Run may hold, which each say at the door whether this one does.
         self._modules = modules
         self._policies = policies
+        #: What the access rules looked at of whoever submits, and the answer to whether a Run nobody
+        #: submits may still read its workspaces; none where the deployment has no rules.
+        self._access = access
         self._admission = RunAdmission(
             run_kind="answer",
             lane="query",
@@ -304,6 +297,8 @@ class AnswerRuns:
         caller: Caller | None,
         idempotency_key: str | None = None,
         idempotency_fingerprint: str | None = None,
+        policies: AcceptedPolicies | None = None,
+        confirmed_at: datetime | None = None,
     ) -> RunCreation:
         """Accept one durable run and return its descriptor without waiting.
 
@@ -316,9 +311,11 @@ class AnswerRuns:
             request=request,
             owner_id=owner_id,
             caller=caller,
+            policies=policies,
             idempotency_key=idempotency_key,
             idempotency_fingerprint=idempotency_fingerprint,
             acceptor=self._store,
+            confirmed_at=confirmed_at,
         )
         if creation is None:
             raise RuntimeError("Answer run acceptance returned no descriptor")
@@ -333,6 +330,8 @@ class AnswerRuns:
         acceptor: AnswerRunAcceptor[T],
         idempotency_key: str | None = None,
         idempotency_fingerprint: str | None = None,
+        policies: AcceptedPolicies | None = None,
+        confirmed_at: datetime | None = None,
     ) -> T | None:
         """Accept one durable run through ``acceptor``, which may link it atomically.
 
@@ -341,14 +340,17 @@ class AnswerRuns:
 
         ``caller`` is who submits, which the Runtime Policies are read for. They are read once,
         here, after a replay has been answered: the Run is accepted under what they said and
-        carries it, so a change to a policy never reaches a Run already accepted.
+        carries it, so a change to a policy never reaches a Run already accepted. A Run nobody
+        submits (a queued message, a goal's next round, a turn a message woke) names ``policies``
+        instead: the values the Run it continues was accepted under, which are then the Run's own and
+        which the Runtime Policies are not asked for, since asked for no one they would give the
+        defaults, the widest values a rule can tighten. The values the Run is accepted under are kept
+        in its accepted input either way, for the Runs that continue it. ``confirmed_at`` is when the
+        person ``caller`` stands for last confirmed who they are, where that is not now (a Schedule's
+        identity says when its owner last did): the standing is trusted on it by the Runs nobody submits.
         """
         run_request = _normalized_request(request)
         fingerprint = idempotency_fingerprint or run_request_fingerprint(run_request.as_request())
-        # Canonical mode syntax is capability-independent and may be checked
-        # before replay. Live capability validation must wait until after the
-        # answer/VLM refreshes below because an unknown probe can recover.
-        requested_mode = canonical_answer_mode(run_request.mode)
         replay = await self._admission.replay(
             acceptor,
             submitted_by=owner_id,
@@ -357,6 +359,15 @@ class AnswerRuns:
         )
         if replay is not None:
             return replay
+        if policies is None:
+            # A person is present: every set of workspaces this acceptance takes is asked of the rules
+            # here, whichever transport named it and however (chosen, carried from the conversation, a
+            # Schedule's), so an entrance that forgets to ask still starts nothing the person may not read.
+            await self.require_query(caller, run_request.workspaces)
+        else:
+            # What is accepted under given values is not a person's own submission: the rules are asked
+            # now, with what they looked at of the person whose values these are.
+            run_request = await self._still_readable(owner_id, run_request, policies)
         uploads = tuple(
             (resource.filename, resource.declared_mime, resource.content)
             for resource in request.resources
@@ -376,10 +387,9 @@ class AnswerRuns:
         )
         if run_request.links or run_request.attachments or run_request.history_attachments:
             await self._capabilities.refresh_vlm(bindings)
-        # Pinning may narrow the live query profile, and the VLM refresh may
-        # remove resource viewing. This is the authoritative Valid Mode Set persisted
-        # with the run; the earlier check only avoids needless acceptance I/O.
-        requested_mode, allowed_modes = self._reject_unsupported_mode(bindings, run_request)
+        # Pinning may narrow the live query profile, and the VLM refresh may remove resource
+        # viewing: what the Run can represent is decided here, after both.
+        self._require_representable(bindings, run_request)
         acceptance_resources = await build_current_answer_resources(
             links=run_request.links,
             attachments=run_request.attachments,
@@ -394,26 +404,27 @@ class AnswerRuns:
         # The Runtime Policies are read once, and the Run is pinned to what they said. A document
         # that cannot be read refuses the submission: a default would admit it without the limit
         # or the ceiling the document sets for this caller.
-        effort_ceiling = await self._policies.effort_ceiling(caller)
-        active_run_limit = await self._policies.active_run_limit(caller)
+        accepted_policies = policies or await self.read_policies(caller, confirmed_at)
+        effort_ceiling = accepted_policies.effort_ceiling
+        active_run_limit = accepted_policies.active_run_limit
         async with self._prepare_input(
             bindings,
             run_request,
             resources=acceptance_resources or None,
             idempotency_fingerprint=fingerprint,
-            requested_mode=requested_mode,
-            allowed_modes=allowed_modes,
             effort_ceiling=effort_ceiling,
+            sandbox_egress=accepted_policies.sandbox_egress,
             owner_id=owner_id,
             caller=caller,
         ) as prepare:
             for attempt in range(2):
                 # Each Module says whether the Run holds it, and what to pin: read once per
                 # attempt, so the tools are what the Run was accepted with.
-                run_input, effective_modes, admitted = await prepare()
+                run_input, admitted = await prepare()
                 run_input = replace(run_input, run_connection_bindings=admitted.connection_bindings)
-                prepared_input = _prepared_input_payload(run_input, requested_mode=requested_mode)
+                prepared_input = dict(run_input.as_request())
                 prepared_input.update(admitted.stored)
+                prepared_input[POLICIES_KEY] = accepted_policies.as_json()
                 try:
                     return await self._admission.admit(
                         partial(
@@ -424,8 +435,6 @@ class AnswerRuns:
                             references=_artifact_references(run_input),
                             connection_bindings=admitted.connection_bindings,
                             routing=RoutingAcceptance(
-                                requested_mode=requested_mode,
-                                valid_modes=tuple(sorted(effective_modes)),
                                 context_policy_revision=CONTEXT_POLICY_REVISION,
                                 model_fingerprints={
                                     item.role: item.fingerprint.as_json()
@@ -459,32 +468,70 @@ class AnswerRuns:
                         raise AnswerConnectionsChangedError() from exc
         raise RuntimeError("Answer acceptance exhausted its bounded attempts")
 
-    def _reject_unsupported_mode(
-        self, bindings: Bindings, request: AnswerRunRequest
-    ) -> tuple[AnswerMode, frozenset[RunShape]]:
-        """Fail closed before a run row exists when the requested mode cannot resolve."""
-        profiles = self._capabilities.current_profiles(bindings)
-        query = profiles["query"]
-        resources: list[ModeResource] = []
-        for attachment in (*request.attachments, *request.history_attachments):
-            resources.append(
-                ModeResource(
-                    role=resource_role(filename=attachment.filename, mime_type=attachment.mime_type)
-                )
-            )
-        for link in request.links:
-            role = resource_role(filename=link.filename or link.url, mime_type=link.mime_type)
-            if role == "other":
-                role = "document"
-            resources.append(ModeResource(role=role))
-        allowed = valid_modes(
-            resources=tuple(resources),
-            capability=ModeCapability(
-                query_supports_images=query.supports_images,
-            ),
+    async def require_query(self, caller: Caller | None, workspaces: Sequence[str]) -> None:
+        """Refuse, with the access rules' own denial, a set of workspaces the caller may not query.
+
+        What ``accept`` asks of every person's submission, available beforehand to a command that changes
+        durable state first (a goal is created or resumed) and must not leave it changed by a refusal.
+        """
+        if self._access is not None:
+            await self._access.require_query(caller, workspaces=workspaces)
+
+    async def rules_fingerprint(self) -> str:
+        """What a refusal by the access rules depends on, as one string: it differs when the rules or the
+        age an identity is trusted for do (``AccessControl.fingerprint``), and is constant where there are none."""
+        return "no-rules" if self._access is None else await self._access.fingerprint()
+
+    async def read_policies(
+        self, caller: Caller | None, confirmed_at: datetime | None = None
+    ) -> AcceptedPolicies:
+        """What the Runtime Policies say for this caller as they stand now, and what the access rules look at of them.
+
+        What a person's own submission is accepted under, and what a continuation they trigger is narrowed with
+        (``narrowest``). A document that cannot be read raises, and nothing is accepted under a default.
+        """
+        return AcceptedPolicies(
+            effort_ceiling=await self._policies.effort_ceiling(caller),
+            active_run_limit=await self._policies.active_run_limit(caller),
+            sandbox_egress=await self._policies.sandbox_egress(caller),
+            standing={}
+            if self._access is None
+            else dict(await self._access.standing(caller, confirmed_at=confirmed_at)),
         )
-        requested = require_supported_mode(requested=request.mode, valid=allowed)
-        return requested, allowed
+
+    async def _still_readable(
+        self, owner_id: str, request: AnswerRunRequest, accepted: AcceptedPolicies
+    ) -> AnswerRunRequest:
+        """The request narrowed to the workspaces its owner can still query, as the rules stand now.
+
+        What a rule withdrawn since takes away is taken from a Run nobody submits at its acceptance, as it
+        is from a person's next turn; the Run it follows keeps what it was accepted with. None left
+        refuses it: a Run that read nothing it was started for is not the Run that was asked for.
+        """
+        if self._access is None:
+            return request
+        readable = set(
+            await self._access.readable(
+                accepted.standing, owner_id=owner_id, workspaces=request.workspaces
+            )
+        )
+        narrowed = tuple(workspace for workspace in request.workspaces if workspace in readable)
+        if not narrowed:
+            raise WorkspaceAccessRevokedError
+        return request if narrowed == request.workspaces else replace(request, workspaces=narrowed)
+
+    def _require_representable(self, bindings: Bindings, request: AnswerRunRequest) -> None:
+        """Fail closed before a run row exists when the answering model cannot take the images."""
+        if self._capabilities.current_profiles(bindings)["query"].supports_images:
+            return
+        if any(
+            is_image_resource(filename=attachment.filename, mime_type=attachment.mime_type)
+            for attachment in (*request.attachments, *request.history_attachments)
+        ) or any(
+            is_image_resource(filename=link.filename or link.url, mime_type=link.mime_type)
+            for link in request.links
+        ):
+            raise UnsupportedResourceCapabilityError()
 
     def _history_resource_input(
         self,
@@ -658,9 +705,12 @@ class AnswerRuns:
             semantic_highlights=bool(accepted.get("semantic_highlights")),
             resources=link_resources,
             history_resources=tuple(history_resources),
-            mode=str(accepted.get("mode") or "auto"),
             parent_run_id=run_id,
             continuation_kind=continuation_kind,
+            # What the parent was accepted as: a conversation asked to be independent stays so, and
+            # a continuation that names no zone of its own is asked from the one its parent was.
+            independent=bool(accepted.get("independent")),
+            timezone=str(accepted["timezone"]) if accepted.get("timezone") else None,
             agent_session_id=session_id,
             agent_lane_id=agent_lane_id,
             source_lane_id=(parent_lane_id if not include_answer else None),
@@ -833,15 +883,12 @@ class AnswerRuns:
         *,
         resources: list[ResourceInput] | None,
         idempotency_fingerprint: str,
-        requested_mode: AnswerMode,
-        allowed_modes: frozenset[RunShape],
         effort_ceiling: AnswerEffort,
+        sandbox_egress: EgressProfile,
         owner_id: str,
         caller: Caller | None,
-    ) -> AsyncIterator[
-        Callable[[], Awaitable[tuple[AnswerRunInput, frozenset[RunShape], Admitted]]]
-    ]:
-        """Resolve one normalized request and its capacity-narrowed mode set."""
+    ) -> AsyncIterator[Callable[[], Awaitable[tuple[AnswerRunInput, Admitted]]]]:
+        """Resolve one normalized request into the input its Run is accepted with."""
         # Drawn once per accepted Run, so a retried binding attempt keeps the handles
         # acceptance measured with, and every resume mints them again.
         resource_identity = new_resource_identity()
@@ -849,15 +896,14 @@ class AnswerRuns:
             bindings,
             request,
             resources=resources,
-            requested_mode=requested_mode,
-            allowed_modes=allowed_modes,
             effort_ceiling=effort_ceiling,
+            sandbox_egress=sandbox_egress,
             resource_identity=resource_identity,
             owner_id=owner_id,
             caller=caller,
         ) as project:
 
-            async def prepare() -> tuple[AnswerRunInput, frozenset[RunShape], Admitted]:
+            async def prepare() -> tuple[AnswerRunInput, Admitted]:
                 projection = await project()
                 return (
                     AnswerRunInput(
@@ -878,7 +924,6 @@ class AnswerRuns:
                         idempotency_fingerprint=idempotency_fingerprint,
                         resource_identity=resource_identity,
                         agent_run_plan=projection.agent_run_plan,
-                        fast_run_plan=projection.fast_run_plan,
                         connection_surface=projection.connection_surface,
                         image_descriptions=projection.image_descriptions,
                         parent_run_id=request.parent_run_id,
@@ -890,9 +935,10 @@ class AnswerRuns:
                         agent_lane_id=request.agent_lane_id,
                         source_lane_id=request.source_lane_id,
                         effort=request.effort,
+                        timezone=request.timezone,
+                        independent=request.independent,
                         effort_ceiling=effort_ceiling,
                     ),
-                    projection.valid_modes,
                     projection.admitted,
                 )
 
@@ -905,9 +951,8 @@ class AnswerRuns:
         request: AnswerRunRequest,
         *,
         resources: list[ResourceInput] | None,
-        requested_mode: AnswerMode,
-        allowed_modes: frozenset[RunShape],
         effort_ceiling: AnswerEffort,
+        sandbox_egress: EgressProfile,
         resource_identity: str,
         owner_id: str,
         caller: Caller | None,
@@ -921,7 +966,6 @@ class AnswerRuns:
             confirm_image_context=partial(
                 self._capabilities.confirmed_live_answer_context, bindings
             ),
-            holds_tools="research" in allowed_modes,
             resource_identity=resource_identity,
         )
         try:
@@ -940,11 +984,14 @@ class AnswerRuns:
             door = Door(
                 owner_id=owner_id,
                 caller=caller,
-                requested_mode=requested_mode,
-                allowed_modes=allowed_modes,
                 person_started=schedule_tools_offered(request.continuation_kind),
                 web_search=web_search,
                 model_guidance=child_model_guidance(pinned_models, effort_ceiling=effort_ceiling),
+                egress=sandbox_egress,
+                agent_session_id=request.agent_session_id,
+                continuation_kind=request.continuation_kind,
+                goal_id=request.goal_id,
+                independent=request.independent,
             )
             admitted = await admit(self._modules, door)
             attempts = 0
@@ -961,10 +1008,9 @@ class AnswerRuns:
                 profiles=model_profiles,
                 planner_for=partial(self._retrieval.planner_for, bindings),
                 schema=await self._retrieval.schema_for(workspaces),
-                answer_image_policy=self._capabilities.answer_image_policy,
                 image_descriptions=image_descriptions,
-                current_images=resolved.current_images,
                 episodic_summary=request.episodic_summary,
+                timezone=request.timezone,
             )
 
             async def project() -> _AcceptanceProjection:
@@ -980,52 +1026,32 @@ class AnswerRuns:
                     raise AnswerRequestError(
                         "This Run's Connection instructions exceed what a Run may pin"
                     ) from None
-                # The standing memory block a Run reserves room for is the one its pin allows,
-                # in either mode.
+                # The standing memory block a Run reserves room for is the one its pin allows.
                 budgeted = replace(
                     budget,
                     memory_text=reserved_memory_text(enabled=memory_enabled(admitted.stored)),
                 )
 
-                def plan_for(
-                    tools: Sequence[ToolDeclaration], shape: RunShape, attempts: int
-                ) -> AgentRunPlan:
-                    return AgentRunPlan.from_tools(
-                        tools,
-                        model_role="query",
-                        context_policy_revision=CONTEXT_POLICY_REVISION,
-                        model_identity=asdict(
-                            model_invocation_fingerprint(bindings.options("query"))
-                        ),
-                        model_profile=asdict(models.query),
-                        answer_shape=shape,
-                        provider_attempt_limit=attempts,
-                    )
-
-                agent_run_plan: AgentRunPlan | None = None
-                research: ResearchSeed | None = None
-                if "research" in allowed_modes:
-                    composition = compose(self._modules, admitted.pins)
-                    tools = composition.declarations
-                    agent_run_plan = plan_for(tools, "research", 2)
-                    research = ResearchSeed(
+                composition = compose(self._modules, admitted.pins)
+                tools = composition.declarations
+                agent_run_plan = AgentRunPlan.from_tools(
+                    tools,
+                    model_role="query",
+                    context_policy_revision=CONTEXT_POLICY_REVISION,
+                    model_identity=asdict(model_invocation_fingerprint(bindings.options("query"))),
+                    model_profile=asdict(models.query),
+                )
+                accepted = accept_history(
+                    budgeted,
+                    history=request.history,
+                    seed=AgentSeed(
                         tools=tools,
                         sections=composition.system_sections(),
                         query_images=resolved.query_images,
                         resource_manifest=resolved.resource_manifest,
                         image_budget=resolved.image_budget,
                         references=composition.reference_texts(),
-                    )
-                accepted = accept_history(
-                    budgeted,
-                    history=request.history,
-                    requested_mode=requested_mode,
-                    allowed_modes=allowed_modes,
-                    research=research,
-                    mode_resources=routing_resources(
-                        request.attachments, request.history_attachments
                     ),
-                    web_search=web_search,
                 )
                 return _AcceptanceProjection(
                     history=accepted.history,
@@ -1033,12 +1059,6 @@ class AnswerRuns:
                     image_descriptions=image_descriptions,
                     pinned_models=pinned_models,
                     agent_run_plan=agent_run_plan,
-                    # Fast holds no tools and takes its one provider call once: a failure defers
-                    # the Run, it does not ask the model again.
-                    fast_run_plan=(
-                        plan_for((), "fast", 1) if "fast" in accepted.valid_modes else None
-                    ),
-                    valid_modes=accepted.valid_modes,
                     connection_surface=connection_surface,
                     admitted=admitted,
                 )

@@ -9,6 +9,8 @@ so a table that gains an `owner_id` tomorrow fails this test until it is covered
 
 from __future__ import annotations
 
+import hashlib
+import itertools
 import json
 import uuid
 from collections.abc import AsyncIterator, Mapping
@@ -38,7 +40,12 @@ from dlightrag.application.notices.core_types import (
 )
 from dlightrag.application.notices.model import DEPLOYMENT, Audience, Reader, Severity
 from dlightrag.application.notices.service import decide
-from dlightrag.engine.agent.run.agentspace import run_root
+from dlightrag.engine.agent.run.agentspace import (
+    owner_shard,
+    owner_tag,
+    run_root,
+    session_heads_root,
+)
 from dlightrag.engine.agent.skills import owner_skill_root
 from dlightrag.engine.runtime.records import (
     PendingArtifact,
@@ -50,6 +57,20 @@ from tests.support.pg import PG_CONN_KWARGS, drop_database, skip_without_postgre
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 OWNER = "c" * 64
+
+
+def _neighbour_in_the_shard_of(owner: str) -> str:
+    """Another owner whose workspace shard is the same hash prefix: shards are shared by owners."""
+    return next(
+        candidate
+        for candidate in (
+            hashlib.sha256(f"neighbour-{index}".encode()).hexdigest() for index in itertools.count()
+        )
+        if owner_shard(candidate) == owner_shard(owner) and owner_tag(candidate) != owner_tag(owner)
+    )
+
+
+OTHER_OWNER = _neighbour_in_the_shard_of(OWNER)
 _MEMORY_BODY = "The owner prefers charts in a dark theme."
 
 
@@ -146,12 +167,24 @@ async def _seed(pool: Any, *, workspace_root: Path, skills_root: Path) -> str:
     tree = run_root(workspace_root, OWNER, run_id)
     tree.mkdir(parents=True)
     shard = tree.parent
-    # A tree whose Run row is already gone: nothing attributes it to this owner, so
-    # the erase names it instead of deleting a neighbour's tree.
+    # A tree whose Run row is already gone: nothing attributes it to this owner, so the erase
+    # neither deletes it (it could be a neighbour's) nor counts it as the owner's.
     (shard / "orphan-tree").mkdir()
+    # Another owner's own Run tree, in the same shard (OTHER_OWNER is chosen to share it).
+    run_root(workspace_root, OTHER_OWNER, "neighbour-run").mkdir()
     skill = owner_skill_root(skills_root, OWNER) / "mine" / "SKILL.md"
     skill.parent.mkdir(parents=True)
     skill.write_text("---\nname: mine\ndescription: the owner's own skill\n---\n\nBody.\n")
+    # What the owner's Sessions carry from one Run to the next lives apart from the Run trees,
+    # under the owner's own tag; another owner's trees sit beside it and are not the erase's.
+    for owner, session_id in (
+        (OWNER, "session-a"),
+        (OWNER, "session-b"),
+        (OTHER_OWNER, "session-a"),
+    ):
+        carried = session_heads_root(workspace_root, owner, session_id) / "run-1" / "workspace"
+        carried.mkdir(parents=True)
+        (carried / "model.py").write_text(f"{owner}'s file", encoding="utf-8")
     return run_id
 
 
@@ -278,9 +311,31 @@ async def test_export_and_erase_leave_no_residue(pool: Any, tmp_path: Path) -> N
     # The ledger of the two requests is the evidence, and it is all that stays.
     assert int(receipts) == 2
     assert not owner_skill_root(skills_root, OWNER).exists()
-    # The orphan tree is named, not deleted: a shard is a hash prefix owners share.
-    assert any("orphan" in entry for entry in erased.left_in_place)
+    # The shard is a hash prefix owners share. A tree nothing attributes to this owner, and the
+    # neighbour's own, stay on disk and are not counted as the owner's leftovers: the receipt names
+    # only what belongs to the erased owner and could not be removed, here nothing.
+    assert owner_shard(OTHER_OWNER) == owner_shard(OWNER)
     assert (run_root(workspace_root, OWNER, "any").parent / "orphan-tree").is_dir()
+    assert run_root(workspace_root, OTHER_OWNER, "neighbour-run").is_dir()
+    assert not any("Agent Workspace" in entry for entry in erased.left_in_place)
+    async with pool.acquire() as conn:
+        counts = json.loads(
+            await conn.fetchval(
+                "SELECT counts::text FROM dlightrag_owner_data_requests"
+                " WHERE owner_id = $1 AND operation = 'erase'",
+                OWNER,
+            )
+        )
+    assert counts["workspace_roots_left"] == 0
+    # The files the owner's Sessions carried are gone with them; another owner's are not.
+    assert erased.session_head_trees == 2
+    assert not session_heads_root(workspace_root, OWNER, "session-a").exists()
+    assert not session_heads_root(workspace_root, OWNER, "session-b").exists()
+    assert (
+        session_heads_root(workspace_root, OTHER_OWNER, "session-a") / "run-1/workspace/model.py"
+    ).is_file()
+    # And nothing the erase left on disk is named for the owner.
+    assert not (workspace_root / owner_shard(OWNER) / owner_tag(OWNER)).exists()
 
 
 async def test_the_owners_words_behind_a_memory_are_exported_with_it_and_erased_with_it(
@@ -308,7 +363,12 @@ async def test_the_owners_words_behind_a_memory_are_exported_with_it_and_erased_
     )
 
     async with pool.acquire() as conn:
-        exported = await export_owner(conn, owner_id=OWNER, out_dir=tmp_path / "package")
+        exported = await export_owner(
+            conn,
+            owner_id=OWNER,
+            out_dir=tmp_path / "package",
+            owner_skills_root=tmp_path / "skills",
+        )
         before = {
             needle: await independent_residue(conn, needle)
             for needle in ("WORDS-ABOUT-DARK-CHARTS", "WORDS-ABOUT-NO-PIES")
@@ -383,7 +443,6 @@ async def test_erase_refuses_while_a_run_is_queued(pool: Any, tmp_path: Path) ->
     assert int(still_there) == 1
 
 
-OTHER_OWNER = "d" * 64
 _CREATED_WORKSPACE = "ws_requester_created"
 _SOMEONE_ELSES_WORKSPACE = "ws_someone_else"
 

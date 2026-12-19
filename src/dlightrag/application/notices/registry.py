@@ -4,9 +4,13 @@ Decision 2).
 
 A type is one ``NoticeType`` registered at composition. A Notice stores its parameters and never
 its words: the words are templates over the parameters' fields, rendered by the server in the
-reader's locale, so the Web, a push and a webhook share them and the Web knows no type. A
-parameter is an identifier, an enumeration, a count or a name cut to 80 characters, never text a
-Run, a model or a page wrote. A type is checked when it is built (every locale, every placeholder
+reader's locale, so the Web and a push share them and the Web knows no type. A
+parameter is an identifier, an enumeration, a count or a name cut to 80 characters (one an owner or
+their Agent chose), and nothing a Run, a model or a page wrote, with three exceptions that are
+each a field of its own type: an ``operator.note``'s title and body (the operator's words from
+their shell), ``schedule.flagged``'s ``message`` (one line a Run wrote, at most 200 characters, plain
+text on one line) and ``schedule.check_set``'s ``command`` (the command a Run set a Schedule to run,
+at most 2,000 characters, plain text that may span lines). A type is checked when it is built (every locale, every placeholder
 a field, a place to act that its audience can have), so one that is wrong fails at composition.
 """
 
@@ -37,7 +41,10 @@ _FALLBACK_LOCALE = "en"
 
 #: What a rendered title and body may hold, and the longest name a parameter carries.
 TITLE_MAX_CHARS = 80
-BODY_MAX_CHARS = 160
+#: A body is a type's own words and, for a type that carries text a Run wrote, that text inside them:
+#: ``schedule.flagged``'s line of at most 200 characters fits this bound, and ``schedule.check_set``,
+#: whose command may be 2,000, states a bound of its own.
+BODY_MAX_CHARS = 220
 NAME_MAX_CHARS = 80
 
 _TYPE_NAME = re.compile(r"[a-z_]+(\.[a-z_]+)+")
@@ -77,10 +84,18 @@ class NoticeType[P: NoticeParams]:
     words: Mapping[str, Words]
     #: The kind of place its Notices may point at, or none.
     target: TargetKind | None = None
+    #: A Notice that only asks its reader to look is over once they have: reading it resolves it,
+    #: so what happens next is a new opening that tells them again. For a reader-resolved type.
+    ends_when_read: bool = False
+    #: How much of a body a reader is shown: a type that carries text of its own (a command) may
+    #: ask for more than the one-line default.
+    body_max_chars: int = BODY_MAX_CHARS
 
     def __post_init__(self) -> None:
         if not _TYPE_NAME.fullmatch(self.name):
             raise ValueError(f"{self.name!r} is not a dotted notice type name")
+        if self.ends_when_read and self.resolution is not Resolution.READER:
+            raise ValueError(f"{self.name} is ended by its producer, so reading it cannot end it")
         if not self.severities or not self.audiences:
             raise ValueError(f"{self.name} names no severity or no audience")
         if set(self.words) != set(LOCALES):
@@ -150,7 +165,7 @@ class NoticeType[P: NoticeParams]:
         }
         return Words(
             _clip(words.title.format_map(fields), TITLE_MAX_CHARS),
-            _clip(words.body.format_map(fields), BODY_MAX_CHARS),
+            _clip(words.body.format_map(fields), self.body_max_chars),
         )
 
 

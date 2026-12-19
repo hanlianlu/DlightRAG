@@ -7,7 +7,6 @@ it and its Child Sessions; ``observation`` reads what its agents did; ``feedback
 thought of its messages. A caller names the one it needs, and a test of one builds that one alone.
 """
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 from dlightrag.application.answer.service.artifacts import AnswerArtifacts
@@ -18,6 +17,7 @@ from dlightrag.application.answer.service.contracts import (
     AnswerRunRepository,
     QueryImageRuntime,
     RetrievalPlanning,
+    RunAccess,
     RunPolicies,
     RunScheduler,
     SizedRunBlobReader,
@@ -55,8 +55,7 @@ def build_answers(
     child_roster_cursor_secret: bytes,
     policies: RunPolicies,
     modules: Registry,
-    protected_skill_documents: Callable[[], frozenset[tuple[str, str]]],
-    protected_text: Callable[[str], str] | None = None,
+    access: RunAccess | None = None,
     run_retention_seconds: int = 365 * 24 * 3600,
 ) -> Answers:
     """Build every Answer service over the same store, blob store and scheduler."""
@@ -73,6 +72,7 @@ def build_answers(
             bindings=bindings,
             policies=policies,
             modules=modules,
+            access=access,
             run_retention_seconds=run_retention_seconds,
         ),
         artifacts=AnswerArtifacts(store=store, blob_store=blob_store),
@@ -80,8 +80,6 @@ def build_answers(
         observation=AnswerObservation(
             store=store,
             child_roster_cursor_secret=child_roster_cursor_secret,
-            protected_skill_documents=protected_skill_documents,
-            protected_text=protected_text,
         ),
         feedback=AnswerJudgements(store=store),
     )

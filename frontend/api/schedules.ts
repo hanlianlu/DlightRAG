@@ -5,16 +5,48 @@ import * as v from 'valibot';
 import {csrfHeaders} from './csrf.ts';
 import {apiError, parseWire, timestamp} from './wire.ts';
 
-export type ScheduleMode = 'research' | 'fast';
 export type ScheduleTarget = 'new_conversation' | 'same_conversation';
 export type ScheduleState = 'active' | 'paused' | 'completed';
+
+/** How a check of a Schedule's command went: `started` and `held` both printed something, and a held one waits for the
+ *  Run interval; `skipped` did not run because a Run was working. */
+export type CheckResult = 'quiet' | 'started' | 'held' | 'failed' | 'skipped';
+
+/** The command a Schedule runs at each slot in place of a Run, and what its checks have done. The command is shown
+ *  whole and cannot be changed here. */
+const checkSchema = v.pipe(
+  v.object({
+    command: v.string(),
+    last_at: v.nullable(timestamp),
+    last_result: v.nullable(v.picklist(['quiet', 'started', 'held', 'failed', 'skipped'])),
+    // Why it failed or was skipped, or what it said on its standard error.
+    last_note: v.nullable(v.string()),
+    checks_today: v.number(),
+    // The sandbox time today's checks used, and what a day allows.
+    seconds_today: v.number(),
+    limit_seconds: v.number(),
+    failures: v.number(),
+    held: v.boolean(),
+  }),
+  v.transform((w) => ({
+    command: w.command,
+    lastAt: w.last_at,
+    lastResult: w.last_result,
+    lastNote: w.last_note,
+    checksToday: w.checks_today,
+    secondsToday: w.seconds_today,
+    limitSeconds: w.limit_seconds,
+    failures: w.failures,
+    held: w.held,
+  })),
+);
+export type ScheduleCheck = v.InferOutput<typeof checkSchema>;
 
 const scheduleSchema = v.pipe(
   v.object({
     schedule_id: v.string(),
     name: v.string(),
     prompt: v.string(),
-    mode: v.picklist(['research', 'fast']),
     workspaces: v.array(v.string()),
     target: v.picklist(['new_conversation', 'same_conversation']),
     conversation_id: v.nullable(v.string()),
@@ -24,17 +56,22 @@ const scheduleSchema = v.pipe(
     at: v.nullable(timestamp),
     max_tokens_per_day: v.number(),
     goal_max_rounds: v.nullable(v.number()),
+    // Whether every run it starts is independent of the owner's other conversations; fixed when it is made.
+    independent: v.boolean(),
     state: v.picklist(['active', 'paused', 'completed']),
     pause_reason: v.nullable(v.string()),
     // Who last created, edited or resumed it; `system` is a Schedule the deployment started for its owner.
     changed_by: v.picklist(['owner', 'agent', 'system']),
+    // Why its own run last moved its next look, paused it or ended it, in the run's own line.
+    change_reason: v.nullable(v.string()),
+    // Present when each slot runs a check command in place of a Run.
+    check: v.nullable(checkSchema),
     next_fire_at: v.nullable(timestamp),
   }),
   v.transform((w) => ({
     scheduleId: w.schedule_id,
     name: w.name,
     prompt: w.prompt,
-    mode: w.mode,
     workspaces: w.workspaces,
     target: w.target,
     conversationId: w.conversation_id,
@@ -43,9 +80,12 @@ const scheduleSchema = v.pipe(
     at: w.at,
     maxTokensPerDay: w.max_tokens_per_day,
     goalMaxRounds: w.goal_max_rounds,
+    independent: w.independent,
     state: w.state,
     pauseReason: w.pause_reason,
     changedBy: w.changed_by,
+    changeReason: w.change_reason,
+    check: w.check,
     nextFireAt: w.next_fire_at,
   })),
 );
@@ -69,13 +109,29 @@ const fireSchema = v.pipe(
       'refused',
       'skipped_busy',
       'skipped_limit',
+      'skipped_standing',
       'missed',
+      'check_failed',
     ]),
     reason: v.nullable(v.string()),
     conversation_id: v.nullable(v.string()),
     missed_count: v.nullable(v.number()),
-    manual: v.boolean(),
+    // What started it: the clock, the owner's hand (Run now), an authenticated call from outside the product, or a
+    // check command that printed something.
+    origin: v.picklist(['clock', 'manual', 'external', 'check']),
+    // The first line of what a check printed or an external call carried, which its Run was given beside the prompt.
+    input_preview: v.nullable(v.string()),
     last_error: v.nullable(v.string()),
+    // The line the run told its owner, when it did.
+    flag_message: v.nullable(v.string()),
+    // What the run decided about its Schedule's clock, when it decided something.
+    plan: v.nullable(
+      v.object({
+        kind: v.picklist(['next', 'recurrence', 'paused', 'ended', 'check', 'watch']),
+        at: v.nullable(timestamp),
+        reason: v.string(),
+      }),
+    ),
   }),
   v.transform((w) => ({
     fireId: w.fire_id,
@@ -83,7 +139,10 @@ const fireSchema = v.pipe(
     state: w.state,
     conversationId: w.conversation_id,
     missedCount: w.missed_count,
-    manual: w.manual,
+    origin: w.origin,
+    inputPreview: w.input_preview,
+    flagMessage: w.flag_message,
+    plan: w.plan,
     // A pending Fire has no reason yet; what stopped its latest attempt is the reason to show.
     reason: w.reason ?? w.last_error,
   })),
@@ -111,19 +170,19 @@ interface CadenceFields {
 export interface NewSchedule extends CadenceFields {
   readonly name: string;
   readonly prompt: string;
-  readonly mode: ScheduleMode;
   readonly workspaces: readonly string[];
   readonly target: ScheduleTarget;
   readonly maxTokensPerDay: number;
   /** Present when each fire starts a goal whose objective is the prompt. */
   readonly goalMaxRounds?: number;
+  /** Every run it starts is independent of the owner's other conversations. Fixed when it is made. */
+  readonly independent?: boolean;
 }
 
 /** The parts of a Schedule to change; what is left out stays. A new `cron` or `at` replaces the cadence. */
 export interface ScheduleChanges {
   readonly name?: string;
   readonly prompt?: string;
-  readonly mode?: ScheduleMode;
   readonly workspaces?: readonly string[];
   readonly zone?: string;
   readonly cron?: string;
@@ -199,7 +258,12 @@ export async function listScheduleFires(
 }
 
 /** The next slots of a cadence as saving it would read them, or the refusal saving it would meet (an
- *  `ApiError` whose `detail` is the reason). Nothing is stored. */
-export async function previewCadence(cadence: CadenceFields, signal?: AbortSignal): Promise<readonly Date[]> {
-  return parseWire(await send('POST', `${BASE}/preview`, cadence, signal), preview);
+ *  `ApiError` whose `detail` is the reason). Nothing is stored. `check` says the cadence is a Schedule's that runs a
+ *  check command, which may recur closer than a run may. */
+export async function previewCadence(
+  cadence: CadenceFields,
+  check: boolean,
+  signal?: AbortSignal,
+): Promise<readonly Date[]> {
+  return parseWire(await send('POST', `${BASE}/preview`, {...cadence, check}, signal), preview);
 }

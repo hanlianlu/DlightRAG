@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Whole Answers, driven at the executor layer over a scripted model provider.
 
-``research_rig`` stops at the first model call; ``AnswerWorld`` runs a Run to its end. It builds a
+``run_rig`` stops at the first model call; ``AnswerWorld`` runs a Run to its end. It builds a
 real ``AnswerExecutor`` over a real ``AnswerModelRuntime`` (real ``ToolModel`` and
 ``CompletionModel`` over a ``RecordingProvider``), the real resource resolver, and the in-memory
 Agent Session and workspace stores. The three seams the executor reaches outside its package are
@@ -21,7 +21,7 @@ import hashlib
 import json
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -67,6 +67,11 @@ from dlightrag.engine.agent.run.images import RunImagePolicy
 from dlightrag.engine.agent.session.ids import LaneId, SessionId
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.session.registers import LaneState
+from dlightrag.engine.agent.session.transactions import (
+    SessionTransaction,
+    TransactionCommit,
+    TransactionOutcome,
+)
 from dlightrag.engine.agent.tools.contracts import ToolDeclaration
 from dlightrag.engine.ai.bindings import Bindings
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
@@ -78,7 +83,6 @@ from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS, ChatModelSelector
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION
 from dlightrag.engine.rag.retrieval.models import MetadataFilter, RetrievalOptions
-from dlightrag.engine.rag.retrieval.planner import RetrievalPlanner
 from dlightrag.engine.rag.retrieval.results import RetrievalResult
 from dlightrag.engine.runtime.coordinator import LeaseLostError, RunSession
 from dlightrag.engine.runtime.errors import RunExecutionError
@@ -91,7 +95,6 @@ from tests.support.in_memory_session_repository import MemoryAgentSessionReposit
 from tests.support.model_connections import StaticBindings, StaticBindingsSource, StaticPosition
 from tests.support.model_provider import ProviderRequest, RecordingProvider
 from tests.support.modules import registry_of, replacing
-from tests.support.plans import fast_run_plan
 from tests.support.tool_shapes import ToolShape
 from tests.support.workspace_store import InMemoryWorkspaceStore
 
@@ -109,16 +112,11 @@ _REASONING = ReasoningProfile(
         off="none", minimal=None, low="low", medium="medium", high="high", xhigh=None, max=None
     ),
 )
-#: The facts every role is pinned with. The window puts Fast's compaction trigger at 12,000 tokens,
+#: The facts every role is pinned with. The window puts the compaction trigger at 12,000 tokens,
 #: so a modest history crosses it; reasoning is verified, so the ``medium`` the query role asks for
 #: reaches the wire.
 ANSWER_PROFILE = ModelProfile(
     context_window_tokens=80_192, max_output_tokens=8_192, reasoning=_REASONING
-)
-#: A deployment's model before it moved to a smaller one. A Run pins the facts it was accepted
-#: with, so earlier turns of a Session may have been accepted under a window that held them whole.
-ROOMY_PROFILE = ModelProfile(
-    context_window_tokens=1_000_000, max_output_tokens=8_192, reasoning=_REASONING
 )
 
 type Step = str | AssistantTurn | Callable[[ProviderRequest], str | AssistantTurn]
@@ -188,7 +186,6 @@ class ScriptedRetrieval:
         filters: MetadataFilter | None = None,
         query_images: Sequence[Mapping[str, Any]] = (),
         image_descriptions: Sequence[str] = (),
-        preserve_query: bool | None = None,
         model_profile: ModelProfile | None = None,
     ) -> RetrievalResult:
         self.calls.append(
@@ -203,7 +200,6 @@ class ScriptedRetrieval:
                 "filters": filters.model_dump(mode="json") if filters is not None else None,
                 "query_images": len(query_images),
                 "image_descriptions": list(image_descriptions),
-                "preserve_query": preserve_query,
                 "model_profile": asdict(model_profile) if model_profile is not None else None,
             }
         )
@@ -214,24 +210,13 @@ class ScriptedRetrieval:
         return result
 
 
-class WorkerLost(Exception):
-    """A worker that died where the test said it would."""
-
-
-class _FrozenDatetime(datetime.datetime):
-    @classmethod
-    def now(cls, tz: datetime.tzinfo | None = None) -> _FrozenDatetime:
-        return cast(_FrozenDatetime, FROZEN_NOW if tz is None else FROZEN_NOW.astimezone(tz))
-
-
 def freeze_answer_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Freeze the clock line and every identifier the answer path draws.
+    """Freeze every identifier the answer path draws.
 
-    Fast's clock line, the Session, Entry and Operation ids (UUIDv7), and the ids Research spills
-    tool output under become counters. A Run's own identities (the salt, the Session, the Run) are
+    The Session, Entry and Operation ids (UUIDv7), and the ids the agent spills tool output under
+    become counters. A Run's own identities (the salt, the Session, the Run) are
     passed in by the cases, not drawn.
     """
-    monkeypatch.setattr("dlightrag.application.answer.fast.composer.datetime", _FrozenDatetime)
     sessions = iter(range(1, 1_000_000))
     monkeypatch.setattr(
         "dlightrag.engine.agent.session.ids.new_uuid7",
@@ -329,32 +314,19 @@ class _Capabilities:
         )
 
 
-class _Planning:
-    """The planner and schema a history is measured against; retrieval itself is a fixed result."""
-
-    def planner_for(
-        self, bindings: Bindings, model_profile: ModelProfile | None = None
-    ) -> RetrievalPlanner:
-        del bindings
-        return RetrievalPlanner(None, model_profile=model_profile or ModelProfile(1_000_000))
-
-    async def schema_for(self, workspaces: Sequence[str]) -> dict[str, Any]:
-        return {"filters": ["year", "region"]}
-
-
 class RunStore(InMemoryChildStore):
     """The Answer run store as the executor reads it: one routing row, Children, no uploads."""
 
-    def __init__(self, mode: str) -> None:
+    def __init__(self) -> None:
         self.fencing_epoch = 1
         super().__init__(lambda: self.fencing_epoch)
-        self.mode = mode
+        #: The Skills the Session's earlier Runs loaded, which a scoped memory waits for.
+        self.loaded_skills: tuple[str, ...] = ()
+        #: The durable Skill events of the Session's earlier Runs, one tuple per Run, oldest first.
+        self.session_skill_runs: tuple[Any, ...] = ()
 
     async def load_routing(self, *, owner_id: str, run_id: str) -> RoutingRecord:
         return RoutingRecord(
-            requested_mode=self.mode,
-            valid_modes=(self.mode,),
-            resolved_mode=self.mode,
             agent_session_id=SESSION_ID,
             agent_lane_id="main",
             source_lane_id=None,
@@ -375,20 +347,44 @@ class RunStore(InMemoryChildStore):
     async def read_event_page(self, **_kwargs: Any) -> list[Any]:
         return []
 
+    async def branch_loaded_skills(self, **_kwargs: Any) -> tuple[str, ...]:
+        return self.loaded_skills
+
+    async def session_skill_records(self, **_kwargs: Any) -> tuple[Any, ...]:
+        return self.session_skill_runs
+
 
 class AnswerRepository(MemoryAgentSessionRepository[Any]):
     """The in-memory Session store, reading back the evidence a Run's request was committed with, as
-    the PostgreSQL adapter does."""
+    the PostgreSQL adapter does: the adapter is bound to one Run, and the latest evidence it reads
+    is the one that Run itself wrote, never a Run's before it. ``run_id`` is the Run the next
+    reads and writes belong to; ``AnswerWorld.run`` sets it."""
 
     def __init__(self) -> None:
         super().__init__(fencing_epoch=1)
+        self.run_id = ""
+        self._evidence: dict[tuple[SessionId, str], list[Any]] = {}
+
+    async def transact(
+        self,
+        *,
+        session_id: SessionId,
+        fencing_epoch: int,
+        transaction: SessionTransaction[Any],
+    ) -> TransactionOutcome:
+        outcome = await super().transact(
+            session_id=session_id, fencing_epoch=fencing_epoch, transaction=transaction
+        )
+        if isinstance(outcome, TransactionCommit) and transaction.host_delta is not None:
+            self._evidence.setdefault((session_id, self.run_id), []).extend(
+                transaction.host_delta.value.evidence
+            )
+        return outcome
 
     async def load_latest_evidence(self, session_id: Any) -> Any:
-        """The evidence the Session last settled, as the PostgreSQL adapter reads it back."""
-        for _intent, delta in reversed(self.applied_host_deltas(session_id)):
-            if delta.evidence:
-                return delta.evidence[-1]
-        return None
+        """The evidence this Run last settled in the Session, as the PostgreSQL adapter reads it."""
+        written = self._evidence.get((session_id, self.run_id))
+        return written[-1] if written else None
 
 
 def _json(value: object) -> Any:
@@ -481,12 +477,18 @@ class RecallStore:
     def __init__(self, records: Sequence[MemoryRecord]) -> None:
         self._records = tuple(records)
 
-    async def search(self, *, owner_id: str, query: str, limit: int) -> tuple[SearchCandidate, ...]:
+    async def search(
+        self, *, owner_id: str, query: str, limit: int, scopes: Collection[str] | None = None
+    ) -> tuple[SearchCandidate, ...]:
         return tuple(
-            SearchCandidate(record=record, leg="dense", score=1.0) for record in self._records
+            SearchCandidate(record=record, leg="dense", score=1.0)
+            for record in self._records
+            if scopes is None or record.scope is None or record.scope in scopes
         )
 
-    async def list_standing(self, *, owner_id: str, limit: int) -> tuple[list[MemoryRecord], int]:
+    async def list_standing(
+        self, *, owner_id: str, limit: int, scopes: Collection[str] | None = None
+    ) -> tuple[list[MemoryRecord], int]:
         return [], 0
 
 
@@ -511,7 +513,6 @@ class AnswerWorld:
     retrieval: ScriptedRetrieval
     repository: AnswerRepository
     store: RunStore
-    mode: str
     profile: ModelProfile
     bindings: StaticBindings
     tmp_path: Path
@@ -530,38 +531,40 @@ class AnswerWorld:
         return AttachmentReference(digest, filename, mime_type, 0, len(content))
 
     async def prepared_input(
-        self, query: str, *, run_id: str, attachments: Sequence[AttachmentReference]
+        self,
+        query: str,
+        *,
+        run_id: str,
+        attachments: Sequence[AttachmentReference],
+        history: Sequence[Mapping[str, Any]] = (),
+        episodic_summary: str = "",
+        image_descriptions: Sequence[str] = (),
+        timezone: str | None = None,
     ) -> dict[str, Any]:
         """The input an accepted Run is stored with: this executor's pins and the Plan it composes."""
         pins = pinned_models(self.bindings, self.profile)
-        plan = None
-        fast_plan = None
-        connections: dict[str, Any] = {}
-        if self.mode == "research":
-            admitted = await admit(
-                self.modules,
-                Door(
-                    owner_id=OWNER_ID,
-                    caller=None,
-                    requested_mode="research",
-                    allowed_modes=frozenset({"research"}),
-                    person_started=False,
-                    web_search=bool(self.bindings.web_search()),
-                    model_guidance=child_model_guidance(pins, effort_ceiling="max"),
-                ),
-            )
-            plan = AgentRunPlan.from_tools(
-                compose(self.modules, admitted.pins).declarations,
-                model_role="query",
-                context_policy_revision=CONTEXT_POLICY_REVISION,
-            )
-            connections = {
-                "run_connection_bindings": admitted.connection_bindings,
-                "connection_surface": admitted.connection_surface,
-            }
-        else:
-            # Acceptance pins Fast the plan it takes: no tools, and one call to its model.
-            fast_plan = fast_run_plan()
+        admitted = await admit(
+            self.modules,
+            Door(
+                owner_id=OWNER_ID,
+                caller=None,
+                person_started=False,
+                web_search=bool(self.bindings.web_search()),
+                model_guidance=child_model_guidance(pins, effort_ceiling="max"),
+                egress="allowlist",
+            ),
+        )
+        plan = AgentRunPlan.from_tools(
+            compose(self.modules, admitted.pins).declarations,
+            model_role="query",
+            context_policy_revision=CONTEXT_POLICY_REVISION,
+        )
+        connections = {
+            "run_connection_bindings": admitted.connection_bindings,
+            "connection_surface": admitted.connection_surface,
+        }
+        # What the Modules pinned beside their tools, as acceptance writes it into the input.
+        stored = admitted.stored
         accepted = AnswerRunInput(
             query=query,
             workspaces=(WORKSPACE,),
@@ -572,13 +575,19 @@ class AnswerWorld:
             idempotency_fingerprint=f"submission-{run_id}",
             resource_identity=RESOURCE_IDENTITY,
             agent_run_plan=plan,
-            fast_run_plan=fast_plan,
             agent_session_id=SESSION_ID,
             attachments=tuple(attachments),
+            history=tuple(history),
+            episodic_summary=episodic_summary,
+            image_descriptions=tuple(image_descriptions),
+            timezone=timezone,
             **connections,
         )
+        # The Modules pinned memory on at the door; whether the owner's memory is on for this Run is
+        # what the case says, as the owner's own setting would have said it at acceptance.
         return {
             **accepted.as_request(),
+            **stored,
             "profile_memory_enabled": self.memory,
             "profile_memory_epoch": 0,
         }
@@ -613,20 +622,25 @@ class AnswerWorld:
         attachments: Sequence[AttachmentReference] = (),
         recovered: bool = False,
         fails: bool = False,
-        mode: str | None = None,
         observe_session: bool = False,
+        history: Sequence[Mapping[str, Any]] = (),
+        episodic_summary: str = "",
+        image_descriptions: Sequence[str] = (),
+        timezone: str | None = None,
+        began: datetime.datetime = FROZEN_NOW,
     ) -> RunRecord:
         """Execute one claimed Run to its end and return what it did.
 
         ``recovered`` claims it again after a worker was lost: at the fencing epoch the loss moved
         to, over the workspace the first attempt left. ``record`` False keeps a Run
-        that only builds history out of the case's record. ``mode`` is the mode this Run resolves
-        to, where a case moves between Fast and Research in one Session; ``observe_session`` adds
-        the Session as it stood when the Run ended.
+        that only builds history out of the case's record. ``observe_session`` adds the Session as
+        it stood when the Run ended. ``history`` and ``episodic_summary`` are what a stateless caller
+        (REST, MCP) sends with its question, and ``image_descriptions`` what the acceptance
+        pinned of its pictures. ``timezone`` is the zone the request named, if it did, and
+        ``began`` the instant the Run's row says it began.
         """
-        if mode is not None:
-            self.mode = self.store.mode = mode
         epoch = self.store.fencing_epoch
+        self.repository.run_id = run_id
         workspace_store = self._workspaces.setdefault(run_id, InMemoryWorkspaceStore())
         workspace_store.session_notes = self._notes
         events: list[str] = []
@@ -655,8 +669,17 @@ class AnswerWorld:
             run_id=run_id,
             worker_id=f"worker-{epoch}",
             fencing_epoch=epoch,
+            started_at=began,
             durable_progress_version=0,
-            prepared_input=await self.prepared_input(query, run_id=run_id, attachments=attachments),
+            prepared_input=await self.prepared_input(
+                query,
+                run_id=run_id,
+                attachments=attachments,
+                history=history,
+                episodic_summary=episodic_summary,
+                image_descriptions=image_descriptions,
+                timezone=timezone,
+            ),
             workspace_epoch=workspace_store.workspace_epoch if recovered else None,
             checkpoint=None,
             cancel_requested=False,
@@ -744,7 +767,6 @@ def answer_world(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     *,
-    mode: str,
     script: Script | Sequence[Step],
     retrieval: ScriptedRetrieval,
     profile: ModelProfile = ANSWER_PROFILE,
@@ -753,7 +775,7 @@ def answer_world(
     recalled: Sequence[MemoryRecord] | None = None,
     connections: bool = False,
 ) -> AnswerWorld:
-    """A frozen executor for ``mode`` over a provider that answers from ``script``.
+    """A frozen executor over a provider that answers from ``script``.
 
     ``web_search`` names the Web Search chain of the Model Bindings the Run is accepted on, in order,
     each position by its adapter and the source its key opens. ``recalled`` turns the owner's memory
@@ -771,7 +793,6 @@ def answer_world(
         settings=AnswerModelRuntimeSettings(query_image_limit=0),
         scheduler=ModelScheduler(max_concurrency=4),
         telemetry=NOOP_TELEMETRY,
-        answer_image_policy=lambda _profile: policy,
         vlm_image_policy=lambda _profile: policy,
         vlm_profile=lambda _bindings: profile,
     )
@@ -795,7 +816,7 @@ def answer_world(
         if digest in blobs:
             yield blobs[digest]
 
-    store = RunStore(mode)
+    store = RunStore()
     (tmp_path / "corpus").mkdir()
     modules = (
         replacing(
@@ -814,7 +835,6 @@ def answer_world(
         blob_store=cast(Any, SimpleNamespace(stream=stream)),
         warm=Mock(),
         retrieve=retrieval,
-        planning=_Planning(),
         models=models,
         capabilities=capabilities,
         resources=resolver,
@@ -848,7 +868,6 @@ def answer_world(
         retrieval=retrieval,
         repository=AnswerRepository(),
         store=store,
-        mode=mode,
         profile=profile,
         bindings=bindings,
         tmp_path=tmp_path,
@@ -862,13 +881,11 @@ __all__ = [
     "ANSWER_PROFILE",
     "CONNECTION_TOOL",
     "FROZEN_NOW",
-    "ROOMY_PROFILE",
     "WORKSPACE",
     "AnswerWorld",
     "RunRecord",
     "Script",
     "ScriptedRetrieval",
-    "WorkerLost",
     "answer_world",
     "golden_document",
     "remembered",

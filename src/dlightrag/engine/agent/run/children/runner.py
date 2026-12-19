@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Child Sessions of a Research Run: what a Child is dispatched with, how it is driven under the lease
+"""Child Sessions of a Run: what a Child is dispatched with, how it is driven under the lease
 its parent holds, and the fenced writes it makes."""
 
 import asyncio
@@ -23,7 +23,7 @@ from dlightrag.engine.agent.run.children.subagents import (
     ChildOutcome,
     ChildRequest,
 )
-from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, ResearchRuntimeEffects
+from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, RunRuntimeEffects
 from dlightrag.engine.agent.run.execution.operations import (
     RunRuntimeControls,
     restore_durable_evidence,
@@ -325,7 +325,7 @@ async def run_child_session(
         orchestrator.admit_child_history(prepared, messages)
         orchestrator.restore_runtime_snapshot(prepared, existing_snapshot)
         await restore_durable_evidence(prepared, child_repository, child_id)
-    effects = ResearchRuntimeEffects(
+    effects = RunRuntimeEffects(
         orchestrator=orchestrator,
         telemetry=telemetry,
         prepared=prepared,
@@ -336,6 +336,7 @@ async def run_child_session(
         persist_child_intent=None,
         validate_pins=validate_pins,
         session_notes=session_notes,
+        child_session_id=child_id.value,
     )
 
     async def check_child_cancelled() -> None:
@@ -386,7 +387,7 @@ async def run_child_session(
         fencing_epoch=child_epoch,
         holder=session.run_id,
         provider_attempt_limit=plan.provider_attempt_limit,
-        event_sink=run_tool_event_sink(session),
+        event_sink=run_tool_event_sink(session, child_session_id=child_id.value),
         controls=controls,
         # A Child returns research to its parent; it never attaches the Skill's deliverable.
         # Running the parent's delivery check here makes every Child wait on a verifier it

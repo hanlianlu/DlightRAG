@@ -1,6 +1,8 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Declaration acceptance and runtime binding share one immutable tool contract."""
 
+import re
+import tomllib
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -8,10 +10,20 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import BaseModel
 
+from dlightrag.agent_modules.environment.module import (
+    IMAGE_COMMANDS,
+    IMAGE_PACKAGES,
+    SKILLS_FACT,
+    EnvironmentFacts,
+    EnvironmentModule,
+)
 from dlightrag.application.connections.models import CatalogueTool
 from dlightrag.application.connections.service import Connections
+from dlightrag.engine.agent.environment.layers import DeclaredLayer, DeclaredLayers
 from dlightrag.engine.agent.run.bindings import is_connection_tool
+from dlightrag.engine.agent.run.composer import compose
 from dlightrag.engine.agent.run.continuation_handles import SESSION_NOTE_DIRECTORY
+from dlightrag.engine.agent.run.contract import ENVIRONMENT
 from dlightrag.engine.agent.run.resources.models import PUBLISHED_ARTIFACT_HANDLE_PREFIX
 from dlightrag.engine.agent.session.ids import IntentId
 from dlightrag.engine.agent.session.plan import AgentRunPlan, AgentToolPlan
@@ -22,9 +34,15 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolResult,
     ToolRuntime,
 )
-from dlightrag.engine.agent.tools.files import ls_declaration, materialize_declaration
+from dlightrag.engine.agent.tools.files import materialize_declaration
 from dlightrag.engine.credential_cipher import CredentialCipher
-from tests.support.modules import bound, declared
+from tests.support.modules import (
+    bound,
+    declared,
+    pins_of,
+    registry_of,
+    replacing,
+)
 from tests.support.tool_shapes import ToolShape
 
 
@@ -79,7 +97,7 @@ async def test_binding_preserves_the_plan_and_adds_real_execution() -> None:
     "browser",
     [None, "plain", "register", "mailbox", "both"],
 )
-def test_research_acceptance_and_execution_use_identical_declarations(
+def test_acceptance_and_execution_use_identical_declarations(
     tmp_path: Path,
     paths: bool,
     web: bool,
@@ -139,7 +157,7 @@ def test_the_agent_browser_is_part_of_the_plan_a_run_is_pinned_to(tmp_path: Path
     read = {tool.name: tool for tool in browsing}["read_resource"]
     assert "rendered" in read.definition.parameters["properties"]
     assert "rendered=true" in read.description
-    # A Host with no Agent Browser, like a Fast Run, is offered nothing to ask for.
+    # A Host with no Agent Browser is offered nothing to ask for.
     plain_read = {tool.name: tool for tool in plain}["read_resource"]
     assert "rendered" not in plain_read.definition.parameters["properties"]
 
@@ -180,9 +198,9 @@ def test_only_tools_that_change_nothing_outside_their_run_are_read_only(tmp_path
         "read",
         "read_resource",
         "view",
-        "ls",
         "grep",
         "find",
+        "read_conversation",
         "read_subagent",
     }
     assert {
@@ -190,6 +208,8 @@ def test_only_tools_that_change_nothing_outside_their_run_are_read_only(tmp_path
         "bash",
         "write",
         "materialize",
+        "copy_from_conversation",
+        "send_to_conversation",
         "edit",
         "attach_artifact",
         "memory_remember",
@@ -201,25 +221,97 @@ def test_only_tools_that_change_nothing_outside_their_run_are_read_only(tmp_path
 
 
 def test_workspace_tools_state_what_a_run_workspace_holds(tmp_path: Path) -> None:
-    """All 24 `ls`, `find`, and `grep` calls of 34 live Research Runs met an empty
+    """All 24 `ls`, `find`, and `grep` calls of 34 live Runs met an empty
     workspace, some hunting knowledge-base documents as files, and follow-ups looked
-    for an earlier Artifact at its old path. The shell and the listing tool say what it
-    holds, once each, since the model reads every description; the tools themselves stay
-    product-neutral."""
+    for an earlier Artifact at its old path. The shell says what it holds, once, since the
+    model reads every description; the tools themselves stay product-neutral."""
     tools = {tool.name: tool for tool in declared(ToolShape(environment=True), tmp_path)}
 
-    for name in ("find", "grep"):
+    assert "ls" not in tools
+    for name in ("find", "grep", "read"):
         assert "Session's workspace" not in tools[name].description
-    for name in ("bash", "ls"):
-        description = tools[name].description
-        assert "Each Run's workspace is the Session's workspace" in description
-        assert "the files earlier Runs of this conversation left are already there" in description
-        assert f"`{SESSION_NOTE_DIRECTORY}/` is its memory" in description
-        assert "`tmp/` is scratch that is not carried to the next Run" in description
-        assert "Knowledge-base documents are never files in it" in description
-        assert "a Resource becomes one only when materialize copies its resource_id" in description
-        assert "fetched pages" not in description, "what copies is materialize's to list"
-    assert SESSION_NOTE_DIRECTORY not in ls_declaration().description
+    description = tools["bash"].description
+    assert "Each Run's workspace is the Session's workspace" in description
+    assert "the files earlier Runs of this conversation left are already there" in description
+    assert f"`{SESSION_NOTE_DIRECTORY}/` is its memory" in description
+    assert "`tmp/` is scratch that is not carried to the next Run" in description
+    assert "Knowledge-base documents are never files in it" in description
+    assert "a Resource becomes one only when materialize copies its resource_id" in description
+    assert "fetched pages" not in description, "what copies is materialize's to list"
+
+
+def test_the_shell_states_its_environment_and_teaches_no_pwd_habit(tmp_path: Path) -> None:
+    """A call starts in the workspace root, so a `cd` never carries over and `pwd` is no ritual;
+    the network, the image and the Host's read-only layers are stated as the Run has them."""
+    registry = registry_of(ToolShape(environment=True), tmp_path)
+    layers = DeclaredLayers(
+        declared=(
+            DeclaredLayer(
+                path=tmp_path / "data",
+                capability="a shared table store",
+                environment=(("TABLES", "x"),),
+            ),
+            DeclaredLayer(path=tmp_path / "skills", capability="skills"),
+        )
+    )
+    registry = replacing(registry, EnvironmentModule(available=True, layers=layers))
+    pins = {**pins_of(ToolShape(environment=True)), ENVIRONMENT: EnvironmentFacts("open")}
+    bash = {tool.name: tool for tool in compose(registry, pins).declarations}["bash"].description
+
+    assert "Every call is a new shell that starts in the workspace root" in bash
+    assert "pwd" not in bash
+    assert "The network reaches public hosts and no private address." in bash
+    assert "not evidence you can cite" in bash and "cite a source with read_resource" in bash
+    assert "each named by an environment variable: $TABLES is a shared table store." in bash
+    assert "skills" not in bash, "a layer with no variable is not the shell's to name"
+    for name in (*IMAGE_PACKAGES, *IMAGE_COMMANDS):
+        assert name in bash
+    allowing = {tool.name: tool for tool in declared(ToolShape(environment=True), tmp_path)}
+    assert "only the domains the operator allows" in allowing["bash"].description
+    assert "format='original'" in allowing["materialize"].description
+
+
+def test_the_file_tools_say_what_skills_is_only_to_a_run_that_holds_skills(tmp_path: Path) -> None:
+    """``skills/`` is the activated Skills' read-only copy, and a search from the root leaves it out."""
+    holding = {
+        tool.name: tool.description
+        for tool in declared(ToolShape(environment=True, skills="load"), tmp_path)
+    }
+    without = {
+        tool.name: tool.description for tool in declared(ToolShape(environment=True), tmp_path)
+    }
+
+    for name in ("read", "bash", "grep"):
+        assert SKILLS_FACT in holding[name], name
+        assert "skills/" not in without[name], name
+    assert SKILLS_FACT == (
+        "`skills/` is a read-only copy of the activated Skills' files; the Session does not carry it."
+    )
+    # Only the search has a rule of its own about the directory.
+    assert (
+        "A search of `.` leaves it out; name a path under `skills/` to search it."
+        in (holding["grep"])
+    )
+    assert "A search of `.`" not in holding["read"] + holding["bash"]
+
+
+def test_the_image_facts_name_what_the_dockerfile_and_the_lock_install() -> None:
+    """The shell's description lists the sandbox image's tools, and the image is this repository's."""
+    root = Path(__file__).resolve().parents[2]
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    dependencies = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"][
+        "dependencies"
+    ]
+    names = {
+        re.split(r"[\[<>=~! ]", dependency, maxsplit=1)[0].lower() for dependency in dependencies
+    }
+
+    assert {package.lower() for package in IMAGE_PACKAGES} <= names
+    assert "markitdown" in names
+    for command in ("node", "rg", "fd"):
+        assert (
+            f"/usr/local/bin/{command}" in dockerfile or f"/search-tools/{command}" in dockerfile
+        ), command
 
 
 def test_materialize_states_what_copies_and_that_the_copy_is_not_the_source(
@@ -236,6 +328,27 @@ def test_materialize_states_what_copies_and_that_the_copy_is_not_the_source(
     assert "Agent Browser" not in materialize_declaration().description
 
 
+def test_a_narrowed_sessions_shell_names_only_the_tools_it_holds(tmp_path: Path) -> None:
+    """A Child narrowed to a shell has no ``materialize`` and no ``read_resource``, so its shell
+    is not told to copy a Resource or to cite one."""
+    registry = registry_of(ToolShape(environment=True), tmp_path)
+    pins = pins_of(ToolShape(environment=True))
+
+    def shell(**narrowing: Any) -> str:
+        composed = compose(registry, pins, **narrowing)
+        return {tool.name: tool for tool in composed.declarations}["bash"].description
+
+    whole = shell()
+    narrowed = shell(child=True, tool_names=("bash", "write"))
+    assert "materialize" in whole and "cite a source with read_resource" in whole
+    assert "materialize" not in narrowed and "read_resource" not in narrowed
+    assert "Knowledge-base documents are never files in it." in narrowed
+    kept = shell(child=True, tool_names=("bash", "materialize", "read"))
+    assert (
+        "materialize copies its resource_id" in kept and "cite a source with read_resource" in kept
+    )
+
+
 def test_a_workspace_with_no_resource_reading_has_nothing_to_copy(tmp_path: Path) -> None:
     """A copy takes the bytes of a Resource, and a Run that cannot read Resources holds none."""
     shape = ToolShape(resources=False, subagents=False, environment=True)
@@ -250,7 +363,10 @@ def test_read_resource_states_what_a_url_and_an_earlier_artifact_return(tmp_path
     read = publishing["read_resource"].description
 
     assert "registers the page as a Resource" in read
-    assert "no line offset or limit" in read
+    # Where to read is a line the model names, or a literal it asks to be located: the tool
+    # ranks nothing, and the copy to grep carries the same line numbers.
+    assert "find='text'" in read and "offset (a line number) and limit" in read
+    assert "materialize(format='markdown') and grep the copy" in read
     # The workspace read is a separate Tool and says where a Resource is read instead.
     assert "read_resource for a url or resource_id" in publishing["read"].description
     assert (
@@ -260,6 +376,20 @@ def test_read_resource_states_what_a_url_and_an_earlier_artifact_return(tmp_path
     # A Run that cannot publish has no earlier Artifact to reopen.
     without_publication = {tool.name: tool for tool in declared(ToolShape(), tmp_path)}
     assert "reopened by its resource_id" not in without_publication["read_resource"].description
+
+
+def test_no_description_offers_a_ranked_read_and_each_names_the_line_reading_that_replaced_it(
+    tmp_path: Path,
+) -> None:
+    shape = ToolShape(web=True, browser="plain", environment=True)
+    tools = {tool.name: tool for tool in declared(shape, tmp_path)}
+
+    for name in ("read_resource", "search_web", "materialize", "browser", "read"):
+        description = tools[name].description.lower()
+        assert "focus" not in description and "ranked" not in description, name
+    assert "find='...'" in tools["search_web"].description
+    assert "read_resource(offset=..., limit=...)" in tools["materialize"].description
+    assert "line numbers" in tools["materialize"].description
 
 
 def test_skill_declarations_need_no_owner_or_catalogue(tmp_path: Path, monkeypatch) -> None:
@@ -299,7 +429,7 @@ async def test_connection_acceptance_returns_only_the_stored_declaration() -> No
     store = AsyncMock()
     from dlightrag.application.connections.models import PinnedCatalogue
 
-    store.research_catalogues.return_value = [
+    store.run_catalogues.return_value = [
         PinnedCatalogue(binding=binding, tools=(catalogue,), label="Remote")
     ]
     mcp = AsyncMock()
@@ -307,7 +437,7 @@ async def test_connection_acceptance_returns_only_the_stored_declaration() -> No
         store=cast(Any, store), mcp=cast(Any, mcp), cipher=CredentialCipher(None)
     )
 
-    accepted = await connections.bind_research(owner_id="owner")
+    accepted = await connections.bind_run(owner_id="owner")
 
     assert accepted.bindings == (binding,)
     assert len(accepted.tools) == 1

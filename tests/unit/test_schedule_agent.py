@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import pytest
@@ -21,8 +21,9 @@ from dlightrag.agent_modules.schedules.tools import (
 from dlightrag.application.access.principal import UserContext, owner_id_from_user
 from dlightrag.application.config.sections import SchedulesSettings
 from dlightrag.application.schedules.agent import AgentSchedules, OwnerCallers
-from dlightrag.application.schedules.model import ScheduleState
+from dlightrag.application.schedules.model import ConfirmedIdentity, ScheduleState
 from dlightrag.application.schedules.service import ScheduleService
+from dlightrag.application.schedules.store import OWNER_IDENTITY_FRESH_FOR
 from tests.support.schedules import Clock, FakeScheduleStore
 
 NOW = datetime(2026, 12, 7, 10, 0, 20, tzinfo=UTC)
@@ -33,20 +34,27 @@ ERIN_OWNER = owner_id_from_user(ERIN)
 
 
 class Callers:
-    """Which caller each Run was submitted by."""
+    """Which caller each Run was submitted by, and when they presented it (the moment the tests start)."""
 
     def __init__(self) -> None:
         self.by_run: dict[str, UserContext] = {"run-dave": DAVE, "run-erin": ERIN}
 
-    async def caller_of(self, *, owner_id: str, run_id: str) -> UserContext | None:
-        return self.by_run.get(run_id)
+    async def caller_of(self, *, owner_id: str, run_id: str) -> ConfirmedIdentity | None:
+        user = self.by_run.get(run_id)
+        return None if user is None else ConfirmedIdentity(user=user, confirmed_at=NOW)
 
 
-def _agent(**settings: Any) -> tuple[AgentSchedules, ScheduleService, FakeScheduleStore]:
+def _agent(
+    *, checks: bool = False, **settings: Any
+) -> tuple[AgentSchedules, ScheduleService, FakeScheduleStore]:
     clock = Clock(NOW)
     store = FakeScheduleStore(clock)
     service = ScheduleService(
-        store=store, firer=cast(Any, None), settings=SchedulesSettings(**settings), clock=clock
+        store=store,
+        firer=cast(Any, None),
+        settings=SchedulesSettings(**settings),
+        checks_available=checks,
+        clock=clock,
     )
     agent = AgentSchedules(callers=Callers())
     agent.bind(service)
@@ -60,7 +68,6 @@ _CREATED: dict[str, Any] = {
     "zone": "Europe/Stockholm",
     "cron": "0 9 * * 1-5",
     "at": None,
-    "mode": "research",
     "target": "new_conversation",
 }
 
@@ -136,7 +143,7 @@ def _update(agent: AgentSchedules, schedule_id: str, run: str = "run-dave", **ch
     """An edit that names only what ``changes`` names."""
     owner = DAVE_OWNER if run == "run-dave" else ERIN_OWNER
     untouched: dict[str, Any] = dict.fromkeys(
-        ("name", "prompt", "workspaces", "mode", "zone", "cron", "at", "paused")
+        ("name", "prompt", "workspaces", "zone", "cron", "at", "paused")
     )
     return agent.update(
         owner_id=owner, run_id=run, schedule_id=schedule_id, **{**untouched, **changes}
@@ -240,7 +247,8 @@ async def test_the_agent_acts_as_the_owners_latest_human_turn_kept_one_per_owner
     assert store.principals == {DAVE_OWNER: refreshed, ERIN_OWNER: ERIN}
     assert store.schedules[record.schedule_id].principal == refreshed
     # The record is the owner's, whatever Run asks.
-    assert await callers.caller_of(owner_id=DAVE_OWNER, run_id="another-run") == refreshed
+    identity = await callers.caller_of(owner_id=DAVE_OWNER, run_id="another-run")
+    assert identity is not None and identity.user == refreshed
 
 
 async def test_an_identity_that_is_not_the_owners_is_not_kept() -> None:
@@ -256,7 +264,10 @@ async def test_what_the_agent_wrote_is_marked_and_an_owners_own_change_clears_th
 
     made = await _create(agent)
     assert store.schedules[made.schedule_id].changed_by == "agent"
-    assert schedule_payload(store.schedules[made.schedule_id])["changed_by"] == "agent"
+    assert (
+        schedule_payload(store.schedules[made.schedule_id], NOW, SchedulesSettings())["changed_by"]
+        == "agent"
+    )
 
     await _update(agent, made.schedule_id, paused=True)
     # Pausing leaves the mark as it was; the owner editing it takes the mark back.
@@ -301,7 +312,6 @@ async def test_a_schedule_that_starts_a_goal_is_the_owners_to_change_but_not_to_
     edits: list[dict[str, Any]] = [
         {"prompt": "Do something else."},
         {"workspaces": ("beta",)},
-        {"mode": "fast"},
         {"zone": "UTC"},
         {"cron": "0 9 * * 1"},
         {"at": datetime(2030, 1, 1, 9, 0)},
@@ -350,3 +360,151 @@ async def test_a_time_with_no_offset_is_read_on_the_named_zone_or_the_schedules_
 
     assert on_own_zone.at == datetime(2026, 12, 20, 8, 0, tzinfo=UTC)
     assert on_named_zone.at == datetime(2026, 12, 21, 14, 0, tzinfo=UTC)
+
+
+_WATCH: dict[str, Any] = {
+    "target": "same_conversation",
+    "cron": "*/10 * * * *",
+    "check": "python3 watch/check.py",
+}
+
+
+async def test_the_agent_attaches_and_removes_a_check_command_under_the_owners_rules() -> None:
+    agent, _service, store = _agent(checks=True)
+
+    made = await _create(agent, **_WATCH)
+
+    assert made.check == "python3 watch/check.py"
+    assert store.schedules[made.schedule_id].changed_by == "agent"
+    # A command's Schedule may recur at the check interval; without it the Run interval holds again.
+    refused = await _refusal(_update(agent, made.schedule_id, check=""))
+    assert refused.code == SCHEDULE_INVALID and "at least 60 minutes" in str(refused)
+    both = await _update(agent, made.schedule_id, check="", cron="0 * * * *")
+    assert both.check is None and both.cron == "0 * * * *"
+    again = await _update(agent, made.schedule_id, check="python3 watch/other.py")
+    assert again.check == "python3 watch/other.py"
+
+
+async def test_a_deployment_with_no_execution_environment_refuses_the_agents_command() -> None:
+    agent, _service, store = _agent(checks=False)
+
+    refused = await _refusal(_create(agent, **_WATCH))
+
+    assert refused.code == SCHEDULE_INVALID and "no execution environment" in str(refused)
+    assert store.schedules == {}
+
+
+async def test_a_schedule_that_starts_a_goal_is_not_given_a_command_by_the_agent() -> None:
+    agent, _service, store = _agent(checks=True)
+    made = await _create(agent, target="same_conversation")
+    store.schedules[made.schedule_id] = replace(
+        store.schedules[made.schedule_id], goal_max_rounds=3
+    )
+
+    refused = await _refusal(_update(agent, made.schedule_id, check="python3 watch/check.py"))
+
+    assert refused.code == SCHEDULE_STATE
+
+
+# ---------------------------------------------------------------------------
+# What the Agent makes on an identity is no newer than the identity: the stamp is when it was confirmed
+# ---------------------------------------------------------------------------
+
+
+def _agent_on_the_owners_latest_turn() -> tuple[
+    AgentSchedules, ScheduleService, FakeScheduleStore, Clock
+]:
+    clock = Clock(NOW)
+    store = FakeScheduleStore(clock)
+    service = ScheduleService(
+        store=store, firer=cast(Any, None), settings=SchedulesSettings(), clock=clock
+    )
+    agent = AgentSchedules(callers=OwnerCallers(store))
+    agent.bind(service)
+    return agent, service, store, clock
+
+
+async def test_a_schedule_the_agent_makes_carries_when_its_identity_was_confirmed_and_not_when_it_was_made() -> (
+    None
+):
+    agent, _service, store, clock = _agent_on_the_owners_latest_turn()
+    await OwnerCallers(store).remember(owner_id=DAVE_OWNER, caller=DAVE)  # the owner's turn, at NOW
+    clock.now = NOW + timedelta(hours=7)  # a long Run: the Agent makes it hours after they wrote
+
+    record = await agent.create(owner_id=DAVE_OWNER, run_id="a-run", **_CREATED)
+
+    stored = store.schedules[record.schedule_id]
+    assert stored.principal_stamped_at == NOW
+    assert stored.created_at == stored.updated_at == NOW + timedelta(hours=7)
+
+
+async def test_what_the_agent_edits_and_resumes_is_stamped_when_its_identity_was_confirmed_too() -> (
+    None
+):
+    agent, _service, store, clock = _agent_on_the_owners_latest_turn()
+    callers = OwnerCallers(store)
+    await callers.remember(owner_id=DAVE_OWNER, caller=DAVE)
+    made = await agent.create(owner_id=DAVE_OWNER, run_id="a-run", **_CREATED)
+    paused = await agent.update(
+        owner_id=DAVE_OWNER, run_id="a-run", schedule_id=made.schedule_id,
+        name=None, prompt=None, workspaces=None, zone=None, cron=None, at=None, paused=True,
+    )  # fmt: skip
+    assert paused.state == "paused"
+
+    clock.now = NOW + timedelta(hours=5)
+    renewed = DAVE.model_copy(update={"claims": {"iss": "https://issuer", "n": 2}})
+    await callers.remember(owner_id=DAVE_OWNER, caller=renewed)  # they write again at +5h
+    clock.now = NOW + timedelta(hours=9)  # and the Agent acts at +9h
+    await agent.update(
+        owner_id=DAVE_OWNER, run_id="a-run", schedule_id=made.schedule_id,
+        name="Renamed", prompt=None, workspaces=None, zone=None, cron=None, at=None, paused=None,
+    )  # fmt: skip
+    edited = store.schedules[made.schedule_id]
+    assert edited.principal == renewed
+    assert edited.principal_stamped_at == NOW + timedelta(hours=5)
+    assert edited.updated_at == NOW + timedelta(hours=9)
+
+    await agent.update(
+        owner_id=DAVE_OWNER, run_id="a-run", schedule_id=made.schedule_id,
+        name=None, prompt=None, workspaces=None, zone=None, cron=None, at=None, paused=False,
+    )  # fmt: skip
+    resumed = store.schedules[made.schedule_id]
+    assert resumed.state is ScheduleState.ACTIVE
+    assert resumed.principal_stamped_at == NOW + timedelta(hours=5)
+    assert resumed.resumed_at == NOW + timedelta(hours=9)
+
+
+async def test_what_a_person_makes_edits_and_resumes_is_stamped_when_they_do() -> None:
+    _agent, service, store, clock = _agent_on_the_owners_latest_turn()
+    clock.now = NOW + timedelta(hours=3)
+
+    made = await service.create(DAVE, **{k: v for k, v in _CREATED.items() if k != "at"})
+    assert made.principal_stamped_at == NOW + timedelta(hours=3)
+
+    clock.now = NOW + timedelta(hours=4)
+    edited = await service.update(DAVE, made.schedule_id, name="Renamed")
+    assert edited is not None and edited.principal_stamped_at == NOW + timedelta(hours=4)
+
+    await service.pause(DAVE, made.schedule_id)
+    clock.now = NOW + timedelta(hours=6)
+    resumed = await service.resume(DAVE, made.schedule_id)
+    assert resumed is not None and resumed.principal_stamped_at == NOW + timedelta(hours=6)
+
+
+async def test_an_identity_over_a_day_old_is_no_ones_latest_turn_and_the_agent_makes_nothing_on_it() -> (
+    None
+):
+    agent, _service, store, clock = _agent_on_the_owners_latest_turn()
+    await OwnerCallers(store).remember(owner_id=DAVE_OWNER, caller=DAVE)
+
+    clock.now = NOW + OWNER_IDENTITY_FRESH_FOR - timedelta(seconds=1)
+    made = await agent.create(
+        owner_id=DAVE_OWNER, run_id="a-run", **_CREATED
+    )  # still the latest turn
+    assert store.schedules[made.schedule_id].principal_stamped_at == NOW
+
+    assert OWNER_IDENTITY_FRESH_FOR == timedelta(days=1)  # not a setting: whose latest turn it was
+    clock.now = NOW + OWNER_IDENTITY_FRESH_FOR  # as old as a day: the Agent acts under none
+    refusal = await _refusal(agent.create(owner_id=DAVE_OWNER, run_id="a-run", **_CREATED))
+    assert refusal.code == SCHEDULE_UNAVAILABLE
+    assert list(store.schedules) == [made.schedule_id]

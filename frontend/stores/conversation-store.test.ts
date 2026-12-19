@@ -23,7 +23,7 @@ function summary(id: string, updated = '2026-08-20T00:00:00Z'): ConversationSumm
 }
 
 function history(id: string): ConversationHistory {
-  return {conversation: summary(id), turns: [], commands: [], nextCursor: null};
+  return {conversation: summary(id), turns: [], commands: [], messages: [], independent: false, nextCursor: null};
 }
 
 function page(items: ConversationSummary[], nextCursor: string | null = null): ConversationPage {
@@ -46,7 +46,6 @@ function turn(number: number) {
     usage: {},
     errorKind: null,
     errorMessage: null,
-    childCount: 0,
     answerSequence: null,
     feedback: null,
     createdAt: '2026-08-20T00:00:00Z',
@@ -265,7 +264,7 @@ test('message history traverses 205 turns by prepend with coalescing and overlap
           {length: page.end - page.start + 1},
           (_, index) => turn(page.start + index),
         ),
-        commands: [],
+        commands: [], messages: [], independent: false,
         nextCursor: page.next,
       };
     },
@@ -294,7 +293,7 @@ test('a recent refresh replaces a disconnected loaded range and restores its old
         turns: request === 1
           ? Array.from({length: 40}, (_, index) => turn(index + 1))
           : Array.from({length: 40}, (_, index) => turn(index + 51)),
-        commands: [],
+        commands: [], messages: [], independent: false,
         nextCursor: request === 1 ? null : 'before-51',
       };
     },
@@ -323,7 +322,7 @@ for (const asked of ['before', 'during'] as const) {
           if (cursor === null) {
             recentRequests += 1;
             if (recentRequests === 1) {
-              return {conversation: summary(id), turns: [turn(41), turn(42)], commands: [], nextCursor: 'before-41'};
+              return {conversation: summary(id), turns: [turn(41), turn(42)], commands: [], messages: [], independent: false, nextCursor: 'before-41'};
             }
             return refresh.promise;
           }
@@ -343,11 +342,11 @@ for (const asked of ['before', 'during'] as const) {
         olderLoad = store.loadOlderMessages();
       }
       const landRefresh = async (): Promise<void> => {
-        refresh.resolve({conversation: summary('one'), turns: [turn(42), turn(43)], commands: [], nextCursor: 'before-42'});
+        refresh.resolve({conversation: summary('one'), turns: [turn(42), turn(43)], commands: [], messages: [], independent: false, nextCursor: 'before-42'});
         assert.equal(await refreshing, 'ready');
       };
       const landOlder = async (): Promise<void> => {
-        older.resolve({conversation: summary('one'), turns: [turn(40)], commands: [], nextCursor: null});
+        older.resolve({conversation: summary('one'), turns: [turn(40)], commands: [], messages: [], independent: false, nextCursor: null});
         await olderLoad;
       };
       if (landing === 'refresh first') {
@@ -378,7 +377,7 @@ test('a refresh that cannot join the loaded range drops the older page it was ex
       if (cursor === null) {
         recentRequests += 1;
         if (recentRequests === 1) {
-          return {conversation: summary(id), turns: [turn(41), turn(42)], commands: [], nextCursor: 'before-41'};
+          return {conversation: summary(id), turns: [turn(41), turn(42)], commands: [], messages: [], independent: false, nextCursor: 'before-41'};
         }
         return refresh.promise;
       }
@@ -390,9 +389,9 @@ test('a refresh that cannot join the loaded range drops the older page it was ex
 
   const refreshing = store.refreshActive();
   const olderLoad = store.loadOlderMessages();
-  refresh.resolve({conversation: summary('one'), turns: [turn(90), turn(91)], commands: [], nextCursor: 'before-90'});
+  refresh.resolve({conversation: summary('one'), turns: [turn(90), turn(91)], commands: [], messages: [], independent: false, nextCursor: 'before-90'});
   await refreshing;
-  older.resolve({conversation: summary('one'), turns: [turn(40)], commands: [], nextCursor: null});
+  older.resolve({conversation: summary('one'), turns: [turn(40)], commands: [], messages: [], independent: false, nextCursor: null});
   await olderLoad;
 
   assert.equal(olderSignal?.aborted, true);
@@ -593,4 +592,47 @@ test('a read that fails after the view has moved on is as stale as one that succ
   assert.equal(await failing, 'stale');
   assert.equal(store.viewState, 'ready');
   assert.equal(store.activeConversationId, 'two');
+});
+
+function message(id: string, sequence: number, direction: 'received' | 'sent' = 'received') {
+  return {
+    messageId: id,
+    sequence,
+    direction,
+    otherConversationId: 'other',
+    otherTitle: 'Other',
+    text: `Text of ${id}`,
+    wake: false,
+    createdAt: '2026-08-20T00:00:00Z',
+  };
+}
+
+test('messages between conversations join the loaded range once and in order across pages', async () => {
+  const pages = new Map<string | null, ConversationHistory>([
+    [null, {
+      ...history('one'), turns: [turn(10)], nextCursor: 'before-10',
+      messages: [message('m-9', 9), message('m-12', 12, 'sent')],
+    }],
+    ['before-10', {
+      ...history('one'), turns: [turn(5)], nextCursor: null,
+      // The page that holds the older turns holds the older messages, and one of them again.
+      messages: [message('m-3', 3), message('m-9', 9)],
+    }],
+  ]);
+  const store = new ConversationStore(api({
+    history: async (_id, cursor) => pages.get(cursor ?? null) ?? history('one'),
+  }));
+
+  await store.open('one');
+  assert.deepEqual(store.messages.map((item) => item.messageId), ['m-9', 'm-12']);
+  await store.loadOlderMessages();
+  assert.deepEqual(store.messages.map((item) => item.messageId), ['m-3', 'm-9', 'm-12']);
+
+  // A refresh that joins the loaded range keeps what was read and adds what arrived.
+  pages.set(null, {
+    ...history('one'), turns: [turn(10)], nextCursor: 'before-10',
+    messages: [message('m-9', 9), message('m-12', 12, 'sent'), message('m-14', 14)],
+  });
+  await store.refreshActive();
+  assert.deepEqual(store.messages.map((item) => item.messageId), ['m-3', 'm-9', 'm-12', 'm-14']);
 });

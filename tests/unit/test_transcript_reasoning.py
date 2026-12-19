@@ -18,16 +18,16 @@ from dlightrag.application.answer.service.transcript import (
     PUBLIC_REASONING_MAX_CHARS,
     public_transcript_message,
 )
-from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER, ProtectedTextIndex
-from tests.unit.test_answer_service import (
-    _NOW,
-    _OWNER,
-    _PROTECTED_PARAGRAPH,
-    _protected_index,
-    _record,
-    _service,
-    _Store,
+from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER
+from tests.support.answer_service import (
+    ANSWER_NOW,
+    ANSWER_OWNER,
+    FakeRunStore,
+    build_answer_service,
+    run_record,
 )
+from tests.support.reader_gate import reader_of
+from tests.unit.test_answer_service import _PROTECTED_PARAGRAPH, _protected_index
 
 _PRIVATE_REASONING = "The ledger note names the account; I will not quote it in the answer."
 
@@ -69,7 +69,7 @@ def test_the_store_projects_assistant_reasoning_raw(payload_json: Any) -> None:
         payload_json=payload_json,
         entry_type="assistant_message",
         sequence=7,
-        timestamp=_NOW,
+        timestamp=ANSWER_NOW,
     )
 
     assert message is not None
@@ -82,7 +82,7 @@ def test_the_store_projects_an_absent_reasoning_as_empty_text() -> None:
         payload_json={"content": "ok", "stop_reason": "stop"},
         entry_type="assistant_message",
         sequence=7,
-        timestamp=_NOW,
+        timestamp=ANSWER_NOW,
     )
 
     assert message is not None
@@ -99,7 +99,7 @@ def test_the_store_keeps_protected_text_in_reasoning_unmasked() -> None:
         },
         entry_type="assistant_message",
         sequence=7,
-        timestamp=_NOW,
+        timestamp=ANSWER_NOW,
     )
 
     assert message is not None
@@ -109,9 +109,7 @@ def test_the_store_keeps_protected_text_in_reasoning_unmasked() -> None:
 @pytest.mark.parametrize("include_reasoning", [False, True], ids=["default", "activity"])
 def test_the_default_projection_states_no_reasoning(include_reasoning: bool) -> None:
     projected = public_transcript_message(
-        _stored_assistant(),
-        protected_skill_documents=frozenset(),
-        include_reasoning=include_reasoning,
+        _stored_assistant(), include_reasoning=include_reasoning, reader=reader_of()
     )
 
     if include_reasoning:
@@ -122,11 +120,13 @@ def test_the_default_projection_states_no_reasoning(include_reasoning: bool) -> 
 
 async def test_the_activity_page_states_masked_reasoning() -> None:
     """The activity page is the reader surface; a protected document's words are gated there."""
-    store = _Store(run=_record(status="running", accepted_input=_STORED_RUN))
+    store = FakeRunStore(run=run_record(status="running", accepted_input=_STORED_RUN))
     store.transcript_rows = (_stored_assistant(f"I read the document: {_PROTECTED_PARAGRAPH}"),)
-    service = _service(store=store, protected_text=_protected_index().mask)
+    service = build_answer_service(store=store)
 
-    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(
+        owner_id=ANSWER_OWNER, run_id="run-1", limit=10, reader=reader_of(_protected_index())
+    )
 
     assert page is not None
     (message,) = page.messages
@@ -137,11 +137,13 @@ async def test_the_activity_page_states_masked_reasoning() -> None:
 async def test_the_activity_page_bounds_reasoning_without_marking_the_cut() -> None:
     reasoning = "the ledger reconciles in two passes. " * 300
     assert len(reasoning) > PUBLIC_REASONING_MAX_CHARS
-    store = _Store(run=_record(status="running", accepted_input=_STORED_RUN))
+    store = FakeRunStore(run=run_record(status="running", accepted_input=_STORED_RUN))
     store.transcript_rows = (_stored_assistant(reasoning),)
-    service = _service(store=store, protected_text=ProtectedTextIndex.empty().mask)
+    service = build_answer_service(store=store)
 
-    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(
+        owner_id=ANSWER_OWNER, run_id="run-1", limit=10, reader=reader_of()
+    )
 
     assert page is not None
     (message,) = page.messages
@@ -154,11 +156,13 @@ async def test_the_activity_page_bounds_reasoning_without_marking_the_cut() -> N
 async def test_the_activity_page_states_no_reasoning_key_when_there_is_none(
     reasoning: str | None,
 ) -> None:
-    store = _Store(run=_record(status="running", accepted_input=_STORED_RUN))
+    store = FakeRunStore(run=run_record(status="running", accepted_input=_STORED_RUN))
     store.transcript_rows = (_stored_assistant(reasoning),)
-    service = _service(store=store, protected_text=ProtectedTextIndex.empty().mask)
+    service = build_answer_service(store=store)
 
-    page = await service.observation.activity_page(owner_id=_OWNER, run_id="run-1", limit=10)
+    page = await service.observation.activity_page(
+        owner_id=ANSWER_OWNER, run_id="run-1", limit=10, reader=reader_of()
+    )
 
     assert page is not None
     (message,) = page.messages
@@ -168,11 +172,13 @@ async def test_the_activity_page_states_no_reasoning_key_when_there_is_none(
 async def test_the_transcript_tail_states_no_reasoning() -> None:
     """The tail is a transport-neutral reader surface: the store row's reasoning stops here."""
 
-    store = _Store(run=_record(status="succeeded", accepted_input=_STORED_RUN))
+    store = FakeRunStore(run=run_record(status="succeeded", accepted_input=_STORED_RUN))
     store.transcript_rows = (_stored_assistant(),)
-    service = _service(store=store, protected_text=ProtectedTextIndex.empty().mask)
+    service = build_answer_service(store=store)
 
-    tail = await service.observation.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
+    tail = await service.observation.transcript_tail(
+        owner_id=ANSWER_OWNER, run_id="run-1", limit=10, reader=reader_of()
+    )
 
     assert tail is not None
     (message,) = tail.messages
@@ -182,8 +188,8 @@ async def test_the_transcript_tail_states_no_reasoning() -> None:
 
 async def test_the_transcript_tail_states_no_reasoning_from_a_fallback_history() -> None:
     """A Run with no stored turn yet projects its accepted history; no reasoning may ride along."""
-    store = _Store(
-        run=_record(
+    store = FakeRunStore(
+        run=run_record(
             status="succeeded",
             accepted_input={
                 "query": "why?",
@@ -198,9 +204,11 @@ async def test_the_transcript_tail_states_no_reasoning_from_a_fallback_history()
             result={"answer": "The settled answer."},
         )
     )
-    service = _service(store=store, protected_text=ProtectedTextIndex.empty().mask)
+    service = build_answer_service(store=store)
 
-    tail = await service.observation.transcript_tail(owner_id=_OWNER, run_id="run-1", limit=10)
+    tail = await service.observation.transcript_tail(
+        owner_id=ANSWER_OWNER, run_id="run-1", limit=10, reader=reader_of()
+    )
 
     assert tail is not None
     assert all("reasoning" not in message for message in tail.messages)
@@ -208,17 +216,17 @@ async def test_the_transcript_tail_states_no_reasoning_from_a_fallback_history()
 
 
 async def test_the_child_observation_states_no_reasoning() -> None:
-    store = _Store(run=_record(status="running"))
+    store = FakeRunStore(run=run_record(status="running"))
     store.child_session_rows["child-1"] = {
         "child_session_id": "child-1",
         "status": "running",
         "objective": "inspect sources",
     }
     store.transcript_rows = (_stored_assistant(),)
-    service = _service(store=store, protected_text=ProtectedTextIndex.empty().mask)
+    service = build_answer_service(store=store)
 
     observation = await service.observation.child(
-        owner_id=_OWNER, run_id="run-1", child_session_id="child-1"
+        owner_id=ANSWER_OWNER, run_id="run-1", child_session_id="child-1", reader=reader_of()
     )
 
     assert observation is not None
@@ -228,12 +236,12 @@ async def test_the_child_observation_states_no_reasoning() -> None:
 
 
 async def test_transcript_search_hits_state_no_reasoning() -> None:
-    store = _Store(run=_record(status="succeeded"))
+    store = FakeRunStore(run=run_record(status="succeeded"))
     store.transcript_rows = ({**_stored_assistant(), "content": "Checked the filings."},)
-    service = _service(store=store, protected_text=ProtectedTextIndex.empty().mask)
+    service = build_answer_service(store=store)
 
     answer = await service.observation.search_traces(
-        owner_id=_OWNER, run_id="run-1", query="filings"
+        owner_id=ANSWER_OWNER, run_id="run-1", query="filings", reader=reader_of()
     )
 
     assert answer is not None

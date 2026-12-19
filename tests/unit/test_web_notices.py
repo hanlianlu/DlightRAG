@@ -358,18 +358,21 @@ async def test_mark_read_and_mark_all_read_up_to_opened_seq(
     assert any("Third" in t and not read for t, read in by_title.items())
     assert all(read for t, read in by_title.items() if "Third" not in t)
 
-    # Also accepts `opened_seq` alias; rejects empty/ambiguous payload.
-    mark_alias = await client.post(
+    # A second read up to the newest opening takes the rest. The body names `up_to_opened_seq` and nothing else.
+    mark_rest = await client.post(
         "/web/api/notices/read",
-        json={"opened_seq": after[0]["opened_seq"]},
+        json={"up_to_opened_seq": after[0]["opened_seq"]},
         headers=_as(_ALICE, client),
     )
-    assert mark_alias.status_code == 204
+    assert mark_rest.status_code == 204
     assert (await client.get("/web/api/notices/summary", headers=_as(_ALICE))).json() == {
         "unread": {"action": 0, "alert": 0, "info": 0}
     }
-    bad_body = await client.post("/web/api/notices/read", json={}, headers=_as(_ALICE, client))
-    assert bad_body.status_code == 422
+    for refused in ({}, {"opened_seq": after[0]["opened_seq"]}):
+        bad_body = await client.post(
+            "/web/api/notices/read", json=refused, headers=_as(_ALICE, client)
+        )
+        assert bad_body.status_code == 422
 
 
 @pytest.mark.asyncio

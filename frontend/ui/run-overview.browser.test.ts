@@ -356,7 +356,7 @@ it('marks the agent on show in the bar, the legend and the ledger, with no row c
   expect(agentRow(element, 'main')!.hasAttribute('aria-current')).to.equal(false);
 
   // A ledger row navigates to its agent's page; it is not an expand/next control, so no chevron.
-  expect(agentRow(element, 'child-1')!.querySelector('[class*="rowDisclosure"]')).to.equal(null);
+  expect(agentRow(element, 'child-1')!.querySelector('[class*="rowDisclosure"]') === null).to.equal(true);
   expect(agentRow(element, 'child-1')!.textContent).to.not.contain('>');
   expect(agentRow(element, 'child-1')!.querySelectorAll('svg').length, 'only the state glyph remains')
     .to.equal(1);
@@ -426,7 +426,7 @@ it('says a running Run has delivered nothing yet, and a failed one delivered not
   expect(text(running.querySelector<HTMLElement>('[data-delivery]')!)).to.contain(
     'The Run is still going, so nothing is delivered yet.',
   );
-  expect(running.querySelector('[data-delivery-counts]'), 'a running Run has no verdict to number').to.equal(null);
+  expect(running.querySelector('[data-delivery-counts]') === null, 'a running Run has no verdict to number').to.equal(true);
 
   const failed = await mount(await readOverview(), {
     run: run({status: 'failed'}),
@@ -436,7 +436,7 @@ it('says a running Run has delivered nothing yet, and a failed one delivered not
   expect(text(failed.querySelector<HTMLElement>('[data-delivery]')!)).to.contain(
     'The Run failed, so nothing was delivered.',
   );
-  expect(failed.querySelector('[data-delivery]')!.querySelector('[aria-label*="Attested"]')).to.equal(null);
+  expect(failed.querySelector('[data-delivery]')!.querySelector('[aria-label*="Attested"]') === null).to.equal(true);
 });
 
 it('states what a delivered Run published, with its Attestation records and issues', async () => {
@@ -481,8 +481,8 @@ it('states what a delivered Run published, with its Attestation records and issu
   expect(delivery.querySelector('[data-delivery-count="sources"] dd')!.textContent).to.equal('2');
   expect(delivery.querySelector('[data-delivery-count="artifacts"] dd')!.textContent).to.equal('3');
   // A pre-delivery warning is not a number of checks: the Run quality line owns that count.
-  expect(delivery.querySelector('[data-delivery-count="checks"]'), 'no delivery-checks stat').to.equal(null);
-  expect(delivery.querySelector('[data-delivery-text-only]')).to.equal(null);
+  expect(delivery.querySelector('[data-delivery-count="checks"]') === null, 'no delivery-checks stat').to.equal(true);
+  expect(delivery.querySelector('[data-delivery-text-only]') === null).to.equal(true);
   expect(delivery.querySelectorAll('[data-artifact]').length).to.equal(3);
   expect(text(delivery)).to.contain('File summary');
   expect(text(delivery)).to.contain('Attested by research-report');
@@ -503,10 +503,10 @@ it('draws a source count only when there are sources', async () => {
     lead: listed('main'),
   });
   const delivery = element.querySelector<HTMLElement>('[data-delivery]')!;
-  expect(delivery.querySelector('[data-delivery-count="sources"]')).to.equal(null);
+  expect(delivery.querySelector('[data-delivery-count="sources"]') === null).to.equal(true);
   expect(delivery.querySelector('[data-delivery-count="artifacts"] dd')!.textContent).to.equal('1');
   expect(delivery.querySelectorAll('[data-artifact]').length).to.equal(1);
-  expect(delivery.querySelector('[data-delivery-text-only]')).to.equal(null);
+  expect(delivery.querySelector('[data-delivery-text-only]') === null).to.equal(true);
 });
 
 it('says a text-only answer in one quiet line, with no zero counts and no empty list', async () => {
@@ -516,8 +516,8 @@ it('says a text-only answer in one quiet line, with no zero counts and no empty 
     lead: listed('main'),
   });
   const delivery = element.querySelector<HTMLElement>('[data-delivery]')!;
-  expect(delivery.querySelector('[data-delivery-counts]'), 'nothing to count').to.equal(null);
-  expect(delivery.querySelector('[data-artifacts]'), 'no empty artifact list').to.equal(null);
+  expect(delivery.querySelector('[data-delivery-counts]') === null, 'nothing to count').to.equal(true);
+  expect(delivery.querySelector('[data-artifacts]') === null, 'no empty artifact list').to.equal(true);
   const sentence = delivery.querySelector<HTMLElement>('[data-delivery-text-only]')!;
   expect(text(sentence)).to.equal('Text-only answer: no cited sources or published files.');
   expect(sentence.classList.contains('dl-note'), 'a quiet line is the design system\'s').to.equal(true);
@@ -574,8 +574,8 @@ it('orders findings failed, degraded, redirected, repeated, delivery — and rai
   const toggle = head.querySelector<HTMLButtonElement>('[data-quality-toggle]')!;
   // The toggle is section chrome in the head's trailing slot, and its label carries no count: the
   // calm line above already states it.
-  expect(toggle.parentElement, 'the toggle sits in the section head').to.equal(head);
-  expect(head.querySelector('#run-overview-quality')).to.not.equal(null);
+  expect(toggle.parentElement === head, 'the toggle sits in the section head').to.equal(true);
+  expect(head.querySelector('#run-overview-quality') !== null).to.equal(true);
   expect(toggle.textContent!.trim()).to.equal('Show details');
   expect(toggle.textContent!).to.not.contain('5');
   expect(toggle.getAttribute('aria-expanded')).to.equal('false');
@@ -589,7 +589,7 @@ it('orders findings failed, degraded, redirected, repeated, delivery — and rai
   expect(details.hidden).to.equal(false);
   expect(toggle.getAttribute('aria-expanded')).to.equal('true');
   expect(toggle.textContent!.trim()).to.equal('Hide details');
-  expect(quality.querySelector('#run-overview-quality-details')).to.equal(details);
+  expect(quality.querySelector('#run-overview-quality-details') === details).to.equal(true);
   expect(toggle.getAttribute('aria-controls')).to.equal('run-overview-quality-details');
   // Closing puts the section back to its head and calm line.
   toggle.click();
@@ -652,10 +652,10 @@ it('states a clean Run as one calm line, with nothing to open', async () => {
   expect(text(quality.querySelector<HTMLElement>('[data-quality-line]')!)).to.equal(
     'The Run completed with nothing to flag.',
   );
-  expect(quality.querySelector('[data-quality-toggle]'), 'nothing to disclose on a clean Run').to.equal(null);
-  expect(quality.querySelector('[data-quality-head] button'), 'the head is alone').to.equal(null);
-  expect(quality.querySelector('#run-overview-quality-details')).to.equal(null);
-  expect(element.querySelector('[data-attention-empty]')).to.equal(null);
+  expect(quality.querySelector('[data-quality-toggle]') === null, 'nothing to disclose on a clean Run').to.equal(true);
+  expect(quality.querySelector('[data-quality-head] button') === null, 'the head is alone').to.equal(true);
+  expect(quality.querySelector('#run-overview-quality-details') === null).to.equal(true);
+  expect(element.querySelector('[data-attention-empty]') === null).to.equal(true);
   expect(text(quality)).to.not.contain('Failed');
 });
 
@@ -675,7 +675,7 @@ it('says when it is still reading, and when the read failed', async () => {
   expect(text(failed.querySelector<HTMLElement>('[data-overview-failed]')!)).to.equal(
     'The Run overview could not be read.',
   );
-  expect(failed.querySelector('[data-composition]')).to.equal(null);
+  expect(failed.querySelector('[data-composition]') === null).to.equal(true);
 });
 
 it('draws its copy in the language showing, placeholders included', async () => {

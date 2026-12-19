@@ -650,6 +650,7 @@ class ProposedWrite(_Strict):
     body: str
     targets: list[int] = Field(default_factory=list)
     quote: str | None = None
+    scope: str | None = None
 
 
 class RunRecord(_Strict):
@@ -755,6 +756,7 @@ async def run_one(
                 handles=request.handles,
                 record_limit=case.record_limit,
                 owner_words=request.owner_words,
+                scopes=request.scopes,
             )
         ]
         quotes_dropped = sum(

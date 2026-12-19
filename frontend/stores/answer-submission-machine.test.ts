@@ -19,7 +19,7 @@ const accepted = {
     turnId: 't1', turnNumber: 1, answerRunId: 'run-1', submissionId: 'submission-1',
     status: 'queued' as const, cancelRequested: false, userText: 'Question', assistantText: '',
     userAttachments: [], steeringMessages: [], presentation: null, usage: {},
-    errorKind: null, errorMessage: null, childCount: 0, answerSequence: null, feedback: null, createdAt: '',
+    errorKind: null, errorMessage: null, answerSequence: null, feedback: null, createdAt: '',
   },
 } as AcceptedAnswer;
 const intent = {
@@ -27,7 +27,6 @@ const intent = {
   conversationId: 'c1',
   query: 'Question',
   workspaces: ['default'],
-  mode: null,
 };
 
 function lease(): AttachmentLease & {accepted: number; restored: number; discarded: number} {

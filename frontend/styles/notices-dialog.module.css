@@ -111,10 +111,8 @@
 
   .meta {
     align-items: center;
-    color: var(--color-text-muted);
     display: flex;
     flex-wrap: wrap;
-    font-size: var(--font-size-caption);
     gap: var(--space-tight);
   }
 

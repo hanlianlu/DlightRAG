@@ -336,7 +336,7 @@ export class DlConversationList extends LightElement {
               </span>
               ${conversation.forkedFromTitle ? html`
                 <span
-                  class="conversation-lineage"
+                  class="dl-note conversation-lineage"
                   title=${msg('Forked from another conversation', {id: 'conversationList.forkedFromTitle'})}
                 >
                   ${msg(str`Forked from ${conversation.forkedFromTitle}`, {id: 'conversationList.forkedFrom'})}
@@ -370,7 +370,7 @@ export class DlConversationList extends LightElement {
           `}
           ${conversation.forkedFromTitle ? html`
             <span
-              class="conversation-lineage"
+              class="dl-note conversation-lineage"
               title=${msg('Forked from another conversation', {id: 'conversationList.forkedFromTitle'})}
             >
               ${msg(str`Forked from ${conversation.forkedFromTitle}`, {id: 'conversationList.forkedFrom'})}

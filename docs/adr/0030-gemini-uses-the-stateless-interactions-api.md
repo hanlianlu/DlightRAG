@@ -31,10 +31,10 @@ Three facts shape the move:
    responses (55 days by default on paid tiers), and `previous_interaction_id`
    continues from them. DlightRAG's Sessions already own history, forks, compaction,
    crash replay and switching providers.
-3. google-genai 2.25's `GenerationConfig` for Interactions has no `temperature` or
-   `top_p` (Google's guides still mention `temperature`; the SDK the wire is built
-   from has no field for it), and names thinking by level (`minimal`, `low`, `medium`,
-   `high`), none of which turns it off.
+3. google-genai's `GenerationConfig` for Interactions carries `temperature` and
+   `top_p` only as deprecated fields (Google's guides still mention `temperature`),
+   and names thinking by level (`minimal`, `low`, `medium`, `high`, `xhigh`), none of
+   which turns it off.
 
 ## Decision
 
@@ -55,7 +55,6 @@ Assistant Entry's `provider_state`, bound to the invocation identity. The same
 invocation resends them verbatim and in their original order, after checking them
 against the entry's canonical text and calls; a malformed or contradicting replay
 fails. Another invocation sees only the canonical text and calls.
-`ToolCall.thought_signature` is gone.
 
 **A stream is assembled from its deltas.** The completed event carries status and
 usage, not steps, so a streamed turn is built from its step starts and deltas: a
@@ -73,8 +72,8 @@ levels Google's documentation lists for that model: `gemini-4-hydrogen` takes `l
 Gemini model gets only the four levels every model accepts (`minimal` to `high`), and a
 higher request clamps to `high`, because an older model answers `xhigh` with a 400.
 
-**No sampling parameters.** A configured `temperature` on a Gemini model or a Gemini
-chat reranker fails settings validation. Internal defaults written for other
+**No sampling parameters.** A configured `temperature` on a Gemini model fails
+settings validation (`ModelSettings`). Internal defaults written for other
 providers, such as the image probe's temperature 0, are never sent.
 
 **Narrow options, parity outputs.** `model_kwargs` accept `safety_settings` and
@@ -109,19 +108,10 @@ other provider reports reasoning and as Google bills it, beside `prompt_tokens`,
 
 ## Consequences
 
-Development Sessions recorded through `generateContent` replay as canonical text and
-calls; that data is reset, not migrated.
-
-google-genai's Interactions client reads `HttpRetryOptions.attempts` as its retry
-count, though google-genai documents attempts as including the first request, and
-google-genai raises an `attempts` of 0 to 1 before that client reads it. The adapter
-passes `max_retries` through the public option, so a Gemini request retries at least
-once; a request-count test pins this for the next SDK upgrade.
-
-A completion or stream without tools returns only text, so a Fast turn on Gemini keeps
-no thought steps, and its next request repeats only the canonical answer.
+`HttpRetryOptions.attempts` counts the first request, so the adapter passes
+`max_retries + 1` and a Gemini request is retried `max_retries` times, none when it is
+0; a request-count test pins this for the next SDK upgrade.
 
 The offline tests pin the REST contract against Google's documented shapes. A live key
 must still confirm what they cannot: the shape of real HTTP error bodies and of in-band
-error codes, whether Gemini accepts a same-model history whose Fast turns lack thought
-steps, and which JSON Schema keywords the structured output honors.
+error codes, and which JSON Schema keywords the structured output honors.

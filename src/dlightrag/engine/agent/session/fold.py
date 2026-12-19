@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Fold canonical session entries into one derived working context.
 
-Durable Research rebuilds this projection from the selected session head before
+The durable agent rebuilds this projection from the selected session head before
 every provider call. In-process callers without a Repository may append exchanges
 to the same bounded projection directly.
 """
@@ -120,11 +120,6 @@ def superseded_questions(entries: Sequence[SessionEntry]) -> frozenset[EntryId]:
     return frozenset(superseded)
 
 
-def without_open_question(entries: Sequence[SessionEntry]) -> Sequence[SessionEntry]:
-    """The entries without the question still being answered: a User Entry no Assistant followed."""
-    return entries[:-1] if entries and isinstance(entries[-1], UserMessageEntry) else entries
-
-
 def fold_entries(entries: Sequence[SessionEntry]) -> list[dict[str, Any]]:
     """Fold ordered non-projection entries into model-context messages.
 
@@ -175,50 +170,6 @@ def project_session_messages(
         )
     messages.extend(fold_entries(retained))
     return messages
-
-
-def conversation_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """What was asked and what was answered, without the work in between.
-
-    A Research turn's projection also carries each tool call and result, and the
-    provider state behind its answer. A call that only continues the conversation,
-    as routing and Fast do, is handed none of it: hundreds of kilobytes it does not
-    need, and unfinished work a model may take up instead of its own task.
-
-    The images its tools viewed are what the answer saw, so they stay: as durable
-    attachments of the latest user message before them — the question, or a steer,
-    the turn was answering — which the Run hydrates and a provider shows, each under
-    its own name, as images of that message. Content stays as written, so a reader of
-    words alone sees no difference.
-    """
-    conversation: list[dict[str, Any]] = []
-    viewed: list[dict[str, Any]] = []
-    for message in messages:
-        role = message.get("role")
-        if role == "tool":
-            viewed.extend(dict(attachment) for attachment in message.get("attachments") or ())
-            continue
-        if role not in {"user", "assistant"} or message.get("tool_calls"):
-            continue
-        _attach_viewed(conversation, viewed)
-        if message.get("content"):
-            conversation.append({"role": role, "content": message["content"]})
-    _attach_viewed(conversation, viewed)
-    return conversation
-
-
-def _attach_viewed(conversation: list[dict[str, Any]], viewed: list[dict[str, Any]]) -> None:
-    """Move the images a turn's tools viewed onto the user message that turn answered.
-
-    A history that starts after its question, which compaction never leaves, has no
-    message to carry them, and they stay out rather than arrive in an empty turn.
-    """
-    question = next(
-        (message for message in reversed(conversation) if message["role"] == "user"), None
-    )
-    if question is not None and viewed:
-        question.setdefault("attachments", []).extend(viewed)
-    viewed.clear()
 
 
 def retained_session_entries(
@@ -274,12 +225,17 @@ def retained_session_entries(
     return retained
 
 
-def exchange_starts(entries: Sequence[SessionEntry]) -> tuple[int, ...]:
-    """Return entry indexes that start a complete assistant/tool exchange.
+def compaction_starts(entries: Sequence[SessionEntry]) -> tuple[int, ...]:
+    """Return the entry indexes where a whole unit of history begins.
 
-    An exchange starts at an assistant entry that carries tool calls and ends
-    after the effect-result entries that answer those calls. Validation-result
-    entries without an intent still belong to their preceding exchange.
+    A unit is a turn's question (a User or Control Entry that no tool call is open at) or an
+    assistant's tool exchange, which starts at an assistant entry that carries tool calls and ends
+    after the effect-result entries that answer them. Validation-result entries without an intent
+    still belong to their preceding exchange, and a User Entry never falls inside a batch of
+    calls: it is a boundary only where every call before it has its result.
+
+    A conversation answered without tools has only the first kind of start, and a long Run
+    inside one turn has only the second; a conversation of both is cut at either.
     """
     starts: list[int] = []
     open_calls = 0
@@ -291,44 +247,31 @@ def exchange_starts(entries: Sequence[SessionEntry]) -> tuple[int, ...]:
                 open_calls += len(entry.tool_calls)
         elif isinstance(entry, ToolResultMessageEntry):
             open_calls = max(0, open_calls - 1)
+        elif isinstance(entry, UserMessageEntry | ControlMessageEntry) and open_calls == 0:
+            starts.append(index)
     return tuple(starts)
-
-
-def host_turn_starts(entries: Sequence[SessionEntry]) -> tuple[int, ...]:
-    """Return direct Host conversation-turn starts for Fast compaction."""
-    return tuple(
-        index
-        for index, entry in enumerate(entries)
-        if isinstance(entry, UserMessageEntry | ControlMessageEntry)
-    )
 
 
 def select_compaction_boundary(
     entries: Sequence[SessionEntry],
     *,
     retained_tail_tokens: int,
-    starts: Sequence[int] | None = None,
-    count_open_question: bool = True,
 ) -> int:
     """Return the first retained entry index targeting the tail budget.
 
-    Walks exchanges newest-first and keeps whole exchanges: an assistant's tool
-    calls are never split from their results. When the budget cannot keep any
-    complete exchange, only the single newest exchange is retained, and when the
-    tail already fits the budget the boundary is the first entry. The question
-    still being answered is always retained; ``count_open_question`` says whether
-    it also spends the budget.
+    Walks units newest-first (``compaction_starts``) and keeps whole ones: an assistant's tool
+    calls are never split from their results. When the budget cannot keep any complete unit, only
+    the single newest unit is retained, and when the tail already fits the budget the boundary is
+    the first entry. The question still being answered is always retained and spends the budget.
     """
     if retained_tail_tokens < 0:
         raise ValueError("retained_tail_tokens cannot be negative")
-    resolved_starts = tuple(starts) if starts is not None else exchange_starts(entries)
+    resolved_starts = compaction_starts(entries)
     if not resolved_starts:
         return 0
     boundaries = (*resolved_starts, len(entries))
     retained_start = resolved_starts[-1]
     newest = entries[resolved_starts[-1] :]
-    if not count_open_question:
-        newest = without_open_question(newest)
     remaining = retained_tail_tokens - estimate_messages_tokens(fold_entries(newest))
     if remaining < 0:
         return resolved_starts[-1]
@@ -352,7 +295,7 @@ class WorkingContextProjection:
     job, where whole exchanges are replaced by one summary; stripping state from
     an exchange that is still replayed produces a history no provider ever sent.
 
-    In durable Research it is only a projection cache rebuilt from the active
+    In the durable agent it is only a projection cache rebuilt from the active
     session graph before each provider call. In-process callers may append to it
     directly because they have no durable Session Repository.
 
@@ -413,14 +356,12 @@ class WorkingContextProjection:
 __all__ = [
     "PriorTurns",
     "WorkingContextProjection",
-    "exchange_starts",
+    "compaction_starts",
     "fold_assistant_message",
     "fold_entries",
     "fold_tool_call",
     "fold_tool_message",
-    "host_turn_starts",
     "project_session_messages",
     "select_compaction_boundary",
     "superseded_questions",
-    "without_open_question",
 ]

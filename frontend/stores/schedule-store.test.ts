@@ -8,14 +8,14 @@ import {orderSchedules, type ScheduleApi, ScheduleStore} from './schedule-store.
 
 function schedule(id: string, extra: Partial<Schedule> = {}): Schedule {
   return {
-    scheduleId: id, name: id, prompt: 'Ask.', mode: 'research', workspaces: ['default'], target: 'new_conversation',
+    scheduleId: id, name: id, prompt: 'Ask.', workspaces: ['default'], target: 'new_conversation',
     conversationId: null, zone: 'UTC', cron: '0 8 * * 1', at: null, maxTokensPerDay: 1000, goalMaxRounds: null,
-    state: 'active', pauseReason: null, changedBy: 'owner', nextFireAt: null, ...extra,
+    independent: false, state: 'active', pauseReason: null, changedBy: 'owner', changeReason: null, check: null, nextFireAt: null, ...extra,
   };
 }
 
 function fire(state: ScheduleFire['state']): ScheduleFire {
-  return {fireId: 'f', slot: new Date(0), state, conversationId: null, missedCount: null, manual: true, reason: null};
+  return {fireId: 'f', slot: new Date(0), state, conversationId: null, missedCount: null, origin: 'manual', inputPreview: null, flagMessage: null, plan: null, reason: null};
 }
 
 function deferred<T>() {
@@ -179,7 +179,7 @@ test('creating adds the Schedule, and deleting removes it', async () => {
   await store.load();
 
   const created = await store.create({
-    name: 'c', prompt: 'Ask.', mode: 'research', workspaces: ['default'], target: 'new_conversation',
+    name: 'c', prompt: 'Ask.', workspaces: ['default'], target: 'new_conversation',
     maxTokensPerDay: 1, zone: 'UTC', cron: '0 8 * * 1',
   });
   assert.equal(created.kind, 'ok');

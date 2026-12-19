@@ -122,3 +122,54 @@ def test_the_citation_syntax_is_a_plugin_the_grammar_is_given() -> None:
 
     assert citations(markdown_parser()) == []
     assert citations(citation_markdown()) == ["citation"]
+
+
+_TAGS = {"1": "5", "1-1": "5-2"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "```\ncode [9] [1]\n```\n",
+        "`inline [9] and [1]`",
+        "[9](https://example.com) and [link [1]](https://example.com)",
+        "[官网][1]\n\n[1]: https://example.com",
+        r"Escaped \[9] stays.",
+    ],
+)
+def test_retag_leaves_code_inline_code_and_link_text_as_written(text: str) -> None:
+    assert parse_citations(text).retag(_TAGS) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "retagged"),
+    [
+        ("[1] says X", "[5] says X"),
+        ("see ([1]) and [1-1].", "see ([5]) and [5-2]."),
+        ("both [1][1-1] agree", "both [5][5-2] agree"),
+    ],
+)
+def test_retag_reads_a_marker_under_the_new_numbering(text: str, retagged: str) -> None:
+    assert parse_citations(text).retag(_TAGS) == retagged
+
+
+@pytest.mark.parametrize(
+    ("text", "retagged"),
+    [
+        # The space before a removed marker goes with it, and nothing else.
+        ("fact [9] [8].", "fact."),
+        ("line one [9]\nline two [9].", "line one\nline two."),
+        ("x  [9]  y", "x   y"),
+        # Nothing precedes a leading marker, and a bracket is no space.
+        ("[9] says X", " says X"),
+        ("see ([9])", "see ()"),
+        ("- [9] item\n- [1] item", "- item\n- [5] item"),
+        # A run of markers: each unknown one goes, each known one is read again.
+        ("both [1][9][1-1] agree", "both [5][5-2] agree"),
+        ("none [9][8]", "none"),
+    ],
+)
+def test_retag_removes_an_unknown_marker_without_eating_what_stands_around_it(
+    text: str, retagged: str
+) -> None:
+    assert parse_citations(text).retag(_TAGS) == retagged

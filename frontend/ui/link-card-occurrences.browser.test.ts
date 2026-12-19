@@ -38,8 +38,8 @@ for (const fixture of cases) {
     const links = [...element.querySelectorAll<HTMLAnchorElement>('[data-answer-link-card]')];
     expect(links.map((node) => node.href)).to.deep.equal(fixture.hrefs);
     expect([...element.querySelectorAll('code')].map((node) => node.textContent)).to.deep.equal(code);
-    expect(element.querySelector('code [data-answer-link-card]')).to.equal(null);
-    expect(element.querySelector('script, iframe')).to.equal(null);
+    expect(element.querySelector('code [data-answer-link-card]') === null).to.equal(true);
+    expect(element.querySelector('script, iframe') === null).to.equal(true);
     for (const link of links) {
       expect(link.target).to.equal('_blank');
       expect(link.rel).to.equal('noopener noreferrer');
@@ -66,10 +66,10 @@ it('preserves the full grammar around placed video, images and link cards throug
   expect(element.querySelectorAll('.answer-artifact-card').length).to.equal(1);
   expect(element.querySelectorAll('.answer-inline-evidence').length).to.equal(1);
   expect(element.querySelector('code')?.textContent).to.equal('before [quoted](artifact:clip.mp4) https://example.com/x after');
-  expect(element.querySelector('code [data-answer-link-card]')).to.equal(null);
-  expect(element.querySelector('li .answer-inline-evidence')).not.to.equal(null);
-  expect(element.querySelector('.answer-evidence')).to.equal(null);
-  expect(element.querySelector('blockquote [data-answer-link-card]')).to.equal(null);
+  expect(element.querySelector('code [data-answer-link-card]') === null).to.equal(true);
+  expect(element.querySelector('li .answer-inline-evidence') !== null).to.equal(true);
+  expect(element.querySelector('.answer-evidence') === null).to.equal(true);
+  expect(element.querySelector('blockquote [data-answer-link-card]') === null).to.equal(true);
   let opened = '';
   element.addEventListener('dl-artifact-open', (event) => { opened = (event as CustomEvent).detail.artifact.resourceId; });
   element.querySelector<HTMLButtonElement>('.answer-artifact-card button')?.click();
@@ -92,14 +92,14 @@ it('keeps a slotted video alive across References toggles and equivalent present
   player.currentTime = 7;
   element.querySelector<HTMLButtonElement>('[aria-expanded]')!.click();
   await element.updateComplete;
-  expect(element.querySelector('video')).to.equal(player);
+  expect(element.querySelector('video') === player).to.equal(true);
   expect(player.volume).to.equal(0.25);
   expect(player.currentTime).to.equal(7);
   element.presentation = {...value, linkCards: []};
   await element.updateComplete;
-  expect(element.querySelector('video')).to.equal(player);
+  expect(element.querySelector('video') === player).to.equal(true);
   expect(player.currentTime).to.equal(7);
-  expect(element.querySelector('[data-answer-link-card]')).to.equal(null);
+  expect(element.querySelector('[data-answer-link-card]') === null).to.equal(true);
 });
 
 it('cards a prose recommendation even when its URL is a source, without changing citation controls', async () => {
@@ -108,7 +108,7 @@ it('cards a prose recommendation even when its URL is a source, without changing
   const element = await mount(value);
   expect(element.querySelectorAll('[data-answer-link-card]').length).to.equal(1);
   expect(element.querySelector('.citation-badge')?.textContent).to.equal('1');
-  expect(element.querySelector('.answer-references [data-answer-link-card]')).to.equal(null);
+  expect(element.querySelector('.answer-references [data-answer-link-card]') === null).to.equal(true);
   expect(element.querySelector('[data-answer-ref]')?.textContent).to.contain('Source');
   let opened = '';
   element.addEventListener('dl-answer-source-open', (event) => { opened = (event as CustomEvent).detail.referenceId; });
@@ -124,7 +124,7 @@ it('rebuilds from sanitized HTML without duplicate cards on updates', async () =
   expect(element.querySelectorAll('[data-answer-link-card]').length).to.equal(1);
   element.presentation = {...value, linkCards: []};
   await element.updateComplete;
-  expect(element.querySelector('[data-answer-link-card]')).to.equal(null);
+  expect(element.querySelector('[data-answer-link-card]') === null).to.equal(true);
   expect(element.querySelector('a')?.textContent).to.equal('film');
 });
 
@@ -133,6 +133,6 @@ it('never turns unsafe card metadata into a same-DOM HTML sink', async () => {
   value.linkCards = [{...cards[0], image: 'javascript:evil()'}, card('javascript:evil()')];
   const element = await mount(value);
   expect(element.querySelectorAll('[data-answer-link-card]').length).to.equal(1);
-  expect(element.querySelector('img, script, iframe')).to.equal(null);
-  expect(element.querySelector('a[href^="javascript:"]')).to.equal(null);
+  expect(element.querySelector('img, script, iframe') === null).to.equal(true);
+  expect(element.querySelector('a[href^="javascript:"]') === null).to.equal(true);
 });

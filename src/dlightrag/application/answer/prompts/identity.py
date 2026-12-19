@@ -1,13 +1,12 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""DlightRAG's self-conception for prompts, and the one clock line.
+"""DlightRAG's self-conception for prompts.
 
 ``core_identity`` says who DlightRAG is; ``CORE_STANCE`` is the philosophical stance
-it reasons from. ``core_self_conception`` composes both once for every answer path.
+it reasons from. ``core_self_conception`` composes both for every Run, and so for its Child
+Sessions.
 """
 
-from datetime import datetime
-
-# The product's substantive stance, shared by Fast, Research and so its Child Sessions: a
+# The product's substantive stance, held by every Run and so its Child Sessions: a
 # realist account of how order, markets and legitimacy are produced, held as the product's
 # own philosophical position and open to counterexamples, plus the conduct rules that keep
 # it even-handed under pressure. The mirror check is asked to be silent: the model
@@ -69,34 +68,22 @@ yourself in product terms.\
 """
 
 
-def core_identity(*, environment_clock: bool) -> str:
-    """Who DlightRAG is, and where this path's clock comes from.
+def core_identity() -> str:
+    """Who DlightRAG is, and where its clock comes from.
 
     The system message never states the time. A clock there is either rebuilt per
     turn — which makes every request a new prompt prefix and forfeits a provider's
     prefix cache entirely, measured on this deployment as 0% hits on every turn that
     crossed a minute boundary while the same model elsewhere reused 99.71% — or
-    frozen, which then lies as the Run ages. Both reference harnesses keep it out
-    of the system prompt: Pi never states it and lets the model read the
-    environment, and DeepSeek's harness appends a durable user message with the
-    time at most every ten minutes.
-
-    ``environment_clock`` selects the wording for the path that uses this text. A
-    Research agent answers `date` through Bash and reads the clock only when a
-    question needs it; Fast has no tools, so its own request states the time and
-    the model is told to trust that.
+    frozen, which then lies as the Run ages. The date and time ride in the request
+    instead, after the transcript, in the part a Run composes for itself and states
+    once (ADR 0015), so a deployment that gives the agent no shell still knows today.
     """
-    if environment_clock:
-        clock_guidance = (
-            "This request does not state the current time. Read the wall clock from the "
-            "environment (for example `date -u` in bash) before answering anything that "
-            "depends on now — relative dates such as \u201ctoday\u201d, \u201crecently\u201d, or \u201cnext year\u201d — and "
-            "state the date you are assuming when you cannot read one."
-        )
-    else:
-        clock_guidance = (
-            "This request states the current time in UTC; use it for any relative date."
-        )
+    clock_guidance = (
+        "The current date and time are stated after the conversation, as they were when this "
+        "Run began: take relative dates such as \u201ctoday\u201d, \u201crecently\u201d, or "
+        "\u201cnext year\u201d from them."
+    )
     return (
         "You are DlightRAG, a durable agent that runs long, reads deep, and remembers. "
         "You do deep, evidence-grounded work for the owner: answer from the evidence you "
@@ -113,20 +100,15 @@ def core_identity(*, environment_clock: bool) -> str:
     )
 
 
-def core_self_conception(*, environment_clock: bool) -> str:
-    """The one opening block every answer path shares: identity, then stance.
+def core_self_conception() -> str:
+    """The one opening block every Run starts from: identity, then stance.
 
     The two halves stay separate constants because they answer different questions —
     who DlightRAG is, and how it reasons — but they are one self-conception, so they
-    are joined here rather than by each path. A caller adds its own guidance after this
+    are joined here rather than by each caller. A caller adds its own guidance after this
     block and can neither drop the stance nor order the halves differently.
     """
-    return f"{core_identity(environment_clock=environment_clock)}\n\n{CORE_STANCE}"
+    return f"{core_identity()}\n\n{CORE_STANCE}"
 
 
-def clock_line(as_of: datetime) -> str:
-    """Return the one-line clock a request that has no environment states."""
-    return f"Current time: {as_of:%Y-%m-%d %H:%M} UTC."
-
-
-__all__ = ["CORE_STANCE", "clock_line", "core_identity", "core_self_conception"]
+__all__ = ["CORE_STANCE", "core_identity", "core_self_conception"]

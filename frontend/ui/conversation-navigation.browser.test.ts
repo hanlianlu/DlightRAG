@@ -160,15 +160,15 @@ it('publishes list item intent and owns menu keyboard behavior through ARIA', as
   }));
   await list.updateComplete;
   const menu = list.querySelector<HTMLElement>('[role="menu"][aria-label="Actions for Research notes"]');
-  expect(menu).not.to.equal(null);
+  expect(menu !== null).to.equal(true);
   expect(document.activeElement?.textContent?.trim()).to.equal('Rename');
 
   menu?.dispatchEvent(new KeyboardEvent('keydown', {
     key: 'Escape', bubbles: true, cancelable: true,
   }));
   await list.updateComplete;
-  expect(list.querySelector('[role="menu"]')).to.equal(null);
-  expect(document.activeElement).to.equal(actions);
+  expect(list.querySelector('[role="menu"]') === null).to.equal(true);
+  expect(document.activeElement === actions).to.equal(true);
 });
 
 it('renders JavaScript-sensitive conversation titles as inert exact text', async () => {
@@ -184,7 +184,7 @@ it('renders JavaScript-sensitive conversation titles as inert exact text', async
   await list.updateComplete;
 
   expect(list.querySelector<HTMLButtonElement>('.conversation-select')?.textContent).to.equal(title);
-  expect(list.querySelector('script')).to.equal(null);
+  expect(list.querySelector('script') === null).to.equal(true);
   expect(browser.__conversationTitleRan).to.equal(undefined);
 });
 
@@ -212,12 +212,12 @@ it('keeps accessible Load older and retry controls outside list ownership', asyn
   expect([...ownedList.children].every(
     (child) => child.getAttribute('role') === 'listitem',
   )).to.equal(true);
-  expect(loadOlder.closest('[role="list"]')).to.equal(null);
+  expect(loadOlder.closest('[role="list"]') === null).to.equal(true);
   expect(urls).to.deep.equal(['/web/api/conversations']);
   loadOlder.click();
   await waitFor(() => list.textContent?.includes('Could not load older conversations.') ?? false);
   const retry = button(list, 'Retry loading older conversations');
-  expect(retry.closest('[role="list"]')).to.equal(null);
+  expect(retry.closest('[role="list"]') === null).to.equal(true);
   expect([...ownedList.children].every(
     (child) => child.getAttribute('role') === 'listitem',
   )).to.equal(true);
@@ -230,7 +230,7 @@ it('keeps accessible Load older and retry controls outside list ownership', asyn
     '/web/api/conversations?cursor=opaque-next',
     '/web/api/conversations?cursor=opaque-next',
   ]);
-  expect(list.querySelector('[data-load-older="conversations"]')).to.equal(null);
+  expect(list.querySelector('[data-load-older="conversations"]') === null).to.equal(true);
   expect(list.querySelector('[data-load-older-status="conversations"]')?.textContent)
     .to.contain('Loaded older conversations.');
 });
@@ -247,8 +247,8 @@ it('starts rename from a double-click on the conversation title', async () => {
   }));
   await list.updateComplete;
   const input = list.querySelector<HTMLInputElement>('[aria-label="Conversation title"]');
-  expect(input).not.to.equal(null);
-  expect(document.activeElement).to.equal(input);
+  expect(input !== null).to.equal(true);
+  expect(document.activeElement === input).to.equal(true);
 });
 
 it('restores row focus after keyboard rename completion and cancellation', async () => {
@@ -276,7 +276,7 @@ it('restores row focus after keyboard rename completion and cancellation', async
     conversationId: first.conversationId,
     title: 'Updated title',
   }]);
-  expect(document.activeElement).to.equal(button(list, 'Actions for Research notes'));
+  expect(document.activeElement === button(list, 'Actions for Research notes')).to.equal(true);
 
   button(list, 'Actions for Research notes').click();
   await list.updateComplete;
@@ -289,7 +289,7 @@ it('restores row focus after keyboard rename completion and cancellation', async
   await list.updateComplete;
 
   expect(renamed).to.have.length(1);
-  expect(document.activeElement).to.equal(button(list, 'Actions for Research notes'));
+  expect(document.activeElement === button(list, 'Actions for Research notes')).to.equal(true);
 });
 
 it('leaves the Enter and Escape of an IME composition to the composition while a title is renamed', async () => {
@@ -387,13 +387,13 @@ it('owns desktop collapse state, focus, and typed Shell state', async () => {
   expect(navigation.inert).to.equal(true);
   expect(navigation.getAttribute('aria-hidden')).to.equal('true');
   expect(state).to.deep.equal({expanded: false, compact: false});
-  expect(document.activeElement).to.equal(conversationsOpenButton());
+  expect(document.activeElement === conversationsOpenButton()).to.equal(true);
   expect(window.localStorage.getItem('dlightrag.conversation_sidebar_collapsed')).to.equal('true');
 
   await sidebar.open(conversationsOpenButton());
   expect(navigation.inert).to.equal(false);
   expect(state).to.deep.equal({expanded: true, compact: false});
-  expect(document.activeElement).to.equal(button(sidebar, 'New chat'));
+  expect(document.activeElement === button(sidebar, 'New chat')).to.equal(true);
   sidebar.shellInert = true;
   await sidebar.updateComplete;
   expect(navigation.inert).to.equal(true);
@@ -423,14 +423,14 @@ it('owns compact modality, a cancelable open command, focus wrapping, and Escape
   expect(navigation.getAttribute('role')).to.equal('dialog');
   expect(navigation.getAttribute('aria-modal')).to.equal('true');
   expect(state).to.deep.equal({expanded: true, compact: true});
-  expect(document.activeElement).to.equal(button(sidebar, 'New chat'));
+  expect(document.activeElement === button(sidebar, 'New chat')).to.equal(true);
 
   const settings = button(sidebar, 'Settings');
   settings.focus();
   settings.dispatchEvent(new KeyboardEvent('keydown', {
     key: 'Tab', bubbles: true, cancelable: true,
   }));
-  expect(document.activeElement).to.equal(button(sidebar, 'New chat'));
+  expect(document.activeElement === button(sidebar, 'New chat')).to.equal(true);
 
   document.dispatchEvent(new KeyboardEvent('keydown', {
     key: 'Escape', bubbles: true, cancelable: true,
@@ -438,7 +438,7 @@ it('owns compact modality, a cancelable open command, focus wrapping, and Escape
   await sidebar.updateComplete;
   expect(navigation.getAttribute('aria-hidden')).to.equal('true');
   expect(state).to.deep.equal({expanded: false, compact: true});
-  expect(document.activeElement).to.equal(trigger);
+  expect(document.activeElement === trigger).to.equal(true);
 });
 
 it('normalizes drawer state and focus across compact and desktop breakpoints', async () => {
@@ -453,7 +453,7 @@ it('normalizes drawer state and focus across compact and desktop breakpoints', a
   await sidebar.updateComplete;
 
   expect(await sidebar.open(conversationsOpenButton())).to.equal(true);
-  expect(document.activeElement).to.equal(button(sidebar, 'New chat'));
+  expect(document.activeElement === button(sidebar, 'New chat')).to.equal(true);
 
   await setViewport({width: 1400, height: 900});
   await waitFor(() => state?.compact === false);
@@ -462,7 +462,7 @@ it('normalizes drawer state and focus across compact and desktop breakpoints', a
   expect(state).to.deep.equal({expanded: true, compact: false});
   expect(navigation.inert).to.equal(false);
   expect(navigation.hasAttribute('aria-modal')).to.equal(false);
-  expect(document.activeElement).to.equal(button(sidebar, 'New chat'));
+  expect(document.activeElement === button(sidebar, 'New chat')).to.equal(true);
 
   await setViewport({width: 800, height: 900});
   await waitFor(() => state?.compact === true);
@@ -470,7 +470,7 @@ it('normalizes drawer state and focus across compact and desktop breakpoints', a
   expect(state).to.deep.equal({expanded: false, compact: true});
   expect(navigation.inert).to.equal(true);
   expect(navigation.hasAttribute('aria-modal')).to.equal(false);
-  expect(document.activeElement).to.equal(conversationsOpenButton());
+  expect(document.activeElement === conversationsOpenButton()).to.equal(true);
 });
 
 it('asks the router to move when a conversation or a new chat is chosen, and nothing else', async () => {
@@ -540,7 +540,7 @@ it('keeps route navigation available while an independent rename settles', async
     const url = String(input);
     if (url === '/web/api/conversations') return conversationPage([first]);
     if (url.endsWith(`/${first.conversationId}/history`)) {
-      return response({conversation: firstWire, turns: [], commands: [], next_cursor: null});
+      return response({conversation: firstWire, turns: [], commands: [], messages: [], independent: false, next_cursor: null});
     }
     if (url.endsWith(`/${first.conversationId}`) && init?.method === 'PATCH') {
       return await new Promise<Response>((resolve) => { resolveRename = resolve; });
@@ -651,7 +651,7 @@ it('tells the Shell too when delete-all closes the conversation that was open, w
     }
     if (url === '/web/api/conversations') return conversationPage([first]);
     if (url.endsWith(`/${first.conversationId}/history`)) {
-      return response({conversation: firstWire, turns: [], commands: [], next_cursor: null});
+      return response({conversation: firstWire, turns: [], commands: [], messages: [], independent: false, next_cursor: null});
     }
     return response({detail: 'not found'}, 404);
   };
@@ -777,7 +777,7 @@ it('aborts optional memory clearing and ignores its result after disconnect', as
   expect(routeResets).to.equal(0);
   document.removeEventListener('dl-toast-request', onToast);
   expect(toasts, 'a deletion that was torn down tells nobody it failed').to.deep.equal([]);
-  expect(document.activeElement).to.equal(focusSentinel);
+  expect(document.activeElement === focusSentinel).to.equal(true);
 });
 
 it('cancels a pending draft dialog on disconnect without wedging later navigation', async () => {
@@ -786,7 +786,7 @@ it('cancels a pending draft dialog on disconnect without wedging later navigatio
     const url = String(input);
     if (url === '/web/api/conversations') return conversationPage([first]);
     if (url.endsWith(`/${first.conversationId}/history`)) {
-      return response({conversation: firstWire, turns: [], commands: [], next_cursor: null});
+      return response({conversation: firstWire, turns: [], commands: [], messages: [], independent: false, next_cursor: null});
     }
     return response({detail: 'not found'}, 404);
   };

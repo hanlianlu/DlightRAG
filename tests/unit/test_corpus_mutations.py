@@ -695,6 +695,7 @@ async def test_a_single_upload_is_one_listed_document_with_its_defaults(tmp_path
                 "action": "retry",
                 "workspace": "default",
                 "track_id": _TRACK_ID,
+                "model_bindings_revision": "sha256:ab",
                 "document_ids": "doc-1",
                 "selector": None,
             },
@@ -705,6 +706,7 @@ async def test_a_single_upload_is_one_listed_document_with_its_defaults(tmp_path
                 "action": "delete",
                 "workspace": "default",
                 "track_id": _TRACK_ID,
+                "model_bindings_revision": "sha256:ab",
                 "file_paths": [],
                 "filenames": [],
                 "document_ids": ["doc-1"],
@@ -717,6 +719,7 @@ async def test_a_single_upload_is_one_listed_document_with_its_defaults(tmp_path
                 "action": "ingest",
                 "workspace": "default",
                 "track_id": _TRACK_ID,
+                "model_bindings_revision": "sha256:ab",
                 "source": {
                     "source_type": "s3",
                     "bucket": "documents",
@@ -732,12 +735,18 @@ async def test_a_single_upload_is_one_listed_document_with_its_defaults(tmp_path
                 "action": "delete_workspace",
                 "workspace": "research",
                 "track_id": _TRACK_ID,
+                "model_bindings_revision": None,
                 "supersedes_run_id": "",
             },
             id="workspace-delete-supersedes-a-blank-run",
         ),
         pytest.param(
-            {"action": "reset", "workspace": "research", "track_id": _TRACK_ID},
+            {
+                "action": "reset",
+                "workspace": "research",
+                "track_id": _TRACK_ID,
+                "model_bindings_revision": None,
+            },
             id="reset-omits-its-supersession-field",
         ),
     ],
@@ -753,6 +762,7 @@ def test_prepared_input_validator_accepts_exact_retry_selector() -> None:
             "action": "retry",
             "workspace": "default",
             "track_id": _TRACK_ID,
+            "model_bindings_revision": "sha256:ab",
             "document_ids": [],
             "selector": "all_retryable",
         }
@@ -762,23 +772,45 @@ def test_prepared_input_validator_accepts_exact_retry_selector() -> None:
     assert workspace == "default"
 
 
-def test_the_model_bindings_pin_is_optional_in_a_prepared_input_and_a_name_when_present() -> None:
+def test_the_pin_in_a_prepared_input_is_a_name_unless_the_action_calls_no_model() -> None:
     base = {"action": "delete_workspace", "workspace": "research", "track_id": _TRACK_ID}
 
-    # A Run accepted before the pin existed has none, and a deployment with no head pins none.
-    for pin in ({}, {"model_bindings_revision": None}, {"model_bindings_revision": "sha256:ab"}):
+    # An action that calls no model pins none: ``None``, not absent.
+    for pin in ({"model_bindings_revision": None}, {"model_bindings_revision": "sha256:ab"}):
         assert validate_corpus_mutation_prepared_input({**base, **pin}) == (
             "delete_workspace",
             "research",
         )
+    with pytest.raises(ValueError, match="model_bindings_revision is missing"):
+        validate_corpus_mutation_prepared_input(base)
     for invalid in (7, "", ["sha256:ab"]):
         with pytest.raises(ValueError, match="model_bindings_revision"):
             validate_corpus_mutation_prepared_input({**base, "model_bindings_revision": invalid})
 
+    # An action that calls a model has a name to run on, or the Run is not one this release can
+    # execute: there is no head for it to fall back to.
+    retry = {
+        "action": "retry",
+        "workspace": "default",
+        "track_id": _TRACK_ID,
+        "document_ids": [],
+        "selector": "all_retryable",
+    }
+    assert validate_corpus_mutation_prepared_input(
+        {**retry, "model_bindings_revision": "sha256:ab"}
+    ) == ("retry", "default")
+    with pytest.raises(ValueError, match="model_bindings_revision is missing"):
+        validate_corpus_mutation_prepared_input({**retry, "model_bindings_revision": None})
+
 
 def test_prepared_input_validator_accepts_workspace_delete() -> None:
     action, workspace = validate_corpus_mutation_prepared_input(
-        {"action": "delete_workspace", "workspace": "research", "track_id": _TRACK_ID}
+        {
+            "action": "delete_workspace",
+            "workspace": "research",
+            "track_id": _TRACK_ID,
+            "model_bindings_revision": None,
+        }
     )
 
     assert action == "delete_workspace"
@@ -904,6 +936,10 @@ def _payload(action: str, **fields: Any) -> dict[str, Any]:
         "action": action,
         "workspace": "default",
         "track_id": _TRACK_ID,
+        # An action that calls a model pins the revision it runs on; one that calls none pins none.
+        "model_bindings_revision": None
+        if action in ("reset", "delete_workspace")
+        else "sha256:test",
         **fields,
     }
 
@@ -1513,18 +1549,6 @@ async def test_a_drain_runs_on_the_revision_its_run_was_accepted_with(
     assert current_pin() is None
 
 
-async def test_a_run_accepted_before_the_pin_existed_drains_on_the_head() -> None:
-    runtime = _runtime()
-    seen = _pins_seen(runtime)
-    executor, _pool, _store = _executor(runtime, bindings=_two_revisions())
-    payload = _payload("retry", document_ids=["doc-1"], selector=None)
-
-    outcome = await executor.execute(cast(Any, _Session(payload)))
-
-    assert isinstance(outcome, Succeeded)
-    assert seen["aretry_failed_docs"] == "sha256:head"
-
-
 @pytest.mark.parametrize("action", ["reset", "delete_workspace"])
 async def test_an_action_that_calls_no_model_needs_no_pin_and_no_head(action: str) -> None:
     runtime = _runtime()
@@ -1544,25 +1568,9 @@ async def test_an_action_that_calls_no_model_needs_no_pin_and_no_head(action: st
     assert seen == {"areset": None}
 
 
-@pytest.mark.parametrize(("action", "operation", "fields"), _MODEL_ACTIONS)
-async def test_a_drain_with_no_model_configured_waits_for_one_instead_of_failing_documents(
-    action: str, operation: str, fields: dict[str, Any]
-) -> None:
-    runtime = _runtime()
-    health = _Health()
-    executor, _pool, _store = _executor(runtime, bindings=StaticBindingsSource(), health=health)
-    payload = _payload(action, **fields, **({"staged_sources": []} if action == "ingest" else {}))
-
-    outcome = await executor.execute(cast(Any, _Session(payload)))
-
-    assert isinstance(outcome, Deferred)
-    assert health.degraded == ["providers"]
-    getattr(runtime, operation).assert_not_awaited()
-
-
 def _unusable(**failures: Exception) -> StaticBindingsSource:
     """A head whose extraction chat (``chat``) or embedding (``embedding``) cannot be used."""
-    head = StaticBindings(revision="sha256:head")
+    head = StaticBindings(revision="sha256:test")
     if "chat" in failures:
         head.fail_with, head.fail_roles = failures["chat"], frozenset({"extract"})
     if "embedding" in failures:
@@ -2015,13 +2023,131 @@ async def test_the_stage_sweep_removes_what_no_run_will_read_again(tmp_path: Pat
         queued: _run_record(queued, status="queued"),
     }
     store = SimpleNamespace(
-        get_run_global=AsyncMock(side_effect=lambda *, run_id: records.get(run_id))
+        get_run_global=AsyncMock(side_effect=lambda *, run_id: records.get(run_id)),
+        any_run=AsyncMock(return_value=True),
     )
 
     removed = await CorpusStageReclaimer(tmp_path, now=lambda: now).sweep_orphans(cast(Any, store))
 
     assert removed == 2
     assert sorted(path.name for path in runs.iterdir()) == sorted([queued, staging, "not-a-run"])
+    store.any_run.assert_awaited_once()
+
+
+async def test_a_database_with_no_run_at_all_sweeps_no_stage_and_says_why(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Stages past the grace are the ones a database that is not this volume's would take: with no
+    Run in it at all they read as requests that never became Runs. Younger ones were not at risk."""
+    now = datetime.datetime(2026, 9, 30, 12, tzinfo=datetime.UTC)
+    old = [
+        _run_id_at(now - datetime.timedelta(days=days), serial)
+        for serial, days in ((1, 2), (2, 30))
+    ]
+    young = _run_id_at(now - datetime.timedelta(hours=1), 3)
+    runs = tmp_path / "default" / ".runs"
+    for run_id in (*old, young):
+        (runs / run_id / "sources" / "0").mkdir(parents=True)
+    store = SimpleNamespace(
+        get_run_global=AsyncMock(return_value=None), any_run=AsyncMock(return_value=False)
+    )
+
+    with caplog.at_level("WARNING"):
+        removed = await CorpusStageReclaimer(tmp_path, now=lambda: now).sweep_orphans(
+            cast(Any, store)
+        )
+
+    assert removed == 0
+    assert sorted(path.name for path in runs.iterdir()) == sorted([*old, young])
+    store.get_run_global.assert_not_awaited()
+    (record,) = [r for r in caplog.records if "holds no Run" in r.getMessage()]
+    assert "2 Corpus Run stage(s)" in record.getMessage()
+
+
+async def test_a_database_that_cannot_say_whether_it_holds_runs_sweeps_no_stage(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    now = datetime.datetime(2026, 9, 30, 12, tzinfo=datetime.UTC)
+    stale = _run_id_at(now - datetime.timedelta(days=5), 1)
+    (tmp_path / "default" / ".runs" / stale / "sources").mkdir(parents=True)
+    store = SimpleNamespace(
+        get_run_global=AsyncMock(return_value=None),
+        any_run=AsyncMock(side_effect=RuntimeError("database down")),
+    )
+
+    with caplog.at_level("WARNING"):
+        removed = await CorpusStageReclaimer(tmp_path, now=lambda: now).sweep_orphans(
+            cast(Any, store)
+        )
+
+    assert removed == 0 and (tmp_path / "default" / ".runs" / stale).is_dir()
+    assert any("Failed to read Runs before" in r.getMessage() for r in caplog.records)
+
+
+async def test_stages_inside_the_grace_never_ask_whether_the_database_holds_runs(
+    tmp_path: Path,
+) -> None:
+    """A new deployment with its first upload still being staged has no Run yet: nothing to warn of."""
+    now = datetime.datetime(2026, 9, 30, 12, tzinfo=datetime.UTC)
+    staging = _run_id_at(now - datetime.timedelta(hours=2), 1)
+    (tmp_path / "default" / ".runs" / staging / "sources").mkdir(parents=True)
+    store = SimpleNamespace(
+        get_run_global=AsyncMock(return_value=None), any_run=AsyncMock(return_value=False)
+    )
+
+    removed = await CorpusStageReclaimer(tmp_path, now=lambda: now).sweep_orphans(cast(Any, store))
+
+    assert removed == 0 and (tmp_path / "default" / ".runs" / staging).is_dir()
+    store.any_run.assert_not_awaited()
+
+
+async def test_the_stage_audit_reports_the_orphans_past_the_grace_and_removes_nothing(
+    tmp_path: Path,
+) -> None:
+    now = datetime.datetime(2026, 9, 30, 12, tzinfo=datetime.UTC)
+    ended = _run_id_at(now - datetime.timedelta(hours=1), 1)
+    staging = _run_id_at(now - datetime.timedelta(hours=2), 2)
+    abandoned = _run_id_at(now - datetime.timedelta(days=2), 3)
+    runs = tmp_path / "default" / ".runs"
+    for run_id in (ended, staging, abandoned):
+        (runs / run_id / "sources").mkdir(parents=True)
+    (runs / "not-a-run").mkdir()
+    store = SimpleNamespace(
+        get_run_global=AsyncMock(
+            side_effect=lambda *, run_id: (
+                _run_record(run_id, status="failed") if run_id == ended else None
+            )
+        ),
+        any_run=AsyncMock(return_value=True),
+    )
+
+    report = await CorpusStageReclaimer(tmp_path, now=lambda: now).audit(cast(Any, store))
+
+    assert (report.trees, report.orphan_count, report.unreadable) == (3, 1, 0)
+    assert report.orphans == (f"default/.runs/{abandoned}",) and report.mismatch is None
+    assert sorted(path.name for path in runs.iterdir()) == sorted(
+        [ended, staging, abandoned, "not-a-run"]
+    )
+
+
+async def test_the_stage_audit_says_when_the_database_holds_no_run_beside_stages_past_the_grace(
+    tmp_path: Path,
+) -> None:
+    now = datetime.datetime(2026, 9, 30, 12, tzinfo=datetime.UTC)
+    old = [_run_id_at(now - datetime.timedelta(days=days), days) for days in (2, 30)]
+    runs = tmp_path / "default" / ".runs"
+    for run_id in old:
+        (runs / run_id / "sources").mkdir(parents=True)
+    store = SimpleNamespace(
+        get_run_global=AsyncMock(return_value=None), any_run=AsyncMock(return_value=False)
+    )
+
+    report = await CorpusStageReclaimer(tmp_path, now=lambda: now).audit(cast(Any, store))
+
+    assert report.mismatch is not None
+    assert "holds no Run" in report.mismatch and "2 Corpus Run stage(s)" in report.mismatch
+    assert "may not belong together" in report.mismatch
+    assert sorted(path.name for path in runs.iterdir()) == sorted(old)
 
 
 def _successor_store(*pages: tuple[Any, ...]) -> SimpleNamespace:
@@ -2037,7 +2163,7 @@ def _run_ids(count: int) -> list[str]:
 
 def _workspace_delete_session(**kwargs: Any) -> _Session:
     session = _Session(
-        {"action": "delete_workspace", "workspace": "research", "track_id": _TRACK_ID},
+        _payload("delete_workspace", workspace="research"),
         **kwargs,
     )
     session.owner_id = "research"

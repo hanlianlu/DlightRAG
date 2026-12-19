@@ -4,6 +4,7 @@
 import io
 import threading
 from collections.abc import AsyncIterator
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -287,38 +288,7 @@ async def test_parse_multipart_web_answer_request_reads_ordered_attachments() ->
 
 
 @pytest.mark.asyncio
-async def test_a_multipart_submission_refuses_an_unknown_mode() -> None:
-    app = FastAPI()
-
-    @app.post("/probe")
-    async def probe(request: Request):
-        await parse_web_answer_request(
-            request,
-            max_attachments=6,
-            max_attachment_bytes=_IMAGE_MAX_BYTES,
-            max_total_attachment_bytes=128 * 1024 * 1024,
-            image_max_pixels=40_000_000,
-            answer_image_capability=_supported_capability(),
-        )
-        return {"accepted": True}
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(
-            "/probe",
-            data={
-                "query": "inspect this",
-                "submission_id": str(uuid4()),
-                "mode": "turbo",
-            },
-            files=[("attachments", ("chart.png", _png_bytes(), "image/png"))],
-        )
-
-    assert response.status_code == 422
-    assert response.json() == {"detail": "Invalid mode"}
-
-
-@pytest.mark.asyncio
-async def test_research_image_ingress_does_not_require_query_model_raw_support() -> None:
+async def test_image_ingress_does_not_require_query_model_raw_support() -> None:
     app = FastAPI()
 
     @app.post("/probe")
@@ -331,7 +301,7 @@ async def test_research_image_ingress_does_not_require_query_model_raw_support()
             image_max_pixels=40_000_000,
             answer_image_capability=_text_only_capability(),
         )
-        return {"attachments": len(body.attachments), "mode": body.mode}
+        return {"attachments": len(body.attachments)}
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(
@@ -339,13 +309,12 @@ async def test_research_image_ingress_does_not_require_query_model_raw_support()
             data={
                 "query": "inspect this",
                 "submission_id": str(uuid4()),
-                "mode": "research",
             },
             files=[("attachments", ("chart.png", _png_bytes(), "image/png"))],
         )
 
     assert response.status_code == 200
-    assert response.json() == {"attachments": 1, "mode": "research"}
+    assert response.json() == {"attachments": 1}
 
 
 @pytest.mark.asyncio
@@ -487,3 +456,153 @@ async def test_parse_chunked_multipart_rejects_oversized_attachment() -> None:
         )
 
     assert response.status_code == 413
+
+
+async def _parsed_flag(
+    *, json_body: dict[str, object] | None = None, form: dict[str, str] | None = None
+) -> tuple[int, Any]:
+    app = FastAPI()
+
+    @app.post("/probe")
+    async def probe(request: Request):
+        body = await parse_web_answer_request(
+            request,
+            max_attachments=6,
+            max_attachment_bytes=_IMAGE_MAX_BYTES,
+            max_total_attachment_bytes=128 * 1024 * 1024,
+            image_max_pixels=40_000_000,
+            answer_image_capability=_supported_capability(),
+        )
+        return {"independent": body.independent}
+
+    base = {"query": "hello", "submission_id": str(uuid4())}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        if json_body is not None:
+            response = await client.post("/probe", json={**base, **json_body})
+        else:
+            # A multipart form with a text field and no file: what the composer sends without one.
+            response = await client.post(
+                "/probe", data={**base, **(form or {})}, files={"attachments": ("", b"")}
+            )
+    return response.status_code, response.json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sent", "read"), [({"independent": True}, True), ({}, False), ({"independent": False}, False)]
+)
+async def test_a_json_web_answer_request_says_whether_the_conversation_is_independent(
+    sent: dict[str, object], read: bool
+) -> None:
+    status, body = await _parsed_flag(json_body=sent)
+
+    assert (status, body) == (200, {"independent": read})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sent", "read"),
+    [({"independent": "true"}, True), ({"independent": "false"}, False), ({}, False)],
+)
+async def test_a_multipart_web_answer_request_says_it_the_same_way(
+    sent: dict[str, str], read: bool
+) -> None:
+    status, body = await _parsed_flag(form=sent)
+
+    assert (status, body) == (200, {"independent": read})
+
+
+@pytest.mark.asyncio
+async def test_a_flag_that_is_neither_true_nor_false_is_refused() -> None:
+    status, _ = await _parsed_flag(form={"independent": "maybe"})
+
+    assert status == 422
+
+
+async def _parsed_timezone(
+    *, json_body: dict[str, object] | None = None, form: dict[str, str] | None = None
+) -> tuple[int, Any]:
+    app = FastAPI()
+
+    @app.post("/probe")
+    async def probe(request: Request):
+        body = await parse_web_answer_request(
+            request,
+            max_attachments=6,
+            max_attachment_bytes=_IMAGE_MAX_BYTES,
+            max_total_attachment_bytes=128 * 1024 * 1024,
+            image_max_pixels=40_000_000,
+            answer_image_capability=_supported_capability(),
+        )
+        return {"timezone": body.timezone}
+
+    base = {"query": "hello", "submission_id": str(uuid4())}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        if json_body is not None:
+            response = await client.post("/probe", json={**base, **json_body})
+        else:
+            response = await client.post(
+                "/probe", data={**base, **(form or {})}, files={"attachments": ("", b"")}
+            )
+    return response.status_code, response.json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sent", "read"),
+    [
+        ({"timezone": "Asia/Shanghai"}, "Asia/Shanghai"),
+        # The names browsers report for these zones, which Debian's tzdata has moved out of the
+        # package the image installs: they are known to this server all the same.
+        ({"timezone": "Asia/Calcutta"}, "Asia/Calcutta"),
+        ({"timezone": "Europe/Kiev"}, "Europe/Kiev"),
+        ({}, None),
+    ],
+)
+async def test_a_json_web_answer_request_carries_the_zone_the_browser_is_in(
+    sent: dict[str, object], read: str | None
+) -> None:
+    assert await _parsed_timezone(json_body=sent) == (200, {"timezone": read})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sent", "read"),
+    [
+        ({"timezone": "America/New_York"}, "America/New_York"),
+        ({"timezone": ""}, None),
+        ({}, None),
+    ],
+)
+async def test_a_multipart_web_answer_request_carries_it_the_same_way(
+    sent: dict[str, str], read: str | None
+) -> None:
+    assert await _parsed_timezone(form=sent) == (200, {"timezone": read})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reported",
+    ["Mars/Olympus", "Etc/Unknown", "+08:00", "CST", "asia/shanghai", "../etc/passwd", "x" * 65],
+)
+async def test_a_zone_this_server_does_not_know_is_left_out_on_either_wire(
+    reported: str,
+) -> None:
+    """The browser's copy of the time zone database is not this server's: a name one does not
+    have is not a message the person can fix, so it is not refused, and the Run states UTC."""
+    assert await _parsed_timezone(json_body={"timezone": reported}) == (200, {"timezone": None})
+    assert await _parsed_timezone(form={"timezone": reported}) == (200, {"timezone": None})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", ["", " ", "\t "])
+async def test_a_blank_zone_is_no_zone_on_either_wire(blank: str) -> None:
+    assert await _parsed_timezone(json_body={"timezone": blank}) == (200, {"timezone": None})
+    assert await _parsed_timezone(form={"timezone": blank}) == (200, {"timezone": None})
+
+
+@pytest.mark.asyncio
+async def test_a_zone_that_is_not_even_text_is_still_a_malformed_request() -> None:
+    status, _ = await _parsed_timezone(json_body={"timezone": 8})
+
+    assert status == 422

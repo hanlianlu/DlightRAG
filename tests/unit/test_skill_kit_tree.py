@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A Skill's kit is a directory tree (ADR 0066 decision 4.1, amended 2026-11-29).
+"""A Skill's kit is a directory tree (ADR 0066 decision 3.1).
 
 A kit is the code a Skill runs, copied under the layout it has in the Skill: a package beside its
 entry scripts, and the templates and catalogs the package reads. These tests pin the two halves of
@@ -103,8 +103,9 @@ async def test_a_nested_kit_lands_in_its_layout_and_its_package_imports_there(
     result = await tool.execute(MaterializeSkillInput(name="pkg-skill"), runtime)
 
     assert not result.is_error, result.text_content
+    laid = workspace / "skills" / "pkg-skill"
     for relative, content in _PACKAGE_KIT.items():
-        assert (workspace / relative).read_text(encoding="utf-8") == content, relative
+        assert (laid / relative).read_text(encoding="utf-8") == content, relative
     kit = catalog.read_kit("pkg-skill")
     assert [file.name for file in kit.files] == sorted(
         relative.removeprefix("scripts/") for relative in _PACKAGE_KIT
@@ -112,12 +113,14 @@ async def test_a_nested_kit_lands_in_its_layout_and_its_package_imports_there(
     assert f"{len(kit.files)} files" in result.text_content
     inventory = result.effects.workspace_inventory
     assert inventory is not None
-    assert {record.relative_path for record in inventory.upserts} == set(_PACKAGE_KIT)
+    assert {record.relative_path for record in inventory.upserts} == {
+        f"skills/pkg-skill/{relative}" for relative in _PACKAGE_KIT
+    }
 
     home, tmp = environment.prepare_process_directories()
     output = _Output()
     completed = await environment.run(
-        [sys.executable, "scripts/run.py"],
+        [sys.executable, "skills/pkg-skill/scripts/run.py"],
         env=process_environment(home=home, tmp=tmp),
         on_output=output.feed,
     )
@@ -138,8 +141,9 @@ async def test_a_workspace_file_where_a_subdirectory_goes_refuses_the_kit_before
     _write_skill(global_root, "pkg-skill", _PACKAGE_KIT)
     catalog = SkillCatalog.discover(global_root=global_root)
     workspace = tmp_path / "workspace"
-    (workspace / "scripts").mkdir(parents=True)
-    (workspace / "scripts" / "engine").write_text("not a directory\n", encoding="utf-8")
+    scripts = workspace / "skills" / "pkg-skill" / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "engine").write_text("not a directory\n", encoding="utf-8")
     tool = materialize_skill_tool(
         lambda: catalog,
         environment=HostEnvironment(workspace),
@@ -151,9 +155,9 @@ async def test_a_workspace_file_where_a_subdirectory_goes_refuses_the_kit_before
     )
 
     assert result.is_error
-    assert "'scripts/engine' is a file in the workspace" in result.text_content
-    assert not (workspace / "scripts" / "run.py").exists()
-    assert (workspace / "scripts" / "engine").read_text(encoding="utf-8") == "not a directory\n"
+    assert "'skills/pkg-skill/scripts/engine' is a file in the workspace" in result.text_content
+    assert not (scripts / "run.py").exists()
+    assert (scripts / "engine").read_text(encoding="utf-8") == "not a directory\n"
 
 
 @pytest.mark.asyncio

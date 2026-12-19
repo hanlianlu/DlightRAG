@@ -6,7 +6,6 @@ from pathlib import Path
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.skills import (
     owner_skills_directory,
-    skill_read_layers,
     skills_bundle_factory,
 )
 from dlightrag.engine.agent.skills import SkillCatalog, builtin_skills_root, owner_skill_root
@@ -48,7 +47,7 @@ def test_fresh_roots_discover_and_load_packaged_skill_without_copying(tmp_path: 
     names = {skill.name: skill.source for skill in catalog.metadata}
     assert names["skill-creator"] == "builtin"
     assert names["council"] == "builtin"
-    contribution = catalog.contribution()
+    contribution = catalog.contribution(workspace=True)
     assert contribution is not None
     rendered = str(contribution.messages[0]["content"])
     assert "# Skill Creator" not in rendered
@@ -104,12 +103,11 @@ def test_disabled_builtin_filter_removes_unoverridden_builtin(tmp_path: Path) ->
     assert hidden.metadata == ()
 
 
-def test_the_directory_an_owner_manages_is_the_shard_their_agent_reads(tmp_path: Path) -> None:
+def test_the_directory_an_owner_manages_is_their_own_shard(tmp_path: Path) -> None:
     config = _config(tmp_path)
 
     managed = owner_skills_directory(config, owner_id="alice")
-    [_global_layer, owner_layer] = skill_read_layers(config, owner_id="alice")
 
-    # What Settings lists and changes is what the owner's Agent processes read, and nobody else's.
-    assert managed == owner_layer.path == owner_skill_root(tmp_path / "owners", "alice")
+    # What Settings lists and changes is what the owner's Runs discover, and nobody else's.
+    assert managed == owner_skill_root(tmp_path / "owners", "alice")
     assert managed != owner_skills_directory(config, owner_id="bob")

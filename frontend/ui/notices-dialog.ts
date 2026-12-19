@@ -265,7 +265,7 @@ export class DlNoticesDialog extends LightElement {
           >${severityLabel(notice.severity)}</span>
         </div>
         ${notice.body ? html`<p class="dl-note ${styles.rowBody}" data-body>${notice.body}</p>` : nothing}
-        <div class=${styles.meta}>
+        <div class="dl-note ${styles.meta}">
           <time datetime=${(notice.resolvedAt ?? notice.lastRaisedAt).toISOString()}>${time}</time>
           ${occurrencesText ? html`<span>· ${occurrencesText}</span>` : nothing}
         </div>

@@ -163,6 +163,8 @@ class ToolResultMessageEntry(SessionEntry):
         # reader parses is the payload an older writer wrote.
         if self.result.facts is not None:
             payload["facts"] = self.result.facts
+        if self.result.reader_text is not None:
+            payload["reader_text"] = self.result.reader_text
         return payload
 
 
@@ -304,11 +306,7 @@ def decode_entry_payload(
     payload: Mapping[str, Any],
     parent_entry_id: EntryId | None = None,
 ) -> SessionEntry:
-    """Decode one stored entry; a payload field this release no longer writes is ignored.
-
-    A message the Host turns of an earlier release wrote carries an ``acceptance_id``, which no
-    fold reads any more: whether a question was answered is read from the entries around it.
-    """
+    """Decode one stored entry; a payload field this release does not read is ignored."""
     common = {
         "entry_id": entry_id,
         "session_id": session_id,
@@ -358,6 +356,7 @@ def decode_entry_payload(
                 parts=decode_tool_content(payload["content"]),
                 details=None,
                 cached=bool(payload.get("cached") or False),
+                reader_text=payload.get("reader_text"),
                 facts=payload.get("facts"),
             ),
             contract_version=int(payload["contract_version"]),

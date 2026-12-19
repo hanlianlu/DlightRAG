@@ -12,7 +12,6 @@ The corpus working directory and the project tree are paths to refuse rather tha
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,9 +20,8 @@ from pathlib import Path
 class DeclaredLayer:
     """One read-only path a capability needs beyond the Agentspace.
 
-    A Skill root also runs the assets it serves; ``environment`` names the layer to the
-    capability's own scripts, set on every command beside the mount so the two come from one
-    declaration and cannot drift apart.
+    ``environment`` names the layer to the capability's own scripts, set on every command beside
+    the mount so the two come from one declaration and cannot drift apart.
     """
 
     path: Path
@@ -48,10 +46,6 @@ class DeclaredLayers:
 
     forbidden: tuple[Path, ...] = ()
     declared: tuple[DeclaredLayer, ...] = ()
-    #: Layers that depend on who the Run belongs to, resolved when a Run binds. Owner
-    #: publishing is the case: one owner's skills must be readable by that owner's Runs
-    #: and by no other, so the shard is declared per Run rather than once per process.
-    per_owner: Callable[[str], Sequence[DeclaredLayer]] | None = None
 
     def __post_init__(self) -> None:
         for layer in self.declared:
@@ -77,15 +71,6 @@ class DeclaredLayers:
                     f"declared capability layer {path} ({capability}) "
                     f"overlaps {forbidden}, which the Agent may never see"
                 )
-
-    def for_owner(self, owner_id: str | None) -> tuple[DeclaredLayer, ...]:
-        """Return the layers this Run's owner adds to the process-wide ones, each checked."""
-        if owner_id is None or self.per_owner is None:
-            return self.declared
-        owned = tuple(self.per_owner(owner_id))
-        for layer in owned:
-            self.refuse(layer.path, layer.capability)
-        return (*self.declared, *owned)
 
 
 __all__ = ["DeclaredLayer", "DeclaredLayers"]

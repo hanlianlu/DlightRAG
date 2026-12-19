@@ -25,14 +25,6 @@ class VolumeSource:
 
 
 @dataclass(frozen=True, slots=True)
-class HostSource:
-    """A directory the application sees at ``root`` and the Docker host knows as ``host_root``."""
-
-    root: Path
-    host_root: Path
-
-
-@dataclass(frozen=True, slots=True)
 class OpenSandboxSettings:
     """One deployment's sandbox service, and where a sandbox finds the application's trees."""
 
@@ -41,15 +33,11 @@ class OpenSandboxSettings:
     image: str
     runtime: Literal["docker", "kubernetes"]
     secure_runtime: Literal["kata"] | None
-    #: ``volume``: each tree comes from the matching ``volumes`` entry by ``subPath``, or from a
-    #: ``hosts`` entry for a tree the host provides. ``host``: each tree is bound at its own path.
+    #: ``volume``: each tree comes from the matching ``volumes`` entry by ``subPath``. ``host``:
+    #: each tree is bound at its own path.
     backend: Literal["volume", "host"]
     volumes: tuple[VolumeSource, ...]
-    hosts: tuple[HostSource, ...]
     egress_allow: tuple[str, ...]
-    #: Declared layers the deployment provides no source for, stated at startup and left out of
-    #: every sandbox rather than failing each Run's first process.
-    unmounted: frozenset[Path]
     cpu: str
     memory: str
     ttl_seconds: int
@@ -70,4 +58,4 @@ class OpenSandboxSettings:
         return f"{state}+{self.secure_runtime}" if self.secure_runtime else state
 
 
-__all__ = ["ROLE_KEY", "HostSource", "OpenSandboxSettings", "VolumeSource"]
+__all__ = ["ROLE_KEY", "OpenSandboxSettings", "VolumeSource"]

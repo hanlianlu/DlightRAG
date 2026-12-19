@@ -84,10 +84,11 @@ function installNotification(permission: NotificationPermission): void {
 function run(
   runId: string,
   status: RunStatus,
-  {conversationId = `c-${runId}`, title = `Title ${runId}`, goalRound = false}: {
+  {conversationId = `c-${runId}`, title = `Title ${runId}`, goalRound = false, quiet = false}: {
     conversationId?: string;
     title?: string | null;
     goalRound?: boolean;
+    quiet?: boolean;
   } = {},
 ): RunActivity {
   const terminal = status === 'succeeded' || status === 'failed' || status === 'cancelled';
@@ -96,11 +97,12 @@ function run(
     conversationId,
     conversationTitle: title,
     status,
-    phase: status === 'running' ? 'researching' : null,
+    phase: status === 'running' ? 'working' : null,
     createdAt: '2026-10-24T10:00:00Z',
     startedAt: status === 'queued' ? null : '2026-10-24T10:00:01Z',
     finishedAt: terminal ? '2026-10-24T10:05:00Z' : null,
     goalRound,
+    ...(quiet ? {quiet: true as const} : {}),
   };
 }
 
@@ -187,6 +189,22 @@ it('notifies once for a settled run in a conversation other than the open one', 
   expect(sent).to.have.length(1);
   expect(sent[0]!.title).to.equal('Answer ready');
   expect(sent[0]!.options.body).to.equal('Your answer for Volvo outlook is ready.');
+  notifier.remove();
+});
+
+it('announces nothing for a Schedule\'s run that told its owner nothing, and its row draws no unread dot', async () => {
+  const fixture = activity();
+  const bag = bagWith(fixture.store);
+  const notifier = mountNotifier(bag);
+
+  await settleAfter(
+    fixture,
+    run('r1', 'running', {conversationId: 'c-watch', title: 'Watch the company'}),
+    run('r1', 'succeeded', {conversationId: 'c-watch', title: 'Watch the company', quiet: true}),
+  );
+
+  expect(sent).to.have.length(0);
+  expect([...bag.runActivity.unreadConversationIds]).to.deep.equal([]);
   notifier.remove();
 });
 
@@ -485,6 +503,6 @@ it('puts a running dot and an unread dot on the conversation rows they name', as
     .to.equal('c-running');
   expect(unread?.closest('[data-conversation-id]')?.getAttribute('data-conversation-id'))
     .to.equal('c-done');
-  expect(list.querySelectorAll('.conversation-run-dot')).to.have.length(2);
+  expect(list.querySelectorAll('.conversation-run-dot').length).to.equal(2);
   list.remove();
 });

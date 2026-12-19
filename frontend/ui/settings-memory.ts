@@ -252,8 +252,8 @@ class DlSettingsMemory extends LightElement {
           onToggle: this.#toggle,
         })}
         ${memory.enabled ? html`${this.#list(memory)}${this.#clearCard(memory)}` : html`
-          <div class=${styles.info}>
-            <span class=${styles.infoIcon}>${icon('info', {size: 'sm'})}</span>
+          <div class="dl-aside">
+            <span class="dl-aside-icon">${icon('info', {size: 'sm'})}</span>
             <span>${msg('Turn it on to view, forget or clear the stored memories.', {
               id: 'settings.memoryOffNote',
             })}</span>
@@ -333,7 +333,7 @@ class DlSettingsMemory extends LightElement {
               `)}
             </ul>
           </div>` : nothing}
-        <p class=${styles.status} role="status">${pager.starting
+        <p class="dl-note ${styles.status}" role="status">${pager.starting
           ? msg('Loading memories…', {id: 'settings.memory.listLoading'})
           : firstPage && pager.state === 'error'
             ? msg('Could not load memories.', {id: 'settings.memory.listFailed'})

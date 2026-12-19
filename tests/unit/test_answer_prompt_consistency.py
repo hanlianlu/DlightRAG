@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Research and Fast answers share one citation contract and one set of link rules.
+"""The agent prompt carries one citation contract and one set of link rules.
 
 The prompts are provider prefix-cache input, so what these tests hold is structure: which section
 sits in which prompt, what a capability adds, and that nothing else moves. The wording of a section
@@ -24,7 +24,6 @@ from dlightrag.application.answer.prompts.answer import (
     CITATION_GUIDANCE,
     EVIDENCE_USE_GUIDANCE,
     PRESENTATION_GUIDANCE,
-    fast_answer_prompt,
 )
 from dlightrag.application.answer.prompts.identity import core_self_conception
 
@@ -39,21 +38,16 @@ _CAPABILITY_SECTIONS = {
 }
 
 
-def test_both_paths_share_the_citation_evidence_and_link_rules() -> None:
-    fast = fast_answer_prompt()
-    research = agent_control_prompt(())
+def test_the_prompt_carries_the_citation_evidence_and_link_rules() -> None:
+    prompt = agent_control_prompt(())
 
     for shared in (CITATION_GUIDANCE, EVIDENCE_USE_GUIDANCE, PRESENTATION_GUIDANCE):
-        assert shared in fast
-        assert shared in research
+        assert shared in prompt
 
 
-def test_both_paths_open_with_one_self_conception_block() -> None:
-    """Identity and the philosophical stance are one block, composed once for both paths."""
-    assert fast_answer_prompt().startswith(f"{core_self_conception(environment_clock=False)}\n\n")
-    assert agent_control_prompt(()).startswith(
-        f"{core_self_conception(environment_clock=True)}\n\n"
-    )
+def test_the_prompt_opens_with_one_self_conception_block() -> None:
+    """Identity and the philosophical stance are one block, composed once."""
+    assert agent_control_prompt(()).startswith(f"{core_self_conception()}\n\n")
 
 
 @pytest.mark.parametrize("capability", _CAPABILITY_SECTIONS)
@@ -71,7 +65,6 @@ def test_a_capability_adds_exactly_its_guidance_section_and_changes_no_other_byt
 
 def test_a_run_that_cannot_publish_an_artifact_is_not_told_about_them() -> None:
     assert "Artifact" not in agent_control_prompt(())
-    assert "Artifact" not in fast_answer_prompt()
     assert "attach_artifact" in ARTIFACT_PUBLICATION_GUIDANCE
 
 

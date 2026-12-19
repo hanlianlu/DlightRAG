@@ -151,7 +151,7 @@ describe('the page of a child', () => {
     // The control is the design system's disclosure, not a bespoke link: its mark, face and target.
     expect(more.classList.contains('dl-text-action')).to.equal(true);
     expect(more.classList.contains('dl-text-action--disclosure')).to.equal(true);
-    expect(more.querySelector('svg'), 'the primitive draws its own chevron').to.not.equal(null);
+    expect(more.querySelector('svg') !== null, 'the primitive draws its own chevron').to.equal(true);
     expect(pressArea(more).height).to.be.at.least(23.5);
     expect(more.getAttribute('aria-controls')).to.equal('agent-session-title');
     const heading = session(dock).querySelector<HTMLElement>('[data-title]')!;

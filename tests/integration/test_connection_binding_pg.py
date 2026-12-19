@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Personal Research bindings at the owner and actual PostgreSQL acceptance seams."""
+"""Personal Connection bindings at the owner and actual PostgreSQL acceptance seams."""
 
 from pathlib import Path
 from typing import Any
@@ -113,26 +113,26 @@ async def test_published_instructions_pin_with_the_generation_and_its_surface():
                 owner_id="a", expected_revision=view.revision, command=command
             )
 
-        bound = await service.bind_research(owner_id="a")
+        bound = await service.bind_run(owner_id="a")
 
         assert bound.surface[0].token == "Notion"
         assert bound.surface[0].instructions == "Read the spec resource before creating pages."
-        assert bound.bindings == ((await store.research_catalogues("a"))[0].binding,)
+        assert bound.bindings == ((await store.run_catalogues("a"))[0].binding,)
         # A second bind reads the pinned generation; it never discovers again.
-        again = await service.bind_research(owner_id="a")
+        again = await service.bind_run(owner_id="a")
         assert again.bindings == bound.bindings
         assert again.surface == bound.surface
         assert mcp.calls == 1
         # The surface carries the instructions even without the resource transport: they
         # describe the Connection tools a Run inherits, not only the three shared reads.
         pinned_only = Connections(store=store, mcp=mcp, cipher=CredentialCipher(None))
-        assert (await pinned_only.bind_research(owner_id="a")).surface == bound.surface
+        assert (await pinned_only.bind_run(owner_id="a")).surface == bound.surface
 
 
-async def test_bind_research_is_owner_scoped_schema_exact_and_network_free():
+async def test_bind_run_is_owner_scoped_schema_exact_and_network_free():
     async with isolated_run_runtime("binding") as (_, pool):
         service, store, mcp, view = await enabled_connection(pool)
-        bound = await service.bind_research(owner_id="a")
+        bound = await service.bind_run(owner_id="a")
         assert mcp.calls == 1
         assert len(bound.bindings) == len(bound.tools) == 1
         assert bound.bindings[0].generation == view.connections[0].generation
@@ -141,8 +141,8 @@ async def test_bind_research_is_owner_scoped_schema_exact_and_network_free():
         )
         assert bound.tools[0].description == "Accepted description"
         assert bound.tools[0].replay_policy == "never"
-        assert (await service.bind_research(owner_id="b")).tools == ()
-        assert (await service.bind_research(owner_id="a")).bindings == bound.bindings
+        assert (await service.bind_run(owner_id="b")).tools == ()
+        assert (await service.bind_run(owner_id="a")).bindings == bound.bindings
         assert mcp.calls == 1
 
 
@@ -155,7 +155,7 @@ async def test_actual_accept_run_pins_restore_old_generation_and_prevent_gc():
     import asyncpg
 
     from dlightrag.engine.agent.run.bindings import (
-        ResearchToolClaim,
+        RunToolClaim,
         StaleConnectionBindingError,
     )
     from dlightrag.engine.agent.session.ids import IntentId
@@ -164,8 +164,8 @@ async def test_actual_accept_run_pins_restore_old_generation_and_prevent_gc():
 
     async with isolated_run_runtime("binding_accept") as (runs, pool):
         service, store, mcp, view = await enabled_connection(pool)
-        bound = await service.bind_research(owner_id="a")
-        envelope = run_envelope("answer", key="r1", owner="a", mode="research")
+        bound = await service.bind_run(owner_id="a")
+        envelope = run_envelope("answer", key="r1", owner="a")
         envelope = replace(
             envelope,
             payload={
@@ -184,7 +184,7 @@ async def test_actual_accept_run_pins_restore_old_generation_and_prevent_gc():
                 kind="probe", connection_id=view.connections[0].connection_id
             ),
         )
-        future = await service.bind_research(owner_id="a")
+        future = await service.bind_run(owner_id="a")
         assert future.tools[0].name == bound.tools[0].name
         assert future.tools[0].description == "Future description"
         assert future.bindings[0].generation > bound.bindings[0].generation
@@ -236,8 +236,8 @@ async def test_actual_accept_run_pins_restore_old_generation_and_prevent_gc():
             store=PGConnectionsStore(pool=pool), mcp=mcp, cipher=CredentialCipher(None)
         )
         cancelled = AsyncMock()
-        claim = ResearchToolClaim("a", r1.run.run_id, "worker", 7, cancelled)
-        restored = await restarted.restore_research(bindings=bound.bindings, claim=claim)
+        claim = RunToolClaim("a", r1.run.run_id, "worker", 7, cancelled)
+        restored = await restarted.restore_run(bindings=bound.bindings, claim=claim)
         assert restored[0].definition == bound.tools[0].definition
         from pydantic import ValidationError
 
@@ -251,9 +251,7 @@ async def test_actual_accept_run_pins_restore_old_generation_and_prevent_gc():
         ).is_error
         assert mcp.calls == 2
         with pytest.raises(ValueError):
-            await restarted.restore_research(
-                bindings=bound.bindings, claim=replace(claim, owner_id="b")
-            )
+            await restarted.restore_run(bindings=bound.bindings, claim=replace(claim, owner_id="b"))
         await store.initialize(validate_only=True)
 
 
@@ -269,10 +267,10 @@ async def test_web_turn_run_and_pins_share_actual_transaction_and_cascade():
 
     async with isolated_run_runtime("binding_web") as (runs, pool):
         service, _, _, _ = await enabled_connection(pool)
-        bound = await service.bind_research(owner_id="a")
+        bound = await service.bind_run(owner_id="a")
         web = PGWebConversationStore(pool=pool, run_store=runs)
         await web.initialize()
-        envelope = run_envelope("answer", key=str(uuid7()), owner="a", mode="research")
+        envelope = run_envelope("answer", key=str(uuid7()), owner="a")
         envelope = replace(
             envelope,
             payload={
@@ -327,14 +325,14 @@ async def test_snapshot_publication_gc_accept_race_cannot_leave_dangling_pin():
 
     async with isolated_run_runtime("binding_gc") as (runs, pool):
         service, _, _, view = await enabled_connection(pool)
-        bound = await service.bind_research(owner_id="a")
+        bound = await service.bind_run(owner_id="a")
         old = bound.bindings[0]
         await service.change(
             owner_id="a",
             expected_revision=view.revision,
             command=ConnectionCommand(kind="probe", connection_id=old.connection_id),
         )
-        envelope = run_envelope("answer", key="race", owner="a", mode="research")
+        envelope = run_envelope("answer", key="race", owner="a")
         envelope = replace(
             envelope, payload={**envelope.payload, "run_connection_bindings": [old.as_json()]}
         )
@@ -359,7 +357,7 @@ async def test_snapshot_publication_gc_accept_race_cannot_leave_dangling_pin():
         async with pool.acquire() as conn:
             assert await conn.fetchval("SELECT count(*) FROM dlightrag_runs") == 0
             assert await conn.fetchval("SELECT count(*) FROM dlightrag_answer_connection_pins") == 0
-        fresh = await service.bind_research(owner_id="a")
+        fresh = await service.bind_run(owner_id="a")
         fresh_envelope = replace(
             envelope,
             payload={
@@ -380,17 +378,11 @@ async def test_snapshot_publication_gc_accept_race_cannot_leave_dangling_pin():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", ["application", "rest", "mcp", "web"])
 @pytest.mark.parametrize(
-    "identity,mode,expected",
-    [
-        ("none", "research", True),
-        ("simple", "research", True),
-        ("alice", "research", True),
-        ("bob", "research", False),
-        ("alice", "fast", False),
-    ],
+    "identity,expected",
+    [("none", True), ("simple", True), ("alice", True), ("bob", False)],
 )
 async def test_same_owner_binding_across_application_rest_mcp_and_web(
-    test_config, monkeypatch, surface, identity, mode, expected
+    test_config, monkeypatch, surface, identity, expected
 ):
     import json
     from unittest.mock import AsyncMock
@@ -428,9 +420,7 @@ async def test_same_owner_binding_across_application_rest_mcp_and_web(
     async with isolated_run_runtime("binding_surfaces") as (runs, pool):
         connection_owner = owner_id_from_user(_ANON if identity in {"none", "simple"} else _ALICE)
         connections, _, mcp, _ = await enabled_connection(pool, connection_owner)
-        application = _store_backed_application(
-            runs, test_config, bind_research=connections.bind_research
-        )
+        application = _store_backed_application(runs, test_config, bind_run=connections.bind_run)
         user = (
             _ANON
             if identity == "none"
@@ -444,7 +434,7 @@ async def test_same_owner_binding_across_application_rest_mcp_and_web(
         set_config(test_config)
         if surface == "application":
             created = await application.answers.runs.create(
-                request=AnswerRequest(query="q", workspaces=("default",), mode=mode),
+                request=AnswerRequest(query="q", workspaces=("default",)),
                 owner_id=owner,
                 caller=user,
             )
@@ -456,7 +446,7 @@ async def test_same_owner_binding_across_application_rest_mcp_and_web(
             async with AsyncClient(
                 transport=ASGITransport(app=app), base_url="http://test"
             ) as client:
-                response = await client.post("/answer", json={"query": "q", "mode": mode})
+                response = await client.post("/answer", json={"query": "q"})
                 assert response.status_code == 202, response.text
                 run_id = response.json()["run_id"]
         elif surface == "mcp":
@@ -466,7 +456,7 @@ async def test_same_owner_binding_across_application_rest_mcp_and_web(
             with request_scope_context(
                 RequestScope(user_id=user.user_id, auth_mode=user.auth_mode, claims=user.claims)
             ):
-                result = await mcp_server.mcp_app.call_tool("answer", {"query": "q", "mode": mode})
+                result = await mcp_server.mcp_app.call_tool("answer", {"query": "q"})
                 assert isinstance(result, CallToolResult)
                 assert isinstance(result.content[0], TextContent)
                 assert not result.is_error, result
@@ -484,14 +474,13 @@ async def test_same_owner_binding_across_application_rest_mcp_and_web(
                 submission_id=str(uuid7()),
                 query="q",
                 workspaces=("default",),
-                mode=mode,
             )
             assert isinstance(result, WebAnswerSubmission)
             run_id = result.run.run_id
         record = await runs.get_run(owner_id=owner, run_id=run_id)
         assert record is not None
         decoded = AnswerRunInput.from_prepared_input(record.prepared_input)
-        binding = await connections.bind_research(owner_id=connection_owner)
+        binding = await connections.bind_run(owner_id=connection_owner)
         assert decoded.run_connection_bindings == (binding.bindings if expected else ())
         assert decoded.agent_run_plan is not None
         personal = [t for t in decoded.agent_run_plan.tools if t.name == binding.tools[0].name]
@@ -521,9 +510,9 @@ async def test_acceptance_locks_head_before_publication_and_gc_retains_pin():
 
     async with isolated_run_runtime("binding_lock") as (runs, pool):
         service, _, _, view = await enabled_connection(pool)
-        bound = await service.bind_research(owner_id="a")
+        bound = await service.bind_run(owner_id="a")
         old = bound.bindings[0]
-        envelope = run_envelope("answer", key="locked", owner="a", mode="research")
+        envelope = run_envelope("answer", key="locked", owner="a")
         envelope = replace(
             envelope, payload={**envelope.payload, "run_connection_bindings": [old.as_json()]}
         )
@@ -587,7 +576,7 @@ async def test_disable_reenable_or_retirement_cannot_accept_old_activation(mutat
 
     async with isolated_run_runtime("binding_epoch") as (runs, pool):
         service, _, _, view = await enabled_connection(pool)
-        old = await service.bind_research(owner_id="a")
+        old = await service.bind_run(owner_id="a")
         current = await service.change(
             owner_id="a",
             expected_revision=view.revision,
@@ -601,7 +590,7 @@ async def test_disable_reenable_or_retirement_cannot_accept_old_activation(mutat
                     kind="enable", connection_id=old.bindings[0].connection_id, consent_version=1
                 ),
             )
-        envelope = run_envelope("answer", key="stale_epoch", owner="a", mode="research")
+        envelope = run_envelope("answer", key="stale_epoch", owner="a")
         envelope = replace(
             envelope,
             payload={
@@ -619,7 +608,7 @@ async def test_disable_reenable_or_retirement_cannot_accept_old_activation(mutat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["accept_run", "accept_run_in"])
-@pytest.mark.parametrize("invalid", ["owner", "digest", "omitted_pins", "fast"])
+@pytest.mark.parametrize("invalid", ["owner", "digest", "omitted_pins"])
 async def test_every_accepting_path_validates_normalized_binding_before_commit(path, invalid):
     from dataclasses import replace
     from uuid import uuid7
@@ -629,15 +618,13 @@ async def test_every_accepting_path_validates_normalized_binding_before_commit(p
 
     async with isolated_run_runtime("binding_invalid") as (runs, pool):
         service, _, _, _ = await enabled_connection(pool)
-        bound = await service.bind_research(owner_id="a")
+        bound = await service.bind_run(owner_id="a")
         bindings = bound.bindings
         if invalid == "owner":
             bindings = (replace(bindings[0], owner_id="b"),)
         elif invalid == "digest":
             bindings = (replace(bindings[0], catalogue_digest="0" * 64),)
-        envelope = run_envelope(
-            "answer", key="invalid", owner="a", mode="fast" if invalid == "fast" else "research"
-        )
+        envelope = run_envelope("answer", key="invalid", owner="a")
         envelope = replace(
             envelope,
             payload={
@@ -677,9 +664,9 @@ async def test_pinned_tool_labels_resolve_a_run_and_survive_connection_deletion(
 
     async with isolated_run_runtime("binding_labels") as (runs, pool):
         service, store, mcp, view = await enabled_connection(pool)
-        bound = await service.bind_research(owner_id="a")
+        bound = await service.bind_run(owner_id="a")
         local_name = bound.tools[0].name
-        envelope = run_envelope("answer", key="r1", owner="a", mode="research")
+        envelope = run_envelope("answer", key="r1", owner="a")
         envelope = replace(
             envelope,
             payload={
@@ -691,7 +678,7 @@ async def test_pinned_tool_labels_resolve_a_run_and_survive_connection_deletion(
             envelope=envelope, run_id=str(uuid7()), connection_bindings=bound.bindings
         )
         unpinned = await runs.accept_run(
-            envelope=run_envelope("answer", key="r2", owner="a", mode="research"),
+            envelope=run_envelope("answer", key="r2", owner="a"),
             run_id=str(uuid7()),
             connection_bindings=(),
         )
@@ -727,11 +714,10 @@ async def test_like_labelled_connections_bind_apart_and_a_rename_leaves_pins_alo
     from uuid import uuid7
 
     from dlightrag.agent_modules.connections.module import ConnectionsPin
-    from dlightrag.engine.agent.run.bindings import ResearchToolClaim
+    from dlightrag.engine.agent.run.bindings import RunToolClaim
     from dlightrag.engine.agent.run.composer import compose
-    from dlightrag.engine.agent.run.contract import NO_FACTS
     from tests.integration.run_runtime_pg_harness import run_envelope
-    from tests.support.modules import registry_of
+    from tests.support.modules import pins_of, registry_of
     from tests.support.tool_shapes import ToolShape
 
     owner: dict[str, Any] = {"owner_id": "a"}
@@ -758,7 +744,7 @@ async def test_like_labelled_connections_bind_apart_and_a_rename_leaves_pins_alo
             return identity
 
         async def names() -> tuple[Any, dict[str, str]]:
-            bound = await service.bind_research(**owner)
+            bound = await service.bind_run(**owner)
             # One tool per catalogue, in binding order.
             return bound, {
                 binding.connection_id: tool.name
@@ -769,22 +755,18 @@ async def test_like_labelled_connections_bind_apart_and_a_rename_leaves_pins_alo
         hashed = f"mcp__Notion_{hashlib.sha256(second.encode()).hexdigest()[:6]}__read"
         bound, accepted = await names()
         assert accepted == {first: "mcp__Notion__read", second: hashed}
+        shape = ToolShape(environment=True)
         run_tools = [
             tool.name
             for tool in compose(
-                registry_of(ToolShape(environment=True), Path()),
-                {
-                    "corpus": NO_FACTS,
-                    "resources": NO_FACTS,
-                    "environment": NO_FACTS,
-                    "connections": ConnectionsPin(tools=tuple(bound.tools)),
-                },
+                registry_of(shape, Path()),
+                {**pins_of(shape), "connections": ConnectionsPin(tools=tuple(bound.tools))},
             ).declarations
         ]
         assert {"read", "mcp__Notion__read", hashed} <= set(run_tools)
         assert len(run_tools) == len(set(run_tools))
 
-        envelope = run_envelope("answer", key="r1", owner="a", mode="research")
+        envelope = run_envelope("answer", key="r1", owner="a")
         envelope = replace(
             envelope,
             payload={
@@ -804,9 +786,9 @@ async def test_like_labelled_connections_bind_apart_and_a_rename_leaves_pins_alo
         await command(kind="probe", connection_id=second)
         assert (await names())[1] == {first: "mcp__Work_Notion__read", second: "mcp__Notion__read"}
 
-        restored = await service.restore_research(
+        restored = await service.restore_run(
             bindings=bound.bindings,
-            claim=ResearchToolClaim("a", accepted_run.run.run_id, "worker", 7, AsyncMock()),
+            claim=RunToolClaim("a", accepted_run.run.run_id, "worker", 7, AsyncMock()),
         )
         assert sorted(tool.name for tool in restored) == sorted(accepted.values())
 

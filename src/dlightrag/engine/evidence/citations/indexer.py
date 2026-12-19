@@ -34,7 +34,7 @@ class CitationIndexer:
 
         held = list(passages)
         valid_chunk_ids = {
-            item.key for item in held if item.chunk_id and (item.text or item.pictured)
+            item.key for item in held if item.chunk_id and (item.text or item.pixels)
         }
 
         ref_chunks: dict[str, list[str]] = {}

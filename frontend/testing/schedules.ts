@@ -18,7 +18,6 @@ export interface WireSchedule {
   schedule_id: string;
   name: string;
   prompt: string;
-  mode: 'research' | 'fast';
   workspaces: string[];
   target: 'new_conversation' | 'same_conversation';
   conversation_id: string | null;
@@ -27,9 +26,22 @@ export interface WireSchedule {
   at: string | null;
   max_tokens_per_day: number;
   goal_max_rounds: number | null;
+  independent: boolean;
   state: 'active' | 'paused' | 'completed';
   pause_reason: string | null;
   changed_by: 'owner' | 'agent' | 'system';
+  change_reason: string | null;
+  check: {
+    command: string;
+    last_at: string | null;
+    last_result: 'quiet' | 'started' | 'held' | 'failed' | 'skipped' | null;
+    last_note: string | null;
+    checks_today: number;
+    seconds_today: number;
+    limit_seconds: number;
+    failures: number;
+    held: boolean;
+  } | null;
   next_fire_at: string | null;
 }
 
@@ -39,7 +51,6 @@ export function wireSchedule(name: string, extra: Partial<WireSchedule> = {}): W
     schedule_id: `schedule-${name.toLowerCase().replaceAll(' ', '-')}`,
     name,
     prompt: `Run ${name}.`,
-    mode: 'research',
     workspaces: ['default'],
     target: 'new_conversation',
     conversation_id: null,
@@ -48,9 +59,12 @@ export function wireSchedule(name: string, extra: Partial<WireSchedule> = {}): W
     at: null,
     max_tokens_per_day: 2_000_000,
     goal_max_rounds: null,
+    independent: false,
     state: 'active',
     pause_reason: null,
     changed_by: 'owner',
+    change_reason: null,
+    check: null,
     next_fire_at: '2099-01-05T07:00:00.000000Z',
     ...extra,
   };
@@ -65,7 +79,8 @@ export function scheduleList(schedules: WireSchedule[] = [], ceiling = 2_000_000
 export function wireFire(id: string, slot: string, state: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     fire_id: id, schedule_id: 'schedule-weekly-review', slot, state, reason: null, run_id: null,
-    conversation_id: null, missed_count: null, last_slot: null, manual: false, last_error: null, ...extra,
+    conversation_id: null, missed_count: null, last_slot: null, origin: 'clock', input_preview: null,
+    last_error: null, flag_message: null, plan: null, ...extra,
   };
 }
 

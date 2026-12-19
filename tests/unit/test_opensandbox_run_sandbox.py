@@ -208,6 +208,7 @@ async def test_the_sandbox_is_created_on_the_first_process_and_shared_by_the_res
         "dlightrag": "agent-run",
         "run_id": "run-7",
         "fencing_epoch": "5",
+        "holder": "run",
     }
     assert created.kwargs["network_policy"].default_action == "deny"
     assert created.kwargs["timeout"] == timedelta(hours=1)

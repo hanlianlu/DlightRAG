@@ -65,6 +65,11 @@ class NoticingGoalStore:
     async def load(self, *, owner_id: str, session_id: str) -> Goal | None:
         return await self._store.load(owner_id=owner_id, session_id=session_id)
 
+    async def load_written_by(self, *, owner_id: str, session_id: str, run_id: str) -> Goal | None:
+        return await self._store.load_written_by(
+            owner_id=owner_id, session_id=session_id, run_id=run_id
+        )
+
     async def list_active(self) -> tuple[ActiveGoal, ...]:
         return await self._store.list_active()
 

@@ -100,7 +100,8 @@ def test_web_search_schema_exposes_provider_neutral_controls() -> None:
         "effort",
     }
     assert "source page, document, image, or file" in tool.description
-    assert "Results are page excerpts." in tool.description
+    assert "Search results are excerpts." in tool.description
+    assert "read_resource(resource_id=...)" in tool.description
     # Every control says what it does, in the schema the model is given.
     properties = tool.definition.parameters["properties"]
     assert set(properties) == set(tool.input_model.model_fields)

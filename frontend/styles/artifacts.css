@@ -11,9 +11,7 @@
 }
 
 .answer-artifact-card,
-.artifact-download-only,
-.artifact-unavailable,
-.artifact-error {
+.artifact-download-only {
     align-items: center;
     background: var(--color-bg-elevated);
     border: 1px solid var(--color-border-subtle);
@@ -44,28 +42,34 @@
 
 .answer-artifact-card span,
 .artifact-canvas-filename {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
 
-.answer-artifact-unavailable,
-.artifact-unavailable,
-.artifact-error {
+.answer-artifact-unavailable {
     align-items: flex-start;
     border-color: var(--color-danger);
     flex-direction: column;
 }
 
+/* What went wrong with a file is a `.dl-callout`; these only place it: where it stands in the Canvas and the
+   Answer, and, for the two that hold more than a sentence, how their parts are laid out. */
 .artifact-publication-warning {
-    background: var(--color-danger-surface);
-    border: 1px solid var(--color-danger);
-    border-radius: var(--radius-content);
-    color: var(--color-text-primary);
     margin-bottom: var(--space-component);
-    padding: var(--space-component);
+}
+
+.artifact-unavailable,
+.artifact-error {
+    display: grid;
+    gap: var(--space-tight);
+    justify-items: start;
+    margin: var(--space-component) 0;
+}
+
+.artifact-unavailable > *,
+.artifact-error > * {
+    margin: 0;
 }
 
 /* The attestation line: the Canvas header's status and the Answer's one delivery record share this
@@ -74,10 +78,8 @@
    not a finding. */
 .artifact-attestation {
     align-items: baseline;
-    color: var(--color-text-muted);
     display: flex;
     flex-wrap: wrap;
-    font-size: var(--font-size-caption);
     gap: var(--space-tight);
     margin: 0;
     padding-top: var(--space-inline);
@@ -156,12 +158,9 @@
 /* The folded evidence: the reason, then the lines the badge drew, quieter and in one place under
    the record. */
 .answer-artifact-record-evidence {
-    color: var(--color-text-muted);
     display: flex;
     flex-direction: column;
-    font-size: var(--font-size-caption);
     gap: var(--space-inline);
-    line-height: var(--line-height-control);
     padding: var(--space-tight) 0 0 calc(var(--record-mark-size) + var(--space-tight));
 }
 

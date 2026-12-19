@@ -375,7 +375,6 @@ async def test_raw_retrieval_uses_history_profile_without_inline_projection_or_t
         workspaces=("reports",),
         conversation_history=history,
         image_descriptions=("Image 1: chart",),
-        preserve_query=True,
         model_profile=profile,
     )
 
@@ -383,7 +382,6 @@ async def test_raw_retrieval_uses_history_profile_without_inline_projection_or_t
     planners.planner_for.assert_called_once_with(_BINDINGS, profile)
     assert planner.plan.await_args is not None
     assert planner.plan.await_args.kwargs["conversation_history"] == history
-    assert planner.plan.await_args.kwargs["preserve_query"] is True
     projector.assert_not_called()
 
 
