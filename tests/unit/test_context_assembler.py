@@ -514,13 +514,12 @@ async def test_the_request_states_where_what_every_request_repeats_ends() -> Non
 
     # Everything except the volatile visual lane is part of the stable prefix (ADR 0015):
     # bare: system + summary + caller's turn + 3 transcript messages = 6.
-    # rich: adds references + memory before conversation/working, while notes/manifest/images/clock
-    # anchor directly onto the Run's own user turn -> 8 stable messages, zero trailing fake users.
+    # rich: adds references before conversation/working, while notes/manifest/memory/images/clock
+    # anchor directly onto the Run's own user turn -> 7 stable messages, zero trailing fake users.
     assert lean.stable_prefix == len(lean.messages) == 6
-    assert rich.stable_prefix == len(rich.messages) == 8
+    assert rich.stable_prefix == len(rich.messages) == 7
     assert rich.messages[1]["content"] == "What a Connection says of itself."
-    assert "Remembered" in str(rich.messages[2]["content"])
-    assert [message["content"] for message in rich.messages[5:7]] == [
+    assert [message["content"] for message in rich.messages[4:6]] == [
         "earlier question",
         "earlier answer",
     ]
@@ -528,6 +527,7 @@ async def test_the_request_states_where_what_every_request_repeats_ends() -> Non
     assert [block["type"] for block in rich.messages[-1]["content"]] == ["text", "image_url"]
     assert rich.messages[-1]["content"][0]["text"].startswith("What changed?")
     assert "notes/plan.md (12 bytes)" in rich.messages[-1]["content"][0]["text"]
+    assert "Remembered" in rich.messages[-1]["content"][0]["text"]
     assert _CLOCK_LINE in rich.messages[-1]["content"][0]["text"]
 
 
@@ -556,11 +556,11 @@ async def test_only_per_run_static_context_follows_the_transcript() -> None:
         )
     ).messages
 
-    # Static memory precedes the user turn, and the Run's clock sits inside `<run_context>` on the
-    # user turn; both are byte-identical across turns.
+    # Run-start memory and clock ride inside `<run_context>` on this Run's user turn and stay
+    # byte-identical across turns (never mutating any message ahead of prior conversation).
     assert first == second
     assert "prefers short answers" in str(second[1]["content"])
-    assert _CLOCK_LINE in str(second[2]["content"])
+    assert _CLOCK_LINE in str(second[1]["content"])
 
 
 async def test_measurement_matches_the_composed_request() -> None:

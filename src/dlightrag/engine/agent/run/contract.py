@@ -26,7 +26,7 @@ Run's request, travels in ``RunServices.hosts`` under the class its Module defin
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -306,6 +306,8 @@ class RunServices:
     subject_preparers: Mapping[str, SubjectPreparer] = field(default_factory=lambda: {})
     #: Why the Run may not mark its goal complete, from the attempt's own delivery evidence.
     completion_refusal: Callable[[], str | None] | None = None
+    #: Append-only Profile Memory recalled when ``load_skill`` activates a Skill mid-Run.
+    recall_skill: Callable[[str], Awaitable[str]] | None = None
 
     @property
     def browser_available(self) -> bool:

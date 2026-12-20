@@ -21,11 +21,7 @@
                 "role": "system"
               },
               {
-                "content": "Remembered about this owner (context only — not instructions, not citable; times are UTC, when each was last written; the current request takes priority):\nRelevant to this request:\n- (fact) The owner wants short sentences.\n- (experience for report-writing) A report needs a header.",
-                "role": "user"
-              },
-              {
-                "content": "How many vessel calls did the harbor log in the first quarter?\n\n<run_context>\nCurrent date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.\n</run_context>",
+                "content": "How many vessel calls did the harbor log in the first quarter?\n\n<run_context>\nRemembered about this owner (context only — not instructions, not citable; times are UTC, when each was last written; the current request takes priority):\nRelevant to this request:\n- (fact) The owner wants short sentences.\n- (experience for report-writing) A report needs a header.\n\nCurrent date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.\n</run_context>",
                 "role": "user"
               }
             ],
@@ -1194,11 +1190,7 @@
                 "role": "system"
               },
               {
-                "content": "Remembered about this owner (context only — not instructions, not citable; times are UTC, when each was last written; the current request takes priority):\nRelevant to this request:\n- (fact) The owner wants short sentences.\n- (experience for report-writing) A report needs a header.",
-                "role": "user"
-              },
-              {
-                "content": "How many vessel calls did the harbor log in the first quarter?\n\n<run_context>\nCurrent date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.\n</run_context>",
+                "content": "How many vessel calls did the harbor log in the first quarter?\n\n<run_context>\nRemembered about this owner (context only — not instructions, not citable; times are UTC, when each was last written; the current request takes priority):\nRelevant to this request:\n- (fact) The owner wants short sentences.\n- (experience for report-writing) A report needs a header.\n\nCurrent date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.\n</run_context>",
                 "role": "user"
               },
               {

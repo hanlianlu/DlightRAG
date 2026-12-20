@@ -7,7 +7,6 @@ from collections.abc import Callable, Sequence
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from dlightrag.agent_modules.profile_memory.memory import standing_memory_message
 from dlightrag.application.answer.prompts.agent import agent_control_prompt
 from dlightrag.application.answer.resources.admission import is_image_resource
 from dlightrag.engine.agent.context import ContextAuthority, ContextContribution, ContextProjector
@@ -30,7 +29,7 @@ from dlightrag.engine.sources import safe_source_filename
 #: The authorities whose messages stay byte-stable across turns of a Run (everything except the
 #: volatile visual lane, which re-renders per request when a tool admits images).
 _STABLE_AUTHORITIES: frozenset[ContextAuthority] = frozenset(
-    {"system", "reference", "profile", "conversation", "working"}
+    {"system", "reference", "conversation", "working"}
 )
 #: Contribution authorities that belong to this Run's own user turn (folded into its
 #: ``<run_context>`` block rather than appended after tool results).
@@ -137,8 +136,8 @@ class ContextAssembler:
         #: turn at composition time rather than trailing after tool results).
         self._manifest = manifest
         self._query_images: tuple[dict[str, Any], ...] = tuple(query_images or ())
-        #: The recall block, read each time a request is composed or measured: the Skills the
-        #: Run has loaded decide what it holds, and they change while the Run goes on.
+        #: Non-citable Run-start Profile Memory, folded into this Run's ``<run_context>`` so
+        #: query-dependent or updated memories on Run N+1 never invalidate Run N's prefix cache.
         self._memory_text = memory_text
         self._contributions = contributions
         #: What the Run's Modules tell its model about the tools they gave it, in order.
@@ -181,6 +180,9 @@ class ContextAssembler:
                     content = message.get("content")
                     if isinstance(content, str) and content.strip():
                         parts.append(content.strip())
+        memory = self._memory_text().strip()
+        if memory:
+            parts.append(memory)
         parts.append(self._clock)
         return run_context_message("\n\n".join(parts))
 
@@ -367,15 +369,6 @@ class ContextAssembler:
                     messages=({"role": "user", "content": "\n\n".join(self._references)},),
                 )
             )
-        memory_message = standing_memory_message(self._memory_text())
-        if memory_message is not None:
-            contributions.append(
-                ContextContribution(
-                    source="profile.memory",
-                    authority="profile",
-                    messages=(memory_message,),
-                )
-            )
         for item in self._contributions:
             if item.authority not in _RUN_TURN_AUTHORITIES:
                 contributions.append(item)
@@ -404,11 +397,11 @@ class ContextAssembler:
                 )
             )
         # Authority order is the request order: system -> static reference (skills, external
-        # instructions) -> profile memory -> prior conversation -> working transcript (with this
-        # Run's own `<run_context>` clock/notes/manifest/images anchored on this Run's user turn,
-        # never trailing after a `tool_result`) -> optional volatile visual lane (ADR 0015).
-        # Every tool-use turn therefore ends cleanly on `role: "tool"` and strictly appends to
-        # the previous turn's prefix.
+        # instructions) -> prior conversation -> working transcript (with this Run's own
+        # `<run_context>` notes/manifest/memory/clock/images anchored on this Run's user turn,
+        # never ahead of prior conversation and never trailing after a `tool_result`) -> optional
+        # volatile visual lane (ADR 0015). Every tool-use turn therefore ends cleanly on
+        # `role: "tool"` and strictly appends to the previous turn's prefix.
         projected = ContextProjector().project(contributions)
         stable = sum(
             len(item.messages) for item in contributions if item.authority in _STABLE_AUTHORITIES

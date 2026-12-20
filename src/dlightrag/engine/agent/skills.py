@@ -27,7 +27,7 @@ import os
 import re
 import shutil
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib.resources import files
@@ -1132,6 +1132,7 @@ class SkillsBundle:
         delivery_ledger: DeliveryLedger | None = None,
         shown_bodies: set[tuple[str, str]] | None = None,
         subject_preparers: Mapping[str, SubjectPreparer] | None = None,
+        recall_skill: Callable[[str], Awaitable[str]] | None = None,
     ) -> list[AgentTool]:
         """Bind the Skill tools for one Run.
 
@@ -1153,6 +1154,7 @@ class SkillsBundle:
                 scheduler=scheduler,
                 delivery_ledger=delivery_ledger,
                 shown_bodies=shown_bodies,
+                recall_skill=recall_skill,
             ),
             "materialize_skill": lambda: materialize_skill_tool(
                 self._discover,
@@ -1383,6 +1385,7 @@ def load_skill_tool(
     scheduler: AccessScheduler | None = None,
     delivery_ledger: DeliveryLedger | None = None,
     shown_bodies: set[tuple[str, str]] | None = None,
+    recall_skill: Callable[[str], Awaitable[str]] | None = None,
 ) -> AgentTool:
     """Activate Skills by the names the catalog holds when each call is made.
 
@@ -1424,9 +1427,13 @@ def load_skill_tool(
                     is_error=True,
                 )
             _record_skill_load(delivery_ledger, snapshot, args.name)
+            skill_memory = (
+                (await recall_skill(args.name)).strip() if recall_skill is not None else ""
+            )
+            memory_suffix = f"\n\n{skill_memory}" if skill_memory else ""
             notice = "This deployment has no workspace, so only SKILL.md can be read."
             return ToolResult.text(
-                f"{notice}\n{head}{document}",
+                f"{notice}\n{head}{document}{memory_suffix}",
                 reader_text=f"{notice}\n{head}{MASK_PLACEHOLDER}" if protected else None,
                 facts=Activation(
                     args.name,
@@ -1444,6 +1451,8 @@ def load_skill_tool(
         if isinstance(laid, ToolResult):
             return laid
         _record_skill_load(delivery_ledger, snapshot, args.name)
+        skill_memory = (await recall_skill(args.name)).strip() if recall_skill is not None else ""
+        memory_suffix = f"\n\n{skill_memory}" if skill_memory else ""
         markdown = hashlib.sha256(raw_document).hexdigest()
         repeated = (args.name, markdown) in shown
         if shown_bodies is None:
@@ -1476,7 +1485,7 @@ def load_skill_tool(
             return ToolResult.text(
                 f"Agent Skill '{args.name}' is active. Its SKILL.md is the same as the one loaded "
                 "earlier in this conversation, so it is not sent again; if it is no longer in your "
-                f"context, `read {documents.destination}/SKILL.md` first.\n{notes}",
+                f"context, `read {documents.destination}/SKILL.md` first.\n{notes}{memory_suffix}",
                 effects=effects,
                 facts=activation.facts(),
             )
@@ -1484,7 +1493,7 @@ def load_skill_tool(
             document, path=f"{documents.destination}/SKILL.md", offset=None, limit=None
         )
         return ToolResult.text(
-            f"{head}{first_page}\n\n{notes}",
+            f"{head}{first_page}\n\n{notes}{memory_suffix}",
             reader_text=f"{head}{MASK_PLACEHOLDER}\n\n{notes}" if protected else None,
             effects=effects,
             facts=activation.facts(),

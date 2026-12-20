@@ -73,13 +73,16 @@ async def test_a_run_is_sent_what_the_owners_memory_recalls_and_the_session_keep
     texts = _texts(world)
     (memory_at,) = [at for at, text in enumerate(texts) if _FACT in text]
     (question_at,) = [at for at, text in enumerate(texts) if text.startswith(QUESTION)]
-    # Standing memory sits in the static prefix before the user turn (never after a tool_result);
-    # the Run's clock rides inside `<run_context>` on the Run's own user turn.
-    assert 0 < memory_at < question_at
+    # Run-start memory rides inside `<run_context>` on THIS Run's own user turn (never ahead of
+    # prior conversation where query changes would bust cross-Run cache, and never after a
+    # tool_result), while UserMessageEntry.content stays clean for readers.
+    assert memory_at == question_at > 0
     assert _CLOCK in texts[question_at]
     assert "<run_context>" in texts[question_at]
     assert _FACT not in texts[0]
-    assert _FACT not in await _session_text(world)
+    snapshot = await world.repository.load(SessionId(SESSION_ID))
+    user_contents = [getattr(entry, "content", "") for entry in snapshot.entries]
+    assert all(_FACT not in str(content) for content in user_contents)
     assert record.result is not None
     trace = record.result["trace"]
     assert trace["memory_recall_record_count"] == 1 and trace["memory_recall_chars"] > 0

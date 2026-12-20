@@ -104,5 +104,6 @@ class SkillsModule:
             scheduler=run.access,
             # Only the parent's kit tool holds the preparations; a Child has no such tool.
             subject_preparers=None if shape.child else dict(run.subject_preparers),
+            recall_skill=run.recall_skill,
         )
         return Bound({tool.name: lambda tool=tool: tool for tool in tools})

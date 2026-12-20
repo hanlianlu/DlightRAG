@@ -1216,17 +1216,6 @@ async def test_a_declined_compaction_still_assembles_the_request(tmp_path: Path)
     assert declined.turn_number == 4
 
 
-class _Recalls:
-    """A recall that says which Skills it was made for, and every set it was asked for."""
-
-    def __init__(self) -> None:
-        self.asked: list[tuple[str, ...]] = []
-
-    async def __call__(self, loaded: tuple[str, ...]) -> str:
-        self.asked.append(loaded)
-        return f"Remembered about this owner (context only): for {', '.join(loaded) or 'nothing'}."
-
-
 async def _request_messages(orchestrator: RunOrchestrator, run: Any) -> str:
     """The messages of the next request the Run composes, as the one string they serialize to."""
     runtime_context = MagicMock()
@@ -1239,44 +1228,78 @@ async def _request_messages(orchestrator: RunOrchestrator, run: Any) -> str:
     return request.messages_json
 
 
-async def test_the_recall_block_is_made_again_when_the_run_loads_a_skill(tmp_path: Path) -> None:
-    """What a Run remembers follows the work it does: a Skill's load changes the next request."""
-    orchestrator, recalls = owner_with_subagents(tmp_path), _Recalls()
-    orchestrator.bind_recall(recalls)
+async def test_skill_scoped_memory_appends_via_load_skill_without_mutating_prefix(
+    tmp_path: Path,
+) -> None:
+    """Run-start memory stays frozen on the Run's own user turn; loading a Skill delivers its
+    scoped memory append-only through ``load_skill`` and hands the snapshot to later Children."""
+    orchestrator = owner_with_subagents(tmp_path)
+    asked: list[str] = []
+
+    async def recall_skill(skill: str) -> str:
+        asked.append(skill)
+        return f"Remembered for Agent Skill '{skill}': keep headers."
+
+    orchestrator.bind_recall(
+        initial_memory="Remembered about this owner: short sentences.",
+        recall_skill=recall_skill,
+    )
     run = orchestrator.prepare_run("question")
-    ledger = orchestrator._delivery_ledger = DeliveryLedger()
 
     first = await _request_messages(orchestrator, run)
-    ledger.record_load(skill="report-writing", verifier=None, required_reads=())
+    assert "short sentences." in first
+    assert "keep headers." not in first
+
+    extra = await orchestrator._recall_for_skill("report-writing")
+    assert asked == ["report-writing"]
+    assert "keep headers." in extra
+
+    # Parent's prefix stays byte-identical (zero cache invalidation mid-Run).
     second = await _request_messages(orchestrator, run)
-    ledger.record_load(skill="source-research", verifier=None, required_reads=())
-    third = await _request_messages(orchestrator, run)
+    assert second == first
 
-    assert recalls.asked == [(), ("report-writing",), ("report-writing", "source-research")]
-    assert "for nothing." in first
-    # Each request carries the block as it then stood, and only that one.
-    assert "for report-writing." in second and "for nothing." not in second
-    assert "for report-writing, source-research." in third and "for report-writing." not in third
-    # A Child composes through the same orchestrator and carries the block as it then stands.
+    # A Child spawned after the Skill was loaded inherits both Run-start and Skill memories.
     child = await _request_messages(orchestrator, prepared_child(orchestrator))
-    assert "for report-writing, source-research." in child
-    assert len(recalls.asked) == 3
+    assert "short sentences." in child
+    assert "keep headers." in child
 
 
-async def test_an_unchanged_set_of_loaded_skills_is_not_recalled_for_again(tmp_path: Path) -> None:
-    orchestrator, recalls = owner_with_subagents(tmp_path), _Recalls()
-    orchestrator.bind_recall(recalls)
-    run = orchestrator.prepare_run("question")
-    ledger = orchestrator._delivery_ledger = DeliveryLedger()
-    ledger.record_load(skill="report-writing", verifier=None, required_reads=())
+async def test_load_skill_tool_appends_skill_scoped_memory_to_its_result(tmp_path: Path) -> None:
+    from dlightrag.engine.agent.session.ids import IntentId
+    from dlightrag.engine.agent.skills import SkillCatalog, load_skill_tool
+    from dlightrag.engine.agent.tools.contracts import ToolRuntime
 
-    for _ in range(3):
-        await _request_messages(orchestrator, run)
-    # Loading the same Skill again changes nothing the block depends on.
-    ledger.record_load(skill="report-writing", verifier=None, required_reads=())
-    await _request_messages(orchestrator, run)
+    skill_dir = tmp_path / "report-writing"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: report-writing\ndescription: Write reports.\n---\nBody text.\n",
+        encoding="utf-8",
+    )
+    catalog = SkillCatalog.discover(owner_root=tmp_path)
+    asked: list[str] = []
 
-    assert recalls.asked == [("report-writing",)]
+    async def recall_skill(skill: str) -> str:
+        asked.append(skill)
+        return f"Remembered for Agent Skill '{skill}': always include a summary."
+
+    async def _noop_sink(_result: ToolResult) -> None:
+        return None
+
+    tool = load_skill_tool(lambda: catalog, recall_skill=recall_skill)
+    result = await tool.execute(
+        tool.input_model(name="report-writing"),
+        ToolRuntime(
+            call_id="call-1",
+            tool_name="load_skill",
+            intent_id=IntentId.new(),
+            execution_scope="main",
+            _update_sink=_noop_sink,
+        ),
+    )
+    assert asked == ["report-writing"]
+    rendered = "\n".join(getattr(part, "text", "") for part in result.parts)
+    assert "Body text." in rendered
+    assert "always include a summary." in rendered
 
 
 async def test_a_run_with_no_recall_bound_composes_no_memory_block(tmp_path: Path) -> None:

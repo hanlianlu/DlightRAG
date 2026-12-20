@@ -19,7 +19,10 @@ from typing import Any, cast
 
 from dlightrag_memory import Memory
 
-from dlightrag.agent_modules.profile_memory.memory import render_auto_recall
+from dlightrag.agent_modules.profile_memory.memory import (
+    render_auto_recall,
+    render_skill_recall,
+)
 from dlightrag.application.answer.execution.assembly import OrchestratorRun
 from dlightrag.application.answer.execution.contracts import AnswerExecutionStore
 from dlightrag.application.answer.execution.input import AnswerRunInput
@@ -156,6 +159,23 @@ async def recall_memory(context: RunContext, scopes: Sequence[str] = ()) -> Reca
     )
 
 
+async def recall_skill_memory(context: RunContext, skill: str) -> Recalled:
+    """Recall only owner memories scoped to ``skill``, for append-only delivery in ``load_skill``."""
+    if context.memory is None or not context.may_recall:
+        return Recalled()
+    recalled = await context.memory.recall(
+        owner_id=context.session.owner_id,
+        query=context.request.query,
+        scopes=(skill,),
+    )
+    scoped_records = tuple(record for record in recalled.records if record.scope == skill)
+    return Recalled(
+        text=render_skill_recall(recalled, skill=skill),
+        records=len(scoped_records),
+        chars=sum(len(record.body) for record in scoped_records),
+    )
+
+
 @dataclass(slots=True)
 class ProducedAnswer:
     """The answer a Run's agent produced, and what the Run needs to read of where it was produced."""
@@ -234,6 +254,9 @@ class AgentRunDriver:
         self._recalled = Recalled()
         #: The Skills the Session's earlier Runs loaded, read once when this Run begins.
         self._session_skills: tuple[str, ...] = ()
+        #: Skills whose scoped memories have already been injected in this Run (either at Run
+        #: start via ``session_scopes`` or inside an earlier ``load_skill`` result).
+        self._recalled_skills: set[str] = set()
         self._runtime: AgentSessionRuntime[EffectHostUpdate] | None = None
         self._prepared: PreparedRun | None = None
         self._settled: AgentSessionSnapshot | None = None
@@ -298,10 +321,16 @@ class AgentRunDriver:
             snapshot=snapshot,
         )
         is_new_session = snapshot.commit_sequence == 0
-        # What the Run remembers follows the work it is doing: the orchestrator asks for the block
-        # at its first request and again each time the Run loads a Skill it has not recalled for.
+        # Run-start recall (global + session-scoped Skills) is frozen into this Run's own
+        # `<run_context>` before acceptance so follow-up Runs never invalidate earlier turns'
+        # prefix cache; any newly loaded Skill appends its scoped memories inside `load_skill`.
         self._session_skills = await session_scopes(context)
-        self._orchestrator.bind_recall(self._recall)
+        self._recalled_skills = set(self._session_skills)
+        self._recalled = await recall_memory(context, self._session_skills)
+        self._orchestrator.bind_recall(
+            initial_memory=self._recalled.text,
+            recall_skill=self._recall_for_skill,
+        )
         prepared = self._orchestrator.prepare_run(
             request.query,
             conversation_history=run.history,
@@ -366,11 +395,19 @@ class AgentRunDriver:
             await self._subagent_host.restore_pending()
         return controls
 
-    async def _recall(self, loaded: tuple[str, ...]) -> str:
-        """The memory block for the Skills in effect: the Session's earlier loads, then this Run's."""
-        scopes = tuple(dict.fromkeys((*self._session_skills, *loaded)))
-        self._recalled = await recall_memory(self._context, scopes)
-        return self._recalled.text
+    async def _recall_for_skill(self, skill: str) -> str:
+        """Append-only recall for memories scoped to ``skill`` when ``load_skill`` runs."""
+        if skill in self._recalled_skills:
+            return ""
+        self._recalled_skills.add(skill)
+        extra = await recall_skill_memory(self._context, skill)
+        if extra.records:
+            self._recalled = Recalled(
+                text=self._recalled.text,
+                records=self._recalled.records + extra.records,
+                chars=self._recalled.chars + extra.chars,
+            )
+        return extra.text
 
     def _validate_pins(self) -> None:
         """Before each effect: a Connection revoked since the last turn fails the Run here, with
@@ -799,6 +836,7 @@ __all__ = [
     "Recalled",
     "RunContext",
     "recall_memory",
+    "recall_skill_memory",
     "run_tool_events",
     "session_scopes",
     "validate_pinned_agent_run_plan",

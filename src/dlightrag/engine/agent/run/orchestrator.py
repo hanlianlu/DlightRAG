@@ -5,7 +5,6 @@ A Run enters the agent loop: the model selects from the tools its Modules gave t
 writes the answer when it stops calling tools.
 """
 
-import asyncio
 import base64
 import json
 import logging
@@ -157,9 +156,8 @@ logger = logging.getLogger(__name__)
 ToolModel = ToolModelFunc
 StreamModel = Callable[..., AsyncIterator[str]]
 ProviderTextSink = Callable[[str], Awaitable[None]]
-#: The non-citable memory block for a Run in which these Skills are loaded: the harness knows
-#: memory only as the text this makes, and asks again when the Run loads another Skill.
-type RecallBlock = Callable[[tuple[str, ...]], Awaitable[str]]
+#: Append-only Profile Memory recalled when ``load_skill`` activates one Skill mid-Run.
+type SkillRecall = Callable[[str], Awaitable[str]]
 
 
 @dataclass(slots=True)
@@ -298,12 +296,11 @@ class RunOrchestrator:
         #: rather than failing a Run that could still answer without its notes.
         self._memory_degradation: str | None = None
         self._subagent_host = subagent_host
-        #: The recall block the Run's requests carry, how it is made, and the Skills it was last made
-        #: for (None until the first request asks).
+        #: Run-start non-citable Profile Memory (frozen onto this Run's user turn), plus an
+        #: append-only callback invoked by ``load_skill`` for newly unlocked Skill-scoped records.
         self._memory_text = ""
-        self._recall: RecallBlock | None = None
-        self._recalled_for: tuple[str, ...] | None = None
-        self._recall_lock = asyncio.Lock()
+        self._recall_skill: SkillRecall | None = None
+        self._skill_memories: dict[str, str] = {}
         self._skills = skills
         self._skill_digests: frozenset[str] | None = None
         # The reader's content gate for a published deliverable (ADR 0061); asked for the
@@ -482,27 +479,31 @@ class RunOrchestrator:
         lines = ledger.no_skill_delivery() if preview is None else preview.lines()
         return DeliveryFindings(lines=lines, unsealed_labels=labels)
 
-    def bind_recall(self, recall: RecallBlock) -> None:
-        """Attach how this Run's non-citable recall block is made for the Skills it has loaded."""
-        self._recall = recall
+    def bind_recall(
+        self,
+        *,
+        initial_memory: str = "",
+        recall_skill: SkillRecall | None = None,
+    ) -> None:
+        """Attach this Run's frozen Run-start memory and append-only Skill-load recall."""
+        self._memory_text = initial_memory
+        self._recall_skill = recall_skill
+        self._skill_memories.clear()
 
-    async def _refresh_recall(self) -> None:
-        """Recall the block again when the Run has loaded a Skill it has not recalled for.
+    async def _recall_for_skill(self, skill: str) -> str:
+        """Recall Skill-scoped memories once when ``load_skill`` activates ``skill``."""
+        if self._recall_skill is None:
+            return ""
+        text = (await self._recall_skill(skill)).strip()
+        if text:
+            self._skill_memories[skill] = text
+        return text
 
-        A Skill's load is a recorded fact of the attempt's ledger, and what a Run remembers
-        depends on the kind of work it is doing, so the block follows the ledger. The compare
-        keeps a Run that loads nothing, or a request that loads nothing new, to the one recall.
-        """
-        if self._recall is None:
-            return
-        # One at a time: the Run's Children compose through this orchestrator too, and a recall
-        # that finished late must not put back the block of a set the ledger has already left.
-        async with self._recall_lock:
-            ledger = self._delivery_ledger
-            loaded = () if ledger is None else ledger.loaded_skills()
-            if loaded != self._recalled_for:
-                self._memory_text = await self._recall(loaded)
-                self._recalled_for = loaded
+    def _child_memory_snapshot(self) -> str:
+        """Run-start memory plus any Skill-scoped memory already unlocked before Child spawn."""
+        return "\n\n".join(
+            part for part in (self._memory_text, *self._skill_memories.values()) if part
+        )
 
     def bind_agentspace(
         self,
@@ -550,7 +551,6 @@ class RunOrchestrator:
         told the projection cannot advance: the request is built against the projection
         the Run holds instead of asking for the same compaction again.
         """
-        await self._refresh_recall()
         self._record_working_fold(run, runtime_context.snapshot)
         tool_schema_tokens = declaration_tokens(tool.definition for tool in run.tools)
         # Anchor on what the provider billed for the previous request before
@@ -634,8 +634,6 @@ class RunOrchestrator:
         attempt: int,
     ) -> CompactionResult:
         """Prepare one automatic checkpoint compaction for Runtime settlement."""
-        # A Run resumed while compacting reaches this before its first request is assembled.
-        await self._refresh_recall()
         snapshot = runtime_context.snapshot
         protected_tools = _pinned_protected_tools(runtime_context)
         coordinator = self._compaction_coordinator(run, protected_tools=protected_tools)
@@ -971,6 +969,7 @@ class RunOrchestrator:
             history = PriorTurns(inherited_messages)
         trace["child_depth"] = context_snapshot.depth + 1
         trace["parent_entry_id"] = context_snapshot.parent_entry_id.value
+        child_memory = self._child_memory_snapshot()
         return PreparedRun(
             context=self._context_factory(
                 model_profile=child_profile,
@@ -981,7 +980,7 @@ class RunOrchestrator:
                 history=history,
                 query_images=None,
                 resource_manifest=self._resource_manifest,
-                memory_text=lambda: self._memory_text,
+                memory_text=lambda text=child_memory: text,
                 # The catalog is guidance for load_skill, so a Child narrowed away from
                 # it is not shown Skills it cannot load.
                 contributions=(
@@ -1125,6 +1124,7 @@ class RunOrchestrator:
                 () if child or self._skills is None else self._skills.sealed_artifact_contracts()
             ),
             completion_refusal=self.goal_completion_refusal,
+            recall_skill=self._recall_for_skill if self._recall_skill is not None else None,
         )
         # Membership is composition's, and exactly one place decides it: a Child's default and
         # the ceiling an explicit request narrows within (ADR 0025).

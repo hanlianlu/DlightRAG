@@ -2104,10 +2104,7 @@ async def _drive_run(
         resource_manifest=resource_manifest,
     )
 
-    async def recall(_loaded: tuple[str, ...]) -> str:
-        return memory_text
-
-    orchestrator.bind_recall(recall)
+    orchestrator.bind_recall(initial_memory=memory_text)
     prepared = orchestrator.prepare_run(question, query_images=query_images)
     plan = AgentRunPlan.from_tools(
         prepared.tools,
@@ -2362,7 +2359,8 @@ async def test_a_follow_up_run_extends_the_previous_runs_last_request_on_the_wir
         _LookupArgs,
         execute=lookup_figure,
     )
-    memory = "Remembered about this owner (context only): reports in EUR."
+    memory_run_1 = "Remembered about this owner (context only): reports in EUR."
+    memory_run_2 = "Remembered about this owner (context only): compares YoY margins in USD."
     repository = _JsonbSessionRepository()
     session_id = SessionId.new()
 
@@ -2372,7 +2370,7 @@ async def test_a_follow_up_run_extends_the_previous_runs_last_request_on_the_wir
         "What was the 2023 revenue?",
         model=model,
         injected_tools=(lookup,),
-        memory_text=memory,
+        memory_text=memory_run_1,
     )
     await _drive_run(
         repository,
@@ -2380,7 +2378,7 @@ async def test_a_follow_up_run_extends_the_previous_runs_last_request_on_the_wir
         "Why did it change?",
         model=model,
         injected_tools=(lookup,),
-        memory_text=memory,
+        memory_text=memory_run_2,
         resource_manifest=(
             ResourceManifestEntry("res-1", "report.pdf", "application/pdf", "bytes", 1),
         ),
@@ -2390,12 +2388,16 @@ async def test_a_follow_up_run_extends_the_previous_runs_last_request_on_the_wir
     assert json.dumps(later["tools"]) == json.dumps(earlier["tools"])
     # Pydantic's generated field titles restate the field names, so the model is not sent them.
     assert '"title"' not in json.dumps(earlier["tools"])
-    # Static memory leads before the transcript, Run 1's `<run_context>` persists on its own user
-    # turn, and Run 1's final turn ends cleanly on `role: "tool"`. Run 2 therefore extends 100% of
-    # Run 1's wire request byte-for-byte with zero trailing synthetic user messages!
-    assert earlier["messages"][1]["content"] == memory
-    assert "Current date and time" in earlier["messages"][2]["content"]
+    # Run 1's `<run_context>` (including Run 1's query-scoped memory) persists on Run 1's user
+    # turn, while Run 2's updated memory attaches to Run 2's own user turn after the transcript.
+    # Run 2 therefore STILL extends 100% of Run 1's wire request byte-for-byte even when memory
+    # changes between Runs!
+    assert later["messages"][: len(earlier["messages"])] == earlier["messages"]
+    assert memory_run_1 in str(earlier["messages"][1]["content"])
+    assert "Current date and time" in str(earlier["messages"][1]["content"])
     assert earlier["messages"][-1]["role"] == "tool"
+    assert memory_run_1 in str(later["messages"][1]["content"])
+    assert memory_run_2 in str(later["messages"][-1]["content"])
     cut = len(earlier["messages"])
     assert json.dumps(later["messages"][:cut]) == json.dumps(earlier["messages"])
     assert later["messages"][cut]["role"] == "assistant"
