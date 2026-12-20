@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
 from mcp.types import ToolAnnotations
@@ -189,17 +190,21 @@ async def get_run_tool(
                 )
             )
         elif record.run_kind == "answer":
-            result = project_answer_result(
-                record.result,
-                visual_workspaces=await mcp_server._authorized_workspace_names(
-                    AccessAction.WORKSPACE_READ_VISUAL_ASSET,
-                    [str(value) for value in record.request_input().get("workspaces") or ()],
-                    application=application,
-                ),
-                run_id=record.run_id,
-                artifact_url_prefix=None,
-                reader=await mcp_server._request_reader(application),
-            )
+            if record.status == "succeeded":
+                result = project_answer_result(
+                    record.result,
+                    visual_workspaces=await mcp_server._authorized_workspace_names(
+                        AccessAction.WORKSPACE_READ_VISUAL_ASSET,
+                        [str(value) for value in record.request_input().get("workspaces") or ()],
+                        application=application,
+                    ),
+                    run_id=record.run_id,
+                    artifact_url_prefix=None,
+                    reader=await mcp_server._request_reader(application),
+                )
+            else:
+                usage = record.result.get("usage")
+                result = {"usage": dict(usage)} if isinstance(usage, Mapping) else None
         else:
             result = dict(record.result)
     return {

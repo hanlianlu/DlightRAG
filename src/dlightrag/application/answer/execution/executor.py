@@ -273,6 +273,8 @@ class AnswerExecutor:
                         # A cancelled or fenced Run is a terminal outcome a user
                         # asked for, not a failure: name it instead of letting
                         # the generic exception mapping mark the trace ERROR.
+                        if session.cancel_requested:
+                            await self._record_partial_usage(session, run_trace, attempt)
                         run_trace.update(
                             level="DEFAULT",
                             output={
@@ -290,12 +292,14 @@ class AnswerExecutor:
                         # The coordinator terminalizes this Run with the same kind, and
                         # the kind is already classified here; naming it on the root
                         # saves an alert from reading it back out of the message.
+                        await self._record_partial_usage(session, run_trace, attempt)
                         run_trace.update(error_kind=exc.kind)
                         await self._record_fork_point(session, run_trace, attempt)
                         raise
                     except BaseException:
                         # A failure the coordinator will terminalize is still a state
                         # a Fork may branch from: record before it is written.
+                        await self._record_partial_usage(session, run_trace, attempt)
                         await self._record_fork_point(session, run_trace, attempt)
                         raise
                     if isinstance(outcome, Deferred | WaitingForRepair):
@@ -306,6 +310,24 @@ class AnswerExecutor:
                         return outcome
                     await self._record_fork_point(session, run_trace, attempt)
                     return outcome
+
+    async def _record_partial_usage(
+        self, session: RunSession, run_trace: Observation, attempt: _Attempt
+    ) -> None:
+        """Persist cumulative usage onto ``session`` before failure/cancellation settlement."""
+        if attempt.driver is None or session.lease_lost:
+            return
+        try:
+            usage = await attempt.driver.partial_usage()
+        except Exception:  # noqa: BLE001 - best-effort accounting never masks the Run's outcome
+            logger.debug(
+                "Could not collect partial usage for run %s", session.run_id, exc_info=True
+            )
+            return
+        if usage is None:
+            return
+        session.record_partial_result({"usage": usage})
+        run_trace.update(usage_details=usage["inclusive_usage_details"])
 
     async def _record_fork_point(
         self, session: RunSession, run_trace: Observation, attempt: _Attempt

@@ -257,6 +257,7 @@ class Schedule:
         cadence: Cadence,
         max_tokens_per_day: int,
         now: datetime,
+        conversation_id: str | None = None,
         goal_max_rounds: int | None = None,
         check: str | None = None,
         changed_by: ChangedBy = "owner",
@@ -267,7 +268,9 @@ class Schedule:
 
         ``confirmed_at`` is when ``principal`` was last confirmed by its person, where that is not now
         (an identity the Agent or the deployment took from the owner's latest turn); the Schedule's
-        identity is then as old as it is, and not as new as the moment it was made on.
+        identity is then as old as it is, and not as new as the moment it was made on. When
+        ``conversation_id`` is given (``same_conversation`` only), the Schedule continues in that
+        existing conversation from its very first slot rather than opening a new one.
         """
         schedule = cls(
             schedule_id=str(uuid.uuid4()),
@@ -276,7 +279,7 @@ class Schedule:
             prompt=_prompt(prompt),
             workspaces=_workspaces(workspaces),
             target=target,
-            conversation_id=None,
+            conversation_id=_conversation_id(conversation_id, target),
             cadence=cadence,
             max_tokens_per_day=_ceiling(max_tokens_per_day),
             goal_max_rounds=goal_max_rounds,
@@ -644,6 +647,18 @@ def _check_watch(schedule: Schedule) -> None:
             "a check command needs a Schedule that recurs, keeps its own conversation "
             "(target same_conversation) and does not start a goal"
         )
+
+
+def _conversation_id(value: str | None, target: Target) -> str | None:
+    if value is None:
+        return None
+    if target is not Target.SAME_CONVERSATION:
+        raise ScheduleInputError("a conversation_id requires target same_conversation")
+    raw = _text(value, "a conversation_id").strip()
+    try:
+        return str(uuid.UUID(raw))
+    except ValueError:
+        raise ScheduleInputError("conversation_id must be a valid UUID") from None
 
 
 def _text(value: str, what: str) -> str:

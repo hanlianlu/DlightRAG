@@ -203,6 +203,7 @@ class TestProjectionRecord:
                 "covered_through_entry_id",
                 "first_retained_entry_id",
                 "source_digest",
+                "elided_entry_ids",
                 "schema_version",
             )
         }
@@ -233,6 +234,42 @@ class TestCompactionValidity:
             _compacted_projection(covered=5, first_retained=6, summary='{"goal":"g2"}'),
             accounted_input_before=1000,
             accounted_input_after=900,
+        )
+        # Tier-1 micro-compaction: same coverage with strictly expanded elided_entry_ids and smaller input.
+        elided_a = EntryId.new()
+        elided_b = EntryId.new()
+        micro_first = ContextProjection(
+            projection_id=ProjectionId.new(),
+            first_retained_sequence=previous.first_retained_sequence,
+            covered_through_sequence=previous.covered_through_sequence,
+            summary=previous.summary,
+            covered_through_entry_id=previous.covered_through_entry_id,
+            first_retained_entry_id=previous.first_retained_entry_id,
+            source_digest=previous.source_digest,
+            elided_entry_ids=(elided_a,),
+        )
+        assert projection_strictly_reduces(
+            previous,
+            micro_first,
+            accounted_input_before=1000,
+            accounted_input_after=700,
+        )
+        # Dropping an earlier elided entry at the same coverage is rejected.
+        micro_non_superset = ContextProjection(
+            projection_id=ProjectionId.new(),
+            first_retained_sequence=previous.first_retained_sequence,
+            covered_through_sequence=previous.covered_through_sequence,
+            summary=previous.summary,
+            covered_through_entry_id=previous.covered_through_entry_id,
+            first_retained_entry_id=previous.first_retained_entry_id,
+            source_digest=previous.source_digest,
+            elided_entry_ids=(elided_b, EntryId.new()),
+        )
+        assert not projection_strictly_reduces(
+            micro_first,
+            micro_non_superset,
+            accounted_input_before=700,
+            accounted_input_after=500,
         )
 
     def test_initial_projection_always_starts_valid(self) -> None:

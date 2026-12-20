@@ -22,7 +22,11 @@ from dlightrag.engine.agent.session.entries import (
 )
 from dlightrag.engine.agent.session.ids import EntryId
 from dlightrag.engine.agent.session.projection import ContextProjection, render_compaction_summary
-from dlightrag.engine.agent.tool_content import tool_content_message_fields
+from dlightrag.engine.agent.tool_content import (
+    ToolResourceAttachmentPart,
+    ToolTextPart,
+    tool_content_message_fields,
+)
 from dlightrag.engine.ai.messages import tool_call_message as fold_tool_call
 from dlightrag.engine.ai.tokens import estimate_messages_tokens
 
@@ -94,6 +98,53 @@ def fold_tool_message(entry: ToolResultMessageEntry) -> dict[str, Any]:
     }
 
 
+def _elided_tool_ref_hint(entry: ToolResultMessageEntry) -> str:
+    """Short deterministic locator hint from structured tool facts, when available."""
+    facts = entry.result.facts
+    if not isinstance(facts, Mapping):
+        return ""
+    for key in ("path", "file_path", "url", "resource_id", "query", "command"):
+        value = facts.get(key)
+        if isinstance(value, str) and value.strip():
+            trimmed = " ".join(value.strip().split())
+            if len(trimmed) > 80:
+                trimmed = f"{trimmed[:77]}..."
+            return f", {key}={trimmed}"
+    return ""
+
+
+def fold_elided_tool_message(entry: ToolResultMessageEntry) -> dict[str, Any]:
+    """Project one micro-compacted ToolResult entry as a compact deterministic stub.
+
+    Preserves ``tool_call_id``, ``name``, and ``is_error`` so every provider's
+    assistant-tool-call to tool-result pairing remains valid while freeing the
+    large raw payload.
+    """
+    text_chars = sum(
+        len(part.text) for part in entry.result.parts if isinstance(part, ToolTextPart)
+    )
+    attachments = sum(
+        1 for part in entry.result.parts if isinstance(part, ToolResourceAttachmentPart)
+    )
+    size_bits = [f"{text_chars:,} chars"]
+    if attachments:
+        noun = "attachment" if attachments == 1 else "attachments"
+        size_bits.append(f"{attachments} {noun}")
+    hint = _elided_tool_ref_hint(entry)
+    stub = (
+        f"[Earlier {entry.result.tool_name} result elided to free context "
+        f"({', '.join(size_bits)}, outcome={entry.result.outcome}{hint}). "
+        "Re-invoke the tool if you need the raw payload again.]"
+    )
+    return {
+        "role": "tool",
+        "tool_call_id": entry.result.call_id,
+        "name": entry.result.tool_name,
+        "content": stub,
+        "is_error": entry.result.outcome != "succeeded",
+    }
+
+
 def superseded_questions(entries: Sequence[SessionEntry]) -> frozenset[EntryId]:
     """The questions a fold leaves out because they were never answered and the user moved on.
 
@@ -120,7 +171,11 @@ def superseded_questions(entries: Sequence[SessionEntry]) -> frozenset[EntryId]:
     return frozenset(superseded)
 
 
-def fold_entries(entries: Sequence[SessionEntry]) -> list[dict[str, Any]]:
+def fold_entries(
+    entries: Sequence[SessionEntry],
+    *,
+    elided: frozenset[EntryId] = frozenset(),
+) -> list[dict[str, Any]]:
     """Fold ordered non-projection entries into model-context messages.
 
     Compaction entries are audit facts, not chronological messages. The active
@@ -138,7 +193,10 @@ def fold_entries(entries: Sequence[SessionEntry]) -> list[dict[str, Any]]:
         elif isinstance(entry, AssistantMessageEntry):
             messages.append(fold_assistant_message(entry))
         elif isinstance(entry, ToolResultMessageEntry):
-            messages.append(fold_tool_message(entry))
+            if entry.entry_id in elided:
+                messages.append(fold_elided_tool_message(entry))
+            else:
+                messages.append(fold_tool_message(entry))
         elif isinstance(entry, ControlMessageEntry):
             messages.append({"role": "user", "content": entry.content})
         elif isinstance(entry, DeliveryWarningEntry):
@@ -168,7 +226,12 @@ def project_session_messages(
                 ),
             }
         )
-    messages.extend(fold_entries(retained))
+    elided = (
+        frozenset(projection.elided_entry_ids)
+        if isinstance(projection, ContextProjection) and projection.elided_entry_ids
+        else frozenset()
+    )
+    messages.extend(fold_entries(retained, elided=elided))
     return messages
 
 
@@ -256,6 +319,7 @@ def select_compaction_boundary(
     entries: Sequence[SessionEntry],
     *,
     retained_tail_tokens: int,
+    elided: frozenset[EntryId] = frozenset(),
 ) -> int:
     """Return the first retained entry index targeting the tail budget.
 
@@ -272,12 +336,12 @@ def select_compaction_boundary(
     boundaries = (*resolved_starts, len(entries))
     retained_start = resolved_starts[-1]
     newest = entries[resolved_starts[-1] :]
-    remaining = retained_tail_tokens - estimate_messages_tokens(fold_entries(newest))
+    remaining = retained_tail_tokens - estimate_messages_tokens(fold_entries(newest, elided=elided))
     if remaining < 0:
         return resolved_starts[-1]
     for position in reversed(range(len(resolved_starts) - 1)):
         exchange = entries[boundaries[position] : boundaries[position + 1]]
-        remaining -= estimate_messages_tokens(fold_entries(exchange))
+        remaining -= estimate_messages_tokens(fold_entries(exchange, elided=elided))
         if remaining < 0:
             break
         retained_start = resolved_starts[position]
@@ -358,6 +422,7 @@ __all__ = [
     "WorkingContextProjection",
     "compaction_starts",
     "fold_assistant_message",
+    "fold_elided_tool_message",
     "fold_entries",
     "fold_tool_call",
     "fold_tool_message",

@@ -102,6 +102,7 @@ class FakePort:
         target: str,
         check: str | None = None,
         independent: bool = False,
+        in_this_conversation: bool = False,
     ) -> ScheduleRecord:
         self._check()
         self.created.append(
@@ -110,8 +111,10 @@ class FakePort:
                 "zone": zone,
                 "cron": cron,
                 "at": at,
+                "target": target,
                 "check": check,
                 "independent": independent,
+                "in_this_conversation": in_this_conversation,
             }
         )
         return self.seed(
@@ -700,3 +703,22 @@ async def test_a_run_makes_schedules_as_independent_as_it_was_accepted(independe
 
     assert not result.is_error
     assert port.created[0]["independent"] is independent
+
+
+async def test_this_conversation_maps_to_same_conversation_with_flag() -> None:
+    port = FakePort()
+    result = await _call(
+        _tools(port)["create_schedule"],
+        CreateScheduleArgs(
+            name="Watch",
+            prompt="Check case.",
+            when=_WEEKDAYS_AT_NINE,
+            target="this_conversation",
+            check="python3 watch/case_watch.py check",
+        ),
+    )
+
+    assert not result.is_error
+    assert port.created[0]["target"] == "same_conversation"
+    assert port.created[0]["in_this_conversation"] is True
+    assert port.created[0]["check"] == "python3 watch/case_watch.py check"

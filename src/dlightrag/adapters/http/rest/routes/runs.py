@@ -92,15 +92,19 @@ async def run_status_payload(
                 )
             )
         elif record.run_kind == "answer":
-            result = project_answer_result(
-                record.result,
-                source_link_builder=SourceDownloadLinkBuilder(),
-                downloadable_workspaces=downloadable,
-                visual_workspaces=visual,
-                run_id=record.run_id,
-                artifact_url_prefix="/answer",
-                reader=await request_reader(request, user),
-            )
+            if record.status == "succeeded":
+                result = project_answer_result(
+                    record.result,
+                    source_link_builder=SourceDownloadLinkBuilder(),
+                    downloadable_workspaces=downloadable,
+                    visual_workspaces=visual,
+                    run_id=record.run_id,
+                    artifact_url_prefix="/answer",
+                    reader=await request_reader(request, user),
+                )
+            else:
+                usage = record.result.get("usage")
+                result = {"usage": dict(usage)} if isinstance(usage, Mapping) else None
         else:
             result = dict(record.result)
     return {

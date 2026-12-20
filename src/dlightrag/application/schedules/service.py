@@ -11,7 +11,7 @@ was readable when the Schedule was written is not trusted.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -68,6 +68,7 @@ class ScheduleService:
         checks_available: bool = False,
         clock: Clock | None = None,
         notices: NoticeSink = NO_NOTICES,
+        conversation_exists: Callable[[str, str], Awaitable[bool]] | None = None,
     ) -> None:
         self._store = store
         self._firer = firer
@@ -75,6 +76,7 @@ class ScheduleService:
         self._checks_available = checks_available
         self._clock = store.now if clock is None else clock
         self._notices = notices
+        self._conversation_exists = conversation_exists
 
     async def create(
         self,
@@ -85,6 +87,7 @@ class ScheduleService:
         workspaces: Sequence[str],
         zone: str,
         target: Target = Target.NEW_CONVERSATION,
+        conversation_id: str | None = None,
         cron: str | None = None,
         at: datetime | None = None,
         max_tokens_per_day: int | None = None,
@@ -103,6 +106,10 @@ class ScheduleService:
         With ``independent`` every Run it starts is accepted independent of the owner's other
         conversations; that is its to say when it is made, and no edit changes it.
 
+        With ``conversation_id`` (``same_conversation`` only), the Schedule continues in that owned
+        conversation from its first slot, so carried workspace files and check scripts are present
+        immediately.
+
         With ``goal_max_rounds`` each fire starts a Goal whose objective is ``prompt`` and which
         runs at most that many rounds; the fire's Run is round 1. With ``check`` each slot runs that
         command instead, and a Run starts only when it prints something.
@@ -115,13 +122,15 @@ class ScheduleService:
         cadence = Cadence.create(
             zone_name=zone, cron=cron, at=at, now=now, min_interval=self._min_interval(check)
         )
+        owner_id = owner_id_from_user(user)
         schedule = Schedule.create(
-            owner_id=owner_id_from_user(user),
+            owner_id=owner_id,
             principal=user,
             name=name,
             prompt=prompt,
             workspaces=workspaces,
             target=target,
+            conversation_id=conversation_id,
             cadence=cadence,
             max_tokens_per_day=(
                 self._settings.default_max_tokens_per_day
@@ -135,6 +144,9 @@ class ScheduleService:
             independent=independent,
             confirmed_at=confirmed_at,
         )
+        if schedule.conversation_id is not None and self._conversation_exists is not None:
+            if not await self._conversation_exists(owner_id, schedule.conversation_id):
+                raise ScheduleInputError("the conversation named for this Schedule does not exist")
         return await self._store.create(schedule, max_active=self._settings.max_active_per_owner)
 
     async def now(self) -> datetime:

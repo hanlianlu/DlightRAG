@@ -68,8 +68,10 @@ the decision.
      **goal round cap**, which makes it a goal Schedule whose prompt is the goal's objective, and whether its Runs
      are **independent** of the owner's other conversations (Decision 19), which is fixed when it is made;
    - the **target**: `new_conversation` (each fire opens a new Web conversation, titled from the Schedule and the slot;
-     the default) or `same_conversation` (each fire is the next turn of one conversation, which the first fire opens, so
-     the Session's notes, memory and Agentspace carry from fire to fire);
+     the default) or `same_conversation` (each fire is the next turn of one conversation — either opened at the first
+     fire, or bound at creation to an existing owned conversation via `conversation_id`, or from a chat via
+     `create_schedule(target="this_conversation")`, so the Session's notes, memory, Agentspace and any attached check
+     script are carried from the very first slot);
    - the **cadence**: either a recurrence, a five-field cron expression (`*`, lists, ranges and steps; no names or
      macros) evaluated in an IANA time zone the owner chooses, or a single `at` instant;
    - the **state**: `active | paused | completed` (a single time whose Fire started a Run, or any Schedule its own Run ended, Decision 15; a one-time Fire that

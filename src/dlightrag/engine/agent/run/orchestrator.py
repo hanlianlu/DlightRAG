@@ -666,9 +666,10 @@ class RunOrchestrator:
             # cannot shrink, the Run goes on with what it has.
             run.trace["compaction_declined"] = str(kept)
             return CompactionResult(declined=str(kept))
-        if self._delivery_ledger is not None:
+        if self._delivery_ledger is not None and not outcome.micro:
             # The turns before the boundary become a summary: a SKILL.md handed over there is no
             # longer in front of the model, and a load after this one hands it over again.
+            # Tier-1 micro-compaction never elides ``load_skill``, so active skills remain visible.
             self._delivery_ledger.record.void_shown()
         return CompactionResult(
             projection=projection,

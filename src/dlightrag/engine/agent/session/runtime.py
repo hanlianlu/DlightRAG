@@ -121,7 +121,7 @@ from dlightrag.engine.agent.tools.contracts import (
     SourceOrder,
     already_in_source_order,
 )
-from dlightrag.engine.ai.messages import AssistantTurn
+from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.telemetry import safe_log_text
 from dlightrag.engine.dependencies import ProviderUnavailableError, TransientDependencyError
 
@@ -1050,8 +1050,14 @@ class AgentSessionRuntime[HostDeltaT]:
             else None,
             parent_entry_id=_lane_head(view.context.snapshot, view.context.lane_id).entry_id,
         )
-        repeated = _repeated_search_calls(view, assistant)
-        trip = _repeated_call_trip(view, repeated)
+        plan = AgentRunPlan.from_payload(_json_object(view.context.meta.plan_json))
+        read_only_tools = frozenset(tool.name for tool in plan.tools if tool.read_only)
+        repeated = _repeated_search_calls(view, assistant, read_only_tools=read_only_tools)
+        trip = (
+            _repeated_call_trip(view, repeated)
+            if repeated
+            else _turn_cycle_trip(view, assistant, read_only_tools=read_only_tools)
+        )
         if trip:
             await self._fail(view, kind="repeated_call_loop", detail=trip)
             return
@@ -1245,16 +1251,27 @@ class AgentSessionRuntime[HostDeltaT]:
                     effective = sha256(canonical_input.encode("utf-8")).hexdigest()
                     if repeated and call.id in repeated:
                         disposition = "repeated_call"
-                        synthetic = (
-                            f'Tool "{call.name}" was not executed: the identical call already '
-                            "failed in the previous two turns, and re-issuing it unchanged fails "
-                            "the same way. Change the arguments, use another source or Tool, or "
-                            "answer without it."
-                            if repeated[call.id] == "failed"
-                            else f'Tool "{call.name}" was not executed: the identical call already '
-                            "returned in the previous two turns. Use that result or change the "
-                            "command/query; repeating it cannot add evidence."
-                        )
+                        reason = repeated[call.id]
+                        if reason == "failed":
+                            synthetic = (
+                                f'Tool "{call.name}" was not executed: the identical call already '
+                                "failed in recent turns, and re-issuing it unchanged fails "
+                                "the same way. Change the arguments, use another source or Tool, "
+                                "or answer without it."
+                            )
+                        elif reason == "stagnated":
+                            synthetic = (
+                                f'Tool "{call.name}" was not executed: the last '
+                                f"{_STAGNATION_WINDOW_TURNS} turns repeated the same read-only "
+                                "calls without making progress. Synthesize the evidence already "
+                                "gathered, take a different action, or answer the user now."
+                            )
+                        else:
+                            synthetic = (
+                                f'Tool "{call.name}" was not executed: the identical call already '
+                                "returned in recent turns. Use that result or change the "
+                                "command/query; repeating it cannot add evidence."
+                            )
                         intent_id = None
                         read_only = False
                     else:
@@ -2292,13 +2309,26 @@ _CONTRACT_CHANGED = (
     "contract, and the next turn starts with the new one."
 )
 _LOOP_GUARD_TOOLS = frozenset({"search_web", "bash"})
-_LOOP_GUARD_TURNS = 2
+_LOOP_GUARD_TURNS = 6
 #: How many repeated calls in a row, of any digest, the guard may refuse before the Run is stopped
 #: instead. The guard's own window includes the refused turns, so without the cap a model that
 #: re-issues the call (or alternates between a few) is refused for ever and the Run never ends: one
 #: live extract child accumulated 650 synthetic refusals in 30 minutes, every retry synthesised
 #: rather than executed.
 _LOOP_GUARD_BLOCK_LIMIT = 3
+#: Maximum turn period (in assistant turns) checked for exact repeating call cycles.
+_CYCLE_MAX_PERIOD = 4
+#: Consecutive identical turns required to trip a period-1 cycle of read-only/guarded tools.
+_CYCLE_READ_ONLY_PERIOD1_REPEATS = 4
+#: Consecutive identical multi-turn cycles (period 2..4) required for read-only/guarded tools.
+_CYCLE_READ_ONLY_MULTI_REPEATS = 3
+#: Consecutive identical turns/cycles required when a cycle includes non-read-only tools.
+_CYCLE_MUTATING_PERIOD1_REPEATS = 6
+_CYCLE_MUTATING_MULTI_REPEATS = 4
+#: Consecutive read-only turns inspected for low-entropy stagnation (cycling over already-seen reads).
+_STAGNATION_WINDOW_TURNS = 16
+#: Maximum distinct-call ratio across the stagnation window before re-issued reads are refused.
+_STAGNATION_MAX_DISTINCT_RATIO = 0.35
 
 
 #: Outcomes that make an identical retry of *any* Tool a refused duplicate: the call failed (or was
@@ -2306,49 +2336,141 @@ _LOOP_GUARD_BLOCK_LIMIT = 3
 _LOOP_GUARD_FAILED_OUTCOMES = frozenset({"failed", "repeated_call"})
 
 
-def _repeated_search_calls(view: OperationView, assistant: AssistantTurn) -> dict[str, str]:
-    """Tool-call ids that repeat an identical guarded call from the previous two turns, each with
-    why it is refused: ``"returned"`` or ``"failed"``.
+def _current_operation_entries(ancestry: Sequence[SessionEntry]) -> list[SessionEntry]:
+    """Entries since the most recent User or Control message (the current turn's work)."""
+    for index in range(len(ancestry) - 1, -1, -1):
+        if isinstance(ancestry[index], UserMessageEntry | ControlMessageEntry):
+            return list(ancestry[index + 1 :])
+    return list(ancestry)
+
+
+def _call_signature(call: ToolCall) -> tuple[str, str]:
+    return (call.name, canonical_json(call.arguments))
+
+
+def _repeated_search_calls(
+    view: OperationView,
+    assistant: AssistantTurn,
+    *,
+    read_only_tools: frozenset[str] = frozenset(),
+) -> dict[str, str]:
+    """Tool-call ids that repeat a guarded call in recent turns or a stagnated read-only window,
+    each with why it is refused: ``"returned"``, ``"failed"``, or ``"stagnated"``.
 
     A model that retries the same search or shell command can burn a Run on one call; the guard
     turns a repeated identical call into a synthetic Tool result so the next turn has to change
     strategy (and `_repeated_call_trip` stops the Run when the model does not). Shell commands are
     included because the observed CAT run repeated one heredoc 227 times and another 124 times.
 
-    Any other Tool is guarded only once its identical call *failed*: a re-read of a file after an
-    edit is work, but a failing call re-issued unchanged is not. An extract child re-issued the same
-    two failing ``read`` calls for 265 turns over two hours before this covered every Tool.
+    Any other Tool is guarded immediately once its identical call *failed*: a re-read of a file
+    after an edit is work, but a failing call re-issued unchanged is not. An extract child
+    re-issued the same two failing ``read`` calls for 265 turns over two hours before this covered
+    every Tool.
+
+    Finally, if the current operation spends ``_STAGNATION_WINDOW_TURNS`` consecutive turns calling
+    only ``read_only`` tools with a low distinct-call ratio (``<= _STAGNATION_MAX_DISTINCT_RATIO``),
+    any call in the incoming turn that already ran in that window is refused as ``"stagnated"`` so
+    the model must synthesize or change strategy instead of cycling over the same reads forever.
     """
     graph = view.context.snapshot.graph
-    if graph is None:
+    if graph is None or not assistant.tool_calls:
         return {}
-    ancestry = list(graph.ancestry())
-    previous = [item for item in ancestry if isinstance(item, AssistantMessageEntry)]
+    op_entries = _current_operation_entries(list(graph.ancestry()))
+    previous = [item for item in op_entries if isinstance(item, AssistantMessageEntry)]
     prior = previous[-_LOOP_GUARD_TURNS:]
     if not prior:
         return {}
     outcomes = {
         item.result.call_id: item.result.outcome
-        for item in ancestry
+        for item in op_entries
         if isinstance(item, ToolResultMessageEntry)
     }
     returned: set[tuple[str, str]] = set()
     failed: set[tuple[str, str]] = set()
     for entry in prior:
         for call in entry.tool_calls:
-            key = (call.name, canonical_json(call.arguments))
+            key = _call_signature(call)
             if outcomes.get(call.id) in _LOOP_GUARD_FAILED_OUTCOMES:
                 failed.add(key)
             elif call.name in _LOOP_GUARD_TOOLS:
                 returned.add(key)
     repeated: dict[str, str] = {}
     for call in assistant.tool_calls:
-        key = (call.name, canonical_json(call.arguments))
+        key = _call_signature(call)
         if key in failed:
             repeated[call.id] = "failed"
         elif key in returned:
             repeated[call.id] = "returned"
+    if read_only_tools and len(previous) >= _STAGNATION_WINDOW_TURNS - 1:
+        window_prior = previous[-(_STAGNATION_WINDOW_TURNS - 1) :]
+        window_call_lists = [
+            *(entry.tool_calls for entry in window_prior),
+            assistant.tool_calls,
+        ]
+        if all(
+            calls and all(call.name in read_only_tools for call in calls)
+            for calls in window_call_lists
+        ):
+            prior_keys = {
+                _call_signature(call) for calls in window_call_lists[:-1] for call in calls
+            }
+            all_keys = [_call_signature(call) for calls in window_call_lists for call in calls]
+            if all_keys and len(set(all_keys)) / len(all_keys) <= _STAGNATION_MAX_DISTINCT_RATIO:
+                for call in assistant.tool_calls:
+                    if call.id not in repeated and _call_signature(call) in prior_keys:
+                        repeated[call.id] = "stagnated"
     return repeated
+
+
+def _turn_cycle_trip(
+    view: OperationView,
+    assistant: AssistantTurn,
+    *,
+    read_only_tools: frozenset[str] = frozenset(),
+) -> str:
+    """Failure detail when the tail of the current operation is an exact repeating turn cycle.
+
+    Detects period 1..4 exact call-signature cycles (e.g. ``A -> B -> C -> A -> B -> C -> A -> B -> C``)
+    that slip past pairwise identical-call checks when each individual call succeeds. Read-only
+    and guarded tools trip after fewer repetitions than mutating tools because no workspace state
+    can change between iterations.
+    """
+    graph = view.context.snapshot.graph
+    if graph is None or not assistant.tool_calls:
+        return ""
+    op_entries = _current_operation_entries(list(graph.ancestry()))
+    signatures: list[tuple[tuple[str, str], ...]] = [
+        tuple(_call_signature(call) for call in item.tool_calls)
+        for item in op_entries
+        if isinstance(item, AssistantMessageEntry) and item.tool_calls
+    ]
+    signatures.append(tuple(_call_signature(call) for call in assistant.tool_calls))
+    read_only_or_guarded = read_only_tools | _LOOP_GUARD_TOOLS
+    for period in range(1, _CYCLE_MAX_PERIOD + 1):
+        if len(signatures) < period * _CYCLE_READ_ONLY_MULTI_REPEATS:
+            continue
+        pattern = signatures[-period:]
+        all_non_mutating = all(
+            name in read_only_or_guarded for turn in pattern for name, _args in turn
+        )
+        required = (
+            (_CYCLE_READ_ONLY_PERIOD1_REPEATS if period == 1 else _CYCLE_READ_ONLY_MULTI_REPEATS)
+            if all_non_mutating
+            else (_CYCLE_MUTATING_PERIOD1_REPEATS if period == 1 else _CYCLE_MUTATING_MULTI_REPEATS)
+        )
+        needed = period * required
+        if len(signatures) < needed:
+            continue
+        tail = signatures[-needed:]
+        if all(tail[offset : offset + period] == pattern for offset in range(0, needed, period)):
+            tools = ", ".join(sorted({name for turn in pattern for name, _args in turn}))
+            return (
+                f"Detected a repeating {period}-turn tool cycle ({required} consecutive "
+                f"repetitions across {tools}) with identical arguments and no progress. "
+                "The Run is stopped so the cycle cannot consume it; change strategy or answer "
+                "with the evidence already held."
+            )
+    return ""
 
 
 def _repeated_call_trip(view: OperationView, repeated: Mapping[str, str]) -> str:

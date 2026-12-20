@@ -237,6 +237,9 @@ class AgentRunDriver:
         self._runtime: AgentSessionRuntime[EffectHostUpdate] | None = None
         self._prepared: PreparedRun | None = None
         self._settled: AgentSessionSnapshot | None = None
+        #: Entry sequence floor of an in-flight Operation, so partial usage can be summed if it
+        #: fails or is cancelled before completing.
+        self._active_usage_floor: int | None = None
 
     @property
     def model_profile(self) -> ModelProfile | None:
@@ -524,6 +527,7 @@ class AgentRunDriver:
         await session.enter_phase(WORKING)
         while True:
             usage_floor = accepted.cursor.last_entry_sequence
+            self._active_usage_floor = usage_floor
             # A previous operation's settled view is not this operation's
             # state: if this one fails, nothing here has settled to record.
             self._settled = None
@@ -559,6 +563,7 @@ class AgentRunDriver:
                     "usage": operation_usage,
                 }
             )
+            self._active_usage_floor = None
             held = held_operation(snapshot, lane_id, holder=session.run_id)
             if held is not None:
                 # An earlier attempt accepted the Operation that still holds
@@ -658,6 +663,7 @@ class AgentRunDriver:
             plan=context.plan,
         )
         correction_usage_floor = correction.cursor.last_entry_sequence
+        self._active_usage_floor = correction_usage_floor
         corrected = await drive_run_operation(
             runtime,
             session=session,
@@ -689,6 +695,7 @@ class AgentRunDriver:
             "usage": correction_usage,
         }
         self._operations.append(self._correction)
+        self._active_usage_floor = None
         self._orchestrator.restore_runtime_snapshot(prepared, corrected_snapshot)
         return await self._answer(prepared)
 
@@ -706,6 +713,48 @@ class AgentRunDriver:
         await session.enter_phase(GENERATING)
         await session.emit_token(final)
         await session.flush_tokens()
+
+    async def partial_usage(self) -> dict[str, dict[str, int]] | None:
+        """Cumulative token usage accrued so far, including any in-flight Operation and Children.
+
+        Used on failed or cancelled Runs so cost accounting and Schedule spend ceilings still see
+        every billed provider call. Returns ``None`` when no usage was recorded yet.
+        """
+        context = self._context
+        session = context.session
+        root_usage: dict[str, int] = {}
+        for item in self._operations:
+            for key, value in item["usage"].items():
+                root_usage[key] = root_usage.get(key, 0) + int(value)
+        if self._active_usage_floor is not None:
+            snapshot = await context.repository.load(context.session_id)
+            in_flight = (
+                usage_from_snapshot_entries(
+                    snapshot_entries=(
+                        entry
+                        for entry in snapshot.entries
+                        if entry.sequence > self._active_usage_floor
+                    )
+                )
+                or {}
+            )
+            for key, value in in_flight.items():
+                root_usage[key] = root_usage.get(key, 0) + int(value)
+        child_usage = await durable_child_usage(
+            context.store.list_child_sessions,
+            owner_id=session.owner_id,
+            run_id=session.run_id,
+        )
+        inclusive = dict(root_usage)
+        for key, value in child_usage.items():
+            inclusive[key] = inclusive.get(key, 0) + value
+        if not inclusive:
+            return None
+        return {
+            "usage_details": root_usage,
+            "child_usage_details": child_usage,
+            "inclusive_usage_details": inclusive,
+        }
 
     async def trace(self) -> dict[str, Any]:
         context = self._context

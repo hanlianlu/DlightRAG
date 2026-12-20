@@ -386,14 +386,20 @@ class _MemoryStore:
         return True
 
     async def finish_cancelled(
-        self, *, owner_id: str, run_id: str, worker_id: str, fencing_epoch: int
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        worker_id: str,
+        fencing_epoch: int,
+        result: Mapping[str, object] | None = None,
     ) -> TerminalOutcome:
         return self._finish(
             self.runs[run_id],
             worker_id,
             fencing_epoch,
             status="cancelled",
-            result=None,
+            result=dict(result) if result is not None else None,
             event_type="done",
             payload={"status": "cancelled"},
         )
@@ -2346,3 +2352,228 @@ async def test_a_settlement_observer_that_fails_never_fails_the_run() -> None:
             await coordinator.aclose()
 
     assert store.runs["run-a"]["status"] == "succeeded"
+
+
+async def test_failed_run_persists_session_partial_usage() -> None:
+    """When an executor fails after accruing usage, the coordinator keeps partial_result on the Run."""
+    store = _MemoryStore()
+    partial_usage = {
+        "usage": {
+            "usage_details": {"input_tokens": 1200, "output_tokens": 300, "total_tokens": 1500},
+            "child_usage_details": {},
+            "inclusive_usage_details": {
+                "input_tokens": 1200,
+                "output_tokens": 300,
+                "total_tokens": 1500,
+            },
+        }
+    }
+
+    async def body(session: RunSession) -> RunExecutionOutcome:
+        session.record_partial_result(partial_usage)
+        raise RunExecutionError("agent_failed", "tool loop exceeded")
+
+    coordinator = _coordinator(store, _Executor(body), query_worker_concurrency=1)
+    store.add_run("run-fail-usage")
+    with coordinator._broker.waiter(_OWNER, "run-fail-usage") as notified:
+        await coordinator.start()
+        try:
+            await asyncio.wait_for(notified.wait(), timeout=2)
+            await _settle(lambda: not coordinator._runs)
+        finally:
+            await coordinator.aclose()
+
+    assert store.runs["run-fail-usage"]["status"] == "failed"
+    assert store.runs["run-fail-usage"]["error_kind"] == "agent_failed"
+    assert store.runs["run-fail-usage"]["result"] == partial_usage
+
+
+async def test_cancelled_run_persists_session_partial_usage() -> None:
+    """When a Run is cancelled mid-flight, finish_cancelled persists partial_result for accounting."""
+    store = _MemoryStore()
+    partial_usage = {
+        "usage": {
+            "usage_details": {"input_tokens": 800, "output_tokens": 150, "total_tokens": 950},
+            "child_usage_details": {"input_tokens": 200, "output_tokens": 50, "total_tokens": 250},
+            "inclusive_usage_details": {
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "total_tokens": 1200,
+            },
+        }
+    }
+
+    async def body(session: RunSession) -> RunExecutionOutcome:
+        store.runs["run-cancel-usage"]["cancel_requested"] = True
+        session.record_partial_result(partial_usage)
+        raise RunCancellationObserved()
+
+    coordinator = _coordinator(store, _Executor(body), query_worker_concurrency=1)
+    store.add_run("run-cancel-usage")
+    with coordinator._broker.waiter(_OWNER, "run-cancel-usage") as notified:
+        await coordinator.start()
+        try:
+            await asyncio.wait_for(notified.wait(), timeout=2)
+            await _settle(lambda: not coordinator._runs)
+        finally:
+            await coordinator.aclose()
+
+    assert store.runs["run-cancel-usage"]["status"] == "cancelled"
+    assert store.runs["run-cancel-usage"]["result"] == partial_usage
+
+
+async def test_driver_partial_usage_combines_completed_inflight_and_children() -> None:
+    """AgentRunDriver.partial_usage sums completed ops, in-flight entries above floor, and children."""
+    from types import SimpleNamespace
+
+    from dlightrag.application.answer.execution.driver import AgentRunDriver
+    from dlightrag.engine.agent.session.entries import AssistantMessageEntry
+    from dlightrag.engine.agent.session.ids import EntryId, SessionId
+
+    session_id = SessionId.new()
+    now = datetime.datetime.now(datetime.UTC)
+
+    old_entry = AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        sequence=1,
+        content="prior",
+        stop_reason="stop",
+        usage={"input": 999, "output": 999, "total": 1998},
+    )
+    in_flight_entry = AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        sequence=2,
+        content="in-flight",
+        stop_reason="stop",
+        usage={"input": 400, "output": 100, "total": 500},
+    )
+
+    class _FakeRepo:
+        async def load(self, sid: SessionId) -> Any:
+            assert sid == session_id
+            return SimpleNamespace(entries=(old_entry, in_flight_entry))
+
+    class _FakeStore:
+        async def list_child_sessions(self, *, owner_id: str, run_id: str) -> list[dict[str, Any]]:
+            return [
+                {
+                    "child_session_id": "child-1",
+                    "parent_run_id": run_id,
+                    "child_run_id": "child-run-1",
+                    "status": "succeeded",
+                    "usage": {"input": 250, "output": 50, "total": 300},
+                }
+            ]
+
+    fake_context = SimpleNamespace(
+        session=SimpleNamespace(owner_id=_OWNER, run_id="run-partial"),
+        repository=_FakeRepo(),
+        session_id=session_id,
+        store=_FakeStore(),
+        run=SimpleNamespace(orchestrator=SimpleNamespace(subagent_host=None)),
+    )
+    driver = AgentRunDriver(
+        cast(Any, fake_context), agent_browser=None, fetched_buffer=cast(Any, None)
+    )
+    driver._operations.append({"usage": {"input": 100, "output": 20, "total": 120}})
+    driver._active_usage_floor = 1
+
+    usage = await driver.partial_usage()
+    assert usage == {
+        "usage_details": {"input": 500, "output": 120, "total": 620},
+        "child_usage_details": {"input": 250, "output": 50, "total": 300},
+        "inclusive_usage_details": {"input": 750, "output": 170, "total": 920},
+    }
+
+
+async def test_external_wake_subscription_wakes_idle_worker_immediately_with_long_sweep() -> None:
+    """An idle worker waiting on a long fallback sweep claims immediately on external NOTIFY wake
+    and unsubscribes cleanly on shutdown."""
+    store = _MemoryStore()
+    wakers: list[Callable[[Any], None]] = []
+    unsubscribed = 0
+
+    def subscribe_wake(cb: Callable[[Any], None]) -> Callable[[], None]:
+        wakers.append(cb)
+
+        def unsubscribe() -> None:
+            nonlocal unsubscribed
+            unsubscribed += 1
+
+        return unsubscribe
+
+    async def body(session: RunSession) -> RunExecutionOutcome:
+        return Succeeded({"answer": "fast"})
+
+    coordinator = RunCoordinator(
+        store=cast(Any, store),
+        executors={"answer": _Executor(body)},
+        query_worker_concurrency=1,
+        corpus_mutation_worker_concurrency=1,
+        sweep_seconds=60.0,
+        subscribe_wake=subscribe_wake,
+    )
+    await coordinator.start()
+    try:
+        # Let the initial empty claim settle so the scheduler is parked in _idle().
+        await _settle(lambda: store.claims >= 1)
+        assert len(wakers) == 1
+        store.add_run("run-cross-process")
+        with coordinator._broker.waiter(_OWNER, "run-cross-process") as notified:
+            wakers[0]("query")
+            await asyncio.wait_for(notified.wait(), timeout=2)
+            await _settle(lambda: not coordinator._runs)
+    finally:
+        await coordinator.aclose()
+
+    assert store.runs["run-cross-process"]["status"] == "succeeded"
+    assert unsubscribed == 1
+
+
+async def test_wake_arriving_during_empty_claim_is_not_swallowed() -> None:
+    """Clearing the lane wake event before claim_next guarantees a concurrent NOTIFY is never lost."""
+    store = _MemoryStore()
+    entered_claim = asyncio.Event()
+    release_claim = asyncio.Event()
+    original_claim_next = store.claim_next
+    blocked_once = False
+
+    async def slow_first_claim(*, worker_id: str, **filters: Any) -> ClaimedRun | None:
+        nonlocal blocked_once
+        if not blocked_once:
+            blocked_once = True
+            entered_claim.set()
+            await release_claim.wait()
+            return None
+        return await original_claim_next(worker_id=worker_id, **filters)
+
+    store.claim_next = slow_first_claim  # type: ignore[method-assign]
+
+    async def body(session: RunSession) -> RunExecutionOutcome:
+        return Succeeded({"answer": "no-lost-wake"})
+
+    coordinator = RunCoordinator(
+        store=cast(Any, store),
+        executors={"answer": _Executor(body)},
+        query_worker_concurrency=1,
+        corpus_mutation_worker_concurrency=1,
+        sweep_seconds=60.0,
+    )
+    await coordinator.start()
+    try:
+        await asyncio.wait_for(entered_claim.wait(), timeout=2)
+        # Enqueue and wake WHILE the first claim_next is still in-flight (and about to return None).
+        store.add_run("run-race")
+        coordinator.wake("query")
+        with coordinator._broker.waiter(_OWNER, "run-race") as notified:
+            release_claim.set()
+            await asyncio.wait_for(notified.wait(), timeout=2)
+            await _settle(lambda: not coordinator._runs)
+    finally:
+        await coordinator.aclose()
+
+    assert store.runs["run-race"]["status"] == "succeeded"

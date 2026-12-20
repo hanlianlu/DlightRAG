@@ -30,6 +30,7 @@ from dlightrag.application.access.principal import Principal, UserContext, owner
 from dlightrag.application.errors import ApplicationConflictError, ApplicationInputError
 from dlightrag.application.schedules.cadence import zone_of
 from dlightrag.application.schedules.errors import ScheduleLimitError
+from dlightrag.application.schedules.flags import ConversationOfRun
 from dlightrag.application.schedules.model import ConfirmedIdentity, Schedule, Target
 from dlightrag.application.schedules.service import ScheduleService
 from dlightrag.application.schedules.store import ScheduleStore
@@ -77,8 +78,14 @@ class AgentSchedules:
     this object helps to build. A call made before it is bound is refused as unavailable.
     """
 
-    def __init__(self, *, callers: RunCallers) -> None:
+    def __init__(
+        self,
+        *,
+        callers: RunCallers,
+        conversation_of_run: ConversationOfRun | None = None,
+    ) -> None:
         self._callers = callers
+        self._conversation_of_run = conversation_of_run
         self._schedules: ScheduleService | None = None
 
     def bind(self, schedules: ScheduleService) -> None:
@@ -102,8 +109,18 @@ class AgentSchedules:
         target: str,
         check: str | None = None,
         independent: bool = False,
+        in_this_conversation: bool = False,
     ) -> ScheduleRecord:
         service, user, confirmed_at = await self._acting(owner_id, run_id)
+        conversation_id: str | None = None
+        if in_this_conversation:
+            if self._conversation_of_run is not None:
+                conversation_id = await self._conversation_of_run(owner_id, run_id)
+            if not conversation_id:
+                raise ScheduleRefusal(
+                    SCHEDULE_INVALID,
+                    "this turn is not inside a conversation; use target same_conversation to open one",
+                )
         try:
             return schedule_record(
                 await service.create(
@@ -114,6 +131,7 @@ class AgentSchedules:
                     workspaces=workspaces,
                     zone=zone,
                     target=Target(target),
+                    conversation_id=conversation_id,
                     cron=cron,
                     at=at,
                     check=check,

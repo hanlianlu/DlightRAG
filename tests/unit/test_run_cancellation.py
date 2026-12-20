@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 import pytest
 
 from dlightrag.adapters.postgres.core import _notifications
-from dlightrag.adapters.postgres.core._channels import RUN_CANCEL_CHANNEL
+from dlightrag.adapters.postgres.core._channels import RUN_CANCEL_CHANNEL, RUN_QUEUED_CHANNEL
 from dlightrag.adapters.postgres.core._notifications import ChannelWatcher, PGNotificationHub
 from dlightrag.adapters.postgres.runtime._child import cancellation_notify_key
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
@@ -121,3 +121,29 @@ def test_the_wake_digest_names_one_run_of_one_owner() -> None:
     assert len(digest) == 64
     assert digest != cancellation_notify_key("owner", "other-run")
     assert cancellation_notify_key("ab", "c") != cancellation_notify_key("a", "bc")
+
+
+async def test_queued_run_subscription_routes_lanes_and_reconnect_resyncs() -> None:
+    """RUN_QUEUED_CHANNEL delivers lane hints on NOTIFY and None on reconnect/welcome."""
+    endpoint = ListenEndpoint()
+    hub = PGNotificationHub(connect=endpoint.connect)
+    store = _Store(hub)
+    wakes: list[str | None] = []
+
+    unsubscribe = store.subscribe_queued_runs(wakes.append)
+    # Initial LISTEN connects and delivers a welcome resync (None).
+    await until(lambda: wakes == [None])
+
+    endpoint.opened[0].notify(RUN_QUEUED_CHANNEL, "query")
+    endpoint.opened[0].notify(RUN_QUEUED_CHANNEL, "corpus_mutation")
+    await until(lambda: wakes == [None, "query", "corpus_mutation"])
+
+    # Drop the LISTEN socket; reconnecting delivers another None resync wake.
+    endpoint.opened[0].terminate()
+    await until(lambda: len(endpoint.opened) == 2 and len(wakes) == 4 and wakes[-1] is None)
+
+    unsubscribe()
+    endpoint.opened[1].notify(RUN_QUEUED_CHANNEL, "query")
+    await asyncio.sleep(0.02)
+    assert len(wakes) == 4
+    await hub.aclose()

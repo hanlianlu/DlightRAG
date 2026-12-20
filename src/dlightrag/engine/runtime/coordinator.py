@@ -42,8 +42,8 @@ from dlightrag.engine.runtime.subscription import RunEventBroker, follow_run_eve
 
 logger = logging.getLogger(__name__)
 
-#: How often an idle worker rechecks the queue for another host's work.
-SWEEP_SECONDS = 1.0
+#: Fallback sweep cadence for deferred Runs, expired leases, and missed NOTIFY hints.
+SWEEP_SECONDS = 12.0
 #: Cadence for renewing an owned run's storage lease.
 RUN_HEARTBEAT_SECONDS = 30.0
 #: How often each process runs the retention-floor event trim and run/artifact prune.
@@ -214,6 +214,16 @@ class RunSession:
         #: The one workspace-head commit this Run may make if it settles succeeded; the
         #: executor stages the tree, the terminal transaction applies the pointer.
         self.pending_workspace_head: AgentspaceHeadCommit | None = None
+        #: Partial result (such as cumulative token usage) recorded by an executor before a
+        #: Run fails or is cancelled, so non-succeeded Runs keep accurate cost accounting.
+        self._partial_result: Mapping[str, Any] | None = None
+
+    @property
+    def partial_result(self) -> Mapping[str, Any] | None:
+        return self._partial_result
+
+    def record_partial_result(self, result: Mapping[str, Any]) -> None:
+        self._partial_result = dict(result)
 
     # -- state ---------------------------------------------------------
     @property
@@ -595,6 +605,8 @@ class RunCoordinator:
         sweep_seconds: float = SWEEP_SECONDS,
         maintenance_seconds: float = MAINTENANCE_SECONDS,
         workspace_reclaimers: Sequence[RunAgentspaceReclaimer] = (),
+        subscribe_wake: Callable[[Callable[[RunLane | None], None]], Callable[[], None]]
+        | None = None,
         _token_flush_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         if query_worker_concurrency < 1:
@@ -629,7 +641,12 @@ class RunCoordinator:
         }
         self._broker = RunEventBroker()
         self._writes = DurableWrites()
-        self._wake = asyncio.Event()
+        self._wake_by_lane: dict[RunLane, asyncio.Event] = {
+            "query": asyncio.Event(),
+            "corpus_mutation": asyncio.Event(),
+        }
+        self._subscribe_wake = subscribe_wake
+        self._unsubscribe_wake: Callable[[], None] | None = None
         self._acceptance_lock = asyncio.Lock()
         self._closing = False
         self._scheduler: asyncio.Task[None] | None = None
@@ -673,6 +690,8 @@ class RunCoordinator:
             if self._scheduler is not None:
                 return
             self._closing = False
+            if self._subscribe_wake is not None:
+                self._unsubscribe_wake = self._subscribe_wake(self.wake)
             if self._lane_kinds["query"]:
                 self._scheduler = asyncio.create_task(self._schedule_forever("query"))
             if self._lane_kinds["corpus_mutation"]:
@@ -704,15 +723,22 @@ class RunCoordinator:
             session.observe_cancellation()
             task.cancel()
 
-    def wake(self) -> None:
-        """Nudge this process after it accepted a run; polling remains the truth."""
-        self._wake.set()
+    def wake(self, lane: RunLane | None = None) -> None:
+        """Wake idle scheduler lane(s) immediately; the fallback sweep remains the safety net."""
+        if lane is None:
+            for event in self._wake_by_lane.values():
+                event.set()
+        else:
+            self._wake_by_lane[lane].set()
 
     async def aclose(self) -> None:
         """Stop claiming, let fenced writes settle, then requeue owned work."""
         async with self._acceptance_lock:
             self._closing = True
-            self._wake.set()
+            if self._unsubscribe_wake is not None:
+                self._unsubscribe_wake()
+                self._unsubscribe_wake = None
+            self.wake()
             for task in (
                 self._scheduler,
                 self._mutation_scheduler,
@@ -764,6 +790,8 @@ class RunCoordinator:
             if self._closing:
                 slots.release()
                 return
+            # Clear before claiming so a wake arriving while claim_next runs is never lost.
+            self._wake_by_lane[lane].clear()
             claimed: ClaimedRun | None = None
             try:
                 claimed = await self._store.claim_next(
@@ -775,25 +803,26 @@ class RunCoordinator:
                 logger.warning("%s Run claim failed", lane, exc_info=True)
             if claimed is None:
                 slots.release()
-                await self._idle()
+                await self._idle(lane)
                 continue
             run_id = claimed.run.run_id
             task = asyncio.create_task(self._execute(claimed))
             self._runs[run_id] = task
             task.add_done_callback(
-                lambda _task, key=run_id, owned_slots=slots: self._forget(key, owned_slots)
+                lambda _task, key=run_id, owned_lane=lane, owned_slots=slots: self._forget(
+                    key, owned_lane, owned_slots
+                )
             )
 
-    async def _idle(self) -> None:
-        self._wake.clear()
+    async def _idle(self, lane: RunLane) -> None:
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(self._wake.wait(), timeout=self._sweep_seconds)
+            await asyncio.wait_for(self._wake_by_lane[lane].wait(), timeout=self._sweep_seconds)
 
-    def _forget(self, run_id: str, slots: asyncio.Semaphore) -> None:
+    def _forget(self, run_id: str, lane: RunLane, slots: asyncio.Semaphore) -> None:
         self._runs.pop(run_id, None)
         self._sessions.pop(run_id, None)
         slots.release()
-        self._wake.set()
+        self.wake(lane)
 
     async def _sweep_forever(self) -> None:
         """Finalize abandoned and cancel-pending rows without holding a slot."""
@@ -862,7 +891,7 @@ class RunCoordinator:
             claimed,
             broker=self._broker,
             writes=self._writes,
-            notify=self._wake.set,
+            notify=self.wake,
             _token_flush_sleep=self._token_flush_sleep,
         )
         self._sessions[session.run_id] = session
@@ -898,7 +927,7 @@ class RunCoordinator:
                     checkpoint=outcome.checkpoint,
                     next_attempt_at=outcome.next_attempt_at,
                 )
-                self._wake.set()
+                self.wake(claimed.run.lane)
             elif isinstance(outcome, WaitingForRepair):
                 await session.aclose()
                 await self._store.wait_for_repair(
@@ -908,7 +937,7 @@ class RunCoordinator:
                     fencing_epoch=session.fencing_epoch,
                     checkpoint=outcome.checkpoint,
                 )
-                self._wake.set()
+                self.wake(claimed.run.lane)
             else:
                 assert_never(outcome)
         except asyncio.CancelledError:
@@ -1048,6 +1077,7 @@ class RunCoordinator:
             await session._seal(flush_tokens=True)
         if session.lease_lost:
             return
+        effective_result = result if result is not None else session.partial_result
         with contextlib.suppress(Exception):
             await self._writes.shield(
                 self._store.finish_failure(
@@ -1057,7 +1087,7 @@ class RunCoordinator:
                     fencing_epoch=session.fencing_epoch,
                     error_kind=kind,
                     error_message=message,
-                    **({"result": result} if result is not None else {}),
+                    **({"result": effective_result} if effective_result is not None else {}),
                 )
             )
         self._broker.notify(session.owner_id, session.run_id)
@@ -1074,6 +1104,9 @@ class RunCoordinator:
                 run_id=session.run_id,
                 worker_id=session.worker_id,
                 fencing_epoch=session.fencing_epoch,
+                **(
+                    {"result": session.partial_result} if session.partial_result is not None else {}
+                ),
             )
         )
         self._broker.notify(session.owner_id, session.run_id)

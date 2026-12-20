@@ -93,6 +93,7 @@ architecture-check:
 	uv run lint-imports
 
 
+
 shellcheck-all:
 	uv run shellcheck $$(git ls-files '*.sh')
 

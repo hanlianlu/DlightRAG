@@ -61,6 +61,10 @@ class ScheduleInput(CadenceInput):
     prompt: str = Field(min_length=1, max_length=PROMPT_MAX_CHARS)
     workspaces: list[str] = Field(min_length=1)
     target: Target = Target.NEW_CONVERSATION
+    conversation_id: str | None = Field(
+        default=None,
+        description="An existing owned conversation to continue in (target same_conversation only).",
+    )
     max_tokens_per_day: int | None = Field(default=None, ge=1)
     goal_max_rounds: int | None = Field(default=None, ge=1)
     independent: bool = Field(

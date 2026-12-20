@@ -508,3 +508,56 @@ async def test_an_identity_over_a_day_old_is_no_ones_latest_turn_and_the_agent_m
     refusal = await _refusal(agent.create(owner_id=DAVE_OWNER, run_id="a-run", **_CREATED))
     assert refusal.code == SCHEDULE_UNAVAILABLE
     assert list(store.schedules) == [made.schedule_id]
+
+
+async def test_in_this_conversation_binds_the_schedule_to_the_runs_conversation() -> None:
+    clock = Clock(NOW)
+    store = FakeScheduleStore(clock)
+    conv_id = "11111111-2222-3333-4444-555555555555"
+
+    async def exists(owner_id: str, cid: str) -> bool:
+        return owner_id == DAVE_OWNER and cid == conv_id
+
+    async def conv_of(owner_id: str, run_id: str) -> str | None:
+        return conv_id if (owner_id == DAVE_OWNER and run_id == "run-in-chat") else None
+
+    service = ScheduleService(
+        store=store,
+        firer=cast(Any, None),
+        settings=SchedulesSettings(),
+        checks_available=True,
+        clock=clock,
+        conversation_exists=exists,
+    )
+    agent = AgentSchedules(callers=OwnerCallers(store), conversation_of_run=conv_of)
+    agent.bind(service)
+    await OwnerCallers(store).remember(owner_id=DAVE_OWNER, caller=DAVE)
+
+    made = await agent.create(
+        owner_id=DAVE_OWNER,
+        run_id="run-in-chat",
+        **{**_CREATED, "target": "same_conversation"},
+        check="python3 watch/check.py",
+        in_this_conversation=True,
+    )
+    assert store.schedules[made.schedule_id].conversation_id == conv_id
+
+    missing = await _refusal(
+        agent.create(
+            owner_id=DAVE_OWNER,
+            run_id="run-without-chat",
+            **{**_CREATED, "target": "same_conversation"},
+            in_this_conversation=True,
+        )
+    )
+    assert missing.code == SCHEDULE_INVALID
+
+    bad_target = await _refusal(
+        agent.create(
+            owner_id=DAVE_OWNER,
+            run_id="run-in-chat",
+            **_CREATED,
+            in_this_conversation=True,
+        )
+    )
+    assert bad_target.code == SCHEDULE_INVALID

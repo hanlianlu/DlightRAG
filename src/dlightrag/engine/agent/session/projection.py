@@ -137,6 +137,8 @@ class ContextProjection:
     covered_through_entry_id: EntryId | None = None
     first_retained_entry_id: EntryId | None = None
     source_digest: str = ""
+    #: Older retained ToolResult entries replaced by compact stubs in Tier-1 micro-compaction.
+    elided_entry_ids: tuple[EntryId, ...] = ()
     schema_version: int = PROJECTION_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -239,11 +241,19 @@ def projection_strictly_reduces(
     """Return whether a candidate strictly reduces accounted input.
 
     The initial projection is always a valid first step. Later projections must
-    cover strictly more of the prefix and shrink the accounted input.
+    either cover strictly more of the prefix (Tier-2 summarization) or strictly
+    expand the elided ToolResult set at the same boundary (Tier-1 micro-compaction),
+    and always shrink the accounted input.
     """
     if previous is None:
         return True
-    if candidate.covered_through_sequence <= previous.covered_through_sequence:
+    advanced_coverage = candidate.covered_through_sequence > previous.covered_through_sequence
+    expanded_elisions = (
+        candidate.covered_through_sequence == previous.covered_through_sequence
+        and len(candidate.elided_entry_ids) > len(previous.elided_entry_ids)
+        and set(previous.elided_entry_ids).issubset(candidate.elided_entry_ids)
+    )
+    if not (advanced_coverage or expanded_elisions):
         return False
     return accounted_input_after < accounted_input_before
 

@@ -207,11 +207,17 @@ async def finish_fenced_run(
             event_sequence=int(sequence),
         )
 
+    cancelled_result: Mapping[str, object] | None = None
+    if isinstance(result, Mapping):
+        usage = result.get("usage")
+        if isinstance(usage, Mapping):
+            cancelled_result = {"usage": dict(usage)}
+
     if withhold_on_cancel and cancel_requested is True:
         return await commit(
             "cancelled",
             terminal_stop_reason=None,
-            terminal_result=None,
+            terminal_result=cancelled_result,
             terminal_error_kind=None,
             terminal_error_message=None,
             terminal_event_type="done",
@@ -239,7 +245,7 @@ async def finish_fenced_run(
     return await commit(
         "cancelled",
         terminal_stop_reason=None,
-        terminal_result=None,
+        terminal_result=cancelled_result,
         terminal_error_kind=None,
         terminal_error_message=None,
         terminal_event_type="done",

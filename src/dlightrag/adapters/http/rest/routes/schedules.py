@@ -57,6 +57,7 @@ async def create_schedule(
         workspaces=workspaces,
         zone=body.zone,
         target=body.target,
+        conversation_id=body.conversation_id,
         cron=body.cron,
         at=body.at,
         max_tokens_per_day=body.max_tokens_per_day,

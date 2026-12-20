@@ -3540,6 +3540,148 @@ async def test_a_read_that_succeeded_may_be_repeated() -> None:
     assert len(effects.tool_attempts) == 3
 
 
+@pytest.mark.asyncio
+async def test_three_turn_read_only_cycle_stops_the_run() -> None:
+    """A succeeding A -> B -> C cycle across read-only tools trips repeated_call_loop at 3 cycles."""
+    tool = AgentTool(
+        name="read", description="read", input_model=_Args, execute=_tool, read_only=True
+    )
+    cycle = ("doc-a.md", "doc-b.md", "doc-c.md")
+    turns = [_assistant(ToolCall(f"r-{i}", "read", {"value": cycle[i % 3]})) for i in range(12)]
+    effects = _Effects([*turns, _assistant(text="done")])
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="cycle-3",
+        content="question",
+        plan=_plan(tool),
+    )
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationFailed)
+    assert final.state.kind == "repeated_call_loop"
+    assert "3-turn tool cycle" in final.state.detail
+    # Stops on turn 9 (index 8) before executing the 9th call.
+    assert len(effects.tool_attempts) == 8
+
+
+@pytest.mark.asyncio
+async def test_read_after_edit_is_never_flagged_as_cycle_or_stagnation() -> None:
+    """Interleaving mutating edits with re-reads of the same file is genuine work."""
+    read_tool = AgentTool(
+        name="read", description="read", input_model=_Args, execute=_tool, read_only=True
+    )
+    edit_tool = AgentTool(
+        name="edit", description="edit", input_model=_Args, execute=_tool, read_only=False
+    )
+    turns: list[AssistantTurn] = []
+    for step in range(10):
+        turns.append(_assistant(ToolCall(f"r-{step}", "read", {"value": "notes.md"})))
+        turns.append(_assistant(ToolCall(f"e-{step}", "edit", {"value": f"notes.md:v{step}"})))
+    turns.append(_assistant(text="done"))
+    effects = _Effects(turns)
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, read_tool, edit_tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="read-after-edit",
+        content="question",
+        plan=_plan(read_tool, edit_tool),
+    )
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    assert len(effects.tool_attempts) == 20
+
+
+@pytest.mark.asyncio
+async def test_distinct_deep_research_reads_are_never_flagged_as_stagnation() -> None:
+    """Long read-only research across distinct sources must not trigger stagnation."""
+    read_tool = AgentTool(
+        name="read", description="read", input_model=_Args, execute=_tool, read_only=True
+    )
+    turns = [_assistant(ToolCall(f"r-{i}", "read", {"value": f"filing-{i}.md"})) for i in range(20)]
+    effects = _Effects([*turns, _assistant(text="done")])
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, read_tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="deep-research",
+        content="question",
+        plan=_plan(read_tool),
+    )
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    assert len(effects.tool_attempts) == 20
+
+
+@pytest.mark.asyncio
+async def test_stagnated_low_entropy_read_only_loop_is_steered_and_stopped() -> None:
+    """Non-periodic cycling over the same few read-only calls for 16+ turns with zero mutations
+    is refused as stagnated and eventually trips repeated_call_loop if the model ignores it."""
+    read_tool = AgentTool(
+        name="read", description="read", input_model=_Args, execute=_tool, read_only=True
+    )
+    # Non-periodic sequence over 4 files (avoids period 1..4 exact cycle, hits distinct_ratio=4/16=0.25).
+    pattern = [
+        "a",
+        "b",
+        "c",
+        "d",
+        "a",
+        "c",
+        "b",
+        "d",
+        "b",
+        "a",
+        "d",
+        "c",
+        "c",
+        "a",
+        "b",
+        "d",
+        "a",
+        "d",
+        "c",
+        "b",
+        "a",
+        "b",
+    ]
+    turns = [
+        _assistant(ToolCall(f"r-{i}", "read", {"value": f"doc-{name}.md"}))
+        for i, name in enumerate(pattern)
+    ]
+    effects = _Effects([*turns, _assistant(text="done")])
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, read_tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="stagnation-loop",
+        content="question",
+        plan=_plan(read_tool),
+    )
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationFailed)
+    assert final.state.kind == "repeated_call_loop"
+    entries = (await store.load(session_id)).entries
+    refused = [
+        e.result
+        for e in entries
+        if isinstance(e, ToolResultMessageEntry) and e.result.outcome == "repeated_call"
+    ]
+    assert len(refused) == 3
+    assert "without making progress" in tool_content_text(refused[0].parts)
+    # Only the first 15 turns executed before the stagnation guard intervened on turn 16.
+    assert len(effects.tool_attempts) == 15
+
+
 async def _drive_one_raising_call(exc: Exception) -> str:
     tool = AgentTool(name="read", description="read", input_model=_Args, execute=_tool)
     effects = _Effects(

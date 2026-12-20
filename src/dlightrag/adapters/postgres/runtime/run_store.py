@@ -39,7 +39,7 @@ from dlightrag.adapters.postgres.answer.session_repository import (
     write_fetched_resources,
 )
 from dlightrag.adapters.postgres.connections import PGConnectionPinWriter
-from dlightrag.adapters.postgres.core._channels import RUN_CANCEL_CHANNEL
+from dlightrag.adapters.postgres.core._channels import RUN_CANCEL_CHANNEL, RUN_QUEUED_CHANNEL
 from dlightrag.adapters.postgres.core._migrations import (
     ForeignKeyRequirement,
     IndexRequirement,
@@ -2296,7 +2296,7 @@ WHERE owner_id = $1 AND run_id = $2
   AND lease_owner = $3 AND fencing_epoch = $4
   AND status = 'running'
   AND cancel_requested_at IS NULL
-RETURNING 1
+RETURNING lane
 """
 
 _DEFER_RUN = """
@@ -2320,17 +2320,22 @@ WHERE owner_id = $1 AND run_id = $2
 """
 
 _RESUME_REPAIR = """
-UPDATE dlightrag_runs
-SET status = 'queued', phase = 'repair_resumed', next_attempt_at = NOW(),
-    checkpoint_json = jsonb_set(
-        COALESCE(checkpoint_json, '{}'::jsonb),
-        '{repair_resume_confirmed}',
-        'true'::jsonb,
-        TRUE
-    ),
-    updated_at = NOW()
-WHERE owner_id = $1 AND run_id = $2 AND phase = 'waiting_for_repair'
-RETURNING 1
+WITH resumed AS (
+    UPDATE dlightrag_runs
+    SET status = 'queued', phase = 'repair_resumed', next_attempt_at = NOW(),
+        checkpoint_json = jsonb_set(
+            COALESCE(checkpoint_json, '{}'::jsonb),
+            '{repair_resume_confirmed}',
+            'true'::jsonb,
+            TRUE
+        ),
+        updated_at = NOW()
+    WHERE owner_id = $1 AND run_id = $2 AND phase = 'waiting_for_repair'
+    RETURNING lane
+), notified AS (
+    SELECT pg_notify($3, lane) FROM resumed
+)
+SELECT count(*)::int FROM notified
 """
 
 _WAIT_FOR_REPAIR = """
@@ -3367,6 +3372,7 @@ class PGRunStore(
             await self._insert_routing(
                 conn, owner, run_uuid, routing, prepared_input=envelope.payload
             )
+        await conn.execute("SELECT pg_notify($1, $2)", RUN_QUEUED_CHANNEL, envelope.lane)
         return RunCreation(run=run_record(row), replayed=False)
 
     async def record_corpus_window(
@@ -4633,6 +4639,22 @@ class PGRunStore(
                 raise RuntimeError("cancel-pending cursor did not advance")
             position = next_position
 
+    def subscribe_queued_runs(
+        self,
+        on_queued: Callable[[RunLane | None], None],
+    ) -> Callable[[], None]:
+        """Wake an idle worker whenever any process queues a Run (or after a hub reconnect)."""
+
+        def _on_notify(payload: str | None) -> None:
+            if payload == "query" or payload == "corpus_mutation":
+                on_queued(payload)
+            else:
+                on_queued(None)
+
+        hub = self._notification_hub()
+        hub.subscribe(RUN_QUEUED_CHANNEL, _on_notify)
+        return lambda: hub.unsubscribe(RUN_QUEUED_CHANNEL, _on_notify)
+
     def build_cancellation_listener(
         self,
         *,
@@ -5033,7 +5055,13 @@ class PGRunStore(
         )
 
     async def finish_cancelled(
-        self, *, owner_id: str, run_id: str, worker_id: str, fencing_epoch: int
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        worker_id: str,
+        fencing_epoch: int,
+        result: Mapping[str, object] | None = None,
     ) -> TerminalOutcome:
         return await self._finish_run(
             owner_id=owner_id,
@@ -5042,7 +5070,7 @@ class PGRunStore(
             fencing_epoch=fencing_epoch,
             status="cancelled",
             stop_reason=None,
-            result=None,
+            result=result,
             error_kind=None,
             error_message=None,
             event_type="done",
@@ -5155,8 +5183,8 @@ class PGRunStore(
             return False
 
         async def _operation(conn: Any) -> bool:
-            value = await conn.fetchval(_RESUME_REPAIR, owner, run_uuid)
-            return value is not None
+            value = await conn.fetchval(_RESUME_REPAIR, owner, run_uuid, RUN_QUEUED_CHANNEL)
+            return int(value or 0) == 1
 
         return await self._run_write(_operation)
 
@@ -5200,6 +5228,9 @@ class PGRunStore(
                 row = await conn.fetchrow(_REQUEUE_RUN, owner, run_uuid, worker_id, fencing_epoch)
                 if row is not None:
                     await conn.execute(_CLEAR_FORK_POINT, owner, run_uuid)
+                    await conn.execute(
+                        "SELECT pg_notify($1, $2)", RUN_QUEUED_CHANNEL, str(row["lane"])
+                    )
                     return "requeued"
                 current = await conn.fetchrow(_SELECT_RUN, owner, run_uuid)
                 if current is not None and current["cancel_requested_at"] is not None:

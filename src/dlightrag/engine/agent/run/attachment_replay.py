@@ -69,6 +69,11 @@ class AttachmentReplaySelection:
         entries = retained_session_entries(
             snapshot.tree.ancestry(snapshot.selected_lane_id), snapshot.active_projection
         )
+        elided = (
+            frozenset(snapshot.active_projection.elided_entry_ids)
+            if snapshot.active_projection is not None
+            else frozenset()
+        )
         return cls(
             session_id=snapshot.session_id.value,
             lane_id=snapshot.selected_lane_id.value,
@@ -76,7 +81,7 @@ class AttachmentReplaySelection:
             occurrences=tuple(
                 AttachmentOccurrence(entry.entry_id.value, index, replace(part, data=b""))
                 for entry in entries
-                if isinstance(entry, ToolResultMessageEntry)
+                if isinstance(entry, ToolResultMessageEntry) and entry.entry_id not in elided
                 for index, part in enumerate(entry.result.parts)
                 if isinstance(part, ToolResourceAttachmentPart)
             ),

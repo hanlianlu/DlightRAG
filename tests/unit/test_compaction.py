@@ -376,3 +376,332 @@ async def test_a_prefix_with_no_complete_exchange_is_unavailable_not_a_failure()
             trace={},
         )
     assert summarized is False
+
+
+@pytest.mark.asyncio
+async def test_tier1_micro_compaction_elides_old_large_tool_results_without_llm() -> None:
+    """Tier-1 micro-compaction reclaims large pre-tail ToolResults with zero LLM calls,
+    keeps load_skill and the retained tail verbatim, and falls through to Tier-2 once exhausted."""
+    from dlightrag.engine.agent.session.registers import (
+        ContextProjectionRegister,
+        decode_register,
+    )
+
+    store = MemoryAgentSessionRepository[None]()
+    session_id = SessionId.new()
+    root = UserMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=datetime.now(UTC),
+        content="analyze filings",
+    )
+
+    def _assistant(parent: EntryId, call_id: str, tool_name: str) -> AssistantMessageEntry:
+        return AssistantMessageEntry(
+            entry_id=EntryId.new(),
+            session_id=session_id,
+            parent_entry_id=parent,
+            timestamp=datetime.now(UTC),
+            content=f"calling {tool_name}",
+            stop_reason="tool_use",
+            tool_calls=(ToolCall(call_id, tool_name, {"q": call_id}),),
+        )
+
+    def _tool_result(
+        parent: EntryId,
+        call_id: str,
+        tool_name: str,
+        text: str,
+        *,
+        facts: dict[str, object] | None = None,
+    ) -> ToolResultMessageEntry:
+        return ToolResultMessageEntry(
+            entry_id=EntryId.new(),
+            session_id=session_id,
+            parent_entry_id=parent,
+            timestamp=datetime.now(UTC),
+            result=ToolResultEntry.text(
+                tool_name=tool_name,
+                call_id=call_id,
+                outcome="succeeded",
+                text=text,
+                facts=facts,
+            ),
+            intent_id=IntentId.new(),
+            source_index=0,
+            contract_version=1,
+            input_schema_digest="a" * 64,
+            replay_policy="replayable",
+            attempt_id=AttemptId.new(),
+            effective_input_digest="b" * 64,
+        )
+
+    # 1) load_skill (protected — must NOT be elided even though large)
+    skill_asst = _assistant(root.entry_id, "c-skill", "load_skill")
+    skill_res = _tool_result(skill_asst.entry_id, "c-skill", "load_skill", "SKILL RULE " * 400)
+    # 2) two large pre-tail read/search results (eligible for Tier-1 elision)
+    old1_asst = _assistant(skill_res.entry_id, "c-old1", "read")
+    old1_res = _tool_result(
+        old1_asst.entry_id,
+        "c-old1",
+        "read",
+        "FILING TABLE ROW " * 600,
+        facts={"path": "workspace/10k.txt"},
+    )
+    old2_asst = _assistant(old1_res.entry_id, "c-old2", "search_web")
+    old2_res = _tool_result(old2_asst.entry_id, "c-old2", "search_web", "SEARCH SNIPPET " * 600)
+    # 3) recent tail exchange (must remain verbatim)
+    tail_asst = _assistant(old2_res.entry_id, "c-tail", "read")
+    tail_res = _tool_result(tail_asst.entry_id, "c-tail", "read", "RECENT TAIL DATA " * 80)
+
+    entries = (
+        root,
+        skill_asst,
+        skill_res,
+        old1_asst,
+        old1_res,
+        old2_asst,
+        old2_res,
+        tail_asst,
+        tail_res,
+    )
+    head = LaneHead(LaneId.main(), tail_res.entry_id)
+    state = LaneState(LaneId.main())
+    committed = await store.transact(
+        session_id=session_id,
+        fencing_epoch=1,
+        transaction=SessionTransaction.from_parts(
+            entries=list(entries),
+            register_writes=[SetRegister(head), SetRegister(state)],
+            expectations=[
+                RegisterExpectation(head.ref, None),
+                RegisterExpectation(state.ref, None),
+            ],
+        ),
+    )
+    assert isinstance(committed, TransactionCommit)
+
+    llm_calls = 0
+
+    async def stream_model(**_kwargs):
+        nonlocal llm_calls
+        llm_calls += 1
+        yield "## Goal\nAnalyze filings.\n\n## Progress\nRead 10-K."
+
+    profile = ModelProfile(context_window_tokens=16_000)
+    policy = ContextPolicy(
+        requested_output_reserve_tokens=1_000,
+        dynamic_context_reserve_tokens=1_000,
+        retained_tail_tokens=600,
+    )
+    coordinator = CompactionCoordinator(
+        model_profile=profile,
+        context_policy=policy,
+        stream_model=stream_model,
+    )
+    trigger = policy.compaction_trigger(profile)
+
+    # First compaction: Tier-1 handles it with 0 LLM calls.
+    trace: dict[str, object] = {}
+    projection, outcome = await coordinator.prepare(
+        await store.load(session_id),
+        tail_target_tokens=600,
+        accounted_before=trigger + 500,
+        trace=trace,
+    )
+    assert llm_calls == 0
+    assert outcome.micro is True
+    assert outcome.call is None
+    assert outcome.elided_count == 2
+    assert set(projection.elided_entry_ids) == {old1_res.entry_id, old2_res.entry_id}
+    assert skill_res.entry_id not in projection.elided_entry_ids
+    assert tail_res.entry_id not in projection.elided_entry_ids
+
+    # Register serialization round-trips elided_entry_ids cleanly.
+    reg = ContextProjectionRegister(lane_id=LaneId.main(), projection=projection)
+    decoded = decode_register(kind="context_projection", payload=reg.canonical_payload())
+    assert isinstance(decoded, ContextProjectionRegister)
+    assert decoded.projection == projection
+
+    # Folded prompt replaces only elided results with stubs and keeps tool_call_id pairing intact.
+    snapshot = await store.load(session_id)
+    messages = project_session_messages(snapshot.graph.ancestry(), projection)
+    by_call_id = {m["tool_call_id"]: m for m in messages if m.get("role") == "tool"}
+    assert "SKILL RULE" in by_call_id["c-skill"]["content"]
+    assert "RECENT TAIL DATA" in by_call_id["c-tail"]["content"]
+    assert "elided to free context" in by_call_id["c-old1"]["content"]
+    assert "path=workspace/10k.txt" in by_call_id["c-old1"]["content"]
+    assert "elided to free context" in by_call_id["c-old2"]["content"]
+
+    # Commit the Tier-1 projection, then trigger compaction again: no un-elided large pre-tail
+    # results remain, so it must fall through to Tier-2 LLM summarization and prune covered elisions.
+    committed2 = await store.transact(
+        session_id=session_id,
+        fencing_epoch=1,
+        transaction=SessionTransaction.from_parts(
+            entries=[],
+            register_writes=[SetRegister(reg)],
+            expectations=[RegisterExpectation(reg.ref, None)],
+        ),
+    )
+    assert isinstance(committed2, TransactionCommit)
+    projection2, outcome2 = await coordinator.prepare(
+        await store.load(session_id),
+        tail_target_tokens=600,
+        accounted_before=trigger + 500,
+        trace=trace,
+    )
+    assert llm_calls == 1
+    assert outcome2.micro is False
+    assert projection2.summary is not None
+    assert projection2.covered_through_sequence > 0
+    # Because the two elided stubs are now tiny, they fit in the 600-token tail and must remain
+    # listed in elided_entry_ids so they never un-elide.
+    assert set(projection2.elided_entry_ids) == {old1_res.entry_id, old2_res.entry_id}
+
+    # With a tighter tail (200 tokens), Tier-2 covers old1 and old2 and prunes their elision ids.
+    projection3, outcome3 = await coordinator.prepare(
+        await store.load(session_id),
+        tail_target_tokens=200,
+        accounted_before=trigger + 500,
+        trace=trace,
+    )
+    assert llm_calls == 2
+    assert outcome3.micro is False
+    assert projection3.summary is not None
+    assert projection3.elided_entry_ids == ()
+
+
+@pytest.mark.asyncio
+async def test_tier1_micro_compaction_falls_through_when_savings_cannot_clear_trigger() -> None:
+    """If accounted_before is so far over trigger that Tier-1 would still leave the prompt over
+    trigger, skip Tier-1 and fall straight through to Tier-2 in a single prefix break."""
+    store = MemoryAgentSessionRepository[None]()
+    session_id = SessionId.new()
+    root = UserMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=datetime.now(UTC),
+        content="q",
+    )
+    old_asst = AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        parent_entry_id=root.entry_id,
+        timestamp=datetime.now(UTC),
+        content="a1",
+        stop_reason="tool_use",
+        tool_calls=(ToolCall("c-1", "read", {"path": "a.txt"}),),
+    )
+    old_res = ToolResultMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        parent_entry_id=old_asst.entry_id,
+        timestamp=datetime.now(UTC),
+        result=ToolResultEntry.text(
+            tool_name="read", call_id="c-1", outcome="succeeded", text="X" * 3_000
+        ),
+        intent_id=IntentId.new(),
+        source_index=0,
+        contract_version=1,
+        input_schema_digest="a" * 64,
+        replay_policy="replayable",
+        attempt_id=AttemptId.new(),
+        effective_input_digest="b" * 64,
+    )
+    old2_asst = AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        parent_entry_id=old_res.entry_id,
+        timestamp=datetime.now(UTC),
+        content="a1b",
+        stop_reason="tool_use",
+        tool_calls=(ToolCall("c-1b", "read", {"path": "a2.txt"}),),
+    )
+    old2_res = ToolResultMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        parent_entry_id=old2_asst.entry_id,
+        timestamp=datetime.now(UTC),
+        result=ToolResultEntry.text(
+            tool_name="read", call_id="c-1b", outcome="succeeded", text="Z" * 3_000
+        ),
+        intent_id=IntentId.new(),
+        source_index=0,
+        contract_version=1,
+        input_schema_digest="a" * 64,
+        replay_policy="replayable",
+        attempt_id=AttemptId.new(),
+        effective_input_digest="d" * 64,
+    )
+    tail_asst = AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        parent_entry_id=old2_res.entry_id,
+        timestamp=datetime.now(UTC),
+        content="a2",
+        stop_reason="tool_use",
+        tool_calls=(ToolCall("c-2", "read", {"path": "b.txt"}),),
+    )
+    tail_res = ToolResultMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        parent_entry_id=tail_asst.entry_id,
+        timestamp=datetime.now(UTC),
+        result=ToolResultEntry.text(
+            tool_name="read", call_id="c-2", outcome="succeeded", text="Y" * 200
+        ),
+        intent_id=IntentId.new(),
+        source_index=0,
+        contract_version=1,
+        input_schema_digest="a" * 64,
+        replay_policy="replayable",
+        attempt_id=AttemptId.new(),
+        effective_input_digest="c" * 64,
+    )
+    head = LaneHead(LaneId.main(), tail_res.entry_id)
+    state = LaneState(LaneId.main())
+    committed = await store.transact(
+        session_id=session_id,
+        fencing_epoch=1,
+        transaction=SessionTransaction.from_parts(
+            entries=[root, old_asst, old_res, old2_asst, old2_res, tail_asst, tail_res],
+            register_writes=[SetRegister(head), SetRegister(state)],
+            expectations=[
+                RegisterExpectation(head.ref, None),
+                RegisterExpectation(state.ref, None),
+            ],
+        ),
+    )
+    assert isinstance(committed, TransactionCommit)
+
+    llm_calls = 0
+
+    async def stream_model(**_kwargs):
+        nonlocal llm_calls
+        llm_calls += 1
+        yield "## Goal\nContinue work."
+
+    profile = ModelProfile(context_window_tokens=16_000)
+    policy = ContextPolicy(
+        requested_output_reserve_tokens=1_000,
+        dynamic_context_reserve_tokens=1_000,
+        retained_tail_tokens=300,
+    )
+    coordinator = CompactionCoordinator(
+        model_profile=profile,
+        context_policy=policy,
+        stream_model=stream_model,
+    )
+    trigger = policy.compaction_trigger(profile)
+
+    # Way over trigger (+10,000): eliding 3,000 chars (~750 tokens) cannot clear trigger.
+    projection, outcome = await coordinator.prepare(
+        await store.load(session_id),
+        tail_target_tokens=300,
+        accounted_before=trigger + 10_000,
+        trace={},
+    )
+    assert llm_calls == 1
+    assert outcome.micro is False
+    assert projection.summary is not None

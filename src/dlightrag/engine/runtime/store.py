@@ -146,7 +146,13 @@ class RunStore(Protocol):
     ) -> TerminalOutcome: ...
 
     async def finish_cancelled(
-        self, *, owner_id: str, run_id: str, worker_id: str, fencing_epoch: int
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        worker_id: str,
+        fencing_epoch: int,
+        result: Mapping[str, object] | None = None,
     ) -> TerminalOutcome: ...
 
     async def defer(

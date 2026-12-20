@@ -121,6 +121,7 @@ class RunSchedules(Protocol):
         target: str,
         check: str | None,
         independent: bool,
+        in_this_conversation: bool = False,
     ) -> ScheduleRecord: ...
 
     async def update(
@@ -218,8 +219,9 @@ _CHECK_FIELD = (
     "model call; a run starts only when it prints, and is given the output as data. Print only "
     "what needs handling, and print failures too (an unreadable source, an error): silence reads "
     "as nothing to do. Retry transient network failures inside it; keep its state in workspace "
-    "files. Needs same_conversation and a recurrence; the first run is an ordinary "
-    "one: write and test the script there, then attach it."
+    "files. Needs same_conversation or this_conversation and a recurrence; with this_conversation "
+    "a script written and tested in this chat runs from the very first slot; with same_conversation "
+    "the first run opens a fresh conversation as an ordinary run to write and test the script."
 )
 
 
@@ -241,12 +243,13 @@ class CreateScheduleArgs(BaseModel):
         description="Narrow the workspaces each run reads to some of this conversation's own. "
         "Leave it out to use all of them.",
     )
-    target: Literal["new_conversation", "same_conversation"] = Field(
+    target: Literal["new_conversation", "same_conversation", "this_conversation"] = Field(
         default="new_conversation",
         description="new_conversation: each run is in a conversation of its own. "
-        "same_conversation: one conversation, opened at the first run (not this chat), each run "
-        "its next turn, so files, notes and memory carry over; choose it when a run should build "
-        "on the last.",
+        "same_conversation: one fresh conversation, opened at the first run (not this chat), each "
+        "run its next turn, so files, notes and memory carry over. "
+        "this_conversation: continue in THIS conversation, so this chat's files, notes and any "
+        "check script already written in the workspace are available from the first slot.",
     )
     check: str | None = Field(
         default=None, max_length=CHECK_COMMAND_MAX_CHARS, description=_CHECK_FIELD
@@ -584,6 +587,8 @@ def schedule_tools(*, host: ScheduleHost) -> list[AgentTool]:
                 raise ScheduleRefusal(
                     SCHEDULE_INVALID, "give `when.cron` or `when.at`, one of them"
                 )
+            in_this_conversation = args.target == "this_conversation"
+            resolved_target = "same_conversation" if in_this_conversation else args.target
             record = await host.service.create(
                 owner_id=host.owner_id,
                 run_id=host.run_id,
@@ -593,9 +598,10 @@ def schedule_tools(*, host: ScheduleHost) -> list[AgentTool]:
                 zone=when.zone,
                 cron=when.cron,
                 at=None if when.at is None else read_instant(when.at, when.zone),
-                target=args.target,
+                target=resolved_target,
                 check=args.check,
                 independent=host.independent or args.independent,
+                in_this_conversation=in_this_conversation,
             )
         except ScheduleRefusal as error:
             return refusal_result(error.code, str(error))

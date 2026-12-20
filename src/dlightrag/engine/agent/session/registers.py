@@ -299,7 +299,7 @@ class ContextProjectionRegister:
 
     def canonical_payload(self) -> dict[str, Any]:
         value = self.projection
-        return {
+        payload: dict[str, Any] = {
             "schema_version": REGISTER_SCHEMA_VERSION,
             "lane_id": self.lane_id.value,
             "projection_id": value.projection_id.value,
@@ -318,6 +318,9 @@ class ContextProjectionRegister:
             "source_digest": value.source_digest,
             "summary": value.summary,
         }
+        if value.elided_entry_ids:
+            payload["elided_entry_ids"] = [entry_id.value for entry_id in value.elided_entry_ids]
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -495,6 +498,9 @@ def decode_register(*, kind: str, payload: dict[str, Any]) -> SessionRegister:
                 ),
                 source_digest=str(payload.get("source_digest") or ""),
                 summary=payload.get("summary"),
+                elided_entry_ids=tuple(
+                    EntryId(str(item)) for item in payload.get("elided_entry_ids") or ()
+                ),
             ),
         )
     if kind == "pending_input":

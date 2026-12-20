@@ -778,6 +778,11 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         turn = await web_store.find_turn_by_run(owner_id, run_id)
         return None if turn is None or not turn.conversation_id else turn.conversation_id
 
+    async def _conversation_exists(owner_id: str, conversation_id: str) -> bool:
+        return (
+            await web_store.submission_seed(owner_id, conversation_id, attachment_limit=0)
+        ) is not None
+
     goal_store = PGAnswerGoalStore()
     noticing_goal_store = NoticingGoalStore(
         goal_store,
@@ -792,7 +797,9 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     # Schedule service it wraps is bound below, once the conversations it starts turns in exist.
     schedule_store = PGScheduleStore()
     owner_callers = OwnerCallers(schedule_store)
-    agent_schedules = AgentSchedules(callers=owner_callers)
+    agent_schedules = AgentSchedules(
+        callers=owner_callers, conversation_of_run=_conversation_of_run
+    )
     # The messages the owner's conversations send one another: kept beside the conversations,
     # and a message that asks to wake one starts its turn through the conversation service bound
     # below, accepted under the Runtime Policy values of the target conversation's own newest Run.
@@ -1138,6 +1145,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         query_worker_concurrency=config.runtime.query.worker_concurrency,
         corpus_mutation_worker_concurrency=(config.runtime.corpus_mutation.worker_concurrency),
         workspace_reclaimers=workspace_reclaimers,
+        subscribe_wake=run_store.subscribe_queued_runs,
     )
     if session_memory_passes is not None:
         coordinator.observe_settled(session_memory_passes.run_settled)
@@ -1260,6 +1268,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         settings=config.schedules,
         checks_available=checks_available,
         notices=notices,
+        conversation_exists=_conversation_exists,
     )
     agent_schedules.bind(schedules)
     notice_upkeep = NoticeUpkeep(

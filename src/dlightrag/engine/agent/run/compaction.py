@@ -19,13 +19,17 @@ from dlightrag.engine.agent.run.compaction_prompt import (
     compaction_user_prompt,
 )
 from dlightrag.engine.agent.run.continuation_handles import MAX_NAMED_SESSION_NOTES
-from dlightrag.engine.agent.session.entries import CompactionEntry, SessionEntry
+from dlightrag.engine.agent.session.entries import (
+    CompactionEntry,
+    SessionEntry,
+    ToolResultMessageEntry,
+)
 from dlightrag.engine.agent.session.fold import (
     compaction_starts,
     fold_entries,
     select_compaction_boundary,
 )
-from dlightrag.engine.agent.session.ids import ProjectionId
+from dlightrag.engine.agent.session.ids import EntryId, ProjectionId
 from dlightrag.engine.agent.session.projection import (
     CompactionSummary,
     ContextProjection,
@@ -35,6 +39,7 @@ from dlightrag.engine.agent.session.projection import (
 )
 from dlightrag.engine.agent.session.provenance import PendingCall, prompt_digests
 from dlightrag.engine.agent.session.repository import AgentSessionSnapshot
+from dlightrag.engine.agent.tool_content import ToolResourceAttachmentPart, ToolTextPart
 from dlightrag.engine.ai.capacity import ContextPolicy, ModelProfile
 from dlightrag.engine.ai.reasoning import cheapest_supported_reasoning
 from dlightrag.engine.ai.tokens import estimate_messages_tokens, estimate_tokens
@@ -45,6 +50,16 @@ _HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
 _FENCE_RE = re.compile(r"^```(?:markdown|md)?\s*\n(.*)\n```\s*$", re.DOTALL)
 #: Fixed envelope margin over the rendered prompt texts for one summarizer call.
 _SUMMARIZER_ENVELOPE_MARGIN = 16
+#: Minimum equivalent character payload for a pre-tail ToolResult to be eligible for Tier-1 elision.
+MICRO_COMPACT_MIN_CHARS = 1_200
+#: Minimum count of older large ToolResults required to amortize a Tier-1 prefix-cache break.
+MICRO_COMPACT_MIN_CANDIDATES = 2
+#: Equivalent char weight assigned to each attached resource/image part in Tier-1 eligibility.
+_MICRO_COMPACT_ATTACHMENT_CHARS = 4_000
+#: Minimum fraction of retained tokens Tier-1 micro-compaction must free to justify a prefix break.
+_MICRO_COMPACT_MIN_FRACTION = 0.15
+#: Tools whose results carry active instructions and are never elided by Tier-1 micro-compaction.
+MICRO_COMPACT_PROTECTED_TOOLS: frozenset[str] = frozenset({"load_skill"})
 
 _KNOWN_HEADINGS = {
     "goal": "goal",
@@ -76,6 +91,8 @@ class CompactionOutcome:
     hierarchical: bool
     tail_target_tokens: int
     call: PendingCall | None = None
+    micro: bool = False
+    elided_count: int = 0
 
 
 class _CompactionAttemptFailed(Exception):
@@ -289,16 +306,37 @@ class CompactionCoordinator:
             summarizable = branch_entries[retained_index:]
         if not summarizable:
             raise CompactionUnavailable("nothing left to compact")
+        previous_elided = frozenset(previous.elided_entry_ids)
         tail_index = select_compaction_boundary(
             summarizable,
             retained_tail_tokens=tail_target_tokens,
+            elided=previous_elided,
         )
         target = summarizable[:tail_index]
         if not target:
-            if select_compaction_boundary(summarizable, retained_tail_tokens=0) == 0:
+            if (
+                select_compaction_boundary(
+                    summarizable,
+                    retained_tail_tokens=0,
+                    elided=previous_elided,
+                )
+                == 0
+            ):
                 raise CompactionUnavailable("no complete exchanges to summarize")
             raise RetainedTailHoldsEverything("the retained tail keeps the whole history")
-        covered = self._fit_summary_slice(target, previous_summary=previous.summary)
+        micro = self._try_micro_compact(
+            entries=entries,
+            target=target,
+            previous=previous,
+            accounted_before=accounted_before,
+            tail_target_tokens=tail_target_tokens,
+            trace=trace,
+        )
+        if micro is not None:
+            return micro
+        covered = self._fit_summary_slice(
+            target, previous_summary=previous.summary, elided=previous_elided
+        )
         if covered is None:
             raise _CompactionAttemptFailed(
                 "the covered prefix does not fit the summarizer model window"
@@ -325,7 +363,9 @@ class CompactionCoordinator:
             [entry.entry_id for entry in branch_entries[: covered_index + 1]]
         )
 
-        summary_text, call = await self._summarize(covered, previous_summary=previous.summary)
+        summary_text, call = await self._summarize(
+            covered, previous_summary=previous.summary, elided=previous_elided
+        )
         try:
             parsed = parse_compaction_summary(summary_text)
         except ValueError as exc:
@@ -338,11 +378,20 @@ class CompactionCoordinator:
         )
         summary_json = summary.canonical_json()
 
-        accounted_after = self._estimate_retained(entries, first_retained, summary_json)
+        retained_ids = {
+            entry.entry_id for entry in branch_entries if entry.sequence >= first_retained
+        }
+        retained_elided = tuple(
+            entry_id for entry_id in previous.elided_entry_ids if entry_id in retained_ids
+        )
+        accounted_after = self._estimate_retained(
+            entries, first_retained, summary_json, elided=frozenset(retained_elided)
+        )
         estimated_before = self._estimate_retained(
             entries,
             previous.first_retained_sequence,
             previous.summary,
+            elided=previous_elided,
         )
         candidate = ContextProjection(
             projection_id=ProjectionId.new(),
@@ -352,6 +401,7 @@ class CompactionCoordinator:
             covered_through_entry_id=covered_entry_id,
             first_retained_entry_id=first_retained_entry_id,
             source_digest=source_digest,
+            elided_entry_ids=retained_elided,
         )
         violation = validate_projection_commit(
             previous,
@@ -386,11 +436,107 @@ class CompactionCoordinator:
         )
         return candidate, outcome
 
+    def _try_micro_compact(
+        self,
+        *,
+        entries: Sequence[SessionEntry],
+        target: Sequence[SessionEntry],
+        previous: ContextProjection,
+        accounted_before: int,
+        tail_target_tokens: int,
+        trace: dict[str, Any],
+    ) -> tuple[ContextProjection, CompactionOutcome] | None:
+        """Tier-1 zero-LLM compaction: elide older large ToolResult payloads before the tail.
+
+        Only commits when elision frees meaningful headroom and brings an over-trigger prompt back
+        below the proactive compaction trigger (preventing an immediate second cache break on the
+        next turn). Preserves all assistant reasoning, user turns, recent tail exchanges, and
+        protected instruction tools (e.g. ``load_skill``).
+        """
+        previous_elided = frozenset(previous.elided_entry_ids)
+        candidates = [
+            entry
+            for entry in target
+            if isinstance(entry, ToolResultMessageEntry)
+            and entry.entry_id not in previous_elided
+            and entry.result.tool_name not in MICRO_COMPACT_PROTECTED_TOOLS
+            and _tool_result_payload_chars(entry) >= MICRO_COMPACT_MIN_CHARS
+        ]
+        if len(candidates) < MICRO_COMPACT_MIN_CANDIDATES:
+            return None
+        new_elided = (*previous.elided_entry_ids, *(entry.entry_id for entry in candidates))
+        new_elided_set = frozenset(new_elided)
+        estimated_before = self._estimate_retained(
+            entries,
+            previous.first_retained_sequence,
+            previous.summary,
+            elided=previous_elided,
+        )
+        estimated_after = self._estimate_retained(
+            entries,
+            previous.first_retained_sequence,
+            previous.summary,
+            elided=new_elided_set,
+        )
+        freed = estimated_before - estimated_after
+        trigger = self._context_policy.compaction_trigger(self._model_profile)
+        min_freed = min(2_048, max(256, int(trigger * 0.05)))
+        if freed < max(min_freed, int(estimated_before * _MICRO_COMPACT_MIN_FRACTION)):
+            return None
+        if accounted_before > trigger and accounted_before - freed > trigger:
+            return None
+        candidate = ContextProjection(
+            projection_id=ProjectionId.new(),
+            first_retained_sequence=previous.first_retained_sequence,
+            covered_through_sequence=previous.covered_through_sequence,
+            summary=previous.summary,
+            covered_through_entry_id=previous.covered_through_entry_id,
+            first_retained_entry_id=previous.first_retained_entry_id,
+            source_digest=previous.source_digest,
+            elided_entry_ids=new_elided,
+        )
+        if (
+            validate_projection_commit(
+                previous,
+                candidate,
+                accounted_input_before=estimated_before,
+                accounted_input_after=estimated_after,
+            )
+            is not None
+        ):
+            return None
+        outcome = CompactionOutcome(
+            covered_through_sequence=candidate.covered_through_sequence,
+            first_retained_sequence=candidate.first_retained_sequence,
+            accounted_before=accounted_before,
+            accounted_after=estimated_after,
+            summary_chars=len(candidate.summary) if candidate.summary is not None else 0,
+            hierarchical=False,
+            tail_target_tokens=tail_target_tokens,
+            call=None,
+            micro=True,
+            elided_count=len(candidates),
+        )
+        trace.setdefault("compactions", []).append(
+            {
+                "kind": "micro",
+                "covered_through_sequence": candidate.covered_through_sequence,
+                "first_retained_sequence": candidate.first_retained_sequence,
+                "accounted_before": accounted_before,
+                "accounted_after": estimated_after,
+                "elided_count": len(candidates),
+                "freed_tokens": freed,
+                "tail_target_tokens": tail_target_tokens,
+            }
+        )
+        return candidate, outcome
+
     async def _summarize(
         self,
         covered: Sequence[SessionEntry],
         *,
         previous_summary: str | None,
+        elided: frozenset[EntryId] = frozenset(),
     ) -> tuple[str, PendingCall]:
         rendered_previous = (
             render_compaction_summary(previous_summary) if previous_summary is not None else None
@@ -401,7 +547,7 @@ class CompactionCoordinator:
                 "role": "user",
                 "content": compaction_user_prompt(
                     previous_summary=rendered_previous,
-                    transcript=_transcript(fold_entries(covered)),
+                    transcript=_transcript(fold_entries(covered, elided=elided)),
                 ),
             },
         ]
@@ -433,6 +579,7 @@ class CompactionCoordinator:
         target: Sequence[SessionEntry],
         *,
         previous_summary: str | None,
+        elided: frozenset[EntryId] = frozenset(),
     ) -> tuple[SessionEntry, ...] | None:
         """Return the oldest whole-unit prefix that fits the summarizer window.
 
@@ -466,13 +613,13 @@ class CompactionCoordinator:
         end = 0
         preamble = target[: starts[0]]
         if preamble:
-            if estimate_tokens(_transcript(fold_entries(preamble))) + fixed > budget:
+            if estimate_tokens(_transcript(fold_entries(preamble, elided=elided))) + fixed > budget:
                 return None
             end = starts[0]
         for position in range(len(starts)):
             boundary = starts[position + 1] if position + 1 < len(starts) else len(target)
             candidate = target[:boundary]
-            rendered = _transcript(fold_entries(candidate))
+            rendered = _transcript(fold_entries(candidate, elided=elided))
             if estimate_tokens(rendered) + fixed > budget:
                 break
             end = boundary
@@ -483,9 +630,11 @@ class CompactionCoordinator:
         entries: Sequence[SessionEntry],
         first_retained: int,
         summary_json: str | None,
+        *,
+        elided: frozenset[EntryId] = frozenset(),
     ) -> int:
         retained = [entry for entry in entries if entry.sequence >= first_retained]
-        total = estimate_messages_tokens(fold_entries(retained))
+        total = estimate_messages_tokens(fold_entries(retained, elided=elided))
         if summary_json is not None:
             total += estimate_messages_tokens(
                 [
@@ -496,6 +645,17 @@ class CompactionCoordinator:
                 ]
             )
         return total
+
+
+def _tool_result_payload_chars(entry: ToolResultMessageEntry) -> int:
+    """Equivalent character size of one ToolResult entry for Tier-1 elision eligibility."""
+    total = 0
+    for part in entry.result.parts:
+        if isinstance(part, ToolTextPart):
+            total += len(part.text)
+        elif isinstance(part, ToolResourceAttachmentPart):
+            total += _MICRO_COMPACT_ATTACHMENT_CHARS
+    return total
 
 
 def _with_framework_fields(
@@ -519,6 +679,9 @@ def _with_framework_fields(
 
 
 __all__ = [
+    "MICRO_COMPACT_MIN_CANDIDATES",
+    "MICRO_COMPACT_MIN_CHARS",
+    "MICRO_COMPACT_PROTECTED_TOOLS",
     "CompactionCoordinator",
     "CompactionOutcome",
     "CompactionUnavailable",
