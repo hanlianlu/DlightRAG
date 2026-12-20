@@ -1135,7 +1135,11 @@ async def test_a_fork_from_an_earlier_turn_opens_at_that_runs_head_not_the_tip(
     # The Lane structure is not the claim: the Fork's own first request must carry the
     # state it branched from, and none of the turn that came after it.
     fork_history = str(histories[-1])
-    assert {"role": "user", "content": "why"} in histories[-1]
+    assert any(
+        m.get("role") == "user"
+        and str(m.get("content", "")).split("\n\n<run_context>", 1)[0] == "why"
+        for m in histories[-1]
+    )
     assert "the drawing shows it" in fork_history
     assert "and then" not in fork_history
 
@@ -1403,8 +1407,13 @@ async def test_a_continuation_of_a_failed_turn_still_sees_its_question(
         await application.aclose()
 
     # The question the first turn never got an answer to is a user message of the second's history.
-    assert {"role": "user", "content": "why"} in sent[-1]
-    assert {"role": "user", "content": "try that again"} in sent[-1]
+    user_questions = [
+        str(m.get("content", "")).split("\n\n<run_context>", 1)[0]
+        for m in sent[-1]
+        if m.get("role") == "user"
+    ]
+    assert "why" in user_questions
+    assert "try that again" in user_questions
 
 
 async def test_async_children_run_while_parent_progresses_and_barrier_adopts_results(

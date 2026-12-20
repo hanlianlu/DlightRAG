@@ -618,9 +618,13 @@ async def test_a_goal_command_that_is_a_new_conversations_first_act_starts_its_r
             timezone=accepted.timezone,
         ).control_turn(evidence=EvidenceLedger(), working=WorkingContextProjection())
     ).messages[-1]
-    assert clock["content"] == run_context_message(
-        "Current date and time, when this Run began: Saturday 2026-03-14 17:26 Asia/Shanghai "
-        "(UTC+08:00), which is Saturday 2026-03-14 09:26 UTC."
+    assert clock["role"] == "user"
+    assert clock["content"] == (
+        f"{accepted.query}\n\n"
+        + run_context_message(
+            "Current date and time, when this Run began: Saturday 2026-03-14 17:26 Asia/Shanghai "
+            "(UTC+08:00), which is Saturday 2026-03-14 09:26 UTC."
+        )
     )
     assert await zone_of(world.store, first) == "Asia/Shanghai"
 
