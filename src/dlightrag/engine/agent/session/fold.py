@@ -175,6 +175,7 @@ def fold_entries(
     entries: Sequence[SessionEntry],
     *,
     elided: frozenset[EntryId] = frozenset(),
+    include_run_context: bool = True,
 ) -> list[dict[str, Any]]:
     """Fold ordered non-projection entries into model-context messages.
 
@@ -182,6 +183,11 @@ def fold_entries(
     projection is materialized once by ``project_session_messages`` before its
     retained suffix. A question that was never answered and that a later question
     followed is not history (see ``superseded_questions``) and is left out.
+
+    ``include_run_context`` defaults to ``True`` so live requests replay each Run's
+    persisted ``<run_context>`` byte-for-byte for prefix caching. The compaction
+    summarizer passes ``False`` so transient clocks, notes sizes, and recalled
+    Profile Memory snapshots are never baked into permanent compaction summaries.
     """
     superseded = superseded_questions(entries)
     messages: list[dict[str, Any]] = []
@@ -191,7 +197,7 @@ def fold_entries(
                 continue
             content = (
                 f"{entry.content}\n\n{entry.run_context}"
-                if entry.run_context and isinstance(entry.content, str)
+                if include_run_context and entry.run_context and isinstance(entry.content, str)
                 else entry.content
             )
             messages.append({"role": "user", "content": content})

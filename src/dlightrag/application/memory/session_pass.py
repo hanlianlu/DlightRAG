@@ -31,19 +31,22 @@ that Session alone for longer after each one; a Session that goes on being read 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
 
-from dlightrag_memory import Memory, MemoryProvenance, MemoryWriteRejectedError
+from dlightrag_memory import Memory, MemoryProvenance, MemoryRecord, MemoryWriteRejectedError
 from dlightrag_memory.consolidation import (
     CONTEXT_ROUNDS,
     ConsolidationVerdict,
     ConversationTurn,
     consolidation_request,
     plan_consolidation,
+    plan_profile_consolidation,
     planned_operation,
+    profile_consolidation_request,
 )
 
 from dlightrag.agent_modules.profile_memory.memory import (
@@ -92,9 +95,17 @@ _TURN_FETCH_LIMIT = 2_000
 _MAX_BATCHES_PER_PASS = 25
 # Candidate records the pass shows the model to compare the new material against.
 _CANDIDATE_LIMIT = 20
+# Standing preferences and in-scope experiences shown beside search hits so the pass can reliably
+# update or fuse existing rules even when long assistant prose dilutes search similarity.
+_STANDING_CANDIDATE_LIMIT = 40
 # The tail of the context and the new material, together, that the candidate search is run on:
 # a reply as short as "yes, that" is searched by what it answers.
 _SEARCH_QUERY_CHARS = 2_000
+#: Minimum active memories before automatic profile-wide deduplication triggers.
+PROFILE_CONSOLIDATION_MIN_RECORDS = 12
+#: Trigger one profile-wide deduplication pass after this many new ``add`` writes for an owner.
+PROFILE_CONSOLIDATION_EVERY_ADDS = 5
+_PROFILE_CONSOLIDATION_PAGE_LIMIT = 100
 # Every pass waits as this one scheduling owner, so passes together take a fair
 # share of model capacity beside the owners whose answers are live.
 _SCHEDULING_OWNER = "dlightrag-session-memory-pass"
@@ -204,6 +215,12 @@ class SessionMemoryPass:
         self._model = model
         self._settings = settings
         self._holder = holder
+        # Counts new ``add`` writes settled per owner since the last profile consolidation check.
+        self._added_by_owner: dict[str, int] = {}
+
+    def take_added_count(self, owner_id: str) -> int:
+        """Return and reset the count of new ``add`` writes settled for ``owner_id``."""
+        return self._added_by_owner.pop(owner_id, 0)
 
     async def run(self, *, owner_id: str, session_id: str, run_id: str) -> PassOutcome:
         """Run one pass; what it writes is attributed to ``run_id``, the Run that asked for it."""
@@ -369,15 +386,23 @@ class SessionMemoryPass:
                 owner_id=owner_id, session_id=session_id, through=through
             ),
         )
-        # Searched by the end of the context and the batch together, so that a reply too short
-        # to name what it means still finds the memories about what it answers.
-        query = "\n".join(turn.text for turn in (*earlier, *batch))[-_SEARCH_QUERY_CHARS:]
-        candidates, own = await asyncio.gather(
+        # Prioritize the owner's own turns in the search query so long assistant reports do not
+        # dilute embedding/BM25 similarity and blind update/fuse to existing preferences.
+        query = _search_query(earlier, batch)
+        searched, standing, pass_own, run_own = await asyncio.gather(
             self._memory.search(owner_id=owner_id, query=query, limit=_CANDIDATE_LIMIT),
+            self._memory.standing(
+                owner_id=owner_id, limit=_STANDING_CANDIDATE_LIMIT, scopes=scopes
+            ),
             self._memory.session_records(
                 owner_id=owner_id, session_id=session_id, origin_kind="session_pass"
             ),
+            self._memory.session_records(
+                owner_id=owner_id, session_id=session_id, origin_kind="answer_run"
+            ),
         )
+        candidates = _merge_records(searched, standing)
+        own = _merge_records(pass_own, run_own)
         request = consolidation_request(
             turns=batch,
             context_turns=[ConversationTurn(role=turn.role, text=turn.text) for turn in earlier],
@@ -409,6 +434,7 @@ class SessionMemoryPass:
                 record_limit=self._settings.session_record_limit,
                 owner_words=request.owner_words,
                 scopes=request.scopes,
+                handle_scopes=request.handle_scopes,
             ),
             run_id=run_id,
         )
@@ -453,12 +479,115 @@ class SessionMemoryPass:
                     continue
                 if receipt.outcome == "conflict":
                     logger.info("Session Memory Pass write conflicted; the profile moved")
+                elif receipt.changed and write.action == "add":
+                    self._added_by_owner[owner_id] = self._added_by_owner.get(owner_id, 0) + 1
         return await self._advance(owner_id, session_id, plan.read_through)
+
+    async def consolidate_profile(self, *, owner_id: str, run_id: str) -> int:
+        """Deduplicate and fuse overlapping memories across an owner's active profile.
+
+        Runs without adding any new table or daemon loop: invoked on demand or by
+        ``SessionMemoryPassRunner`` after enough new records accumulate. Returns the number
+        of settled merge/update writes.
+        """
+        state = await self._gate.capability(owner_id=owner_id)
+        if not state.enabled:
+            return 0
+        records, _ = await self._memory.browse(
+            owner_id=owner_id, limit=_PROFILE_CONSOLIDATION_PAGE_LIMIT
+        )
+        if len(records) < PROFILE_CONSOLIDATION_MIN_RECORDS:
+            return 0
+        request = profile_consolidation_request(records)
+        try:
+            with model_call_scope(_SCHEDULING_OWNER):
+                raw = await self._model(list(request.messages), structured_output=_VERDICT)
+            verdict = cast(ConsolidationVerdict, _VERDICT.parse(raw))
+        except Exception:
+            logger.warning("Profile consolidation model call failed", exc_info=True)
+            return 0
+        writes = plan_profile_consolidation(
+            verdict,
+            handles=request.handles,
+            handle_scopes=request.handle_scopes,
+        )
+        if not writes:
+            return 0
+
+        async def guard(settlement: object | None) -> None:
+            if not await self._gate.capability_current(
+                owner_id=owner_id, epoch=state.epoch, settlement=settlement
+            ):
+                raise MemoryWriteRejectedError(MEMORY_INACTIVE)
+
+        settled = 0
+        for index, write in enumerate(writes):
+            target_digest = hashlib.sha256(
+                f"{write.action}:{'|'.join(sorted(write.target_ids))}:{write.body}".encode()
+            ).hexdigest()[:24]
+            pass_key = f"profile:{owner_id}:{target_digest}"
+            provenance = MemoryProvenance(
+                origin_kind="session_pass",
+                origin_id=pass_key,
+                run_id=run_id,
+                session_id=None,
+            )
+            operation = planned_operation(
+                write,
+                index=index,
+                owner_id=owner_id,
+                provenance=provenance,
+                pass_key=pass_key,
+            )
+            try:
+                receipt = await self._memory.apply(operation, guard=guard)
+            except (MemoryWriteRejectedError, ValueError) as exc:
+                logger.info("Profile consolidation write refused: %s", exc)
+                continue
+            if receipt.changed:
+                settled += 1
+        return settled
 
     async def _advance(self, owner_id: str, session_id: str, through: int) -> int | None:
         return await self._store.advance_session_memory(
             owner_id=owner_id, session_id=session_id, holder=self._holder, through=through
         )
+
+
+def _search_query(earlier: Sequence[SessionTurn], batch: Sequence[ConversationTurn]) -> str:
+    """Build a focused retrieval query that prioritizes the owner's own turns.
+
+    Short conversations keep chronological order whole. When long assistant reports (5k-15k chars)
+    exceed ``_SEARCH_QUERY_CHARS``, prioritize ``[user]`` turns so assistant prose never drowns
+    out the owner's preference statements or dilutes dense embedding similarity.
+    """
+    all_turns = (*earlier, *batch)
+    full = "\n".join(turn.text for turn in all_turns)
+    if len(full) <= _SEARCH_QUERY_CHARS:
+        return full
+    user_parts = [turn.text for turn in all_turns if turn.role == "user"]
+    user_query = "\n".join(user_parts)[-_SEARCH_QUERY_CHARS:]
+    if len(user_query) >= 400:
+        return user_query
+    assistant_parts = [turn.text for turn in batch if turn.role == "assistant"]
+    if not assistant_parts:
+        assistant_parts = [turn.text for turn in earlier if turn.role == "assistant"]
+    assistant_tail = "\n".join(assistant_parts)[-max(0, _SEARCH_QUERY_CHARS - len(user_query)) :]
+    if user_query and assistant_tail:
+        return f"{user_query}\n{assistant_tail}"[:_SEARCH_QUERY_CHARS]
+    return user_query or assistant_tail
+
+
+def _merge_records(*groups: Sequence[MemoryRecord]) -> tuple[MemoryRecord, ...]:
+    """Deduplicate records by ``memory_id`` while preserving first-seen order."""
+    seen: set[str] = set()
+    merged: list[MemoryRecord] = []
+    for group in groups:
+        for record in group:
+            if record.memory_id not in seen:
+                seen.add(record.memory_id)
+                merged.append(record)
+    return tuple(merged)
 
 
 def _batch(
@@ -517,6 +646,8 @@ class SessionMemoryPassRunner:
         self._again: dict[tuple[str, str], str] = {}
         self._sweeper: asyncio.Task[None] | None = None
         self._closing = False
+        self._adds_since_consolidation: dict[str, int] = {}
+        self._consolidating_owners: set[str] = set()
 
     def run_settled(self, run: SettledRun) -> None:
         # Only a succeeded Answer Run has an Agent Session to consolidate.
@@ -614,6 +745,23 @@ class SessionMemoryPassRunner:
                 self._again.pop(key, None)
                 async with self._slots:
                     await self._pass.run(owner_id=owner_id, session_id=session_id, run_id=asking)
+                    added = self._pass.take_added_count(owner_id)
+                    if added:
+                        total = self._adds_since_consolidation.get(owner_id, 0) + added
+                        self._adds_since_consolidation[owner_id] = total
+                        if (
+                            total >= PROFILE_CONSOLIDATION_EVERY_ADDS
+                            and owner_id not in self._consolidating_owners
+                            and not self._closing
+                        ):
+                            self._consolidating_owners.add(owner_id)
+                            self._adds_since_consolidation[owner_id] = 0
+                            try:
+                                await self._pass.consolidate_profile(
+                                    owner_id=owner_id, run_id=asking
+                                )
+                            finally:
+                                self._consolidating_owners.discard(owner_id)
                 later = self._again.get(key)
                 if later is None or self._closing:
                     break
@@ -632,6 +780,8 @@ class SessionMemoryPassRunner:
 
 
 __all__ = [
+    "PROFILE_CONSOLIDATION_EVERY_ADDS",
+    "PROFILE_CONSOLIDATION_MIN_RECORDS",
     "SESSION_BACKOFF_FIRST_SECONDS",
     "SESSION_BACKOFF_MAX_SECONDS",
     "SESSION_PASS_CONCURRENCY",

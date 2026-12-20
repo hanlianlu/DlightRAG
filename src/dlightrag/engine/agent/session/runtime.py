@@ -441,7 +441,7 @@ class AgentSessionRuntime[HostDeltaT]:
         idempotency_key: str,
         content: Any,
         plan: AgentRunPlan,
-        origin: Literal["child_notification"] | None = None,
+        origin: Literal["child_notification", "system_turn"] | None = None,
         run_context: str = "",
     ) -> AcceptedOperation:
         """Atomically append UserMessage plus initial total Operation state."""

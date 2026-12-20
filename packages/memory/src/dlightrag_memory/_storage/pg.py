@@ -607,6 +607,7 @@ class PostgresMemoryStore:
 
         before: tuple[MemoryRecord, ...] = ()
         scope = operation.scope
+        quote = operation.quote
         if supersedes_id:
             old_row = await conn.fetchrow(
                 _SELECT_ONE_FOR_UPDATE,
@@ -620,8 +621,11 @@ class PostgresMemoryStore:
                 )
             old = _row(old_row)
             before = (old,)
-            # A correction is the same statement in better words, so it holds where it held.
+            # A correction is the same statement in better words, so it holds where it held and
+            # preserves the owner's verified quote unless this update supplies a newer one.
             scope = old.scope
+            if quote is None:
+                quote = old.quote
             await conn.execute(
                 _MARK_SUPERSEDED,
                 operation.owner_id,
@@ -639,7 +643,7 @@ class PostgresMemoryStore:
             supersedes_id=supersedes_id,
             created_at=now,
             updated_at=now,
-            quote=operation.quote,
+            quote=quote,
             scope=scope,
         )
         await _insert_record(self, conn, record=record, embedding=embedding, change_id=change_id)
@@ -989,6 +993,14 @@ class PostgresMemoryStore:
             _uuid(change_id, label="change_id"),
         )
         memory_id = operation_record_id(operation.owner_id, change_id)
+        inherited_quote = next(
+            (
+                source.quote
+                for source in sorted(active_sources, key=recall_recency, reverse=True)
+                if source.quote is not None
+            ),
+            None,
+        )
         record = MemoryRecord(
             owner_id=operation.owner_id,
             memory_id=memory_id,
@@ -999,7 +1011,7 @@ class PostgresMemoryStore:
             supersedes_id=None,
             created_at=now,
             updated_at=now,
-            quote=operation.quote,
+            quote=operation.quote if operation.quote is not None else inherited_quote,
             scope=next(iter(scopes)),
         )
         await _insert_record(self, conn, record=record, embedding=embedding, change_id=change_id)

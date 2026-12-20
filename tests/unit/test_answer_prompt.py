@@ -24,7 +24,7 @@ def test_the_system_prompt_says_where_the_date_is_and_names_no_tool_for_it(tmp_p
     with_a_shell = prompt_of(ToolShape(environment=True), tmp_path)
 
     for prompt in (without_a_shell, with_a_shell):
-        assert "current date and time are stated after the conversation" in prompt
+        assert "current date and time are stated in `<run_context>` on your request" in prompt
         assert "UTC" not in prompt
     assert "date -u" not in without_a_shell and "bash" not in without_a_shell
     assert with_a_shell.count("`date -u` in the shell reads them now") == 1

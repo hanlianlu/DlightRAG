@@ -161,7 +161,10 @@ class _Memory:
     applied: list[MemoryOperation] = field(default_factory=list)
     refuse: bool = False
     candidates: tuple[MemoryRecord, ...] = ()
+    standing_records: tuple[MemoryRecord, ...] = ()
     own: tuple[MemoryRecord, ...] = ()
+    answer_run_own: tuple[MemoryRecord, ...] = ()
+    profile_records: tuple[MemoryRecord, ...] = ()
     after_apply: Callable[[], None] | None = None
     queries: list[str] = field(default_factory=list)
 
@@ -169,7 +172,19 @@ class _Memory:
         self.queries.append(query)
         return self.candidates
 
+    async def standing(
+        self, *, owner_id: str, limit: int = 100, scopes: Any = None
+    ) -> tuple[MemoryRecord, ...]:
+        return self.standing_records[:limit]
+
+    async def browse(
+        self, *, owner_id: str, cursor: Any = None, limit: int = 100
+    ) -> tuple[tuple[MemoryRecord, ...], None]:
+        return self.profile_records[:limit], None
+
     async def session_records(self, *, owner_id: str, session_id: str, origin_kind: str):
+        if origin_kind == "answer_run":
+            return self.answer_run_own
         return self.own
 
     async def apply(self, operation: MemoryOperation, *, guard=None) -> MemoryOperationReceipt:
@@ -1505,3 +1520,118 @@ def test_the_prompt_says_the_earlier_turns_are_context_and_were_already_judged()
     assert "A few turns just before the newest part may come first as context only" in prompt
     assert 'what the newest part refers to (what "这样" or "that" points at)' in prompt
     assert "what they said on their own was already judged by an earlier pass" in prompt
+
+
+async def test_long_assistant_report_does_not_drown_out_user_turn_in_search_query() -> None:
+    store = _Store(
+        turns=[
+            SessionTurn(sequence=1, role="user", text="Always use dark theme for charts."),
+            SessionTurn(sequence=2, role="assistant", text="Long report prose. " * 400),
+        ]
+    )
+    memory = _Memory()
+
+    assert await _run(_pass(store, memory, model=_Model())) == "applied"
+
+    assert memory.queries
+    assert all(
+        "Always use dark theme for charts." in query and len(query) <= 2_000
+        for query in memory.queries
+    )
+
+
+def _mem(memory_id: str, body: str) -> MemoryRecord:
+    return MemoryRecord(
+        owner_id=OWNER,
+        memory_id=memory_id,
+        kind="preference",
+        body=body,
+        provenance=MemoryProvenance(origin_kind="session_pass", origin_id="p-1"),
+    )
+
+
+async def test_pass_sees_standing_and_answer_run_records_in_same_session() -> None:
+    standing_pref = _mem("mem-standing", "The owner prefers dark theme charts.")
+    agent_written = _mem("mem-agent", "The owner wants concise bullet points.")
+    store = _Store(turns=_turns("Keep charts dark and concise.", "Done."))
+    memory = _Memory(
+        standing_records=(standing_pref,),
+        answer_run_own=(agent_written,),
+    )
+    model = _Model()
+
+    assert await _run(_pass(store, memory, model=model)) == "applied"
+
+    prompt = model.asked[0][1]["content"]
+    assert "The owner prefers dark theme charts." in prompt
+    assert "The owner wants concise bullet points." in prompt
+
+
+def test_plan_consolidation_drops_cross_scope_fuse_before_apply() -> None:
+    from dlightrag_memory.consolidation import plan_consolidation
+
+    verdict = ConsolidationVerdict(
+        writes=[
+            VerdictWrite(
+                action="fuse",
+                kind="experience",
+                body="Merged cross-scope rule.",
+                targets=[1, 2],
+            ),
+            VerdictWrite(
+                action="fuse",
+                kind="preference",
+                body="Merged same-scope rule.",
+                targets=[3, 4],
+            ),
+        ]
+    )
+    planned = plan_consolidation(
+        verdict,
+        handles={1: "id-1", 2: "id-2", 3: "id-3", 4: "id-4"},
+        handle_scopes={1: None, 2: "report-writing", 3: None, 4: None},
+        record_limit=5,
+        owner_words=(),
+        scopes=("report-writing",),
+    )
+    assert len(planned) == 1
+    assert planned[0].body == "Merged same-scope rule."
+    assert planned[0].target_ids == ("id-3", "id-4")
+
+
+async def test_consolidate_profile_fuses_duplicates_and_rejects_adds() -> None:
+    from dlightrag.application.memory.session_pass import PROFILE_CONSOLIDATION_MIN_RECORDS
+
+    records = tuple(
+        _mem(f"mem-{idx}", f"Preference number {idx}.")
+        for idx in range(PROFILE_CONSOLIDATION_MIN_RECORDS)
+    )
+    model = _Model(
+        [
+            ConsolidationVerdict(
+                writes=[
+                    VerdictWrite(
+                        action="add",
+                        kind="preference",
+                        body="Should be ignored by profile consolidation.",
+                        targets=[],
+                    ),
+                    VerdictWrite(
+                        action="fuse",
+                        kind="preference",
+                        body="Merged preference 0 and 1.",
+                        targets=[1, 2],
+                    ),
+                ]
+            )
+        ]
+    )
+    memory = _Memory(profile_records=records)
+    session_pass = _pass(_Store(), memory, model=model)
+
+    settled = await session_pass.consolidate_profile(owner_id=OWNER, run_id=RUN)
+
+    assert settled == 1
+    assert len(memory.applied) == 1
+    assert memory.applied[0].action == "fuse"
+    assert memory.applied[0].source_ids == ("mem-0", "mem-1")

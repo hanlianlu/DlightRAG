@@ -547,7 +547,9 @@ class CompactionCoordinator:
                 "role": "user",
                 "content": compaction_user_prompt(
                     previous_summary=rendered_previous,
-                    transcript=_transcript(fold_entries(covered, elided=elided)),
+                    transcript=_transcript(
+                        fold_entries(covered, elided=elided, include_run_context=False)
+                    ),
                 ),
             },
         ]
@@ -613,13 +615,21 @@ class CompactionCoordinator:
         end = 0
         preamble = target[: starts[0]]
         if preamble:
-            if estimate_tokens(_transcript(fold_entries(preamble, elided=elided))) + fixed > budget:
+            if (
+                estimate_tokens(
+                    _transcript(fold_entries(preamble, elided=elided, include_run_context=False))
+                )
+                + fixed
+                > budget
+            ):
                 return None
             end = starts[0]
         for position in range(len(starts)):
             boundary = starts[position + 1] if position + 1 < len(starts) else len(target)
             candidate = target[:boundary]
-            rendered = _transcript(fold_entries(candidate, elided=elided))
+            rendered = _transcript(
+                fold_entries(candidate, elided=elided, include_run_context=False)
+            )
             if estimate_tokens(rendered) + fixed > budget:
                 break
             end = boundary

@@ -200,16 +200,17 @@ SET read_through = GREATEST(dlightrag_session_memory_progress.read_through,
 """
 
 # Only the Session's own conversation: its entries are the main Session's, never a
-# Child's, which runs under a session id of its own. A Child's notification is the
-# Child's output written into this Session as input, not the owner's words. An
-# assistant entry that only called tools has no text, and a notification is not read
-# at all; reading past either is free, and fetching them would let a window of them
-# hold the watermark in place. The turns a batch judges and the turns before it that the
-# model is shown as context are the same conversation, so both reads take exactly these.
+# Child's, which runs under a session id of its own. Non-owner user entries (a Child's
+# notification, or a system-synthesized Goal round / scheduled trigger) carry a non-null
+# ``origin`` and are skipped so system prompts are never mistaken for the owner's words. An
+# assistant entry that only called tools has no text and is skipped as well; reading past either
+# is free, and fetching them would let a window of them hold the watermark in place. The turns a
+# batch judges and the turns before it that the model is shown as context are the same
+# conversation, so both reads take exactly these.
 _OWN_TURNS = """
   AND entry_type IN ('user_message', 'assistant_message')
   AND payload_json->>'content' ~ '[^[:space:]]'
-  AND payload_json->>'origin' IS DISTINCT FROM 'child_notification'
+  AND payload_json->>'origin' IS NULL
 """
 
 _TURNS_AFTER = f"""

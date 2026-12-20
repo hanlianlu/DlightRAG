@@ -89,10 +89,10 @@ def test_no_per_request_value_enters_a_section_of_the_system_prompt(tmp_path: Pa
 
 
 def test_the_prompt_is_told_where_its_clock_is() -> None:
-    # The request states the Run's date and time after the conversation; the system prompt
-    # never states one, and names no tool to read it with (a shell's own section does).
+    # The request states the Run's date and time in `<run_context>` on its user turn; the system
+    # prompt never states a clock, and names no tool to read it with (a shell's own section does).
     identity = core_identity()
-    assert "current date and time are stated after the conversation" in identity
+    assert "current date and time are stated in `<run_context>` on your request" in identity
     assert "UTC" not in identity
     assert "date -u" not in identity and "bash" not in identity
 

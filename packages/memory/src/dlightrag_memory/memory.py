@@ -293,6 +293,17 @@ class Memory:
         candidates = await self._store.search(owner_id=owner_id, query=query, limit=limit)
         return tuple(_fused(candidates)[:limit])
 
+    async def standing(
+        self,
+        *,
+        owner_id: str,
+        limit: int = STANDING_FETCH_LIMIT,
+        scopes: Collection[str] | None = None,
+    ) -> tuple[MemoryRecord, ...]:
+        """Newest active standing records (preferences and experiences) in ``scopes``."""
+        records, _ = await self._store.list_standing(owner_id=owner_id, limit=limit, scopes=scopes)
+        return records
+
     async def session_records(
         self, *, owner_id: str, session_id: str, origin_kind: MemoryOriginKind
     ) -> tuple[MemoryRecord, ...]:

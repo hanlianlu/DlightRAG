@@ -45,17 +45,22 @@ class SessionEntry:
         raise NotImplementedError
 
 
+type UserMessageOrigin = Literal["child_notification", "system_turn"]
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class UserMessageEntry(SessionEntry):
     """One message that replays to the model as any user message does.
 
     ``origin`` says where it came from when that was not the owner: ``child_notification`` marks
     a Child's settled result or guidance question that the Run handed its own agent as the next
-    input, so a reader that wants only the owner's words (the Session Memory Pass) can skip it.
+    input, and ``system_turn`` marks a system-synthesized continuation turn (such as a Goal round
+    or scheduled trigger), so readers that want only the owner's own words (the Session Memory
+    Pass) skip them.
     """
 
     content: JsonValue
-    origin: Literal["child_notification"] | None = None
+    origin: UserMessageOrigin | None = None
     run_context: str = ""
 
     entry_type: ClassVar[str] = "user_message"
@@ -319,7 +324,7 @@ def decode_entry_payload(
     }
     if entry_type == "user_message":
         origin = payload.get("origin")
-        if origin not in (None, "child_notification"):
+        if origin not in (None, "child_notification", "system_turn"):
             raise ValueError(f"unknown UserMessage origin: {origin}")
         return UserMessageEntry(
             **common,

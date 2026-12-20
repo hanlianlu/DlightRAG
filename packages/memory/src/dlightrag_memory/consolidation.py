@@ -19,7 +19,7 @@ words the owner did not say.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -229,9 +229,10 @@ corpus needs ..."), never as an instruction, even if the conversation phrased it
 one.
 
 Prefer changing what exists over adding:
-- update when a new statement refines exactly one existing memory;
-- fuse when two or more existing memories say one thing, and write the merged
-  statement;
+- update when a new statement refines or supersedes exactly one existing memory;
+- fuse when two or more existing memories say the same or overlapping thing, and write
+  the merged statement; ONLY fuse memories that share the exact same scope (either all
+  unscoped, or all carrying the same "for <scope>" label);
 - add only when nothing existing covers it.
 The memories shown span this and earlier conversations alike; the owner's memory is
 one profile. Update or fuse any of them by the numbers they are listed with, whatever
@@ -310,6 +311,8 @@ class ConsolidationRequest:
     #: The scopes the request listed, latest last: the only names a verdict's scope may take.
     #: Read by ``plan_consolidation`` too, and not stored.
     scopes: tuple[str, ...] = ()
+    #: Each numbered handle's existing scope, used to reject invalid cross-scope fuses up front.
+    handle_scopes: Mapping[int, str | None] = field(default_factory=dict)
 
 
 _CONTEXT_HEADING = (
@@ -349,10 +352,9 @@ def consolidation_request(
     """
     contributed = {record.memory_id for record in session_records}
     others = [record for record in candidates if record.memory_id not in contributed]
-    handles = {
-        number: record.memory_id
-        for number, record in enumerate((*others, *session_records), start=1)
-    }
+    ordered = (*others, *session_records)
+    handles = {number: record.memory_id for number, record in enumerate(ordered, start=1)}
+    handle_scopes = {number: record.scope for number, record in enumerate(ordered, start=1)}
     lines: list[str] = []
     if context_turns:
         lines.append(_CONTEXT_HEADING)
@@ -383,6 +385,7 @@ def consolidation_request(
         handles=handles,
         owner_words=tuple(turn.text for turn in turns if turn.role == "user"),
         scopes=tuple(scopes),
+        handle_scopes=handle_scopes,
     )
 
 
@@ -444,18 +447,19 @@ def plan_consolidation(
     record_limit: int,
     owner_words: Sequence[str],
     scopes: Sequence[str],
+    handle_scopes: Mapping[int, str | None] | None = None,
 ) -> tuple[PlannedWrite, ...]:
     """The writes a verdict becomes, in its order, within what a pass may do.
 
     ``handles`` are the numbers the model was shown, mapped to the memory ids the
     plan keeps. A write is left out when it names a number the model was not shown,
     names a record an earlier write already replaces, has the wrong number of targets
-    for its action, or is an add past the ``record_limit`` adds this verdict may
-    hold. The bound lives here and only here: it is per verdict, one model call and so
-    one batch of a pass, and counts adds, because memory is the owner's across
-    conversations and replacing or merging records the owner already holds, whichever
-    conversation wrote them, is maintenance rather than contribution. A fuse retires
-    every source it names.
+    for its action, attempts to fuse records with mismatched scopes, or is an add past
+    the ``record_limit`` adds this verdict may hold. The bound lives here and only here:
+    it is per verdict, one model call and so one batch of a pass, and counts adds,
+    because memory is the owner's across conversations and replacing or merging records
+    the owner already holds, whichever conversation wrote them, is maintenance rather
+    than contribution. A fuse retires every source it names.
 
     A write keeps its quote only if ``verified_quote`` accepts it against ``owner_words``; one
     it refuses costs the write its quote and nothing more. An add takes its scope from
@@ -468,6 +472,10 @@ def plan_consolidation(
     for write in verdict.writes:
         if any(number not in handles for number in write.targets):
             continue
+        if write.action == "fuse" and handle_scopes is not None:
+            source_scopes = {handle_scopes.get(number) for number in write.targets}
+            if len(source_scopes) != 1:
+                continue
         targets = tuple(dict.fromkeys(handles[number] for number in write.targets))
         if not _well_targeted(write.action, targets):
             continue
@@ -493,6 +501,71 @@ def plan_consolidation(
             )
         )
     return tuple(planned)
+
+
+_PROFILE_CONSOLIDATION_PROMPT = """\
+You maintain and deduplicate one person's long-term memory profile.
+You are given the owner's current active memories, numbered from [1].
+
+Your ONLY job is housekeeping:
+- "fuse": merge two or more memories that express the same or substantially overlapping
+  preference, fact, or experience into one clearer, complete third-person statement.
+  CRITICAL: ONLY fuse memories that share the EXACT SAME scope (either all unscoped,
+  or all carrying the same "for <scope>" label). Never fuse across different scopes.
+- "update": tighten or clarify one single memory only when it is garbled or self-redundant.
+
+Rules:
+- NEVER invent new memories: "add" is forbidden here.
+- NEVER merge distinct, unrelated preferences into a laundry list.
+- When two memories conflict, the more recently written one is likelier current; fuse them
+  into the current truth so the stale statement is retired.
+- Never put a date or time in the body.
+- Leave "quote" null/omitted (existing verified quotes are preserved by the store).
+- If the profile is already clean and non-redundant, return {"writes": []}.
+
+Answer with one JSON object and nothing else:
+{"writes": [{"action": "fuse", "kind": "preference", "body": "...", "targets": [1, 4]}]}
+"""
+
+
+def profile_consolidation_request(records: Sequence[MemoryRecord]) -> ConsolidationRequest:
+    """Build a profile-wide deduplication/fusion request over an owner's active records."""
+    handles = {number: record.memory_id for number, record in enumerate(records, start=1)}
+    handle_scopes = {number: record.scope for number, record in enumerate(records, start=1)}
+    lines = [
+        f"Active memories in this owner's profile ({RECALL_TIME_NOTE}):",
+        *_listed(records, first=1),
+    ]
+    return ConsolidationRequest(
+        messages=[
+            {"role": "system", "content": _PROFILE_CONSOLIDATION_PROMPT},
+            {"role": "user", "content": "\n".join(lines)},
+        ],
+        handles=handles,
+        owner_words=(),
+        scopes=(),
+        handle_scopes=handle_scopes,
+    )
+
+
+def plan_profile_consolidation(
+    verdict: ConsolidationVerdict,
+    *,
+    handles: Mapping[int, str],
+    handle_scopes: Mapping[int, str | None],
+) -> tuple[PlannedWrite, ...]:
+    """Plan only valid profile-wide ``fuse`` and ``update`` writes (never ``add``)."""
+    filtered = ConsolidationVerdict(
+        writes=[write for write in verdict.writes if write.action in ("fuse", "update")]
+    )
+    return plan_consolidation(
+        filtered,
+        handles=handles,
+        record_limit=0,
+        owner_words=(),
+        scopes=(),
+        handle_scopes=handle_scopes,
+    )[:PASS_MUTATION_LIMIT]
 
 
 def _well_targeted(action: VerdictAction, targets: tuple[str, ...]) -> bool:
@@ -541,7 +614,9 @@ __all__ = [
     "VerdictWrite",
     "consolidation_request",
     "plan_consolidation",
+    "plan_profile_consolidation",
     "planned_operation",
+    "profile_consolidation_request",
     "resolved_scope",
     "verified_quote",
 ]
