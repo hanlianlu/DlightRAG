@@ -2029,19 +2029,14 @@ async def test_each_request_extends_the_previous_transcript_prefix() -> None:
     assert isinstance(final.state, OperationCompleted)
     assert len(requests) == 2
     first, second = requests
-    # The only per-Run tail of this composition (no admitted evidence images, memory or skill
-    # context) is the Run's date and time, which closes every request, so the later request
-    # extends the earlier one up to it: all that precedes the tail is its prefix byte for byte,
-    # key order included, and the tail itself is the same words.
-    assert json.dumps(second[: len(first) - 1]) == json.dumps(first[:-1])
-    assert second[-1] == first[-1]
-    # The Run says where that prefix ends, so a provider that caches by marker can mark it: the
-    # system prompt and the question for the first request, and the call and its result after them
-    # for the second, whose tail is what stands after: the same one message, the date and time.
+    # Strict append-only prefix: the Run's clock sits inside `<run_context>` on the user turn
+    # (never trailing after `tool_result`), so `second` starts with ALL of `first` byte-for-byte
+    # and ends cleanly on `role: "tool"` with `stable_prefix == len(messages)`.
+    assert json.dumps(second[: len(first)]) == json.dumps(first)
     assert prefixes == [2, 4]
-    assert len(first) - 2 == len(second) - 4 == 1
-    assert json.dumps(second[:2]) == json.dumps(first[:2])
-    assert "Current date and time, when this Run began:" in str(first[-1]["content"])
+    assert len(first) == 2 and len(second) == 4
+    assert "Current date and time, when this Run began:" in str(first[1]["content"])
+    assert second[-1]["role"] == "tool"
     # The admitted passage arrived inside the Tool result, not as a re-rendered pack.
     tool_messages = [message for message in second if message.get("role") == "tool"]
     assert "one grounded fact" in str(tool_messages[-1]["content"])
@@ -2145,6 +2140,7 @@ async def _drive_run(
         idempotency_key=f"answer-run:{question}",
         content=question,
         plan=plan,
+        run_context=prepared.context.run_context_block(),
     )
     final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
     assert isinstance(final.state, ends)
@@ -2394,20 +2390,23 @@ async def test_a_follow_up_run_extends_the_previous_runs_last_request_on_the_wir
     assert json.dumps(later["tools"]) == json.dumps(earlier["tools"])
     # Pydantic's generated field titles restate the field names, so the model is not sent them.
     assert '"title"' not in json.dumps(earlier["tools"])
-    # The earlier Run's own statements close its last request: its memory, then its date and time.
-    assert earlier["messages"][-2]["content"] == memory
-    assert "Current date and time" in earlier["messages"][-1]["content"]
-    cut = len(earlier["messages"]) - 2
-    assert json.dumps(later["messages"][:cut]) == json.dumps(earlier["messages"][:cut])
+    # Static memory leads before the transcript, Run 1's `<run_context>` persists on its own user
+    # turn, and Run 1's final turn ends cleanly on `role: "tool"`. Run 2 therefore extends 100% of
+    # Run 1's wire request byte-for-byte with zero trailing synthetic user messages!
+    assert earlier["messages"][1]["content"] == memory
+    assert "Current date and time" in earlier["messages"][2]["content"]
+    assert earlier["messages"][-1]["role"] == "tool"
+    cut = len(earlier["messages"])
+    assert json.dumps(later["messages"][:cut]) == json.dumps(earlier["messages"])
     assert later["messages"][cut]["role"] == "assistant"
     assert later["messages"][cut]["content"] == "Revenue was 12 EUR."
-    assert later["messages"][cut + 1] == {"role": "user", "content": "Why did it change?"}
-    # The follow-up's first request states each question and the earlier answer once:
-    # the Session fold is the only copy of the earlier turn, and what only the
-    # follow-up registered follows it.
+    assert later["messages"][cut + 1]["role"] == "user"
+    assert str(later["messages"][cut + 1]["content"]).startswith("Why did it change?")
+    # The follow-up's first request states each question and the earlier answer once, and carries
+    # the follow-up's Resource manifest inside its own `<run_context>`.
     for statement in ("What was the 2023 revenue?", "Revenue was 12 EUR.", "Why did it change?"):
         assert json.dumps(later["messages"]).count(statement) == 1
-    assert "[resource: res-1] report.pdf" in json.dumps(later["messages"][cut + 2 :])
+    assert "[resource: res-1] report.pdf" in str(later["messages"][cut + 1]["content"])
 
 
 @pytest.mark.asyncio
@@ -2499,7 +2498,9 @@ async def test_a_compaction_that_covers_the_question_restates_it_after_the_summa
         for index, message in enumerate(after)
         if "Answer the question." in str(message["content"])
     )
-    assert after[summary_at + 1] == {"role": "user", "content": question}
+    assert after[summary_at + 1]["role"] == "user"
+    assert str(after[summary_at + 1]["content"]).startswith(question)
+    assert "<run_context>" in str(after[summary_at + 1]["content"])
     assert after[summary_at + 2]["tool_calls"]
     assert sum(question in str(message["content"]) for message in after) == 1
 
@@ -2566,7 +2567,8 @@ async def test_a_run_whose_request_re_renders_pixels_is_not_judged_cold(
             query_images=[picture],
         )
 
-    assert "image_url" in str(requests[-1][-2]["content"])
+    assert "image_url" in str(requests[-1][1]["content"])
+    assert requests[-1][-1]["role"] == "tool"
     assert prepared.trace["prompt_cache"]["turns"] == 2
     assert prepared.trace["prompt_cache"]["cold_turns"] == 0
     assert [record for record in caplog.records if record.levelname == "WARNING"] == []

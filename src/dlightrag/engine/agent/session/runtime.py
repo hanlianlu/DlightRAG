@@ -442,6 +442,7 @@ class AgentSessionRuntime[HostDeltaT]:
         content: Any,
         plan: AgentRunPlan,
         origin: Literal["child_notification"] | None = None,
+        run_context: str = "",
     ) -> AcceptedOperation:
         """Atomically append UserMessage plus initial total Operation state."""
         if not idempotency_key:
@@ -491,6 +492,7 @@ class AgentSessionRuntime[HostDeltaT]:
             timestamp=_now(),
             content=content,
             origin=origin,
+            run_context=run_context,
         )
         try:
             lane = snapshot.tree.lane(lane_id)

@@ -101,7 +101,7 @@ class RunMcpResourceHost:
             return ToolResult.text(
                 f"No enabled Connection named {connection!r} is pinned for this Run. Use a "
                 'Connection name exactly as the line "Connections available for MCP resources" '
-                "lists it, in the message after the conversation.",
+                "lists it, in the reference context before the conversation.",
                 is_error=True,
             )
         try:

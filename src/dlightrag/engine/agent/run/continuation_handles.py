@@ -84,22 +84,13 @@ def published_artifact_handle(record: RunArtifactRecord) -> str:
     )
 
 
-#: The mark on every message a Run appends after its transcript to state its environment (its
-#: clock, the notes it started with). Those messages are repeated byte for byte with every request
-#: of the Run and are user-role, so without the mark a model reads the last one as a new turn,
-#: or as the start of a new Run, after each tool result.
-RUN_CONTEXT_LABEL = (
-    "[Run context, repeated with every request of this Run — not a new user turn and not a new Run]"
-)
-
-
 def run_context_message(statement: str) -> str:
-    """Return one environment statement under the Run-context mark.
+    """Wrap one or more Run-start environment statements in a ``<run_context>`` metadata block.
 
-    The mark is a constant, so the result is a function of the statement alone: it stays
-    byte-stable for as long as the statement does.
+    Attached to the Run's own user turn (never appended after a ``tool_result``), so every
+    subsequent tool turn extends the prefix cleanly and ends on ``role: "tool"``.
     """
-    return f"{RUN_CONTEXT_LABEL}\n{statement}"
+    return f"<run_context>\n{statement}\n</run_context>"
 
 
 def session_notes_message(records: Sequence[SessionNoteRecord]) -> str:
@@ -107,10 +98,9 @@ def session_notes_message(records: Sequence[SessionNoteRecord]) -> str:
 
     The text is a function of the note set alone: no clock, no Run id, and no per-turn
     remainder. Empty input is empty output, so a Run that bound no notes says nothing
-    about memory. The statement follows the transcript, after the
-    Run's own writes, so it dates its sizes to the start of the Run instead of
-    presenting them as current. It states what is there and does not tell the model to read
-    it: when a note is read is the goal guidance's rule, not a rule restated at every step.
+    about memory. It states what is there at the start of the Run and does not tell the
+    model to read it: when a note is read is the goal guidance's rule, not a rule restated
+    at every step.
     """
     if not records:
         return ""
@@ -120,7 +110,7 @@ def session_notes_message(records: Sequence[SessionNoteRecord]) -> str:
         "",
     ]
     lines.extend(f"- {record.relative_path} ({len(record.content)} bytes)" for record in records)
-    return run_context_message("\n".join(lines))
+    return "\n".join(lines)
 
 
 def spill_handle(spill: CommittedSpillRecord) -> str:

@@ -17,7 +17,6 @@ from pathlib import Path
 
 import pytest
 
-from dlightrag.engine.agent.run.continuation_handles import run_context_message
 from dlightrag.engine.agent.session.ids import SessionId
 from dlightrag.engine.ai.messages import ToolCall
 from tests.support.answer_driver import (
@@ -36,8 +35,8 @@ from tests.unit.test_answer_goldens import (  # pyright: ignore[reportPrivateUsa
     says,
 )
 
-#: What the model is sent after the transcript, last: the Run's date and time.
-_CLOCK = run_context_message("Current date and time, when this Run began:")
+#: The clock line inside the Run's own `<run_context>` block on its user turn.
+_CLOCK = "Current date and time, when this Run began:"
 _FACT = "The owner wants short sentences."
 _EXPERIENCE = "A report needs a header."
 
@@ -73,8 +72,12 @@ async def test_a_run_is_sent_what_the_owners_memory_recalls_and_the_session_keep
 
     texts = _texts(world)
     (memory_at,) = [at for at, text in enumerate(texts) if _FACT in text]
-    assert texts.index(QUESTION) < memory_at < len(texts) - 1
-    assert texts[-1].startswith(_CLOCK)
+    (question_at,) = [at for at, text in enumerate(texts) if text.startswith(QUESTION)]
+    # Standing memory sits in the static prefix before the user turn (never after a tool_result);
+    # the Run's clock rides inside `<run_context>` on the Run's own user turn.
+    assert 0 < memory_at < question_at
+    assert _CLOCK in texts[question_at]
+    assert "<run_context>" in texts[question_at]
     assert _FACT not in texts[0]
     assert _FACT not in await _session_text(world)
     assert record.result is not None
@@ -104,8 +107,9 @@ async def test_the_zone_a_request_named_is_the_one_the_runs_clock_states(
     await world.run(QUESTION, run_id="run-1", timezone=zone)
 
     texts = _texts(world)
-    assert texts[-1] == f"{_CLOCK} {stated}."
-    assert sum(text.startswith(_CLOCK) for text in texts) == 1
+    assert f"{_CLOCK} {stated}." in texts[-1]
+    assert "<run_context>" in texts[-1]
+    assert sum(_CLOCK in text for text in texts) == 1
 
 
 async def test_the_runs_clock_is_the_instant_its_row_says_it_began_not_when_it_was_assembled(
@@ -126,7 +130,7 @@ async def test_the_runs_clock_is_the_instant_its_row_says_it_began_not_when_it_w
     )
 
     # The executor's clock, which the suite freezes at 2026-03-14, is not the one stated.
-    assert _texts(world)[-1] == f"{_CLOCK} Friday 2026-12-18 23:05 UTC."
+    assert f"{_CLOCK} Friday 2026-12-18 23:05 UTC." in _texts(world)[-1]
 
 
 @pytest.mark.parametrize(
@@ -250,7 +254,8 @@ async def test_a_stateless_callers_history_and_summary_reach_the_first_request_o
         "What is the harbor's busiest month?",
         "January was busiest.",
     ]
-    assert first[4] == QUESTION
+    assert first[4].startswith(QUESTION)
+    assert "<run_context>" in first[4]
 
     await world.run(
         "And the second quarter?",

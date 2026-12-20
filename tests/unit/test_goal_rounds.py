@@ -1556,8 +1556,8 @@ def test_the_round_prompt_continues_the_session_and_never_claims_a_new_context()
     assert "relative to that root" in prompt
     assert "never reuse an absolute path copied from earlier-round history" in prompt
     assert "do not hand-write a deliverable a loaded Skill produces" in prompt
-    assert "load_skill call in this Run" in prompt
-    assert "read the Skill's required documents with read" in prompt
+    assert "call load_skill in this Run only when" in prompt
+    assert "remain satisfied while the Skill's digest is unchanged" in prompt
     assert "verification passing in this Run" in prompt
     assert "get_goal" not in prompt
     assert "leave the goal active" in prompt

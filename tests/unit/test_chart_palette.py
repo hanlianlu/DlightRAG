@@ -280,7 +280,7 @@ def test_the_tag_tones_are_marks_of_the_categorical_palette_and_stay_apart_for_e
 ):
     # Tone 1 to 6 are azurite, malachite, amethyst, aquamarine, cinnabar and slate: the six marks,
     # leaving out the accent and rhodonite, that stay apart in every pair for a deuteranope.
-    slots = [1, 2, 4, 6, 5, 3]
+    slots = [1, 2, 3, 6, 4, 5]
     for mode in _MODES:
         tokens = _report_tokens(mode)
         tones = [colour.parse(tokens[f"--tone-{n}"]) for n in range(1, 7)]

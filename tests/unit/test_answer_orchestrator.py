@@ -281,16 +281,17 @@ async def test_e2_a_continuation_carries_the_note_the_parent_compacted(
     ] == [("notes/findings.md", digest)]
     assert str(first).count("At the start of this Run") == 1
     assert str(second).count("At the start of this Run") == 1
-    # The line names what this Run bound, so it follows the transcript and repeats
-    # byte for byte on each of the Run's turns.
+    # The note listing is anchored on this Run's own user turn (before subsequent assistant/tool
+    # turns), so later turns strictly extend the prefix without trailing synthetic user messages.
     statement = next(
         message for message in first if "At the start of this Run" in str(message["content"])
     )
     assert statement in second
     assert "notes/findings.md" in statement["content"]
-    assert second.index(statement) > second.index(
+    assert second.index(statement) < second.index(
         {"role": "assistant", "content": "a further turn"}
     )
+    assert second[-1] == {"role": "assistant", "content": "a further turn"}
 
 
 def test_a_child_can_read_rendered_exactly_when_its_run_has_a_browser() -> None:
@@ -421,8 +422,15 @@ async def test_a_child_states_its_objective_once_and_a_steer_keeps_the_last_word
     assert "tmp/children/child-7/" in str(messages[0]["content"])
     assert sum(objective in str(message["content"]) for message in messages) == 1
     steer_at = messages.index({"role": "user", "content": steer})
-    assert messages.index({"role": "user", "content": objective}) < steer_at
+    objective_at = next(
+        i
+        for i, m in enumerate(messages)
+        if m["role"] == "user" and str(m["content"]).startswith(objective)
+    )
+    assert objective_at < steer_at
     assert all(objective not in str(message["content"]) for message in messages[steer_at:])
+    # After the second search tool call, the final message is cleanly the tool result (no trailing clock).
+    assert messages[-1]["role"] == "tool"
 
 
 def _child_tools(orchestrator, **request_kwargs):

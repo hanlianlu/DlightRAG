@@ -449,6 +449,62 @@ function defaultTooltip(info) {
  * Lay the option out for the figure's profile: the report owns margins, legend placement, label
  * strategy and text sizes, because the author wrote an option for an 800 x 500 picture.
  */
+/**
+ * Align each legend entry's icon with its series' actual plotted marker (triangle, diamond, rect,
+ * circle, line stroke, or bar swatch) instead of forcing every legend entry to a generic roundRect.
+ * Preserves author-supplied icons and keeps plain string arrays untouched when no series declares
+ * a custom marker or icon object.
+ */
+const LINE_ICON_SOLID = 'path://M0,5 L14,5 L14,7 L0,7 Z';
+const LINE_ICON_DASHED = 'path://M0,5 L5,5 L5,7 L0,7 Z M9,5 L14,5 L14,7 L9,7 Z';
+
+function seriesLegendIcon(series) {
+  if (!isObject(series)) return 'roundRect';
+  if (series.type === 'line' || series.type === 'scatter' || series.type === 'effectScatter') {
+    if (series.symbol === 'none' || (series.type === 'line' && series.showSymbol === false)) {
+      const dash = series.lineStyle?.type;
+      return dash && dash !== 'solid' ? LINE_ICON_DASHED : LINE_ICON_SOLID;
+    }
+    if (typeof series.symbol === 'string' && series.symbol) return series.symbol;
+    return series.type === 'line' ? LINE_ICON_SOLID : 'circle';
+  }
+  return 'roundRect';
+}
+
+function alignLegend(series, legend) {
+  const byName = new Map();
+  for (const s of series) {
+    if (isObject(s) && s.name !== undefined) byName.set(String(s.name), s);
+  }
+  const explicitData = Array.isArray(legend.data) ? legend.data : null;
+  const hasExplicitIcons = Boolean(explicitData?.some((d) => isObject(d) && d.icon));
+  const hasSeriesSymbols = series.some(
+    (s) =>
+      isObject(s) &&
+      (s.type === 'line' || s.type === 'scatter' || s.type === 'effectScatter') &&
+      typeof s.symbol === 'string' &&
+      s.symbol.length > 0,
+  );
+  if (!hasExplicitIcons && !hasSeriesSymbols) {
+    return {data: explicitData, defaultIcon: legend.icon ?? 'roundRect'};
+  }
+  const rawItems =
+    explicitData ??
+    series
+      .filter((s) => isObject(s) && s.name !== undefined)
+      .map((s) => s.name);
+  const aligned = rawItems.map((entry) => {
+    if (isObject(entry)) {
+      if (entry.icon) return entry;
+      const target = byName.get(String(entry.name));
+      return {...entry, icon: seriesLegendIcon(target)};
+    }
+    const target = byName.get(String(entry));
+    return {name: entry, icon: seriesLegendIcon(target)};
+  });
+  return {data: aligned, defaultIcon: undefined};
+}
+
 function layout(option, ctx) {
   const {profile, width, categories} = ctx;
   const info = describe(option);
@@ -469,20 +525,24 @@ function layout(option, ctx) {
     const rows = Math.min(wanted, cap);
     legendHeight = rows * 20 + 4;
     legendBottom = narrow;
-    option.legend = {
+    const {data: alignedData, defaultIcon} = alignLegend(info.series, legend);
+    const nextLegend = {
       ...legend,
       type: wanted > cap ? 'scroll' : 'plain',
       [legendBottom ? 'bottom' : 'top']: legendBottom ? 4 : 0,
       left: gutter - 4,
       right: gutter,
       itemWidth: 12,
-      itemHeight: 8,
+      itemHeight: 10,
       itemGap: 14,
-      icon: 'roundRect',
       textStyle: {fontSize: profile.legend},
       pageIconSize: 10,
       pageTextStyle: {fontSize: profile.legend},
     };
+    if (alignedData !== null) nextLegend.data = alignedData;
+    if (defaultIcon !== undefined) nextLegend.icon = defaultIcon;
+    else delete nextLegend.icon;
+    option.legend = nextLegend;
   } else {
     option.legend = {show: false};
   }
@@ -732,7 +792,7 @@ function themes(structure, colors) {
     const {top, left, ...legend} = rest.legend;
     out[name] = Theme.merge({...rest, legend}, {
       backgroundColor: 'transparent',
-      legend: {itemWidth: 12, itemHeight: 8, itemGap: 14, textStyle: {fontSize: 12}},
+      legend: {itemWidth: 12, itemHeight: 10, itemGap: 14, textStyle: {fontSize: 12}},
       categoryAxis: {axisLabel: {fontSize: 12, margin: 8}, nameTextStyle: {fontSize: 12}},
       valueAxis: {axisLabel: {fontSize: 12, margin: 8}, nameTextStyle: {fontSize: 12}, nameGap: 10},
       timeAxis: {axisLabel: {fontSize: 12, margin: 8}},

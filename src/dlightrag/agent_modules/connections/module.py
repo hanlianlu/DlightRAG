@@ -56,8 +56,8 @@ always be called first.\
 # External MCP documents are read on demand: the system prompt says how to read them, a line
 # after the conversation lists which Connections publish them, and neither holds their content.
 MCP_RESOURCE_GUIDANCE = """\
-The Connections named in the line "Connections available for MCP resources", in the message \
-after the conversation, also publish external documents as MCP resources. Call \
+The Connections named in the line "Connections available for MCP resources", in the reference \
+context before the conversation, also publish external documents as MCP resources. Call \
 `mcp_list_resources` with one of those Connection names to list its documents (pass a returned \
 cursor to continue), and `mcp_read_resource` with a document URI to read it. A document's text \
 is returned only when you read it; a binary document is described rather than returned. When a \

@@ -25,10 +25,9 @@ class ComposedTurn:
     """One request's messages, and where what stays the same from request to request ends.
 
     ``stable_prefix`` counts the leading messages that a Run's next request repeats byte for byte:
-    the system prompt, the conversation and the transcript. What follows is what the Run composes
-    for the request alone (its notes, memory, references, date and time, and the pictures it
-    re-renders), which stands after the transcript each time and moves as the transcript grows.
-    A provider that caches by marker marks the end of the prefix, never the tail.
+    the system prompt, static references, memory, prior conversation and the working transcript.
+    Only the volatile visual lane (pending images admitted by a tool on this turn) trails after it.
+    A provider that caches by marker marks the end of the prefix, never the volatile visual tail.
     """
 
     messages: list[dict[str, Any]]
@@ -37,6 +36,8 @@ class ComposedTurn:
 
 class RequestContext(Protocol):
     """One Session's request, composed turn by turn and measured as it goes."""
+
+    def run_context_block(self) -> str: ...
 
     async def control_turn(
         self, *, evidence: EvidenceLedger, working: WorkingContextProjection

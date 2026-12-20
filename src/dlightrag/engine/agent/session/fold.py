@@ -189,7 +189,12 @@ def fold_entries(
         if isinstance(entry, UserMessageEntry):
             if entry.entry_id in superseded:
                 continue
-            messages.append({"role": "user", "content": entry.content})
+            content = (
+                f"{entry.content}\n\n{entry.run_context}"
+                if entry.run_context and isinstance(entry.content, str)
+                else entry.content
+            )
+            messages.append({"role": "user", "content": content})
         elif isinstance(entry, AssistantMessageEntry):
             messages.append(fold_assistant_message(entry))
         elif isinstance(entry, ToolResultMessageEntry):

@@ -80,9 +80,9 @@ def core_identity() -> str:
     once (ADR 0015), so a deployment that gives the agent no shell still knows today.
     """
     clock_guidance = (
-        "The current date and time are stated after the conversation, as they were when this "
-        "Run began: take relative dates such as \u201ctoday\u201d, \u201crecently\u201d, or "
-        "\u201cnext year\u201d from them."
+        "The current date and time are stated in `<run_context>` on your request, as they were "
+        "when this Run began: take relative dates such as \u201ctoday\u201d, \u201crecently\u201d, "
+        "or \u201cnext year\u201d from them."
     )
     return (
         "You are DlightRAG, a durable agent that runs long, reads deep, and remembers. "

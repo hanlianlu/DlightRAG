@@ -400,6 +400,7 @@ async def run_child_session(
         idempotency_key=accepted_operation_key,
         content=request.objective,
         plan=plan,
+        run_context=prepared.context.run_context_block(),
     )
     if accepted_operation_id is not None and accepted.operation_id.value != accepted_operation_id:
         raise IncompatibleActiveRunError(

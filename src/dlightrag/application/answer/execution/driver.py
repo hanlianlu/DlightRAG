@@ -522,6 +522,9 @@ class AgentRunDriver:
             idempotency_key=f"answer-run:{session.run_id}",
             content=context.request.query,
             plan=context.plan,
+            run_context=(
+                self._prepared.context.run_context_block() if self._prepared is not None else ""
+            ),
         )
         accepted_purpose = "question"
         await session.enter_phase(WORKING)

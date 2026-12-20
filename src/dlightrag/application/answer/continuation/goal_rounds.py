@@ -890,11 +890,13 @@ def goal_round_prompt(*, goal: Goal, round_number: int) -> str:
         "be finished, call update_goal blocked with the concrete condition; do not hand-write a "
         "deliverable a loaded Skill produces with its own tools, though a plain note "
         "(notes/goal.md or the answer text) is allowed. A Skill loaded in an "
-        "earlier round is still context, but its files under skills/ are not carried, so a "
-        "delivery counts only through a load_skill call in this Run (it lays the files down "
-        "again; read the Skill's required documents with read) plus the Skill's own "
-        "verification passing in this Run; load and re-run it only when this Run itself must "
-        "attach or attest the deliverable. Make concrete, "
+        "earlier round stays in Session context, and required documents already read to the end "
+        "in an earlier round of this Session remain satisfied while the Skill's digest is "
+        "unchanged (do not re-read them unless checking a detail). Its files under skills/ are "
+        "not carried across rounds, so call load_skill in this Run only when this round needs "
+        "files under skills/ or must attach or attest the deliverable (reading only any required "
+        "document not already read in an earlier round), plus the Skill's own verification "
+        "passing in this Run. Make concrete, "
         "verifiable progress. Complete the goal only when the whole objective is achieved and "
         "verified; if work remains, leave the goal active so the next round continues.",
         "</goal_round>",

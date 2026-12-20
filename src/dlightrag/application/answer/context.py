@@ -27,9 +27,14 @@ from dlightrag.engine.evidence.ledger import EvidenceLedger
 from dlightrag.engine.runtime.agentspace import SessionNoteRecord
 from dlightrag.engine.sources import safe_source_filename
 
-#: The authorities whose messages every request of a Run repeats byte for byte: the system prompt,
-#: the conversation a caller supplied and the Session's own transcript.
-_STABLE_AUTHORITIES: frozenset[ContextAuthority] = frozenset({"system", "conversation", "working"})
+#: The authorities whose messages stay byte-stable across turns of a Run (everything except the
+#: volatile visual lane, which re-renders per request when a tool admits images).
+_STABLE_AUTHORITIES: frozenset[ContextAuthority] = frozenset(
+    {"system", "reference", "profile", "conversation", "working"}
+)
+#: Contribution authorities that belong to this Run's own user turn (folded into its
+#: ``<run_context>`` block rather than appended after tool results).
+_RUN_TURN_AUTHORITIES: frozenset[ContextAuthority] = frozenset({"workspace", "user", "environment"})
 
 
 def _no_memory() -> str:
@@ -40,7 +45,7 @@ def _utc_now() -> datetime.datetime:
     return datetime.datetime.now(datetime.UTC)
 
 
-def _clock_message(moment: datetime.datetime, zone_name: str | None) -> dict[str, Any]:
+def _clock_statement(moment: datetime.datetime, zone_name: str | None) -> str:
     """The Run's date and time, to the minute: what to take "today" from.
 
     In UTC always. Where the request named the zone its owner is in, that zone's own time comes
@@ -53,10 +58,7 @@ def _clock_message(moment: datetime.datetime, zone_name: str | None) -> dict[str
     if zone is not None:
         local = utc.astimezone(zone)
         stated = f"{local:%A %Y-%m-%d %H:%M} {zone_name} (UTC{_offset(local)}), which is {stated}"
-    return {
-        "role": "user",
-        "content": run_context_message(f"Current date and time, when this Run began: {stated}."),
-    }
+    return f"Current date and time, when this Run began: {stated}."
 
 
 def _zone(name: str | None) -> ZoneInfo | None:
@@ -130,13 +132,11 @@ class ContextAssembler:
         #: the system prompt: a Child's role and scratch directory, for one.
         self._instructions = instructions
         manifest = _resource_manifest_context(resource_manifest)
-        #: What this Run adds to its question: the Resources it registered and the
-        #: pixels the caller attached. The Session records the question's text, and
-        #: none of this.
-        self._question_material: tuple[dict[str, Any], ...] = (
-            *(({"type": "text", "text": manifest},) if manifest else ()),
-            *(query_images or ()),
-        )
+        #: Text and image attachments that belong to this Run's own question (kept out of the
+        #: durable Session entry so pixels stay in blob storage, and attached to this Run's user
+        #: turn at composition time rather than trailing after tool results).
+        self._manifest = manifest
+        self._query_images: tuple[dict[str, Any], ...] = tuple(query_images or ())
         #: The recall block, read each time a request is composed or measured: the Skills the
         #: Run has loaded decide what it holds, and they change while the Run goes on.
         self._memory_text = memory_text
@@ -153,7 +153,7 @@ class ContextAssembler:
         #: every attempt of it after a takeover or a restart, states the same words, so the clock
         #: never makes one request differ from the one before it. A request composed outside a
         #: Run (the measure acceptance takes of its first) states the moment it is composed at.
-        self._clock = _clock_message(began or _utc_now(), timezone)
+        self._clock = _clock_statement(began or _utc_now(), timezone)
         #: Provider-anchored estimator correction; see ``observe_provider_input``.
         self._estimated_bias_tokens = 0
         self._last_measured_tokens: int | None = None
@@ -161,6 +161,28 @@ class ContextAssembler:
         #: charges nothing for them by design, so their tokens would otherwise be
         #: mistaken for the text undercount the anchor exists to correct.
         self._last_measured_had_pixels = False
+
+    def run_context_block(self) -> str:
+        """The immutable ``<run_context>`` text block for this Run's own user turn.
+
+        Persisted alongside the Run's ``UserMessageEntry`` at acceptance so follow-up Runs and
+        Goal rounds replay earlier Runs byte-for-byte (preserving cross-Run prefix caching) while
+        keeping ``UserMessageEntry.content`` clean for readers and transcripts.
+        """
+        parts: list[str] = []
+        notes = session_notes_message(self._session_notes) if self._run_notes else ""
+        if notes:
+            parts.append(notes)
+        if self._manifest:
+            parts.append(self._manifest)
+        for item in self._contributions:
+            if item.authority in _RUN_TURN_AUTHORITIES:
+                for message in item.messages:
+                    content = message.get("content")
+                    if isinstance(content, str) and content.strip():
+                        parts.append(content.strip())
+        parts.append(self._clock)
+        return run_context_message("\n\n".join(parts))
 
     async def control_turn(
         self,
@@ -335,29 +357,14 @@ class ContextAssembler:
                     messages=tuple(self._history.messages),
                 )
             )
-        contributions.append(
-            ContextContribution(
-                source="agent.session",
-                authority="working",
-                messages=tuple(_stating_the_question(working, self._query)),
-            )
-        )
-        notes = session_notes_message(self._session_notes) if self._run_notes else ""
-        if notes:
+        if self._references:
+            # External text is data from outside the product, so it stays in its own reference
+            # message with the system prompt unchanged, before the transcript.
             contributions.append(
                 ContextContribution(
-                    source="answer.session_notes",
-                    authority="workspace",
-                    messages=({"role": "user", "content": notes},),
-                )
-            )
-        material = _material_message(self._question_material)
-        if material is not None:
-            contributions.append(
-                ContextContribution(
-                    source="answer.question",
-                    authority="user",
-                    messages=(material,),
+                    source="answer.references",
+                    authority="reference",
+                    messages=({"role": "user", "content": "\n\n".join(self._references)},),
                 )
             )
         memory_message = standing_memory_message(self._memory_text())
@@ -369,6 +376,24 @@ class ContextAssembler:
                     messages=(memory_message,),
                 )
             )
+        for item in self._contributions:
+            if item.authority not in _RUN_TURN_AUTHORITIES:
+                contributions.append(item)
+        run_context = self.run_context_block()
+        contributions.append(
+            ContextContribution(
+                source="agent.session",
+                authority="working",
+                messages=tuple(
+                    _attach_run_context(
+                        _stating_the_question(working, self._query, run_context=run_context),
+                        query=self._query,
+                        run_context=run_context,
+                        query_images=self._query_images,
+                    )
+                ),
+            )
+        )
         visual_blocks = evidence.visual_blocks()
         if visual_blocks:
             contributions.append(
@@ -378,35 +403,13 @@ class ContextAssembler:
                     messages=({"role": "user", "content": visual_blocks},),
                 )
             )
-        if self._references:
-            # External text is data from outside the product, so it rides after the transcript
-            # in its own reference message with the system prompt unchanged.
-            contributions.append(
-                ContextContribution(
-                    source="answer.references",
-                    authority="reference",
-                    messages=({"role": "user", "content": "\n\n".join(self._references)},),
-                )
-            )
-        contributions.extend(self._contributions)
-        contributions.append(
-            ContextContribution(
-                source="answer.clock", authority="environment", messages=(self._clock,)
-            )
-        )
-        # Authority order is the request order. The system prompt and the transcript
-        # lead, and the transcript states the question once, in its place, so a later
-        # request, of this Run or of the next one, extends an earlier one and a later
-        # steer still follows the question. Everything this Run composes comes after
-        # the transcript: the notes it holds and its question's material, which differ
-        # from one Run to the next; memory and skill context, byte-stable for the Run;
-        # the Run's date and time, read once and so byte-stable for it too; and last the
-        # visual lane, which re-renders per request (ADR 0015). Nothing is composed per
-        # turn: the loop-termination guidance lives in the system prompt, and both
-        # reference harnesses send no nudge either.
+        # Authority order is the request order: system -> static reference (skills, external
+        # instructions) -> profile memory -> prior conversation -> working transcript (with this
+        # Run's own `<run_context>` clock/notes/manifest/images anchored on this Run's user turn,
+        # never trailing after a `tool_result`) -> optional volatile visual lane (ADR 0015).
+        # Every tool-use turn therefore ends cleanly on `role: "tool"` and strictly appends to
+        # the previous turn's prefix.
         projected = ContextProjector().project(contributions)
-        # What the next request repeats is the system prompt and the transcript; the rest is this
-        # request's own, and stands after the transcript each time.
         stable = sum(
             len(item.messages) for item in contributions if item.authority in _STABLE_AUTHORITIES
         )
@@ -423,36 +426,58 @@ class ContextAssembler:
 def _stating_the_question(
     working: WorkingContextProjection,
     query: str,
+    *,
+    run_context: str = "",
 ) -> list[dict[str, Any]]:
     """Return the transcript with the Run's question in its place, stated once.
 
-    Acceptance records the question as the Run's own User Entry, so the transcript
-    already states it, before the Tool work it asked for and before any steer or
-    follow-up that came later. Where the transcript does not hold it — before that
-    Entry exists, as in the acceptance measure, or once a compaction has covered it —
-    it is restated where it stood: right after the summary that replaced the covered
-    prefix, so a later message still has the last word.
+    Acceptance records the question as the Run's own User Entry (with its durable
+    ``run_context``), so the transcript already states it, before the Tool work it asked for
+    and before any steer or follow-up that came later. Where the transcript does not hold it —
+    before that Entry exists, as in the acceptance measure, or once a compaction has covered it —
+    it is restated where it stood: right after the summary that replaced the covered prefix, so
+    a later message still has the last word.
     """
     transcript = working.messages()
+    enriched = f"{query}\n\n{run_context}" if (query and run_context) else (query or run_context)
     if any(
-        message.get("role") == "user" and message.get("content") == query for message in transcript
+        message.get("role") == "user" and message.get("content") in (query, enriched)
+        for message in transcript
     ):
         return transcript
     lead = 0 if working.summary is None else 1
     return [*transcript[:lead], {"role": "user", "content": query}, *transcript[lead:]]
 
 
-def _material_message(material: tuple[dict[str, Any], ...]) -> dict[str, Any] | None:
-    """Return what this Run adds to its question, or nothing when it adds nothing.
+def _attach_run_context(
+    transcript: list[dict[str, Any]],
+    *,
+    query: str,
+    run_context: str,
+    query_images: tuple[dict[str, Any], ...],
+) -> list[dict[str, Any]]:
+    """Attach this Run's ``<run_context>`` and any attached images onto this Run's own user turn.
 
-    The Resource manifest and the attached pixels belong to this Run alone and differ
-    from one Run to the next, so they follow the transcript rather than sit in it.
+    Anchored on the last ``role == "user"`` entry matching this Run's question (either bare or
+    already folded with ``run_context``), so it stays before all of this Run's tool calls and
+    before any later steer, and never double-appends ``<run_context>``.
     """
-    if not material:
-        return None
-    if len(material) == 1 and material[0].get("type") == "text":
-        return {"role": "user", "content": material[0]["text"]}
-    return {"role": "user", "content": list(material)}
+    enriched_text = f"{query}\n\n{run_context}" if query else run_context
+    target_idx: int | None = None
+    for idx in range(len(transcript) - 1, -1, -1):
+        msg = transcript[idx]
+        if msg.get("role") == "user" and msg.get("content") in (query, enriched_text):
+            target_idx = idx
+            break
+    if target_idx is None:
+        return transcript
+    out = list(transcript)
+    if query_images:
+        content: Any = [{"type": "text", "text": enriched_text}, *query_images]
+    else:
+        content = enriched_text
+    out[target_idx] = {**transcript[target_idx], "content": content}
+    return out
 
 
 def _resource_manifest_context(manifest: tuple[ResourceManifestEntry, ...]) -> str:

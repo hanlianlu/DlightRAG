@@ -13,7 +13,7 @@ from dlightrag.agent_modules.skills.module import SkillsModule
 from dlightrag.application.answer.context import ContextAssembler
 from dlightrag.application.answer.execution.acceptance import agent_history_input_measure
 from dlightrag.engine.agent.run.composer import compose
-from dlightrag.engine.agent.run.continuation_handles import RUN_CONTEXT_LABEL, run_context_message
+from dlightrag.engine.agent.run.continuation_handles import run_context_message
 from dlightrag.engine.agent.run.errors import RunInputOverflowError
 from dlightrag.engine.agent.run.images import RunImageBudget
 from dlightrag.engine.agent.run.resources.models import ResourceManifestEntry
@@ -25,12 +25,8 @@ from tests.support.evidence import add_rows
 
 _WINDOW = 80_000
 #: The moment every request of a unit test states (see ``tests/unit/conftest.py``), and how it says it.
-_CLOCK = {
-    "role": "user",
-    "content": run_context_message(
-        "Current date and time, when this Run began: Saturday 2026-03-14 09:26 UTC."
-    ),
-}
+_CLOCK_LINE = "Current date and time, when this Run began: Saturday 2026-03-14 09:26 UTC."
+_CLOCK = run_context_message(_CLOCK_LINE)
 
 
 def _assembler(history: list[dict[str, Any]]) -> ContextAssembler:
@@ -67,12 +63,15 @@ async def test_research_question_keeps_all_raw_current_images_and_resource_handl
     ).messages
 
     # Before acceptance the transcript does not hold the question, so it is stated in
-    # its place; what only this Run adds follows it.
-    assert messages[1] == {"role": "user", "content": "Compare the images"}
-    material = messages[2]["content"]
+    # its place with its Resource manifest, attached images, and `<run_context>` together.
+    assert len(messages) == 2
+    assert messages[1]["role"] == "user"
+    material = messages[1]["content"]
     assert [block["type"] for block in material] == ["text", "image_url", "image_url"]
+    assert material[0]["text"].startswith("Compare the images")
     assert "resource_one" in material[0]["text"]
     assert "resource_two" in material[0]["text"]
+    assert _CLOCK_LINE in material[0]["text"]
 
 
 def _long_history(turns: int, *, chars: int = 4_000) -> list[dict[str, Any]]:
@@ -214,7 +213,7 @@ async def test_history_contribution_preserves_roles_and_precedes_current_questio
         ("user", "older decisions"),
         ("user", "earlier question"),
         ("assistant", "earlier answer"),
-        ("user", "current question"),
+        ("user", f"current question\n\n{_CLOCK}"),
     ]
 
 
@@ -243,16 +242,17 @@ async def test_the_transcript_states_the_question_once_and_the_runs_material_fol
 
     messages = (await assembler.control_turn(evidence=EvidenceLedger(), working=working)).messages
 
-    assert [message["content"] for message in messages[1:4]] == [
+    assert [message["content"] for message in messages[1:3]] == [
         "earlier question",
         "earlier answer",
-        "Compare the chart",
     ]
     assert str(messages).count("Compare the chart") == 1
-    material = messages[4]["content"]
+    assert len(messages) == 4
+    material = messages[3]["content"]
     assert [block["type"] for block in material] == ["text", "text", "image_url"]
+    assert material[0]["text"].startswith("Compare the chart")
     assert "[resource: res-1] chart.png" in material[0]["text"]
-    assert messages[5:] == [_CLOCK]
+    assert _CLOCK_LINE in material[0]["text"]
 
 
 async def test_a_question_a_compaction_covered_is_restated_where_it_stood() -> None:
@@ -288,11 +288,9 @@ async def test_a_question_a_compaction_covered_is_restated_where_it_stood() -> N
 
     messages = (await assembler.control_turn(evidence=EvidenceLedger(), working=working)).messages
 
-    assert [message["content"] for message in messages[1:3]] == [
-        "Summary of the covered prefix.",
-        "What changed?",
-    ]
-    assert messages[-2:] == [steer, _CLOCK]
+    assert messages[1]["content"] == "Summary of the covered prefix."
+    assert messages[2]["content"] == f"What changed?\n\n{_CLOCK}"
+    assert messages[-1] == steer
     assert str(messages).count("What changed?") == 1
 
 
@@ -337,17 +335,16 @@ async def test_a_request_carries_no_per_turn_prose_and_the_runs_clock_once() -> 
         )
     ).messages
 
-    # Nothing is composed per turn: the request is the pinned head, the transcript and the
-    # Run's own tail, so a later request extends this one instead of restating it. The tail
-    # holds the Run's date and time, read once and stated after the transcript, never in the
-    # system prompt; the loop-termination guidance is in the system prompt too.
-    assert [message["role"] for message in messages] == ["system", "user", "user"]
-    assert messages[-1] == _CLOCK
+    # Nothing is composed per turn: static prefix precedes the transcript and this Run's clock
+    # sits inside `<run_context>` on the Run's own user message, never in the system prompt and
+    # never trailing after tool results.
+    assert [message["role"] for message in messages] == ["system", "user"]
+    assert messages[1]["content"] == f"What changed?\n\n{_CLOCK}"
     assert "UTC" not in str(messages[0]["content"])
     again = (
         await assembler.control_turn(evidence=_ledger(3), working=WorkingContextProjection())
     ).messages
-    assert again[-1] == _CLOCK
+    assert again == messages
     rendered = " ".join(str(message.get("content")) for message in messages)
     # The loop-termination guidance lives in that system message now, not in a
     # per-turn nudge that had to be rebuilt every turn.
@@ -381,7 +378,8 @@ async def test_the_clock_is_the_instant_the_runs_row_says_it_began_in_utc_to_the
     # after a takeover or a restart, hours later, states the instant it began and no other.
     stated = {
         "role": "user",
-        "content": run_context_message(
+        "content": "What changed?\n\n"
+        + run_context_message(
             "Current date and time, when this Run began: Friday 2026-12-18 23:05 UTC."
         ),
     }
@@ -389,7 +387,7 @@ async def test_the_clock_is_the_instant_the_runs_row_says_it_began_in_utc_to_the
     assert await clock(assembler) == await clock(assembler) == stated
     assert await clock(composed(began=began)) == stated
     # Only a request composed outside any Run has no instant to state, and states the moment.
-    assert await clock(composed()) == _CLOCK
+    assert await clock(composed()) == {"role": "user", "content": f"What changed?\n\n{_CLOCK}"}
 
 
 @pytest.mark.parametrize(
@@ -448,9 +446,10 @@ async def test_a_run_for_a_person_in_a_zone_states_their_time_before_utc(
 
     line = {
         "role": "user",
-        "content": run_context_message(f"Current date and time, when this Run began: {stated}."),
+        "content": "What changed?\n\n"
+        + run_context_message(f"Current date and time, when this Run began: {stated}."),
     }
-    # One line, in the same place the UTC-only one stands, and not a second message.
+    # One line, anchored inside `<run_context>` on the Run's own user message, never a second message.
     assert messages[-1] == line
     assert sum("Current date and time" in str(message["content"]) for message in messages) == 1
 
@@ -470,7 +469,7 @@ async def test_a_zone_this_server_no_longer_knows_leaves_the_run_stated_in_utc()
         await assembler.control_turn(evidence=EvidenceLedger(), working=WorkingContextProjection())
     ).messages
 
-    assert messages[-1] == _CLOCK
+    assert messages[-1] == {"role": "user", "content": f"What changed?\n\n{_CLOCK}"}
 
 
 async def test_the_request_states_where_what_every_request_repeats_ends() -> None:
@@ -513,19 +512,23 @@ async def test_the_request_states_where_what_every_request_repeats_ends() -> Non
     lean = await bare.control_turn(evidence=EvidenceLedger(), working=working)
     rich = await full.control_turn(evidence=EvidenceLedger(), working=working)
 
-    # system, the summary, the caller's turn, then the three messages of the transcript.
-    assert lean.stable_prefix == rich.stable_prefix == 6
-    assert [message["content"] for message in rich.messages[3:6]] == [
+    # Everything except the volatile visual lane is part of the stable prefix (ADR 0015):
+    # bare: system + summary + caller's turn + 3 transcript messages = 6.
+    # rich: adds references + memory before conversation/working, while notes/manifest/images/clock
+    # anchor directly onto the Run's own user turn -> 8 stable messages, zero trailing fake users.
+    assert lean.stable_prefix == len(lean.messages) == 6
+    assert rich.stable_prefix == len(rich.messages) == 8
+    assert rich.messages[1]["content"] == "What a Connection says of itself."
+    assert "Remembered" in str(rich.messages[2]["content"])
+    assert [message["content"] for message in rich.messages[5:7]] == [
         "earlier question",
         "earlier answer",
-        "What changed?",
     ]
-    # The tail is what only this Run composed: it starts right after, and ends with the clock.
-    assert [message["role"] for message in lean.messages[lean.stable_prefix :]] == ["user"]
-    assert lean.messages[-1] == _CLOCK and rich.messages[-1] == _CLOCK
-    assert len(rich.messages) - rich.stable_prefix > 3
-    # What the tail holds is none of the prefix: nothing of it is repeated inside.
-    assert "Remembered" not in str(rich.messages[: rich.stable_prefix])
+    assert rich.messages[-1]["role"] == "user"
+    assert [block["type"] for block in rich.messages[-1]["content"]] == ["text", "image_url"]
+    assert rich.messages[-1]["content"][0]["text"].startswith("What changed?")
+    assert "notes/plan.md (12 bytes)" in rich.messages[-1]["content"][0]["text"]
+    assert _CLOCK_LINE in rich.messages[-1]["content"][0]["text"]
 
 
 async def test_only_per_run_static_context_follows_the_transcript() -> None:
@@ -553,9 +556,11 @@ async def test_only_per_run_static_context_follows_the_transcript() -> None:
         )
     ).messages
 
-    assert first[-2:] == second[-2:]
-    assert "prefers short answers" in str(second[-2]["content"])
-    assert second[-1] == _CLOCK
+    # Static memory precedes the user turn, and the Run's clock sits inside `<run_context>` on the
+    # user turn; both are byte-identical across turns.
+    assert first == second
+    assert "prefers short answers" in str(second[1]["content"])
+    assert _CLOCK_LINE in str(second[2]["content"])
 
 
 async def test_measurement_matches_the_composed_request() -> None:
@@ -807,11 +812,12 @@ async def test_control_turn_carries_non_citable_memory() -> None:
         if message["role"] == "user" and "No email." in str(message["content"])
     )
     assert "the current request takes priority" in str(memory_message["content"])
-    # Memory is context, never the last word of the request it belongs to: it rides
-    # as its own trailing message rather than inside the system prompt.
-    assert messages[-1] == _CLOCK
-    assert messages[-2]["role"] == "user"
-    assert "the current request takes priority" in str(messages[-2]["content"])
+    # Memory sits in the static prefix before the user turn (never inside system, never trailing
+    # after tool results), so the user's request stays the last message on turn 1.
+    assert messages[1] == memory_message
+    assert messages[-1]["role"] == "user"
+    assert messages[-1]["content"].startswith("What changed?")
+    assert _CLOCK_LINE in messages[-1]["content"]
 
 
 async def test_accounting_skips_an_anchor_from_a_request_that_carried_pixels() -> None:
@@ -953,18 +959,75 @@ async def test_session_notes_are_stated_once_after_the_transcript() -> None:
     # The statement names the notes this Run bound, so the next Run may state other
     # sizes. It follows the transcript, where a change cannot move the prefix the next
     # Run reuses, and it repeats byte for byte on every turn of this one.
-    assert first[-2:] == second[-2:]
-    assert first[-1] == _CLOCK
-    assert "notes/plan.md (12 bytes)" in first[-2]["content"]
-    # Both environment messages carry the one mark that says they are no new turn and no new Run.
-    assert first[-2]["content"].startswith(RUN_CONTEXT_LABEL)
-    assert first[-1]["content"].startswith(RUN_CONTEXT_LABEL)
-    assert [message["content"] for message in first[1:-2]] == ["continue"]
-    assert [message["content"] for message in second[1:-2]] == [
-        "continue",
-        "working",
-        "and then",
-    ]
+    assert first[1]["role"] == "user"
+    assert second[: len(first)] == first
+    assert "notes/plan.md (12 bytes)" in first[1]["content"]
+    assert _CLOCK_LINE in first[1]["content"]
+    assert "<run_context>" in first[1]["content"]
+    assert [message["content"] for message in second[2:]] == ["working", "and then"]
+
+
+async def test_tool_use_turns_end_on_tool_result_with_zero_trailing_user_messages() -> None:
+    """Regression guard: after any tool call in a multi-step Run, `messages[-1]` MUST be the
+    `tool` result (never a repeated clock, Skill catalog, memory, or notes message), and each
+    subsequent turn strictly extends the previous turn's prefix byte-for-byte."""
+    from dlightrag.engine.agent.context import ContextContribution
+    from dlightrag.engine.runtime.agentspace import SessionNoteRecord
+
+    assembler = ContextAssembler(
+        model_profile=ModelProfile(context_window_tokens=_WINDOW),
+        query="Analyse report",
+        history=PriorTurns(),
+        query_images=None,
+        resource_manifest=(),
+        memory_text=lambda: "Remembered: prefers concise tables.",
+        run_notes=True,
+        session_notes=(SessionNoteRecord(relative_path="notes/goal.md", content=b"step 1"),),
+        references=("MCP instructions.",),
+        contributions=(
+            ContextContribution(
+                source="agent.skills",
+                authority="reference",
+                messages=({"role": "user", "content": "Available Agent Skills: ..."},),
+            ),
+            ContextContribution(
+                source="agent.skills.requested",
+                authority="user",
+                messages=({"role": "user", "content": "Call load_skill(name='demo') first."},),
+            ),
+        ),
+    )
+    working = WorkingContextProjection()
+    working.record([{"role": "user", "content": "Analyse report"}])
+    turn1 = await assembler.control_turn(evidence=EvidenceLedger(), working=working)
+    assert turn1.stable_prefix == len(turn1.messages)
+    assert turn1.messages[-1]["role"] == "user"
+    assert "Available Agent Skills" in turn1.messages[2]["content"]
+    assert "notes/goal.md" in turn1.messages[-1]["content"]
+    assert "load_skill" in turn1.messages[-1]["content"]
+    assert _CLOCK_LINE in turn1.messages[-1]["content"]
+
+    working.record(
+        [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {"name": "bash", "arguments": '{"command":"ls"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call-1", "content": "artifacts/\nnotes/"},
+        ]
+    )
+    turn2 = await assembler.control_turn(evidence=EvidenceLedger(), working=working)
+    assert turn2.stable_prefix == len(turn2.messages)
+    assert turn2.messages[: len(turn1.messages)] == turn1.messages
+    assert turn2.messages[-1]["role"] == "tool"
+    assert turn2.messages[-1]["content"] == "artifacts/\nnotes/"
 
 
 async def test_a_run_with_nothing_bound_says_nothing_about_memory() -> None:

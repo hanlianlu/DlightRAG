@@ -18,24 +18,23 @@ type ContextAuthority = Literal[
 
 _AUTHORITY_ORDER: dict[ContextAuthority, int] = {
     "system": 0,
-    # The transcript leads: the history a caller supplied, then the Session's own
-    # fold, which already holds each question in its place. A later request, of this
-    # Run or of the next one, then extends an earlier request instead of diverging
-    # right after the system prompt (ADR 0015).
+    # Session-wide static context precedes the transcript so every turn inside a Run and every
+    # follow-up Run reuses it from the prefix cache, and no synthetic user message ever trails
+    # after a tool_result (ADR 0015).
+    "reference": 5,
+    "profile": 8,
     "conversation": 10,
+    # Run-start metadata (notes, clock, explicit request directives) belongs ahead of tool work,
+    # never trailing after a tool_result. ContextAssembler folds them into the Run's own user
+    # message; standalone ContextProjector callers still place them ahead of working turns.
+    "workspace": 15,
+    "environment": 17,
+    "user": 18,
+    # The Session transcript runs to the end so every tool-use turn ends cleanly on `role: "tool"`
+    # and extends the previous turn byte-for-byte.
     "working": 20,
-    # What one request composes follows the transcript it continues, because it can
-    # differ from one Run to the next: the notes the Run holds, then its question's
-    # Resources and pixels.
-    "workspace": 30,
-    "user": 40,
-    "profile": 60,
-    "reference": 70,
-    # What the Run knows of the moment it stands in: byte-stable for the Run, so it follows the
-    # rest of the Run's own tail and precedes what re-renders every request.
-    "environment": 75,
-    # The run-local visual lane re-renders every request, so it trails the
-    # byte-stable per-Run tail instead of preceding it (ADR 0015).
+    # The run-local visual lane re-renders per request when a tool admits images, so it trails
+    # the stable prefix only when non-empty (ADR 0015).
     "visual": 80,
 }
 

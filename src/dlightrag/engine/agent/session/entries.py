@@ -56,6 +56,7 @@ class UserMessageEntry(SessionEntry):
 
     content: JsonValue
     origin: Literal["child_notification"] | None = None
+    run_context: str = ""
 
     entry_type: ClassVar[str] = "user_message"
 
@@ -63,6 +64,8 @@ class UserMessageEntry(SessionEntry):
         payload: dict[str, Any] = {"content": self.content}
         if self.origin is not None:
             payload["origin"] = self.origin
+        if self.run_context:
+            payload["run_context"] = self.run_context
         return payload
 
 
@@ -322,6 +325,7 @@ def decode_entry_payload(
             **common,
             content=payload["content"],
             origin=origin,
+            run_context=str(payload.get("run_context") or ""),
         )
     if entry_type == "assistant_message":
         calls = tuple(

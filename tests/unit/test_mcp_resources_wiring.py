@@ -171,12 +171,12 @@ async def test_what_the_model_is_told_of_the_connection_list_says_where_the_list
         )
     ).text_content
 
-    # The list is not in the system prompt, and is in the message after the conversation.
+    # The list is not in the system prompt, and is in the static reference context before the conversation.
     assert f"{line}: Notion." not in system
-    assert any(text == f"{line}: Notion." for text in rest[1:])
+    assert any(text == f"{line}: Notion." for text in rest[:-1])
     for what_is_told in (system, refusal):
         assert f'"{line}"' in what_is_told
-        assert "after the conversation" in what_is_told
+        assert "in the reference context before the conversation" in what_is_told
     assert "system prompt" not in refusal and "named below" not in system
 
 

@@ -538,3 +538,70 @@ test('a chart a slicer does not drive says so under its title, and one that obey
   // Without a title there is no caption for the note to ride on.
   assert.equal(plan(chart(bars({}).option, {slicers: defs, unfiltered: ['region']})).caption, null);
 });
+
+test('legend icons align to each series plotted marker instead of forcing roundRect globally', () => {
+  // 1. Explicit legend data with mixed bar swatches and a triangle line marker keeps every icon and drops top-level icon.
+  const mixed = plan(
+    chart({
+      xAxis: {type: 'category', data: ['2024', '2025']},
+      yAxis: {type: 'value'},
+      legend: {
+        data: [
+          {name: 'History', icon: 'rect'},
+          {name: 'Forecast', icon: 'roundRect'},
+          {name: 'Inertia', icon: 'triangle'},
+        ],
+      },
+      series: [
+        {type: 'bar', name: 'History', data: [10, null]},
+        {type: 'bar', name: 'Forecast', data: [null, 12]},
+        {type: 'line', name: 'Inertia', symbol: 'triangle', data: [null, 11]},
+      ],
+    }),
+  );
+  assert.equal(mixed.option.legend.icon, undefined);
+  assert.deepEqual(mixed.option.legend.data, [
+    {name: 'History', icon: 'rect'},
+    {name: 'Forecast', icon: 'roundRect'},
+    {name: 'Inertia', icon: 'triangle'},
+  ]);
+  assert.equal(mixed.option.legend.itemHeight, 10);
+
+  // 2. Auto-aligned legend when series declare symbols (or Theme.decorate assigns them on 4+ lines).
+  const auto = plan(
+    chart({
+      xAxis: {type: 'category', data: ['2024', '2025']},
+      yAxis: {type: 'value'},
+      series: [
+        {type: 'line', name: 'Base', symbol: 'circle', data: [1, 2]},
+        {type: 'line', name: 'Downside', symbol: 'triangle', lineStyle: {type: 'dashed'}, data: [1, 1.5]},
+        {type: 'line', name: 'Upside', symbol: 'rect', lineStyle: {type: 'dotted'}, data: [1, 2.5]},
+        {type: 'line', name: 'Trend', symbol: 'none', lineStyle: {type: 'dashed'}, data: [1, 2.1]},
+      ],
+    }),
+  );
+  assert.equal(auto.option.legend.icon, undefined);
+  assert.equal(auto.option.legend.data[0].icon, 'circle');
+  assert.equal(auto.option.legend.data[1].icon, 'triangle');
+  assert.equal(auto.option.legend.data[2].icon, 'rect');
+  assert.match(auto.option.legend.data[3].icon, /^path:\/\//);
+
+  // 3. 4+ plain lines decorated by Theme.decorate get matching legend markers automatically.
+  const decorated = plan(
+    chart({
+      xAxis: {type: 'category', data: ['A', 'B']},
+      yAxis: {type: 'value'},
+      series: [
+        {type: 'line', name: 'S1', data: [1, 2]},
+        {type: 'line', name: 'S2', data: [2, 3]},
+        {type: 'line', name: 'S3', data: [3, 4]},
+        {type: 'line', name: 'S4', data: [4, 5]},
+      ],
+    }),
+  );
+  assert.equal(decorated.option.legend.icon, undefined);
+  assert.deepEqual(
+    decorated.option.legend.data.map((d) => d.icon),
+    ['circle', 'rect', 'triangle', 'diamond'],
+  );
+});

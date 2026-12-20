@@ -51,7 +51,7 @@ from dlightrag.engine.agent.tools.files import (
 
 # The date and time the request states are those of the Run's start; a shell can read them now.
 CLOCK_GUIDANCE = (
-    "The date and time stated after the conversation are those of the Run's start; "
+    "The date and time stated in `<run_context>` on your request are those of the Run's start; "
     "`date -u` in the shell reads them now, when a long Run needs the exact time."
 )
 
