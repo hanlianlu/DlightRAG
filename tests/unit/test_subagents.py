@@ -1155,8 +1155,22 @@ def test_child_contracts_keep_what_recovery_compares() -> None:
     # not a tool's wording.
     assert all(tool.contract_version == 5 for tool in tools.values())
     assert tools["spawn_agent"].input_schema_digest == (
-        "551777a00855b67bd4d5b2cd886e22ea40aaec6cb0a364465f0baf87dcb401bc"
+        "7cd58dc6d12f5aa81516fa646b084cb2e8c33ba24a2813e880147662ce295341"
     )
+
+
+def test_child_request_validates_optional_max_turns_bounds() -> None:
+    from dlightrag.engine.agent.run.children.subagents import (
+        MAX_CHILD_MAX_TURNS,
+        ChildRequest,
+    )
+
+    assert ChildRequest(objective="default budget").max_turns is None
+    assert ChildRequest(objective="bounded", max_turns=8).max_turns == 8
+    with pytest.raises(ValueError):
+        ChildRequest(objective="zero", max_turns=0)
+    with pytest.raises(ValueError):
+        ChildRequest(objective="excessive", max_turns=MAX_CHILD_MAX_TURNS + 1)
 
 
 def test_spawn_agent_names_the_authority_a_child_never_holds(tmp_path: Path) -> None:

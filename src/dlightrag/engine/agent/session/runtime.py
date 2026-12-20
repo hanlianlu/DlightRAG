@@ -404,6 +404,7 @@ class AgentSessionRuntime[HostDeltaT]:
         controls: RuntimeControlPort | None = None,
         delivery_check: DeliveryCheck | None = None,
         initial_snapshot: AgentSessionSnapshotSeed[HostDeltaT] | None = None,
+        max_turns: int | None = None,
     ) -> None:
         if fencing_epoch < 1:
             raise ValueError("Agent Session Runtime fencing epoch must be positive")
@@ -411,6 +412,8 @@ class AgentSessionRuntime[HostDeltaT]:
             raise ValueError("Agent Session Runtime holder cannot be empty")
         if provider_attempt_limit < 1:
             raise ValueError("provider attempt limit must be positive")
+        if max_turns is not None and max_turns < 1:
+            raise ValueError("max_turns must be positive")
         self._holder = holder
         self._repository = repository
         self._effects = effects
@@ -418,6 +421,7 @@ class AgentSessionRuntime[HostDeltaT]:
         if len(self._tools) != len(tools):
             raise ValueError("Agent Session Runtime Tool names must be unique")
         self._fencing_epoch = fencing_epoch
+        self._max_turns = max_turns
         self._provider_attempt_limit = provider_attempt_limit
         self._event_sink = event_sink
         self._controls = controls
@@ -1064,6 +1068,16 @@ class AgentSessionRuntime[HostDeltaT]:
             await self._fail(view, kind="repeated_call_loop", detail=trip)
             return
         batch, arguments = self._tool_batch_for_meta(view.context.meta, entry, assistant, repeated)
+        if batch.items and self._max_turns is not None and state.turn_number >= self._max_turns:
+            await self._fail(
+                view,
+                kind="turn_budget_exhausted",
+                detail=(
+                    f"Reached the {self._max_turns}-turn budget while requesting additional tool "
+                    "calls."
+                ),
+            )
+            return
         warning: DeliveryWarningEntry | None = None
         if batch.items:
             next_state: RunOperationState = ToolBatchReady(

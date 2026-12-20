@@ -63,6 +63,9 @@ logger = logging.getLogger(__name__)
 #: holds the two together.
 MAX_CHILDREN_PER_SPAWN = 16
 DEFAULT_CHILD_CONCURRENCY = MAX_CHILDREN_PER_SPAWN
+#: Default and maximum per-child model-turn ceilings so one runaway child cannot stall a batch.
+DEFAULT_CHILD_MAX_TURNS = 30
+MAX_CHILD_MAX_TURNS = 60
 
 #: How many ids a refusal for an unknown child or request lists before it counts the rest.
 _LISTED_IDS = 16
@@ -93,6 +96,15 @@ class ChildRequest(BaseModel):
         description=(
             "Restrict this child to these tools; omit for every tool a child may have. "
             "Names this Run does not offer are ignored."
+        ),
+    )
+    max_turns: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_CHILD_MAX_TURNS,
+        description=(
+            "Maximum model turns this child may take before wrapping up; omit for the default "
+            f"({DEFAULT_CHILD_MAX_TURNS})."
         ),
     )
 

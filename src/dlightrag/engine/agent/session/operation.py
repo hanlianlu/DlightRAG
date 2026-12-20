@@ -47,6 +47,8 @@ TerminalFailureKind = Literal[
     #: A write named an identity the store already holds with other content. The transaction
     #: rolled back whole, so the Session is consistent and only this Operation ends.
     "evidence_conflict",
+    #: A bounded Child Session reached its turn ceiling while still requesting more tools.
+    "turn_budget_exhausted",
 ]
 
 

@@ -382,16 +382,26 @@ class Memory:
 
 
 def _fused(candidates: Sequence[SearchCandidate]) -> list[MemoryRecord]:
-    """Relevant records, best first by rank-only RRF across the legs."""
+    """Relevant records, best first: exact matches lead, then rank-only RRF across legs."""
     rankings: dict[str, list[str]] = {}
     records: dict[str, MemoryRecord] = {}
+    exact_ids: set[str] = set()
     for candidate in candidates:
+        memory_id = candidate.record.memory_id
         ranking = rankings.setdefault(candidate.leg, [])
-        if candidate.record.memory_id not in ranking:
-            ranking.append(candidate.record.memory_id)
-        records[candidate.record.memory_id] = candidate.record
+        if memory_id not in ranking:
+            ranking.append(memory_id)
+        if candidate.leg == "exact":
+            exact_ids.add(memory_id)
+        records[memory_id] = candidate.record
     scores = rrf_fuse(list(rankings.values()))
-    return [records[memory_id] for memory_id in sorted(scores, key=lambda m: (-scores[m], m))]
+    return [
+        records[memory_id]
+        for memory_id in sorted(
+            scores,
+            key=lambda m: (0 if m in exact_ids else 1, -scores[m], m),
+        )
+    ]
 
 
 def _within(records: Sequence[MemoryRecord], budget: int) -> list[MemoryRecord]:

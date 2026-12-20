@@ -1145,6 +1145,20 @@
                           "default": "isolated",
                           "description": "isolated starts from the objective, plus the Run's resources and recalled memory; parent also receives your conversation and the evidence gathered so far."
                         },
+                        "max_turns": {
+                          "anyOf": [
+                            {
+                              "maximum": 60,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Maximum model turns this child may take before wrapping up; omit for the default (30)."
+                        },
                         "model_role": {
                           "$ref": "#/$defs/ChildModelRole",
                           "default": "query",
@@ -2446,6 +2460,20 @@
                           "$ref": "#/$defs/ChildContextMode",
                           "default": "isolated",
                           "description": "isolated starts from the objective, plus the Run's resources and recalled memory; parent also receives your conversation and the evidence gathered so far."
+                        },
+                        "max_turns": {
+                          "anyOf": [
+                            {
+                              "maximum": 60,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Maximum model turns this child may take before wrapping up; omit for the default (30)."
                         },
                         "model_role": {
                           "$ref": "#/$defs/ChildModelRole",
@@ -3769,6 +3797,20 @@
                           "$ref": "#/$defs/ChildContextMode",
                           "default": "isolated",
                           "description": "isolated starts from the objective, plus the Run's resources and recalled memory; parent also receives your conversation and the evidence gathered so far."
+                        },
+                        "max_turns": {
+                          "anyOf": [
+                            {
+                              "maximum": 60,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Maximum model turns this child may take before wrapping up; omit for the default (30)."
                         },
                         "model_role": {
                           "$ref": "#/$defs/ChildModelRole",
@@ -5113,6 +5155,20 @@
                           "$ref": "#/$defs/ChildContextMode",
                           "default": "isolated",
                           "description": "isolated starts from the objective, plus the Run's resources and recalled memory; parent also receives your conversation and the evidence gathered so far."
+                        },
+                        "max_turns": {
+                          "anyOf": [
+                            {
+                              "maximum": 60,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Maximum model turns this child may take before wrapping up; omit for the default (30)."
                         },
                         "model_role": {
                           "$ref": "#/$defs/ChildModelRole",
@@ -6478,6 +6534,20 @@
                           "$ref": "#/$defs/ChildContextMode",
                           "default": "isolated",
                           "description": "isolated starts from the objective, plus the Run's resources and recalled memory; parent also receives your conversation and the evidence gathered so far."
+                        },
+                        "max_turns": {
+                          "anyOf": [
+                            {
+                              "maximum": 60,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Maximum model turns this child may take before wrapping up; omit for the default (30)."
                         },
                         "model_role": {
                           "$ref": "#/$defs/ChildModelRole",
@@ -7864,6 +7934,20 @@
                           "$ref": "#/$defs/ChildContextMode",
                           "default": "isolated",
                           "description": "isolated starts from the objective, plus the Run's resources and recalled memory; parent also receives your conversation and the evidence gathered so far."
+                        },
+                        "max_turns": {
+                          "anyOf": [
+                            {
+                              "maximum": 60,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Maximum model turns this child may take before wrapping up; omit for the default (30)."
                         },
                         "model_role": {
                           "$ref": "#/$defs/ChildModelRole",
@@ -9271,6 +9355,20 @@
                           "$ref": "#/$defs/ChildContextMode",
                           "default": "isolated",
                           "description": "isolated starts from the objective, plus the Run's resources and recalled memory; parent also receives your conversation and the evidence gathered so far."
+                        },
+                        "max_turns": {
+                          "anyOf": [
+                            {
+                              "maximum": 60,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Maximum model turns this child may take before wrapping up; omit for the default (30)."
                         },
                         "model_role": {
                           "$ref": "#/$defs/ChildModelRole",

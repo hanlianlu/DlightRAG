@@ -19,6 +19,7 @@ from dlightrag.engine.agent.run.children.persistence import (
     RenewChild,
 )
 from dlightrag.engine.agent.run.children.subagents import (
+    DEFAULT_CHILD_MAX_TURNS,
     ChildContextSnapshot,
     ChildOutcome,
     ChildRequest,
@@ -393,6 +394,7 @@ async def run_child_session(
         # Running the parent's delivery check here makes every Child wait on a verifier it
         # cannot satisfy (the observed 3-child failure), so the Child settlement is clean.
         delivery_check=None,
+        max_turns=request.max_turns or DEFAULT_CHILD_MAX_TURNS,
     )
     accepted = await runtime.accept(
         session_id=child_id,
@@ -462,9 +464,20 @@ async def run_child_session(
             "run_execution_failed",
             "Child Agent Runtime returned a non-terminal operation.",
         )
-    summary = (
-        _child_summary(prepared, status) if status == "succeeded" else f"Child session {status}."
-    )
+    if status == "succeeded":
+        summary = _child_summary(prepared, status)
+    elif (
+        isinstance(operation.state, OperationFailed)
+        and operation.state.kind == "turn_budget_exhausted"
+    ):
+        budget = request.max_turns or DEFAULT_CHILD_MAX_TURNS
+        partial = (
+            prepared.last_turn.assistant.text.strip() if prepared.last_turn is not None else ""
+        )
+        note = f"[Child stopped at its {budget}-turn budget; collected evidence handles remain attached.]"
+        summary = f"{partial}\n\n{note}" if partial else note
+    else:
+        summary = f"Child session {status}."
     return ChildOutcome(
         status=status,
         summary=summary,

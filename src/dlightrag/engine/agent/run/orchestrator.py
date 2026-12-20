@@ -994,7 +994,15 @@ class RunOrchestrator:
                 # narrowing that removes every Connection fact carries no external guidance, so
                 # the request never names a tool the Child does not hold.
                 references=composition.reference_texts(),
-                instructions=child_instructions(child_session_id),
+                instructions=(
+                    child_instructions(child_session_id)
+                    + (
+                        f"\nTurn budget: you have at most {request.max_turns} model turns for this "
+                        "task — synthesize and return your final report before running out."
+                        if request.max_turns is not None
+                        else ""
+                    )
+                ),
             ),
             tools=tools,
             evidence=evidence,

@@ -205,6 +205,18 @@ the same way a Run's tool plan is.
 - **Let a child publish into the parent's Run.** Rejected: the Run that owns the
   answer owns its products; a child contributes findings, and the parent decides
   what becomes a deliverable.
+- **Decentralized peer-to-peer Agent Swarm (shared message board / autonomous @mentions among sibling workers).**
+  Rejected: $O(N^2)$ peer chatter inflates token cost, dilutes context, and degrades
+  decision rigor compared to durable hub-and-spoke delegation with parallel fan-out,
+  heterogeneous model roles, `steer_subagent` / `ask_parent`, and single-round read-only
+  adversarial challenge. The parent orchestration tool surface stays bounded to the
+  existing 8 tools rather than adding swarm-coordination primitives.
+
+**Every child carries a bounded turn ceiling (`max_turns`).** A parent may pass an explicit
+`max_turns` (up to `MAX_CHILD_MAX_TURNS = 60`) on `ChildRequest`, defaulting to
+`DEFAULT_CHILD_MAX_TURNS = 30`, so one runaway child cannot burn unbounded tokens or stall
+a `wake="all"` fan-out batch; when the ceiling is reached, collected evidence handles and
+any partial findings are still returned to the parent.
 
 ## Consequences
 

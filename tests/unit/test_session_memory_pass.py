@@ -1635,3 +1635,19 @@ async def test_consolidate_profile_fuses_duplicates_and_rejects_adds() -> None:
     assert len(memory.applied) == 1
     assert memory.applied[0].action == "fuse"
     assert memory.applied[0].source_ids == ("mem-0", "mem-1")
+
+
+def test_memory_exact_match_always_outranks_multi_leg_non_exact() -> None:
+    from dlightrag_memory.memory import _fused
+    from dlightrag_memory.ports import SearchCandidate
+
+    exact_rec = _mem("mem-exact", "Prefer dark charts.")
+    other_rec = _mem("mem-other", "Other preference matched by sparse and dense.")
+    ranked = _fused(
+        [
+            SearchCandidate(record=other_rec, leg="sparse", score=10.0),
+            SearchCandidate(record=other_rec, leg="dense", score=0.95),
+            SearchCandidate(record=exact_rec, leg="exact", score=2.0),
+        ]
+    )
+    assert [record.memory_id for record in ranked] == ["mem-exact", "mem-other"]
