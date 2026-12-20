@@ -314,7 +314,7 @@ class RunOrchestrator:
         self._child_model_resolver = child_model_resolver
         self._child_model_identities = child_model_identities
         self._access = AccessScheduler()
-        self._compaction: dict[str, CompactionCoordinator] = {}
+        self._compaction: dict[tuple[str, frozenset[str]], CompactionCoordinator] = {}
 
     def bind_subagents(
         self,
@@ -637,7 +637,8 @@ class RunOrchestrator:
         # A Run resumed while compacting reaches this before its first request is assembled.
         await self._refresh_recall()
         snapshot = runtime_context.snapshot
-        coordinator = self._compaction_coordinator(run)
+        protected_tools = _pinned_protected_tools(runtime_context)
+        coordinator = self._compaction_coordinator(run, protected_tools=protected_tools)
         tail = self._context_policy.retained_tail_target(run.model_profile) // (
             2 ** max(0, attempt - 1)
         )
@@ -669,7 +670,8 @@ class RunOrchestrator:
         if self._delivery_ledger is not None and not outcome.micro:
             # The turns before the boundary become a summary: a SKILL.md handed over there is no
             # longer in front of the model, and a load after this one hands it over again.
-            # Tier-1 micro-compaction never elides ``load_skill``, so active skills remain visible.
+            # Tier-1 micro-compaction keeps ``compactable=False`` tools (including ``load_skill``)
+            # verbatim, so active skills remain visible.
             self._delivery_ledger.record.void_shown()
         return CompactionResult(
             projection=projection,
@@ -1199,16 +1201,23 @@ class RunOrchestrator:
 
         return read
 
-    def _compaction_coordinator(self, run: PreparedRun) -> CompactionCoordinator:
-        if run.model_role not in self._compaction:
+    def _compaction_coordinator(
+        self,
+        run: PreparedRun,
+        *,
+        protected_tools: frozenset[str] = frozenset(),
+    ) -> CompactionCoordinator:
+        key = (run.model_role, protected_tools)
+        if key not in self._compaction:
             if run.stream_model_func is None:
                 raise RuntimeError("Agent compaction requires a streaming model")
-            self._compaction[run.model_role] = CompactionCoordinator(
+            self._compaction[key] = CompactionCoordinator(
                 model_profile=run.model_profile,
                 context_policy=self._context_policy,
                 stream_model=run.stream_model_func,
+                protected_tools=protected_tools,
             )
-        return self._compaction[run.model_role]
+        return self._compaction[key]
 
     def _require_compactable_floor(self, run: PreparedRun, tool_schema_tokens: int) -> None:
         """Fail before any compaction or model call when the fixed envelope alone
@@ -1236,6 +1245,15 @@ def _compaction_attempt_limit(runtime_context: RuntimeContext) -> int:
     return AgentRunPlan.from_payload(
         json.loads(runtime_context.meta.plan_json)
     ).compaction_attempt_limit
+
+
+def _pinned_protected_tools(runtime_context: RuntimeContext) -> frozenset[str]:
+    """Tools declared ``compactable=False`` in the Run's pinned Plan."""
+    plan_json = runtime_context.meta.plan_json
+    if not isinstance(plan_json, str):
+        return frozenset()
+    plan = AgentRunPlan.from_payload(json.loads(plan_json))
+    return frozenset(tool.name for tool in plan.tools if not tool.compactable)
 
 
 def fresh_prompt_cache() -> dict[str, int]:

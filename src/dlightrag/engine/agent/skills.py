@@ -1266,6 +1266,7 @@ def load_skill_declaration() -> ToolDeclaration:
         ),
         input_model=LoadSkillInput,
         replay_policy="replayable",
+        compactable=False,
     )
 
 

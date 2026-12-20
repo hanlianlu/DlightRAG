@@ -2308,6 +2308,13 @@ _CONTRACT_CHANGED = (
     'Tool "{name}" contract changed; call was not executed. This Run is pinned to the earlier '
     "contract, and the next turn starts with the new one."
 )
+#: Three-tier loop-guard policy:
+#: 1. Any tool whose identical call failed is refused immediately on retry.
+#: 2. ``_LOOP_GUARD_TOOLS`` (``search_web`` — billed external search; ``bash`` — observed runaway
+#:    verbatim heredoc retries) are refused immediately on verbatim retry within ``_LOOP_GUARD_TURNS``.
+#: 3. Other ``read_only`` tools (derived declaratively from ``AgentToolPlan.read_only``) are allowed
+#:    to re-read after edits and are guarded instead by exact turn-cycle detection and low-entropy
+#:    stagnation across ``_STAGNATION_WINDOW_TURNS``.
 _LOOP_GUARD_TOOLS = frozenset({"search_web", "bash"})
 _LOOP_GUARD_TURNS = 6
 #: How many repeated calls in a row, of any digest, the guard may refuse before the Run is stopped

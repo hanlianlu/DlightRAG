@@ -484,3 +484,23 @@ def test_a_child_narrowed_to_read_keeps_what_read_could_do_before_the_split(
         for tool in declared(ToolShape(environment=True, child=True, narrow=("bash",)), tmp_path)
     }
     assert "read_resource" not in without_read
+
+
+def test_instruction_goal_and_memory_lookup_tools_declare_compactable_false(
+    tmp_path: Path,
+) -> None:
+    from dlightrag.agent_modules.goals.tools import get_goal_declaration
+
+    shape = ToolShape(
+        web=True,
+        environment=True,
+        memory=True,
+        skills="load",
+    )
+    by_name = {tool.name: tool for tool in (*declared(shape, tmp_path), get_goal_declaration())}
+    assert by_name["load_skill"].compactable is False
+    assert by_name["get_goal"].compactable is False
+    assert by_name["memory_lookup"].compactable is False
+    assert by_name["read"].compactable is True
+    assert by_name["search_web"].compactable is True
+    assert by_name["bash"].compactable is True

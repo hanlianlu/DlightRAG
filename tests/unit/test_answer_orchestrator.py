@@ -824,7 +824,7 @@ async def test_compaction_carries_the_spill_handles_into_the_projection(tmp_path
                 ),
             )
 
-    orchestrator._compaction_coordinator = lambda _run: _RecordingCoordinator()  # type: ignore[method-assign]
+    orchestrator._compaction_coordinator = lambda _run, **_kw: _RecordingCoordinator()  # type: ignore[method-assign]
     run = MagicMock()
     run.model_profile = answer_model_profile()
     run.evidence = EvidenceLedger()
@@ -1631,16 +1631,78 @@ async def test_a_compaction_the_run_commits_voids_the_skill_md_it_handed_over(
     run.trace = {}
     context = MagicMock(session_id=SessionId.new(), snapshot=MagicMock())
 
-    orchestrator._compaction_coordinator = lambda _run: _Coordinator(declines=True)  # type: ignore[method-assign]
+    orchestrator._compaction_coordinator = lambda _run, **_kw: _Coordinator(declines=True)  # type: ignore[method-assign]
     await orchestrator.compact_runtime_context(run, context, attempt=1)
     assert ledger.record.shown == {("case-skill", "c" * 64)}, (
         "a declined compaction summarizes nothing"
     )
 
-    orchestrator._compaction_coordinator = lambda _run: _Coordinator(declines=False)  # type: ignore[method-assign]
+    orchestrator._compaction_coordinator = lambda _run, **_kw: _Coordinator(declines=False)  # type: ignore[method-assign]
     await orchestrator.compact_runtime_context(run, context, attempt=1)
     assert ledger.record.shown == set()
     assert ledger.record.activation("case-skill") is not None
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_derives_compaction_protected_tools_from_pinned_plan() -> None:
+    """RunOrchestrator passes compactable=False tools from the Run's pinned AgentRunPlan
+    into CompactionCoordinator without hardcoding tool names."""
+    from pydantic import BaseModel
+
+    from dlightrag.engine.agent.session.plan import AgentRunPlan
+    from dlightrag.engine.agent.tools.contracts import ToolDeclaration
+
+    class _Args(BaseModel):
+        x: str
+
+    plan = AgentRunPlan.from_tools(
+        (
+            ToolDeclaration("custom_rules", "Load rules.", _Args, compactable=False),
+            ToolDeclaration("read", "Read file.", _Args, read_only=True),
+        ),
+        model_role="query",
+        context_policy_revision="test",
+    )
+    orchestrator = build_orchestrator(model=AsyncMock())
+    seen_protected: list[frozenset[str]] = []
+
+    class _SpyCoordinator:
+        async def prepare(self, _snapshot: object, **_kwargs: Any):
+            return (
+                ContextProjection(
+                    projection_id=ProjectionId.new(),
+                    first_retained_sequence=1,
+                    covered_through_sequence=0,
+                    summary=None,
+                ),
+                CompactionOutcome(
+                    covered_through_sequence=0,
+                    first_retained_sequence=1,
+                    accounted_before=100,
+                    accounted_after=50,
+                    summary_chars=0,
+                    hierarchical=False,
+                    tail_target_tokens=0,
+                    micro=True,
+                ),
+            )
+
+    def _spy(_run: Any, *, protected_tools: frozenset[str] = frozenset()) -> _SpyCoordinator:
+        seen_protected.append(protected_tools)
+        return _SpyCoordinator()
+
+    orchestrator._compaction_coordinator = _spy  # type: ignore[method-assign]
+    run = MagicMock()
+    run.model_profile = answer_model_profile()
+    run.evidence = EvidenceLedger()
+    run.context.corrected_input_tokens.return_value = 100
+    run.tools = []
+    run.trace = {}
+    context = MagicMock(session_id=SessionId.new(), snapshot=MagicMock())
+    context.meta.plan_json = plan.canonical_json()
+
+    await orchestrator.compact_runtime_context(run, context, attempt=1)
+    assert seen_protected == [frozenset({"custom_rules"})]
 
 
 @pytest.mark.parametrize(("sealed", "labels"), [(True, ()), (False, ("Unsealed memo",))])

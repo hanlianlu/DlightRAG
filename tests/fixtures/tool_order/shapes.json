@@ -35,7 +35,7 @@
       "search_knowledge_base"
     ],
     "external_context_sha256": null,
-    "plan_digest": "9db225c2929ae7262e746b3182381b59486405ad24a3e5c092ec299905cbf05c"
+    "plan_digest": "6cb81dc1dd68e0bbb3ff1d15f9398cc9288b478a1e04264eab20ffb6a7065db9"
   },
   "browser": {
     "bound": [
@@ -68,7 +68,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "79700c45be2b5ad9206139fd94f7802fb7d0be2a30d4147ff87598d1dbf84618"
+    "plan_digest": "3ba17abbb9b8ac9c26f61d57c7872fe3a98b689df586e920fddd66721f338698"
   },
   "browser_registering_with_mail_beside_a_workspace": {
     "bound": [
@@ -123,7 +123,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "a21e2542118bc4b9180caf560241e3a558660433b2f40f030283a774d9eef379"
+    "plan_digest": "0b64b2c80f42a78dc36ae204983ac76a8c40bd6860c36320f2d65f28d4672736"
   },
   "child_asking_for_what_it_may_not_hold": {
     "bound": [
@@ -136,7 +136,7 @@
       "ask_parent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "78dd58b3e192b8e4ef70832b75ce58d444bfac86674a9a0ecf078cc37a2dd6cb"
+    "plan_digest": "ebb401ea7398bfcb40d00fe9c0fd789e84b423fa7560e13edbc66ca4c81ca979"
   },
   "child_narrowed": {
     "bound": [
@@ -155,7 +155,7 @@
       "ask_parent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "8cd035e10d64dff62a1931185bf28fbac4249192a43a713cca6e026f8253f385"
+    "plan_digest": "5988272f7f5b8b51cefe2ed4d26374644b32f91c793679647ca3de548444720e"
   },
   "child_with_connections_narrowed_away": {
     "bound": [
@@ -168,7 +168,7 @@
       "ask_parent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "8a7a394e1c90d286fa70500649d4da3ebc88fbee601a5829d29ae79797c3392b"
+    "plan_digest": "a317180bb62b2f07799912ca34dc25e94564abdd25a52ecd65a91b285c7b5441"
   },
   "child_with_everything": {
     "bound": [
@@ -221,7 +221,7 @@
       "load_skill"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "4868db9072852b710e9a5add8a439b4461b8a5659d57b4380979fc0c46a66d1b"
+    "plan_digest": "a5ab32f1edcffc6dd53c802de89d1db760f971882bde81748559fa26ab1b9d8c"
   },
   "child_without_a_workspace": {
     "bound": [
@@ -252,7 +252,7 @@
       "load_skill"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "b581216ef07124bdaa54b0e89687087e820842d07d67554b532fb7a065bbaf9b"
+    "plan_digest": "6432b5c457a16ea4aac49fec426e04d5846fc9145688a4b7adba354382fdc6dc"
   },
   "connections": {
     "bound": [
@@ -287,7 +287,7 @@
       "read_subagent"
     ],
     "external_context_sha256": "ebc8f61cf3436939fcc01f4022aeb75169ac804c1e371dcfb0b5f123d8101dd8",
-    "plan_digest": "d9bf0829d1445118a0e484b95915ec7ed5296f5f0cdff30f11e607f6f77da5fa"
+    "plan_digest": "786cfb68e31ed110c67f7feae89cb4b448457744733dad504a2af2a8cf1e74c6"
   },
   "connections_with_resources": {
     "bound": [
@@ -328,7 +328,7 @@
       "read_subagent"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "11d883dbf914b6a5fabf7afcf3b12f46f44c43010557905a1de7da54da8824c4"
+    "plan_digest": "669cb5c5ab159460bb32b6718d3f88982b7282df2f7e65acb872542377766421"
   },
   "environment": {
     "bound": [
@@ -381,7 +381,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "d7e0568491d4400b3177218da02b33eb396f9aa35c9dd3615bccc53e583bf4f6"
+    "plan_digest": "a6cae0e4295db378cb6ccd5eafe190767922cb9886fddff4d2d7f1d1596d79f7"
   },
   "everything": {
     "bound": [
@@ -480,7 +480,7 @@
       "set_skill_enabled"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "cc35a07f066db31167a094a043b183ed8ce2adaebadde274d12daed61db93154"
+    "plan_digest": "eea381ca7624f293e737fb830cf22df76b216eb9f388fc49150cb463ddf86150"
   },
   "fire_started": {
     "bound": [
@@ -575,7 +575,7 @@
       "set_skill_enabled"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "84bd289bac39c8bf1b499f7b821455f2e30cae71cfc8781eed48f1b710279fa3"
+    "plan_digest": "06faeed215ad1ecf7e9c2f3df572c42e55773e8ec8c6f6c19904cc5b029e1af0"
   },
   "goals": {
     "bound": [
@@ -612,7 +612,7 @@
       "update_goal"
     ],
     "external_context_sha256": null,
-    "plan_digest": "734c1c4fd77b72ee5a1aa088dd63708a7d5ab0459c62b9e72c8d26898d44db90"
+    "plan_digest": "daf7ea19ab9f12a5c41a8d890e75cb33a3c8b387fd4f44c6dc9f8752eed01bca"
   },
   "memory": {
     "bound": [
@@ -651,7 +651,7 @@
       "memory_lookup"
     ],
     "external_context_sha256": null,
-    "plan_digest": "029ef8cb0c34b65cff0fae2f502d9b95d72f05c1c8b2db9a51dc28ca8e8dc928"
+    "plan_digest": "c912ab42ca06c688fa2bb9c874022b6a96c5967675b3fd43d4931448e557392b"
   },
   "minimum": {
     "bound": [
@@ -682,7 +682,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "3827a4d4ca189cefcfae01ab91881b010799a6056d9064ec5118511be7d0c559"
+    "plan_digest": "ff934714d5400818273be6c95dcab1c4bb00e8d9613e5cd9c42b4c6b2ab874b0"
   },
   "schedules": {
     "bound": [
@@ -721,7 +721,7 @@
       "delete_schedule"
     ],
     "external_context_sha256": null,
-    "plan_digest": "6f261c1d50313ca68356f80548ea068d910dd90fe51d602ee2217fd430ba59cc"
+    "plan_digest": "b9cb264275559fb6f9fa55c7f86cd8d1212dbcdc9a9f5a03121833782e691be9"
   },
   "skills_to_load": {
     "bound": [
@@ -756,7 +756,7 @@
       "materialize_skill"
     ],
     "external_context_sha256": null,
-    "plan_digest": "861b16ebe471a52d48681b34ab0101bb73c76e4662787122fd6b88197ba10fd6"
+    "plan_digest": "1b6c1cd8825e756220ea6115a7f4c515422d42bad48f5b4a7302a9fd33cc6cb6"
   },
   "skills_to_publish": {
     "bound": [
@@ -797,7 +797,7 @@
       "set_skill_enabled"
     ],
     "external_context_sha256": null,
-    "plan_digest": "d0b299f4f7209a336df9679d19ac897f7b582b91eb378140b359b1d670bc46be"
+    "plan_digest": "6b542935fcca11e9de1ed4d9d54037e6fed97cdae16d8db7f8a71215f422596a"
   },
   "web": {
     "bound": [
@@ -830,7 +830,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "a54c25a0561173367fe0ba3b4d105415d61ce98d1140d39349d800bab8288a30"
+    "plan_digest": "d6b7735138a26d07fa556942cb6f9c6721e60664096c50479a3ec0ef95c52888"
   },
   "web_and_environment": {
     "bound": [
@@ -885,6 +885,6 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "78e4c276c415f10deeb3995cf00b5f636c178cc68d24419a0c438c9af92f2126"
+    "plan_digest": "e152cd8060197e4998dafd10e62a0fc78d7aa0675f7f5357e762fa4caf2f5b86"
   }
 }

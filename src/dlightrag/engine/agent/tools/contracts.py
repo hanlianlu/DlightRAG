@@ -565,6 +565,11 @@ class ToolDeclaration:
     read-only Tool awaits ``ToolRuntime.in_source_order`` before it touches Run
     state its neighbours share. Only the Tool's own implementation can declare it:
     nothing infers it from a name or from a remote server's hints.
+
+    ``compactable`` declares whether Tier-1 micro-compaction may elide older results
+    of this Tool before the retained tail. Tools whose results carry active
+    instructions, goal criteria, or recalled user memory set ``compactable=False``
+    so their results stay verbatim until Tier-2 summarization.
     """
 
     name: str
@@ -574,6 +579,7 @@ class ToolDeclaration:
     contract_version: int = 2
     input_schema_digest: str = field(init=False)
     read_only: bool = False
+    compactable: bool = True
     definition: ToolDefinition = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -598,6 +604,7 @@ class ToolDeclaration:
             replay_policy=self.replay_policy,
             contract_version=self.contract_version,
             read_only=self.read_only,
+            compactable=self.compactable,
             execute=execute,
         )
 

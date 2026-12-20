@@ -147,3 +147,121 @@ async def test_queued_run_subscription_routes_lanes_and_reconnect_resyncs() -> N
     await asyncio.sleep(0.02)
     assert len(wakes) == 4
     await hub.aclose()
+
+
+class _FakeTx:
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+
+class _RecordingConn:
+    def __init__(self, *, fetchrow_result: dict[str, object] | None = None) -> None:
+        self.fetchrow_result = fetchrow_result
+        self.executed: list[tuple[str, tuple[object, ...]]] = []
+        self.fetchrows: list[tuple[str, tuple[object, ...]]] = []
+
+    def transaction(self) -> _FakeTx:
+        return _FakeTx()
+
+    async def fetchrow(self, query: str, *args: object) -> dict[str, object] | None:
+        self.fetchrows.append((query, args))
+        return self.fetchrow_result
+
+    async def execute(self, query: str, *args: object) -> str:
+        self.executed.append((query, args))
+        return "OK"
+
+
+class _FakePool:
+    def __init__(self, conn: _RecordingConn) -> None:
+        self._conn = conn
+
+    def acquire(self) -> _FakeAcquire:
+        return _FakeAcquire(self._conn)
+
+
+class _FakeAcquire:
+    def __init__(self, conn: _RecordingConn) -> None:
+        self._conn = conn
+
+    async def __aenter__(self) -> _RecordingConn:
+        return self._conn
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+
+async def test_pg_run_store_emits_unified_notify_on_all_immediate_queued_transitions() -> None:
+    """Every immediate transition to status='queued' (release_for_shutdown, resume_repair,
+    and immediate defer) emits pg_notify(RUN_QUEUED_CHANNEL, lane); future deferrals do not."""
+    import uuid
+    from datetime import UTC, datetime, timedelta
+
+    run_id = str(uuid.uuid4())
+
+    # 1) release_for_shutdown -> requeued emits RUN_QUEUED_CHANNEL with the row's lane.
+    conn_requeue = _RecordingConn(fetchrow_result={"lane": "query"})
+    store_requeue = PGRunStore(pool=_FakePool(conn_requeue))  # type: ignore[arg-type]
+    outcome = await store_requeue.release_for_shutdown(
+        owner_id="owner-1", run_id=run_id, worker_id="w1", fencing_epoch=1
+    )
+    assert outcome == "requeued"
+    assert ("SELECT pg_notify($1, $2)", (RUN_QUEUED_CHANNEL, "query")) in conn_requeue.executed
+
+    # 2) resume_repair -> resumed emits RUN_QUEUED_CHANNEL with the row's lane.
+    conn_resume = _RecordingConn(fetchrow_result={"lane": "corpus_mutation"})
+    store_resume = PGRunStore(pool=_FakePool(conn_resume))  # type: ignore[arg-type]
+    resumed = await store_resume.resume_repair(owner_id="owner-1", run_id=run_id)
+    assert resumed is True
+    assert (
+        "SELECT pg_notify($1, $2)",
+        (RUN_QUEUED_CHANNEL, "corpus_mutation"),
+    ) in conn_resume.executed
+
+    # 3) resume_repair when no waiting row matched -> no NOTIFY.
+    conn_resume_none = _RecordingConn(fetchrow_result=None)
+    store_resume_none = PGRunStore(pool=_FakePool(conn_resume_none))  # type: ignore[arg-type]
+    assert await store_resume_none.resume_repair(owner_id="owner-1", run_id=run_id) is False
+    assert conn_resume_none.executed == []
+
+    # 4) defer with claimable_now=True (next_attempt_at <= NOW()) -> emits NOTIFY.
+    conn_defer_now = _RecordingConn(
+        fetchrow_result={"lane": "corpus_mutation", "claimable_now": True}
+    )
+    store_defer_now = PGRunStore(pool=_FakePool(conn_defer_now))  # type: ignore[arg-type]
+    assert (
+        await store_defer_now.defer(
+            owner_id="owner-1",
+            run_id=run_id,
+            worker_id="w1",
+            fencing_epoch=1,
+            checkpoint={"step": 1},
+            next_attempt_at=datetime.now(UTC),
+        )
+        is True
+    )
+    assert (
+        "SELECT pg_notify($1, $2)",
+        (RUN_QUEUED_CHANNEL, "corpus_mutation"),
+    ) in conn_defer_now.executed
+
+    # 5) defer with claimable_now=False (future next_attempt_at > NOW()) -> relies on sweep, no NOTIFY.
+    conn_defer_future = _RecordingConn(
+        fetchrow_result={"lane": "corpus_mutation", "claimable_now": False}
+    )
+    store_defer_future = PGRunStore(pool=_FakePool(conn_defer_future))  # type: ignore[arg-type]
+    assert (
+        await store_defer_future.defer(
+            owner_id="owner-1",
+            run_id=run_id,
+            worker_id="w1",
+            fencing_epoch=1,
+            checkpoint={"step": 1},
+            next_attempt_at=datetime.now(UTC) + timedelta(seconds=60),
+        )
+        is True
+    )
+    assert not any("pg_notify" in sql for sql, _ in conn_defer_future.executed)

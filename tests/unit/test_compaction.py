@@ -436,11 +436,15 @@ async def test_tier1_micro_compaction_elides_old_large_tool_results_without_llm(
             effective_input_digest="b" * 64,
         )
 
-    # 1) load_skill (protected — must NOT be elided even though large)
+    # 1) protected tools (load_skill, get_goal, memory_lookup — must NOT be elided even though large)
     skill_asst = _assistant(root.entry_id, "c-skill", "load_skill")
     skill_res = _tool_result(skill_asst.entry_id, "c-skill", "load_skill", "SKILL RULE " * 400)
+    goal_asst = _assistant(skill_res.entry_id, "c-goal", "get_goal")
+    goal_res = _tool_result(goal_asst.entry_id, "c-goal", "get_goal", "GOAL CRITERIA " * 200)
+    mem_asst = _assistant(goal_res.entry_id, "c-mem", "memory_lookup")
+    mem_res = _tool_result(mem_asst.entry_id, "c-mem", "memory_lookup", "USER PREF " * 200)
     # 2) two large pre-tail read/search results (eligible for Tier-1 elision)
-    old1_asst = _assistant(skill_res.entry_id, "c-old1", "read")
+    old1_asst = _assistant(mem_res.entry_id, "c-old1", "read")
     old1_res = _tool_result(
         old1_asst.entry_id,
         "c-old1",
@@ -458,6 +462,10 @@ async def test_tier1_micro_compaction_elides_old_large_tool_results_without_llm(
         root,
         skill_asst,
         skill_res,
+        goal_asst,
+        goal_res,
+        mem_asst,
+        mem_res,
         old1_asst,
         old1_res,
         old2_asst,
@@ -494,10 +502,23 @@ async def test_tier1_micro_compaction_elides_old_large_tool_results_without_llm(
         dynamic_context_reserve_tokens=1_000,
         retained_tail_tokens=600,
     )
+    from dlightrag.agent_modules.goals.tools import get_goal_declaration
+    from dlightrag.agent_modules.profile_memory.tools import lookup_declaration
+    from dlightrag.engine.agent.session.plan import AgentRunPlan
+    from dlightrag.engine.agent.skills import load_skill_declaration
+
+    plan = AgentRunPlan.from_tools(
+        (load_skill_declaration(), get_goal_declaration(), lookup_declaration()),
+        model_role="query",
+        context_policy_revision="test",
+    )
+    protected_tools = frozenset(tool.name for tool in plan.tools if not tool.compactable)
+    assert protected_tools == frozenset({"load_skill", "get_goal", "memory_lookup"})
     coordinator = CompactionCoordinator(
         model_profile=profile,
         context_policy=policy,
         stream_model=stream_model,
+        protected_tools=protected_tools,
     )
     trigger = policy.compaction_trigger(profile)
 
@@ -515,6 +536,8 @@ async def test_tier1_micro_compaction_elides_old_large_tool_results_without_llm(
     assert outcome.elided_count == 2
     assert set(projection.elided_entry_ids) == {old1_res.entry_id, old2_res.entry_id}
     assert skill_res.entry_id not in projection.elided_entry_ids
+    assert goal_res.entry_id not in projection.elided_entry_ids
+    assert mem_res.entry_id not in projection.elided_entry_ids
     assert tail_res.entry_id not in projection.elided_entry_ids
 
     # Register serialization round-trips elided_entry_ids cleanly.
@@ -528,6 +551,8 @@ async def test_tier1_micro_compaction_elides_old_large_tool_results_without_llm(
     messages = project_session_messages(snapshot.graph.ancestry(), projection)
     by_call_id = {m["tool_call_id"]: m for m in messages if m.get("role") == "tool"}
     assert "SKILL RULE" in by_call_id["c-skill"]["content"]
+    assert "GOAL CRITERIA" in by_call_id["c-goal"]["content"]
+    assert "USER PREF" in by_call_id["c-mem"]["content"]
     assert "RECENT TAIL DATA" in by_call_id["c-tail"]["content"]
     assert "elided to free context" in by_call_id["c-old1"]["content"]
     assert "path=workspace/10k.txt" in by_call_id["c-old1"]["content"]
@@ -705,3 +730,135 @@ async def test_tier1_micro_compaction_falls_through_when_savings_cannot_clear_tr
     assert llm_calls == 1
     assert outcome.micro is False
     assert projection.summary is not None
+
+
+@pytest.mark.asyncio
+async def test_tier1_micro_compaction_respects_custom_non_compactable_tool_declaration() -> None:
+    """Any custom ToolDeclaration(compactable=False) pinned in AgentRunPlan is protected
+    from Tier-1 elision without hardcoding its name in compaction.py."""
+    from pydantic import BaseModel
+
+    from dlightrag.engine.agent.session.plan import AgentRunPlan
+    from dlightrag.engine.agent.tools.contracts import ToolDeclaration
+
+    class _Args(BaseModel):
+        q: str
+
+    custom_decl = ToolDeclaration(
+        "load_custom_policy",
+        "Load custom policy instructions.",
+        _Args,
+        compactable=False,
+    )
+    regular_decl = ToolDeclaration("read", "Read file.", _Args, read_only=True)
+    plan = AgentRunPlan.from_tools(
+        (custom_decl, regular_decl),
+        model_role="query",
+        context_policy_revision="test",
+    )
+    restored_plan = AgentRunPlan.from_payload(plan.canonical_payload())
+    protected_tools = frozenset(tool.name for tool in restored_plan.tools if not tool.compactable)
+    assert protected_tools == frozenset({"load_custom_policy"})
+
+    store = MemoryAgentSessionRepository[None]()
+    session_id = SessionId.new()
+    root = UserMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=datetime.now(UTC),
+        content="analyze",
+    )
+
+    def _assistant(parent: EntryId, call_id: str, tool_name: str) -> AssistantMessageEntry:
+        return AssistantMessageEntry(
+            entry_id=EntryId.new(),
+            session_id=session_id,
+            parent_entry_id=parent,
+            timestamp=datetime.now(UTC),
+            content=f"calling {tool_name}",
+            stop_reason="tool_use",
+            tool_calls=(ToolCall(call_id, tool_name, {"q": call_id}),),
+        )
+
+    def _tool_result(
+        parent: EntryId, call_id: str, tool_name: str, text: str
+    ) -> ToolResultMessageEntry:
+        return ToolResultMessageEntry(
+            entry_id=EntryId.new(),
+            session_id=session_id,
+            parent_entry_id=parent,
+            timestamp=datetime.now(UTC),
+            result=ToolResultEntry.text(
+                tool_name=tool_name, call_id=call_id, outcome="succeeded", text=text
+            ),
+            intent_id=IntentId.new(),
+            source_index=0,
+            contract_version=1,
+            input_schema_digest="a" * 64,
+            replay_policy="replayable",
+            attempt_id=AttemptId.new(),
+            effective_input_digest="b" * 64,
+        )
+
+    custom_asst = _assistant(root.entry_id, "c-custom", "load_custom_policy")
+    custom_res = _tool_result(
+        custom_asst.entry_id, "c-custom", "load_custom_policy", "CUSTOM RULE " * 400
+    )
+    old1_asst = _assistant(custom_res.entry_id, "c-old1", "read")
+    old1_res = _tool_result(old1_asst.entry_id, "c-old1", "read", "DATA ROW " * 600)
+    old2_asst = _assistant(old1_res.entry_id, "c-old2", "read")
+    old2_res = _tool_result(old2_asst.entry_id, "c-old2", "read", "MORE DATA " * 600)
+    tail_asst = _assistant(old2_res.entry_id, "c-tail", "read")
+    tail_res = _tool_result(tail_asst.entry_id, "c-tail", "read", "TAIL " * 60)
+
+    head = LaneHead(LaneId.main(), tail_res.entry_id)
+    state = LaneState(LaneId.main())
+    committed = await store.transact(
+        session_id=session_id,
+        fencing_epoch=1,
+        transaction=SessionTransaction.from_parts(
+            entries=[
+                root,
+                custom_asst,
+                custom_res,
+                old1_asst,
+                old1_res,
+                old2_asst,
+                old2_res,
+                tail_asst,
+                tail_res,
+            ],
+            register_writes=[SetRegister(head), SetRegister(state)],
+            expectations=[
+                RegisterExpectation(head.ref, None),
+                RegisterExpectation(state.ref, None),
+            ],
+        ),
+    )
+    assert isinstance(committed, TransactionCommit)
+
+    async def stream_model(**_kwargs):
+        yield "## Goal\nShould not be called."
+
+    profile = ModelProfile(context_window_tokens=16_000)
+    policy = ContextPolicy(
+        requested_output_reserve_tokens=1_000,
+        dynamic_context_reserve_tokens=1_000,
+        retained_tail_tokens=600,
+    )
+    coordinator = CompactionCoordinator(
+        model_profile=profile,
+        context_policy=policy,
+        stream_model=stream_model,
+        protected_tools=protected_tools,
+    )
+    trigger = policy.compaction_trigger(profile)
+    projection, outcome = await coordinator.prepare(
+        await store.load(session_id),
+        tail_target_tokens=600,
+        accounted_before=trigger + 500,
+        trace={},
+    )
+    assert outcome.micro is True
+    assert custom_res.entry_id not in projection.elided_entry_ids
+    assert set(projection.elided_entry_ids) == {old1_res.entry_id, old2_res.entry_id}

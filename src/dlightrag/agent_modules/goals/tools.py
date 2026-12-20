@@ -230,6 +230,7 @@ def get_goal_declaration() -> ToolDeclaration:
         input_model=GetGoalArgs,
         replay_policy="replayable",
         read_only=True,
+        compactable=False,
         contract_version=1,
     )
 

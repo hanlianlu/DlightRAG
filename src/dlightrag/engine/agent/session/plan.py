@@ -22,6 +22,7 @@ class AgentToolPlan:
     contract_version: int
     input_schema_digest: str
     read_only: bool
+    compactable: bool = True
 
     def __post_init__(self) -> None:
         definition = self.definition
@@ -43,6 +44,7 @@ class AgentToolPlan:
             contract_version=tool.contract_version,
             input_schema_digest=tool.input_schema_digest,
             read_only=tool.read_only,
+            compactable=tool.compactable,
         )
 
     @classmethod
@@ -56,6 +58,7 @@ class AgentToolPlan:
             contract_version=int(payload["contract_version"]),
             input_schema_digest=str(payload["input_schema_digest"]),
             read_only=bool(payload.get("read_only", False)),
+            compactable=bool(payload.get("compactable", True)),
         )
 
     @property
@@ -76,6 +79,7 @@ class AgentToolPlan:
             "contract_version": self.contract_version,
             "input_schema_digest": self.input_schema_digest,
             "read_only": self.read_only,
+            "compactable": self.compactable,
         }
 
 

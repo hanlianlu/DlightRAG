@@ -2289,6 +2289,7 @@ SELECT count(*)::int FROM notified
 _REQUEUE_RUN = """
 UPDATE dlightrag_runs
 SET status = 'queued',
+    next_attempt_at = NULL,
     lease_owner = NULL,
     lease_expires_at = NULL,
     updated_at = NOW()
@@ -2306,7 +2307,7 @@ SET status = 'queued', phase = 'deferred', checkpoint_json = $5::jsonb,
     updated_at = NOW()
 WHERE owner_id = $1 AND run_id = $2 AND lease_owner = $3
   AND fencing_epoch = $4 AND status = 'running'
-RETURNING 1
+RETURNING lane, (next_attempt_at IS NULL OR next_attempt_at <= NOW()) AS claimable_now
 """
 
 # A Run that is not settled has no state it ended at, and the two columns are written
@@ -2320,22 +2321,17 @@ WHERE owner_id = $1 AND run_id = $2
 """
 
 _RESUME_REPAIR = """
-WITH resumed AS (
-    UPDATE dlightrag_runs
-    SET status = 'queued', phase = 'repair_resumed', next_attempt_at = NOW(),
-        checkpoint_json = jsonb_set(
-            COALESCE(checkpoint_json, '{}'::jsonb),
-            '{repair_resume_confirmed}',
-            'true'::jsonb,
-            TRUE
-        ),
-        updated_at = NOW()
-    WHERE owner_id = $1 AND run_id = $2 AND phase = 'waiting_for_repair'
-    RETURNING lane
-), notified AS (
-    SELECT pg_notify($3, lane) FROM resumed
-)
-SELECT count(*)::int FROM notified
+UPDATE dlightrag_runs
+SET status = 'queued', phase = 'repair_resumed', next_attempt_at = NOW(),
+    checkpoint_json = jsonb_set(
+        COALESCE(checkpoint_json, '{}'::jsonb),
+        '{repair_resume_confirmed}',
+        'true'::jsonb,
+        TRUE
+    ),
+    updated_at = NOW()
+WHERE owner_id = $1 AND run_id = $2 AND phase = 'waiting_for_repair'
+RETURNING lane
 """
 
 _WAIT_FOR_REPAIR = """
@@ -2720,6 +2716,16 @@ SET events_trimmed_at = NOW(),
     updated_at = NOW()
 WHERE (owner_id, run_id) IN (SELECT * FROM unnest($1::text[], $2::uuid[]))
 """
+
+
+async def _notify_run_queued(conn: Any, lane: str) -> None:
+    """Emit a ``RUN_QUEUED_CHANNEL`` wake for ``lane`` inside the queuing write transaction.
+
+    Every immediate transition to ``status = 'queued'`` with ``next_attempt_at IS NULL OR
+    next_attempt_at <= NOW()`` calls this helper inside its transaction so PostgreSQL delivers
+    the ``NOTIFY`` atomically upon commit and no queued-transition path can drift.
+    """
+    await conn.execute("SELECT pg_notify($1, $2)", RUN_QUEUED_CHANNEL, lane)
 
 
 def _deleted_runs(rows: Sequence[Any]) -> tuple[DeletedRun, ...]:
@@ -3372,7 +3378,7 @@ class PGRunStore(
             await self._insert_routing(
                 conn, owner, run_uuid, routing, prepared_input=envelope.payload
             )
-        await conn.execute("SELECT pg_notify($1, $2)", RUN_QUEUED_CHANNEL, envelope.lane)
+        await _notify_run_queued(conn, envelope.lane)
         return RunCreation(run=run_record(row), replayed=False)
 
     async def record_corpus_window(
@@ -5159,7 +5165,7 @@ class PGRunStore(
 
         async def _operation(conn: Any) -> bool:
             async with conn.transaction():
-                value = await conn.fetchval(
+                row = await conn.fetchrow(
                     _DEFER_RUN,
                     owner,
                     run_uuid,
@@ -5168,9 +5174,14 @@ class PGRunStore(
                     json.dumps(dict(checkpoint), ensure_ascii=False),
                     next_attempt_at,
                 )
-                if value is None:
+                if row is None:
                     return False
                 await conn.execute(_CLEAR_FORK_POINT, owner, run_uuid)
+                if row["claimable_now"]:
+                    await _notify_run_queued(conn, str(row["lane"]))
+                # Future-scheduled deferrals (next_attempt_at > NOW()) intentionally do not emit
+                # an immediate NOTIFY because no worker can claim the row until next_attempt_at;
+                # the coordinator's fallback poll sweep claims them once due.
                 return True
 
         return await self._run_write(_operation)
@@ -5183,8 +5194,12 @@ class PGRunStore(
             return False
 
         async def _operation(conn: Any) -> bool:
-            value = await conn.fetchval(_RESUME_REPAIR, owner, run_uuid, RUN_QUEUED_CHANNEL)
-            return int(value or 0) == 1
+            async with conn.transaction():
+                row = await conn.fetchrow(_RESUME_REPAIR, owner, run_uuid)
+                if row is None:
+                    return False
+                await _notify_run_queued(conn, str(row["lane"]))
+                return True
 
         return await self._run_write(_operation)
 
@@ -5228,9 +5243,7 @@ class PGRunStore(
                 row = await conn.fetchrow(_REQUEUE_RUN, owner, run_uuid, worker_id, fencing_epoch)
                 if row is not None:
                     await conn.execute(_CLEAR_FORK_POINT, owner, run_uuid)
-                    await conn.execute(
-                        "SELECT pg_notify($1, $2)", RUN_QUEUED_CHANNEL, str(row["lane"])
-                    )
+                    await _notify_run_queued(conn, str(row["lane"]))
                     return "requeued"
                 current = await conn.fetchrow(_SELECT_RUN, owner, run_uuid)
                 if current is not None and current["cancel_requested_at"] is not None:

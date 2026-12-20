@@ -124,6 +124,9 @@ class EvidenceLedger:
         #: What tools did with a source beyond a search finding it: read its original or copied it
         #: (``SourceReach``), kept with the passages so a Session's Evidence says it as it says them.
         self._reaches: dict[tuple[str, str], SourceReach] = {}
+        #: Workspace relative paths holding materialized copies of public sources, kept durably so
+        #: later reads across turns, resumes, or Child→Parent merges promote ``copied`` to ``read``.
+        self._materialized: dict[str, SourceReach] = {}
         self._seen_passages: set[str] = set()
         self._seen_graph: dict[GraphKind, set[str]] = {"entity": set(), "relationship": set()}
         self._image_budget = image_budget
@@ -171,7 +174,12 @@ class EvidenceLedger:
 
     @property
     def is_empty(self) -> bool:
-        return not self.row_count and not self._source_ids and not self._reaches
+        return (
+            not self.row_count
+            and not self._source_ids
+            and not self._reaches
+            and not self._materialized
+        )
 
     def note_reach(self, reach: SourceReach) -> None:
         """Keep that a tool read the original of a Resource or copied it, once for each way.
@@ -189,6 +197,22 @@ class EvidenceLedger:
                 return
             reach = replace(reach, given_urls=tuple(sorted(addresses - {reach.url})))
         self._reaches[key] = reach
+
+    def note_materialized(self, workspace_path: str, reach: SourceReach) -> None:
+        """Record that ``workspace_path`` holds a materialized copy of ``reach``.
+
+        Kept durably with the ledger so a subsequent inspection of that workspace file — in the
+        same batch, a later turn, after a resume, or in the parent after a Child merges its
+        evidence — promotes the Resource's reach from ``copied`` to ``read``.
+        """
+        path = workspace_path.strip()
+        if not path:
+            return
+        self._materialized[path] = reach
+
+    def materialized_reaches(self) -> Mapping[str, SourceReach]:
+        """Workspace relative paths known to hold materialized copies of public sources."""
+        return dict(self._materialized)
 
     def source_accesses(self) -> tuple[SourceAccess, ...]:
         """Every public source this ledger's Session reached, and the furthest way it did."""
@@ -210,6 +234,16 @@ class EvidenceLedger:
             **(
                 {"reaches": [reach_to_json(reach) for reach in self._reaches.values()]}
                 if self._reaches
+                else {}
+            ),
+            **(
+                {
+                    "materialized": {
+                        path: reach_to_json(reach)
+                        for path, reach in sorted(self._materialized.items())
+                    }
+                }
+                if self._materialized
                 else {}
             ),
         }
@@ -234,12 +268,13 @@ class EvidenceLedger:
 
     def restore_ledger_state(self, state: Mapping[str, Any]) -> None:
         """Replace the ledger with durable Session-recovered state."""
-        passages, graph, source_ids, reaches = _decode_state(state)
+        passages, graph, source_ids, reaches, materialized = _decode_state(state)
         self._passages = passages
         self._entities = [item for item in graph if item.kind == "entity"]
         self._relationships = [item for item in graph if item.kind == "relationship"]
         self._source_ids = source_ids
         self._reaches = {_reach_key(reach): reach for reach in reaches}
+        self._materialized = materialized
         self._seen_passages = {item.key for item in passages}
         self._seen_graph = {
             "entity": {_graph_identity(item) for item in self._entities},
@@ -271,9 +306,11 @@ class EvidenceLedger:
         spawn intent, so the parent's ordinary fenced evidence settlement persists the
         merge atomically with the ToolResult.
         """
-        passages, graph, _, reaches = _decode_state(state)
+        passages, graph, _, reaches, materialized = _decode_state(state)
         for reach in reaches:
             self.note_reach(reach)
+        for path, reach in materialized.items():
+            self.note_materialized(path, reach)
         lineage = ChildLineage(child_session_id, parent_call_id)
         # How an item arrived is its own bookkeeping, not the document's.
         merged: list[EvidenceItem] = [
@@ -658,7 +695,13 @@ def _graph_identity(item: GraphItem) -> str:
 
 def _decode_state(
     state: Mapping[str, Any],
-) -> tuple[list[PassageItem], list[GraphItem], dict[tuple[str, str, str], str], list[SourceReach]]:
+) -> tuple[
+    list[PassageItem],
+    list[GraphItem],
+    dict[tuple[str, str, str], str],
+    list[SourceReach],
+    dict[str, SourceReach],
+]:
     if state.get("revision") != EVIDENCE_SCHEMA_REVISION:
         raise ValueError("evidence state is of another revision")
     passages_json, graph_json, ids_json = (
@@ -681,11 +724,20 @@ def _decode_state(
     reaches_json = state.get("reaches", [])
     if not isinstance(reaches_json, list):
         raise ValueError("evidence state is malformed")
+    materialized_json = state.get("materialized", {})
+    if not isinstance(materialized_json, Mapping):
+        raise ValueError("evidence state is malformed")
+    materialized: dict[str, SourceReach] = {}
+    for raw_path, raw_reach in cast(Mapping[Any, Any], materialized_json).items():
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("evidence state has a malformed materialized path")
+        materialized[raw_path] = reach_from_json(raw_reach)
     return (
         [passage_from_json(item) for item in cast(list[Any], passages_json)],
         [graph_from_json(item) for item in cast(list[Any], graph_json)],
         source_ids,
         [reach_from_json(item) for item in cast(list[Any], reaches_json)],
+        materialized,
     )
 
 

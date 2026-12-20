@@ -58,8 +58,6 @@ MICRO_COMPACT_MIN_CANDIDATES = 2
 _MICRO_COMPACT_ATTACHMENT_CHARS = 4_000
 #: Minimum fraction of retained tokens Tier-1 micro-compaction must free to justify a prefix break.
 _MICRO_COMPACT_MIN_FRACTION = 0.15
-#: Tools whose results carry active instructions and are never elided by Tier-1 micro-compaction.
-MICRO_COMPACT_PROTECTED_TOOLS: frozenset[str] = frozenset({"load_skill"})
 
 _KNOWN_HEADINGS = {
     "goal": "goal",
@@ -260,10 +258,12 @@ class CompactionCoordinator:
         model_profile: ModelProfile,
         context_policy: ContextPolicy,
         stream_model: StreamModel,
+        protected_tools: frozenset[str] = frozenset(),
     ) -> None:
         self._model_profile = model_profile
         self._context_policy = context_policy
         self._stream_model = stream_model
+        self._protected_tools = frozenset(protected_tools)
 
     async def prepare(
         self,
@@ -450,8 +450,8 @@ class CompactionCoordinator:
 
         Only commits when elision frees meaningful headroom and brings an over-trigger prompt back
         below the proactive compaction trigger (preventing an immediate second cache break on the
-        next turn). Preserves all assistant reasoning, user turns, recent tail exchanges, and
-        protected instruction tools (e.g. ``load_skill``).
+        next turn). Preserves all assistant reasoning, user turns, recent tail exchanges, and any
+        tool declared ``compactable=False`` in the Run's pinned plan.
         """
         previous_elided = frozenset(previous.elided_entry_ids)
         candidates = [
@@ -459,7 +459,7 @@ class CompactionCoordinator:
             for entry in target
             if isinstance(entry, ToolResultMessageEntry)
             and entry.entry_id not in previous_elided
-            and entry.result.tool_name not in MICRO_COMPACT_PROTECTED_TOOLS
+            and entry.result.tool_name not in self._protected_tools
             and _tool_result_payload_chars(entry) >= MICRO_COMPACT_MIN_CHARS
         ]
         if len(candidates) < MICRO_COMPACT_MIN_CANDIDATES:
@@ -681,7 +681,6 @@ def _with_framework_fields(
 __all__ = [
     "MICRO_COMPACT_MIN_CANDIDATES",
     "MICRO_COMPACT_MIN_CHARS",
-    "MICRO_COMPACT_PROTECTED_TOOLS",
     "CompactionCoordinator",
     "CompactionOutcome",
     "CompactionUnavailable",

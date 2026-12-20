@@ -8,6 +8,7 @@ a search result. The record is the Session's, a declaration and not a check.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Mapping
 from dataclasses import replace
@@ -603,6 +604,265 @@ async def test_a_page_read_by_the_address_a_redirect_changed_is_found_under_both
     (row,) = _record(tmp_path).values()
     assert row["url"] == FILING and row["access"] == "read"
     assert row["given_urls"] == ["https://redirect.example.com/go"]
+
+
+@pytest.mark.asyncio
+async def test_reading_grepping_or_bash_inspecting_a_materialized_file_promotes_copied_to_read(
+    tmp_path: Path, web: list[httpx.Request]
+) -> None:
+    tools = _session(tmp_path, (_hit(FILING), _hit(RELEASE), _hit(OTHER)))
+    await _use(tools, "load_skill", name="reports")
+    await _use(tools, "search_web", query="filings")
+
+    rec = _record(tmp_path)
+    await _use(tools, "materialize", resource_id=rec[FILING]["resource_id"], path="filings/10k.txt")
+    await _use(
+        tools, "materialize", resource_id=rec[RELEASE]["resource_id"], path="filings/10q.txt"
+    )
+    await _use(tools, "materialize", resource_id=rec[OTHER]["resource_id"], path="filings/8k.txt")
+    assert {url: row["access"] for url, row in _record(tmp_path).items()} == {
+        FILING: "copied",
+        RELEASE: "copied",
+        OTHER: "copied",
+    }
+
+    # 1) `read` on materialized file promotes it to `read`
+    r1 = await _use(tools, "read", path="filings/10k.txt")
+    assert not r1.is_error, r1.text_content
+    assert _record(tmp_path)[FILING]["access"] == "read"
+    assert _record(tmp_path)[RELEASE]["access"] == "copied"
+
+    # 2) `grep` on materialized file promotes it to `read`
+    r2 = await _use(tools, "grep", pattern=".", path="filings/10q.txt")
+    assert not r2.is_error, r2.text_content
+    assert _record(tmp_path)[RELEASE]["access"] == "read"
+    assert _record(tmp_path)[OTHER]["access"] == "copied"
+
+    # 3) Non-reading metadata/listing/copy/delete bash commands MUST NOT promote `copied` to `read`
+    for non_reader_cmd in (
+        "ls -la filings/8k.txt",
+        "wc -c filings/8k.txt",
+        "stat filings/8k.txt",
+        "echo filings/8k.txt",
+        "basename filings/8k.txt",
+        "dirname filings/8k.txt",
+        "find filings -name 8k.txt",
+        "cp filings/8k.txt tmp/8k_copy.txt",
+        "touch filings/8k.txt",
+        "chmod 644 filings/8k.txt",
+        "mkdir -p tmp/other && mv tmp/8k_copy.txt tmp/other/copy.txt",
+        "rm -f tmp/other/copy.txt && echo filings/8k.txt",
+    ):
+        res = await _use(tools, "bash", command=non_reader_cmd)
+        assert not res.is_error, (non_reader_cmd, res.text_content)
+        assert _record(tmp_path)[OTHER]["access"] == "copied", non_reader_cmd
+
+    # 4) Compound command where `rm` touches a copy and `cat` reads another file must not promote
+    (tmp_path / "workspace" / "tmp").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "workspace" / "tmp" / "other.txt").write_text("hi\n", encoding="utf-8")
+    (tmp_path / "workspace" / "filings" / "18k.txt").write_text("other\n", encoding="utf-8")
+    r_sub = await _use(tools, "bash", command="cat filings/18k.txt")
+    assert not r_sub.is_error, r_sub.text_content
+    assert _record(tmp_path)[OTHER]["access"] == "copied"
+
+    r_compound = await _use(tools, "bash", command="ls filings/8k.txt && cat tmp/other.txt")
+    assert not r_compound.is_error, r_compound.text_content
+    assert _record(tmp_path)[OTHER]["access"] == "copied"
+
+    # 5) Real file-reading `bash` command (`cat`) promotes it to `read`
+    r3 = await _use(tools, "bash", command="cat filings/8k.txt")
+    assert not r3.is_error, r3.text_content
+    assert _record(tmp_path)[OTHER]["access"] == "read"
+
+
+@pytest.mark.asyncio
+async def test_bash_python3_and_rm_promotion_boundaries(
+    tmp_path: Path, web: list[httpx.Request]
+) -> None:
+    tools = _session(tmp_path, (_hit(FILING), _hit(RELEASE)))
+    await _use(tools, "load_skill", name="reports")
+    await _use(tools, "search_web", query="filings")
+    rec = _record(tmp_path)
+    await _use(tools, "materialize", resource_id=rec[FILING]["resource_id"], path="filings/a.txt")
+    await _use(tools, "materialize", resource_id=rec[RELEASE]["resource_id"], path="filings/b.txt")
+
+    # Deleting a materialized file must not promote it to `read`.
+    r_rm = await _use(tools, "bash", command="rm filings/a.txt")
+    assert not r_rm.is_error, r_rm.text_content
+    assert _record(tmp_path)[FILING]["access"] == "copied"
+
+    # Reading a materialized file via python3 promotes it to `read`.
+    r_py = await _use(
+        tools,
+        "bash",
+        command="python3 -c \"print(len(open('filings/b.txt').read()))\"",
+    )
+    assert not r_py.is_error, r_py.text_content
+    assert _record(tmp_path)[RELEASE]["access"] == "read"
+    assert _record(tmp_path)[FILING]["access"] == "copied"
+
+
+@pytest.mark.asyncio
+async def test_same_batch_materialize_and_read_promotes_in_source_order(tmp_path: Path) -> None:
+    """When `materialize` and `read` execute in one batch, `read` awaits `in_source_order()`
+    before checking materialized paths so same-batch `[materialize, read]` always promotes."""
+    evidence = EvidenceLedger()
+    ledger = DeliveryLedger()
+    ledger.record_source_access("reports", RECORD)
+    environment = HostEnvironment(tmp_path)
+    scheduler = AccessScheduler()
+
+    class _PathArgs(BaseModel):
+        path: str
+
+    mat_started = asyncio.Event()
+    allow_mat_finish = asyncio.Event()
+    slot0_done = asyncio.Event()
+
+    async def mat_exec(raw: Any, runtime: Any) -> ToolResult:
+        mat_started.set()
+        await allow_mat_finish.wait()
+        return ToolResult.text(
+            "copied",
+            effects=ToolEffects(reached=(SourceReachFact("res-a", FILING, "copied"),)),
+        )
+
+    async def read_exec(raw: Any, runtime: Any) -> ToolResult:
+        return ToolResult.text("file body")
+
+    mat_tool = recording_source_access(
+        ToolDeclaration("materialize", "copy", _PathArgs).bind(mat_exec),
+        evidence=evidence,
+        ledger=ledger,
+        environment=environment,
+        scheduler=scheduler,
+        keeps_file=True,
+    )
+    read_tool = recording_source_access(
+        ToolDeclaration("read", "read", _PathArgs, read_only=True).bind(read_exec),
+        evidence=evidence,
+        ledger=ledger,
+        environment=environment,
+        scheduler=scheduler,
+        keeps_file=True,
+    )
+
+    async def run_slot0() -> ToolResult:
+        try:
+            return await mat_tool.execute(
+                _PathArgs(path="filings/10k.txt"),
+                tool_runtime(tool_name="materialize"),
+            )
+        finally:
+            slot0_done.set()
+
+    async def run_slot1() -> ToolResult:
+        return await read_tool.execute(
+            _PathArgs(path="filings/10k.txt"),
+            replace(
+                tool_runtime(tool_name="read"),
+                _in_source_order=slot0_done.wait,
+            ),
+        )
+
+    t0 = asyncio.create_task(run_slot0())
+    await mat_started.wait()
+    # Start `read` while `materialize` has NOT yet finished recording its path!
+    t1 = asyncio.create_task(run_slot1())
+    await asyncio.sleep(0)
+    allow_mat_finish.set()
+    await asyncio.gather(t0, t1)
+
+    assert evidence.source_accesses() == (SourceAccess(FILING, "res-a", "read"),)
+    written = json.loads((tmp_path / RECORD).read_text(encoding="utf-8"))
+    assert written == {"resources": [{"url": FILING, "resource_id": "res-a", "access": "read"}]}
+
+
+@pytest.mark.asyncio
+async def test_materialized_path_survives_ledger_round_trip_and_child_merge(
+    tmp_path: Path,
+) -> None:
+    """Materialized path tracking persists across turns/resumes (`durable_state`/`restore_ledger_state`)
+    and across Child→Parent merges (`merge_child_state`)."""
+
+    class _PathArgs(BaseModel):
+        path: str
+
+    environment = HostEnvironment(tmp_path)
+    scheduler = AccessScheduler()
+    ledger = DeliveryLedger()
+    ledger.record_source_access("reports", RECORD)
+
+    async def mat_exec(raw: Any, runtime: Any) -> ToolResult:
+        return ToolResult.text(
+            "copied",
+            effects=ToolEffects(reached=(SourceReachFact("res-a", FILING, "copied"),)),
+        )
+
+    async def read_exec(raw: Any, runtime: Any) -> ToolResult:
+        return ToolResult.text("file body")
+
+    # Turn 1: materialize in initial ledger and serialize durable state.
+    turn1_evidence = EvidenceLedger()
+    mat_tool = recording_source_access(
+        ToolDeclaration("materialize", "copy", _PathArgs).bind(mat_exec),
+        evidence=turn1_evidence,
+        ledger=ledger,
+        environment=environment,
+        scheduler=scheduler,
+        keeps_file=True,
+    )
+    await mat_tool.execute(_PathArgs(path="filings/10k.txt"), tool_runtime(tool_name="materialize"))
+    assert turn1_evidence.source_accesses() == (SourceAccess(FILING, "res-a", "copied"),)
+    assert "filings/10k.txt" in turn1_evidence.materialized_reaches()
+    serialized = json.loads(json.dumps(turn1_evidence.durable_state()))
+
+    # Turn 2 (resumed / follow-up): fresh EvidenceLedger restored from durable JSON promotes on `read`.
+    turn2_evidence = EvidenceLedger()
+    turn2_evidence.restore_ledger_state(serialized)
+    read_tool = recording_source_access(
+        ToolDeclaration("read", "read", _PathArgs, read_only=True).bind(read_exec),
+        evidence=turn2_evidence,
+        ledger=ledger,
+        environment=environment,
+        scheduler=scheduler,
+        keeps_file=True,
+    )
+    await read_tool.execute(_PathArgs(path="filings/10k.txt"), tool_runtime(tool_name="read"))
+    assert turn2_evidence.source_accesses() == (SourceAccess(FILING, "res-a", "read"),)
+
+    # Child→Parent merge: Child materializes a file; Parent merges child state and reads it.
+    child_evidence = EvidenceLedger()
+    child_mat = recording_source_access(
+        ToolDeclaration("materialize", "copy", _PathArgs).bind(mat_exec),
+        evidence=child_evidence,
+        ledger=ledger,
+        environment=environment,
+        scheduler=scheduler,
+        keeps_file=False,
+    )
+    await child_mat.execute(
+        _PathArgs(path="tmp/children/c1/filing.txt"), tool_runtime(tool_name="materialize")
+    )
+    parent_evidence = EvidenceLedger()
+    parent_evidence.merge_child_state(
+        json.loads(json.dumps(child_evidence.durable_state())),
+        child_session_id="child-1",
+        parent_call_id="call-1",
+    )
+    assert parent_evidence.source_accesses() == (SourceAccess(FILING, "res-a", "copied"),)
+    parent_read = recording_source_access(
+        ToolDeclaration("read", "read", _PathArgs, read_only=True).bind(read_exec),
+        evidence=parent_evidence,
+        ledger=ledger,
+        environment=environment,
+        scheduler=scheduler,
+        keeps_file=True,
+    )
+    await parent_read.execute(
+        _PathArgs(path="tmp/children/c1/filing.txt"), tool_runtime(tool_name="read")
+    )
+    assert parent_evidence.source_accesses() == (SourceAccess(FILING, "res-a", "read"),)
 
 
 @pytest.mark.asyncio

@@ -241,6 +241,7 @@ def lookup_declaration() -> ToolDeclaration:
         "citation.",
         LookupInput,
         replay_policy="replayable",
+        compactable=False,
     )
 
 

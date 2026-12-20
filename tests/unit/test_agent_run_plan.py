@@ -94,3 +94,23 @@ def test_a_plan_of_an_earlier_schema_version_is_refused() -> None:
 
     with pytest.raises(ValueError, match="schema version is not current"):
         AgentRunPlan.from_payload(stale)
+
+
+def test_agent_tool_plan_pins_compactable_and_defaults_legacy_payloads_to_true() -> None:
+    compactable = AgentRunPlan.from_tools(
+        (AgentTool("search", "Search docs.", SearchArgs, execute=_execute),),
+        model_role="query",
+        context_policy_revision="policy-1",
+    )
+    protected = AgentRunPlan.from_tools(
+        (AgentTool("search", "Search docs.", SearchArgs, execute=_execute, compactable=False),),
+        model_role="query",
+        context_policy_revision="policy-1",
+    )
+    assert compactable.digest != protected.digest
+    assert protected.tools[0].compactable is False
+    assert AgentRunPlan.from_payload(protected.canonical_payload()) == protected
+
+    legacy_payload = compactable.canonical_payload()
+    legacy_payload["tools"][0].pop("compactable")
+    assert AgentRunPlan.from_payload(legacy_payload).tools[0].compactable is True
