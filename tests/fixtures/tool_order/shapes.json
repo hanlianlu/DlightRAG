@@ -123,7 +123,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "89ebc58adf14e9cb9d628b44a0f053f53fd6174c51a3a7cb0ecd57fb60fa6cd4"
+    "plan_digest": "a21e2542118bc4b9180caf560241e3a558660433b2f40f030283a774d9eef379"
   },
   "child_asking_for_what_it_may_not_hold": {
     "bound": [
@@ -155,7 +155,7 @@
       "ask_parent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "f5a8b2c9b200b5c3e575b964300f703be5403d04b4d31b94dbb91a1e4e5afed1"
+    "plan_digest": "8cd035e10d64dff62a1931185bf28fbac4249192a43a713cca6e026f8253f385"
   },
   "child_with_connections_narrowed_away": {
     "bound": [
@@ -221,7 +221,7 @@
       "load_skill"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "e2dbcc044358e77c71ec8e1a01ce73ad094f25b3c4e8167aab41d17005f5e423"
+    "plan_digest": "4868db9072852b710e9a5add8a439b4461b8a5659d57b4380979fc0c46a66d1b"
   },
   "child_without_a_workspace": {
     "bound": [
@@ -381,7 +381,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "8673fc366454d4507248ee63866caabca016d889d864c18f9d00eb1e4a085324"
+    "plan_digest": "d7e0568491d4400b3177218da02b33eb396f9aa35c9dd3615bccc53e583bf4f6"
   },
   "everything": {
     "bound": [
@@ -480,7 +480,7 @@
       "set_skill_enabled"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "0fd00043b829671e805c7d7dd7c36c553423b7e81703f478f5efbe51e145e778"
+    "plan_digest": "2bfcf84dfca4f7842001248153bbec0b58c374f865573cef15d1e30b1515c271"
   },
   "fire_started": {
     "bound": [
@@ -575,7 +575,7 @@
       "set_skill_enabled"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "532822cb2f435b38fd5e6beee71fb797fb4f998ba3d45204a25421b9d98bd2ff"
+    "plan_digest": "84bd289bac39c8bf1b499f7b821455f2e30cae71cfc8781eed48f1b710279fa3"
   },
   "goals": {
     "bound": [
@@ -885,6 +885,6 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "2eb4cf4ce7005e12ac4cdb2bbe69a7181f443a0a347685fc7b2c04e2989d88a6"
+    "plan_digest": "78e4c276c415f10deeb3995cf00b5f636c178cc68d24419a0c438c9af92f2126"
   }
 }

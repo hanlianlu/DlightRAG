@@ -157,6 +157,11 @@
     width: 14rem;
   }
 
+  /* A table wider than the `.ds-list-width` box that holds it, so the box scrolls. */
+  .ds-scroll-x-table {
+    inline-size: 40rem;
+  }
+
   .ds-token-group { margin-bottom: var(--space-component); }
 
   .ds-token-row {

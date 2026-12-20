@@ -288,6 +288,11 @@ See previous/case.json.</div>
               <header class="dl-quote-card-head"><span>To the conversation</span><span class="dl-quote-card-title">Scheduled check</span></header>
               <div class="dl-quote-card-text">Thanks, nothing further.</div>
             </article>
+            <div class="dl-scroll-x ds-list-width" tabindex="0">
+              <table class="ds-scroll-x-table">
+                <tbody><tr><td>A block wider than its column</td><td>scrolls sideways in its own box</td><td>and the text around it never does</td></tr></tbody>
+              </table>
+            </div>
             ${fieldSpecimens('narrow')}
             ${formSpecimens('narrow')}
             ${asideSpecimens()}

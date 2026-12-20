@@ -15,6 +15,7 @@ interface MathJaxConfig {
   };
   svg?: {
     dynamicPrefix?: string;
+    displayOverflow?: 'overflow' | 'scroll' | 'linebreak' | 'scale' | 'truncate' | 'elide';
   };
   tex?: {
     inlineMath?: [string, string][];

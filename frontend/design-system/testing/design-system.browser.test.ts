@@ -952,6 +952,20 @@ it('draws a quote card as attributed words behind a rule on its leading edge, qu
   expect(other!.getBoundingClientRect().width).to.be.at.most(200);
 });
 
+it('scrolls a block wider than its column sideways in its own box, and never up and down', () => {
+  const host = document.createElement('div');
+  host.style.width = '200px';
+  host.innerHTML = '<div class="dl-scroll-x" tabindex="0"><div style="width: 600px; height: 20px"></div></div>';
+  document.body.append(host);
+  const box = host.querySelector<HTMLElement>('.dl-scroll-x')!;
+  const style = getComputedStyle(box);
+
+  expect(style.overflowX).to.equal('auto');
+  expect(style.overflowY, 'a box that scrolls one way must not scroll the other').to.equal('hidden');
+  expect(box.getBoundingClientRect().width, 'the box stays in its column').to.be.at.most(200);
+  expect(box.scrollWidth, 'the wide block scrolls inside it').to.be.greaterThan(box.clientWidth);
+});
+
 it('draws a callout as its words on the subtle surface, with a tone said by its border and surface and never by its text', () => {
   const host = document.createElement('div');
   host.style.width = '240px';

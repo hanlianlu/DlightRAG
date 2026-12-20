@@ -226,6 +226,18 @@ a.dl-btn {
     color: var(--color-on-danger);
 }
 
+/* === Scroll-x === */
+
+/* A block too wide for its column that scrolls sideways inside a box of its own, so the text around it
+ * never does: a table of an answer, a wide figure. The box is at most as wide as its column and clips
+ * the other axis, because `overflow-x: auto` alone would make that one `auto` too and the box would
+ * scroll vertically by whatever few pixels a control's invisible hit target reaches past its end. The
+ * owner gives it `tabindex="0"` so a keyboard reader can scroll it. */
+.dl-scroll-x {
+    max-inline-size: 100%;
+    overflow: auto hidden;
+}
+
 /* === Text action === */
 
 /* A control whose face is its own words: unlike `.dl-btn`, nothing is drawn around it, so it can

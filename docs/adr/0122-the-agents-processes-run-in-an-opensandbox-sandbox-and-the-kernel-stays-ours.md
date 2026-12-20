@@ -130,8 +130,13 @@ the application's environment reaches it, so there is no deny-list to maintain.
 
 The sandbox image is the application's own image (`answer.agent.sandbox.image`), so the toolchain a Run's scripts use is
 the one the application ships and there is no second image to keep in step: the interpreter and the packages the lock
-installs, `rg` and `fd` (the Dockerfile pins them and fails the build below a minimum version), `node`, `markitdown`, and
-the chart renderers `echarts-render` and `html-report`. It carries no configuration or secret (configuration is mounted
+installs, `rg` and `fd` (the Dockerfile pins them and fails the build below a minimum version), `node`, `markitdown`,
+`uv` (at the `UV_VERSION` the build already uses), and the chart renderers `echarts-render` and `html-report`. The venv
+is root-owned and read-only, so a library the image lacks is not installed into it: a process runs
+`uv run --with <package> python ...` or `uv pip install --target <directory in the workspace> <package>`, and what it
+installs, its cache included, lives under its `HOME` in the Agentspace and never in the image. That install is a fetch
+like any other and follows the Run's egress profile, so an `allowlist` deployment lets `pypi.org` and
+`files.pythonhosted.org` through. It carries no configuration or secret (configuration is mounted
 into the application's container, not baked in), and the installed package it contains is readable inside the sandbox.
 It runs as the image's `USER app` (uid 1000), the application's own, so what the Agent writes is the application's to
 read and copy; the image's own `CMD` does not run, because the SDK's default entrypoint holds the sandbox open.
@@ -228,7 +233,7 @@ scratch directory the next Run does not get, and that a Resource becomes a file 
 far the network reaches, from the profile the Run was pinned to at acceptance (`open` reaches public hosts and no
 private address, `allowlist` only the operator's domains); that what a command fetches itself is no evidence the Run can
 cite and carries none of the request headers the operator declares for a domain, so a source is cited with
-`read_resource`; what the image holds (packages such as `numpy` and commands such as `rg`, `fd` and `node`, which a test
+`read_resource`; what the image holds (packages such as `numpy` and commands such as `rg`, `fd`, `node` and `uv`, with how to install a package the image lacks into the workspace, which a test
 holds against the lock and the Dockerfile); and each read-only layer the Host declared, named by its environment
 variable. For a Run that holds Skills, the file tools add that `skills/` is a read-only copy of the activated Skills'
 files, which the Session does not carry. The `materialize` tool's own description says what copies and that data to

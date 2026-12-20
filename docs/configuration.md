@@ -1108,11 +1108,14 @@ Session notes. Reclamation follows a configured root rather than the execution
 environment, so a deployment that turns execution off still deletes trees earlier Runs left.
 
 A sandbox is the application's own image (`sandbox.image`), so the interpreter,
-the packages the built-in Skills call and `rg`/`fd` are the application's: `grep` and
+the packages the built-in Skills call, `uv` and `rg`/`fd` are the application's: `grep` and
 `find` run the `rg` and `fd` the image's `PATH` finds, and the Dockerfile pins them and
 fails the build below ripgrep 15.2.0 or fd 10.5.0
 ([Agent Sandbox Service](operations.md#agent-sandbox-service)). There are no
-settings for their paths, versions or downloads.
+settings for their paths, versions or downloads. The venv is read-only; a process that needs a
+library the image lacks installs it with `uv` into its own workspace (`uv run --with <package>`,
+or `uv pip install --target`), over the sandbox's egress, so an `allowlist` profile must allow
+`pypi.org` and `files.pythonhosted.org`.
 It mounts the Run's Agentspace read-write and each declared layer read-only (shared data a
 capability declares), every one at the absolute path the application uses. A Run's Skills are not
 layers: `load_skill` copies the Skill's files into the Agentspace under `skills/<name>/`, so no

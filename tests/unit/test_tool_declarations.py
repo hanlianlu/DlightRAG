@@ -266,6 +266,9 @@ def test_the_shell_states_its_environment_and_teaches_no_pwd_habit(tmp_path: Pat
     assert "skills" not in bash, "a layer with no variable is not the shell's to name"
     for name in (*IMAGE_PACKAGES, *IMAGE_COMMANDS):
         assert name in bash
+    assert "uv run --with <package> python" in bash
+    assert "uv pip install --target <directory in the workspace> <package>" in bash
+    assert "pypi.org and files.pythonhosted.org" in bash
     allowing = {tool.name: tool for tool in declared(ToolShape(environment=True), tmp_path)}
     assert "only the domains the operator allows" in allowing["bash"].description
     assert "format='original'" in allowing["materialize"].description
@@ -312,6 +315,13 @@ def test_the_image_facts_name_what_the_dockerfile_and_the_lock_install() -> None
         assert (
             f"/usr/local/bin/{command}" in dockerfile or f"/search-tools/{command}" in dockerfile
         ), command
+    # uv is the runtime image's own copy of the one the builder installs at UV_VERSION, so the
+    # version is decided in one place and the venv stays untouched.
+    assert "uv" in IMAGE_COMMANDS
+    assert re.search(r"^ARG UV_VERSION=\d", dockerfile, re.MULTILINE)
+    assert re.search(
+        r"^COPY --from=uv-bin /usr/local/bin/uv /usr/local/bin/uv$", dockerfile, re.MULTILINE
+    )
 
 
 def test_materialize_states_what_copies_and_that_the_copy_is_not_the_source(

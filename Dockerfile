@@ -136,6 +136,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=frontend /usr/local/bin/node /usr/local/bin/node
 COPY --from=search-tools /search-tools/fd /search-tools/rg /usr/local/bin/
+# uv, so an Agent process in a sandbox of this image can install a Python library it needs into its own
+# workspace (`uv run --with`, `uv pip install --target`) without touching the read-only venv. The version
+# is the builder's: UV_VERSION above. Its cache lives under the process's HOME, which is in the workspace.
+COPY --from=uv-bin /usr/local/bin/uv /usr/local/bin/uv
 # The least the search tools rely on (fd 10.5.0, ripgrep 15.2.0): a build that pins less fails here, not
 # in a Run.
 RUN test "$(printf '%s\n' 15.2.0 "$(rg --version | sed -n '1s/^ripgrep \([0-9.]*\).*/\1/p')" | sort -V | head -n 1)" = 15.2.0 \

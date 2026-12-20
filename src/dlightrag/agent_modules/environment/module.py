@@ -106,16 +106,20 @@ _EGRESS_FACTS: dict[EgressProfile, str] = {
 
 #: What a command's own fetch is worth, and what the sandbox image holds. The packages are the
 #: image's locked dependencies (``pyproject.toml``) and the commands are what the Dockerfile
-#: installs on its PATH; a test holds both lists against them.
+#: installs on its PATH; a test holds both lists against them. ``uv`` is how a Run adds a package
+#: the image lacks, into its own workspace.
 _FETCH_FACT = (
     "What a command fetches itself is not evidence you can cite and carries none of the "
     "request headers the operator declares for a domain"
 )
 IMAGE_PACKAGES = ("numpy", "Pillow", "openpyxl", "python-docx", "httpx")
-IMAGE_COMMANDS = ("node", "rg", "fd", "markitdown")
+IMAGE_COMMANDS = ("node", "rg", "fd", "markitdown", "uv")
 _IMAGE_FACT = (
     f"The image includes Python with packages such as {', '.join(IMAGE_PACKAGES)}, and commands "
-    f"such as {', '.join(IMAGE_COMMANDS)}."
+    f"such as {', '.join(IMAGE_COMMANDS)}. For a Python library it lacks, run "
+    "`uv run --with <package> python ...`, or `uv pip install --target <directory in the "
+    "workspace> <package>` and set PYTHONPATH; it stays in this Session's workspace, never in the "
+    "image, and the install needs the network to reach pypi.org and files.pythonhosted.org."
 )
 
 

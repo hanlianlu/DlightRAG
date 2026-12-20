@@ -17,9 +17,16 @@ function configureMathJax(): void {
     if (window.MathJax) return;
     window.MathJax = {
         loader: {paths: {fonts: `${MATHJAX_ROOT}/@mathjax`}},
-        svg: {dynamicPrefix: `${MATHJAX_ROOT}/@mathjax/mathjax-newcm-font/svg/dynamic`},
+        svg: {
+            dynamicPrefix: `${MATHJAX_ROOT}/@mathjax/mathjax-newcm-font/svg/dynamic`,
+            // A display formula wider than its column scrolls inside its own box (MathJax's stylesheet), so the
+            // answer around it never does.
+            displayOverflow: 'scroll',
+        },
         tex: {
-            inlineMath: [['$', '$'], ['\\(', '\\)']],
+            // A single `$` is never a delimiter here: lib/math.ts rewrites the formulas among
+            // the prose dollars to `\(…\)` first, so currency like "$16.99" survives.
+            inlineMath: [['\\(', '\\)']],
             displayMath: [['$$', '$$'], ['\\[', '\\]']],
             processEscapes: false,
             tags: 'all',

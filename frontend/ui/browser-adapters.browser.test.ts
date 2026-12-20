@@ -77,6 +77,7 @@ describe('cold browser adapter initialization', () => {
 
     runIdle();
     expect(window.MathJax).to.exist;
+    expect(window.MathJax?.svg?.displayOverflow, 'a wide formula scrolls in its own box').to.equal('scroll');
     expect(document.querySelector<HTMLScriptElement>('script[src*="/static/vendor/mathjax/"]') != null).to.equal(true);
     window.requestIdleCallback = originalIdle;
     window.matchMedia = originalMatchMedia;

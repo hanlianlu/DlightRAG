@@ -871,7 +871,7 @@ the Agent has no path or `bash` tools.
   bound to loopback is not reachable through `host-gateway`; the trade-off is in
   [Security](security.md#answer-resources-and-execution).
 - **The image.** A sandbox is created from `dlightrag:local`, so `docker compose build` is the
-  only build step: the image carries `rg` and `fd` at the `Dockerfile`'s pins and the same
+  only build step: the image carries `rg` and `fd` at the `Dockerfile`'s pins, `uv` at its `UV_VERSION` and the same
   interpreter, packages and chart commands the application has, and a rebuilt image is what each
   new Run's sandbox starts from. There is nothing separate to build or install for the search tools.
   The unit tests of the `grep` and `find` tools run the same executables, so a source checkout needs
@@ -880,6 +880,9 @@ the Agent has no path or `bash` tools.
   development machine installs them from its package manager (`brew install ripgrep fd`). Those
   tests skip without them on a development machine and fail under `CI`, so a gate cannot silently
   not run. Raising a pin is one edit in the `Dockerfile`, a version and its digests together.
+  The venv is read-only and has no `pip`; a Run that needs a library the image lacks installs it
+  with `uv` into its own workspace, which needs the egress to reach the package index
+  ([Egress](#egress)).
 - **Health.** `docker compose ps` shows the service healthy when it answers its own `/health`. The
   application does not probe it: `GET /health` reports `agent_sandbox` degraded while a Run is
   deferred on it and healthy again when a Run next gets a sandbox, and reports what the processes
@@ -1072,7 +1075,7 @@ trees. A sandbox is given a copy of the Skills a Run activates, in the Run's Age
 
 - **The Run profile.** Set the `sandbox_egress` [Runtime Policy](interfaces.md#runtime-policies) to
   `allowlist`, and `answer.agent.sandbox.egress_allow` to the domains Skills need, apex and
-  subdomain names each listed (`pypi.org` and `files.pythonhosted.org` for package installs).
+  subdomain names each listed (`pypi.org` and `files.pythonhosted.org` for the `uv` installs a Run makes into its workspace).
   Every other name answers NXDOMAIN and every other address is dropped. The non-public floor is in
   every policy either way.
 - **The operator overlay.** Build the egress image from `opensandbox/egress:release-1.3.1` with two

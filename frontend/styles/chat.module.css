@@ -66,7 +66,12 @@
   line-height: var(--line-height-message);
   min-width: 0;
   overflow-wrap: anywhere;
-  overflow-x: auto;
+
+  /* The answer is not a scroller: the chat area is the page's only vertical one, and what is too wide
+     scrolls sideways in a box of its own (`.dl-scroll-x`). A scroll container here would take the few
+     pixels a control's invisible hit target reaches past the answer's end, and draw a scrollbar down the
+     whole column. It stays a block formatting context, so its blocks' margins stay inside it. */
+  display: flow-root;
 }
 
 /* === Thinking (live reasoning) === */
@@ -684,9 +689,14 @@
   border-radius: var(--radius-content);
   border-spacing: 0;
   font-size: var(--font-size-detail);
-  margin: 1em 0;
+  margin: 0;
   overflow: hidden;
   width: 100%;
+}
+
+/* The box a table scrolls sideways in carries the table's own gap to the text around it. */
+.markdownContent :global(.dl-scroll-x) {
+  margin: 1em 0;
 }
 
 .markdownContent th,
