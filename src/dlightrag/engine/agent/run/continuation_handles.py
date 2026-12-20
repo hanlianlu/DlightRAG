@@ -84,6 +84,24 @@ def published_artifact_handle(record: RunArtifactRecord) -> str:
     )
 
 
+#: The mark on every message a Run appends after its transcript to state its environment (its
+#: clock, the notes it started with). Those messages are repeated byte for byte with every request
+#: of the Run and are user-role, so without the mark a model reads the last one as a new turn,
+#: or as the start of a new Run, after each tool result.
+RUN_CONTEXT_LABEL = (
+    "[Run context, repeated with every request of this Run — not a new user turn and not a new Run]"
+)
+
+
+def run_context_message(statement: str) -> str:
+    """Return one environment statement under the Run-context mark.
+
+    The mark is a constant, so the result is a function of the statement alone: it stays
+    byte-stable for as long as the statement does.
+    """
+    return f"{RUN_CONTEXT_LABEL}\n{statement}"
+
+
 def session_notes_message(records: Sequence[SessionNoteRecord]) -> str:
     """Return the one static statement that names the notes this Run started with.
 
@@ -91,17 +109,18 @@ def session_notes_message(records: Sequence[SessionNoteRecord]) -> str:
     remainder. Empty input is empty output, so a Run that bound no notes says nothing
     about memory. The statement follows the transcript, after the
     Run's own writes, so it dates its sizes to the start of the Run instead of
-    presenting them as current.
+    presenting them as current. It states what is there and does not tell the model to read
+    it: when a note is read is the goal guidance's rule, not a rule restated at every step.
     """
     if not records:
         return ""
     lines = [
-        "At the start of this Run, notes/ held these Session notes. Read one with "
-        "read(path=...) and continue it; do not re-derive what one states.",
+        "At the start of this Run, notes/ held these Session notes. They can be read again "
+        "with read(path=...); what one already states need not be re-derived.",
         "",
     ]
     lines.extend(f"- {record.relative_path} ({len(record.content)} bytes)" for record in records)
-    return "\n".join(lines)
+    return run_context_message("\n".join(lines))
 
 
 def spill_handle(spill: CommittedSpillRecord) -> str:

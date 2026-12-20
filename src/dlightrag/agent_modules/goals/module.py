@@ -64,7 +64,8 @@ workspace, its `notes/`, its published products and this conversation's earlier 
 in front of you: inspect the current state instead of redoing work an earlier round finished. \
 `tmp/` is scratch and is not carried; keep what the next round needs outside it. When work \
 remains, leave a short `notes/goal.md` handoff — what is done, what is next, and any value the \
-next round cannot cheaply re-derive — and read it before continuing a round.
+next round cannot cheaply re-derive. Read it once when a goal round begins or you take over a \
+goal, not again at every step.
 
 A Skill you loaded may say in its own words when its work is done; for a goal of that work, \
 that is what achieved means, and the objective you state names it. The host can check one part of \

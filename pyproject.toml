@@ -2,7 +2,7 @@
 
 [project]
 name = "dlightrag"
-version = "5.1.0"
+version = "5.1.1"
 description = "An agent that runs long, reads deep, and remembers — frontier RAG and durable memory, with the harness that keeps both running"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -11,8 +11,8 @@ license-files = ["LICENSE", "NOTICE"]
 maintainers = [{ name = "HanlianLyu" }, { name = "hllyu" }]
 dependencies = [
     # Standalone workspace packages
-    "dlightrag-memory==5.1.0",
-    "dlightrag-observability==5.1.0",
+    "dlightrag-memory==5.1.1",
+    "dlightrag-observability==5.1.1",
     # Built-in model providers (batteries included)
     "openai>=3.74.1",
     "anthropic>=2.23.0",

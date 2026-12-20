@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from dlightrag.engine.agent.run.continuation_handles import run_context_message
 from dlightrag.engine.agent.session.ids import SessionId
 from dlightrag.engine.ai.messages import ToolCall
 from tests.support.answer_driver import (
@@ -36,7 +37,7 @@ from tests.unit.test_answer_goldens import (  # pyright: ignore[reportPrivateUsa
 )
 
 #: What the model is sent after the transcript, last: the Run's date and time.
-_CLOCK = "Current date and time, when this Run began:"
+_CLOCK = run_context_message("Current date and time, when this Run began:")
 _FACT = "The owner wants short sentences."
 _EXPERIENCE = "A report needs a header."
 

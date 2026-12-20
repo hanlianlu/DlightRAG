@@ -431,7 +431,7 @@
       "delete_skill",
       "set_skill_enabled"
     ],
-    "control_prompt_sha256": "2c007208f5fc37cbb5d1f6dcbc71b3d56ca2525321d17c9c708f797a0c63a997",
+    "control_prompt_sha256": "66254c250f353f459fcc7a6af36b10eae853530744fe1b082d30cde771b35820",
     "declared": [
       "search_knowledge_base",
       "search_web",
@@ -528,7 +528,7 @@
       "delete_skill",
       "set_skill_enabled"
     ],
-    "control_prompt_sha256": "2c007208f5fc37cbb5d1f6dcbc71b3d56ca2525321d17c9c708f797a0c63a997",
+    "control_prompt_sha256": "66254c250f353f459fcc7a6af36b10eae853530744fe1b082d30cde771b35820",
     "declared": [
       "search_knowledge_base",
       "search_web",
@@ -594,7 +594,7 @@
       "get_goal",
       "update_goal"
     ],
-    "control_prompt_sha256": "f74a2a9f9d30c4a050d1ca6ac278e674243116439070e3a2c6e4d4ff1a893666",
+    "control_prompt_sha256": "7a0b903f0bbd2b92833ad9a687fa0665c297850a49360be1815ca9f1f22c930d",
     "declared": [
       "search_knowledge_base",
       "read_resource",

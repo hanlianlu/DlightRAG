@@ -13,6 +13,7 @@ from dlightrag.agent_modules.skills.module import SkillsModule
 from dlightrag.application.answer.context import ContextAssembler
 from dlightrag.application.answer.execution.acceptance import agent_history_input_measure
 from dlightrag.engine.agent.run.composer import compose
+from dlightrag.engine.agent.run.continuation_handles import RUN_CONTEXT_LABEL, run_context_message
 from dlightrag.engine.agent.run.errors import RunInputOverflowError
 from dlightrag.engine.agent.run.images import RunImageBudget
 from dlightrag.engine.agent.run.resources.models import ResourceManifestEntry
@@ -26,7 +27,9 @@ _WINDOW = 80_000
 #: The moment every request of a unit test states (see ``tests/unit/conftest.py``), and how it says it.
 _CLOCK = {
     "role": "user",
-    "content": "Current date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
+    "content": run_context_message(
+        "Current date and time, when this Run began: Saturday 2026-03-14 09:26 UTC."
+    ),
 }
 
 
@@ -378,7 +381,9 @@ async def test_the_clock_is_the_instant_the_runs_row_says_it_began_in_utc_to_the
     # after a takeover or a restart, hours later, states the instant it began and no other.
     stated = {
         "role": "user",
-        "content": "Current date and time, when this Run began: Friday 2026-12-18 23:05 UTC.",
+        "content": run_context_message(
+            "Current date and time, when this Run began: Friday 2026-12-18 23:05 UTC."
+        ),
     }
     assembler = composed(began=began)
     assert await clock(assembler) == await clock(assembler) == stated
@@ -441,7 +446,10 @@ async def test_a_run_for_a_person_in_a_zone_states_their_time_before_utc(
         await assembler.control_turn(evidence=EvidenceLedger(), working=WorkingContextProjection())
     ).messages
 
-    line = {"role": "user", "content": f"Current date and time, when this Run began: {stated}."}
+    line = {
+        "role": "user",
+        "content": run_context_message(f"Current date and time, when this Run began: {stated}."),
+    }
     # One line, in the same place the UTC-only one stands, and not a second message.
     assert messages[-1] == line
     assert sum("Current date and time" in str(message["content"]) for message in messages) == 1
@@ -948,6 +956,9 @@ async def test_session_notes_are_stated_once_after_the_transcript() -> None:
     assert first[-2:] == second[-2:]
     assert first[-1] == _CLOCK
     assert "notes/plan.md (12 bytes)" in first[-2]["content"]
+    # Both environment messages carry the one mark that says they are no new turn and no new Run.
+    assert first[-2]["content"].startswith(RUN_CONTEXT_LABEL)
+    assert first[-1]["content"].startswith(RUN_CONTEXT_LABEL)
     assert [message["content"] for message in first[1:-2]] == ["continue"]
     assert [message["content"] for message in second[1:-2]] == [
         "continue",

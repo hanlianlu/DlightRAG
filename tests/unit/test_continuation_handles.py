@@ -10,11 +10,13 @@ from dlightrag.engine.agent.run.continuation_handles import (
     MAX_NAMED_SESSION_NOTES,
     MAX_SESSION_NOTE_PATH_CHARS,
     MAX_SPILL_HANDLES,
+    RUN_CONTEXT_LABEL,
     SESSION_NOTE_DIRECTORY,
     compose_durable_handles,
     compose_session_notes,
     is_session_note,
     published_artifact_handle,
+    run_context_message,
     session_note_handle,
     session_notes_message,
     spill_handle,
@@ -273,4 +275,8 @@ def test_the_notes_message_names_paths_once_without_a_clock_or_run_id() -> None:
     assert message.count("At the start of this Run") == 1
     assert "notes/plan.md (1240 bytes)" in message
     assert "notes/decisions.md (310 bytes)" in message
-    assert "do not re-derive" in message
+    assert message.startswith(RUN_CONTEXT_LABEL)
+    assert message == run_context_message(message.removeprefix(f"{RUN_CONTEXT_LABEL}\n"))
+    # It states what is there; when a note is read is the goal guidance's rule, not a command here.
+    assert "read(path=...)" in message
+    assert "continue it" not in message

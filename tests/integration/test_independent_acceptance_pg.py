@@ -45,6 +45,7 @@ from dlightrag.application.policies.service import RuntimePolicies
 from dlightrag.application.runs import RunService
 from dlightrag.application.web_conversations.models import ConversationHistoryPageRequest
 from dlightrag.application.web_conversations.service import WebConversationService
+from dlightrag.engine.agent.run.continuation_handles import run_context_message
 from tests.integration.test_answer_run_api_pg import (
     _Capabilities,  # pyright: ignore[reportPrivateUsage]
     _CapabilityView,  # pyright: ignore[reportPrivateUsage]
@@ -617,7 +618,7 @@ async def test_a_goal_command_that_is_a_new_conversations_first_act_starts_its_r
             timezone=accepted.timezone,
         ).control_turn(evidence=EvidenceLedger(), working=WorkingContextProjection())
     ).messages[-1]
-    assert clock["content"] == (
+    assert clock["content"] == run_context_message(
         "Current date and time, when this Run began: Saturday 2026-03-14 17:26 Asia/Shanghai "
         "(UTC+08:00), which is Saturday 2026-03-14 09:26 UTC."
     )

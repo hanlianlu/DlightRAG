@@ -343,7 +343,7 @@ id with another effort is a conflict rather than a replay. [ADR 0014](adr/0014-c
 owns the decision.
 
 `timezone` is a fact of the request and no setting of its owner: no owner holds one, and nothing of it is written to
-Profile Memory. A Run that is given one has one line of clock at the end of its request, after the transcript: the
+Profile Memory. A Run that is given one has one line of clock at the end of its request, after the transcript (under the Run-context mark that says it is no new turn and no new Run): the
 owner's local time first (its weekday, date and time, the zone and its offset at that moment) and then the same moment in
 UTC; one that is given none states UTC alone. Names are the
 database's own, case and all, which is what a browser reports: the Web sends

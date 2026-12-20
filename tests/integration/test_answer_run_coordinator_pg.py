@@ -2805,7 +2805,7 @@ def _has_searched(messages: Any) -> bool:
         if (
             message["role"] == "user"
             and isinstance(message["content"], str)
-            and not message["content"].startswith("Current date and time")
+            and "Current date and time" not in message["content"]
         ):
             return False
     return False

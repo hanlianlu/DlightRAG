@@ -29,7 +29,7 @@
                 "role": "user"
               },
               {
-                "content": "Current date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
+                "content": "[Run context, repeated with every request of this Run — not a new user turn and not a new Run]\nCurrent date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
                 "role": "user"
               }
             ],
@@ -109,7 +109,7 @@
                 "role": "user"
               },
               {
-                "content": "Current date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
+                "content": "[Run context, repeated with every request of this Run — not a new user turn and not a new Run]\nCurrent date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
                 "role": "user"
               }
             ],
@@ -1415,7 +1415,7 @@
                 "role": "user"
               },
               {
-                "content": "Current date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
+                "content": "[Run context, repeated with every request of this Run — not a new user turn and not a new Run]\nCurrent date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
                 "role": "user"
               }
             ],
@@ -2742,7 +2742,7 @@
                 "role": "user"
               },
               {
-                "content": "Current date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
+                "content": "[Run context, repeated with every request of this Run — not a new user turn and not a new Run]\nCurrent date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
                 "role": "user"
               }
             ],
@@ -4090,7 +4090,7 @@
                 "role": "user"
               },
               {
-                "content": "Current date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
+                "content": "[Run context, repeated with every request of this Run — not a new user turn and not a new Run]\nCurrent date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
                 "role": "user"
               }
             ],
@@ -5459,7 +5459,7 @@
                 "role": "user"
               },
               {
-                "content": "Current date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
+                "content": "[Run context, repeated with every request of this Run — not a new user turn and not a new Run]\nCurrent date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
                 "role": "user"
               }
             ],
@@ -6849,7 +6849,7 @@
                 "role": "user"
               },
               {
-                "content": "Current date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
+                "content": "[Run context, repeated with every request of this Run — not a new user turn and not a new Run]\nCurrent date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
                 "role": "user"
               }
             ],
@@ -8260,7 +8260,7 @@
                 "role": "user"
               },
               {
-                "content": "Current date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
+                "content": "[Run context, repeated with every request of this Run — not a new user turn and not a new Run]\nCurrent date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
                 "role": "user"
               }
             ],
@@ -9543,7 +9543,7 @@
                 "role": "user"
               },
               {
-                "content": "Current date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
+                "content": "[Run context, repeated with every request of this Run — not a new user turn and not a new Run]\nCurrent date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
                 "role": "user"
               }
             ],
@@ -9626,7 +9626,7 @@
                 "role": "user"
               },
               {
-                "content": "Current date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
+                "content": "[Run context, repeated with every request of this Run — not a new user turn and not a new Run]\nCurrent date and time, when this Run began: Saturday 2026-03-14 09:26 UTC.",
                 "role": "user"
               }
             ],

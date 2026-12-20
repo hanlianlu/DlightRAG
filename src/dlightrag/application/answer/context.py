@@ -11,7 +11,10 @@ from dlightrag.agent_modules.profile_memory.memory import standing_memory_messag
 from dlightrag.application.answer.prompts.agent import agent_control_prompt
 from dlightrag.application.answer.resources.admission import is_image_resource
 from dlightrag.engine.agent.context import ContextAuthority, ContextContribution, ContextProjector
-from dlightrag.engine.agent.run.continuation_handles import session_notes_message
+from dlightrag.engine.agent.run.continuation_handles import (
+    run_context_message,
+    session_notes_message,
+)
 from dlightrag.engine.agent.run.errors import RunInputOverflowError
 from dlightrag.engine.agent.run.request_context import ComposedTurn
 from dlightrag.engine.agent.run.resources.models import ResourceManifestEntry
@@ -50,7 +53,10 @@ def _clock_message(moment: datetime.datetime, zone_name: str | None) -> dict[str
     if zone is not None:
         local = utc.astimezone(zone)
         stated = f"{local:%A %Y-%m-%d %H:%M} {zone_name} (UTC{_offset(local)}), which is {stated}"
-    return {"role": "user", "content": f"Current date and time, when this Run began: {stated}."}
+    return {
+        "role": "user",
+        "content": run_context_message(f"Current date and time, when this Run began: {stated}."),
+    }
 
 
 def _zone(name: str | None) -> ZoneInfo | None:

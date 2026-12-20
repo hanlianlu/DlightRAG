@@ -870,7 +870,8 @@ Entry, and what the Run composes for itself after the transcript, in this order:
 the Session-notes statement, the question's Resource manifest and attached images,
 memory, text from outside held as reference (the Skill catalog, the Connections'
 server guidance, the messages other conversations sent), and the Run's date and
-time. All of it is byte-stable for the Run (a Tool's usage text travels in its
+time (the notes statement and the date and time open with the one Run-context mark, so a
+repeated user-role message is not read as a new turn or a new Run). All of it is byte-stable for the Run (a Tool's usage text travels in its
 description, with the Tool definitions) but for memory, which is made again when the
 Run loads a Skill (see [Session Memory Pass](#session-memory-pass)); it follows the
 transcript, so the prefix a provider cached is unaffected. Last comes the lane of
@@ -954,7 +955,13 @@ never copies its parent Run's. The notes are laid down into the Run's own
 Agentspace Epoch and recorded in its Agentspace Inventory before the first request, so a
 conversation, its forks, and every later turn of the Session read the same set.
 Every request of a Run or Child Session that holds the `write` tool carries one
-static list of the notes the Run started with ([Prefix Cache](#prefix-cache)).
+static list of the notes the Run started with ([Prefix Cache](#prefix-cache)). The list
+states which notes `notes/` held at the start of the Run and that `read(path=...)` reads
+one again; it does not tell the Agent to read them. When a note is read is the goal
+guidance's rule (`notes/goal.md` once, when a goal round begins or the Agent takes over).
+Like the Run's clock, the message opens with the Run-context mark
+(`RUN_CONTEXT_LABEL`: repeated with every request of this Run, not a new user turn and not
+a new Run), because it is a user-role message that follows each tool result.
 A Session whose plane cannot be read, a note
 the plane refuses for budget, and a promotion that fails are degradations
 recorded on the Run's trace: a Run always proceeds, because a Run that cannot

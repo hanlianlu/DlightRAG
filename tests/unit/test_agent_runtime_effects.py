@@ -2041,7 +2041,7 @@ async def test_each_request_extends_the_previous_transcript_prefix() -> None:
     assert prefixes == [2, 4]
     assert len(first) - 2 == len(second) - 4 == 1
     assert json.dumps(second[:2]) == json.dumps(first[:2])
-    assert str(first[-1]["content"]).startswith("Current date and time, when this Run began:")
+    assert "Current date and time, when this Run began:" in str(first[-1]["content"])
     # The admitted passage arrived inside the Tool result, not as a re-rendered pack.
     tool_messages = [message for message in second if message.get("role") == "tool"]
     assert "one grounded fact" in str(tool_messages[-1]["content"])
@@ -2396,7 +2396,7 @@ async def test_a_follow_up_run_extends_the_previous_runs_last_request_on_the_wir
     assert '"title"' not in json.dumps(earlier["tools"])
     # The earlier Run's own statements close its last request: its memory, then its date and time.
     assert earlier["messages"][-2]["content"] == memory
-    assert earlier["messages"][-1]["content"].startswith("Current date and time")
+    assert "Current date and time" in earlier["messages"][-1]["content"]
     cut = len(earlier["messages"]) - 2
     assert json.dumps(later["messages"][:cut]) == json.dumps(earlier["messages"][:cut])
     assert later["messages"][cut]["role"] == "assistant"
