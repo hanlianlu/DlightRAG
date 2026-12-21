@@ -323,13 +323,19 @@ def fenced_control_ack(store: AgentRunStore, session: RunSession) -> ControlAckn
 
 
 async def restore_durable_evidence(prepared: Any, repository: Any, session_id: SessionId) -> None:
-    """Restore the latest durable Evidence state into the live ledger."""
-    loader = getattr(repository, "load_latest_evidence", None)
-    if loader is None or prepared is None:
-        return
-    latest = await loader(session_id)
-    if latest is None:
+    """Restore this Run's durable Evidence state, or inherit Session source access on follow-up Runs."""
+    if prepared is None:
         return
     import json as _json
 
-    prepared.evidence.restore_ledger_state(_json.loads(latest.content.decode("utf-8")))
+    loader = getattr(repository, "load_latest_evidence", None)
+    if loader is not None:
+        latest = await loader(session_id)
+        if latest is not None:
+            prepared.evidence.restore_ledger_state(_json.loads(latest.content.decode("utf-8")))
+            return
+    branch_loader = getattr(repository, "load_branch_evidence", None)
+    if branch_loader is not None:
+        prior = await branch_loader(session_id)
+        if prior is not None:
+            prepared.evidence.inherit_session_state(_json.loads(prior.content.decode("utf-8")))

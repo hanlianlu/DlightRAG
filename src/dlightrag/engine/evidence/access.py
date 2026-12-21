@@ -165,6 +165,59 @@ def _by_url(source: SourceAccess) -> str:
     return source.url
 
 
+def merge_source_accesses(*groups: Iterable[SourceAccess]) -> tuple[SourceAccess, ...]:
+    """Merge multiple ``SourceAccess`` snapshots into one deduplicated Session-level view.
+
+    Sources sharing any address (canonical URL or alias in ``given_urls``) collapse into one entry
+    holding the furthest access tier (``read`` > ``copied`` > ``excerpt``) and the union of all
+    known addresses.
+    """
+    items = [item for group in groups for item in group]
+    if not items:
+        return ()
+    parent: dict[str, str] = {}
+
+    def find(address: str) -> str:
+        parent.setdefault(address, address)
+        while parent[address] != address:
+            parent[address] = parent[parent[address]]
+            address = parent[address]
+        return address
+
+    for item in items:
+        for address in (item.url, *item.given_urls):
+            parent[find(address)] = find(item.url)
+    buckets: dict[str, list[SourceAccess]] = {}
+    for item in items:
+        buckets.setdefault(find(item.url), []).append(item)
+    merged: list[SourceAccess] = []
+    for bucket in buckets.values():
+        furthest = min(
+            bucket,
+            key=lambda entry: (
+                ACCESS_ORDER.index(entry.access),
+                entry.url,
+                entry.resource_id or "",
+            ),
+        )
+        all_urls = {
+            address for entry in bucket for address in (entry.url, *entry.given_urls) if address
+        }
+        resource_id = furthest.resource_id or next(
+            (entry.resource_id for entry in bucket if entry.resource_id),
+            None,
+        )
+        merged.append(
+            SourceAccess(
+                url=furthest.url,
+                resource_id=resource_id,
+                access=furthest.access,
+                given_urls=tuple(sorted(all_urls - {furthest.url})),
+            )
+        )
+    return tuple(sorted(merged, key=_by_url))
+
+
 def _is_http(address: str) -> bool:
     parts = urlsplit(address)
     return parts.scheme in ("http", "https") and bool(parts.netloc)
@@ -178,5 +231,6 @@ __all__ = [
     "SourceReach",
     "access_by_address",
     "access_record",
+    "merge_source_accesses",
     "source_accesses",
 ]

@@ -911,3 +911,54 @@ def test_the_record_a_skill_reads_and_the_one_a_result_keeps_are_one_statement()
     )
 
     assert json.loads(record_bytes(sources)) == {"resources": access_record(sources)}
+
+
+async def test_session_branch_inherits_source_access_and_materialized_without_importing_passages() -> (
+    None
+):
+    from types import SimpleNamespace
+
+    from dlightrag.engine.agent.run.execution.operations import restore_durable_evidence
+    from dlightrag.engine.agent.session.ids import SessionId
+    from dlightrag.engine.evidence.access import SourceReach
+    from dlightrag.engine.evidence.ledger import EvidenceLedger
+    from dlightrag.engine.evidence.model import Admission
+
+    # Run 1: reads FILING, materializes RELEASE (copied), and sees OTHER as search excerpt.
+    run1 = EvidenceLedger()
+    run1.add(Admission((_passage(OTHER, resource_id="res-other"),)))
+    run1.note_reach(SourceReach("res-filing", FILING, "read"))
+    copied_release = SourceReach("res-release", RELEASE, "copied")
+    run1.note_reach(copied_release)
+    run1.note_materialized("sources/release.html", copied_release)
+    run1_bytes = json.dumps(run1.durable_state()).encode("utf-8")
+
+    # Run 2 on the same Session branch: own run has no snapshot yet, so restore_durable_evidence
+    # falls back to load_branch_evidence and inherits Session-level access + materialized paths
+    # while keeping Run 2's own passages/citations completely empty.
+    class _Repo:
+        async def load_latest_evidence(self, session_id: SessionId) -> None:
+            return None
+
+        async def load_branch_evidence(self, session_id: SessionId) -> Any:
+            return SimpleNamespace(content=run1_bytes)
+
+    run2 = EvidenceLedger()
+    await restore_durable_evidence(SimpleNamespace(evidence=run2), _Repo(), SessionId.new())
+
+    assert list(run2.passages) == []
+    assert run2.row_count == 0
+    by_url = {entry.url: entry.access for entry in run2.source_accesses()}
+    assert by_url == {FILING: "read", RELEASE: "copied", OTHER: "excerpt"}
+    assert "sources/release.html" in run2.materialized_reaches()
+
+    # Promoting the inherited materialized copy in Run 2 upgrades RELEASE from copied -> read.
+    run2.note_reach(SourceReach("res-release", RELEASE, "read"))
+    promoted = {entry.url: entry.access for entry in run2.source_accesses()}
+    assert promoted == {FILING: "read", RELEASE: "read", OTHER: "excerpt"}
+
+    # Round-trip Run 2 durable_state -> restore_ledger_state preserves inherited Session accesses.
+    recovered = EvidenceLedger()
+    recovered.restore_ledger_state(run2.durable_state())
+    assert list(recovered.passages) == []
+    assert {entry.url: entry.access for entry in recovered.source_accesses()} == promoted

@@ -9,7 +9,7 @@ none.
 from collections.abc import Mapping
 from typing import Any, cast
 
-from dlightrag.engine.evidence.access import SourceReach
+from dlightrag.engine.evidence.access import SourceAccess, SourceReach
 from dlightrag.engine.evidence.model import (
     ChildLineage,
     EvidenceItem,
@@ -114,6 +114,31 @@ def reach_from_json(value: object) -> SourceReach:
     return SourceReach(
         resource_id=_str(_get(data, "resource_id"), "resource_id"),
         url=_str(_get(data, "url"), "url"),
+        access=access,
+        given_urls=tuple(_str(item, "given_urls") for item in cast(list[Any], given)),
+    )
+
+
+def access_to_json(source: SourceAccess) -> Json:
+    return {
+        "url": source.url,
+        "resource_id": source.resource_id,
+        "access": source.access,
+        "given_urls": list(source.given_urls),
+    }
+
+
+def access_from_json(value: object) -> SourceAccess:
+    data = _mapping(value, "source_access")
+    access = _get(data, "access")
+    if access not in ("read", "copied", "excerpt"):
+        raise ValueError("source_access has an unknown access")
+    given = data.get("given_urls", [])
+    if not isinstance(given, list):
+        raise ValueError("evidence given_urls must be a list")
+    return SourceAccess(
+        url=_str(_get(data, "url"), "url"),
+        resource_id=_optional_str(data.get("resource_id"), "resource_id"),
         access=access,
         given_urls=tuple(_str(item, "given_urls") for item in cast(list[Any], given)),
     )

@@ -505,6 +505,29 @@
           }
         }
       }
+    },
+    {
+      "provider": "openai",
+      "model": "MiniMax-M4",
+      "base_url": "https://api.minimax.cn/v1",
+      "profile": {
+        "context_window_tokens": 1000000,
+        "max_input_tokens": null,
+        "max_output_tokens": 262144,
+        "supports_images": true,
+        "reasoning": {
+          "format": "openai",
+          "levels": {
+            "off": null,
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+          }
+        }
+      }
     }
   ]
 }

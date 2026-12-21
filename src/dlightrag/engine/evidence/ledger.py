@@ -7,9 +7,16 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, Protocol, cast
 
-from dlightrag.engine.evidence.access import SourceAccess, SourceReach, source_accesses
+from dlightrag.engine.evidence.access import (
+    SourceAccess,
+    SourceReach,
+    merge_source_accesses,
+    source_accesses,
+)
 from dlightrag.engine.evidence.citations.indexer import CitationIndexer
 from dlightrag.engine.evidence.codec import (
+    access_from_json,
+    access_to_json,
     graph_from_json,
     item_to_json,
     passage_from_json,
@@ -127,6 +134,10 @@ class EvidenceLedger:
         #: Workspace relative paths holding materialized copies of public sources, kept durably so
         #: later reads across turns, resumes, or Child→Parent merges promote ``copied`` to ``read``.
         self._materialized: dict[str, SourceReach] = {}
+        #: Public source accesses inherited from earlier Runs on the same Session branch, kept
+        #: separate from this Run's own passages so citations remain Run-scoped while source
+        #: access records remain Session-scoped (ADR 0107).
+        self._session_accesses: tuple[SourceAccess, ...] = ()
         self._seen_passages: set[str] = set()
         self._seen_graph: dict[GraphKind, set[str]] = {"entity": set(), "relationship": set()}
         self._image_budget = image_budget
@@ -179,6 +190,7 @@ class EvidenceLedger:
             and not self._source_ids
             and not self._reaches
             and not self._materialized
+            and not self._session_accesses
         )
 
     def note_reach(self, reach: SourceReach) -> None:
@@ -216,7 +228,22 @@ class EvidenceLedger:
 
     def source_accesses(self) -> tuple[SourceAccess, ...]:
         """Every public source this ledger's Session reached, and the furthest way it did."""
-        return source_accesses(self._passages, self._reaches.values())
+        current = source_accesses(self._passages, self._reaches.values())
+        if not self._session_accesses:
+            return current
+        return merge_source_accesses(self._session_accesses, current)
+
+    def inherit_session_state(self, state: Mapping[str, Any]) -> None:
+        """Inherit Session-level public source accesses and materialized paths from an earlier Run.
+
+        Preserves the current Run's own citation numbering and passages untouched while carrying
+        forward every URL the Session branch already read, copied, or excerpted (ADR 0107).
+        """
+        passages, _, _, reaches, materialized, prior_session = _decode_state(state)
+        inherited = merge_source_accesses(prior_session, source_accesses(passages, reaches))
+        self._session_accesses = merge_source_accesses(self._session_accesses, inherited)
+        for path, reach in materialized.items():
+            self._materialized.setdefault(path, reach)
 
     def pending_row_count(self) -> int:
         """Return how many admitted items no Tool result has frozen yet, and one would render."""
@@ -246,6 +273,11 @@ class EvidenceLedger:
                 if self._materialized
                 else {}
             ),
+            **(
+                {"session_accesses": [access_to_json(item) for item in self._session_accesses]}
+                if self._session_accesses
+                else {}
+            ),
         }
 
     def citation_handles(self, *, matching: Iterable[PassageItem] | None = None) -> list[str]:
@@ -268,13 +300,14 @@ class EvidenceLedger:
 
     def restore_ledger_state(self, state: Mapping[str, Any]) -> None:
         """Replace the ledger with durable Session-recovered state."""
-        passages, graph, source_ids, reaches, materialized = _decode_state(state)
+        passages, graph, source_ids, reaches, materialized, session_access = _decode_state(state)
         self._passages = passages
         self._entities = [item for item in graph if item.kind == "entity"]
         self._relationships = [item for item in graph if item.kind == "relationship"]
         self._source_ids = source_ids
         self._reaches = {_reach_key(reach): reach for reach in reaches}
         self._materialized = materialized
+        self._session_accesses = session_access
         self._seen_passages = {item.key for item in passages}
         self._seen_graph = {
             "entity": {_graph_identity(item) for item in self._entities},
@@ -306,7 +339,7 @@ class EvidenceLedger:
         spawn intent, so the parent's ordinary fenced evidence settlement persists the
         merge atomically with the ToolResult.
         """
-        passages, graph, _, reaches, materialized = _decode_state(state)
+        passages, graph, _, reaches, materialized, _ = _decode_state(state)
         for reach in reaches:
             self.note_reach(reach)
         for path, reach in materialized.items():
@@ -701,6 +734,7 @@ def _decode_state(
     dict[tuple[str, str, str], str],
     list[SourceReach],
     dict[str, SourceReach],
+    tuple[SourceAccess, ...],
 ]:
     if state.get("revision") != EVIDENCE_SCHEMA_REVISION:
         raise ValueError("evidence state is of another revision")
@@ -732,12 +766,16 @@ def _decode_state(
         if not isinstance(raw_path, str) or not raw_path.strip():
             raise ValueError("evidence state has a malformed materialized path")
         materialized[raw_path] = reach_from_json(raw_reach)
+    session_accesses_json = state.get("session_accesses", [])
+    if not isinstance(session_accesses_json, list):
+        raise ValueError("evidence state is malformed")
     return (
         [passage_from_json(item) for item in cast(list[Any], passages_json)],
         [graph_from_json(item) for item in cast(list[Any], graph_json)],
         source_ids,
         [reach_from_json(item) for item in cast(list[Any], reaches_json)],
         materialized,
+        tuple(access_from_json(item) for item in cast(list[Any], session_accesses_json)),
     )
 
 

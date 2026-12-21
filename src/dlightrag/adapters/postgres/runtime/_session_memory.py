@@ -315,6 +315,8 @@ WITH RECURSIVE first_entry AS (
 )
 """
 
+BRANCH_RUNS_CTE = _BRANCH_RUNS
+
 # What the Runs before one Run recorded, on the branch it continues, of the Skills they activated and
 # the documents they read (ADR 0057): the settlements of ``load_skill``, which state an activation, and
 # of ``read`` calls on a file under ``skills/``, which state the lines they returned. Only the

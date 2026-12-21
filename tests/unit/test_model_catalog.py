@@ -273,6 +273,16 @@ def test_packaged_catalog_revision_is_derived_from_models() -> None:
             "openai",
             _KIMI_LEVELS,
         ),
+        (
+            "openai",
+            "MiniMax-M4",
+            "https://api.minimax.cn/v1",
+            1_000_000,
+            None,
+            262_144,
+            "openai",
+            {**_OPENAI_LEVELS, "off": None},
+        ),
     ],
 )
 def test_packaged_catalogue_contains_requested_endpoint_profiles(

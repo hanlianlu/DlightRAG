@@ -30,6 +30,7 @@ from dlightrag.adapters.postgres.core._errors import guard_payload, is_transient
 from dlightrag.adapters.postgres.core._operations import ConnectionPool
 from dlightrag.adapters.postgres.core._pool import pg_pool
 from dlightrag.adapters.postgres.runtime._lease import hold_run_lease
+from dlightrag.adapters.postgres.runtime._session_memory import BRANCH_RUNS_CTE
 from dlightrag.adapters.postgres.runtime.run_blob_store import (
     BlobSizeConflict,
     write_complete_blob,
@@ -300,6 +301,19 @@ WHERE owner_id = $1 AND run_id = $2 AND session_id = $3
 ORDER BY created_at DESC, result_ordinal DESC
 LIMIT 1
 """
+
+_SELECT_BRANCH_LATEST_EVIDENCE = f"""
+{BRANCH_RUNS_CTE}
+SELECT evidence.session_id::text, evidence.intent_id::text, evidence.result_ordinal,
+       evidence.content_digest, evidence.locator_digest, evidence.content, evidence.locator
+FROM dlightrag_answer_evidence AS evidence
+WHERE evidence.owner_id = $1
+  AND evidence.session_id = $2
+  AND evidence.run_id < $3::uuid
+  AND evidence.run_id IN (SELECT run_id FROM ancestry WHERE run_id IS NOT NULL)
+ORDER BY evidence.run_id DESC, evidence.created_at DESC, evidence.result_ordinal DESC
+LIMIT 1
+"""  # noqa: S608 - interpolates only the trusted BRANCH_RUNS_CTE constant
 
 _SELECT_LATEST_EVIDENCE_DIGEST = """
 SELECT content_digest
@@ -1157,13 +1171,34 @@ class PGAgentSessionRepository:
         )
 
     async def load_latest_evidence(self, session_id: SessionId) -> OpaqueEvidenceWrite | None:
-        """Return the Session's latest durable Evidence ledger snapshot (adapter read)."""
+        """Return this Run's latest durable Evidence ledger snapshot (adapter read)."""
         async with self._connection() as conn:
             row = await conn.fetchrow(
                 _SELECT_LATEST_EVIDENCE,
                 self._owner_id,
                 self._run_id,
                 _uuid(session_id.value),
+            )
+        if row is None:
+            return None
+        return OpaqueEvidenceWrite(
+            session_id=str(row["session_id"]),
+            intent_id=str(row["intent_id"]),
+            result_ordinal=int(row["result_ordinal"]),
+            content_digest=str(row["content_digest"]),
+            locator_digest=str(row["locator_digest"]),
+            content=bytes(row["content"]),
+            locator=bytes(row["locator"]),
+        )
+
+    async def load_branch_evidence(self, session_id: SessionId) -> OpaqueEvidenceWrite | None:
+        """Return the latest durable Evidence snapshot from an ancestor Run on the same branch."""
+        async with self._connection() as conn:
+            row = await conn.fetchrow(
+                _SELECT_BRANCH_LATEST_EVIDENCE,
+                self._owner_id,
+                _uuid(session_id.value),
+                self._run_id,
             )
         if row is None:
             return None
