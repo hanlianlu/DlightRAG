@@ -57,6 +57,7 @@ from dlightrag.adapters.postgres.runtime._child import (
     _LOCK_CHILD_SESSION,
     _LOCK_CONTROL_RUN,
     _NEXT_CONTROL_SEQUENCE,
+    _SELECT_AGENT_TRANSCRIPT_ENTRY,
     _SELECT_AGENT_TRANSCRIPT_LANE,
     _SELECT_AGENT_TRANSCRIPT_RUN,
     _SELECT_PENDING_CHILD_CONTROLS,
@@ -2979,7 +2980,7 @@ def _transcript_message(
             "at": at,
         }
     if entry_type == "assistant_message":
-        return {
+        assistant: dict[str, Any] = {
             "sequence": sequence,
             "role": "assistant",
             "content": payload.get("content") or "",
@@ -2987,6 +2988,25 @@ def _transcript_message(
             "tool_calls": list(payload.get("tool_calls") or ()),
             "at": at,
         }
+        if isinstance(payload.get("stop_reason"), str):
+            assistant["stop_reason"] = payload["stop_reason"]
+        if isinstance(payload.get("usage"), Mapping):
+            assistant["usage"] = dict(payload["usage"])
+        if payload.get("cost") is not None:
+            assistant["cost"] = payload["cost"]
+        return assistant
+    if entry_type == "compaction":
+        compaction: dict[str, Any] = {
+            "sequence": sequence,
+            "role": "compaction",
+            "content": str(payload.get("summary") or ""),
+            "at": at,
+        }
+        if isinstance(payload.get("covered_through_sequence"), int):
+            compaction["covered_through_sequence"] = payload["covered_through_sequence"]
+        if isinstance(payload.get("first_retained_sequence"), int):
+            compaction["first_retained_sequence"] = payload["first_retained_sequence"]
+        return compaction
     if entry_type == "tool_result":
         outcome = str(payload.get("outcome") or "failed")
         stored_facts = payload.get("facts")
@@ -3702,6 +3722,40 @@ class PGRunStore(
                 if message is not None:
                     messages.append(message)
             return tuple(messages)
+
+        return await self._run_read(_operation)
+
+    async def load_agent_transcript_entry(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        session_id: str,
+        sequence: int,
+    ) -> dict[str, Any] | None:
+        """Load one single stored transcript entry by `(session_id, sequence)` for lazy detail inspection."""
+        owner = _require_owner(owner_id)
+        run_uuid = parse_run_id(run_id)
+        session_uuid = parse_run_id(session_id)
+        if run_uuid is None or session_uuid is None or sequence < 1:
+            return None
+
+        async def _operation(conn: Any) -> dict[str, Any] | None:
+            row = await conn.fetchrow(
+                _SELECT_AGENT_TRANSCRIPT_ENTRY,
+                owner,
+                run_uuid,
+                session_uuid,
+                int(sequence),
+            )
+            if row is None:
+                return None
+            return _transcript_message(
+                payload_json=row["payload_json"],
+                entry_type=str(row["entry_type"]),
+                sequence=int(row["sequence"]),
+                timestamp=row["timestamp"],
+            )
 
         return await self._run_read(_operation)
 

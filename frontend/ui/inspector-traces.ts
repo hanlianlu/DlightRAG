@@ -152,6 +152,8 @@ export class DlInspectorTraces extends LightElement {
   #overviewAbort: AbortController | null = null;
   /** Whether the reader unfolded the narrow dossier; a refresh leaves their choice where it was. */
   #overviewOpen = false;
+  /** Whether the reader collapsed the wide dossier column to give the trajectory full width. */
+  #wideOverviewCollapsed = false;
   #searchSteps: readonly RunStep[] = [];
   #searchNextBefore: string | null = null;
   #searchMatched = 0;
@@ -717,6 +719,14 @@ export class DlInspectorTraces extends LightElement {
             ${switcher}${loading}
             <div class=${styles.agentPane}>${page}</div>
           </div>
+        ` : this.#wideOverviewCollapsed && this.#query.trim() === '' ? html`
+          <div class=${styles.narrowPane}>
+            ${panel === null ? nothing : html`
+              <div class=${styles.narrowPanel}>${this.#collapsedWideOverview()}</div>
+            `}
+            ${switcher}${loading}
+            <div class=${styles.agentPane}>${page}</div>
+          </div>
         ` : html`
           <div class=${styles.widePane}>
             ${panel === null ? nothing : html`
@@ -735,16 +745,49 @@ export class DlInspectorTraces extends LightElement {
     return narrow ? this.#narrowOverview() : this.#wideOverview();
   }
 
-  /** The wide Run panel: a 44px band (title and the one summary line) over the dossier. */
+  /** The wide Run panel: a 44px band (title, summary, and collapse button) over the dossier. */
   #wideOverview(): TemplateResult {
     return html`
       <section class=${styles.overview} data-overview aria-labelledby="run-overview-title">
         <div class=${styles.overviewHeader} data-overview-band>
           <span class=${styles.overviewTitle} data-overview-title id="run-overview-title">${msg(OVERVIEW.source, {id: OVERVIEW.id})}</span>
           <span class=${styles.overviewSummary} data-overview-summary>${this.#overviewSummary()}</span>
+          <button
+            type="button"
+            class="dl-text-action ${styles.overviewCollapseBtn}"
+            data-toggle-overview
+            aria-label=${msg('Collapse overview', {id: 'tracesPanel.collapseOverview'})}
+            title=${msg('Collapse overview', {id: 'tracesPanel.collapseOverview'})}
+            @click=${() => {
+              this.#wideOverviewCollapsed = true;
+              this.requestUpdate();
+            }}
+          >${icon('panel-collapse', {size: 'xs'})}</button>
         </div>
         <div class=${styles.overviewBody} data-overview-body>${this.#overviewBody()}</div>
       </section>
+    `;
+  }
+
+  /** Compact single-line Run bar when the wide overview column is collapsed for full-width traces. */
+  #collapsedWideOverview(): TemplateResult {
+    return html`
+      <div class=${styles.overviewCollapsedBar} data-overview>
+        <button
+          type="button"
+          class="dl-text-action"
+          data-toggle-overview
+          aria-label=${msg('Expand overview', {id: 'tracesPanel.expandOverview'})}
+          @click=${() => {
+            this.#wideOverviewCollapsed = false;
+            this.requestUpdate();
+          }}
+        >
+          ${icon('panel-expand', {size: 'xs'})}
+          <span class=${styles.overviewTitle} data-overview-title>${msg(OVERVIEW.source, {id: OVERVIEW.id})}</span>
+        </button>
+        <span class=${styles.overviewSummary} data-overview-summary>${this.#overviewSummary()}</span>
+      </div>
     `;
   }
 

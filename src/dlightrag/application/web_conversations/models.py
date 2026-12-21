@@ -690,15 +690,23 @@ class WebConversationSchemaError(RuntimeError):
 
 
 class SessionHeadReclaimer(Protocol):
-    """Removes a Session's committed workspace trees once the Session or its workspace is gone.
+    """Owns on-disk access to a Session's committed workspace trees.
 
-    The pointer rows cascade with the Session; the trees on disk need an owner that knows the
-    layout. Reclamation is best-effort: a failed deletion of files must not make the
-    conversation deletion fail, and it is logged with the Session it left; the orphan sweep
-    (which removes the head trees of a Session whose row is gone) finishes it after its threshold.
+    Reclaims trees once the Session or its workspace is gone, and reads manifest-verified
+    snapshot bytes for read-only Agentspace inspection and export.
     """
 
     async def reclaim_session(self, *, owner_id: str, session_id: str) -> None: ...
+    async def read_snapshot_file(
+        self,
+        *,
+        owner_id: str,
+        session_id: str,
+        run_id: str,
+        relative_path: str,
+        size: int,
+        digest: str,
+    ) -> bytes | None: ...
 
 
 class WebConversationStore(Protocol):
@@ -729,6 +737,9 @@ class WebConversationStore(Protocol):
     async def agentspace_snapshot_files(
         self, principal_id: str, conversation_id: str, run_id: str
     ) -> tuple[AgentspaceFile, ...] | None: ...
+    async def agentspace_snapshot_session_files(
+        self, principal_id: str, conversation_id: str, run_id: str
+    ) -> tuple[str, tuple[AgentspaceFile, ...]] | None: ...
     async def agentspace_file_versions(
         self, principal_id: str, conversation_id: str, relative_path: str
     ) -> tuple[AgentspaceFileVersion, ...] | None: ...

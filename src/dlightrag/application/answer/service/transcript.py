@@ -201,7 +201,67 @@ def public_transcript_message(
         facts = message.get("facts")
         if isinstance(facts, Mapping):
             projected["facts"] = mask_reader_strings(dict(facts), reader)
+    if role == "compaction":
+        if isinstance(message.get("covered_through_sequence"), int):
+            projected["covered_through_sequence"] = int(message["covered_through_sequence"])
+        if isinstance(message.get("first_retained_sequence"), int):
+            projected["first_retained_sequence"] = int(message["first_retained_sequence"])
     return projected
+
+
+def public_transcript_entry_detail(
+    message: Mapping[str, Any],
+    *,
+    reader: ReaderView,
+) -> dict[str, Any]:
+    """Full on-demand inspection view for one transcript entry, with ReaderView-masked tool arguments."""
+    masked = masked_store_message(message, reader=reader, mask_tool_arguments=True)
+    role = str(masked.get("role") or "")
+    detail: dict[str, Any] = {
+        "sequence": int(masked.get("sequence") or 0),
+        "role": role,
+        "content": str(masked.get("content") or ""),
+    }
+    if masked.get("at") is not None:
+        detail["at"] = str(masked["at"])
+    if role == "assistant":
+        calls: list[dict[str, Any]] = []
+        for call in masked.get("tool_calls") or ():
+            if not isinstance(call, Mapping):
+                continue
+            fn = call.get("function") if isinstance(call.get("function"), Mapping) else None
+            entry: dict[str, Any] = {
+                "id": call.get("id"),
+                "name": call.get("name") or (fn.get("name") if fn is not None else None),
+                "arguments": call.get("arguments")
+                if "arguments" in call
+                else (fn.get("arguments") if fn is not None else None),
+            }
+            if call.get("argument_error") is not None:
+                entry["argument_error"] = call["argument_error"]
+            calls.append(entry)
+        detail["tool_calls"] = calls
+        reasoning = str(masked.get("reasoning") or "")
+        if reasoning.strip():
+            detail["reasoning"] = reader(reasoning)[:PUBLIC_REASONING_MAX_CHARS]
+        if isinstance(masked.get("stop_reason"), str):
+            detail["stop_reason"] = masked["stop_reason"]
+        if isinstance(masked.get("usage"), Mapping):
+            detail["usage"] = dict(masked["usage"])
+        if masked.get("cost") is not None:
+            detail["cost"] = masked["cost"]
+    elif role == "tool":
+        detail["tool_call_id"] = str(masked.get("tool_call_id") or "")
+        detail["name"] = str(masked.get("name") or "")
+        detail["is_error"] = bool(masked.get("is_error"))
+        if isinstance(masked.get("facts"), Mapping):
+            detail["facts"] = dict(masked["facts"])
+    elif role == "compaction":
+        if isinstance(masked.get("covered_through_sequence"), int):
+            detail["covered_through_sequence"] = int(masked["covered_through_sequence"])
+        if isinstance(masked.get("first_retained_sequence"), int):
+            detail["first_retained_sequence"] = int(masked["first_retained_sequence"])
+    return detail
 
 
 def project_timeline_messages(

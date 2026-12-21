@@ -1688,6 +1688,46 @@ class AgentspaceReclaimer:
                 exc_info=True,
             )
 
+    async def read_snapshot_file(
+        self,
+        *,
+        owner_id: str,
+        session_id: str,
+        run_id: str,
+        relative_path: str,
+        size: int,
+        digest: str,
+    ) -> bytes | None:
+        """Read one manifest-verified file from a committed Session snapshot, or None if absent.
+
+        Delegates to :func:`read_head_file` off the event loop so path traversal, symlinks,
+        excluded top-level directories (``skills/``, ``notes/``, ``tmp/``), and digest drift
+        are all refused by the same invariant the runtime uses for cross-conversation copies.
+        """
+        try:
+            return await asyncio.to_thread(
+                read_head_file,
+                self._root,
+                owner_id,
+                session_id,
+                run_id,
+                relative_path,
+                size=size,
+                digest=digest,
+            )
+        except FileNotFoundError:
+            return None
+        except AgentspaceIntegrityError:
+            logger.warning(
+                "Refused Agentspace snapshot file %s for Session %s Run %s due to integrity check",
+                relative_path,
+                session_id,
+                run_id,
+                extra={"owner_id": owner_id},
+                exc_info=True,
+            )
+            return None
+
 
 def agentspace_reclaimer(
     *,

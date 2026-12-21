@@ -48,8 +48,9 @@
   .overviewColumn {
     border-inline-end: 1px solid var(--color-divider);
     display: flex;
-    flex: 0 0 40%;
+    flex: 0 0 34%;
     flex-direction: column;
+    max-inline-size: 24rem;
     min-height: 0;
     min-width: 0;
     overflow-y: auto;
@@ -138,6 +139,20 @@
 
   .overviewSummary {
     composes: subject from './step-row.module.css';
+  }
+
+  .overviewCollapseBtn {
+    flex: none;
+    margin-inline-start: auto;
+  }
+
+  .overviewCollapsedBar {
+    align-items: center;
+    border-block-end: 1px solid var(--color-border-subtle);
+    display: flex;
+    gap: var(--space-tight);
+    min-block-size: var(--control-hit-target);
+    min-inline-size: 0;
   }
 
   .overviewBody {

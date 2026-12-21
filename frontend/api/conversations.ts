@@ -375,6 +375,9 @@ const activityMessage = v.pipe(
     /** The model's reasoning for this assistant message, masked at the server edge and bounded there.
      *  Left out of every message that is not an assistant turn, and of a page that does not state it. */
     reasoning: v.optional(v.string()),
+    /** Compaction checkpoint bounds when role is `compaction`. */
+    covered_through_sequence: v.optional(v.number()),
+    first_retained_sequence: v.optional(v.number()),
   }),
   v.transform((w) => ({
     /** Where the message sits in its Session: the cursor of the page before it. */
@@ -390,6 +393,8 @@ const activityMessage = v.pipe(
     isError: w.is_error ?? false,
     at: w.at ?? null,
     reasoning: w.reasoning ?? '',
+    ...(w.covered_through_sequence !== undefined ? {coveredThroughSequence: w.covered_through_sequence} : {}),
+    ...(w.first_retained_sequence !== undefined ? {firstRetainedSequence: w.first_retained_sequence} : {}),
   })),
 );
 export type ActivityMessage = Omit<v.InferOutput<typeof activityMessage>, 'agent'> & {
@@ -1234,6 +1239,68 @@ export async function readAgentspaceSnapshot(
   return parseWire(response, agentspaceSnapshotDetail);
 }
 
+export interface AgentspaceFileContent {
+  readonly mediaType: string;
+  readonly totalBytes: number;
+  readonly truncated: boolean;
+  readonly isText: boolean;
+  readonly text: string | null;
+  readonly url: string;
+  readonly downloadUrl: string;
+}
+
+/** Same-origin URL for one read-only file inside a committed Agentspace snapshot. */
+export function agentspaceFileUrl(
+  conversationId: string,
+  runId: string,
+  relativePath: string,
+  options: {download?: boolean} = {},
+): string {
+  const id = encodeURIComponent(conversationId);
+  const run = encodeURIComponent(runId);
+  const params = new URLSearchParams({path: relativePath});
+  if (options.download) params.set('download', '1');
+  return `/web/api/conversations/${id}/workspace/snapshots/${run}/file?${params}`;
+}
+
+/** Same-origin URL for a read-only ZIP archive of one committed Agentspace snapshot. */
+export function agentspaceArchiveUrl(conversationId: string, runId: string): string {
+  const id = encodeURIComponent(conversationId);
+  const run = encodeURIComponent(runId);
+  return `/web/api/conversations/${id}/workspace/snapshots/${run}/archive`;
+}
+
+/** Read one file's read-only preview content and metadata from an Agentspace snapshot. */
+export async function readAgentspaceFileContent(
+  conversationId: string,
+  runId: string,
+  relativePath: string,
+  signal?: AbortSignal,
+): Promise<AgentspaceFileContent> {
+  const url = agentspaceFileUrl(conversationId, runId, relativePath);
+  const downloadUrl = agentspaceFileUrl(conversationId, runId, relativePath, {download: true});
+  const response = await fetch(url, {signal});
+  if (!response.ok) throw await apiError(response);
+  const mediaType =
+    response.headers.get('x-agentspace-media-type')
+    ?? response.headers.get('content-type')?.split(';')[0]?.trim()
+    ?? 'application/octet-stream';
+  const totalBytes = Number.parseInt(response.headers.get('x-agentspace-total-bytes') ?? '', 10);
+  const truncated = response.headers.get('x-agentspace-truncated') === '1';
+  const isText = response.headers.get('x-agentspace-is-text') === '1';
+  const isImage = mediaType.toLowerCase().startsWith('image/');
+  const text = isText && !isImage ? await response.text() : null;
+  return {
+    mediaType,
+    totalBytes: Number.isFinite(totalBytes) ? totalBytes : (text?.length ?? 0),
+    truncated,
+    isText,
+    text,
+    url,
+    downloadUrl,
+  };
+}
+
 /** Which settled Run changed one Agentspace path, oldest first. */
 export async function readAgentspaceFileHistory(
   conversationId: string,
@@ -1409,9 +1476,85 @@ async function readActivityPage(
   signal?: AbortSignal,
 ): Promise<ActivityPage> {
   const suffix = query.size > 0 ? `?${query.toString()}` : '';
-  const response = await fetch(`/web/api/answer/${encodeURIComponent(runId)}/transcript${suffix}`, {signal});
+  const response = await fetch(
+    `/web/api/answer/${encodeURIComponent(runId)}/transcript${suffix}`,
+    {signal, cache: 'no-store'},
+  );
   const page = await parseWire(response, activityPage);
   return {...page, messages: readAgents(page.messages)};
+}
+
+export interface ActivityToolCallDetail {
+  readonly id: string | null;
+  readonly name: string | null;
+  readonly arguments: unknown;
+  readonly argumentError: string | null;
+}
+
+export interface ActivityEntryDetail {
+  readonly sequence: number;
+  readonly role: string;
+  readonly content: string;
+  readonly at: string | null;
+  readonly reasoning: string | null;
+  readonly stopReason: string | null;
+  readonly toolCalls: readonly ActivityToolCallDetail[];
+  readonly usage: Readonly<Record<string, unknown>> | null;
+}
+
+const activityToolCallDetail = v.pipe(
+  v.object({
+    id: v.optional(v.nullable(v.string())),
+    name: v.optional(v.nullable(v.string())),
+    arguments: v.optional(v.unknown()),
+    argument_error: v.optional(v.nullable(v.string())),
+  }),
+  v.transform((w): ActivityToolCallDetail => ({
+    id: w.id ?? null,
+    name: w.name ?? null,
+    arguments: w.arguments,
+    argumentError: w.argument_error ?? null,
+  })),
+);
+
+const activityEntryDetail = v.pipe(
+  v.object({
+    sequence: v.number(),
+    role: v.string(),
+    content: v.optional(v.string()),
+    at: v.optional(v.nullable(v.string())),
+    reasoning: v.optional(v.nullable(v.string())),
+    stop_reason: v.optional(v.nullable(v.string())),
+    tool_calls: v.optional(v.array(activityToolCallDetail)),
+    usage: v.optional(v.nullable(v.record(v.string(), v.unknown()))),
+  }),
+  v.transform((w): ActivityEntryDetail => ({
+    sequence: w.sequence,
+    role: w.role,
+    content: w.content ?? '',
+    at: w.at ?? null,
+    reasoning: w.reasoning ?? null,
+    stopReason: w.stop_reason ?? null,
+    toolCalls: w.tool_calls ?? [],
+    usage: w.usage ?? null,
+  })),
+);
+
+/** Lazy on-demand detail for one transcript entry: ReaderView-masked tool arguments and turn usage. */
+export async function getAnswerActivityEntryDetail(
+  runId: string,
+  childSessionId: string | null,
+  sequence: number,
+  signal?: AbortSignal,
+): Promise<ActivityEntryDetail> {
+  const query = new URLSearchParams();
+  if (childSessionId !== null) query.set('child', childSessionId);
+  const suffix = query.size > 0 ? `?${query.toString()}` : '';
+  const response = await fetch(
+    `/web/api/answer/${encodeURIComponent(runId)}/transcript/${sequence}${suffix}`,
+    {signal, cache: 'no-store'},
+  );
+  return parseWire(response, activityEntryDetail);
 }
 
 /** The messages of one agent's transcript that hold the reader's words, oldest first. */

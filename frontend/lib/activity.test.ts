@@ -4,7 +4,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {RUN_AGENT} from '../lib/agent-id.ts';
 import type {ActivityMessage} from '../api/conversations.ts';
-import {joinActivity, projectActivity, type ActivityStep} from './activity.ts';
+import {
+  activityTurnIndex,
+  extractAgentspacePath,
+  filterActivitySteps,
+  joinActivity,
+  projectActivity,
+  summarizeActivitySteps,
+  type ActivityStep,
+} from './activity.ts';
 
 const OBJECTIVE = 'Check the key evidence: the termination clause and the penalty cap';
 
@@ -337,4 +345,42 @@ test('the conclusion keeps the reasoning that produced the words it folds', () =
     objective: '', running: false, controls: [], brief: 'the last word',
   });
   assert.deepEqual(elsewhere.map((step) => step.kind), ['say', 'brief']);
+});
+
+test('projectActivity projects compaction checkpoints, turn batches, category filters, and Agentspace paths', () => {
+  const messages = numbered(1, [
+    assistant('', ['a', 'read'], ['b', 'write']),
+    result('a', 'read', 'ok'),
+    result('b', 'write', 'boom', true),
+    {
+      role: 'compaction',
+      content: 'Compacted summary.',
+      agent: RUN_AGENT,
+      agentLabel: null,
+      snippet: '',
+      toolCalls: [],
+      toolCallId: '',
+      name: '',
+      isError: false,
+      at: null,
+      reasoning: '',
+      coveredThroughSequence: 3,
+      firstRetainedSequence: 4,
+    },
+  ]);
+
+  const steps = projectActivity(messages, settled);
+  const counts = summarizeActivitySteps(steps);
+  assert.deepEqual(counts, {all: 3, tools: 2, thinking: 0, failed: 1, compaction: 1});
+  assert.deepEqual(filterActivitySteps(steps, 'failed').map((step) => step.key), ['tool:b']);
+  assert.deepEqual(filterActivitySteps(steps, 'compaction').map((step) => step.key), ['compaction:4']);
+
+  const turns = activityTurnIndex(messages);
+  assert.deepEqual(turns.get('tool:a'), {turn: 1, turnToolCount: 2, turnFirst: true, toolName: 'read'});
+  assert.deepEqual(turns.get('tool:b'), {turn: 1, turnToolCount: 2, turnFirst: false, toolName: 'write'});
+
+  assert.equal(extractAgentspacePath('write', 'artifacts/report.md'), 'artifacts/report.md');
+  assert.equal(extractAgentspacePath('read', '', {path: './scripts/model.py'}), 'scripts/model.py');
+  assert.equal(extractAgentspacePath('read', 'skills/secret/SKILL.md'), null);
+  assert.equal(extractAgentspacePath('bash', 'artifacts/report.md'), null);
 });

@@ -634,6 +634,89 @@ async def read_conversation_agentspace_snapshot(
 
 
 @router.get(
+    "/conversations/{conversation_id}/workspace/snapshots/{run_id}/file",
+)
+async def read_conversation_agentspace_snapshot_file(
+    conversation_id: UUID,
+    run_id: str,
+    request: Request,
+    path: Annotated[str, Query(min_length=1, max_length=1024)],
+    download: bool = False,
+    service: WebConversationService = Depends(get_web_conversation_service),
+) -> Response:
+    """Serve one read-only file from a committed Agentspace snapshot."""
+    reader = await request_reader(request)
+    item = await service.agentspace_file_content(
+        _user(request),
+        str(conversation_id),
+        run_id,
+        path,
+        reader=reader,
+        download=download,
+    )
+    if item is None:
+        raise HTTPException(status_code=404, detail="Workspace file not found")
+    etag = f'"{item.content_digest[:16]}-{reader.tag}-{"dl" if download else "pv"}"'
+    if request.headers.get("if-none-match") == etag:
+        return Response(
+            status_code=status.HTTP_304_NOT_MODIFIED,
+            headers={"ETag": etag, "Cache-Control": "private, no-cache"},
+        )
+    headers: dict[str, str] = {
+        "Cache-Control": "private, no-cache",
+        "ETag": etag,
+        "X-Content-Type-Options": "nosniff",
+        "X-Agentspace-Media-Type": item.media_type,
+        "X-Agentspace-Total-Bytes": str(item.total_bytes),
+        "X-Agentspace-Truncated": "1" if item.truncated else "0",
+        "X-Agentspace-Is-Text": "1" if item.is_text else "0",
+    }
+    media_type = item.media_type
+    if download:
+        headers["Content-Disposition"] = _attachment_content_disposition(item.filename)
+    elif media_type.startswith("image/"):
+        if media_type == "image/svg+xml":
+            headers["Content-Security-Policy"] = INERT_SVG_CSP
+    elif item.is_text:
+        # Inline text previews are always served as text/plain so direct browser opens
+        # cannot execute embedded HTML/script on this origin; the SPA renders from X-Agentspace-Media-Type.
+        media_type = "text/plain; charset=utf-8"
+    else:
+        headers["Content-Disposition"] = _attachment_content_disposition(item.filename)
+    return Response(content=item.content, media_type=media_type, headers=headers)
+
+
+@router.get(
+    "/conversations/{conversation_id}/workspace/snapshots/{run_id}/archive",
+)
+async def download_conversation_agentspace_snapshot_archive(
+    conversation_id: UUID,
+    run_id: str,
+    request: Request,
+    service: WebConversationService = Depends(get_web_conversation_service),
+) -> Response:
+    """Download a read-only ZIP archive of all carried files in one Agentspace snapshot."""
+    reader = await request_reader(request)
+    archive = await service.agentspace_snapshot_archive(
+        _user(request),
+        str(conversation_id),
+        run_id,
+        reader=reader,
+    )
+    if archive is None:
+        raise HTTPException(status_code=404, detail="Workspace snapshot not found")
+    return Response(
+        content=archive,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": _attachment_content_disposition(f"agentspace-{run_id[:8]}.zip"),
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get(
     "/conversations/{conversation_id}/workspace/files",
     response_model=AgentspaceFileHistory,
 )

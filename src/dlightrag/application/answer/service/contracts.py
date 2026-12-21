@@ -423,6 +423,15 @@ class AnswerRunRepository(AnswerRunAcceptor[RuntimeRunCreation], Protocol):
         since: int | None = None,
     ) -> tuple[Mapping[str, Any], ...]: ...
 
+    async def load_agent_transcript_entry(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        session_id: str,
+        sequence: int,
+    ) -> Mapping[str, Any] | None: ...
+
     async def search_run_transcript(
         self,
         *,

@@ -386,7 +386,7 @@ WITH bodied AS (
       ON child.owner_id = e.owner_id AND child.run_id = e.run_id
      AND child.child_session_id = e.session_id
     WHERE e.owner_id = $1 AND e.run_id = $2
-      AND e.entry_type IN ('user_message', 'assistant_message', 'tool_result', 'control_message', 'delivery_warning')
+      AND e.entry_type IN ('user_message', 'assistant_message', 'tool_result', 'control_message', 'delivery_warning', 'compaction')
       AND ($3::uuid IS NULL OR e.session_id = $3)
       AND ($4::bigint IS NULL OR e.sequence < $4)
       AND ($6::bigint IS NULL OR e.sequence > $6)
@@ -482,6 +482,14 @@ JOIN dlightrag_agent_session_entries AS entry
   ON entry.owner_id = $1 AND entry.run_id = $2
  AND entry.session_id = wanted.session_id AND entry.sequence = wanted.sequence
 ORDER BY wanted.sequence
+"""
+
+_SELECT_AGENT_TRANSCRIPT_ENTRY = """
+SELECT sequence, entry_type, timestamp, payload_json
+FROM dlightrag_agent_session_entries
+WHERE owner_id = $1 AND run_id = $2 AND session_id = $3 AND sequence = $4
+  AND entry_type IN ('user_message', 'assistant_message', 'tool_result', 'control_message', 'delivery_warning', 'compaction')
+LIMIT 1
 """
 
 _AGENT_TRANSCRIPT_TAIL = """, matched AS (

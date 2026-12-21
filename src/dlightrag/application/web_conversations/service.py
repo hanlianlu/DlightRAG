@@ -4,11 +4,15 @@
 import asyncio
 import datetime
 import hashlib
+import io
 import logging
+import mimetypes
 import re
+import zipfile
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
 from typing import Any, Literal, Protocol, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -66,6 +70,7 @@ from dlightrag.application.schedules.model import (
 from dlightrag.application.web_conversations.transcript import message_wake_prompt
 from dlightrag.engine.agent.run.bindings import RunConnectionBinding
 from dlightrag.engine.agent.run.resources.models import ResourceInput
+from dlightrag.engine.agent.skill_protection import ReaderView
 from dlightrag.engine.ai.media import thumbnail_bytes
 from dlightrag.engine.runtime.contracts import RunKind
 from dlightrag.engine.runtime.records import (
@@ -256,8 +261,93 @@ _HISTORY_THUMBNAIL_MIN_PX = 64
 _PRUNE_INTERVAL_SECONDS = 60 * 60
 #: The Inspector's snapshot page: enough lineage to inspect a goal, bounded like other pages.
 _WORKSPACE_SNAPSHOT_PAGE = 50
+#: Inline preview ceiling for text files in Agentspace so large logs/CSVs never freeze the browser.
+_AGENTSPACE_PREVIEW_MAX_BYTES = 512 * 1024
+#: Upper bound on an on-demand Agentspace snapshot ZIP export.
+_AGENTSPACE_ARCHIVE_MAX_BYTES = 128 * 1024 * 1024
 _PRUNE_BATCH_SIZE = 500
 _NEW_CONVERSATION_NAMESPACE = UUID("9c0e62a5-a12c-45b2-8aeb-474fc2237cdf")
+
+_AGENTSPACE_MEDIA_TYPES: Mapping[str, str] = {
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".txt": "text/plain",
+    ".log": "text/plain",
+    ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values",
+    ".json": "application/json",
+    ".jsonl": "application/x-ndjson",
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".css": "text/css",
+    ".xml": "application/xml",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+    ".toml": "application/toml",
+    ".py": "text/x-python",
+    ".ts": "text/typescript",
+    ".tsx": "text/typescript",
+    ".js": "text/javascript",
+    ".jsx": "text/javascript",
+    ".mjs": "text/javascript",
+    ".sql": "application/sql",
+    ".sh": "text/x-shellscript",
+    ".bash": "text/x-shellscript",
+    ".rs": "text/x-rust",
+    ".go": "text/x-go",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".pdf": "application/pdf",
+}
+
+
+def _guess_agentspace_media_type(relative_path: str) -> str:
+    suffix = PurePosixPath(relative_path).suffix.lower()
+    if suffix in _AGENTSPACE_MEDIA_TYPES:
+        return _AGENTSPACE_MEDIA_TYPES[suffix]
+    guessed, _encoding = mimetypes.guess_type(relative_path)
+    return guessed or "application/octet-stream"
+
+
+def _prepare_agentspace_bytes(raw: bytes, *, reader: ReaderView) -> tuple[bytes, bool]:
+    """Decode UTF-8 text when possible and enforce the protected-Skill ReaderView gate."""
+    if b"\x00" in raw:
+        return raw, False
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw, False
+    if reader.withholds:
+        masked = reader(text)
+        if masked is not text:
+            return masked.encode("utf-8"), True
+    return raw, True
+
+
+def _build_snapshot_zip(entries: Sequence[tuple[str, bytes]]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for relative_path, payload in entries:
+            archive.writestr(relative_path, payload)
+    return buffer.getvalue()
+
+
+@dataclass(frozen=True, slots=True)
+class AgentspaceFileContent:
+    """One read-only file served from a committed Agentspace snapshot."""
+
+    relative_path: str
+    filename: str
+    media_type: str
+    content_digest: str
+    total_bytes: int
+    content: bytes
+    is_text: bool
+    truncated: bool = False
 
 
 def _is_image_mime(mime_type: str | None) -> bool:
@@ -563,6 +653,103 @@ class WebConversationService:
         return await self._store.agentspace_file_versions(
             principal_id, conversation_id, relative_path
         )
+
+    async def agentspace_file_content(
+        self,
+        user: UserContext | None,
+        conversation_id: str,
+        run_id: str,
+        relative_path: str,
+        *,
+        reader: ReaderView,
+        download: bool = False,
+    ) -> AgentspaceFileContent | None:
+        """Read one manifest-verified file's bytes from a committed Agentspace snapshot."""
+        heads = self._workspace_heads
+        if heads is None:
+            return None
+        principal_id = owner_id_from_user(user)
+        resolved = await self._store.agentspace_snapshot_session_files(
+            principal_id, conversation_id, run_id
+        )
+        if resolved is None:
+            return None
+        session_id, files = resolved
+        target = next((item for item in files if item.relative_path == relative_path), None)
+        if target is None:
+            return None
+        raw = await heads.read_snapshot_file(
+            owner_id=principal_id,
+            session_id=session_id,
+            run_id=run_id,
+            relative_path=target.relative_path,
+            size=target.size_bytes,
+            digest=target.content_digest,
+        )
+        if raw is None:
+            return None
+        content, is_text = await asyncio.to_thread(_prepare_agentspace_bytes, raw, reader=reader)
+        total_bytes = len(content)
+        truncated = False
+        if not download and is_text and total_bytes > _AGENTSPACE_PREVIEW_MAX_BYTES:
+            content = (
+                content[:_AGENTSPACE_PREVIEW_MAX_BYTES]
+                .decode("utf-8", errors="ignore")
+                .encode("utf-8")
+            )
+            truncated = True
+        filename = PurePosixPath(target.relative_path).name or "file"
+        return AgentspaceFileContent(
+            relative_path=target.relative_path,
+            filename=filename,
+            media_type=_guess_agentspace_media_type(target.relative_path),
+            content_digest=target.content_digest,
+            total_bytes=total_bytes,
+            content=content,
+            is_text=is_text,
+            truncated=truncated,
+        )
+
+    async def agentspace_snapshot_archive(
+        self,
+        user: UserContext | None,
+        conversation_id: str,
+        run_id: str,
+        *,
+        reader: ReaderView,
+    ) -> bytes | None:
+        """Build an on-demand read-only ZIP archive of one committed Agentspace snapshot."""
+        heads = self._workspace_heads
+        if heads is None:
+            return None
+        principal_id = owner_id_from_user(user)
+        resolved = await self._store.agentspace_snapshot_session_files(
+            principal_id, conversation_id, run_id
+        )
+        if resolved is None:
+            return None
+        session_id, files = resolved
+        entries: list[tuple[str, bytes]] = []
+        accumulated = 0
+        for item in files:
+            if accumulated + item.size_bytes > _AGENTSPACE_ARCHIVE_MAX_BYTES:
+                break
+            raw = await heads.read_snapshot_file(
+                owner_id=principal_id,
+                session_id=session_id,
+                run_id=run_id,
+                relative_path=item.relative_path,
+                size=item.size_bytes,
+                digest=item.content_digest,
+            )
+            if raw is None:
+                continue
+            payload, _is_text = await asyncio.to_thread(
+                _prepare_agentspace_bytes, raw, reader=reader
+            )
+            accumulated += len(payload)
+            entries.append((item.relative_path, payload))
+        return await asyncio.to_thread(_build_snapshot_zip, entries)
 
     async def reset_agentspace(self, user: UserContext | None, conversation_id: str) -> bool:
         """Forget the files of the conversation's Session; refused while the Session works.

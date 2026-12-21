@@ -1,39 +1,52 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-/** The Agentspace Inspector: the files this conversation's Agent works in, as the Runs that settled
- * them left them — one restorable copy per settled Run, what each copy changed, and one file's
- * versions.
+/** The Agentspace Inspector: read-only interoperable explorer for the files this conversation's
+ *  Agent works in — defaulting directly to the latest snapshot's folder tree with snapshot version
+ *  switching, smart read-only previews (Markdown, JSON, CSV, code, image, sandboxed HTML),
+ *  version diffs, file history, single-file downloads, and snapshot ZIP export.
  *
- * Every read comes from the durable registers (`web_conversation_*` and
- * `dlightrag_session_workspace_*`): the panel never walks a filesystem and never shows bytes, only
- * the manifest the delivery path itself trusts. The reader opens one copy in place, opens one file's
- * versions as a second grain under a back row, and resets the agentspace when the conversation is at
- * rest — reset is refused while a Run holds the Session.
- *
- * The durable registers and the wire keep their `workspace` names ([ADR 0075]); the reader's words
- * are Agentspace and Run.
+ *  Every read comes from the durable registers (`web_conversation_*` and
+ *  `dlightrag_session_workspace_*`) and manifest-verified snapshot blobs through `ReaderView`:
+ *  the panel never walks a filesystem and never edits bytes.
  */
 
 import {msg, str} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import {repeat} from 'lit/directives/repeat.js';
 import {
-  type ConversationAgentspace,
-  readConversationAgentspace,
+  agentspaceArchiveUrl,
+  readAgentspaceFileContent,
   readAgentspaceFileHistory,
   readAgentspaceSnapshot,
+  readConversationAgentspace,
   resetConversationAgentspace,
   type AgentspaceChange,
   type AgentspaceChangeCounts,
   type AgentspaceFile,
+  type AgentspaceFileContent,
   type AgentspaceFileVersion,
   type AgentspaceSnapshot,
+  type ConversationAgentspace,
 } from '../api/conversations.ts';
 import {ApiError} from '../api/wire.ts';
 import {icon} from '../design-system/index.ts';
 import {getLocale} from '../i18n/locale.ts';
+import {
+  agentspacePreviewKind,
+  buildAgentspaceTree,
+  defaultExpandedDirs,
+  formatJsonPreview,
+  type AgentspacePreviewKind,
+  type AgentspaceTreeNode,
+} from '../lib/agentspace-tree.ts';
 import {capitalized, recentDay, shortDate, timeOfDay} from '../lib/date-format.ts';
 import {formatFileSize} from '../lib/file-size.ts';
 import {LightElement, StoreController} from '../lib/lit-host.ts';
+import {
+  collapseDiffHunks,
+  diffTextLines,
+  parseCsvPreview,
+  type LineDiffResult,
+} from '../lib/text-diff.ts';
 import {productionHandles, type AppHandles} from '../stores/app-handles.ts';
 import styles from '../styles/inspector-agentspace.module.css';
 import {requestToast} from './toast-request.ts';
@@ -42,16 +55,13 @@ const _NO_CONVERSATION = 'Open a conversation to see its Agentspace.';
 const _LOADING = 'Reading the Agentspace…';
 const _FAILED = 'The Agentspace could not be read.';
 const _RETRY = 'Try again';
-const _LEDE = 'The files the agent works in during this conversation. Each finished Run keeps a copy; open one to see what it changed.';
 const _EMPTY = 'Nothing is saved yet. The files of the first answer to finish appear here.';
 const _BRANCHES = 'Branches';
 const _READING_COPY = 'Reading this saved copy…';
 const _COPY_FAILED = 'This saved copy could not be read.';
 const _NO_FILES = 'This copy carried no files.';
-const _CHANGED_HEADING = 'Changed in this Run';
 const _NO_CHANGED = 'No file changed in this Run.';
 const _HISTORY_LEDE = 'Every saved copy that carried this file, oldest first.';
-const _BACK = 'Back to saved copies';
 const _NO_HISTORY = 'No saved copy carried this file.';
 const _READING_HISTORY = 'Reading this file’s versions…';
 const _HISTORY_FAILED = 'This file’s versions could not be read.';
@@ -81,8 +91,122 @@ export interface AgentspaceRunOpenDetail {
   runId: string;
 }
 
-function byPath(left: AgentspaceFile, right: AgentspaceFile): number {
-  return left.relativePath < right.relativePath ? -1 : left.relativePath > right.relativePath ? 1 : 0;
+type FileTab = 'preview' | 'diff' | 'versions';
+type TreeFilter = 'all' | 'changed';
+
+/** Safe, dependency-free inline markdown formatting (bold, italic, inline code, links). */
+function renderInlineMarkdown(text: string): TemplateResult[] {
+  const out: TemplateResult[] = [];
+  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\((https?:\/\/[^)\s]+)\))/g;
+  let last = 0;
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index ?? 0;
+    if (start > last) out.push(html`${text.slice(last, start)}`);
+    const token = match[0];
+    if (token.startsWith('`') && token.endsWith('`')) {
+      out.push(html`<code class=${styles.mdInlineCode}>${token.slice(1, -1)}</code>`);
+    } else if (token.startsWith('**') && token.endsWith('**')) {
+      out.push(html`<strong>${token.slice(2, -2)}</strong>`);
+    } else if (token.startsWith('[')) {
+      const closeBracket = token.indexOf('](');
+      const label = token.slice(1, closeBracket);
+      const href = match[2] ?? '';
+      out.push(html`<a href=${href} target="_blank" rel="noopener noreferrer">${label}</a>`);
+    }
+    last = start + token.length;
+  }
+  if (last < text.length) out.push(html`${text.slice(last)}`);
+  return out;
+}
+
+/** Safe Lit-template Markdown renderer (headings, code fences, blockquotes, lists, paragraphs). */
+function renderSafeMarkdown(source: string): TemplateResult {
+  const lines = source.replace(/\r\n/g, '\n').split('\n');
+  const blocks: TemplateResult[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const raw = lines[i] ?? '';
+    const trimmed = raw.trim();
+    if (trimmed === '') {
+      i += 1;
+      continue;
+    }
+    if (trimmed.startsWith('```')) {
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !(lines[i] ?? '').trim().startsWith('```')) {
+        codeLines.push(lines[i] ?? '');
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      blocks.push(html`<pre class=${styles.mdCode}><code>${codeLines.join('\n')}</code></pre>`);
+      continue;
+    }
+    const heading = /^(#{1,4})\s+(.*)$/.exec(trimmed);
+    if (heading) {
+      const level = (heading[1] ?? '#').length;
+      const content = renderInlineMarkdown(heading[2] ?? '');
+      if (level === 1) blocks.push(html`<h1 class=${styles.mdH1}>${content}</h1>`);
+      else if (level === 2) blocks.push(html`<h2 class=${styles.mdH2}>${content}</h2>`);
+      else if (level === 3) blocks.push(html`<h3 class=${styles.mdH3}>${content}</h3>`);
+      else blocks.push(html`<h4 class=${styles.mdH4}>${content}</h4>`);
+      i += 1;
+      continue;
+    }
+    if (trimmed.startsWith('> ')) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && (lines[i] ?? '').trim().startsWith('> ')) {
+        quoteLines.push((lines[i] ?? '').trim().slice(2));
+        i += 1;
+      }
+      blocks.push(html`<blockquote class=${styles.mdQuote}>${renderInlineMarkdown(quoteLines.join(' '))}</blockquote>`);
+      continue;
+    }
+    if (/^[-*+]\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length && /^[-*+]\s+/.test((lines[i] ?? '').trim())) {
+        items.push((lines[i] ?? '').trim().replace(/^[-*+]\s+/, ''));
+        i += 1;
+      }
+      blocks.push(html`
+        <ul class=${styles.mdList} role="list">
+          ${items.map((item) => html`<li>${renderInlineMarkdown(item)}</li>`)}
+        </ul>
+      `);
+      continue;
+    }
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\d+\.\s+/.test((lines[i] ?? '').trim())) {
+        items.push((lines[i] ?? '').trim().replace(/^\d+\.\s+/, ''));
+        i += 1;
+      }
+      blocks.push(html`
+        <ol class=${styles.mdOrdered} role="list">
+          ${items.map((item) => html`<li>${renderInlineMarkdown(item)}</li>`)}
+        </ol>
+      `);
+      continue;
+    }
+    const paraLines: string[] = [];
+    while (i < lines.length) {
+      const current = (lines[i] ?? '').trim();
+      if (
+        current === ''
+        || current.startsWith('```')
+        || /^#{1,4}\s+/.test(current)
+        || current.startsWith('> ')
+        || /^[-*+]\s+/.test(current)
+        || /^\d+\.\s+/.test(current)
+      ) {
+        break;
+      }
+      paraLines.push(current);
+      i += 1;
+    }
+    blocks.push(html`<p class=${styles.mdPara}>${renderInlineMarkdown(paraLines.join(' '))}</p>`);
+  }
+  return html`<div class=${styles.markdownBody}>${blocks}</div>`;
 }
 
 export class DlInspectorAgentspace extends LightElement {
@@ -94,16 +218,38 @@ export class DlInspectorAgentspace extends LightElement {
   declare handles: AppHandles;
   declare active: boolean;
   #space: ConversationAgentspace | null = null;
-  /** The Run whose copy the reader opened, or null while every line is closed. */
-  #openRunId: string | null = null;
-  #openFiles: readonly AgentspaceFile[] = [];
+  /** The Run whose snapshot is currently selected; defaults to the latest snapshot. */
+  #selectedRunId: string | null = null;
+  #files: readonly AgentspaceFile[] = [];
+  #treeExpanded = new Set<string>();
+  #filter: TreeFilter = 'all';
+  #pickerOpen = false;
   #sliceLoading = false;
   #sliceFailed = false;
-  /** The file whose versions replace the timeline, or null while the timeline is showing. */
-  #filePath: string | null = null;
+
+  /** Currently previewed file, or null while showing the folder tree. */
+  #selectedFile: AgentspaceFile | null = null;
+  #fileTab: FileTab = 'preview';
+  #rawSource = false;
+  #content: AgentspaceFileContent | null = null;
+  #contentLoading = false;
+  #contentFailed = false;
+  #contentAbort: AbortController | null = null;
+
+  /** Parent-snapshot diff state for the selected file. */
+  #diff: LineDiffResult | null = null;
+  #diffLoading = false;
+  #diffFailed = false;
+  #diffAbort: AbortController | null = null;
+
+  /** Version history for the selected file. */
   #versions: readonly AgentspaceFileVersion[] = [];
   #historyLoading = false;
   #historyFailed = false;
+
+  /** Pending cross-link target requested before the space finished loading. */
+  #pendingTarget: {runId: string | null; relativePath: string} | null = null;
+
   /** The conversation the shown space belongs to, so a switch reloads instead of re-drawing it. */
   #loadedConversationId: string | null = null;
   #busy = false;
@@ -119,25 +265,86 @@ export class DlInspectorAgentspace extends LightElement {
 
   override connectedCallback(): void {
     super.connectedCallback();
+    document.addEventListener('pointerdown', this.#outsidePointerDown, {signal: this.lifetime});
     void this.#load();
+  }
+
+  override disconnectedCallback(): void {
+    this.#contentAbort?.abort();
+    this.#diffAbort?.abort();
+    super.disconnectedCallback();
   }
 
   protected override updated(changed: PropertyValues<this>): void {
     super.updated(changed);
     if (!this.active) return;
-    // The panel stays open across a conversation switch, so it follows the store: a different
-    // conversation is a different space, and drawing the old one would name another Session's Runs.
     const conversationId = this.handles.conversations.activeConversationId;
-    if (changed.has('active') || conversationId !== this.#loadedConversationId) void this.#load();
+    if (changed.has('active') || conversationId !== this.#loadedConversationId) {
+      void this.#load();
+    }
   }
+
+  /** Jump straight to a specific file (and optional Run snapshot), e.g. from Agent Traces. */
+  async openFileInRun(runId: string | null, relativePath: string): Promise<void> {
+    const cleanPath = relativePath.replace(/^\.?\//, '');
+    this.#pendingTarget = {runId, relativePath: cleanPath};
+    const conversationId = this.handles.conversations.activeConversationId;
+    if (conversationId === null) return;
+    if (this.#space === null || this.#loadedConversationId !== conversationId) {
+      await this.#load();
+      return;
+    }
+    await this.#applyPendingTarget();
+  }
+
+  async #applyPendingTarget(): Promise<void> {
+    const target = this.#pendingTarget;
+    const space = this.#space;
+    if (target === null || space === null) return;
+    this.#pendingTarget = null;
+    const fallbackSnapshot = space.snapshots[0];
+    if (fallbackSnapshot === undefined) return;
+    const matchRun =
+      (target.runId !== null
+        ? space.snapshots.find((item) => item.runId === target.runId)
+        : undefined)
+      ?? fallbackSnapshot;
+    if (this.#selectedRunId !== matchRun.runId || this.#files.length === 0) {
+      await this.#selectSnapshot(matchRun, {preserveFile: false});
+    }
+    const found =
+      this.#files.find((item) => item.relativePath === target.relativePath)
+      ?? this.#files.find((item) => item.relativePath.endsWith(`/${target.relativePath}`));
+    if (found) {
+      await this.#openFile(found);
+    } else {
+      requestToast(this, {
+        tone: 'receipt',
+        message: msg(str`${target.relativePath} is not in this saved copy.`, {
+          id: 'inspectorAgentspace.fileMissing',
+        }),
+      });
+    }
+  }
+
+  #outsidePointerDown = (event: PointerEvent): void => {
+    if (!this.#pickerOpen) return;
+    const target = event.target;
+    if (target instanceof Node && this.querySelector('[data-snapshot-picker]')?.contains(target)) {
+      return;
+    }
+    this.#pickerOpen = false;
+    this.requestUpdate();
+  };
 
   async #load(): Promise<void> {
     const conversationId = this.handles.conversations.activeConversationId;
     this.#loadedConversationId = conversationId;
     this.#confirmReset = false;
+    this.#pickerOpen = false;
     if (conversationId === null) {
       this.#space = null;
-      this.#closeSlice();
+      this.#clearSnapshotState();
       this.requestUpdate();
       return;
     }
@@ -146,8 +353,19 @@ export class DlInspectorAgentspace extends LightElement {
       if (!this.isConnected || this.#loadedConversationId !== conversationId) return;
       this.#space = space;
       this.#failure = null;
-      if (this.#openRunId !== null && !space.snapshots.some((item) => item.runId === this.#openRunId)) {
-        this.#closeSlice();
+      const firstSnapshot = space.snapshots[0];
+      if (firstSnapshot === undefined) {
+        this.#clearSnapshotState();
+      } else {
+        const keepCurrent =
+          this.#selectedRunId !== null
+            ? space.snapshots.find((item) => item.runId === this.#selectedRunId)
+            : undefined;
+        const targetSnapshot = keepCurrent ?? firstSnapshot;
+        await this.#selectSnapshot(targetSnapshot, {preserveFile: keepCurrent !== undefined});
+        if (this.#pendingTarget !== null) {
+          await this.#applyPendingTarget();
+        }
       }
     } catch {
       if (!this.isConnected) return;
@@ -157,53 +375,174 @@ export class DlInspectorAgentspace extends LightElement {
     this.requestUpdate();
   }
 
-  /** Open one Run's copy in place, or close it when it is already open. One copy is open at a time. */
-  async #toggleRun(snapshot: AgentspaceSnapshot): Promise<void> {
-    if (this.#openRunId === snapshot.runId) {
-      this.#closeSlice();
-      return;
-    }
+  #clearSnapshotState(): void {
+    this.#selectedRunId = null;
+    this.#files = [];
+    this.#treeExpanded = new Set();
+    this.#sliceLoading = false;
+    this.#sliceFailed = false;
+    this.#closeFile();
+  }
+
+  #closeFile(): void {
+    this.#contentAbort?.abort();
+    this.#contentAbort = null;
+    this.#diffAbort?.abort();
+    this.#diffAbort = null;
+    this.#selectedFile = null;
+    this.#fileTab = 'preview';
+    this.#rawSource = false;
+    this.#content = null;
+    this.#contentLoading = false;
+    this.#contentFailed = false;
+    this.#diff = null;
+    this.#diffLoading = false;
+    this.#diffFailed = false;
+    this.#versions = [];
+    this.#historyLoading = false;
+    this.#historyFailed = false;
+  }
+
+  #currentSnapshot(): AgentspaceSnapshot | null {
+    if (this.#space === null || this.#selectedRunId === null) return null;
+    return this.#space.snapshots.find((item) => item.runId === this.#selectedRunId) ?? null;
+  }
+
+  async #selectSnapshot(
+    snapshot: AgentspaceSnapshot,
+    options: {preserveFile?: boolean; reopenPath?: string} = {},
+  ): Promise<void> {
     const conversationId = this.handles.conversations.activeConversationId;
     if (conversationId === null) return;
-    const runId = snapshot.runId;
-    this.#openRunId = runId;
-    this.#openFiles = [];
+    const previousPath = options.reopenPath ?? (options.preserveFile ? this.#selectedFile?.relativePath : undefined);
+    this.#selectedRunId = snapshot.runId;
+    this.#pickerOpen = false;
+    this.#files = [];
     this.#sliceFailed = false;
     this.#sliceLoading = true;
-    this.#filePath = null;
-    this.#versions = [];
+    if (!previousPath) this.#closeFile();
     this.requestUpdate();
     try {
-      const detail = await readAgentspaceSnapshot(conversationId, runId, this.lifetime);
-      if (!this.isConnected || this.#openRunId !== runId) return;
-      this.#openFiles = detail.files;
+      const detail = await readAgentspaceSnapshot(conversationId, snapshot.runId, this.lifetime);
+      if (!this.isConnected || this.#selectedRunId !== snapshot.runId) return;
+      this.#files = detail.files;
+      const tree = buildAgentspaceTree(detail.files);
+      this.#treeExpanded = defaultExpandedDirs(tree, detail.files.length);
+      if (previousPath) {
+        const match = detail.files.find((item) => item.relativePath === previousPath);
+        if (match) {
+          this.#sliceLoading = false;
+          await this.#openFile(match);
+          return;
+        }
+        this.#closeFile();
+      }
     } catch {
-      if (this.isConnected && this.#openRunId === runId) this.#sliceFailed = true;
+      if (this.isConnected && this.#selectedRunId === snapshot.runId) this.#sliceFailed = true;
     } finally {
-      if (this.isConnected && this.#openRunId === runId) {
+      if (this.isConnected && this.#selectedRunId === snapshot.runId) {
         this.#sliceLoading = false;
         this.requestUpdate();
       }
     }
   }
 
-  #closeSlice(): void {
-    this.#openRunId = null;
-    this.#openFiles = [];
-    this.#sliceLoading = false;
-    this.#sliceFailed = false;
-    this.#filePath = null;
-    this.#versions = [];
-    this.#historyLoading = false;
-    this.requestUpdate();
-  }
-
-  /** Read one file's versions and show them in place of the timeline. */
   async #openFile(file: AgentspaceFile): Promise<void> {
     const conversationId = this.handles.conversations.activeConversationId;
-    if (conversationId === null) return;
-    this.#filePath = file.relativePath;
+    const runId = this.#selectedRunId;
+    if (conversationId === null || runId === null) return;
+    this.#contentAbort?.abort();
+    this.#diffAbort?.abort();
+    const controller = new AbortController();
+    this.#contentAbort = controller;
+    this.#selectedFile = file;
+    this.#fileTab = 'preview';
+    this.#rawSource = false;
+    this.#content = null;
+    this.#contentLoading = true;
+    this.#contentFailed = false;
+    this.#diff = null;
+    this.#diffLoading = false;
+    this.#diffFailed = false;
     this.#versions = [];
+    this.#historyLoading = false;
+    this.#historyFailed = false;
+    this.requestUpdate();
+
+    try {
+      const content = await readAgentspaceFileContent(
+        conversationId,
+        runId,
+        file.relativePath,
+        controller.signal,
+      );
+      if (!this.isConnected || this.#contentAbort !== controller) return;
+      this.#content = content;
+    } catch {
+      if (this.isConnected && this.#contentAbort === controller) this.#contentFailed = true;
+    } finally {
+      if (this.isConnected && this.#contentAbort === controller) {
+        this.#contentLoading = false;
+        this.requestUpdate();
+      }
+    }
+  }
+
+  async #selectFileTab(tab: FileTab): Promise<void> {
+    if (this.#fileTab === tab) return;
+    this.#fileTab = tab;
+    this.requestUpdate();
+    if (tab === 'diff' && this.#diff === null && !this.#diffLoading) {
+      await this.#loadDiff();
+    } else if (tab === 'versions' && this.#versions.length === 0 && !this.#historyLoading) {
+      await this.#loadHistory();
+    }
+  }
+
+  async #loadDiff(): Promise<void> {
+    const conversationId = this.handles.conversations.activeConversationId;
+    const snapshot = this.#currentSnapshot();
+    const file = this.#selectedFile;
+    const currentText = this.#content?.text;
+    if (
+      conversationId === null
+      || snapshot === null
+      || snapshot.parentRunId === null
+      || file === null
+      || currentText === null
+      || currentText === undefined
+    ) {
+      return;
+    }
+    this.#diffAbort?.abort();
+    const controller = new AbortController();
+    this.#diffAbort = controller;
+    this.#diffLoading = true;
+    this.#diffFailed = false;
+    this.requestUpdate();
+    try {
+      const previous = await readAgentspaceFileContent(
+        conversationId,
+        snapshot.parentRunId,
+        file.relativePath,
+        controller.signal,
+      );
+      if (!this.isConnected || this.#diffAbort !== controller) return;
+      this.#diff = diffTextLines(previous.text ?? '', currentText);
+    } catch {
+      if (this.isConnected && this.#diffAbort === controller) this.#diffFailed = true;
+    } finally {
+      if (this.isConnected && this.#diffAbort === controller) {
+        this.#diffLoading = false;
+        this.requestUpdate();
+      }
+    }
+  }
+
+  async #loadHistory(): Promise<void> {
+    const conversationId = this.handles.conversations.activeConversationId;
+    const file = this.#selectedFile;
+    if (conversationId === null || file === null) return;
     this.#historyLoading = true;
     this.#historyFailed = false;
     this.requestUpdate();
@@ -213,27 +552,44 @@ export class DlInspectorAgentspace extends LightElement {
         file.relativePath,
         this.lifetime,
       );
-      if (!this.isConnected || this.#filePath !== file.relativePath) return;
+      if (!this.isConnected || this.#selectedFile?.relativePath !== file.relativePath) return;
       this.#versions = history.versions;
     } catch {
-      if (this.isConnected && this.#filePath === file.relativePath) this.#historyFailed = true;
+      if (this.isConnected && this.#selectedFile?.relativePath === file.relativePath) {
+        this.#historyFailed = true;
+      }
     } finally {
-      if (this.isConnected && this.#filePath === file.relativePath) {
+      if (this.isConnected && this.#selectedFile?.relativePath === file.relativePath) {
         this.#historyLoading = false;
         this.requestUpdate();
       }
     }
   }
 
-  #backToTimeline = (): void => {
-    this.#filePath = null;
-    this.#versions = [];
-    this.#historyLoading = false;
-    this.#historyFailed = false;
+  #backToFiles = (): void => {
+    this.#closeFile();
     this.requestUpdate();
   };
 
-  /** Ask the Shell to open this Run in the traces dock, where what the copy changed can be read. */
+  #toggleDir(dirPath: string): void {
+    if (this.#treeExpanded.has(dirPath)) this.#treeExpanded.delete(dirPath);
+    else this.#treeExpanded.add(dirPath);
+    this.requestUpdate();
+  }
+
+  async #copyText(value: string, label: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(value);
+      requestToast(this, {tone: 'receipt', message: label});
+    } catch {
+      requestToast(this, {
+        tone: 'error',
+        message: msg('Could not copy to clipboard.', {id: 'inspectorAgentspace.copyClipboardFailed'}),
+      });
+    }
+  }
+
+  /** Ask the Shell to open this Run in the traces dock. */
   #openTrace(snapshot: AgentspaceSnapshot): void {
     this.dispatchEvent(new CustomEvent<AgentspaceRunOpenDetail>('dl-agentspace-open-run', {
       bubbles: true,
@@ -261,7 +617,7 @@ export class DlInspectorAgentspace extends LightElement {
       if (!this.isConnected) return;
       this.#space = null;
       this.#confirmReset = false;
-      this.#closeSlice();
+      this.#clearSnapshotState();
       await this.#load();
     } catch (error) {
       if (!this.isConnected) return;
@@ -290,7 +646,6 @@ export class DlInspectorAgentspace extends LightElement {
       : msg(str`${count} files`, {id: 'inspectorAgentspace.files'});
   }
 
-  /** The signs a diff already speaks, with the words kept for assistive technology. */
   #changeChips(changes: AgentspaceChangeCounts): TemplateResult | typeof nothing {
     const chips: TemplateResult[] = [];
     if (changes.added > 0) {
@@ -344,8 +699,10 @@ export class DlInspectorAgentspace extends LightElement {
     `;
   }
 
-  /** The copies under the day they settled on, newest first: one date per day, one clock per copy. */
-  #timeline(space: ConversationAgentspace): TemplateResult {
+  #snapshotToolbar(conversationId: string, space: ConversationAgentspace): TemplateResult | typeof nothing {
+    const active = this.#currentSnapshot();
+    if (active === null) return nothing;
+    const isLatest = space.snapshots[0]?.runId === active.runId;
     const days: {label: string; snapshots: AgentspaceSnapshot[]}[] = [];
     for (const snapshot of space.snapshots) {
       const label = dayLabel(snapshot.createdAt);
@@ -353,176 +710,562 @@ export class DlInspectorAgentspace extends LightElement {
       if (day !== undefined && day.label === label) day.snapshots.push(snapshot);
       else days.push({label, snapshots: [snapshot]});
     }
+    const zipHref = agentspaceArchiveUrl(conversationId, active.runId);
     return html`
-      <div class=${styles.days}>
-        ${days.map((day) => html`
-          <section class=${styles.day}>
-            <h3 class=${styles.dayLabel}>${day.label}</h3>
-            <ol class=${styles.timeline} role="list">
-              ${repeat(day.snapshots, (snapshot) => snapshot.runId, (snapshot) => this.#entry(snapshot))}
-            </ol>
-          </section>`)}
-      </div>
-    `;
-  }
-
-  #entry(snapshot: AgentspaceSnapshot): TemplateResult {
-    const open = this.#openRunId === snapshot.runId;
-    const filesId = `agentspace-${snapshot.runId}-files`;
-    return html`
-      <li class=${styles.entry}>
-        <button type="button" class=${styles.runButton}
-                aria-expanded=${open ? 'true' : 'false'}
-                aria-controls=${open ? filesId : nothing}
-                @click=${() => void this.#toggleRun(snapshot)}>
-          <span class=${styles.rail}>
-            <span class=${styles.clock}>${timeOfDay(snapshot.createdAt, getLocale())}</span>
-          </span>
-          <span class=${styles.summary}>
-            <span class=${styles.rowTop}>
-              <span class=${styles.runLabel}>${msg(str`Run ${runShort(snapshot.runId)}`, {
+      <div class=${styles.toolbar}>
+        <div class=${styles.pickerAnchor} data-snapshot-picker>
+          <button
+            type="button"
+            class=${styles.pickerTrigger}
+            data-snapshot-trigger
+            aria-haspopup="listbox"
+            aria-expanded=${this.#pickerOpen ? 'true' : 'false'}
+            @click=${() => {
+              this.#pickerOpen = !this.#pickerOpen;
+              this.requestUpdate();
+            }}
+          >
+            <span class=${styles.pickerTitle}>
+              <span class=${styles.runLabel}>${msg(str`Run ${runShort(active.runId)}`, {
                 id: 'inspectorAgentspace.run',
               })}</span>
-              ${this.#changeChips(snapshot.changes)}
+              ${isLatest ? html`<span class="dl-tag">${msg('Latest', {
+                id: 'inspectorAgentspace.latest',
+              })}</span>` : nothing}
             </span>
-            <span class=${styles.rowFoot}>
-              <span class=${styles.meta}>${this.#fileCount(snapshot.fileCount)}</span>
+            <span class=${styles.pickerMeta}>
+              <span class=${styles.meta}>${dayLabel(active.createdAt)} ${timeOfDay(active.createdAt, getLocale())}</span>
+              <span class=${styles.meta}>· ${this.#fileCount(active.fileCount)}</span>
+              ${this.#changeChips(active.changes)}
             </span>
-          </span>
-          ${icon('disclosure', {size: 'xs', className: styles.disclosure})}
-        </button>
-        ${open ? this.#copyOf(snapshot, filesId) : nothing}
-      </li>
-    `;
-  }
-
-  #copyOf(snapshot: AgentspaceSnapshot, filesId: string): TemplateResult {
-    return html`
-      <section class=${styles.files} id=${filesId}
-               aria-label=${msg(str`Files saved by Run ${runShort(snapshot.runId)}`, {
-                 id: 'inspectorAgentspace.filesAria',
-               })}>
-        ${this.#sliceFailed
-          ? html`<p class="dl-note ${styles.quiet}" role="alert">${msg(_COPY_FAILED, {
-            id: 'inspectorAgentspace.copyFailed',
-          })}</p>`
-          : this.#sliceLoading
-            ? html`<p class="dl-note ${styles.quiet}" role="status">${msg(_READING_COPY, {
-              id: 'inspectorAgentspace.readingCopy',
-            })}</p>`
-            : this.#copyFiles(snapshot)}
-      </section>
-    `;
-  }
-
-  #copyFiles(snapshot: AgentspaceSnapshot): TemplateResult {
-    if (this.#openFiles.length === 0) {
-      return html`<p class="dl-note ${styles.quiet}">${msg(_NO_FILES, {
-        id: 'inspectorAgentspace.noFiles',
-      })}</p>`;
-    }
-    const changed = this.#openFiles.filter((file) => file.change !== 'unchanged').sort(byPath);
-    const unchanged = this.#openFiles.filter((file) => file.change === 'unchanged').sort(byPath);
-    return html`
-      ${changed.length === 0
-        ? html`<p class="dl-note ${styles.quiet}">${msg(_NO_CHANGED, {
-          id: 'inspectorAgentspace.noChanged',
-        })}</p>`
-        : html`
-          <h3 class=${styles.filesHeading}>${msg(_CHANGED_HEADING, {
-            id: 'inspectorAgentspace.changedHeading',
-          })}</h3>
-          <ul class=${styles.fileList} role="list">
-            ${repeat(changed, (file) => file.relativePath, (file) => this.#fileRow(file))}
-          </ul>`}
-      ${snapshot.changes.removed === 0 ? nothing : html`
-        <p class="dl-note ${styles.removedNote}">${snapshot.changes.removed === 1
-          ? msg('1 file was removed in this Run.', {id: 'inspectorAgentspace.oneRemoved'})
-          : msg(str`${snapshot.changes.removed} files were removed in this Run.`, {
-            id: 'inspectorAgentspace.removedFiles',
-          })}</p>`}
-      ${unchanged.length === 0 ? nothing : html`
-        <details class=${styles.carried}>
-          <summary class=${styles.carriedToggle}>
-            ${icon('disclosure', {size: 'xs', className: styles.carriedMark})}
-            ${unchanged.length === 1
-              ? msg('1 unchanged file', {id: 'inspectorAgentspace.oneUnchanged'})
-              : msg(str`${unchanged.length} unchanged files`, {
-                id: 'inspectorAgentspace.unchangedFiles',
-              })}
-          </summary>
-          <ul class=${styles.fileList} role="list">
-            ${repeat(unchanged, (file) => file.relativePath, (file) => this.#fileRow(file))}
-          </ul>
-        </details>`}
-      <div class=${styles.copyActions}>
-        <button type="button" class="dl-text-action" data-open-trace
-                @click=${() => this.#openTrace(snapshot)}>
-          ${icon('open-external', {size: 'xs'})}${msg('Open this Run’s agent traces', {
-            id: 'inspectorAgentspace.openTrace',
-          })}
-        </button>
+            ${icon('chevron-down', {size: 'xs', className: styles.pickerCaret})}
+          </button>
+          ${this.#pickerOpen ? html`
+            <div
+              class="dl-popover dl-anchored ${styles.pickerPopover}"
+              role="listbox"
+              aria-label=${msg('Saved copies', {id: 'inspectorAgentspace.snapshotsAria'})}
+            >
+              ${days.map((day) => html`
+                <section class=${styles.pickerDay}>
+                  <h4 class=${styles.pickerDayLabel}>${day.label}</h4>
+                  <ul class=${styles.pickerList} role="list">
+                    ${repeat(day.snapshots, (item) => item.runId, (item) => {
+                      const selected = item.runId === active.runId;
+                      return html`
+                        <li>
+                          <button
+                            type="button"
+                            class=${styles.pickerOption}
+                            role="option"
+                            aria-selected=${selected ? 'true' : 'false'}
+                            @click=${() => void this.#selectSnapshot(item)}
+                          >
+                            <span class=${styles.clock}>${timeOfDay(item.createdAt, getLocale())}</span>
+                            <span class=${styles.pickerOptionMain}>
+                              <span class=${styles.runLabel}>${msg(str`Run ${runShort(item.runId)}`, {
+                                id: 'inspectorAgentspace.run',
+                              })}</span>
+                              <span class=${styles.meta}>${this.#fileCount(item.fileCount)}</span>
+                            </span>
+                            ${this.#changeChips(item.changes)}
+                          </button>
+                        </li>
+                      `;
+                    })}
+                  </ul>
+                </section>
+              `)}
+            </div>
+          ` : nothing}
+        </div>
+        <div class=${styles.toolbarActions}>
+          <button
+            type="button"
+            class="dl-text-action"
+            data-open-trace
+            @click=${() => this.#openTrace(active)}
+          >
+            ${icon('open-external', {size: 'xs'})}${msg('Traces', {
+              id: 'inspectorAgentspace.openTraceShort',
+            })}
+          </button>
+          <a class="dl-text-action" href=${zipHref} download data-download-zip>
+            ${icon('download', {size: 'xs'})}${msg('ZIP', {
+              id: 'inspectorAgentspace.downloadZip',
+            })}
+          </a>
+        </div>
       </div>
     `;
   }
 
-  #fileRow(file: AgentspaceFile): TemplateResult {
+  #treeNodeRow(node: AgentspaceTreeNode, depth: number): TemplateResult {
+    const indent = `${depth * 0.85}rem`;
+    if (node.kind === 'dir') {
+      const expanded = this.#treeExpanded.has(node.path);
+      return html`
+        <li>
+          <button
+            type="button"
+            class=${styles.dirRow}
+            style=${`padding-inline-start: calc(var(--space-inline) + ${indent})`}
+            aria-expanded=${expanded ? 'true' : 'false'}
+            @click=${() => this.#toggleDir(node.path)}
+          >
+            ${icon('disclosure', {size: 'xs', className: styles.treeDisclosure})}
+            ${icon('files', {size: 'xs', className: styles.folderIcon})}
+            <span class=${styles.dirName} title=${node.path}>${node.name}</span>
+            ${node.hasChanges ? html`<span class=${styles.dirChangeDot} aria-hidden="true"></span>` : nothing}
+            <span class=${styles.size}>${node.fileCount}</span>
+          </button>
+          ${expanded ? html`
+            <ul class=${styles.fileList} role="list">
+              ${node.children.map((child) => this.#treeNodeRow(child, depth + 1))}
+            </ul>
+          ` : nothing}
+        </li>
+      `;
+    }
+    const {file} = node;
     return html`
       <li>
-        <button type="button" class=${styles.fileRow} data-change=${file.change}
-                @click=${() => void this.#openFile(file)}>
+        <button
+          type="button"
+          class=${styles.fileRow}
+          style=${`padding-inline-start: calc(var(--space-inline) + ${indent})`}
+          data-change=${file.change}
+          data-file-path=${file.relativePath}
+          @click=${() => void this.#openFile(file)}
+        >
           <span class=${styles.marker} aria-hidden="true"></span>
-          <span class=${styles.path} title=${file.relativePath}>${file.relativePath}</span>
+          <span class=${styles.path} title=${file.relativePath}>${node.name}</span>
           <span class=${styles.size}>${formatFileSize(file.sizeBytes)}</span>
         </button>
       </li>
     `;
   }
 
-  /** One file's versions, under a back row; the timeline returns exactly as it was left. */
-  #versionsGrain(): TemplateResult {
-    const path = this.#filePath ?? '';
+  #explorerBody(snapshot: AgentspaceSnapshot): TemplateResult {
+    if (this.#sliceFailed) {
+      return html`<p class="dl-note ${styles.quiet}" role="alert">${msg(_COPY_FAILED, {
+        id: 'inspectorAgentspace.copyFailed',
+      })}</p>`;
+    }
+    if (this.#sliceLoading) {
+      return html`<p class="dl-note ${styles.quiet}" role="status">${msg(_READING_COPY, {
+        id: 'inspectorAgentspace.readingCopy',
+      })}</p>`;
+    }
+    if (this.#files.length === 0) {
+      return html`<p class="dl-note ${styles.quiet}">${msg(_NO_FILES, {
+        id: 'inspectorAgentspace.noFiles',
+      })}</p>`;
+    }
+    const changedFiles = this.#files.filter((item) => item.change !== 'unchanged');
+    const shownFiles = this.#filter === 'changed' ? changedFiles : this.#files;
+    const tree = buildAgentspaceTree(shownFiles);
+
+    return html`
+      <div class=${styles.explorerMeta}>
+        <div class="dl-tabs" role="tablist" aria-label=${msg('Filter files', {
+          id: 'inspectorAgentspace.filterAria',
+        })}>
+          <button
+            type="button"
+            class="dl-tab"
+            role="tab"
+            aria-selected=${this.#filter === 'all' ? 'true' : 'false'}
+            @click=${() => {
+              this.#filter = 'all';
+              this.requestUpdate();
+            }}
+          >
+            ${msg(str`All (${this.#files.length})`, {id: 'inspectorAgentspace.filterAll'})}
+          </button>
+          <button
+            type="button"
+            class="dl-tab"
+            role="tab"
+            aria-selected=${this.#filter === 'changed' ? 'true' : 'false'}
+            @click=${() => {
+              this.#filter = 'changed';
+              this.requestUpdate();
+            }}
+          >
+            ${msg(str`Changed (${changedFiles.length})`, {id: 'inspectorAgentspace.filterChanged'})}
+          </button>
+        </div>
+      </div>
+      ${snapshot.changes.removed === 0 ? nothing : html`
+        <p class="dl-note ${styles.removedNote}">${snapshot.changes.removed === 1
+          ? msg('1 file was removed in this Run.', {id: 'inspectorAgentspace.oneRemoved'})
+          : msg(str`${snapshot.changes.removed} files were removed in this Run.`, {
+            id: 'inspectorAgentspace.removedFiles',
+          })}</p>`}
+      ${shownFiles.length === 0
+        ? html`<p class="dl-note ${styles.quiet}">${msg(_NO_CHANGED, {
+          id: 'inspectorAgentspace.noChanged',
+        })}</p>`
+        : html`
+          <section class=${styles.treeBox} aria-label=${msg(str`Files saved by Run ${runShort(snapshot.runId)}`, {
+            id: 'inspectorAgentspace.filesAria',
+          })}>
+            <ul class=${styles.fileList} role="list">
+              ${tree.map((node) => this.#treeNodeRow(node, 0))}
+            </ul>
+          </section>
+        `}
+    `;
+  }
+
+  #codeWithLineNumbers(text: string): TemplateResult {
+    const lines = text.replace(/\r\n/g, '\n').split('\n');
+    return html`
+      <div class=${styles.codeScroll}>
+        <table class=${styles.codeTable}>
+          <tbody>
+            ${lines.map((line, index) => html`
+              <tr>
+                <td class=${styles.lineNum} aria-hidden="true">${index + 1}</td>
+                <td class=${styles.lineText}>${line === '' ? ' ' : line}</td>
+              </tr>
+            `)}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  #renderPreviewBody(file: AgentspaceFile, content: AgentspaceFileContent): TemplateResult {
+    const kind: AgentspacePreviewKind = agentspacePreviewKind(
+      file.relativePath,
+      content.mediaType,
+      content.isText,
+    );
+    const text = content.text ?? '';
+    const truncatedBanner = content.truncated
+      ? html`<p class="dl-note ${styles.quiet}">${msg(
+        'Showing the first 512 KB of this file. Download it to inspect the full contents.',
+        {id: 'inspectorAgentspace.truncatedNotice'},
+      )}</p>`
+      : nothing;
+
+    if (kind === 'image') {
+      return html`
+        <div class=${styles.imageStage}>
+          <img class=${styles.previewImage} src=${content.url} alt=${file.relativePath} />
+        </div>
+      `;
+    }
+    if (kind === 'binary') {
+      return html`
+        <div class=${styles.binaryCard}>
+          <p class=${styles.binaryMeta}>${content.mediaType} · ${formatFileSize(content.totalBytes)}</p>
+          <a class="dl-btn" href=${content.downloadUrl} download>
+            ${icon('download', {size: 'xs'})}${msg('Download file', {
+              id: 'inspectorAgentspace.downloadFile',
+            })}
+          </a>
+        </div>
+      `;
+    }
+    if (kind === 'markdown') {
+      return html`
+        ${truncatedBanner}
+        <div class=${styles.previewSubbar}>
+          <button
+            type="button"
+            class="dl-text-action"
+            data-toggle-raw
+            @click=${() => {
+              this.#rawSource = !this.#rawSource;
+              this.requestUpdate();
+            }}
+          >
+            ${this.#rawSource
+              ? msg('Rendered view', {id: 'inspectorAgentspace.renderedView'})
+              : msg('Raw source', {id: 'inspectorAgentspace.rawSource'})}
+          </button>
+        </div>
+        ${this.#rawSource ? this.#codeWithLineNumbers(text) : renderSafeMarkdown(text)}
+      `;
+    }
+    if (kind === 'html') {
+      return html`
+        ${truncatedBanner}
+        <div class=${styles.previewSubbar}>
+          <button
+            type="button"
+            class="dl-text-action"
+            data-toggle-raw
+            @click=${() => {
+              this.#rawSource = !this.#rawSource;
+              this.requestUpdate();
+            }}
+          >
+            ${this.#rawSource
+              ? msg('Sandboxed preview', {id: 'inspectorAgentspace.sandboxedPreview'})
+              : msg('Raw source', {id: 'inspectorAgentspace.rawSource'})}
+          </button>
+        </div>
+        ${this.#rawSource
+          ? this.#codeWithLineNumbers(text)
+          : html`<iframe class=${styles.htmlFrame} sandbox="" srcdoc=${text} title=${file.relativePath}></iframe>`}
+      `;
+    }
+    if (kind === 'csv' || kind === 'tsv') {
+      const parsed = parseCsvPreview(text, {delimiter: kind === 'tsv' ? '\t' : ','});
+      return html`
+        ${truncatedBanner}
+        <div class=${styles.tableScroll}>
+          <table class=${styles.csvTable}>
+            ${parsed.headers.length === 0 ? nothing : html`
+              <thead>
+                <tr>${parsed.headers.map((head) => html`<th>${head}</th>`)}</tr>
+              </thead>
+            `}
+            <tbody>
+              ${parsed.rows.map((row) => html`
+                <tr>${row.map((cell) => html`<td>${cell}</td>`)}</tr>
+              `)}
+            </tbody>
+          </table>
+        </div>
+        ${parsed.truncated ? html`<p class="dl-note ${styles.quiet}">${msg(
+          'Showing the first 120 rows. Download the file to see all rows.',
+          {id: 'inspectorAgentspace.csvTruncated'},
+        )}</p>` : nothing}
+      `;
+    }
+    if (kind === 'json') {
+      return html`${truncatedBanner}${this.#codeWithLineNumbers(formatJsonPreview(text))}`;
+    }
+    return html`${truncatedBanner}${this.#codeWithLineNumbers(text)}`;
+  }
+
+  #renderDiffTab(): TemplateResult {
+    if (this.#diffLoading) {
+      return html`<p class="dl-note ${styles.quiet}" role="status">${msg('Comparing with previous copy…', {
+        id: 'inspectorAgentspace.loadingDiff',
+      })}</p>`;
+    }
+    if (this.#diffFailed) {
+      return html`<p class="dl-note ${styles.quiet}" role="alert">${msg('Could not load the previous copy to diff.', {
+        id: 'inspectorAgentspace.diffFailed',
+      })}</p>`;
+    }
+    const diff = this.#diff;
+    if (diff === null) return html``;
+    if (diff.tooLarge) {
+      return html`<p class="dl-note ${styles.quiet}">${msg(
+        'This file is too large for an inline diff. Download both copies to compare locally.',
+        {id: 'inspectorAgentspace.diffTooLarge'},
+      )}</p>`;
+    }
+    const blocks = collapseDiffHunks(diff.lines);
+    return html`
+      <div class=${styles.diffSummary}>
+        <span class=${styles.change} data-change="added">+${diff.added}</span>
+        <span class=${styles.change} data-change="removed">−${diff.removed}</span>
+      </div>
+      <div class=${styles.codeScroll}>
+        <table class=${styles.diffTable}>
+          <tbody>
+            ${blocks.map((block) => {
+              if (block.kind === 'skip') {
+                return html`
+                  <tr class=${styles.diffSkip}>
+                    <td colspan="4">${msg(str`⋯ ${block.count} unchanged lines ⋯`, {
+                      id: 'inspectorAgentspace.diffSkipped',
+                    })}</td>
+                  </tr>
+                `;
+              }
+              const {line} = block;
+              const sign = line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' ';
+              return html`
+                <tr class=${styles.diffRow} data-diff=${line.kind}>
+                  <td class=${styles.lineNum}>${line.oldLine ?? ''}</td>
+                  <td class=${styles.lineNum}>${line.newLine ?? ''}</td>
+                  <td class=${styles.diffSign}>${sign}</td>
+                  <td class=${styles.lineText}>${line.text === '' ? ' ' : line.text}</td>
+                </tr>
+              `;
+            })}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  #renderVersionsTab(file: AgentspaceFile): TemplateResult {
+    if (this.#historyLoading) {
+      return html`<p class="dl-note ${styles.quiet}" role="status">${msg(_READING_HISTORY, {
+        id: 'inspectorAgentspace.readingHistory',
+      })}</p>`;
+    }
+    if (this.#historyFailed) {
+      return html`<p class="dl-note ${styles.quiet}" role="alert">${msg(_HISTORY_FAILED, {
+        id: 'inspectorAgentspace.historyFailed',
+      })}</p>`;
+    }
+    if (this.#versions.length === 0) {
+      return html`<p class="dl-note ${styles.quiet}">${msg(_NO_HISTORY, {
+        id: 'inspectorAgentspace.noHistory',
+      })}</p>`;
+    }
+    return html`
+      <p class=${styles.lede}>${msg(_HISTORY_LEDE, {id: 'inspectorAgentspace.historyLede'})}</p>
+      <ol class=${styles.historyList} role="list">
+        ${repeat(this.#versions, (version) => version.runId, (version) => {
+          const isCurrent = version.runId === this.#selectedRunId;
+          const targetSnapshot = this.#space?.snapshots.find((item) => item.runId === version.runId);
+          return html`
+            <li>
+              <button
+                type="button"
+                class=${styles.versionButton}
+                ?disabled=${targetSnapshot === undefined || isCurrent}
+                @click=${() => {
+                  if (targetSnapshot) {
+                    void this.#selectSnapshot(targetSnapshot, {reopenPath: file.relativePath});
+                  }
+                }}
+              >
+                <span class=${styles.rail}>
+                  <span class=${styles.when}>${dayLabel(version.createdAt)}</span>
+                  <span class=${styles.clock}>${timeOfDay(version.createdAt, getLocale())}</span>
+                </span>
+                <span class=${styles.versionBody}>
+                  <span class=${styles.runLabel}>${msg(str`Run ${runShort(version.runId)}`, {
+                    id: 'inspectorAgentspace.run',
+                  })}</span>
+                  <span class="dl-tag ${styles.badge}" data-change=${version.change}>${
+                    this.#changeLabel(version.change)
+                  }</span>
+                  <span class=${styles.meta}>${formatFileSize(version.sizeBytes)}</span>
+                </span>
+              </button>
+            </li>
+          `;
+        })}
+      </ol>
+    `;
+  }
+
+  #fileGrain(file: AgentspaceFile): TemplateResult {
+    const snapshot = this.#currentSnapshot();
+    const canDiff =
+      snapshot?.parentRunId !== null
+      && snapshot?.parentRunId !== undefined
+      && file.change === 'changed'
+      && this.#content?.isText === true
+      && this.#content.text !== null;
+    const downloadUrl = this.#content?.downloadUrl
+      ?? (this.handles.conversations.activeConversationId && this.#selectedRunId
+        ? agentspaceArchiveUrl(this.handles.conversations.activeConversationId, this.#selectedRunId)
+        : '');
+
     return html`
       <div class=${styles.panel}>
         <div class=${styles.grainHeader}>
-          <button type="button" class="dl-text-action" data-back @click=${this.#backToTimeline}>
-            ${icon('previous', {size: 'xs'})}${msg(_BACK, {id: 'inspectorAgentspace.back'})}
-          </button>
-          <span class=${styles.grainPath}>${path}</span>
+          <div class=${styles.grainTopBar}>
+            <button type="button" class="dl-text-action" data-back @click=${this.#backToFiles}>
+              ${icon('previous', {size: 'xs'})}${msg('Back to files', {
+                id: 'inspectorAgentspace.backToFiles',
+              })}
+            </button>
+            <div class=${styles.grainActions}>
+              <button
+                type="button"
+                class="dl-text-action"
+                data-copy-path
+                @click=${() => void this.#copyText(
+                  file.relativePath,
+                  msg('Path copied.', {id: 'inspectorAgentspace.pathCopied'}),
+                )}
+              >
+                ${msg('Copy path', {id: 'inspectorAgentspace.copyPath'})}
+              </button>
+              ${this.#content?.text !== null && this.#content?.text !== undefined ? html`
+                <button
+                  type="button"
+                  class="dl-text-action"
+                  data-copy-content
+                  @click=${() => void this.#copyText(
+                    this.#content?.text ?? '',
+                    msg('Content copied.', {id: 'inspectorAgentspace.contentCopied'}),
+                  )}
+                >
+                  ${msg('Copy', {id: 'inspectorAgentspace.copyContent'})}
+                </button>
+              ` : nothing}
+              ${this.#content ? html`
+                <a class="dl-text-action" href=${downloadUrl} download data-download-file>
+                  ${icon('download', {size: 'xs'})}${msg('Download', {
+                    id: 'inspectorAgentspace.download',
+                  })}
+                </a>
+              ` : nothing}
+            </div>
+          </div>
+          <div class=${styles.grainPathRow}>
+            <span class=${styles.grainPath}>${file.relativePath}</span>
+            <span class="dl-tag ${styles.badge}" data-change=${file.change}>${
+              this.#changeLabel(file.change)
+            }</span>
+            <span class=${styles.meta}>${formatFileSize(file.sizeBytes)}</span>
+          </div>
         </div>
-        <p class=${styles.lede}>${msg(_HISTORY_LEDE, {id: 'inspectorAgentspace.historyLede'})}</p>
-        ${this.#historyLoading
-          ? html`<p class="dl-note ${styles.quiet}" role="status">${msg(_READING_HISTORY, {
-            id: 'inspectorAgentspace.readingHistory',
-          })}</p>`
-          : this.#historyFailed
-            ? html`<p class="dl-note ${styles.quiet}" role="alert">${msg(_HISTORY_FAILED, {
-              id: 'inspectorAgentspace.historyFailed',
+
+        <div class="dl-tabs" role="tablist" aria-label=${msg('File inspection mode', {
+          id: 'inspectorAgentspace.fileTabsAria',
+        })}>
+          <button
+            type="button"
+            class="dl-tab"
+            role="tab"
+            aria-selected=${this.#fileTab === 'preview' ? 'true' : 'false'}
+            @click=${() => void this.#selectFileTab('preview')}
+          >
+            ${msg('Preview', {id: 'inspectorAgentspace.tabPreview'})}
+          </button>
+          ${canDiff ? html`
+            <button
+              type="button"
+              class="dl-tab"
+              role="tab"
+              aria-selected=${this.#fileTab === 'diff' ? 'true' : 'false'}
+              @click=${() => void this.#selectFileTab('diff')}
+            >
+              ${msg('Diff', {id: 'inspectorAgentspace.tabDiff'})}
+            </button>
+          ` : nothing}
+          <button
+            type="button"
+            class="dl-tab"
+            role="tab"
+            aria-selected=${this.#fileTab === 'versions' ? 'true' : 'false'}
+            @click=${() => void this.#selectFileTab('versions')}
+          >
+            ${msg('Versions', {id: 'inspectorAgentspace.tabVersions'})}
+          </button>
+        </div>
+
+        ${this.#fileTab === 'preview'
+          ? this.#contentLoading
+            ? html`<p class="dl-note ${styles.quiet}" role="status">${msg('Reading file…', {
+              id: 'inspectorAgentspace.readingFile',
             })}</p>`
-            : this.#versions.length === 0
-            ? html`<p class="dl-note ${styles.quiet}">${msg(_NO_HISTORY, {
-              id: 'inspectorAgentspace.noHistory',
-            })}</p>`
-            : html`
-              <ol class=${styles.historyList} role="list">
-                ${repeat(this.#versions, (version) => version.runId, (version) => html`
-                  <li class=${styles.version}>
-                    <span class=${styles.rail}>
-                      <span class=${styles.when}>${dayLabel(version.createdAt)}</span>
-                      <span class=${styles.clock}>${timeOfDay(version.createdAt, getLocale())}</span>
-                    </span>
-                    <span class=${styles.versionBody}>
-                      <span class=${styles.runLabel}>${msg(str`Run ${runShort(version.runId)}`, {
-                        id: 'inspectorAgentspace.run',
-                      })}</span>
-                      <span class="dl-tag ${styles.badge}" data-change=${version.change}>${
-                        this.#changeLabel(version.change)
-                      }</span>
-                      <span class=${styles.meta}>${formatFileSize(version.sizeBytes)}</span>
-                    </span>
-                  </li>
-                `)}
-              </ol>`}
+            : this.#contentFailed || this.#content === null
+              ? html`<p class="dl-note ${styles.quiet}" role="alert">${msg('This file could not be read.', {
+                id: 'inspectorAgentspace.fileReadFailed',
+              })}</p>`
+              : this.#renderPreviewBody(file, this.#content)
+          : this.#fileTab === 'diff'
+            ? this.#renderDiffTab()
+            : this.#renderVersionsTab(file)}
       </div>
     `;
   }
@@ -579,22 +1322,26 @@ export class DlInspectorAgentspace extends LightElement {
       )}</p></div>`;
     }
     if (this.#failure !== null) return this.#failedState();
-    if (this.#filePath !== null) return this.#versionsGrain();
+    if (this.#selectedFile !== null) return this.#fileGrain(this.#selectedFile);
     const space = this.#space;
     if (space === null) {
       return html`<div class=${styles.panel}><p class="dl-note ${styles.quiet}" role="status">${
         msg(_LOADING, {id: 'inspectorAgentspace.loading'})
       }</p></div>`;
     }
+    const active = this.#currentSnapshot();
     return html`
       <div class=${styles.panel}>
-        <p class=${styles.lede}>${msg(_LEDE, {id: 'inspectorAgentspace.lede'})}</p>
         ${this.#branches(space)}
-        ${space.snapshots.length === 0
+        ${space.snapshots.length === 0 || active === null
           ? html`<p class="dl-note ${styles.quiet}">${msg(_EMPTY, {
             id: 'inspectorAgentspace.empty',
           })}</p>`
-          : html`${this.#timeline(space)}${this.#resetSection()}`}
+          : html`
+            ${this.#snapshotToolbar(conversationId, space)}
+            ${this.#explorerBody(active)}
+            ${this.#resetSection()}
+          `}
       </div>
     `;
   }

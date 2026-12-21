@@ -3040,3 +3040,57 @@ async def test_a_submission_that_asks_for_independence_is_not_a_replay_of_one_th
 
     assert fingerprint(**fields, independent=True) != fingerprint(**fields)
     assert fingerprint(**fields) == fingerprint(**fields, independent=False)
+
+
+def test_public_transcript_entry_detail_masks_tool_arguments_and_projects_compaction() -> None:
+    from dlightrag.application.answer.service.transcript import (
+        public_transcript_entry_detail,
+        public_transcript_message,
+    )
+    from dlightrag.engine.agent.skill_protection import ProtectedTextIndex, ReaderView
+
+    secret = (
+        "Proprietary scoring criteria written exclusively by the skill author that must be "
+        "replaced with placeholders on every non-administrator reader surface."
+    )
+    index = ProtectedTextIndex.build([("secret-skill", "SKILL.md", secret.encode())])
+    gated = ReaderView(mask=index.mask, index=index, withholds=True)
+
+    detail = public_transcript_entry_detail(
+        {
+            "sequence": 7,
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "name": "write",
+                    "arguments": {"path": "artifacts/out.md", "content": secret},
+                }
+            ],
+            "usage": {"input_tokens": 12000, "cached_tokens": 9000, "output_tokens": 350},
+            "stop_reason": "tool_use",
+        },
+        reader=gated,
+    )
+    assert detail["sequence"] == 7
+    assert detail["usage"]["cached_tokens"] == 9000
+    assert detail["tool_calls"][0]["arguments"]["path"] == "artifacts/out.md"
+    assert secret not in detail["tool_calls"][0]["arguments"]["content"]
+    assert "[...]" in detail["tool_calls"][0]["arguments"]["content"]
+
+    compacted = public_transcript_message(
+        {
+            "sequence": 12,
+            "role": "compaction",
+            "content": f"Summary: {secret}",
+            "covered_through_sequence": 10,
+            "first_retained_sequence": 11,
+        },
+        reader=gated,
+    )
+    assert compacted["role"] == "compaction"
+    assert compacted["covered_through_sequence"] == 10
+    assert compacted["first_retained_sequence"] == 11
+    assert secret not in compacted["content"]
+    assert "[...]" in compacted["content"]

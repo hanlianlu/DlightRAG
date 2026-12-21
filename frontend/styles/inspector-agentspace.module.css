@@ -1,11 +1,9 @@
 /* Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0 */
 
-/* The Agentspace Inspector panel (ui/inspector-agentspace.ts): one Run timeline of the copies the
- * conversation's Session kept, a Run's files opened in place under the line that names it, and one
- * file's versions as a second grain that replaces the timeline until the reader goes back.
- *
- * The panel owns one 16px gutter, like the Run traces dock beside it, so a hovered row's wash and
- * the copy's file rows reach the panel edge while every line of type starts on the same measure. */
+/* The Agentspace Inspector panel (ui/inspector-agentspace.ts): read-only interoperable
+ * file explorer defaulting to the latest snapshot, with an anchored snapshot switcher,
+ * collapsible folder tree, smart file previewer, parent-snapshot diff, version history,
+ * single-file downloads, and snapshot ZIP export. */
 
 @layer features {
   .panel {
@@ -64,36 +62,97 @@
     font-weight: 600;
   }
 
-  /* === The Run timeline === */
+  /* === Snapshot selector toolbar === */
 
-  .days {
+  .toolbar {
     display: flex;
     flex-direction: column;
-    gap: var(--space-related);
-  }
-
-  .day {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-3xs);
+    gap: var(--space-2xs);
     min-width: 0;
   }
 
-  .day + .day {
-    border-block-start: 1px solid var(--color-border-subtle);
-    padding-block-start: var(--space-related);
+  .pickerAnchor {
+    min-width: 0;
+    position: relative;
   }
 
-  .dayLabel {
+  .pickerTrigger {
+    align-items: center;
+    background: var(--color-control-surface);
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-control);
+    color: inherit;
+    cursor: pointer;
+    display: grid;
+    font: inherit;
+    gap: var(--space-3xs) var(--space-tight);
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: var(--space-2xs) var(--space-inline);
+    text-align: start;
+    width: 100%;
+  }
+
+  .pickerTrigger:hover {
+    border-color: var(--color-control-border-hover);
+  }
+
+  .pickerTrigger:focus-visible {
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: -2px;
+  }
+
+  .pickerTitle {
+    align-items: center;
+    display: flex;
+    gap: var(--space-2xs);
+    grid-column: 1;
+    min-width: 0;
+  }
+
+  .pickerMeta {
+    align-items: baseline;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2xs);
+    grid-column: 1;
+    min-width: 0;
+  }
+
+  .pickerCaret {
+    color: var(--color-text-subtle);
+    grid-column: 2;
+    grid-row: 1 / span 2;
+  }
+
+  .pickerPopover {
+    max-block-size: 20rem;
+    overflow-y: auto;
+    padding: var(--space-2xs);
+    width: 100%;
+    z-index: 20;
+  }
+
+  .pickerDay {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3xs);
+  }
+
+  .pickerDay + .pickerDay {
+    border-block-start: 1px solid var(--color-border-subtle);
+    margin-block-start: var(--space-2xs);
+    padding-block-start: var(--space-2xs);
+  }
+
+  .pickerDayLabel {
     color: var(--color-text-muted);
     font-size: var(--font-size-caption);
     font-weight: 600;
-    letter-spacing: 0;
     margin: 0;
-    padding-inline: var(--space-inline);
+    padding: var(--space-3xs) var(--space-inline);
   }
 
-  .timeline {
+  .pickerList {
     display: flex;
     flex-direction: column;
     list-style: none;
@@ -101,20 +160,8 @@
     padding: 0;
   }
 
-  .entry {
-    border-block-start: 1px solid var(--color-border-subtle);
-    min-width: 0;
-  }
-
-  .entry:first-child {
-    border-block-start: 0;
-  }
-
-  /* A row is a narrow rail of when, then what the Run left and what it changed, in one line each.
-   * The rail keeps the columns aligned while the words truncate, so an eye can run down the
-   * timeline instead of reading it. */
-  .runButton {
-    align-items: start;
+  .pickerOption {
+    align-items: baseline;
     background: none;
     border: 0;
     border-radius: var(--radius-control);
@@ -125,18 +172,38 @@
     gap: var(--space-tight);
     grid-template-columns: var(--agentspace-rail) minmax(0, 1fr) auto;
     min-block-size: var(--control-hit-target);
-    padding: var(--space-tight) var(--space-inline);
+    padding: var(--space-2xs) var(--space-inline);
     text-align: start;
     width: 100%;
   }
 
-  .runButton:hover {
+  .pickerOption:hover {
     background: var(--color-bg-hover);
   }
 
-  .runButton:focus-visible {
-    outline: 2px solid var(--focus-ring-color);
-    outline-offset: -2px;
+  .pickerOption[aria-selected='true'] {
+    background: var(--color-selected-row);
+  }
+
+  .pickerOptionMain {
+    align-items: baseline;
+    display: flex;
+    gap: var(--space-2xs);
+    min-width: 0;
+  }
+
+  .toolbarActions {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-component);
+  }
+
+  .explorerMeta {
+    align-items: center;
+    display: flex;
+    justify-content: space-between;
+    min-width: 0;
   }
 
   .rail {
@@ -155,22 +222,9 @@
 
   .clock {
     color: var(--color-text-muted);
+    font-size: var(--font-size-caption);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
-  }
-
-  .summary {
-    display: flex;
-    flex-direction: column;
-    gap: 0;
-    min-width: 0;
-  }
-
-  .rowTop {
-    align-items: baseline;
-    display: flex;
-    gap: var(--space-tight);
-    min-width: 0;
   }
 
   .runLabel {
@@ -182,13 +236,6 @@
     white-space: nowrap;
   }
 
-  .rowFoot {
-    align-items: baseline;
-    display: flex;
-    gap: var(--space-tight);
-    min-width: 0;
-  }
-
   .meta {
     color: var(--color-text-muted);
     font-size: var(--font-size-caption);
@@ -197,8 +244,6 @@
     white-space: nowrap;
   }
 
-  /* What the copy changed, in the signs a diff already speaks: + added, ~ changed, − removed.
-   * The words live beside the signs for assistive technology only; sighted readers read the marks. */
   .changes {
     display: inline-flex;
     flex: none;
@@ -226,35 +271,13 @@
     color: var(--color-danger);
   }
 
-  .disclosure {
-    color: var(--color-text-subtle);
-    flex: none;
-    margin-block-start: 0.125rem;
-    transition: rotate var(--duration-control) var(--easing-standard);
-  }
+  /* === Collapsible folder & file tree === */
 
-  .runButton[aria-expanded='true'] .disclosure {
-    rotate: 90deg;
-  }
-
-  /* === One Run's files, opened where the Run stands === */
-
-  .files {
+  .treeBox {
     background: var(--color-bg-elevated);
+    border: 1px solid var(--color-border-subtle);
     border-radius: var(--radius-control);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-tight);
-    margin: 0 var(--space-inline) var(--space-tight) calc(var(--agentspace-rail) + var(--space-tight));
-    padding: var(--space-tight) var(--space-component);
-  }
-
-  .filesHeading {
-    color: var(--color-text-secondary);
-    font-size: var(--font-size-caption);
-    font-weight: 600;
-    letter-spacing: 0;
-    margin: 0;
+    padding: var(--space-2xs) 0;
   }
 
   .fileList {
@@ -265,8 +288,66 @@
     padding: 0;
   }
 
-  /* One file row: a state mark, the path, and the bytes. The row is the control that opens the
-   * file's versions, so it keeps the whole width and the control's hit target. */
+  .dirRow {
+    align-items: center;
+    background: none;
+    border: 0;
+    border-radius: var(--radius-control);
+    color: inherit;
+    cursor: pointer;
+    display: flex;
+    font: inherit;
+    gap: var(--space-2xs);
+    min-block-size: var(--control-hit-target);
+    padding-block: 0;
+    padding-inline-end: var(--space-inline);
+    text-align: start;
+    width: 100%;
+  }
+
+  .dirRow:hover {
+    background: var(--color-bg-hover);
+  }
+
+  .dirRow:focus-visible {
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: -2px;
+  }
+
+  .treeDisclosure {
+    color: var(--color-text-subtle);
+    flex: none;
+    transition: rotate var(--duration-control) var(--easing-standard);
+  }
+
+  .dirRow[aria-expanded='true'] .treeDisclosure {
+    rotate: 90deg;
+  }
+
+  .folderIcon {
+    color: var(--color-text-muted);
+    flex: none;
+  }
+
+  .dirName {
+    color: var(--color-text-primary);
+    flex: 1 1 auto;
+    font-size: var(--font-size-caption);
+    font-weight: 600;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .dirChangeDot {
+    background: var(--color-accent-text);
+    block-size: 0.3125rem;
+    border-radius: var(--radius-circle);
+    flex: none;
+    inline-size: 0.3125rem;
+  }
+
   .fileRow {
     align-items: center;
     background: none;
@@ -278,11 +359,11 @@
     font: inherit;
     gap: var(--space-tight);
     grid-template-columns: 0.375rem minmax(0, 1fr) auto;
-    margin-inline: calc(-1 * var(--space-inline));
     min-block-size: var(--control-hit-target);
-    padding: 0 var(--space-inline);
+    padding-block: 0;
+    padding-inline-end: var(--space-inline);
     text-align: start;
-    width: calc(100% + var(--space-tight));
+    width: 100%;
   }
 
   .fileRow:hover {
@@ -335,70 +416,280 @@
     margin: 0;
   }
 
-  /* The files a Run carried unchanged are one quiet disclosure, closed until asked for. */
-  .carried {
-    margin-block-start: var(--space-3xs);
-  }
-
-  .carriedToggle {
-    align-items: center;
-    background: none;
-    border: 0;
-    color: var(--color-text-muted);
-    cursor: pointer;
-    display: flex;
-    font: inherit;
-    font-size: var(--font-size-caption);
-    gap: var(--space-3xs);
-    line-height: var(--line-height-control);
-    list-style: none;
-    padding: 0;
-  }
-
-  .carriedToggle::-webkit-details-marker {
-    display: none;
-  }
-
-  .carriedToggle:hover {
-    color: var(--color-text-secondary);
-  }
-
-  .carriedToggle:focus-visible {
-    outline: 2px solid var(--focus-ring-color);
-    outline-offset: 2px;
-  }
-
-  .carriedMark {
-    color: var(--color-text-subtle);
-    transition: rotate var(--duration-control) var(--easing-standard);
-  }
-
-  .carried[open] .carriedMark {
-    rotate: 90deg;
-  }
-
-  .copyActions {
-    display: flex;
-    padding-block-start: var(--space-3xs);
-  }
-
-  /* === One file's versions — a second grain under a back row === */
+  /* === File preview, diff & versions === */
 
   .grainHeader {
-    align-items: baseline;
     display: flex;
     flex-direction: column;
     gap: var(--space-2xs);
     min-width: 0;
   }
 
+  .grainTopBar {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-tight);
+    justify-content: space-between;
+  }
+
+  .grainActions {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-component);
+  }
+
+  .grainPathRow {
+    align-items: baseline;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2xs);
+    min-width: 0;
+  }
+
   .grainPath {
     color: var(--color-text-primary);
-    font-size: var(--font-size-detail);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-caption);
     font-weight: 600;
     line-height: var(--line-height-control);
     overflow-wrap: anywhere;
   }
+
+  .previewSubbar {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .codeScroll {
+    background: var(--color-bg-elevated);
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-control);
+    max-block-size: 62vh;
+    overflow: auto;
+  }
+
+  .codeTable,
+  .diffTable {
+    border-collapse: collapse;
+    font-family: var(--font-mono);
+    font-size: var(--font-size-caption);
+    line-height: var(--line-height-message);
+    width: 100%;
+  }
+
+  .lineNum {
+    color: var(--color-text-subtle);
+    font-variant-numeric: tabular-nums;
+    padding: 0 var(--space-2xs);
+    text-align: end;
+    user-select: none;
+    vertical-align: top;
+    white-space: nowrap;
+    width: 1%;
+  }
+
+  .lineText {
+    color: var(--color-text-secondary);
+    padding: 0 var(--space-inline) 0 var(--space-2xs);
+    white-space: pre;
+  }
+
+  .diffSummary {
+    display: flex;
+    gap: var(--space-tight);
+  }
+
+  .diffSign {
+    color: var(--color-text-muted);
+    padding: 0 var(--space-3xs);
+    user-select: none;
+    width: 1%;
+  }
+
+  .diffRow[data-diff='add'] {
+    background: color-mix(in srgb, var(--color-success) 12%, transparent);
+  }
+
+  .diffRow[data-diff='add'] .diffSign {
+    color: var(--color-success);
+  }
+
+  .diffRow[data-diff='del'] {
+    background: color-mix(in srgb, var(--color-danger) 12%, transparent);
+  }
+
+  .diffRow[data-diff='del'] .diffSign {
+    color: var(--color-danger);
+  }
+
+  .diffSkip td {
+    background: var(--color-bg-surface);
+    color: var(--color-text-muted);
+    padding: var(--space-3xs) var(--space-inline);
+    text-align: center;
+  }
+
+  .tableScroll {
+    background: var(--color-bg-elevated);
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-control);
+    max-block-size: 62vh;
+    overflow: auto;
+  }
+
+  .csvTable {
+    border-collapse: collapse;
+    font-size: var(--font-size-caption);
+    width: 100%;
+  }
+
+  .csvTable th,
+  .csvTable td {
+    border-block-end: 1px solid var(--color-border-subtle);
+    border-inline-end: 1px solid var(--color-border-subtle);
+    padding: var(--space-3xs) var(--space-2xs);
+    text-align: start;
+    white-space: nowrap;
+  }
+
+  .csvTable th {
+    background: var(--color-bg-surface);
+    color: var(--color-text-primary);
+    font-weight: 600;
+    position: sticky;
+    top: 0;
+  }
+
+  .csvTable td {
+    color: var(--color-text-secondary);
+  }
+
+  .imageStage {
+    align-items: center;
+    background: var(--color-bg-elevated);
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-control);
+    display: flex;
+    justify-content: center;
+    overflow: auto;
+    padding: var(--space-related);
+  }
+
+  .previewImage {
+    display: block;
+    height: auto;
+    max-block-size: 60vh;
+    max-width: 100%;
+  }
+
+  .htmlFrame {
+    background: #fff;
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-control);
+    inline-size: 100%;
+    min-block-size: 56vh;
+  }
+
+  .binaryCard {
+    align-items: flex-start;
+    background: var(--color-bg-elevated);
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-control);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-tight);
+    padding: var(--space-related);
+  }
+
+  .binaryMeta {
+    color: var(--color-text-muted);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-caption);
+    margin: 0;
+  }
+
+  .markdownBody {
+    background: var(--color-bg-elevated);
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-control);
+    color: var(--color-text-secondary);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-tight);
+    max-block-size: 62vh;
+    overflow: auto;
+    padding: var(--space-related);
+  }
+
+  .mdH1,
+  .mdH2,
+  .mdH3,
+  .mdH4 {
+    color: var(--color-text-primary);
+    font-weight: 600;
+    margin: 0;
+  }
+
+  .mdH1 {
+    font-size: var(--font-size-body);
+  }
+
+  .mdH2 {
+    font-size: var(--font-size-detail);
+  }
+
+  .mdH3,
+  .mdH4 {
+    font-size: var(--font-size-detail);
+  }
+
+  .mdPara {
+    font-size: var(--font-size-detail);
+    line-height: var(--line-height-message);
+    margin: 0;
+  }
+
+  .mdQuote {
+    border-inline-start: 2px solid var(--color-border-strong);
+    color: var(--color-text-muted);
+    font-size: var(--font-size-detail);
+    margin: 0;
+    padding-inline-start: var(--space-tight);
+  }
+
+  .mdList,
+  .mdOrdered {
+    display: flex;
+    flex-direction: column;
+    font-size: var(--font-size-detail);
+    gap: var(--space-3xs);
+    line-height: var(--line-height-message);
+    margin: 0;
+    padding-inline-start: var(--space-related);
+  }
+
+  .mdCode {
+    background: var(--color-bg-surface);
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-control);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-caption);
+    margin: 0;
+    overflow-x: auto;
+    padding: var(--space-tight);
+  }
+
+  .mdInlineCode {
+    background: var(--color-bg-surface);
+    border-radius: var(--radius-highlight);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-caption);
+    padding: 0 var(--space-3xs);
+  }
+
+  /* === File versions === */
 
   .historyList {
     display: flex;
@@ -408,17 +699,29 @@
     padding: 0;
   }
 
-  .version {
+  .versionButton {
+    align-items: start;
+    background: none;
+    border: 0;
     border-block-start: 1px solid var(--color-border-subtle);
+    color: inherit;
+    cursor: pointer;
     display: grid;
+    font: inherit;
     gap: var(--space-tight);
     grid-template-columns: 4.6rem minmax(0, 1fr);
     min-block-size: var(--control-hit-target);
     padding: var(--space-tight) var(--space-inline);
+    text-align: start;
+    width: 100%;
   }
 
-  .version:first-child {
-    border-block-start: 0;
+  .versionButton:disabled {
+    cursor: default;
+  }
+
+  .versionButton:hover:not(:disabled) {
+    background: var(--color-bg-hover);
   }
 
   .versionBody {
@@ -429,7 +732,6 @@
     min-width: 0;
   }
 
-  /* A version's change is a `.dl-tag`; an unchanged one steps back. */
   .badge[data-change='changed'] {
     color: var(--color-text-secondary);
   }
@@ -438,7 +740,7 @@
     opacity: 0.6;
   }
 
-  /* === Reset — a quiet action with its own confirmation, never a call to action === */
+  /* === Reset — a quiet action with its own confirmation === */
 
   .reset {
     border-block-start: 1px solid var(--color-border-subtle);

@@ -23,6 +23,7 @@ from dlightrag.application.answer.service.transcript import (
     public_control_record,
     public_question_record,
     public_search_hit,
+    public_transcript_entry_detail,
     public_transcript_message,
     split_terms,
     tool_call_ids,
@@ -273,6 +274,37 @@ class AnswerObservation:
             next_before=None if delta or not shortened else int(messages[0]["sequence"]),
             running=running,
         )
+
+    async def activity_entry_detail(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        sequence: int,
+        child_session_id: str | None = None,
+        reader: ReaderView,
+    ) -> dict[str, Any] | None:
+        """One entry's full ReaderView-gated detail (masked tool arguments + turn usage)."""
+        record = await get_answer_run(self._store, owner_id=owner_id, run_id=run_id)
+        if record is None:
+            return None
+        bound = await self._session_of(
+            owner_id=owner_id, run_id=run_id, record=record, child_session_id=child_session_id
+        )
+        if bound is None:
+            return None
+        session_id, _running = bound
+        if not session_id:
+            return None
+        entry = await self._store.load_agent_transcript_entry(
+            owner_id=owner_id,
+            run_id=run_id,
+            session_id=session_id,
+            sequence=sequence,
+        )
+        if entry is None:
+            return None
+        return await asyncio.to_thread(public_transcript_entry_detail, entry, reader=reader)
 
     async def _timeline_index(self, *, owner_id: str, run_id: str) -> TimelineIndex | None:
         """The Run's whole timeline index, rebuilt only when the Run moved since it was derived.

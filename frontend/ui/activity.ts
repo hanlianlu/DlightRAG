@@ -11,9 +11,20 @@
 import {msg, str} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import {repeat} from 'lit/directives/repeat.js';
-import type {ActivityMessage, ActivityPage} from '../api/conversations.ts';
+import type {ActivityEntryDetail, ActivityMessage, ActivityPage} from '../api/conversations.ts';
 import {icon} from '../design-system/index.ts';
-import {type ActivityControl, type ActivityStep, joinActivity, projectActivity} from '../lib/activity.ts';
+import {
+  type ActivityControl,
+  type ActivityFilter,
+  type ActivityStep,
+  type ActivityStepMeta,
+  activityTurnIndex,
+  extractAgentspacePath,
+  filterActivitySteps,
+  joinActivity,
+  projectActivity,
+  summarizeActivitySteps,
+} from '../lib/activity.ts';
 import {toolTime} from '../lib/date-format.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import {KeysetPager} from '../lib/paged.ts';
@@ -23,12 +34,60 @@ import sessionStyles from '../styles/agent-session.module.css';
 import {foldView} from './fold.ts';
 import {loadOlderControl} from './load-older.ts';
 import {markedText} from './marked-text.ts';
+import {requestToast} from './toast-request.ts';
 
 /** Where a timeline reads from: one page of an agent's transcript, the Run's main agent when `agent` is null. */
 interface ActivityReader {
+  readonly runId?: string;
   activity(agent: string | null, cursor: string | null, signal: AbortSignal): Promise<ActivityPage>;
   /** The messages written after a sequence, when the reader can be handed them that way. */
   since?(agent: string | null, sequence: number, signal: AbortSignal): Promise<ActivityPage>;
+  /** On-demand ReaderView-masked detail for one transcript entry (tool arguments + turn usage). */
+  entryDetail?(agent: string | null, sequence: number, signal: AbortSignal): Promise<ActivityEntryDetail>;
+}
+
+export interface TraceOpenFileDetail {
+  readonly runId: string | null;
+  readonly path: string;
+}
+
+function formatCompactTokens(value: unknown): string | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
+  return String(Math.round(value));
+}
+
+function formatToolArgs(args: unknown): string {
+  if (args === undefined || args === null) return '';
+  if (typeof args === 'string') {
+    const trimmed = args.trim();
+    if (trimmed === '') return '';
+    try {
+      return JSON.stringify(JSON.parse(trimmed), null, 2);
+    } catch {
+      return trimmed;
+    }
+  }
+  try {
+    return JSON.stringify(args, null, 2);
+  } catch {
+    return String(args);
+  }
+}
+
+function usagePills(usage: Readonly<Record<string, unknown>> | null): string[] {
+  if (usage === null) return [];
+  const parts: string[] = [];
+  const input = formatCompactTokens(usage.input_tokens ?? usage.prompt_tokens);
+  const cached = formatCompactTokens(
+    usage.cached_tokens ?? usage.cache_read_input_tokens ?? usage.cached_input_tokens,
+  );
+  const output = formatCompactTokens(usage.output_tokens ?? usage.completion_tokens);
+  if (input !== null) parts.push(`${input} in`);
+  if (cached !== null && cached !== '0') parts.push(`${cached} cached`);
+  if (output !== null) parts.push(`${output} out`);
+  return parts;
 }
 
 /** Who wrote an instruction, as the timeline labels it. */
@@ -151,6 +210,7 @@ export class DlActivity extends LightElement {
     () => { this.requestUpdate(); },
   );
   #head: AbortController | null = null;
+  #headQueued = false;
   #scroller: HTMLElement | null = null;
   /** The pane has been put on the newest step since it was last folded away. */
   #placed = false;
@@ -166,6 +226,11 @@ export class DlActivity extends LightElement {
   /** The scroller this window is fitted to, and what watches it for changes. */
   #room: HTMLElement | null = null;
   #roomObserver: ResizeObserver | null = null;
+  /** Category filter for the trajectory pane. */
+  #filter: ActivityFilter = 'all';
+  /** Cached on-demand entry details keyed by session sequence. */
+  #details = new Map<number, ActivityEntryDetail | 'loading' | 'failed'>();
+  #detailAborts = new Map<number, AbortController>();
 
   constructor() {
     super();
@@ -197,9 +262,16 @@ export class DlActivity extends LightElement {
     this.#stopFollow();
     this.#head?.abort();
     this.#head = null;
+    this.#clearDetails();
     this.#scroller?.removeEventListener('scroll', this.#scrolled);
     this.#scroller = null;
     super.disconnectedCallback();
+  }
+
+  #clearDetails(): void {
+    for (const controller of this.#detailAborts.values()) controller.abort();
+    this.#detailAborts.clear();
+    this.#details.clear();
   }
 
   /** Read the newest page again and join it to what is shown, which stays until it lands. A read already in
@@ -224,6 +296,7 @@ export class DlActivity extends LightElement {
       this.#pager.reset(null);
       this.#head?.abort();
       this.#head = null;
+      this.#headQueued = false;
       this.messages = [];
       this.running = false;
       this.loaded = false;
@@ -231,12 +304,17 @@ export class DlActivity extends LightElement {
       this.#placed = false;
       this.#following = false;
       this.#anchor = null;
+      this.#filter = 'all';
+      this.#clearDetails();
       if (this.source && this.found === null) void this.#start();
     }
     // A finding opens the page on its step: the fold opens so the ring can be seen, and the scroll
     // waits until the step is in the page (a later page load retries it).
     if (changed.has('focusSequence')) {
-      if (this.focusSequence !== null) this.#open = true;
+      if (this.focusSequence !== null) {
+        this.#open = true;
+        this.#filter = 'all';
+      }
       this.#focusPending = true;
     }
     // Measured before the update adds to the pane: a reader who has left the bottom, or an agent that has
@@ -401,18 +479,18 @@ export class DlActivity extends LightElement {
   }
 
   async #join(source: ActivityReader): Promise<void> {
-    this.#head?.abort();
+    // Single-flight: keep an in-flight read running and queue one follow-up instead of aborting
+    // slow reads on every poke, so high-latency links still deliver live steps.
+    if (this.#head !== null) {
+      this.#headQueued = true;
+      return;
+    }
     const read = new AbortController();
     this.#head = read;
+    this.#headQueued = false;
     try {
-      // The read aborts on disconnect through this controller; composing the element's lifetime
-      // signal as well used to abort every forward read without a request when that signal was
-      // spent, and a read that never left the page looked exactly like an empty transcript.
       const signal = read.signal;
       const held = this.#newestSequence();
-      // A delta is what this pane does not hold yet, and it starts where the pane left off: the
-      // join's reach-back rule would read that as a hole and throw the history away, so a delta is
-      // appended, and only a page goes through the join.
       if (held > 0 && source.since) {
         const delta = await source.since(this.agent, held, signal);
         if (this.#head !== read) return;
@@ -426,7 +504,6 @@ export class DlActivity extends LightElement {
       const page = await source.activity(this.agent, null, signal);
       if (this.#head !== read) return;
       const joined = joinActivity(this.messages, page.messages);
-      // A page that leaves a gap starts over, and the older pages shown give way to its own cursor.
       if (joined === null) this.#pager.reset(page.nextCursor);
       this.messages = joined ?? page.messages;
       this.running = page.running;
@@ -436,7 +513,12 @@ export class DlActivity extends LightElement {
       if (this.#head === read) {
         this.#head = null;
         this.#lastPoke = performance.now();
-        this.#scheduleFollow();
+        if (this.#headQueued && this.isConnected && this.source === source) {
+          this.#headQueued = false;
+          void this.#join(source);
+        } else {
+          this.#scheduleFollow();
+        }
       }
     }
   }
@@ -513,7 +595,23 @@ export class DlActivity extends LightElement {
         : html`<p class="dl-note ${sessionStyles.quiet}" role="status">${msg('Loading activity…', {id: 'activity.loading'})}</p>`;
     }
     const toolSequences = this.#toolSequences();
+    const turnIndex = this.found !== null ? new Map<string, ActivityStepMeta>() : activityTurnIndex(this.messages);
+    const counts = summarizeActivitySteps(steps);
+    const activeFilter =
+      this.found !== null
+      || (this.#filter === 'failed' && counts.failed === 0)
+      || (this.#filter === 'thinking' && counts.thinking === 0)
+      || (this.#filter === 'compaction' && counts.compaction === 0)
+        ? 'all'
+        : this.#filter;
+    const shownSteps = filterActivitySteps(steps, activeFilter);
+    const showFilterBar =
+      this.found === null
+      && (counts.failed > 0
+        || counts.compaction > 0
+        || (counts.all >= 6 && counts.tools > 0 && counts.thinking > 0));
     return html`
+      ${showFilterBar ? this.#filterBar(counts, activeFilter) : nothing}
       ${this.found !== null ? nothing : loadOlderControl({
         list: 'activity',
         pages: this.#pager,
@@ -526,11 +624,182 @@ export class DlActivity extends LightElement {
         rowClass: styles.older,
         buttonClass: 'dl-btn',
       })}
-      ${steps.length === 0 && this.brief.trim() === ''
+      ${shownSteps.length === 0 && this.brief.trim() === ''
         ? html`<p class="dl-note ${sessionStyles.quiet}">${msg('No activity yet.', {id: 'activity.none'})}</p>`
         : html`<ol class=${styles.steps} role="list">
-            ${repeat(steps, (step) => step.key, (step) => this.#step(step, toolSequences))}
+            ${repeat(shownSteps, (step) => step.key, (step) => this.#step(step, toolSequences, turnIndex))}
           </ol>`}
+    `;
+  }
+
+  #filterBar(counts: ReturnType<typeof summarizeActivitySteps>, active: ActivityFilter): TemplateResult {
+    const select = (next: ActivityFilter) => () => {
+      this.#filter = next;
+      this.requestUpdate();
+    };
+    return html`
+      <div class="dl-tabs ${styles.filterBar}" role="tablist" aria-label=${msg('Filter steps', {
+        id: 'activity.filterAria',
+      })}>
+        <button type="button" class="dl-tab" role="tab" aria-selected=${active === 'all' ? 'true' : 'false'}
+                @click=${select('all')}>
+          ${msg(str`All (${counts.all})`, {id: 'activity.filterAll'})}
+        </button>
+        ${counts.tools > 0 ? html`
+          <button type="button" class="dl-tab" role="tab" aria-selected=${active === 'tools' ? 'true' : 'false'}
+                  @click=${select('tools')}>
+            ${msg(str`Tools (${counts.tools})`, {id: 'activity.filterTools'})}
+          </button>
+        ` : nothing}
+        ${counts.thinking > 0 ? html`
+          <button type="button" class="dl-tab" role="tab" aria-selected=${active === 'thinking' ? 'true' : 'false'}
+                  @click=${select('thinking')}>
+            ${msg(str`Thinking (${counts.thinking})`, {id: 'activity.filterThinking'})}
+          </button>
+        ` : nothing}
+        ${counts.failed > 0 ? html`
+          <button type="button" class="dl-tab ${styles.filterFailed}" role="tab"
+                  aria-selected=${active === 'failed' ? 'true' : 'false'}
+                  @click=${select('failed')}>
+            ${msg(str`Failed (${counts.failed})`, {id: 'activity.filterFailed'})}
+          </button>
+        ` : nothing}
+        ${counts.compaction > 0 ? html`
+          <button type="button" class="dl-tab" role="tab" aria-selected=${active === 'compaction' ? 'true' : 'false'}
+                  @click=${select('compaction')}>
+            ${msg(str`Compacted (${counts.compaction})`, {id: 'activity.filterCompaction'})}
+          </button>
+        ` : nothing}
+      </div>
+    `;
+  }
+
+  #loadEntryDetail(sequence: number): void {
+    const source = this.source;
+    if (!source?.entryDetail) return;
+    const existing = this.#details.get(sequence);
+    if (existing !== undefined && existing !== 'failed') return;
+    const controller = new AbortController();
+    this.#detailAborts.get(sequence)?.abort();
+    this.#detailAborts.set(sequence, controller);
+    this.#details.set(sequence, 'loading');
+    this.requestUpdate();
+    void source.entryDetail(this.agent, sequence, controller.signal).then(
+      (detail) => {
+        if (this.#detailAborts.get(sequence) !== controller) return;
+        this.#detailAborts.delete(sequence);
+        this.#details.set(sequence, detail);
+        this.requestUpdate();
+      },
+      () => {
+        if (this.#detailAborts.get(sequence) !== controller) return;
+        this.#detailAborts.delete(sequence);
+        this.#details.set(sequence, 'failed');
+        this.requestUpdate();
+      },
+    );
+  }
+
+  #openAgentspaceFile(path: string): void {
+    this.dispatchEvent(new CustomEvent<TraceOpenFileDetail>('dl-trace-open-file', {
+      bubbles: true,
+      composed: true,
+      detail: {runId: this.source?.runId ?? null, path},
+    }));
+  }
+
+  async #copyArguments(text: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      requestToast(this, {
+        tone: 'receipt',
+        message: msg('Arguments copied.', {id: 'activity.argsCopied'}),
+      });
+    } catch {
+      requestToast(this, {
+        tone: 'error',
+        message: msg('Could not copy arguments.', {id: 'activity.argsCopyFailed'}),
+      });
+    }
+  }
+
+  #turnHeader(meta: ActivityStepMeta | undefined): TemplateResult | typeof nothing {
+    if (meta === undefined || !meta.turnFirst || meta.turnToolCount < 2) return nothing;
+    return html`
+      <div class=${styles.turnHeader} data-turn=${meta.turn}>
+        <span class=${styles.turnBadge}>${msg(str`Turn ${meta.turn}`, {id: 'activity.turn'})}</span>
+        <span class="dl-note">${msg(str`${meta.turnToolCount} parallel tools`, {
+          id: 'activity.turnParallelTools',
+        })}</span>
+      </div>
+    `;
+  }
+
+  #toolDetailPanel(
+    step: Extract<ActivityStep, {kind: 'tool'}>,
+    meta: ActivityStepMeta | undefined,
+    sequence: number | typeof nothing,
+    callId: string | undefined,
+  ): TemplateResult | typeof nothing {
+    if (typeof sequence !== 'number') return nothing;
+    const state = this.#details.get(sequence);
+    const subjectPath = extractAgentspacePath(meta?.toolName, step.subject);
+    if (state === undefined) {
+      return subjectPath === null ? nothing : html`
+        <div class=${styles.detailMeta}>
+          <button type="button" class="dl-text-action" data-open-agentspace-file
+                  @click=${() => this.#openAgentspaceFile(subjectPath)}>
+            ${icon('agentspace', {size: 'xs'})}${msg(str`Open ${subjectPath} in Agentspace`, {
+              id: 'activity.openInAgentspace',
+            })}
+          </button>
+        </div>
+      `;
+    }
+    if (state === 'loading') {
+      return html`<p class="dl-note ${styles.detailStatus}" role="status">${msg('Loading step details…', {
+        id: 'activity.loadingDetail',
+      })}</p>`;
+    }
+    if (state === 'failed') {
+      return html`<p class="dl-note ${styles.detailStatus}">${msg('Step arguments could not be loaded.', {
+        id: 'activity.detailFailed',
+      })}</p>`;
+    }
+    const call =
+      (callId !== undefined ? state.toolCalls.find((item) => item.id === callId) : undefined)
+      ?? state.toolCalls.find((item) => item.name === meta?.toolName)
+      ?? state.toolCalls[0];
+    const formattedArgs = call ? formatToolArgs(call.arguments) : '';
+    const pills = usagePills(state.usage);
+    const targetPath = extractAgentspacePath(meta?.toolName, step.subject, call?.arguments);
+    if (formattedArgs === '' && pills.length === 0 && targetPath === null) return nothing;
+    return html`
+      <div class=${styles.detailBox} data-step-detail>
+        ${pills.length > 0 || targetPath !== null ? html`
+          <div class=${styles.detailMeta}>
+            ${pills.length > 0 ? html`<span class="dl-note ${styles.usagePill}">${pills.join(' · ')}</span>` : nothing}
+            ${targetPath !== null ? html`
+              <button type="button" class="dl-text-action" data-open-agentspace-file
+                      @click=${() => this.#openAgentspaceFile(targetPath)}>
+                ${icon('agentspace', {size: 'xs'})}${msg(str`Open ${targetPath} in Agentspace`, {
+                  id: 'activity.openInAgentspace',
+                })}
+              </button>
+            ` : nothing}
+          </div>
+        ` : nothing}
+        ${formattedArgs !== '' ? html`
+          <div class=${styles.argsHeader}>
+            <span class=${styles.argsLabel}>${msg('Arguments', {id: 'activity.arguments'})}</span>
+            <button type="button" class="dl-text-action" data-copy-args
+                    @click=${() => void this.#copyArguments(formattedArgs)}>
+              ${msg('Copy', {id: 'activity.copyArgs'})}
+            </button>
+          </div>
+          <pre class=${styles.argsPre} tabindex="0">${formattedArgs}</pre>
+        ` : nothing}
+      </div>
     `;
   }
 
@@ -551,13 +820,18 @@ export class DlActivity extends LightElement {
    *  thinking step names a message too, so a searching row can read it where it happened even when
    *  the message said nothing but chose Tools. */
   #sequenceOf(step: ActivityStep, toolSequences: ReadonlyMap<string, number>): number | typeof nothing {
-    const match = /^(?:say|thinking|told|delivery):(\d+)$/.exec(step.key);
+    const match = /^(?:say|thinking|told|delivery|compaction):(\d+)$/.exec(step.key);
     if (match !== null) return Number(match[1]);
     return toolSequences.get(step.key) ?? nothing;
   }
 
-  #step(step: ActivityStep, toolSequences: ReadonlyMap<string, number>): TemplateResult {
+  #step(
+    step: ActivityStep,
+    toolSequences: ReadonlyMap<string, number>,
+    turnIndex: ReadonlyMap<string, ActivityStepMeta>,
+  ): TemplateResult {
     const sequence = this.#sequenceOf(step, toolSequences);
+    const meta = turnIndex.get(step.key);
     if (step.kind === 'brief') {
       // The same fold a tool call opens, pinned to the top of the pane: a list can be a hundred
       // steps long, and the words a reader came for are the ones it ends on. The reasoning that
@@ -579,7 +853,31 @@ export class DlActivity extends LightElement {
     if (step.kind === 'thinking') {
       // Reasoning with no words of its own to hang on: a step before the calls it explains, in the
       // same fold a say step's reasoning is. It names the message it came from, like the words do.
-      return html`<li class=${styles.step} data-sequence=${sequence} data-step-kind="thinking">${this.#thinkingFold(step.text)}</li>`;
+      return html`<li class=${styles.step} data-sequence=${sequence} data-step-kind="thinking">${this.#turnHeader(meta)}${this.#thinkingFold(step.text)}</li>`;
+    }
+    if (step.kind === 'compaction') {
+      const range =
+        step.coveredThrough !== null
+          ? msg(str`Context compacted through step ${step.coveredThrough}`, {
+              id: 'activity.compactedThrough',
+            })
+          : msg('Context compacted', {id: 'activity.compacted'});
+      if (step.text === '') {
+        return html`
+          <li class="${styles.step} ${styles.stepCompaction}" data-sequence=${sequence} data-step-kind="compaction">
+            <span class=${styles.compactionLabel}>${range}</span>
+          </li>
+        `;
+      }
+      return foldView({
+        label: html`<span class=${styles.compactionLabel}>${range}</span>`,
+        body: step.text,
+        wordless: true,
+        prose: true,
+        tone: styles.stepCompaction,
+        sequence,
+        stepKind: 'compaction',
+      });
     }
     if (step.kind === 'say') {
       // The reasoning this message showed before it spoke is how the step was reached, so it is a
@@ -639,10 +937,31 @@ export class DlActivity extends LightElement {
     const callId = step.key.startsWith('tool:') && !/^\d+\.\d+$/.test(step.key.slice(5))
       ? step.key.slice(5)
       : undefined;
-    // A result that is no more than its excerpt has nothing to open.
-    return step.full.trim() === step.excerpt
-      ? html`<li class="${styles.step} ${tone}" data-sequence=${sequence} data-call-id=${callId ?? nothing} data-step-kind="tool">${line}</li>`
-      : foldView({label: line, body: step.full, tone, callId, sequence, stepKind: 'tool'});
+    const prefix = this.#turnHeader(meta);
+    const canInspect = typeof sequence === 'number' && this.source?.entryDetail !== undefined;
+    const hasLongOutput = step.full.trim() !== step.excerpt;
+    const onToggle = canInspect && typeof sequence === 'number'
+      ? (open: boolean) => {
+          if (open) this.#loadEntryDetail(sequence);
+        }
+      : undefined;
+    const detailPanel = this.#toolDetailPanel(step, meta, sequence, callId);
+    // Keep a plain list item only when there is neither extra output nor lazy detail to inspect.
+    if (!hasLongOutput && !canInspect) {
+      return html`<li class="${styles.step} ${tone}" data-sequence=${sequence} data-call-id=${callId ?? nothing} data-step-kind="tool">${prefix}${line}</li>`;
+    }
+    return foldView({
+      label: line,
+      body: step.full.trim() !== '' ? step.full : (step.excerpt || msg('No output.', {id: 'activity.noOutput'})),
+      wordless: step.full.trim() === '',
+      tone,
+      callId,
+      sequence,
+      stepKind: 'tool',
+      prefix,
+      after: detailPanel,
+      onToggle,
+    });
   }
 
   /** The reasoning behind one step, folded shut: how the agent got to what it did, not the thing it
@@ -664,5 +983,9 @@ customElements.define('dl-activity', DlActivity);
 declare global {
   interface HTMLElementTagNameMap {
     'dl-activity': DlActivity;
+  }
+
+  interface HTMLElementEventMap {
+    'dl-trace-open-file': CustomEvent<TraceOpenFileDetail>;
   }
 }

@@ -15,6 +15,7 @@ import type {DlInspectorTraces} from './inspector-traces.ts';
 import './inspector-traces.ts';
 import type {DlInspectorFiles} from './inspector-files.ts';
 import './inspector-files.ts';
+import type {DlInspectorAgentspace} from './inspector-agentspace.ts';
 import './inspector-agentspace.ts';
 import './inspector-live.ts';
 import type {
@@ -141,6 +142,18 @@ export class DlInspector extends LightElement {
     await this.#focusOnCompact();
   }
 
+  /** Jump straight from Agent Traces to a file preview inside the conversation's Agentspace. */
+  async openAgentspaceFile(
+    runId: string | null,
+    relativePath: string,
+    returnFocus?: HTMLElement | null,
+  ): Promise<void> {
+    if (!this.#beginOpen('agentspace', returnFocus)) return;
+    await this.updateComplete;
+    await this.#agentspace()?.openFileInRun(runId, relativePath);
+    await this.#focusOnCompact();
+  }
+
   async openTraces(source: TracesSource, returnFocus?: HTMLElement | null): Promise<void> {
     const showing = this.kind === 'traces' && this.tracesSource?.runId === source.runId;
     if (!this.#beginOpen('traces', returnFocus)) return;
@@ -255,6 +268,7 @@ export class DlInspector extends LightElement {
           <dl-inspector-files .handles=${this.handles} .active=${files} ?hidden=${!files}></dl-inspector-files>
           <dl-inspector-traces .handles=${this.handles} .source=${this.tracesSource} .active=${children}
             .answerFeedbackEnabled=${this.answerFeedbackEnabled}
+            @dl-trace-open-file=${this.#traceOpenFile}
             ?hidden=${!children}></dl-inspector-traces>
           <dl-inspector-live .runId=${this.liveRunId} .active=${live}
             ?hidden=${!live}></dl-inspector-live>
@@ -304,6 +318,14 @@ export class DlInspector extends LightElement {
   #children(): DlInspectorTraces | null {
     return this.querySelector<DlInspectorTraces>('dl-inspector-traces');
   }
+
+  #agentspace(): DlInspectorAgentspace | null {
+    return this.querySelector<DlInspectorAgentspace>('dl-inspector-agentspace');
+  }
+
+  #traceOpenFile = (event: CustomEvent<{runId: string | null; path: string}>): void => {
+    void this.openAgentspaceFile(event.detail.runId, event.detail.path);
+  };
 
 
   #toggleAllSources = (): void => {

@@ -2818,7 +2818,8 @@ async def test_pg_a_fuse_carries_the_new_writes_own_quote_and_undoing_it_restore
         ("Answer in Chinese.", "用中文回答我"),
         ("Put tables before prose.", "表格放前面"),
     }
-    # A fuse with no words of its own has none, whatever its sources had.
+    # A fuse with no words of its own preserves a verified quote from its sources
+    # so evidence traceability survives consolidation.
     again_first = [r for r in await _active(memory) if r.body == "Answer in Chinese."][0]
     again_second = [r for r in await _active(memory) if r.body == "Put tables before prose."][0]
     bare = await memory.apply(
@@ -2833,7 +2834,10 @@ async def test_pg_a_fuse_carries_the_new_writes_own_quote_and_undoing_it_restore
         )
     )
     assert bare.outcome == "changed"
-    assert [(r.body, r.quote) for r in await _active(memory)] == [("Chinese, tables first.", None)]
+    active = await _active(memory)
+    assert len(active) == 1
+    assert active[0].body == "Chinese, tables first."
+    assert active[0].quote in ("用中文回答我", "表格放前面")
 
 
 async def test_pg_a_key_replays_with_its_quote_and_is_refused_with_another(

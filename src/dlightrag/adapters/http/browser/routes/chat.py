@@ -309,6 +309,7 @@ async def answer_run_status(
 async def answer_run_children(
     run_id: str,
     request: Request,
+    response: Response,
     conversation_service: WebConversationService = Depends(get_web_conversation_service),
     limit: Annotated[
         int,
@@ -316,6 +317,7 @@ async def answer_run_children(
     ] = CHILD_ROSTER_PAGE_DEFAULT_LIMIT,
     cursor: Annotated[str | None, Query(min_length=1, max_length=1024)] = None,
 ) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
     user = getattr(request.state, "user_context", None)
     turn = await conversation_service.turn_for_run(user, run_id)
     if turn is None:
@@ -360,9 +362,11 @@ async def observe_answer_child(
     run_id: str,
     child_session_id: str,
     request: Request,
+    response: Response,
     conversation_service: WebConversationService = Depends(get_web_conversation_service),
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
     user = getattr(request.state, "user_context", None)
     if await conversation_service.turn_for_run(user, run_id) is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
@@ -384,9 +388,11 @@ async def answer_run_trace_search(
     run_id: str,
     q: Annotated[str, Query(min_length=1, max_length=200)],
     request: Request,
+    response: Response,
     conversation_service: WebConversationService = Depends(get_web_conversation_service),
 ) -> dict[str, Any]:
     """Every message of every agent of one Run that holds ``q``, each in its neighbourhood."""
+    response.headers["Cache-Control"] = "private, no-store"
     user = getattr(request.state, "user_context", None)
     if await conversation_service.turn_for_run(user, run_id) is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
@@ -414,6 +420,7 @@ async def answer_run_trace_search(
 async def answer_run_activity(
     run_id: str,
     request: Request,
+    response: Response,
     conversation_service: WebConversationService = Depends(get_web_conversation_service),
     child: Annotated[str | None, Query(min_length=1)] = None,
     before: Annotated[int | None, Query(ge=1)] = None,
@@ -425,6 +432,7 @@ async def answer_run_activity(
     ``since`` reads forward from a sequence instead: the messages written after it, oldest first,
     which is how a client holding a transcript appends the ones that landed since.
     """
+    response.headers["Cache-Control"] = "private, no-store"
     if before is not None and since is not None:
         raise HTTPException(
             status_code=422,
@@ -445,6 +453,34 @@ async def answer_run_activity(
     if page is None:
         raise HTTPException(status_code=404, detail="Answer child not found")
     return page.payload()
+
+
+@router.get("/answer/{run_id}/transcript/{sequence}")
+async def answer_run_activity_entry_detail(
+    run_id: str,
+    sequence: int,
+    request: Request,
+    response: Response,
+    conversation_service: WebConversationService = Depends(get_web_conversation_service),
+    child: Annotated[str | None, Query(min_length=1)] = None,
+) -> dict[str, Any]:
+    """On-demand detail for one transcript entry: ReaderView-masked tool arguments and turn usage."""
+    response.headers["Cache-Control"] = "private, no-store"
+    if sequence < 1:
+        raise HTTPException(status_code=422, detail="sequence must be >= 1")
+    user = getattr(request.state, "user_context", None)
+    if await conversation_service.turn_for_run(user, run_id) is None:
+        raise HTTPException(status_code=404, detail="Answer run not found")
+    detail = await get_application(request).answers.observation.activity_entry_detail(
+        owner_id=owner_id_from_user(user),
+        run_id=run_id,
+        sequence=sequence,
+        child_session_id=child,
+        reader=await request_reader(request),
+    )
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Transcript entry not found")
+    return detail
 
 
 @router.get("/answer/{run_id}/feedback")

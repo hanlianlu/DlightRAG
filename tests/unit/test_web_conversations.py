@@ -700,16 +700,30 @@ def _delivery_service(store: AsyncMock, answers: Any, workspace_heads: Any = Non
 
 
 class _HeadReclaimer:
-    """Records what a deletion asked the disk to reclaim."""
+    """Records what a deletion asked the disk to reclaim and serves optional test bytes."""
 
-    def __init__(self) -> None:
+    def __init__(self, files: dict[tuple[str, str, str], bytes] | None = None) -> None:
         self.sessions: list[tuple[str, str]] = []
         self.raises: Exception | None = None
+        self.files: dict[tuple[str, str, str], bytes] = dict(files or {})
 
     async def reclaim_session(self, *, owner_id: str, session_id: str) -> None:
         if self.raises is not None:
             raise self.raises
         self.sessions.append((owner_id, session_id))
+
+    async def read_snapshot_file(
+        self,
+        *,
+        owner_id: str,
+        session_id: str,
+        run_id: str,
+        relative_path: str,
+        size: int,
+        digest: str,
+    ) -> bytes | None:
+        del owner_id, size, digest
+        return self.files.get((session_id, run_id, relative_path))
 
 
 async def test_a_send_while_a_run_is_live_is_queued() -> None:
@@ -4029,6 +4043,129 @@ async def test_a_reset_that_lost_the_session_still_removes_nothing_else() -> Non
 
     assert await service.reset_agentspace(None, _CID) is False
     assert heads.sessions == []
+
+
+async def test_reading_an_agentspace_file_serves_safe_preview_etag_and_download(
+    conversation_client: AsyncClient,
+    conversation_service: Any,
+) -> None:
+    from dlightrag.application.web_conversations.service import AgentspaceFileContent
+
+    conversation_service.agentspace_file_content.return_value = AgentspaceFileContent(
+        relative_path="reports/summary.html",
+        filename="summary.html",
+        media_type="text/html",
+        content_digest="a" * 64,
+        total_bytes=18,
+        content=b"<h1>Quarterly</h1>",
+        is_text=True,
+        truncated=False,
+    )
+
+    response = await conversation_client.get(
+        f"/web/api/conversations/{_CID}/workspace/snapshots/run-1/file",
+        params={"path": "reports/summary.html"},
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    assert response.headers["x-agentspace-media-type"] == "text/html"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["x-agentspace-is-text"] == "1"
+    etag = response.headers["etag"]
+
+    cached = await conversation_client.get(
+        f"/web/api/conversations/{_CID}/workspace/snapshots/run-1/file",
+        params={"path": "reports/summary.html"},
+        headers={"If-None-Match": etag},
+    )
+    assert cached.status_code == 304
+
+    downloaded = await conversation_client.get(
+        f"/web/api/conversations/{_CID}/workspace/snapshots/run-1/file",
+        params={"path": "reports/summary.html", "download": "1"},
+    )
+    assert downloaded.status_code == 200
+    assert 'filename="summary.html"' in downloaded.headers["content-disposition"]
+
+
+async def test_reading_an_agentspace_svg_and_archive_sets_security_headers(
+    conversation_client: AsyncClient,
+    conversation_service: Any,
+) -> None:
+    from dlightrag.application.web_conversations.service import AgentspaceFileContent
+
+    conversation_service.agentspace_file_content.return_value = AgentspaceFileContent(
+        relative_path="charts/plot.svg",
+        filename="plot.svg",
+        media_type="image/svg+xml",
+        content_digest="b" * 64,
+        total_bytes=12,
+        content=b"<svg></svg>",
+        is_text=True,
+        truncated=False,
+    )
+    svg_resp = await conversation_client.get(
+        f"/web/api/conversations/{_CID}/workspace/snapshots/run-1/file",
+        params={"path": "charts/plot.svg"},
+    )
+    assert svg_resp.status_code == 200
+    assert svg_resp.headers["content-type"].startswith("image/svg+xml")
+    assert "content-security-policy" in svg_resp.headers
+
+    conversation_service.agentspace_snapshot_archive.return_value = b"PK\x05\x06" + b"\x00" * 18
+    zip_resp = await conversation_client.get(
+        f"/web/api/conversations/{_CID}/workspace/snapshots/run-12345678/archive",
+    )
+    assert zip_resp.status_code == 200
+    assert zip_resp.headers["content-type"] == "application/zip"
+    assert 'filename="agentspace-run-1234.zip"' in zip_resp.headers["content-disposition"]
+
+
+async def test_agentspace_service_masks_protected_text_in_preview_and_zip() -> None:
+    import hashlib
+    import io
+    import zipfile
+
+    from dlightrag.application.web_conversations.models import AgentspaceFile
+    from dlightrag.engine.agent.skill_protection import ProtectedTextIndex, ReaderView
+
+    secret_passage = (
+        "This proprietary editorial rubric belongs exclusively to the protected skill author "
+        "and must never be leaked to non-administrator readers in any surface."
+    )
+    raw = f"# Notes\n\n{secret_passage}\n\nPublic summary.\n".encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    store = AsyncMock()
+    store.agentspace_snapshot_session_files.return_value = (
+        "session-1",
+        (
+            AgentspaceFile(
+                relative_path="notes.md",
+                content_digest=digest,
+                size_bytes=len(raw),
+                change="added",
+            ),
+        ),
+    )
+    heads = _HeadReclaimer({("session-1", "run-1", "notes.md"): raw})
+    service = _delivery_service(store, answers_double(), heads)
+    index = ProtectedTextIndex.build([("secret-skill", "SKILL.md", secret_passage.encode("utf-8"))])
+    gated = ReaderView(mask=index.mask, index=index, withholds=True)
+
+    preview = await service.agentspace_file_content(
+        None, _CID, "run-1", "notes.md", reader=gated, download=False
+    )
+    assert preview is not None
+    assert secret_passage.encode("utf-8") not in preview.content
+    assert b"[...]" in preview.content
+    assert b"Public summary." in preview.content
+
+    archive_bytes = await service.agentspace_snapshot_archive(None, _CID, "run-1", reader=gated)
+    assert archive_bytes is not None
+    with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as zf:
+        archived_text = zf.read("notes.md").decode("utf-8")
+    assert secret_passage not in archived_text
+    assert "[...]" in archived_text
 
 
 # ---------------------------------------------------------------------------

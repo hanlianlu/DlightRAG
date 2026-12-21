@@ -34,11 +34,37 @@ interface FoldView {
   callId?: string;
   /** What kind of step this is, so the Run timeline can find the row it came from. */
   stepKind?: string;
+  /** Optional header badge shown above the summary inside the step list item (e.g. Turn marker). */
+  prefix?: TemplateResult | typeof nothing;
+  /** Optional rich detail rendered immediately after the output box inside `<details>`. */
+  after?: TemplateResult | typeof nothing;
+  /** Fired when the user opens or closes this fold (used for lazy step detail fetching). */
+  onToggle?: (open: boolean) => void;
 }
 
-export function foldView({label, body, wordless = false, prose = false, tone = '', className = '', as = 'li', sequence, callId, stepKind}: FoldView): TemplateResult {
+export function foldView({
+  label,
+  body,
+  wordless = false,
+  prose = false,
+  tone = '',
+  className = '',
+  as = 'li',
+  sequence,
+  callId,
+  stepKind,
+  prefix = nothing,
+  after = nothing,
+  onToggle,
+}: FoldView): TemplateResult {
+  const handleToggle = onToggle
+    ? (event: Event) => {
+        onToggle((event.currentTarget as HTMLDetailsElement).open);
+      }
+    : undefined;
   const inside = html`
-      <details>
+      ${prefix}
+      <details @toggle=${handleToggle ?? nothing}>
         <summary class=${styles.stepSummary}>
           <span class=${styles.stepLine}>${label}</span>
           ${icon('disclosure', {size: 'xs', className: styles.chevron})}
@@ -46,6 +72,7 @@ export function foldView({label, body, wordless = false, prose = false, tone = '
         ${wordless || prose
           ? html`<div class="${styles.full} ${prose ? styles.prose : ''}" tabindex="0">${body}</div>`
           : html`<pre class=${styles.full} tabindex="0">${body}</pre>`}
+        ${after}
       </details>
   `;
   // A list item outside a list is a violation, so the one the callers that lead a list ask for is

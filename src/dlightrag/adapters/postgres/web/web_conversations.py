@@ -1839,12 +1839,21 @@ class PGWebConversationStore(PostgresOperationRunner):
         self, principal_id: str, conversation_id: str, run_id: str
     ) -> tuple[AgentspaceFile, ...] | None:
         """The files one Run's snapshot carried, marked by how that snapshot changed them."""
+        resolved = await self.agentspace_snapshot_session_files(
+            principal_id, conversation_id, run_id
+        )
+        return None if resolved is None else resolved[1]
+
+    async def agentspace_snapshot_session_files(
+        self, principal_id: str, conversation_id: str, run_id: str
+    ) -> tuple[str, tuple[AgentspaceFile, ...]] | None:
+        """The owning Session id and files of one Run's snapshot, for read-only byte access."""
         await self._ensure_initialized()
         run_uuid = parse_run_id(run_id)
         if run_uuid is None:
             return None
 
-        async def _operation(conn: Any) -> tuple[AgentspaceFile, ...] | None:
+        async def _operation(conn: Any) -> tuple[str, tuple[AgentspaceFile, ...]] | None:
             session_id = await self._conversation_session(conn, principal_id, conversation_id)
             if session_id is None:
                 return None
@@ -1868,7 +1877,7 @@ class PGWebConversationStore(PostgresOperationRunner):
             if row is None:
                 return None
             files, _changes = self._manifest_diff(row["manifest_json"], row["parent_manifest_json"])
-            return files
+            return session_id, files
 
         return await self._run_read(_operation)
 

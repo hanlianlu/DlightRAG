@@ -248,4 +248,89 @@
     outline-offset: -2px;
     scroll-margin-block: var(--space-component);
   }
+
+  /* === Category filter bar, Turn headers, Compaction checkpoints, Lazy detail === */
+
+  .filterBar {
+    margin-block-end: var(--space-tight);
+  }
+
+  .filterFailed {
+    color: var(--color-danger);
+  }
+
+  .turnHeader {
+    align-items: baseline;
+    display: flex;
+    gap: var(--space-2xs);
+    margin-block-end: var(--space-3xs);
+  }
+
+  .turnBadge {
+    color: var(--color-accent-text);
+    font-size: var(--font-size-caption);
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+  }
+
+  .stepCompaction::before {
+    background: var(--color-accent-text);
+  }
+
+  .compactionLabel {
+    color: var(--color-accent-text);
+    font-size: var(--font-size-caption);
+    font-weight: 600;
+  }
+
+  .detailBox {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3xs);
+    margin-block-start: var(--space-tight);
+  }
+
+  .detailMeta {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-tight);
+    justify-content: space-between;
+  }
+
+  .detailStatus {
+    margin: var(--space-2xs) 0 0;
+  }
+
+  .usagePill {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .argsHeader {
+    align-items: center;
+    display: flex;
+    justify-content: space-between;
+  }
+
+  .argsLabel {
+    color: var(--color-text-muted);
+    font-size: var(--font-size-caption);
+    font-weight: 600;
+  }
+
+  .argsPre {
+    background: var(--color-bg-elevated);
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-control);
+    color: var(--color-text-secondary);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-caption);
+    line-height: var(--line-height-message);
+    margin: 0;
+    max-height: 10rem;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    padding: var(--space-2xs) var(--space-tight);
+    white-space: pre-wrap;
+  }
 }
