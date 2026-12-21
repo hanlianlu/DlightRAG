@@ -137,6 +137,9 @@ class InMemoryChildStore:
     async def load_agent_transcript(self, **_scope: Any) -> tuple[()]:
         return ()
 
+    async def load_agent_transcript_entry(self, **_scope: Any) -> None:
+        return None
+
     async def load_pending_agent_controls(self, **_scope: Any) -> list[Any]:
         return []
 

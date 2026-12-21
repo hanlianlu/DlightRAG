@@ -3798,6 +3798,9 @@ async def test_a_reclaim_failure_never_undoes_the_deletion_nor_skips_the_next_se
             if session_id == "session-1":
                 raise RuntimeError("volume gone")
 
+        async def read_snapshot_file(self, **_kwargs: Any) -> bytes | None:
+            return None
+
     service = _delivery_service(store, answers_double(), _FailsOnce())
 
     assert await service.delete_all(None) == 2

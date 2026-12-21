@@ -290,6 +290,19 @@ class FakeRunStore:
         )
         return rows[-limit:]
 
+    async def load_agent_transcript_entry(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        session_id: str,
+        sequence: int,
+    ) -> Mapping[str, Any] | None:
+        del session_id
+        if owner_id != ANSWER_OWNER or run_id != self._run.run_id:
+            return None
+        return next((row for row in self.transcript_rows if row.get("sequence") == sequence), None)
+
     async def load_tool_subjects(
         self, *, owner_id: str, run_id: str, call_ids: Sequence[str]
     ) -> Mapping[str, str]:
