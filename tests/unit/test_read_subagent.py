@@ -345,7 +345,10 @@ async def test_reading_a_settled_child_leaves_its_result_to_be_sent_to_the_paren
     text = (await _read(host)).text_content
 
     assert text.splitlines()[0] == "Child c1 [succeeded] — 3 messages, #1–#3"
-    assert "The child has settled; subagent_status returns its result." in text
+    assert (
+        "The child has settled; its result arrives via settlement notification or wait_subagent."
+        in text
+    )
     assert "Acme made 4 billion." not in text
     ((_, notification),) = await host.completed_dispatch_notifications(seen=set())
     assert "Acme made 4 billion." in notification

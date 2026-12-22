@@ -213,7 +213,7 @@ def agent_identities(children: Sequence[Mapping[str, Any]]) -> tuple[AgentIdenti
         agents.append(
             AgentIdentity(
                 key=session_id,
-                label=str(child.get("objective") or ""),
+                label=str(child.get("title") or child.get("objective") or ""),
                 session_id=session_id,
                 order=len(agents),
             )

@@ -365,11 +365,7 @@ async def test_user_continuation_status_and_cancel_ignore_stale_task():
         request_cancel=request_cancel,
     )
     tools = {tool.name: tool for tool in subagent_tools_of(host)}
-    status = await tools["subagent_status"].execute(
-        ChildControlInput(child_session_id=child.value), tool_runtime(tool_name="subagent_status")
-    )
-    assert status.details is not None
-    assert status.details["children"][0]["status"] == "running"
+    assert "subagent_status" not in tools
     result = await tools["cancel_subagent"].execute(
         ChildControlInput(child_session_id=child.value), tool_runtime(tool_name="cancel_subagent")
     )

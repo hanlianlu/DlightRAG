@@ -13,7 +13,7 @@ import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import type {AgentChildStatus} from '../api/conversations.ts';
 import {icon} from '../design-system/index.ts';
 import {type AgentId, agentKey, agentOfRow, RUN_AGENT, sameAgent} from '../lib/agent-id.ts';
-import {agentName} from '../lib/agent-name.ts';
+import {agentName, childDisplayTitle} from '../lib/agent-name.ts';
 import {ClockController} from '../lib/clock.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import styles from '../styles/agent-switcher.module.css';
@@ -116,11 +116,12 @@ export class DlAgentSwitcher extends LightElement {
     return matching.filter((agent) => this.#searchText(agent).includes(words));
   }
 
-  /** The words a filter matches an agent on: its name, its objective, and what it handed back. */
+  /** The words a filter matches an agent on: its name, title, objective, and what it handed back. */
   #searchText(agent: AgentId): string {
     const row = this.#rowOf(agent);
     return [
       sameAgent(agent, RUN_AGENT) ? agentName(agent) : agentKey(agent),
+      row?.title ?? '',
       row?.objective ?? '',
       row?.summary ?? '',
     ].join(' ').toLocaleLowerCase();
@@ -261,7 +262,7 @@ export class DlAgentSwitcher extends LightElement {
           <span class=${styles.switcherText}>
             <span class=${styles.switcherName}>${main
               ? agentName(agent)
-              : row?.objective || agentName(agent)}</span>
+              : childDisplayTitle(row?.title, row?.objective) || agentName(agent)}</span>
             <span class="dl-note ${styles.switcherMeta}">
               <span>${meta}</span>
               ${(row?.pendingQuestions ?? 0) > 0
@@ -336,12 +337,15 @@ export class DlAgentSwitcher extends LightElement {
       : msg(str`Child ${index + 1}`, {id: 'tracesPanel.childNumber'});
     const state = row === null ? '' : agentStateText(row);
     const elapsed = row === null ? '' : agentElapsed(row, this.#now);
+    const taskText = main
+      ? (row?.objective ?? '')
+      : (childDisplayTitle(row?.title, row?.objective) ?? row?.objective ?? '');
     return html`
       ${row === null ? nothing : agentGlyph(row)}
       <span class=${styles.currentName} data-switcher-name>${name}</span>
       ${state === '' ? nothing : html`<span class="dl-note ${styles.currentState}">${state}</span>`}
       ${elapsed === '' ? nothing : html`<span class=${styles.currentElapsed}>${elapsed}</span>`}
-      ${!row?.objective ? nothing : html`<span class="dl-note ${styles.currentObjective}">${row.objective}</span>`}
+      ${taskText === '' ? nothing : html`<span class="dl-note ${styles.currentObjective}">${taskText}</span>`}
       ${icon('disclosure', {size: 'xs', className: styles.chevron})}
     `;
   }

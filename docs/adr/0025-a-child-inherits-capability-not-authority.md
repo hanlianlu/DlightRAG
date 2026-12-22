@@ -24,7 +24,7 @@ lease rather than waiting for the parent to settle another batch.
 Some authorities are out of a child's reach, each by a different mechanism:
 
 - **Splitting.** The spawn controls (`spawn_agent`, and the subagent roster's
-  `subagent_status`/`wait_subagent`/`read_subagent`/`cancel_subagent`/`steer_subagent`/`continue_subagent`/`reply_subagent`)
+  `wait_subagent`/`read_subagent`/`cancel_subagent`/`message_subagent`/`reply_subagent`)
   are not composed for a child, so a parent cannot grant them either.
 - **Durable owner memory.** The Profile Memory tools that change memory
   (`memory_remember`, `memory_forget`, `memory_undo`) are withheld the same way: a child
@@ -59,7 +59,7 @@ capability one sentence at a time. The rule partitions the tool surface once:
 
 | Authority | Tools |
 |---|---|
-| Splitting and the roster | `spawn_agent`, `subagent_status`, `wait_subagent`, `read_subagent`, `cancel_subagent`, `steer_subagent`, `continue_subagent`, `reply_subagent` |
+| Splitting and the roster | `spawn_agent`, `wait_subagent`, `read_subagent`, `cancel_subagent`, `message_subagent`, `reply_subagent` |
 | Durable owner memory | `memory_remember`, `memory_forget`, `memory_undo` |
 | Publication | `attach_artifact`, `publish_skill`, `delete_skill`, `set_skill_enabled` |
 | The Run's goal | `create_goal`, `get_goal`, `update_goal` |
@@ -208,15 +208,24 @@ the same way a Run's tool plan is.
 - **Decentralized peer-to-peer Agent Swarm (shared message board / autonomous @mentions among sibling workers).**
   Rejected: $O(N^2)$ peer chatter inflates token cost, dilutes context, and degrades
   decision rigor compared to durable hub-and-spoke delegation with parallel fan-out,
-  heterogeneous model roles, `steer_subagent` / `ask_parent`, and single-round read-only
-  adversarial challenge. The parent orchestration tool surface stays bounded to the
-  existing 8 tools rather than adding swarm-coordination primitives.
+  heterogeneous model roles, `message_subagent` / `ask_parent`, and single-round read-only
+  adversarial challenge. The parent orchestration tool surface stays bounded to 6 orthogonal
+  tools (`spawn_agent`, `wait_subagent`, `message_subagent`, `read_subagent`,
+  `cancel_subagent`, `reply_subagent`) — polling-only `subagent_status` is excluded so parents
+  rely on reactive end-of-turn wakeup, and `message_subagent` atomically routes running vs.
+  settled children without a steer/continue race.
 
-**Every child carries a bounded turn ceiling (`max_turns`).** A parent may pass an explicit
-`max_turns` (up to `MAX_CHILD_MAX_TURNS = 60`) on `ChildRequest`, defaulting to
-`DEFAULT_CHILD_MAX_TURNS = 30`, so one runaway child cannot burn unbounded tokens or stall
-a `wake="all"` fan-out batch; when the ceiling is reached, collected evidence handles and
-any partial findings are still returned to the parent.
+**Unbounded default child work with a high safety fuse and graceful tool-free wrap-up.**
+`ChildRequest.max_turns` defaults to `None` so standard and deep-research children finish
+naturally without artificial turn limits (matching the parent Run). Callers may still set an
+explicit `max_turns` (up to `CHILD_SAFETY_MAX_TURNS = 200`) for quick bounded probes, and the
+runtime always enforces `CHILD_SAFETY_MAX_TURNS = 200` as a watchdog safety fuse against
+non-repeating divergent loops. When either ceiling is reached while the model still requests
+tools, the runtime never hard-kills mid-research: it settles paired synthetic
+`turn_budget_reached` tool results and runs one tool-free synthesis turn (`tool_choice="none"`,
+preserving tool definitions and prefix cache) so gathered findings are returned cleanly. Only
+if that wrap-up turn itself fails to produce a final answer does the child settle as
+`turn_budget_exhausted` with its collected evidence handles attached.
 
 ## Consequences
 

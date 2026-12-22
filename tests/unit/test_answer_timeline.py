@@ -73,6 +73,17 @@ def test_agents_are_the_run_itself_then_the_roster_order() -> None:
         ("child-b", "Draft summary", 2),
     ]
 
+    titled = agent_identities(
+        (
+            {
+                "child_session_id": "child-c",
+                "title": "Patent & LOE Audit",
+                "objective": "You are a research sub-session...",
+            },
+        )
+    )
+    assert titled[1].label == "Patent & LOE Audit"
+
 
 def test_the_merge_orders_agents_steps_on_the_one_clock_and_times_a_tool_by_its_call() -> None:
     rows = [

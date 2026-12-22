@@ -175,9 +175,13 @@ def public_child_status(row: Mapping[str, Any], *, reader: ReaderView) -> dict[s
         summary = None if lineage is None else lineage.get("summary") or None
     else:
         summary = reader(str(summary))
+    host_state = row.get("host_state")
+    raw_title = host_state.get("title") if isinstance(host_state, Mapping) else None
+    title = reader(raw_title.strip()) if isinstance(raw_title, str) and raw_title.strip() else None
     return {
         "child_session_id": str(row.get("child_session_id") or ""),
         "status": status,
+        "title": title,
         "objective": row.get("objective"),
         "model_role": row.get("model_role"),
         "usage": dict(usage) if isinstance(usage, Mapping) else None,

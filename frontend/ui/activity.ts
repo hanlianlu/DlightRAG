@@ -12,7 +12,7 @@ import {msg, str} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import {repeat} from 'lit/directives/repeat.js';
 import type {ActivityEntryDetail, ActivityMessage, ActivityPage} from '../api/conversations.ts';
-import {icon} from '../design-system/index.ts';
+import {icon, rovingFocusKeydown} from '../design-system/index.ts';
 import {
   type ActivityControl,
   type ActivityFilter,
@@ -164,6 +164,8 @@ export class DlActivity extends LightElement {
     now: {attribute: false},
     // The step a finding asked this pane to show: its sequence in this agent's own Session.
     focusSequence: {attribute: false},
+    /** Monotonic click counter so clicking the same finding again re-scrolls and re-opens it. */
+    focusNonce: {attribute: false},
   };
 
   declare source: ActivityReader | null;
@@ -198,11 +200,7 @@ export class DlActivity extends LightElement {
    *  step is asked for. The pane opens to it and rings it, and a page that does not hold it yet
    *  rings it when the step arrives. */
   declare focusSequence: number | null;
-
-  /** Whether the reader has this pane's work open. It starts from what the agent is doing, and
-   *  belongs to the reader from their first press on: a re-render — and a running agent redraws
-   *  every second — must never shut a fold the reader opened. */
-  #open: boolean | null = null;
+  declare focusNonce: number;
 
   declare loaded: boolean;
   /** The first page could not be read, so there is nothing to show yet. */
@@ -213,6 +211,8 @@ export class DlActivity extends LightElement {
 
   /** Whether a newly asked step still has to be scrolled to: it may not be loaded yet. */
   #focusPending = false;
+  /** Bounded automatic older-page walks while locating a finding from earlier in a long run. */
+  #focusAutoLoads = 0;
 
   readonly #pager = new KeysetPager<ActivityPage>(
     // A pane starts a read only while it has a source; one whose source was taken away mid-read ends as a failed load.
@@ -263,6 +263,7 @@ export class DlActivity extends LightElement {
     // A page that owns no clock of its own still has one: the host redraws it with every tick.
     this.now = Date.now();
     this.focusSequence = null;
+    this.focusNonce = 0;
   }
 
   override connectedCallback(): void {
@@ -320,14 +321,14 @@ export class DlActivity extends LightElement {
       this.#clearDetails();
       if (this.source && this.found === null) void this.#start();
     }
-    // A finding opens the page on its step: the fold opens so the ring can be seen, and the scroll
-    // waits until the step is in the page (a later page load retries it).
-    if (changed.has('focusSequence')) {
+    // A finding jumps directly to its step (auto-loading older pages when the step predates the slice).
+    if (changed.has('focusSequence') || changed.has('focusNonce')) {
       if (this.focusSequence !== null) {
-        this.#open = true;
         this.#filter = 'all';
+        this.#following = false;
       }
       this.#focusPending = true;
+      this.#focusAutoLoads = 0;
     }
     // Measured before the update adds to the pane: a reader who has left the bottom, or an agent that has
     // settled, is no longer followed.
@@ -361,8 +362,9 @@ export class DlActivity extends LightElement {
     this.#revealFocus();
   }
 
-  /** Ring the step a finding asked for, and put it in view, once it is in the page. A step that is
-   *  not loaded yet is left to the render that will hold it; clearing the focus takes the ring away. */
+  /** Ring the step a finding asked for, auto-load earlier pages if needed, open its fold, and
+   *  scroll it into view. Matches tool findings by `data-result-sequence` first (what `RunFinding.sequence`
+   *  states for tool results), falling back to `data-sequence` for non-tool steps and legacy fixtures. */
   #revealFocus(): void {
     const wanted = this.focusSequence;
     if (wanted === null) {
@@ -370,16 +372,43 @@ export class DlActivity extends LightElement {
         step.removeAttribute('data-focus');
       }
       this.#focusPending = false;
+      this.#focusAutoLoads = 0;
       return;
     }
-    const step = [...this.querySelectorAll<HTMLElement>('[data-sequence]')]
-      .find((candidate) => Number(candidate.dataset.sequence) === wanted) ?? null;
-    if (step === null) return;
+    const step =
+      [...this.querySelectorAll<HTMLElement>('[data-result-sequence]')]
+        .find((candidate) => Number(candidate.dataset.resultSequence) === wanted)
+      ?? [...this.querySelectorAll<HTMLElement>('[data-sequence]')]
+        .find((candidate) => Number(candidate.dataset.sequence) === wanted)
+      ?? null;
+    if (step === null) {
+      if (
+        this.#focusPending
+        && this.loaded
+        && this.found === null
+        && this.#pager.hasOlder
+        && this.#pager.state !== 'loading'
+        && this.#focusAutoLoads < 5
+      ) {
+        const oldest = this.messages.reduce(
+          (min, message) => Math.min(min, message.sequence),
+          Number.POSITIVE_INFINITY,
+        );
+        if (wanted < oldest) {
+          this.#focusAutoLoads += 1;
+          void this.#loadOlderPage();
+        }
+      }
+      return;
+    }
     for (const other of this.querySelectorAll<HTMLElement>('[data-focus]')) {
       if (other !== step) other.removeAttribute('data-focus');
     }
     step.setAttribute('data-focus', 'true');
     if (this.#focusPending) {
+      this.#following = false;
+      const fold = step.querySelector<HTMLDetailsElement>(':scope > details');
+      if (fold !== null && !fold.open) fold.open = true;
       step.scrollIntoView({block: 'center'});
       this.#focusPending = false;
     }
@@ -438,14 +467,6 @@ export class DlActivity extends LightElement {
   #scrolled = (): void => {
     const pane = this.#scroller;
     this.#following = this.running && pane !== null && scrolledToBottom(pane);
-  };
-
-  /** The fold opened or closed, which only an update can see in the pane's size. */
-  #toggled = (event: Event): void => {
-    // Remember what the reader chose: from here the fold opens and shuts because they said so,
-    // not because the agent it belongs to drew another second.
-    this.#open = (event.currentTarget as HTMLDetailsElement).open;
-    this.requestUpdate();
   };
 
   /** Keep a live pane current without waiting to be poked: one quiet read per interval. */
@@ -577,22 +598,9 @@ export class DlActivity extends LightElement {
     });
 
     return html`
-      <details class=${sessionStyles.fold} ?open=${this.#open ?? (this.running || this.terms.length > 0)}
-               @toggle=${this.#toggled}>
-        <summary class=${sessionStyles.summary}>${icon('disclosure', {size: 'xs', className: sessionStyles.chevron})}
-          ${this.#title(steps.filter((step) => step.kind !== 'brief').length)}</summary>
-        <div class=${styles.pane} data-activity-pane tabindex="0" role="region"
-             aria-label=${msg('Agent timeline', {id: 'activity.title'})}>${this.#timeline(steps)}</div>
-      </details>
+      <div class=${styles.pane} data-activity-pane tabindex="0" role="region"
+           aria-label=${msg('Agent timeline', {id: 'activity.title'})}>${this.#timeline(steps)}</div>
     `;
-  }
-
-  #title(count: number): string {
-    if (this.running || !this.loaded) return msg('Agent timeline', {id: 'activity.title'});
-    if (this.#pager.hasOlder) return msg(str`Agent timeline · ${count}+ steps`, {id: 'activity.stepsMore'});
-    return count === 1
-      ? msg('Agent timeline · 1 step', {id: 'activity.oneStep'})
-      : msg(str`Agent timeline · ${count} steps`, {id: 'activity.steps'});
   }
 
   #timeline(steps: readonly ActivityStep[]): TemplateResult {
@@ -607,6 +615,7 @@ export class DlActivity extends LightElement {
         : html`<p class="dl-note ${sessionStyles.quiet}" role="status">${msg('Loading activity…', {id: 'activity.loading'})}</p>`;
     }
     const toolSequences = this.#toolSequences();
+    const toolResultSequences = this.#toolResultSequences();
     const turnIndex = this.found !== null ? new Map<string, ActivityStepMeta>() : activityTurnIndex(this.messages);
     const counts = summarizeActivitySteps(steps);
     const activeFilter =
@@ -641,10 +650,17 @@ export class DlActivity extends LightElement {
       ${shownSteps.length === 0 && this.brief.trim() === ''
         ? html`<p class="dl-note ${sessionStyles.quiet}">${msg('No activity yet.', {id: 'activity.none'})}</p>`
         : html`<ol class=${styles.steps} role="list">
-            ${repeat(shownSteps, (step) => step.key, (step) => this.#step(step, toolSequences, turnIndex, maxDuration, totalTurns))}
+            ${repeat(shownSteps, (step) => step.key, (step) => this.#step(step, toolSequences, toolResultSequences, turnIndex, maxDuration, totalTurns))}
           </ol>`}
     `;
   }
+
+  #onFilterKeydown = (event: KeyboardEvent): void => {
+    const tabs = Array.from(this.querySelectorAll<HTMLButtonElement>('[data-activity-filter]'));
+    if (tabs.includes(event.target as HTMLButtonElement)) {
+      rovingFocusKeydown(event, tabs, {orientation: 'horizontal'});
+    }
+  };
 
   #filterBar(counts: ReturnType<typeof summarizeActivitySteps>, active: ActivityFilter): TemplateResult {
     const select = (next: ActivityFilter) => () => {
@@ -654,32 +670,41 @@ export class DlActivity extends LightElement {
     return html`
       <div class="dl-tabs ${styles.filterBar}" role="tablist" aria-label=${msg('Filter steps', {
         id: 'activity.filterAria',
-      })}>
-        <button type="button" class="dl-tab" role="tab" aria-selected=${active === 'all' ? 'true' : 'false'}
+      })} @keydown=${this.#onFilterKeydown}>
+        <button type="button" class="dl-tab" role="tab" data-activity-filter="all"
+                tabindex=${active === 'all' ? '0' : '-1'}
+                aria-selected=${active === 'all' ? 'true' : 'false'}
                 @click=${select('all')}>
           ${msg(str`All (${counts.all})`, {id: 'activity.filterAll'})}
         </button>
         ${counts.tools > 0 ? html`
-          <button type="button" class="dl-tab" role="tab" aria-selected=${active === 'tools' ? 'true' : 'false'}
+          <button type="button" class="dl-tab" role="tab" data-activity-filter="tools"
+                  tabindex=${active === 'tools' ? '0' : '-1'}
+                  aria-selected=${active === 'tools' ? 'true' : 'false'}
                   @click=${select('tools')}>
             ${msg(str`Tools (${counts.tools})`, {id: 'activity.filterTools'})}
           </button>
         ` : nothing}
         ${counts.thinking > 0 ? html`
-          <button type="button" class="dl-tab" role="tab" aria-selected=${active === 'thinking' ? 'true' : 'false'}
+          <button type="button" class="dl-tab" role="tab" data-activity-filter="thinking"
+                  tabindex=${active === 'thinking' ? '0' : '-1'}
+                  aria-selected=${active === 'thinking' ? 'true' : 'false'}
                   @click=${select('thinking')}>
             ${msg(str`Thinking (${counts.thinking})`, {id: 'activity.filterThinking'})}
           </button>
         ` : nothing}
         ${counts.failed > 0 ? html`
-          <button type="button" class="dl-tab ${styles.filterFailed}" role="tab"
+          <button type="button" class="dl-tab ${styles.filterFailed}" role="tab" data-activity-filter="failed"
+                  tabindex=${active === 'failed' ? '0' : '-1'}
                   aria-selected=${active === 'failed' ? 'true' : 'false'}
                   @click=${select('failed')}>
             ${msg(str`Failed (${counts.failed})`, {id: 'activity.filterFailed'})}
           </button>
         ` : nothing}
         ${counts.compaction > 0 ? html`
-          <button type="button" class="dl-tab" role="tab" aria-selected=${active === 'compaction' ? 'true' : 'false'}
+          <button type="button" class="dl-tab" role="tab" data-activity-filter="compaction"
+                  tabindex=${active === 'compaction' ? '0' : '-1'}
+                  aria-selected=${active === 'compaction' ? 'true' : 'false'}
                   @click=${select('compaction')}>
             ${msg(str`Compacted (${counts.compaction})`, {id: 'activity.filterCompaction'})}
           </button>
@@ -834,14 +859,35 @@ export class DlActivity extends LightElement {
     `;
   }
 
-  /** Where the messages behind the Tool steps are, so a Tool row can carry the sequence a finding
-   *  names: a Tool step is keyed by its call id, which says nothing about where it sits. */
+  /** Where the messages behind the Tool steps are, so a Tool row can carry the assistant sequence
+   *  used by `/transcript/{sequence}` for tool arguments and turn usage. */
   #toolSequences(): ReadonlyMap<string, number> {
     const found = new Map<string, number>();
     for (const message of this.messages) {
       if (message.role !== 'assistant') continue;
       message.toolCalls.forEach((call, order) => {
         found.set(call.id ? `tool:${call.id}` : `tool:${message.sequence}.${order}`, message.sequence);
+      });
+    }
+    return found;
+  }
+
+  /** Where each Tool call's result entry sits in the Session: what `RunFinding.sequence` points to. */
+  #toolResultSequences(): ReadonlyMap<string, number> {
+    const results = new Map<string, number>();
+    for (const message of this.messages) {
+      if (message.role === 'tool' && message.toolCallId && !results.has(message.toolCallId)) {
+        results.set(message.toolCallId, message.sequence);
+      }
+    }
+    const found = new Map<string, number>();
+    for (const message of this.messages) {
+      if (message.role !== 'assistant') continue;
+      message.toolCalls.forEach((call, order) => {
+        const resultSeq = call.id ? results.get(call.id) : undefined;
+        if (resultSeq !== undefined) {
+          found.set(call.id ? `tool:${call.id}` : `tool:${message.sequence}.${order}`, resultSeq);
+        }
       });
     }
     return found;
@@ -859,11 +905,13 @@ export class DlActivity extends LightElement {
   #step(
     step: ActivityStep,
     toolSequences: ReadonlyMap<string, number>,
+    toolResultSequences: ReadonlyMap<string, number>,
     turnIndex: ReadonlyMap<string, ActivityStepMeta>,
     maxDuration: number,
     totalTurns: number,
   ): TemplateResult {
     const sequence = this.#sequenceOf(step, toolSequences);
+    const resultSequence = toolResultSequences.get(step.key) ?? nothing;
     const meta = turnIndex.get(step.key);
     if (step.kind === 'brief') {
       // The same fold a tool call opens, pinned to the top of the pane: a list can be a hundred
@@ -962,7 +1010,8 @@ export class DlActivity extends LightElement {
     const line = html`
       ${state ? html`<span class="dl-sr-only">${state}: </span>` : nothing}
       <span class=${styles.verb}>
-        <span>${step.verb}</span>
+        <span class=${styles.verbAction}>${step.verb}</span>
+        ${displaySubject ? html`<span class="dl-note ${styles.subject}" title=${step.subject}>${displaySubject}</span>` : nothing}
         ${duration === ''
           ? nothing
           : html`
@@ -976,7 +1025,6 @@ export class DlActivity extends LightElement {
                 </span>` : nothing}
             </span>`}
       </span>
-      ${displaySubject ? html`<span class="dl-note ${styles.subject}" title=${step.subject}>${displaySubject}</span>` : nothing}
       ${step.excerpt ? html`<span class="dl-note ${styles.excerpt}">${step.excerpt}</span>` : nothing}
     `;
     const tone = step.state === 'running' ? styles.stepRunning : step.state === 'failed' ? styles.stepFailed : '';
@@ -995,7 +1043,7 @@ export class DlActivity extends LightElement {
     const detailPanel = this.#toolDetailPanel(step, meta, sequence, callId);
     // Keep a plain list item only when there is neither extra output nor lazy detail to inspect.
     if (!hasLongOutput && !canInspect) {
-      return html`<li class="${styles.step} ${tone}" data-sequence=${sequence} data-call-id=${callId ?? nothing} data-step-kind="tool">${prefix}${line}</li>`;
+      return html`<li class="${styles.step} ${tone}" data-sequence=${sequence} data-result-sequence=${resultSequence} data-call-id=${callId ?? nothing} data-step-kind="tool">${prefix}${line}</li>`;
     }
     return foldView({
       label: line,
@@ -1004,6 +1052,7 @@ export class DlActivity extends LightElement {
       tone,
       callId,
       sequence,
+      resultSequence,
       stepKind: 'tool',
       prefix,
       after: detailPanel,

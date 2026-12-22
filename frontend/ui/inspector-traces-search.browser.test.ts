@@ -75,7 +75,8 @@ it('filters the list and the pane down to what the words were found in', async (
   expect(rows(dock).map((one) => one.id), 'an agent with nothing to show is not shown').to.deep.equal(['a']);
   expect(rows(dock)[0]?.text.includes('1 match'), 'and the agent that is shown says how many').to.equal(true);
   expect(dock.querySelector('mark')?.textContent, 'the words are marked where they sit').to.equal('branch');
-  expect(dock.querySelector('details')?.open, 'and what was found is shown, not folded away').to.equal(true);
+  const markFold = dock.querySelector('mark')?.closest('details') ?? null;
+  expect(markFold === null || markFold.open, 'and what was found is shown, not folded away').to.equal(true);
   expect(dock.querySelectorAll('mark').length, 'every match is marked').to.be.greaterThan(0);
   const pane = dock.textContent ?? '';
   expect(pane.includes('the whole transcript'), 'the pane holds the matches, not the transcript').to.equal(false);
@@ -251,7 +252,7 @@ it('searches the Run\'s steps and opens the agent a match names', async () => {
   const panel = dock.querySelector<HTMLElement>('[data-step-search]')!;
   expect(panel.querySelector('[data-search-count]')!.textContent).to.contain('2 matching steps');
   const stepRows = [...panel.querySelectorAll<HTMLElement>('[data-search-step]')];
-  expect(stepRows[0]!.textContent).to.contain('Reading a document');
+  expect(stepRows[0]!.textContent).to.contain('Read document');
   expect(stepRows[0]!.textContent).to.contain('northwind-msa.pdf');
   expect(stepRows[0]!.textContent).to.contain('The cap is 6% of the remaining fees.');
   // The Run's decisions are technical detail: the search row states no mark word or badge, while
@@ -265,10 +266,10 @@ it('searches the Run\'s steps and opens the agent a match names', async () => {
   await waitFor(() => dock.querySelector('[data-agent-session="a"][aria-current="true"]') !== null);
   expect(dock.textContent ?? '').to.contain('The child looked too.');
 
-  // Clearing the words restores the dossier, whose quality details still state the Run's decisions.
+  // Clearing the words restores the dossier, whose Quality tab still states the Run's decisions.
   dock.querySelector<HTMLButtonElement>('button[class*="searchClear"]')!.click();
   await waitFor(() => dock.querySelector('dl-run-overview [data-run-overview]') !== null);
-  dock.querySelector<HTMLButtonElement>('[data-quality-toggle]')!.click();
+  dock.querySelector<HTMLButtonElement>('dl-run-overview [data-overview-tab="quality"]')!.click();
   await dock.updateComplete;
   expect(dock.querySelector<HTMLElement>('[data-attention-counts]')!.textContent).to.contain('Failed 1');
 });

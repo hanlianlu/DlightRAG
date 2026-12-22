@@ -28,6 +28,7 @@ type SyntheticToolDisposition = Literal[
     "truncated_call",
     "contract_changed",
     "repeated_call",
+    "turn_budget_reached",
 ]
 type SyntheticToolResultOutcome = Literal[
     "unknown_tool",
@@ -36,6 +37,7 @@ type SyntheticToolResultOutcome = Literal[
     "truncated_arguments",
     "tool_contract_changed",
     "repeated_call",
+    "turn_budget_reached",
 ]
 
 TOOL_DISPOSITION_OUTCOME: dict[SyntheticToolDisposition, SyntheticToolResultOutcome] = {
@@ -45,6 +47,7 @@ TOOL_DISPOSITION_OUTCOME: dict[SyntheticToolDisposition, SyntheticToolResultOutc
     "truncated_call": "truncated_arguments",
     "contract_changed": "tool_contract_changed",
     "repeated_call": "repeated_call",
+    "turn_budget_reached": "turn_budget_reached",
 }
 
 #: Most read-only calls one Tool Batch runs at once. A web-heavy turn issues four

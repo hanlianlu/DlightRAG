@@ -504,3 +504,6 @@ def test_instruction_goal_and_memory_lookup_tools_declare_compactable_false(
     assert by_name["read"].compactable is True
     assert by_name["search_web"].compactable is True
     assert by_name["bash"].compactable is True
+    assert by_name["read"].repeat_guard == "failed_until_mutation"
+    assert by_name["bash"].repeat_guard == "until_mutation"
+    assert by_name["search_web"].repeat_guard == "window"

@@ -71,11 +71,11 @@ test('each call of a batch pairs with the result that carries its id, whatever o
   assert.deepEqual(steps, [
     {kind: 'say', key: 'say:2', text: 'I will look in two places.'},
     {
-      kind: 'tool', key: 'tool:a', verb: 'Searching the knowledge base', state: 'done',
+      kind: 'tool', key: 'tool:a', verb: 'Search knowledge base', state: 'done',
       subject: 'MSA §9.2 penalty cap', excerpt: '12 results', full: '12 results\nTop: MSA §9.2', durationMs: null,
     },
     {
-      kind: 'tool', key: 'tool:b', verb: 'Reading a document', state: 'failed',
+      kind: 'tool', key: 'tool:b', verb: 'Read document', state: 'failed',
       subject: '', excerpt: 'northwind-msa.pdf, pages 8 to 10', full: 'northwind-msa.pdf, pages 8 to 10', durationMs: null,
     },
   ]);
@@ -189,15 +189,20 @@ test('a result stands on one line of at most 120 characters, and the whole of it
   assert.equal(astral.excerpt, `${'𠮷'.repeat(119)}…`);
 });
 
-test('a tool step speaks the main trace\'s verb, and an unknown tool is named by its prettified name', () => {
-  const steps = projectActivity(numbered(1, [
+test('a tool step uses progressive verbs while running, settled action labels once done, and prettifies unknown tools', () => {
+  const settledSteps = projectActivity(numbered(1, [
     assistant('', ['a', 'ask_parent'], ['b', '']),
     result('a', 'ask_parent', 'Yes, include them.'),
     result('b', 'read', 'ok'),
   ]), settled);
 
   // The result's own tool name stands in when the call arrived unnamed.
-  assert.deepEqual(steps.map((step) => step.kind === 'tool' && step.verb), ['Ask Parent', 'Reading a document']);
+  assert.deepEqual(settledSteps.map((step) => step.kind === 'tool' && step.verb), ['Ask Parent', 'Read document']);
+
+  const liveSteps = projectActivity(numbered(1, [
+    assistant('', ['a', 'bash']),
+  ]), running);
+  assert.deepEqual(liveSteps.map((step) => step.kind === 'tool' && step.verb), ['Running a command']);
 });
 
 test('a step keeps its key when older messages are read in front of it', () => {
@@ -311,14 +316,14 @@ test('an assistant turn that only chose a tool states the reasoning that chose i
       kind: 'thinking', key: 'thinking:2', text: 'The filing is what to search.',
     },
     {
-      kind: 'tool', key: 'tool:a', verb: 'Searching the web', state: 'done',
+      kind: 'tool', key: 'tool:a', verb: 'Web search', state: 'done',
       subject: '', excerpt: '12 results', full: '12 results', durationMs: null,
     },
     {
       kind: 'say', key: 'say:4', text: 'Found it.', reasoning: 'Reading the excerpt now.',
     },
     {
-      kind: 'tool', key: 'tool:b', verb: 'Reading a document', state: 'done',
+      kind: 'tool', key: 'tool:b', verb: 'Read document', state: 'done',
       subject: '', excerpt: 'ok', full: 'ok', durationMs: null,
     },
   ]);

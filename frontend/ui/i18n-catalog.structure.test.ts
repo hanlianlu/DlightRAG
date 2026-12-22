@@ -225,6 +225,7 @@ test('every catalogued tool verb has a zh entry', () => {
   assert.ok(names.length > 0, 'TOOL_VERBS catalog is empty');
   // `mcp` is the static verbId for tools outside the catalogued set.
   assertClosedFamily('chatFeature.tool.', [...names, 'mcp']);
+  assertClosedFamily('chatFeature.toolDone.', [...names, 'mcp']);
 });
 
 test('the turn view holds machine facts, never resolved copy', () => {

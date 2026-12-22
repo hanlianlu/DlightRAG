@@ -19,7 +19,7 @@ from dlightrag.engine.agent.run.children.persistence import (
     RenewChild,
 )
 from dlightrag.engine.agent.run.children.subagents import (
-    DEFAULT_CHILD_MAX_TURNS,
+    CHILD_SAFETY_MAX_TURNS,
     ChildContextSnapshot,
     ChildOutcome,
     ChildRequest,
@@ -110,7 +110,10 @@ def bound_child_dispatch_preparer(
                 "compaction_attempt_limit": plan.compaction_attempt_limit,
                 "model_profile": asdict(prepared.model_profile),
             },
-            "host_state": {"inherits_parent_evidence": bool(context_snapshot.evidence_state)},
+            "host_state": {
+                "inherits_parent_evidence": bool(context_snapshot.evidence_state),
+                **({"max_turns": request.max_turns} if request.max_turns is not None else {}),
+            },
         }
 
     return prepare
@@ -247,7 +250,10 @@ async def run_child_session(
             "compaction_attempt_limit": plan.compaction_attempt_limit,
             "model_profile": asdict(prepared.model_profile),
         },
-        host_state={"inherits_parent_evidence": bool(context_snapshot.evidence_state)},
+        host_state={
+            "inherits_parent_evidence": bool(context_snapshot.evidence_state),
+            **({"max_turns": request.max_turns} if request.max_turns is not None else {}),
+        },
     )
     accepted_operation_key = f"child-session:{child_id.value}"
     accepted_operation_id: str | None = None
@@ -394,7 +400,7 @@ async def run_child_session(
         # Running the parent's delivery check here makes every Child wait on a verifier it
         # cannot satisfy (the observed 3-child failure), so the Child settlement is clean.
         delivery_check=None,
-        max_turns=request.max_turns or DEFAULT_CHILD_MAX_TURNS,
+        max_turns=request.max_turns or CHILD_SAFETY_MAX_TURNS,
     )
     accepted = await runtime.accept(
         session_id=child_id,
@@ -470,11 +476,11 @@ async def run_child_session(
         isinstance(operation.state, OperationFailed)
         and operation.state.kind == "turn_budget_exhausted"
     ):
-        budget = request.max_turns or DEFAULT_CHILD_MAX_TURNS
+        budget = request.max_turns or CHILD_SAFETY_MAX_TURNS
         partial = (
             prepared.last_turn.assistant.text.strip() if prepared.last_turn is not None else ""
         )
-        note = f"[Child stopped at its {budget}-turn budget; collected evidence handles remain attached.]"
+        note = f"[Child stopped at its {budget}-turn ceiling; collected evidence handles remain attached.]"
         summary = f"{partial}\n\n{note}" if partial else note
     else:
         summary = f"Child session {status}."

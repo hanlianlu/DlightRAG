@@ -3,7 +3,6 @@
     "child_forbidden_tools": [
       "attach_artifact",
       "cancel_subagent",
-      "continue_subagent",
       "create_goal",
       "create_schedule",
       "delete_schedule",
@@ -13,18 +12,17 @@
       "memory_forget",
       "memory_remember",
       "memory_undo",
+      "message_subagent",
       "publish_skill",
       "read_subagent",
       "reply_subagent",
       "set_skill_enabled",
       "spawn_agent",
-      "steer_subagent",
-      "subagent_status",
       "update_goal",
       "update_schedule",
       "wait_subagent"
     ],
-    "spawn_description_sha256": "3efbef32f91c199da80fb6e70dee062924bd9b44a113e87213a08989ad13acf7"
+    "spawn_description_sha256": "0efe53791a67c35eff1ed0362e902b3576ea93dfc64de6534bf1a80944e48218"
   },
   "bare": {
     "bound": [
@@ -44,11 +42,9 @@
       "view",
       "browser",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
@@ -59,16 +55,14 @@
       "view",
       "browser",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "c769b78adff00e16097db6fcd18b14ca164089c8982af369d35a3bb0b5ed804f"
+    "plan_digest": "c6405b997b67237d47fd5ee6a67c56d20c0634dc236a7c19934638c5369b3b79"
   },
   "browser_registering_with_mail_beside_a_workspace": {
     "bound": [
@@ -88,11 +82,9 @@
       "send_to_conversation",
       "attach_artifact",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
@@ -114,16 +106,14 @@
       "send_to_conversation",
       "attach_artifact",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "065c0be614a258a083c05a3dc1ec2f0fd6340a08cb394f06bc359180097a1199"
+    "plan_digest": "5fc63b40223f4f337c4b99369f0c8e2d8189377caa9bbb6ab811322ef02f8447"
   },
   "child_asking_for_what_it_may_not_hold": {
     "bound": [
@@ -136,7 +126,7 @@
       "ask_parent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "ebb401ea7398bfcb40d00fe9c0fd789e84b423fa7560e13edbc66ca4c81ca979"
+    "plan_digest": "bb6c1ad78c9e0c2326465e36ebf765b0fa4c8817d60afdc5c0437ebcb9a67882"
   },
   "child_narrowed": {
     "bound": [
@@ -155,7 +145,7 @@
       "ask_parent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "5988272f7f5b8b51cefe2ed4d26374644b32f91c793679647ca3de548444720e"
+    "plan_digest": "e15452a95208d980bd775aadde944cbfc584aaed8737fd47f64bf7c2fc41bd90"
   },
   "child_with_connections_narrowed_away": {
     "bound": [
@@ -221,7 +211,7 @@
       "load_skill"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "a5ab32f1edcffc6dd53c802de89d1db760f971882bde81748559fa26ab1b9d8c"
+    "plan_digest": "802f2f91a649df278d894ad8329dbc9c8bd27d35ca45329c7daeaae4d7b1b9f8"
   },
   "child_without_a_workspace": {
     "bound": [
@@ -252,7 +242,7 @@
       "load_skill"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "6432b5c457a16ea4aac49fec426e04d5846fc9145688a4b7adba354382fdc6dc"
+    "plan_digest": "c1e470e202a0f0ec5c0807ca0175f25e63866ac89fdb88740e8939aa571bfcff"
   },
   "connections": {
     "bound": [
@@ -262,11 +252,9 @@
       "mcp__notion__search",
       "mcp__notion__fetch",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
@@ -278,16 +266,14 @@
       "mcp__notion__search",
       "mcp__notion__fetch",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
     "external_context_sha256": "ebc8f61cf3436939fcc01f4022aeb75169ac804c1e371dcfb0b5f123d8101dd8",
-    "plan_digest": "6765d7829485a571dc59afbe2f91a6eb1bee1f0f26c58a5957c8b3509778f3bb"
+    "plan_digest": "6827040dbe1cf933c2c2e0bbf64a17e60a98fe888ad34cf6cfc71739e259a609"
   },
   "connections_with_resources": {
     "bound": [
@@ -300,11 +286,9 @@
       "mcp_list_resource_templates",
       "mcp_read_resource",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
@@ -319,16 +303,14 @@
       "mcp_list_resource_templates",
       "mcp_read_resource",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "a883d3547f5c976bc9d2c079410e9c92a297d64cd83c53d2f127f7b8b170ae05"
+    "plan_digest": "84491a2806dc9cbec1ef59a9e4305f2bdb5fc4f84959b6d3705c46b0b23cda6c"
   },
   "environment": {
     "bound": [
@@ -347,11 +329,9 @@
       "send_to_conversation",
       "attach_artifact",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
@@ -372,16 +352,14 @@
       "send_to_conversation",
       "attach_artifact",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "808a5e9491c73d73c443e35b17ead502dc1c9ce7d8b55570a0aaa34a3d204451"
+    "plan_digest": "d1541851905bcac39873fb504c1f4d70673757c5514401397e5beff0196588fa"
   },
   "everything": {
     "bound": [
@@ -407,11 +385,9 @@
       "send_to_conversation",
       "attach_artifact",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent",
       "memory_remember",
@@ -455,11 +431,9 @@
       "send_to_conversation",
       "attach_artifact",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent",
       "memory_remember",
@@ -480,7 +454,7 @@
       "set_skill_enabled"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "90e9fe217f45c9a1af85a1dd2825b569a0ea5f6f7d97d3b42aeccb74f7418359"
+    "plan_digest": "d80e4f2a98780ba6e741070360a3bc79a7a60fd49aad01a8a41ea12ca16b695a"
   },
   "fire_started": {
     "bound": [
@@ -506,11 +480,9 @@
       "send_to_conversation",
       "attach_artifact",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent",
       "memory_remember",
@@ -552,11 +524,9 @@
       "send_to_conversation",
       "attach_artifact",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent",
       "memory_remember",
@@ -575,7 +545,7 @@
       "set_skill_enabled"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "67b769071de6af6d6d25521815f22da505d74ef220e9bde6356dbadc430602de"
+    "plan_digest": "4c613ee2742f56451144f52d01ae1391619b098a9f6c58f2e2d5fd98d9442c02"
   },
   "goals": {
     "bound": [
@@ -583,11 +553,9 @@
       "read_resource",
       "view",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent",
       "create_goal",
@@ -600,11 +568,9 @@
       "read_resource",
       "view",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent",
       "create_goal",
@@ -612,7 +578,7 @@
       "update_goal"
     ],
     "external_context_sha256": null,
-    "plan_digest": "28ba3fcd5128e33a5d4af9efdf1ef566a96a12036c0b86ee999cfc38a03f7cd8"
+    "plan_digest": "046e6e4992a53d6a1de78343ff746f84c7310bee4d9818e1391e6f3a06267711"
   },
   "memory": {
     "bound": [
@@ -620,11 +586,9 @@
       "read_resource",
       "view",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent",
       "memory_remember",
@@ -638,11 +602,9 @@
       "read_resource",
       "view",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent",
       "memory_remember",
@@ -651,7 +613,7 @@
       "memory_lookup"
     ],
     "external_context_sha256": null,
-    "plan_digest": "35ce504cc2418d4af67c44d0e315d4b4c256dc120763571cf762fd9fc81de2ba"
+    "plan_digest": "4c2713b4451d2de83af97a944d901a59983c1f079168b7b6441b267520e0f877"
   },
   "minimum": {
     "bound": [
@@ -659,11 +621,9 @@
       "read_resource",
       "view",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
@@ -673,16 +633,14 @@
       "read_resource",
       "view",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "ec572bea6d18d16996912fd3cf33ae36c846ed7876a2a94dd82b32e029b252eb"
+    "plan_digest": "caee0bea17296b6f7ea52de5550cda1810997a286b0d229caad401d1e57f00df"
   },
   "schedules": {
     "bound": [
@@ -690,11 +648,9 @@
       "read_resource",
       "view",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent",
       "list_schedules",
@@ -708,11 +664,9 @@
       "read_resource",
       "view",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent",
       "list_schedules",
@@ -721,7 +675,7 @@
       "delete_schedule"
     ],
     "external_context_sha256": null,
-    "plan_digest": "8acd2bf2d2cd7dcbf5f9edbb5310e82367ad4591df07cda864735f9883a81ef1"
+    "plan_digest": "276f6b8aaf0b7e6c70352f9964e56d336c29c9ec7172a4f43429715e063a0a2b"
   },
   "skills_to_load": {
     "bound": [
@@ -729,11 +683,9 @@
       "read_resource",
       "view",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent",
       "load_skill",
@@ -745,18 +697,16 @@
       "read_resource",
       "view",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent",
       "load_skill",
       "materialize_skill"
     ],
     "external_context_sha256": null,
-    "plan_digest": "165cc256c523e5475b3efbedd5445dec2550515875a4b1c4e48ec0c95f96fb76"
+    "plan_digest": "ec8b7673e963b8c997ab3caf21253d928e0f96a7f424a7e6d3d315641d726918"
   },
   "skills_to_publish": {
     "bound": [
@@ -764,11 +714,9 @@
       "read_resource",
       "view",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent",
       "load_skill",
@@ -783,11 +731,9 @@
       "read_resource",
       "view",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent",
       "load_skill",
@@ -797,7 +743,7 @@
       "set_skill_enabled"
     ],
     "external_context_sha256": null,
-    "plan_digest": "cb891b53f0d40117ab72abfaf20c89a409e2a06812d3ff36d8dbc09af423f7b6"
+    "plan_digest": "eb39aadabbd4b9118969c989c8982a80c205b4b5710c306ea130be607a68aa86"
   },
   "web": {
     "bound": [
@@ -806,11 +752,9 @@
       "read_resource",
       "view",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
@@ -821,16 +765,14 @@
       "read_resource",
       "view",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "c65036031f44d11345dc2a26da5a4632d6414ca3d0645d7cdc416f8787752b53"
+    "plan_digest": "e7366750dd981d46715b4845a9fa24282c70d74bbc91215ffbe21adcb86d82ec"
   },
   "web_and_environment": {
     "bound": [
@@ -850,11 +792,9 @@
       "send_to_conversation",
       "attach_artifact",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
@@ -876,15 +816,13 @@
       "send_to_conversation",
       "attach_artifact",
       "spawn_agent",
-      "subagent_status",
       "wait_subagent",
       "cancel_subagent",
-      "steer_subagent",
-      "continue_subagent",
+      "message_subagent",
       "reply_subagent",
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "de09f869d70a056beda6594546630f25d7e37171df640709f060f7d30c3c80f6"
+    "plan_digest": "7286e300e2f419e95fc5767fa67d21a49b48af30637ca2a6236f368ee7635dc6"
   }
 }

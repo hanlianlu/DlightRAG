@@ -24,7 +24,7 @@ import {ClockController} from '../lib/clock.ts';
 import {isAbortError} from '../lib/errors.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import {agentIdOf, MAIN_AGENT, RUN_AGENT, sameAgent} from '../lib/agent-id.ts';
-import {agentName} from '../lib/agent-name.ts';
+import {agentName, childDisplayTitle} from '../lib/agent-name.ts';
 import {type AppHandles, productionHandles} from '../stores/app-handles.ts';
 import type {TracesSource} from '../stores/traces-source.ts';
 import styles from '../styles/agent-session.module.css';
@@ -88,7 +88,7 @@ export class DlAgentSession extends LightElement {
   /** The step a finding sent the reader to, when it belongs to this agent: its agent's wire key and
    *  its sequence in that agent's own Session. The activity pane scrolls to it and rings it. Named
    *  `stepFocus` because `focus` is the DOM's own method on an element. */
-  declare stepFocus: {agent: string; sequence: number} | null;
+  declare stepFocus: {agent: string; sequence: number; nonce?: number} | null;
   /** Whether the reader is offered the thumbs for what a child answered. */
   declare answerFeedbackEnabled: boolean;
   declare observation: ChildObservation | null;
@@ -192,11 +192,25 @@ export class DlAgentSession extends LightElement {
     }
   }
 
-  /** The toggle shows only where the title is cut off, or has been opened. */
+  /** Whether the displayed child title shortened or replaced a longer original objective. */
+  #hasHiddenObjective(): boolean {
+    const child = this.#child();
+    if (!child || this.#main()) return false;
+    const raw = (child.objective ?? '').trim();
+    if (raw === '') return false;
+    const display = childDisplayTitle(child.title, child.objective);
+    return display !== null && display !== raw;
+  }
+
+  /** The toggle shows only where the title is cut off, shortened from a longer objective, or opened. */
   #measureTitle(): void {
     const title = this.querySelector<HTMLElement>('[data-title]');
     const more = this.querySelector<HTMLElement>('[data-more]');
-    if (title && more) more.hidden = !this.objectiveOpen && title.scrollHeight <= title.clientHeight + 1;
+    if (title && more) {
+      more.hidden = !this.objectiveOpen
+        && !this.#hasHiddenObjective()
+        && title.scrollHeight <= title.clientHeight + 1;
+    }
   }
 
   /** Read the child where it stands, and its activity with it; a read already in flight is not interrupted,
@@ -292,8 +306,7 @@ export class DlAgentSession extends LightElement {
         <div class=${styles.scroll} data-scroller>
           ${keyed(this.childSessionId, html`
             ${child === null ? this.#waiting() : html`
-              ${this.#heading(child)}
-              ${this.#statusLine(child)}
+              ${this.#header(child)}
               ${this.observation ? this.#questions(this.observation) : nothing}
               ${child.status === 'running' ? nothing : this.#result(child)}
               ${this.observation || this.#main() ? nothing : this.#pending()}
@@ -321,6 +334,7 @@ export class DlAgentSession extends LightElement {
     return html`
       <dl-activity .source=${this.source} .terms=${this.terms} .found=${this.found}
         .brief=${child?.summary ?? ''} .now=${this.#now} .focusSequence=${this.#focusSequence()}
+        .focusNonce=${this.#focusNonce()}
         .agent=${this.#main() ? null : this.childSessionId}
         .objective=${this.#main() ? '' : child?.objective ?? ''} .controls=${this.observation?.controls ?? NO_CONTROLS}></dl-activity>
     `;
@@ -338,32 +352,43 @@ export class DlAgentSession extends LightElement {
     return sameAgent(agentIdOf(focus.agent), agentIdOf(this.childSessionId)) ? focus.sequence : null;
   }
 
-  #heading(child: AgentChildStatus): TemplateResult {
-    return html`
-      ${this.#main() ? html`<p class=${styles.label}>${agentName(RUN_AGENT)}</p>` : nothing}
-      <h3 id="agent-session-title" class="${styles.title} ${this.objectiveOpen ? '' : styles.clamped}"
-          data-title tabindex="-1">${child.objective || agentName(agentIdOf(this.childSessionId))}</h3>
-      <button type="button" class="dl-text-action dl-text-action--disclosure ${styles.more}" data-more hidden
-              aria-expanded=${this.objectiveOpen ? 'true' : 'false'}
-              aria-controls="agent-session-title" @click=${this.#toggleObjective}>
-        ${this.objectiveOpen
-          ? msg('Show less', {id: 'agentSession.showLess'})
-          : msg('Show full objective', {id: 'agentSession.showFull'})}
-        ${icon('chevron-down', {size: 'xs'})}
-      </button>
-    `;
+  #focusNonce(): number {
+    const focus = this.stepFocus;
+    if (focus === null) return 0;
+    return sameAgent(agentIdOf(focus.agent), agentIdOf(this.childSessionId)) ? (focus.nonce ?? 0) : 0;
   }
 
-  #statusLine(child: AgentChildStatus): TemplateResult {
+  /** Single cohesive agent header: status/role/metrics on the eyebrow row, distinguishing title
+   *  directly beneath with full-objective disclosure only when shortened or clamped. */
+  #header(child: AgentChildStatus): TemplateResult {
     const meta = [agentElapsed(child, this.#now), tokensText(child)]
       .filter(Boolean).join(' · ');
+    const fullObjective = (child.objective ?? '').trim();
+    const displayTitle = this.#main()
+      ? (fullObjective || agentName(RUN_AGENT))
+      : (this.objectiveOpen && fullObjective !== ''
+        ? fullObjective
+        : (childDisplayTitle(child.title, child.objective) || agentName(agentIdOf(this.childSessionId))));
     return html`
-      <div class=${styles.status}>
-        ${agentGlyph(child)}
-        <b class=${styles.state}>${agentStateText(child)}</b>
-        <span>${meta}</span>
-        ${this.#feedback(child)}
-      </div>
+      <header class=${styles.header}>
+        <div class="dl-note ${styles.status}">
+          ${agentGlyph(child)}
+          ${this.#main() ? html`<span class=${styles.role}>${agentName(RUN_AGENT)}</span>` : nothing}
+          <b class=${styles.state}>${agentStateText(child)}</b>
+          ${meta ? html`<span class=${styles.meta}>${meta}</span>` : nothing}
+          ${this.#feedback(child)}
+        </div>
+        <h3 id="agent-session-title" class="${styles.title} ${this.objectiveOpen ? '' : styles.clamped}"
+            data-title tabindex="-1">${displayTitle}</h3>
+        <button type="button" class="dl-text-action dl-text-action--disclosure ${styles.more}" data-more hidden
+                aria-expanded=${this.objectiveOpen ? 'true' : 'false'}
+                aria-controls="agent-session-title" @click=${this.#toggleObjective}>
+          ${this.objectiveOpen
+            ? msg('Show less', {id: 'agentSession.showLess'})
+            : msg('Show full objective', {id: 'agentSession.showFull'})}
+          ${icon('chevron-down', {size: 'xs'})}
+        </button>
+      </header>
     `;
   }
 

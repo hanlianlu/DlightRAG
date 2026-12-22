@@ -375,10 +375,11 @@ class AnswerRepository(MemoryAgentSessionRepository[Any]):
         outcome = await super().transact(
             session_id=session_id, fencing_epoch=fencing_epoch, transaction=transaction
         )
-        if isinstance(outcome, TransactionCommit) and transaction.host_delta is not None:
-            self._evidence.setdefault((session_id, self.run_id), []).extend(
-                transaction.host_delta.value.evidence
-            )
+        if isinstance(outcome, TransactionCommit) and transaction.settlements:
+            for settlement in transaction.settlements:
+                self._evidence.setdefault((session_id, self.run_id), []).extend(
+                    settlement.value.evidence
+                )
         return outcome
 
     async def load_latest_evidence(self, session_id: Any) -> Any:

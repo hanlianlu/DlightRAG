@@ -27,11 +27,12 @@ import {
   type ActivityStep,
   extractAgentspacePath,
   filterActivitySteps,
+  joinActivity,
   projectActivity,
   summarizeActivitySteps,
 } from '../lib/activity.ts';
 import {type AgentId, agentIdOf, agentKey, agentOfRow, MAIN_AGENT, RUN_AGENT, sameAgent} from '../lib/agent-id.ts';
-import {agentName} from '../lib/agent-name.ts';
+import {agentName, childDisplayTitle} from '../lib/agent-name.ts';
 import {PHONE_DIALOG_MEDIA} from '../lib/breakpoints.ts';
 import {elapsed, toolTime} from '../lib/date-format.ts';
 import {focusedElement} from '../lib/dom.ts';
@@ -63,6 +64,7 @@ import {tokenCountLabel} from './token-count.ts';
 const TREE_DEFAULT_WIDTH = 420;
 const TREE_MIN_WIDTH = 300;
 const TREE_MAX_WIDTH = 620;
+const LIVE_FOLLOW_INTERVAL_MS = 1500;
 
 export interface TrajectoryOpenOptions {
   readonly source: TracesSource;
@@ -136,10 +138,10 @@ export class DlTrajectoryDialog extends LightElement {
     filter: {state: true},
     query: {state: true},
     selectedKey: {state: true},
-    entries: {state: true},
-    run: {state: true},
-    overview: {state: true},
-    presentation: {state: true},
+    entries: {attribute: false},
+    run: {attribute: false},
+    overview: {attribute: false},
+    presentation: {attribute: false},
   };
 
   declare mounted: boolean;
@@ -165,8 +167,11 @@ export class DlTrajectoryDialog extends LightElement {
   #returnFocus: HTMLElement | null = null;
   #pendingFocusKey: string | null = null;
   #pendingFocusSequence: number | null = null;
+  #focusAutoLoads = 0;
   #details = new Map<string, ActivityEntryDetail | 'loading' | 'failed'>();
   #detailAborts = new Map<string, AbortController>();
+  #followTimer: ReturnType<typeof setTimeout> | null = null;
+  #liveAbort: AbortController | null = null;
   readonly #phone = new MediaController(this, PHONE_DIALOG_MEDIA);
   readonly #dialogRef: Ref<HTMLDialogElement> = createRef();
   readonly #searchRef: Ref<HTMLInputElement> = createRef();
@@ -203,6 +208,7 @@ export class DlTrajectoryDialog extends LightElement {
   }
 
   override disconnectedCallback(): void {
+    this.#stopFollow();
     this.#clearDetails();
     this.#pager.reset(null);
     super.disconnectedCallback();
@@ -233,6 +239,7 @@ export class DlTrajectoryDialog extends LightElement {
     this.selectedKey = null;
     this.#pendingFocusKey = options.focusKey ?? null;
     this.#pendingFocusSequence = options.focusSequence ?? null;
+    this.#focusAutoLoads = 0;
     this.mounted = true;
     await this.updateComplete;
     if (signal.aborted) return;
@@ -261,6 +268,7 @@ export class DlTrajectoryDialog extends LightElement {
   }
 
   async #loadAgent(agent: AgentId): Promise<void> {
+    this.#stopFollow();
     this.activeAgent = agent;
     this.messages = [];
     this.running = false;
@@ -273,9 +281,72 @@ export class DlTrajectoryDialog extends LightElement {
       this.running = page.running;
       this.loaded = true;
       this.#selectInitialStep();
+      if (this.running && this.openDialog) this.#scheduleFollow();
     }, () => {
       this.failed = true;
     });
+  }
+
+  #stopFollow(): void {
+    if (this.#followTimer !== null) {
+      clearTimeout(this.#followTimer);
+      this.#followTimer = null;
+    }
+    this.#liveAbort?.abort();
+    this.#liveAbort = null;
+  }
+
+  #scheduleFollow(): void {
+    if (this.#followTimer !== null || !this.running || !this.openDialog || !this.#source) return;
+    this.#followTimer = setTimeout(() => {
+      this.#followTimer = null;
+      void this.#pollLive();
+    }, LIVE_FOLLOW_INTERVAL_MS);
+  }
+
+  async #pollLive(): Promise<void> {
+    const source = this.#source;
+    if (!source || !this.running || !this.openDialog) return;
+    const agent = this.activeAgent;
+    const agentWire = this.#agentWire();
+    this.#liveAbort?.abort();
+    const controller = new AbortController();
+    this.#liveAbort = controller;
+    try {
+      const held = this.messages.reduce((newest, message) => Math.max(newest, message.sequence), 0);
+      if (held > 0 && source.since) {
+        const delta = await source.since(agentWire, held, controller.signal);
+        if (controller.signal.aborted || !sameAgent(this.activeAgent, agent)) return;
+        const appended = delta.messages.filter((message) => message.sequence > held);
+        const hadOnlyInitial = this.messages.length <= 1 && appended.length > 0;
+        if (appended.length > 0) {
+          this.messages = [...this.messages, ...appended];
+        }
+        this.running = delta.running;
+        if (this.selectedKey === null || hadOnlyInitial) {
+          this.#selectInitialStep();
+        }
+        return;
+      }
+      const page = await source.activity(agentWire, null, controller.signal);
+      if (controller.signal.aborted || !sameAgent(this.activeAgent, agent)) return;
+      const joined = joinActivity(this.messages, page.messages);
+      if (joined === null) this.#pager.reset(page.nextCursor);
+      const nextMessages = joined ?? page.messages;
+      const hadOnlyInitial = this.messages.length <= 1 && nextMessages.length > this.messages.length;
+      this.messages = nextMessages;
+      this.running = page.running;
+      if (this.selectedKey === null || hadOnlyInitial) {
+        this.#selectInitialStep();
+      }
+    } catch {
+      // Transient poll errors retry on the next tick while the agent is still running.
+    } finally {
+      if (this.#liveAbort === controller) this.#liveAbort = null;
+      if (this.running && this.openDialog && sameAgent(this.activeAgent, agent)) {
+        this.#scheduleFollow();
+      }
+    }
   }
 
   #projectedSteps(): readonly ActivityStep[] {
@@ -303,7 +374,22 @@ export class DlTrajectoryDialog extends LightElement {
       this.#pendingFocusKey = null;
     } else if (this.#pendingFocusSequence !== null) {
       const seq = this.#pendingFocusSequence;
-      target = allEntries.find((entry) => entry.sequence === seq);
+      target = allEntries.find((entry) => entry.resultSequence === seq)
+        ?? allEntries.find((entry) => entry.sequence === seq);
+      if (target === undefined && this.#pager.hasOlder && this.#focusAutoLoads < 5) {
+        const oldest = this.messages.reduce(
+          (min, message) => Math.min(min, message.sequence),
+          Number.POSITIVE_INFINITY,
+        );
+        if (seq < oldest) {
+          this.#focusAutoLoads += 1;
+          void this.#pager.loadNext((page) => {
+            this.messages = [...page.messages, ...this.messages];
+            this.#selectInitialStep();
+          });
+          return;
+        }
+      }
       this.#pendingFocusSequence = null;
     }
     if (target === undefined) {
@@ -313,7 +399,12 @@ export class DlTrajectoryDialog extends LightElement {
         ?? allEntries.at(-1);
     }
     if (target) {
+      const targetKey = target.step.key;
       this.#selectEntry(target, {switchPhoneLevel: false});
+      void this.updateComplete.then(() => {
+        this.querySelector<HTMLElement>(`[data-trajectory-step="${CSS.escape(targetKey)}"]`)
+          ?.scrollIntoView({block: 'nearest'});
+      });
     }
   }
 
@@ -323,7 +414,10 @@ export class DlTrajectoryDialog extends LightElement {
     this.detailTab = 'structured';
     if (options.switchPhoneLevel !== false) this.level = 'detail';
     this.#detailPaneRef.value?.scrollTo({top: 0});
-    if (entry.step.kind === 'tool' && entry.sequence !== null) {
+    if (
+      (entry.step.kind === 'tool' || entry.step.kind === 'thinking' || entry.step.kind === 'say')
+      && entry.sequence !== null
+    ) {
       this.#ensureEntryDetail(entry.sequence);
     }
   }
@@ -382,6 +476,7 @@ export class DlTrajectoryDialog extends LightElement {
   #closed = (event: Event): void => {
     if (event.target !== this.#dialogRef.value) return;
     if (this.#dialogRef.value?.open) return;
+    this.#stopFollow();
     this.#clearDetails();
     this.#pager.reset(null);
     this.#source = null;
@@ -465,7 +560,14 @@ export class DlTrajectoryDialog extends LightElement {
   #jumpToAgent(agent: AgentId, focusSequence: number | null = null): void {
     this.#pendingFocusSequence = focusSequence;
     this.#pendingFocusKey = null;
+    this.#focusAutoLoads = 0;
     this.rightMode = 'step';
+    this.filter = 'all';
+    this.query = '';
+    if (sameAgent(this.activeAgent, agent) && this.loaded) {
+      this.#selectInitialStep();
+      return;
+    }
     void this.#loadAgent(agent);
   }
 
@@ -488,6 +590,10 @@ export class DlTrajectoryDialog extends LightElement {
         </div>
 
         <div class="dl-action-row ${styles.metricsRow}">
+          ${this.running ? html`
+            <span class="dl-tag" data-tone="action" data-trajectory-live>
+              ${msg('Running', {id: 'agentSession.state.running'})}
+            </span>` : nothing}
           ${overview ? html`
             <span class="dl-note">
               ${msg(str`${overview.totals.steps} steps`, {id: 'tracesPanel.overviewSteps'})}
@@ -583,9 +689,9 @@ export class DlTrajectoryDialog extends LightElement {
           ${this.entries.map((child) => {
             const id = agentOfRow(child);
             const selected = sameAgent(this.activeAgent, id);
-            const label = child.objective || agentName(id);
+            const label = childDisplayTitle(child.title, child.objective) || agentName(id);
             return html`
-              <label class="dl-chip">
+              <label class="dl-chip" title=${child.objective ?? label}>
                 <input
                   type="radio"
                   name="trajectory-agent"
@@ -932,6 +1038,27 @@ export class DlTrajectoryDialog extends LightElement {
       </div>`;
   }
 
+  #stepKindLabel(kind: ActivityStep['kind']): string {
+    switch (kind) {
+      case 'thinking':
+        return msg('Thinking', {id: 'activity.thinking'});
+      case 'say':
+        return msg('Assistant', {id: 'trajectory.kindSay'});
+      case 'brief':
+        return sameAgent(this.activeAgent, RUN_AGENT)
+          ? msg('Final answer', {id: 'activity.finalAnswer'})
+          : msg('Brief', {id: 'activity.brief'});
+      case 'instruction':
+        return msg('Instruction', {id: 'tracesPanel.searchInstruction'});
+      case 'delivery':
+        return msg('Delivery note', {id: 'activity.deliveryNote'});
+      case 'compaction':
+        return msg('Context compacted', {id: 'activity.compacted'});
+      case 'tool':
+        return msg('Tools', {id: 'trajectory.filterTools'});
+    }
+  }
+
   #renderDetailPane(allEntries: readonly TrajectoryEntry[]): TemplateResult {
     if (this.rightMode === 'overview' && this.overview !== null) {
       return html`
@@ -989,6 +1116,12 @@ export class DlTrajectoryDialog extends LightElement {
     const step = selected.step;
     const text = step.text;
     const reasoning = (step.kind === 'say' || step.kind === 'brief') ? step.reasoning : undefined;
+    const cacheKey = selected.sequence !== null ? this.#detailCacheKey(this.activeAgent, selected.sequence) : null;
+    const detailState = cacheKey !== null ? this.#details.get(cacheKey) : undefined;
+    const loadedDetail = detailState !== undefined && detailState !== 'loading' && detailState !== 'failed'
+      ? detailState
+      : null;
+    const pills = usageSummary(loadedDetail?.usage ?? null);
     return html`
       <section class=${styles.detailPane} slot="end" tabindex="0" ${ref(this.#detailPaneRef)}
                aria-label=${msg('Step detail', {id: 'trajectory.detailLabel'})}>
@@ -1003,7 +1136,8 @@ export class DlTrajectoryDialog extends LightElement {
             </div>
             <div class=${styles.detailBadges}>
               ${selected.meta?.turn ? html`<span class="dl-tag ${styles.monoTag}">${msg(str`Turn ${selected.meta.turn}`, {id: 'activity.turn'})}</span>` : nothing}
-              <span class="dl-tag">${step.kind}</span>
+              <span class="dl-tag">${this.#stepKindLabel(step.kind)}</span>
+              ${pills.map((pill) => html`<span class="dl-tag ${styles.monoTag}">${pill}</span>`)}
             </div>
           </header>
 

@@ -108,6 +108,54 @@ test('a transcript page is kept too: the heavy read is what a reader comes back 
   assert.equal(reads['page:child-a'], 1);
 });
 
+test('a running agent newest transcript page is never cached, while older cursor pages and settled pages are kept', async () => {
+  let running = true;
+  let headReads = 0;
+  let olderReads = 0;
+  const liveSource = {
+    ...countingSource({}, 'running'),
+    activity: async (_agent: string | null, cursor: string | null) => {
+      if (cursor === null) {
+        headReads += 1;
+        return {
+          messages: headReads === 1
+            ? [{sequence: 1, role: 'user', content: 'first prompt'}]
+            : [
+                {sequence: 1, role: 'user', content: 'first prompt'},
+                {sequence: 2, role: 'assistant', content: 'now with tools'},
+              ],
+          nextCursor: null,
+          running,
+        } as unknown as ActivityPage;
+      }
+      olderReads += 1;
+      return {
+        messages: [{sequence: 1, role: 'user', content: 'older'}],
+        nextCursor: null,
+        running,
+      } as unknown as ActivityPage;
+    },
+  } as unknown as TracesSource;
+  const source = cachedSource(liveSource);
+
+  const first = await source.activity(null, null, signal);
+  const second = await source.activity(null, null, signal);
+  assert.equal(headReads, 2, 'live head page is re-read while running');
+  assert.equal(first.messages.length, 1);
+  assert.equal(second.messages.length, 2);
+
+  // Older cursor pages are immutable and cached even while running.
+  await source.activity(null, '10', signal);
+  await source.activity(null, '10', signal);
+  assert.equal(olderReads, 1);
+
+  // Once settled, the final head page is cached cleanly.
+  running = false;
+  await source.activity(null, null, signal);
+  await source.activity(null, null, signal);
+  assert.equal(headReads, 3);
+});
+
 test('the page on screen survives a budget a prefetch of another child blows', async () => {
   const reads: Record<string, number> = {};
   const source = cachedSource(countingSource(reads), 1200);

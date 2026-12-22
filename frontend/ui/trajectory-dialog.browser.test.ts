@@ -161,6 +161,12 @@ describe('Wide Trajectory Inspector dialog', () => {
     host.querySelector<HTMLButtonElement>('[data-detail-tab="raw"]')?.click();
     await waitFor(() => host.querySelector('[data-copy-raw-args]') !== null);
 
+    // Clicking a Thinking step renders its localized badge, full reasoning, and turn token spend.
+    host.querySelector<HTMLButtonElement>('[data-trajectory-step="thinking:1"]')?.click();
+    await waitFor(() => host.querySelector('[data-trajectory-detail="thinking:1"]') !== null);
+    expect(host.querySelector('[data-trajectory-detail="thinking:1"]')?.textContent).to.include('Thinking');
+    expect(host.querySelector('[data-trajectory-detail="thinking:1"]')?.textContent).to.include('4.2k in');
+
     // Select the subagent tool step and drill straight into child-1's trajectory.
     host.querySelector<HTMLButtonElement>('[data-trajectory-step="tool:c2"]')?.click();
     await waitFor(() => host.querySelector('[data-drill-subagent="child-1"]') !== null);
@@ -179,5 +185,200 @@ describe('Wide Trajectory Inspector dialog', () => {
 
     const violations = await seriousViolations(dialog!);
     expect(violations).to.deep.equal([]);
+  });
+
+  it('shows live indicator and does not freeze on initial instruction when new steps stream via since()', async () => {
+    let polls = 0;
+    const baseSource = sourceFor('run-live', answeredTurn({state: 'streaming'})).source;
+    const liveSource = {
+      ...baseSource,
+      activity: async () => ({
+        messages: [{
+          sequence: 1,
+          role: 'user' as const,
+          content: 'Analyze ONC',
+          agent: RUN_AGENT,
+          agentLabel: null,
+          snippet: '',
+          at: '2026-10-05T12:00:00.000Z',
+          reasoning: '',
+          toolCalls: [],
+          toolCallId: '',
+          name: '',
+          isError: false,
+        }],
+        nextCursor: null,
+        running: true,
+      }),
+      since: async (_agent: string | null, seq: number) => {
+        polls += 1;
+        if (seq < 2) {
+          return {
+            messages: [
+              {
+                sequence: 2,
+                role: 'assistant' as const,
+                content: '',
+                agent: RUN_AGENT,
+                agentLabel: null,
+                snippet: '',
+                at: '2026-10-05T12:00:01.000Z',
+                reasoning: 'Checking live filings now.',
+                toolCalls: [{id: 'c-live', name: 'web_search', subject: 'BeOne Q3 2026'}],
+                toolCallId: '',
+                name: '',
+                isError: false,
+              },
+              {
+                sequence: 3,
+                role: 'tool' as const,
+                content: 'Revenue $1.89B',
+                agent: RUN_AGENT,
+                agentLabel: null,
+                snippet: '',
+                at: '2026-10-05T12:00:02.000Z',
+                reasoning: '',
+                toolCalls: [],
+                toolCallId: 'c-live',
+                name: 'web_search',
+                isError: false,
+              },
+            ],
+            nextCursor: null,
+            running: false,
+          };
+        }
+        return {messages: [], nextCursor: null, running: false};
+      },
+      entryDetail: undefined,
+    };
+
+    const host = document.createElement('dl-trajectory-dialog') as DlTrajectoryDialog;
+    document.body.append(host);
+    await host.open({
+      source: liveSource,
+      agent: RUN_AGENT,
+      entries: [],
+      run: {status: 'running', startedAt: '2026-10-05T12:00:00Z', finishedAt: null},
+      overview: null,
+      presentation: null,
+    });
+    await waitFor(() => host.querySelector('[data-trajectory-live]') !== null);
+    await waitFor(() => host.querySelector('[data-trajectory-step="tool:c-live"]') !== null, 4000);
+    expect(polls).to.be.greaterThan(0);
+    expect(host.querySelector('[data-trajectory-detail="tool:c-live"]')?.textContent).to.include('Revenue $1.89B');
+  });
+
+  it('jumps from a Run overview tool finding by tool_result sequence straight to that exact tool step', async () => {
+    const baseSource = sourceFor('run-jump', answeredTurn({state: 'succeeded'})).source;
+    const jumpSource = {
+      ...baseSource,
+      activity: async () => ({
+        messages: [
+          {
+            sequence: 1,
+            role: 'assistant' as const,
+            content: '',
+            agent: RUN_AGENT,
+            agentLabel: null,
+            snippet: '',
+            at: '2026-10-05T12:00:00.000Z',
+            reasoning: 'Run two checks.',
+            toolCalls: [
+              {id: 'c-1', name: 'run_command', subject: 'echo first'},
+              {id: 'c-2', name: 'run_command', subject: 'python3 bad.py'},
+            ],
+            toolCallId: '',
+            name: '',
+            isError: false,
+          },
+          {
+            sequence: 2,
+            role: 'tool' as const,
+            content: 'first ok',
+            agent: RUN_AGENT,
+            agentLabel: null,
+            snippet: '',
+            at: '2026-10-05T12:00:01.000Z',
+            reasoning: '',
+            toolCalls: [],
+            toolCallId: 'c-1',
+            name: 'run_command',
+            isError: false,
+          },
+          {
+            sequence: 3,
+            role: 'tool' as const,
+            content: 'ColumnNotFoundError: date',
+            agent: RUN_AGENT,
+            agentLabel: null,
+            snippet: '',
+            at: '2026-10-05T12:00:02.000Z',
+            reasoning: '',
+            toolCalls: [],
+            toolCallId: 'c-2',
+            name: 'run_command',
+            isError: true,
+          },
+        ],
+        nextCursor: null,
+        running: false,
+      }),
+      entryDetail: undefined,
+    };
+
+    const host = document.createElement('dl-trajectory-dialog') as DlTrajectoryDialog;
+    document.body.append(host);
+    await host.open({
+      source: jumpSource,
+      agent: RUN_AGENT,
+      entries: [],
+      run: {status: 'succeeded', startedAt: '2026-10-05T12:00:00Z', finishedAt: '2026-10-05T12:00:03Z'},
+      overview: overview({
+        totals: {
+          steps: 3,
+          kinds: {thinking: 1, tool: 2, say: 0, answer: 0, instruction: 0, delivery: 0},
+          decisions: 0,
+          marks: {failed: 1, degraded: 0, repeated: 0, redirect: 0},
+          tool_time_ms: 2000,
+        },
+        agents: [
+          {
+            agent: 'main', label: 'main', order: 0, steps: 3, tool_calls: 2,
+            marks: {failed: 1, degraded: 0, repeated: 0, redirect: 0},
+            tool_time_ms: 2000, first_at: '2026-10-05T12:00:00Z', last_at: '2026-10-05T12:00:02Z',
+          },
+        ],
+        findings: [
+          {
+            agent: 'main',
+            agent_label: 'main',
+            sequence: 3,
+            at: '2026-10-05T12:00:02Z',
+            kind: 'tool',
+            name: 'run_command',
+            subject: 'python3 bad.py',
+            outcome: 'failed',
+            marks: ['failed'],
+            excerpt: 'ColumnNotFoundError: date',
+          },
+        ],
+        findings_total: 1,
+      }) as never,
+      presentation: null,
+    });
+    await waitFor(() => host.querySelector('[data-trajectory-step="tool:c-1"]') !== null);
+    host.querySelector<HTMLButtonElement>('[data-trajectory-step="tool:c-1"]')?.click();
+    await waitFor(() => host.querySelector('[data-trajectory-detail="tool:c-1"]') !== null);
+
+    // Switch to Run Overview inside the studio, open the Quality tab, and click the finding pointing at sequence 3.
+    host.querySelector<HTMLButtonElement>('[data-overview-toggle]')?.click();
+    await waitFor(() => host.querySelector('dl-run-overview [data-overview-tab="quality"]') !== null);
+    host.querySelector<HTMLButtonElement>('dl-run-overview [data-overview-tab="quality"]')?.click();
+    await waitFor(() => host.querySelector('dl-run-overview [data-finding][data-sequence="3"]') !== null);
+    host.querySelector<HTMLButtonElement>('dl-run-overview [data-finding][data-sequence="3"]')?.click();
+
+    await waitFor(() => host.querySelector('[data-trajectory-detail="tool:c-2"]') !== null);
+    expect(host.querySelector('[data-trajectory-detail="tool:c-2"]')?.textContent).to.include('ColumnNotFoundError: date');
   });
 });

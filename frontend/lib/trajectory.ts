@@ -10,7 +10,10 @@ import {type ActivityStep, type ActivityStepMeta, activityTurnIndex} from './act
 
 export interface TrajectoryEntry {
   readonly step: ActivityStep;
+  /** Transcript sequence for fetching entry detail (assistant turn sequence for tool calls). */
   readonly sequence: number | null;
+  /** Tool result message sequence (what RunFinding.sequence points to for tool findings). */
+  readonly resultSequence: number | null;
   readonly callId: string | null;
   readonly meta: ActivityStepMeta | null;
   /** Clean 1-line subject for display; falls back to raw subject for non-shell tools. */
@@ -162,6 +165,26 @@ function sequenceMapOf(messages: readonly ActivityMessage[]): ReadonlyMap<string
   return found;
 }
 
+function resultSequenceMapOf(messages: readonly ActivityMessage[]): ReadonlyMap<string, number> {
+  const results = new Map<string, number>();
+  for (const message of messages) {
+    if (message.role === 'tool' && message.toolCallId && !results.has(message.toolCallId)) {
+      results.set(message.toolCallId, message.sequence);
+    }
+  }
+  const found = new Map<string, number>();
+  for (const message of messages) {
+    if (message.role !== 'assistant') continue;
+    message.toolCalls.forEach((call, order) => {
+      const resultSeq = call.id ? results.get(call.id) : undefined;
+      if (resultSeq !== undefined) {
+        found.set(call.id ? `tool:${call.id}` : `tool:${message.sequence}.${order}`, resultSeq);
+      }
+    });
+  }
+  return found;
+}
+
 function sequenceOf(step: ActivityStep, toolSequences: ReadonlyMap<string, number>): number | null {
   const match = /^(?:say|thinking|told|delivery|compaction):(\d+)$/.exec(step.key);
   if (match !== null) return Number(match[1]);
@@ -181,6 +204,7 @@ export function groupTrajectoryTurns(
   messages: readonly ActivityMessage[],
 ): readonly TrajectoryTurn[] {
   const toolSequences = sequenceMapOf(messages);
+  const toolResultSequences = resultSequenceMapOf(messages);
   const turnIndex = activityTurnIndex(messages);
   const turns: TrajectoryTurn[] = [];
   let activeTurnNumber: number | null = null;
@@ -226,6 +250,7 @@ export function groupTrajectoryTurns(
     const entry: TrajectoryEntry = {
       step,
       sequence: sequenceOf(step, toolSequences),
+      resultSequence: toolResultSequences.get(step.key) ?? null,
       callId: callIdOf(step),
       meta,
       displaySubject: step.kind === 'tool' ? summarizeToolSubject(meta?.toolName, step.subject) : '',

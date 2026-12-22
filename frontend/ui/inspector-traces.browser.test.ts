@@ -46,8 +46,6 @@ it('lists each child with its state, how long it ran, and a settled child\'s sum
     'objective f Stopped with the run',
   ]);
   expect(dock.querySelector('[data-load-older="children"]') === null).to.equal(true);
-  expect(dock.textContent).to.contain('6 children');
-  expect(dock.textContent).to.contain('1 running');
 });
 
 it('appends older pages without repeating a child, one request at a time', async () => {
@@ -483,34 +481,43 @@ it('folds the Run overview into one summary line above the page in a narrow dock
   expect(title(dock)).to.equal('objective b');
 });
 
-it('opens a wide dock as the Run overview column beside the switcher and the agent page', async () => {
+it('opens a wide dock as the tabbed Run overview rail beside the agent page without duplicating the switcher', async () => {
   serve({
     page: () => roster([row('a', 'running'), row('b', 'succeeded')]),
     observe: (id) => observation(row(id, id === 'a' ? 'running' : 'succeeded')),
     overview: () => Response.json(runOverview()),
   });
   const dock = await mount(sourceFor().source, 800);
-  await waitFor(() => rows(dock).length === 2);
   await waitFor(() => dock.querySelector('dl-run-overview [data-run-overview]') !== null);
+  await waitFor(() => rows(dock).length === 2);
 
   // The Run panel is a column, not a fold, and its 44px band leads it.
   expect(dock.querySelector('[data-overview]')!.tagName).to.equal('SECTION');
   expect(dock.querySelector('[data-overview-title]')!.textContent).to.contain('Run overview');
   expect(dock.querySelector('[data-overview-summary]')!.textContent).to.contain('6 steps');
+  expect(dock.querySelector('dl-agent-switcher') === null, 'no duplicate switcher when wide rail shows Agents').to.equal(true);
+
   const dossier = dock.querySelector('dl-run-overview')!;
-  expect(dossier.querySelector('[data-delivery]') !== null, 'what the Run delivered').to.equal(true);
-  expect(dossier.querySelector('[data-attention]') !== null, 'what needs attention').to.equal(true);
   expect(dossier.querySelector('[data-agent-row][data-agent="main"]') !== null).to.equal(true);
-  expect(dock.querySelector('[data-switcher-current]')!.textContent).to.contain('Main agent');
   const writing = [...dock.querySelectorAll('textarea, form, [data-draft], [data-cancel]')];
   expect(writing.map((control) => control.tagName), 'the Inspector only reads').to.deep.equal([]);
 
   rowFor(dock, 'b').click();
   await waitFor(() => title(dock) === 'objective b');
-  expect(dock.querySelector('[data-switcher-current]')!.textContent).to.contain('Child 2');
+  expect(rowFor(dock, 'b').getAttribute('aria-current')).to.equal('true');
   rowFor(dock, 'main').click();
   await waitFor(() => session(dock).childSessionId === 'main');
   expect(rowFor(dock, 'main').getAttribute('aria-current')).to.equal('true');
+
+  // Quality and Overview tabs expose attention findings and delivery cleanly.
+  dossier.querySelector<HTMLButtonElement>('[data-overview-tab="quality"]')!.click();
+  await waitFor(() => dossier.querySelector('[data-attention]') !== null);
+  dossier.querySelector<HTMLButtonElement>('[data-overview-tab="summary"]')!.click();
+  await waitFor(() => dossier.querySelector('[data-delivery]') !== null);
+
+  // Collapsing the wide rail brings the switcher back so agent navigation never disappears.
+  dock.querySelector<HTMLButtonElement>('[data-toggle-overview]')!.click();
+  await waitFor(() => dock.querySelector('dl-agent-switcher') !== null);
 });
 
 it('remembers the agent a Run was left on when the dock is opened again', async () => {

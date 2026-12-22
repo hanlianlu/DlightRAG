@@ -63,9 +63,11 @@ logger = logging.getLogger(__name__)
 #: holds the two together.
 MAX_CHILDREN_PER_SPAWN = 16
 DEFAULT_CHILD_CONCURRENCY = MAX_CHILDREN_PER_SPAWN
-#: Default and maximum per-child model-turn ceilings so one runaway child cannot stall a batch.
-DEFAULT_CHILD_MAX_TURNS = 30
-MAX_CHILD_MAX_TURNS = 60
+#: Safety-fuse turn ceiling for unbounded child Sessions (prevents non-repeating divergent
+#: loops from stalling a ``wake="all"`` fan-out forever; normal research finishes naturally well
+#: below this limit, and hitting any ceiling transitions into one tool-free wrap-up turn).
+CHILD_SAFETY_MAX_TURNS = 200
+MAX_CHILD_MAX_TURNS = CHILD_SAFETY_MAX_TURNS
 
 #: How many ids a refusal for an unknown child or request lists before it counts the rest.
 _LISTED_IDS = 16
@@ -79,6 +81,15 @@ class _ParentRunCancelled(asyncio.CancelledError):
 class ChildRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, frozen=True)
 
+    title: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=80,
+        description=(
+            "Short 2-6 word label shown in the trace tree to distinguish sibling children "
+            "(e.g. '10-K Financials', 'Patent & LOE Audit')."
+        ),
+    )
     objective: str = Field(min_length=1, description="What the child must do and report back.")
     context: ChildContextMode = Field(
         default="isolated",
@@ -101,10 +112,10 @@ class ChildRequest(BaseModel):
     max_turns: int | None = Field(
         default=None,
         ge=1,
-        le=MAX_CHILD_MAX_TURNS,
+        le=CHILD_SAFETY_MAX_TURNS,
         description=(
-            "Maximum model turns this child may take before wrapping up; omit for the default "
-            f"({DEFAULT_CHILD_MAX_TURNS})."
+            "Optional turn cap for quick bounded probes. Omit for standard or deep research so "
+            "the child finishes naturally."
         ),
     )
 
@@ -579,10 +590,10 @@ _SPAWN_BEFORE = (
     "allows. A child has your tools except those that spend the Run's authority: "
 )
 _SPAWN_AFTER = (
-    ". What a child finds "
-    "becomes citable once you read its result with wait_subagent or subagent_status; if you "
-    "end your turn first, the Run stays open and sends you the results when every child of "
-    "this call has settled, unless wake says otherwise."
+    ". Children run in the background and their results and citable handles arrive automatically "
+    "once they settle: end your turn whenever you have no other work to do (never poll). "
+    "If you need to block on one specific child mid-turn before another tool call, use "
+    "wait_subagent."
 )
 
 
@@ -607,18 +618,10 @@ def subagent_declarations(
             contract_version=version,
         ),
         ToolDeclaration(
-            "subagent_status",
-            "Read one child's state: running, or settled as succeeded, failed or cancelled, "
-            "with its result once settled. Does not wait.",
-            ChildControlInput,
-            replay_policy="replayable",
-            contract_version=version,
-        ),
-        ToolDeclaration(
             "wait_subagent",
-            "Wait for one child. It returns when the child settles, and earlier, with the child "
-            "still running, when another child settles (that result comes with it) or a child "
-            "asks a question; call it again if it reports running.",
+            "Block until one specific child settles (or another child settles / asks a question). "
+            "Prefer ending your turn when waiting for a spawned batch — the Run wakes you "
+            "automatically with all settled results at zero token cost.",
             ChildControlInput,
             replay_policy="replayable",
             contract_version=version,
@@ -631,18 +634,9 @@ def subagent_declarations(
             contract_version=version,
         ),
         ToolDeclaration(
-            "steer_subagent",
-            "Send guidance to a running child; it applies to the work in progress only. Once a "
-            "child has settled, use continue_subagent instead.",
-            ChildMessageInput,
-            replay_policy="replayable",
-            contract_version=version,
-        ),
-        ToolDeclaration(
-            "continue_subagent",
-            "Give a settled child a new task. It continues in the same session with its earlier "
-            "work in context, the same model and the same tools. A running child takes "
-            "steer_subagent instead.",
+            "message_subagent",
+            "Send guidance to a running child, or give a settled child a follow-up task in the "
+            "same session with its earlier work, model, and tools intact.",
             ChildMessageInput,
             replay_policy="replayable",
             contract_version=version,
@@ -658,8 +652,7 @@ def subagent_declarations(
             "read_subagent",
             "Read what one child has done so far: its newest messages, oldest first, with its own "
             "words, the tools it called, and short excerpts of what they returned. Use it to "
-            "decide whether to steer or cancel a child, not to poll: wait_subagent tells you when "
-            "something changes, and a child's result comes with its settlement.",
+            "inspect progress before messaging or cancelling a child, never to poll for completion.",
             ReadSubagentInput,
             replay_policy="replayable",
             read_only=True,
@@ -671,25 +664,11 @@ def subagent_declarations(
 def subagent_tools(
     *, host: SubagentHost, declarations: Sequence[ToolDeclaration]
 ) -> tuple[AgentTool, ...]:
-    """Return versioned spawn/status/wait/cancel tools over one durable roster."""
+    """Return versioned spawn/wait/message/read/cancel/reply tools over one durable roster."""
 
     async def spawn(raw: BaseModel, runtime: ToolRuntime) -> ToolResult:
         args = cast(SpawnAgentInput, raw)
         return await _spawn(host, args, runtime)
-
-    async def status(raw: BaseModel, _runtime: ToolRuntime) -> ToolResult:
-        args = cast(ChildControlInput, raw)
-        await _check_cancelled(host)
-        found = await _roster_status(host, args.child_session_id)
-        if found is None:
-            return await _unknown_child(host, args.child_session_id)
-        current, parent_call_id = found
-        return _result_with_guidance(
-            host,
-            current,
-            await _pending_guidance(host, args.child_session_id),
-            parent_call_id=parent_call_id,
-        )
 
     async def wait(raw: BaseModel, _runtime: ToolRuntime) -> ToolResult:
         args = cast(ChildControlInput, raw)
@@ -737,31 +716,31 @@ def subagent_tools(
         host.note_result_read(adopted)
         return _single_result(adopted)
 
-    async def steer(raw: BaseModel, runtime: ToolRuntime) -> ToolResult:
+    async def message_child(raw: BaseModel, runtime: ToolRuntime) -> ToolResult:
+        """Atomically steer a running child or continue a settled one without a status race."""
         args = cast(ChildMessageInput, raw)
-        if host.steer_child is None or host.parent_session_id is None:
-            return ToolResult.text("Child steer is unavailable.", is_error=True)
+        if (
+            host.steer_child is None and host.continue_child is None
+        ) or host.parent_session_id is None:
+            return ToolResult.text("Child messaging is unavailable.", is_error=True)
         if not await _roster_holds(host, args.child_session_id):
             return await _unknown_child(host, args.child_session_id)
-        receipt = await host.steer_child(
-            owner_id=host.owner_id,
-            run_id=host.run_id,
-            child_session_id=args.child_session_id,
-            parent_session_id=host.parent_session_id.value,
-            content=args.content,
-            submission_key=f"parent-steer:{runtime.intent_id.value}",
-            origin="parent",
-        )
-        if receipt.get("outcome") == "unknown_child":
-            return await _unknown_child(host, args.child_session_id)
-        return ToolResult.text(canonical_json(dict(receipt)))
-
-    async def continue_child(raw: BaseModel, runtime: ToolRuntime) -> ToolResult:
-        args = cast(ChildMessageInput, raw)
-        if host.continue_child is None or host.parent_session_id is None:
-            return ToolResult.text("Child continuation is unavailable.", is_error=True)
-        if not await _roster_holds(host, args.child_session_id):
-            return await _unknown_child(host, args.child_session_id)
+        if host.steer_child is not None:
+            receipt = await host.steer_child(
+                owner_id=host.owner_id,
+                run_id=host.run_id,
+                child_session_id=args.child_session_id,
+                parent_session_id=host.parent_session_id.value,
+                content=args.content,
+                submission_key=f"parent-steer:{runtime.intent_id.value}",
+                origin="parent",
+            )
+            if receipt.get("outcome") == "unknown_child":
+                return await _unknown_child(host, args.child_session_id)
+            if receipt.get("outcome") != "terminal_child" or host.continue_child is None:
+                return ToolResult.text(canonical_json(dict(receipt)))
+        if host.continue_child is None:
+            return ToolResult.text("Child messaging is unavailable.", is_error=True)
         receipt = await host.continue_child(
             owner_id=host.owner_id,
             run_id=host.run_id,
@@ -826,11 +805,9 @@ def subagent_tools(
 
     handlers = {
         "spawn_agent": spawn,
-        "subagent_status": status,
         "wait_subagent": wait,
         "cancel_subagent": cancel,
-        "steer_subagent": steer,
-        "continue_subagent": continue_child,
+        "message_subagent": message_child,
         "reply_subagent": reply,
         "read_subagent": read,
     }
@@ -971,7 +948,12 @@ async def _spawn(
         if host.prepare_dispatch is None:
             raise RuntimeError("spawn_agent has no durable dispatch envelope builder")
         envelopes = [
-            _with_wake(host.prepare_dispatch(child_id, request, context_snapshot), args.wake)
+            _with_dispatch_state(
+                host.prepare_dispatch(child_id, request, context_snapshot),
+                wake=args.wake,
+                max_turns=request.max_turns,
+                title=request.title,
+            )
             for child_id, request in zip(child_ids, args.children, strict=True)
         ]
         for child_id, request, envelope in zip(child_ids, args.children, envelopes, strict=True):
@@ -997,7 +979,11 @@ async def _spawn(
         tuple(
             ChildOutcome(
                 status="running",
-                summary="Child session accepted; use status, wait, or cancel with this handle.",
+                summary=(
+                    "Child session accepted and running in the background. End your turn once you "
+                    "have no other work to do and the Run will wake you automatically with its "
+                    "result (never poll)."
+                ),
                 child_session_id=child_id.value,
             )
             for child_id in child_ids
@@ -1005,11 +991,24 @@ async def _spawn(
     )
 
 
-def _with_wake(envelope: Mapping[str, Any], wake: str) -> Mapping[str, Any]:
-    """Record the parent's choice in a Child's host state; the default adds nothing."""
-    if wake == "all":
+def _with_dispatch_state(
+    envelope: Mapping[str, Any],
+    *,
+    wake: str,
+    max_turns: int | None,
+    title: str | None = None,
+) -> Mapping[str, Any]:
+    """Record non-default dispatch choices in a Child's host state; defaults add nothing."""
+    extra: dict[str, Any] = {}
+    if wake != "all":
+        extra["wake"] = wake
+    if max_turns is not None:
+        extra["max_turns"] = max_turns
+    if title is not None and title.strip():
+        extra["title"] = title.strip()
+    if not extra:
         return envelope
-    return {**envelope, "host_state": {**(envelope.get("host_state") or {}), "wake": wake}}
+    return {**envelope, "host_state": {**(envelope.get("host_state") or {}), **extra}}
 
 
 def _wakes_each(row: Mapping[str, Any]) -> bool:
@@ -1148,11 +1147,17 @@ def _dispatch_from_row(
         if snapshot.parent_session_id != host.parent_session_id:
             raise ValueError("Child envelope parent identity changed")
         raw_tools = row.get("tools")
+        host_state = row.get("host_state")
+        raw_max_turns = host_state.get("max_turns") if isinstance(host_state, Mapping) else None
+        raw_title = host_state.get("title") if isinstance(host_state, Mapping) else None
+        title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
         request = ChildRequest(
+            title=title,
             objective=str(row.get("operation_input") or row["objective"]),
             context=str(row["context"]),  # type: ignore[arg-type]
             model_role=str(row["model_role"]),  # type: ignore[arg-type]
             tools=(tuple(str(item) for item in raw_tools) if isinstance(raw_tools, list) else None),
+            max_turns=int(raw_max_turns) if isinstance(raw_max_turns, int) else None,
         )
         return (
             SessionId(str(row["child_session_id"])),

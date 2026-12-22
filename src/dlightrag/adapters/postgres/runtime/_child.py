@@ -325,7 +325,8 @@ WITH RECURSIVE authorized AS (
     WHERE rt.owner_id = $1 AND rt.run_id = $2
       AND ($3::uuid IS NULL OR rt.agent_session_id = $3)
     UNION ALL
-    SELECT child.child_session_id, 'main', FALSE, child.objective
+    SELECT child.child_session_id, 'main', FALSE,
+           coalesce(nullif(btrim(child.host_state_json->>'title'), ''), child.objective)
     FROM dlightrag_answer_child_sessions AS child
     WHERE child.owner_id = $1 AND child.run_id = $2
       AND ($3::uuid IS NULL OR child.child_session_id = $3)
@@ -451,8 +452,13 @@ SELECT r.durable_progress_version,
            -- Newest first, the order the roster page states: the merge's tie-break between two
            -- agents' steps at the same instant is the roster order, and it must not move with
            -- this read.
-           SELECT jsonb_agg(jsonb_build_array(c.child_session_id, coalesce(c.objective, ''))
-                            ORDER BY c.created_at DESC, c.child_session_id DESC)
+           SELECT jsonb_agg(
+                    jsonb_build_array(
+                        c.child_session_id,
+                        coalesce(nullif(btrim(c.host_state_json->>'title'), ''), c.objective, '')
+                    )
+                    ORDER BY c.created_at DESC, c.child_session_id DESC
+                  )
            FROM dlightrag_answer_child_sessions AS c
            WHERE c.owner_id = $1 AND c.run_id = $2
        ), '[]'::jsonb) AS roster,

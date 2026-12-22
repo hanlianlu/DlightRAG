@@ -1,22 +1,16 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-/** The Run overview: one Run stated as a dossier rather than as its step list.
+/** The Run overview: one Run navigated through three unified design-system tabs.
  *
- *  This is the panel beside an agent's page: the Run's shape as a composition bar, what it delivered,
- *  its agents as a ledger whose rows carry each agent's span over the Run's clock, and a calm Run
- *  quality line whose technical details — the marks a reader can open in an agent's page — fold
- *  behind one disclosure. The default surface is written for the reader of the answer, not for a
- *  developer triaging the Run. The per-agent page's timeline stays the only place a Run renders its
- *  steps; this surface renders aggregates, structure, outcome facts and links.
+ *  Instead of stacking four competing widgets vertically in a narrow rail, the dossier organizes
+ *  itself into one segmented `.dl-tabs` bar with three focused views:
+ *   1. Agents (`agents`, default): compact ledger with each agent's distinguishing title, live
+ *      status, span over the Run's clock, and spend — clearly highlighting the inspected agent.
+ *   2. Quality (`quality`): interactive severity filter pills over the Run's findings so failures
+ *      can be isolated in one click and jumped straight to their step in the trajectory.
+ *   3. Overview (`summary`): step composition (By kind / By agent) and delivery attestation record.
  *
- *  It owns its sections but not the panel around them: the Inspector draws the title band and the
- *  narrow fold, and hands this element the overview read, the roster page and the Run's answer. The
- *  element raises two intents upward — `dl-run-agent-select` when a reader picks an agent (its ledger
- *  row or its legend entry) and `dl-run-finding-select` when they pick a finding — and the Inspector
- *  decides what selecting one means.
- *
- *  A screen reader hears the same facts: the composition bar itself is decorative and hidden, and its
- *  legend names every segment with its count; every agent segment and finding is a button, so a
- *  colour is never the only thing a reader is given.
+ *  It raises `dl-run-agent-select`, `dl-run-finding-select`, and `dl-agent-load-older` upward,
+ *  staying strictly read-only.
  */
 
 import {msg, str} from '@lit/localize';
@@ -30,10 +24,13 @@ import type {
   RunOverview,
   TimelineKind,
 } from '../api/conversations.ts';
-import {icon} from '../design-system/index.ts';
+import {icon, rovingFocusKeydown} from '../design-system/index.ts';
+import {getLocale} from '../i18n/locale.ts';
 import {agentIdOf, MAIN_AGENT} from '../lib/agent-id.ts';
-import {agentName} from '../lib/agent-name.ts';
+import {agentName, childDisplayTitle} from '../lib/agent-name.ts';
+import {ClockController} from '../lib/clock.ts';
 import {elapsed, timeOfDay} from '../lib/date-format.ts';
+import {LightElement} from '../lib/lit-host.ts';
 import {
   attentionSummary,
   barSegments,
@@ -50,12 +47,10 @@ import {
   type RunLedgerRow,
   type TimeRange,
 } from '../lib/run-overview.ts';
-import {getLocale} from '../i18n/locale.ts';
-import {ClockController} from '../lib/clock.ts';
-import {LightElement} from '../lib/lit-host.ts';
-import {toolDisplay, toolVerbText} from '../lib/tool-display.ts';
+import {toolActionDisplay, toolVerbText} from '../lib/tool-display.ts';
 import styles from '../styles/run-overview.module.css';
 import {agentGlyph, agentStateText} from './agent-status.ts';
+import type {AgentSwitcherPaging} from './agent-switcher.ts';
 import {artifactDeliveryRecord} from './artifact-attestation.ts';
 import {markBadge, markLabel} from './run-mark.ts';
 import {tokenCountLabel} from './token-count.ts';
@@ -66,6 +61,12 @@ export type ListedChild = AgentChildStatus & {childSessionId: string};
 
 /** What the delivery section says a Run did, from its state and its Answer. */
 type DeliveryState = 'running' | 'stopped' | 'failed' | 'delivered' | 'empty' | 'unknown';
+
+/** The three focused tabs of the Run overview rail. */
+export type OverviewTab = 'agents' | 'quality' | 'summary';
+
+/** Severity filter inside the Quality tab. */
+type QualityFilter = 'all' | DecisionMark | 'delivery';
 
 /** One word the client owns: its English source and the catalog id that translates it. */
 interface Copy {
@@ -85,8 +86,7 @@ const QUALITY_CLEAN: Copy = {
   id: 'runOverview.qualityClean',
 };
 
-/** The six step kinds, named for the legend and for a finding that is not a Tool call. A count of one
- *  takes the singular words; the legend's number stands beside them. */
+/** The six step kinds, named for the legend and for a finding that is not a Tool call. */
 const KIND_TEXT: Record<TimelineKind, {readonly one: Copy; readonly many: Copy}> = {
   thinking: {
     one: {source: 'Thought', id: 'runOverview.kindThought'},
@@ -123,26 +123,21 @@ const DELIVERY_SENTENCES: Record<Exclude<DeliveryState, 'delivered'>, Copy> = {
   unknown: {source: 'No delivery record yet.', id: 'runOverview.deliveryUnknown'},
 };
 
-/** One metric of a ledger row, kept small enough that a row's numbers scan as a line. */
 const METRICS_SEPARATOR = '·';
-
-/** How many agent tints the stylesheet names: more agents than this repeat the palette. */
 const AGENT_TINTS = 6;
 
-/** Which of the bar's ends a tip sits at, so the first and last cannot clip at the bar's edges. */
 function edgeOf(index: number, count: number): 'first' | 'last' | typeof nothing {
   if (index === 0) return 'first';
   if (index === count - 1) return 'last';
   return nothing;
 }
 
-/** The status row a decision word needs: the agent words are shared with the agent pages, and a
- *  ledger row carries the two fields they read. */
 function statusRowOf(row: RunLedgerRow): AgentChildStatus {
   return {
     childSessionId: row.main ? MAIN_AGENT : row.agent,
     status: row.status ?? '',
-    objective: row.label ?? undefined,
+    title: row.main ? undefined : row.label ?? undefined,
+    objective: row.main ? undefined : row.objective ?? row.label ?? undefined,
     modelRole: undefined,
     usage: null,
     operationId: null,
@@ -159,6 +154,12 @@ function statusRowOf(row: RunLedgerRow): AgentChildStatus {
   };
 }
 
+function matchesQualityFilter(finding: RunFinding, filter: QualityFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'delivery') return finding.kind === 'delivery' && finding.marks.length === 0;
+  return finding.marks.includes(filter);
+}
+
 export class DlRunOverview extends LightElement {
   static override properties = {
     overview: {attribute: false},
@@ -169,39 +170,37 @@ export class DlRunOverview extends LightElement {
     run: {attribute: false},
     presentation: {attribute: false},
     selected: {attribute: false},
+    paging: {attribute: false},
+    primaryNav: {attribute: false},
   };
 
-  /** The Run's whole-Run read; null before it arrives. */
   declare overview: RunOverview | null;
-  /** Whether the first read is still in flight. */
   declare loading: boolean;
-  /** Whether the last read was refused: the section says so instead of drawing an empty dossier. */
   declare failed: boolean;
-  /** The roster's child rows, as the Inspector holds them. */
   declare entries: readonly ListedChild[];
-  /** The Run's own agent as a status row, which only the roster read can state. */
   declare lead: ListedChild | null;
-  /** Where the Run stands, for the delivery card and the clock; null when the server does not say. */
   declare run: AgentRunStatus | null;
-  /** The Run's Answer, when it has one: what the delivery card draws. */
   declare presentation: AnswerPresentation | null;
-  /** The agent whose page is on show, by its wire key (`main` or a child Session's id): the bar,
-   *  the legend and the ledger mark it, because the reader is looking at it. */
   declare selected: string | null;
+  declare paging: AgentSwitcherPaging | null;
+  /** Whether this overview's Agents tab is the dock's sole agent navigator (wide rail expanded). */
+  declare primaryNav: boolean;
 
-  /** Which breakdown the composition bar states. A reader's choice, held while they stay. */
+  /** Active rail tab: defaults to Agents so the agent list is immediately navigable. */
+  #tab: OverviewTab = 'agents';
+  /** Which breakdown the composition bar states. */
   #dimension: BarDimension = 'kind';
+  /** Active severity filter inside the Quality tab. */
+  #qualityFilter: QualityFilter = 'all';
   /** Whether the delivery record's evidence is showing. */
   #recordExpanded = false;
-  /** Whether the reader opened the Run quality details; the calm line is the default. */
-  #qualityOpen = false;
-  /** The clock this render draws "so far" times against: a running Run's lane and duration move. */
+  /** The clock this render draws "so far" times against. */
   #now = Date.now();
+  /** Track last seen Run ID to reset transient filters when switching Runs. */
+  #lastRunId: string | null = null;
 
   constructor() {
     super();
-    // A Run still going has a lane and a duration that move: the page owns the clock it draws them
-    // against, and the controller exists only while something on it is still running.
     new ClockController(this, () => this.#moving());
     this.overview = null;
     this.loading = false;
@@ -211,9 +210,10 @@ export class DlRunOverview extends LightElement {
     this.run = null;
     this.presentation = null;
     this.selected = null;
+    this.paging = null;
+    this.primaryNav = false;
   }
 
-  /** Whether the page draws a time that moves: the Run is still going, or one of its agents is. */
   #moving(): boolean {
     if (runIsRunning(this.run?.status ?? null)) return true;
     if (this.lead?.status === 'running') return true;
@@ -221,16 +221,32 @@ export class DlRunOverview extends LightElement {
   }
 
   protected override willUpdate(): void {
-    // One clock for the render: every "so far" time is drawn against this value, so a tick and a
-    // parent's update meeting in one frame cannot disagree about what time it is.
     this.#now = Date.now();
+    const runId = this.overview?.runId ?? null;
+    if (runId !== null && runId !== this.#lastRunId) {
+      this.#lastRunId = runId;
+      this.#tab = 'agents';
+      this.#qualityFilter = 'all';
+    }
   }
 
   protected override updated(changed: PropertyValues<this>): void {
     super.updated(changed);
-    // A record folded under one Answer is not a claim the next Answer stated.
     if (changed.has('presentation')) this.#recordExpanded = false;
   }
+
+  #setTab(tab: OverviewTab): void {
+    if (this.#tab === tab) return;
+    this.#tab = tab;
+    this.requestUpdate();
+  }
+
+  #onTabKeydown = (event: KeyboardEvent): void => {
+    const tabs = Array.from(this.querySelectorAll<HTMLButtonElement>('[data-overview-tab]'));
+    if (tabs.includes(event.target as HTMLButtonElement)) {
+      rovingFocusKeydown(event, tabs, {orientation: 'horizontal'});
+    }
+  };
 
   protected override render(): TemplateResult | typeof nothing {
     if (this.failed) {
@@ -256,18 +272,72 @@ export class DlRunOverview extends LightElement {
     const rows = ledgerRows(overview, this.entries ?? [], this.lead ?? null, this.run, this.#now);
     const range = laneRange(overview, this.run, this.#now);
     const delivery = deliveryStates(this.presentation);
+    const attention = attentionSummary(overview);
     return html`
       <div class=${styles.overview} data-run-overview>
-        ${this.#composition(overview, rows)}
-        ${this.#delivery(delivery)}
-        ${this.#ledger(rows, range)}
-        ${this.#quality(attentionSummary(overview), rows)}
+        ${this.#tabBar(rows.length, attention)}
+        <div class=${styles.panel} role="tabpanel" id=${`run-overview-panel-${this.#tab}`}
+             aria-labelledby=${`run-overview-tab-${this.#tab}`} data-overview-panel=${this.#tab}>
+          ${this.#tab === 'agents'
+            ? this.#ledger(rows, range)
+            : this.#tab === 'quality'
+              ? this.#quality(attention, rows)
+              : html`
+                ${this.#composition(overview, rows)}
+                ${this.#delivery(delivery)}
+              `}
+        </div>
       </div>
     `;
   }
 
-  /** The Run's shape: a bar and the legend that names every part of it, switchable between the step
-   *  kinds that made the Run and the agents that did. */
+  #tabBar(agentCount: number, attention: AttentionSummary): TemplateResult {
+    const hasFailures = attention.counts.failed > 0;
+    return html`
+      <div class=${styles.tabBarWrap}>
+        <div class="dl-tabs ${styles.tabs}" role="tablist"
+             aria-label=${msg('Run overview sections', {id: 'runOverview.tabsAria'})}
+             @keydown=${this.#onTabKeydown}>
+          <button type="button" class="dl-tab ${styles.tab}" role="tab"
+                  id="run-overview-tab-agents"
+                  data-overview-tab="agents"
+                  aria-controls="run-overview-panel-agents"
+                  aria-selected=${this.#tab === 'agents' ? 'true' : 'false'}
+                  tabindex=${this.#tab === 'agents' ? '0' : '-1'}
+                  @click=${() => this.#setTab('agents')}>
+            <span class=${styles.tabLabel}>${msg('Agents', {id: 'runOverview.agents'})}</span>
+            <span class=${styles.tabCount} data-agent-count>${agentCount}</span>
+          </button>
+          <button type="button" class="dl-tab ${styles.tab}" role="tab"
+                  id="run-overview-tab-quality"
+                  data-overview-tab="quality"
+                  aria-controls="run-overview-panel-quality"
+                  aria-selected=${this.#tab === 'quality' ? 'true' : 'false'}
+                  tabindex=${this.#tab === 'quality' ? '0' : '-1'}
+                  @click=${() => this.#setTab('quality')}>
+            <span class=${styles.tabLabel}>${msg('Quality', {id: 'runOverview.tabQuality'})}</span>
+            ${attention.total > 0 ? html`
+              <span class=${styles.tabCount} data-tone=${hasFailures ? 'alert' : nothing} data-quality-count>
+                ${attention.total}
+              </span>
+            ` : nothing}
+          </button>
+          <button type="button" class="dl-tab ${styles.tab}" role="tab"
+                  id="run-overview-tab-summary"
+                  data-overview-tab="summary"
+                  aria-controls="run-overview-panel-summary"
+                  aria-selected=${this.#tab === 'summary' ? 'true' : 'false'}
+                  tabindex=${this.#tab === 'summary' ? '0' : '-1'}
+                  @click=${() => this.#setTab('summary')}>
+            <span class=${styles.tabLabel}>${msg('Overview', {id: 'runOverview.tabSummary'})}</span>
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  /** The Run's shape: a bar and the legend that names every part of it, switchable between step
+   *  kinds and agents. */
   #composition(overview: RunOverview, rows: readonly RunLedgerRow[]): TemplateResult {
     const dimension = this.#dimension;
     const segments = barSegments(overview, dimension);
@@ -319,8 +389,6 @@ export class DlRunOverview extends LightElement {
     `;
   }
 
-  /** One kind's part of the decorative bar: its width is its count, its tip names it, and there is
-   *  nothing to select a kind of. */
   #kindBarPart(segment: BarSegment, index: number, count: number): TemplateResult {
     return html`
       <span class=${styles.barPart} data-bar-segment data-key=${segment.key}
@@ -331,8 +399,6 @@ export class DlRunOverview extends LightElement {
     `;
   }
 
-  /** One agent's part of the bar: a button that selects that agent's page, with the same name the
-   *  legend states. The visual bar is six pixels; the pointer target reaches above and below it. */
   #agentBarPart(segment: BarSegment, index: number, count: number, rows: readonly RunLedgerRow[]): TemplateResult {
     const name = this.#agentName(segment.key, rows);
     const current = this.selected !== null && this.selected === segment.key;
@@ -348,20 +414,16 @@ export class DlRunOverview extends LightElement {
     `;
   }
 
-  /** What a kind's tip says: the kind's name and its exact count. */
   #kindTip(segment: BarSegment): string {
     return `${this.#kindNoun(segment.key as TimelineKind, segment.count)} · ${segment.count}`;
   }
 
-  /** What an agent's segment and legend entry are called: its name and its step count. */
   #agentSegmentAria(name: string, count: number): string {
     return count === 1
       ? msg(str`${name}: 1 step`, {id: 'runOverview.agentSegmentOneAria'})
       : msg(str`${name}: ${count} steps`, {id: 'runOverview.agentSegmentManyAria'});
   }
 
-  /** The kinds' legend: every kind the Run holds, named with its exact count. Text, not controls —
-   *  there is nothing to select a kind of. */
   #kindLegend(segments: readonly BarSegment[]): TemplateResult {
     return html`
       <ul class=${styles.legend} role="list" data-legend="kind">
@@ -376,7 +438,6 @@ export class DlRunOverview extends LightElement {
     `;
   }
 
-  /** The agents' legend: every agent with steps in the Run, each a button that selects its page. */
   #agentLegend(segments: readonly BarSegment[], rows: readonly RunLedgerRow[]): TemplateResult {
     return html`
       <ul class=${styles.legend} role="list" data-legend="agent">
@@ -400,8 +461,6 @@ export class DlRunOverview extends LightElement {
     `;
   }
 
-  /** What the Run delivered, said honestly: a Run still going has nothing to show, and a Run that
-   *  failed delivered nothing — neither is a green verdict. */
   #delivery(delivery: DeliverySummary | null): TemplateResult {
     const state = this.#deliveryState(delivery);
     const sentence = this.#deliverySentence(state);
@@ -422,16 +481,12 @@ export class DlRunOverview extends LightElement {
     `;
   }
 
-  /** The one honest line a Run that has not delivered states; null when it did deliver. */
   #deliverySentence(state: DeliveryState): string | null {
     if (state === 'delivered') return null;
     const copy = DELIVERY_SENTENCES[state];
     return msg(copy.source, {id: copy.id});
   }
 
-  /** What a delivered Run states: the counts a reader can act on, its Artifacts with their
-   *  records, and its issues. A number is only drawn when there is something to count; a text-only
-   *  answer says that in one quiet line instead of two zeroes. */
   #deliveryRecord(delivery: DeliverySummary): TemplateResult {
     const counts = delivery.sources > 0 || delivery.artifacts.length > 0;
     return html`
@@ -494,12 +549,6 @@ export class DlRunOverview extends LightElement {
     `;
   }
 
-  /** How the Run's Artifacts stand when they do not all stand alike.
-   *
-   *  The server stamps one record on every Artifact of a Run, so a homogeneous Run states it once
-   *  through :func:`artifactDeliveryRecord`; a bucket line here would repeat that record once per
-   *  status. It is drawn only when the Artifacts disagree (a mixed or older payload), where the
-   *  counts are the fact a single record cannot carry. */
   #attestationBuckets(delivery: DeliverySummary): TemplateResult | typeof nothing {
     const buckets: Array<{count: number; copy: Copy; key: string}> = [
       {count: delivery.attestation.attested, key: 'attested', copy: {source: 'Attested', id: 'artifactAttestation.attested'}},
@@ -519,7 +568,6 @@ export class DlRunOverview extends LightElement {
     `;
   }
 
-  /** One number beside the word that says what it counts. */
   #count(label: string, count: number, name: string): TemplateResult {
     return html`
       <div class=${styles.deliveryCount} data-delivery-count=${name}>
@@ -529,24 +577,20 @@ export class DlRunOverview extends LightElement {
     `;
   }
 
-  /** The agents' ledger: one row per agent, each fusing the whole-Run rollup with the roster's live
-   *  status, clock and token count, and drawing the agent's span over the Run's clock. */
+  /** The agents' ledger: compact scannable rows with clear active selection, distinct child titles,
+   *  span over the Run's clock, and live metrics. */
   #ledger(rows: readonly RunLedgerRow[], range: TimeRange | null): TemplateResult | typeof nothing {
     if (rows.length === 0) return nothing;
     return html`
       <section class=${styles.section} aria-labelledby="run-overview-agents" data-ledger>
-        <div class=${styles.sectionHead}>
-          <h3 class=${styles.sectionTitle} id="run-overview-agents">
-            ${msg('Agents', {id: 'runOverview.agents'})}
-          </h3>
-          <span class=${styles.sectionCount} data-agent-count>${rows.length}</span>
-        </div>
+        <h3 class="dl-sr-only" id="run-overview-agents">${msg('Agents', {id: 'runOverview.agents'})}</h3>
         <ul class=${styles.ledger} role="list">
           ${rows.map((row) => {
             const current = this.selected !== null && this.selected === row.agent;
             return html`
               <li class=${styles.ledgerItem}>
                 <button type="button" class=${styles.ledgerRow} data-agent-row data-agent=${row.agent}
+                        data-agent-session=${this.primaryNav ? row.agent : nothing}
                         aria-current=${current ? 'true' : nothing}
                         @click=${() => this.#selectAgent(row.agent)}>
                   ${this.#ledgerHead(row, rows)}
@@ -557,19 +601,32 @@ export class DlRunOverview extends LightElement {
             `;
           })}
         </ul>
+        ${this.paging === null || !this.paging.hasOlder ? nothing : html`
+          <div class=${styles.olderRow}>
+            <button type="button" class="dl-btn" data-load-older="children"
+                    aria-disabled=${this.paging.loading ? 'true' : nothing}
+                    @click=${() => { if (!this.paging?.loading) this.#loadOlder(); }}>
+              ${this.paging.failed
+                ? msg('Retry loading older children', {id: 'tracesPanel.retryLoadOlder'})
+                : this.paging.loading
+                  ? msg('Loading older children…', {id: 'tracesPanel.loadingOlder'})
+                  : msg('Load older children', {id: 'tracesPanel.loadOlder'})}
+            </button>
+          </div>
+        `}
       </section>
     `;
   }
 
-  /** A ledger row's first line: the glyph and name, then where the agent stands. */
   #ledgerHead(row: RunLedgerRow, rows: readonly RunLedgerRow[]): TemplateResult {
     const name = this.#agentName(row.agent, rows);
+    const fullTitle = row.main ? name : (row.objective ?? row.label ?? name);
     return html`
       <span class=${styles.rowHead}>
         ${row.status === null
           ? html`<span class=${styles.glyphBox} aria-hidden="true"></span>`
           : agentGlyph(statusRowOf(row))}
-        <span class=${styles.rowName} title=${row.main ? name : row.label ?? name}>${name}</span>
+        <span class=${styles.rowName} title=${fullTitle}>${name}</span>
         ${row.status === null
           ? nothing
           : html`<span class=${styles.rowState} data-state=${row.status}>${agentStateText(statusRowOf(row))}</span>`}
@@ -577,8 +634,6 @@ export class DlRunOverview extends LightElement {
     `;
   }
 
-  /** The agent's span over the Run's clock, with a dot per decision it states. Decorative: the row's
-   *  own words state its marks, and the lane only shows where the span sits in the Run. */
   #lane(row: RunLedgerRow, range: TimeRange | null, rows: readonly RunLedgerRow[]): TemplateResult {
     const geometry = laneGeometry(row, range);
     const agent = this.#agentName(row.agent, rows);
@@ -605,8 +660,6 @@ export class DlRunOverview extends LightElement {
     `;
   }
 
-  /** What one decision dot is: its mark's word and when it happened. Supplement only — the row's
-   *  words state the same decisions, and the lane is decoration for a screen reader. */
   #dotTitle(mark: DecisionMark | null, at: number | null): string {
     const word = mark === null
       ? this.#kindNoun('delivery', 1)
@@ -614,9 +667,6 @@ export class DlRunOverview extends LightElement {
     return at === null ? word : `${word} · ${timeOfDay(at, getLocale(), true)}`;
   }
 
-  /** The row's readable numbers: how long, what it spent, and how much it did. The marks it states
-   *  are the quality section's details, folded away, so the ledger's default line carries no
-   *  developer vocabulary. */
   #metrics(row: RunLedgerRow): TemplateResult {
     const metrics: TemplateResult[] = [];
     if (row.durationMs !== null) {
@@ -642,31 +692,24 @@ export class DlRunOverview extends LightElement {
     `;
   }
 
-  /** The Run's quality as one calm line: whether anything was worth flagging, said in the reader's
-   *  words. What the marks and findings are — the developer-facing detail — folds behind one
-   *  disclosure, so the default dossier stays quiet while nothing is removed. */
+  /** Run quality tab: calm green confirmation when clean, or interactive severity filter pills over
+   *  direct clickable findings when details were recorded. */
   #quality(attention: AttentionSummary, rows: readonly RunLedgerRow[]): TemplateResult {
     const total = attention.total;
     const clean = total === 0;
     const state = clean ? 'clean' : 'noted';
+    const counts = attention.counts;
+    const activeFilter =
+      this.#qualityFilter === 'all'
+      || (this.#qualityFilter === 'delivery' ? counts.delivery > 0 : counts[this.#qualityFilter] > 0)
+        ? this.#qualityFilter
+        : 'all';
+    const visibleFindings = attention.findings.filter((finding) => matchesQualityFilter(finding, activeFilter));
+    const hasCounts = SEVERITY_ORDER.some((mark) => counts[mark] > 0) || counts.delivery > 0;
     return html`
       <section class=${styles.section} aria-labelledby="run-overview-quality"
                data-attention data-quality data-quality-state=${state}>
-        <div class=${styles.sectionHead} data-quality-head>
-          <h3 class=${styles.sectionTitle} id="run-overview-quality">
-            ${msg(QUALITY.source, {id: QUALITY.id})}
-          </h3>
-          ${clean ? nothing : html`
-            <button type="button" class="dl-text-action dl-text-action--disclosure"
-                    data-quality-toggle aria-expanded=${String(this.#qualityOpen)}
-                    aria-controls="run-overview-quality-details" @click=${this.#toggleQuality}>
-              ${this.#qualityOpen
-                ? msg('Hide details', {id: 'runOverview.qualityHideDetails'})
-                : msg('Show details', {id: 'runOverview.qualityShowDetails'})}
-              ${icon('chevron-down', {size: 'xs'})}
-            </button>
-          `}
-        </div>
+        <h3 class="dl-sr-only" id="run-overview-quality">${msg(QUALITY.source, {id: QUALITY.id})}</h3>
         <p class=${styles.qualityLine} data-quality-line>
           <span class=${styles.qualityGlyph} data-quality-glyph=${state} aria-hidden="true">
             ${icon(clean ? 'check' : 'info', {size: 'sm'})}
@@ -676,52 +719,50 @@ export class DlRunOverview extends LightElement {
             : msg(str`${total} details were recorded during the Run (retries, degraded searches, or delivery notes).`, {id: 'runOverview.qualityNoted'})}</span>
         </p>
         ${clean ? nothing : html`
-          <div class=${styles.qualityDetails} id="run-overview-quality-details"
-               role="region" tabindex="0"
-               aria-label=${msg('Run details', {id: 'runOverview.qualityDetailsAria'})}
-               ?hidden=${!this.#qualityOpen}>
-            ${this.#qualityDetails(attention, rows)}
-          </div>
+          ${hasCounts ? html`
+            <div class=${styles.counts} role="group"
+                 aria-label=${msg('Filter findings', {id: 'runOverview.filterAria'})}
+                 data-attention-counts>
+              <button type="button" class=${styles.countChip} data-filter="all"
+                      aria-pressed=${activeFilter === 'all' ? 'true' : 'false'}
+                      @click=${() => this.#setQualityFilter('all')}>
+                ${msg('All', {id: 'runOverview.filterAll'})} ${attention.total}
+              </button>
+              ${SEVERITY_ORDER.map((mark) => counts[mark] > 0 ? html`
+                <button type="button" class=${styles.countChip} data-count-mark=${mark}
+                        data-filter=${mark}
+                        aria-pressed=${activeFilter === mark ? 'true' : 'false'}
+                        @click=${() => this.#setQualityFilter(activeFilter === mark ? 'all' : mark)}>
+                  ${markLabel(mark)} ${counts[mark]}
+                </button>
+              ` : nothing)}
+              ${counts.delivery > 0 ? html`
+                <button type="button" class=${styles.countChip} data-count-delivery
+                        data-filter="delivery"
+                        aria-pressed=${activeFilter === 'delivery' ? 'true' : 'false'}
+                        @click=${() => this.#setQualityFilter(activeFilter === 'delivery' ? 'all' : 'delivery')}>
+                  ${this.#kindNoun('delivery', counts.delivery)} ${counts.delivery}
+                </button>
+              ` : nothing}
+            </div>
+          ` : nothing}
+          ${visibleFindings.length === 0
+            ? nothing
+            : html`
+              <ul class=${styles.findings} role="list">
+                ${visibleFindings.map((finding) => this.#finding(finding, rows))}
+              </ul>
+            `}
+          ${attention.truncated > 0 && activeFilter === 'all' ? html`
+            <p class="dl-note ${styles.note}" data-attention-truncated>
+              ${msg(str`Showing the first ${attention.findings.length} of ${attention.total} findings.`, {id: 'runOverview.findingsTruncated'})}
+            </p>
+          ` : nothing}
         `}
       </section>
     `;
   }
 
-  /** What sits behind the quality line: the exact counts and the findings a reader can open, in
-   *  severity order. Shown only when the reader asks for it. */
-  #qualityDetails(attention: AttentionSummary, rows: readonly RunLedgerRow[]): TemplateResult {
-    const counts = attention.counts;
-    const hasCounts = SEVERITY_ORDER.some((mark) => counts[mark] > 0) || counts.delivery > 0;
-    return html`
-      ${hasCounts ? html`
-        <div class=${styles.counts} data-attention-counts>
-          ${SEVERITY_ORDER.map((mark) => counts[mark] > 0 ? html`
-            <span class=${styles.countChip} data-count-mark=${mark}>${markLabel(mark)} ${counts[mark]}</span>
-          ` : nothing)}
-          ${counts.delivery > 0 ? html`
-            <span class=${styles.countChip} data-count-delivery>
-              ${this.#kindNoun('delivery', counts.delivery)} ${counts.delivery}
-            </span>
-          ` : nothing}
-        </div>
-      ` : nothing}
-      ${attention.findings.length === 0
-        ? nothing
-        : html`
-          <ul class=${styles.findings} role="list">
-            ${attention.findings.map((finding) => this.#finding(finding, rows))}
-          </ul>
-        `}
-      ${attention.truncated > 0 ? html`
-        <p class="dl-note ${styles.note}" data-attention-truncated>
-          ${msg(str`Showing the first ${attention.findings.length} of ${attention.total} findings.`, {id: 'runOverview.findingsTruncated'})}
-        </p>
-      ` : nothing}
-    `;
-  }
-
-  /** One finding: its marks, who stated it, what it did, the start of what came back, and when. The
-   *  whole row is one button that asks the Inspector to open that step in its agent's page. */
   #finding(finding: RunFinding, rows: readonly RunLedgerRow[]): TemplateResult {
     const title = this.#findingTitle(finding);
     const time = timeOfDay(finding.at, getLocale(), true);
@@ -759,30 +800,32 @@ export class DlRunOverview extends LightElement {
     `;
   }
 
-  /** The verb a Tool finding leads with; a delivery finding's kind badge already says what it is. */
+  /** Concise settled action label for a Tool finding. */
   #findingTitle(finding: RunFinding): string {
     if (finding.kind === 'tool' && finding.name !== null) {
-      const display = toolDisplay(finding.name);
+      const display = toolActionDisplay(finding.name);
       return toolVerbText(display.verb, display.verbId);
     }
     return '';
   }
 
-  /** An agent's name as the ledger and the finding rows say it: the Run's own agent in the product's
-   *  words, a child by its objective, and a child the roster page does not name by its place. */
   #agentName(agent: string, rows: readonly RunLedgerRow[]): string {
     const id = agentIdOf(agent);
     if (id.kind === 'run') return agentName(id);
     const row = rows.find((candidate) => candidate.agent === agent) ?? null;
-    const label = row?.label ?? null;
-    if (label !== null && label !== '' && label !== MAIN_AGENT) return label;
+    const rawLabel = row?.label ?? null;
+    const rawObjective = row?.objective ?? null;
+    const explicit = rawLabel !== null && rawLabel !== '' && rawLabel !== MAIN_AGENT && rawLabel !== rawObjective
+      ? rawLabel
+      : null;
+    const display = childDisplayTitle(explicit, rawObjective ?? rawLabel);
+    if (display !== null && display !== '' && display !== MAIN_AGENT) return display;
     const index = rows.filter((candidate) => !candidate.main).findIndex((candidate) => candidate.agent === agent);
     return index >= 0
       ? msg(str`Child ${index + 1}`, {id: 'runOverview.childNumber'})
       : agentName(id);
   }
 
-  /** A kind's words for a count: the singular when there is one of it. */
   #kindNoun(kind: TimelineKind, count: number): string {
     const words = KIND_TEXT[kind];
     return count === 1
@@ -790,62 +833,60 @@ export class DlRunOverview extends LightElement {
       : msg(words.many.source, {id: words.many.id});
   }
 
-  /** How many steps a row states, with its own word. */
   #stepCount(count: number): string {
     return count === 1
       ? msg('1 step', {id: 'runOverview.stepOne'})
       : msg(str`${count} steps`, {id: 'runOverview.steps'});
   }
 
-  /** How many Tool calls a row states, with its own word. */
   #toolCallCount(count: number): string {
     return count === 1
       ? msg('1 tool call', {id: 'runOverview.toolCallOne'})
       : msg(str`${count} tool calls`, {id: 'runOverview.toolCalls'});
   }
 
-  /** Where the Run stands for the delivery card's honest sentence. */
   #deliveryState(delivery: DeliverySummary | null): DeliveryState {
     const status = this.run?.status ?? null;
-    if (status !== null && runIsRunning(status)) return 'running';
-    if (status === 'failed') return 'failed';
+    if (runIsRunning(status)) return 'running';
     if (status === 'cancelled') return 'stopped';
+    if (status === 'failed') return 'failed';
     if (delivery !== null) return 'delivered';
     if (status === 'succeeded') return 'empty';
     return 'unknown';
   }
 
-  #setDimension = (dimension: BarDimension): void => {
+  #setDimension(dimension: BarDimension): void {
     if (this.#dimension === dimension) return;
     this.#dimension = dimension;
     this.requestUpdate();
-  };
+  }
+
+  #setQualityFilter(filter: QualityFilter): void {
+    if (this.#qualityFilter === filter) return;
+    this.#qualityFilter = filter;
+    this.requestUpdate();
+  }
 
   #toggleRecord = (): void => {
     this.#recordExpanded = !this.#recordExpanded;
     this.requestUpdate();
   };
 
-  #toggleQuality = (): void => {
-    this.#qualityOpen = !this.#qualityOpen;
-    this.requestUpdate();
-  };
-
-  #selectAgent = (agent: string): void => {
-    this.dispatchEvent(new CustomEvent('dl-run-agent-select', {
-      detail: {agent},
-      bubbles: true,
-      composed: true,
+  #selectAgent(agent: string): void {
+    this.dispatchEvent(new CustomEvent<{agent: string}>('dl-run-agent-select', {
+      detail: {agent}, bubbles: true, composed: true,
     }));
-  };
+  }
 
-  #selectFinding = (finding: RunFinding): void => {
-    this.dispatchEvent(new CustomEvent('dl-run-finding-select', {
-      detail: {agent: finding.agent, sequence: finding.sequence},
-      bubbles: true,
-      composed: true,
+  #selectFinding(finding: RunFinding): void {
+    this.dispatchEvent(new CustomEvent<{agent: string; sequence: number}>('dl-run-finding-select', {
+      detail: {agent: finding.agent, sequence: finding.sequence}, bubbles: true, composed: true,
     }));
-  };
+  }
+
+  #loadOlder(): void {
+    this.dispatchEvent(new CustomEvent('dl-agent-load-older', {bubbles: true, composed: true}));
+  }
 }
 
 customElements.define('dl-run-overview', DlRunOverview);

@@ -187,6 +187,11 @@ function agentRow(element: DlRunOverview, agent: string): HTMLButtonElement | nu
   return element.querySelector<HTMLButtonElement>(`[data-agent-row][data-agent="${CSS.escape(agent)}"]`);
 }
 
+async function openTab(element: DlRunOverview, tab: 'agents' | 'quality' | 'summary'): Promise<void> {
+  element.querySelector<HTMLButtonElement>(`[data-overview-tab="${tab}"]`)!.click();
+  await element.updateComplete;
+}
+
 beforeEach(() => {
   Date.now = () => NOW;
 });
@@ -235,6 +240,7 @@ it('draws the Run by kind, and the same Run by agent when the reader switches', 
     ],
   });
   const element = await mount(await readOverview(wire));
+  await openTab(element, 'summary');
 
   // Kind is the default reading, and the bar is one part per kind the Run holds.
   const byKind = element.querySelector<HTMLButtonElement>('[data-dimension="kind"]')!;
@@ -309,15 +315,16 @@ it('raises the agent a legend segment or a ledger row names', async () => {
     entries: [listed('child-1', {status: 'succeeded'})],
   });
   const events = raised(element);
+  agentRow(element, 'main')!.click();
+  await openTab(element, 'summary');
   element.querySelector<HTMLButtonElement>('[data-dimension="agent"]')!.click();
   await element.updateComplete;
   element.querySelector<HTMLButtonElement>('[data-bar-segment][data-key="child-1"]')!.click();
   agentButton(element, 'child-1')!.click();
-  agentRow(element, 'main')!.click();
   expect(events).to.deep.equal([
-    ['agent', {agent: 'child-1'}],
-    ['agent', {agent: 'child-1'}],
     ['agent', {agent: 'main'}],
+    ['agent', {agent: 'child-1'}],
+    ['agent', {agent: 'child-1'}],
   ]);
   expect(agentButton(element, 'child-1')!.getAttribute('aria-label')).to.equal('Read the filing: 3 steps');
 });
@@ -345,13 +352,6 @@ it('marks the agent on show in the bar, the legend and the ledger, with no row c
     entries: [listed('child-1', {status: 'succeeded'})],
     selected: 'child-1',
   });
-  element.querySelector<HTMLButtonElement>('[data-dimension="agent"]')!.click();
-  await element.updateComplete;
-
-  expect(element.querySelector('[data-bar-segment][data-key="child-1"]')!.getAttribute('aria-current')).to.equal('true');
-  expect(element.querySelector('[data-bar-segment][data-key="main"]')!.hasAttribute('aria-current')).to.equal(false);
-  expect(element.querySelector('[data-legend-agent="child-1"]')!.getAttribute('aria-current')).to.equal('true');
-  expect(element.querySelector('[data-legend-agent="main"]')!.hasAttribute('aria-current')).to.equal(false);
   expect(agentRow(element, 'child-1')!.getAttribute('aria-current')).to.equal('true');
   expect(agentRow(element, 'main')!.hasAttribute('aria-current')).to.equal(false);
 
@@ -360,6 +360,15 @@ it('marks the agent on show in the bar, the legend and the ledger, with no row c
   expect(agentRow(element, 'child-1')!.textContent).to.not.contain('>');
   expect(agentRow(element, 'child-1')!.querySelectorAll('svg').length, 'only the state glyph remains')
     .to.equal(1);
+
+  await openTab(element, 'summary');
+  element.querySelector<HTMLButtonElement>('[data-dimension="agent"]')!.click();
+  await element.updateComplete;
+
+  expect(element.querySelector('[data-bar-segment][data-key="child-1"]')!.getAttribute('aria-current')).to.equal('true');
+  expect(element.querySelector('[data-bar-segment][data-key="main"]')!.hasAttribute('aria-current')).to.equal(false);
+  expect(element.querySelector('[data-legend-agent="child-1"]')!.getAttribute('aria-current')).to.equal('true');
+  expect(element.querySelector('[data-legend-agent="main"]')!.hasAttribute('aria-current')).to.equal(false);
 });
 
 it('places each agent\'s span over the Run clock and dots its decisions', async () => {
@@ -422,6 +431,7 @@ it('says a running Run has delivered nothing yet, and a failed one delivered not
     run: run({status: 'running', finishedAt: null}),
     lead: listed('main', {status: 'running', startedAt: '2026-10-05T12:00:00Z'}),
   });
+  await openTab(running, 'summary');
   expect(running.querySelector('[data-delivery]')!.getAttribute('data-delivery-state')).to.equal('running');
   expect(text(running.querySelector<HTMLElement>('[data-delivery]')!)).to.contain(
     'The Run is still going, so nothing is delivered yet.',
@@ -432,6 +442,7 @@ it('says a running Run has delivered nothing yet, and a failed one delivered not
     run: run({status: 'failed'}),
     lead: listed('main', {status: 'failed'}),
   });
+  await openTab(failed, 'summary');
   expect(failed.querySelector('[data-delivery]')!.getAttribute('data-delivery-state')).to.equal('failed');
   expect(text(failed.querySelector<HTMLElement>('[data-delivery]')!)).to.contain(
     'The Run failed, so nothing was delivered.',
@@ -475,6 +486,7 @@ it('states what a delivered Run published, with its Attestation records and issu
     presentation,
     lead: listed('main', {status: 'succeeded'}),
   });
+  await openTab(element, 'summary');
   const delivery = element.querySelector<HTMLElement>('[data-delivery]')!;
   expect(delivery.getAttribute('data-delivery-state')).to.equal('delivered');
   expect(text(delivery)).to.contain('Delivered');
@@ -502,6 +514,7 @@ it('draws a source count only when there are sources', async () => {
     presentation: answer({sources: [], artifacts: [artifact('summary')]}),
     lead: listed('main'),
   });
+  await openTab(element, 'summary');
   const delivery = element.querySelector<HTMLElement>('[data-delivery]')!;
   expect(delivery.querySelector('[data-delivery-count="sources"]') === null).to.equal(true);
   expect(delivery.querySelector('[data-delivery-count="artifacts"] dd')!.textContent).to.equal('1');
@@ -515,6 +528,7 @@ it('says a text-only answer in one quiet line, with no zero counts and no empty 
     presentation: answer({sources: [], artifacts: []}),
     lead: listed('main'),
   });
+  await openTab(element, 'summary');
   const delivery = element.querySelector<HTMLElement>('[data-delivery]')!;
   expect(delivery.querySelector('[data-delivery-counts]') === null, 'nothing to count').to.equal(true);
   expect(delivery.querySelector('[data-artifacts]') === null, 'no empty artifact list').to.equal(true);
@@ -561,44 +575,14 @@ it('orders findings failed, degraded, redirected, repeated, delivery — and rai
     lead: listed('main', {status: 'succeeded'}),
     entries: [listed('child-1', {status: 'succeeded'})],
   });
-  // The default section is one calm line; the triage detail is one disclosure away.
+  // The Quality tab displays the total count and opens directly onto interactive severity filters + findings.
+  expect(element.querySelector('[data-quality-count]')!.textContent!.trim()).to.equal('5');
+  await openTab(element, 'quality');
   const quality = element.querySelector<HTMLElement>('[data-quality]')!;
   expect(quality.getAttribute('data-quality-state')).to.equal('noted');
   expect(text(quality.querySelector<HTMLElement>('[data-quality-line]')!)).to.equal(
     '5 details were recorded during the Run (retries, degraded searches, or delivery notes).',
   );
-  expect(text(quality.querySelector<HTMLElement>('[data-quality-line]')!)).to.not.contain('Failed');
-  const details = quality.querySelector<HTMLElement>('#run-overview-quality-details')!;
-  expect(details.hidden, 'the details start folded').to.equal(true);
-  const head = quality.querySelector<HTMLElement>('[data-quality-head]')!;
-  const toggle = head.querySelector<HTMLButtonElement>('[data-quality-toggle]')!;
-  // The toggle is section chrome in the head's trailing slot, and its label carries no count: the
-  // calm line above already states it.
-  expect(toggle.parentElement === head, 'the toggle sits in the section head').to.equal(true);
-  expect(head.querySelector('#run-overview-quality') !== null).to.equal(true);
-  expect(toggle.textContent!.trim()).to.equal('Show details');
-  expect(toggle.textContent!).to.not.contain('5');
-  expect(toggle.getAttribute('aria-expanded')).to.equal('false');
-  expect(toggle.hasAttribute('hidden')).to.equal(false);
-  // The expanded body is a bounded, focusable, labelled scroll region, not an unbounded block.
-  expect(details.getAttribute('role')).to.equal('region');
-  expect(details.getAttribute('tabindex')).to.equal('0');
-  expect(details.getAttribute('aria-label')).to.equal('Run details');
-  toggle.click();
-  await element.updateComplete;
-  expect(details.hidden).to.equal(false);
-  expect(toggle.getAttribute('aria-expanded')).to.equal('true');
-  expect(toggle.textContent!.trim()).to.equal('Hide details');
-  expect(quality.querySelector('#run-overview-quality-details') === details).to.equal(true);
-  expect(toggle.getAttribute('aria-controls')).to.equal('run-overview-quality-details');
-  // Closing puts the section back to its head and calm line.
-  toggle.click();
-  await element.updateComplete;
-  expect(details.hidden).to.equal(true);
-  expect(toggle.textContent!.trim()).to.equal('Show details');
-  toggle.click();
-  await element.updateComplete;
-  expect(details.hidden).to.equal(false);
 
   expect(findingRows(element).map((row) => `${row.dataset.agent}:${row.dataset.sequence}`)).to.deep.equal([
     'main:2', 'main:4', 'child-1:6', 'child-1:9', 'main:8',
@@ -606,15 +590,23 @@ it('orders findings failed, degraded, redirected, repeated, delivery — and rai
   const events = raised(element);
   findingRows(element)[0]!.click();
   expect(events).to.deep.equal([['finding', {agent: 'main', sequence: 2}]]);
-  // A finding states its mark in words, its agent's name, and the tool's own verb.
+  // A finding states its mark in words, its agent's name, and the tool's settled action label.
   const first = findingRows(element)[0]!;
   expect(text(first)).to.contain('Failed');
   expect(text(first)).to.contain('Main agent');
-  expect(text(first)).to.contain('Searching the web');
+  expect(text(first)).to.contain('Web search');
   expect(text(first)).to.contain('northwind merger');
   expect(text(first)).to.contain('No results.');
   expect(text(element.querySelector<HTMLElement>('[data-attention-counts]')!)).to.contain('Failed 1');
   expect(text(element.querySelector<HTMLElement>('[data-attention-counts]')!)).to.contain('Delivery note 1');
+
+  // Severity filter pills narrow findings cleanly in one click, and clicking again resets to all.
+  element.querySelector<HTMLButtonElement>('[data-filter="failed"]')!.click();
+  await element.updateComplete;
+  expect(findingRows(element).map((row) => `${row.dataset.agent}:${row.dataset.sequence}`)).to.deep.equal(['main:2']);
+  element.querySelector<HTMLButtonElement>('[data-filter="failed"]')!.click();
+  await element.updateComplete;
+  expect(findingRows(element).length).to.equal(5);
 });
 
 it('names an agent the roster page does not hold rather than dropping its finding', async () => {
@@ -626,12 +618,10 @@ it('names an agent the roster page does not hold rather than dropping its findin
     findings_total: 1,
   });
   const element = await mount(await readOverview(wire));
-  expect(findingRows(element).length).to.equal(1);
-  element.querySelector<HTMLButtonElement>('[data-quality-toggle]')!.click();
-  await element.updateComplete;
-  expect(text(findingRows(element)[0]!)).to.contain('Child agent');
-  // The ledger still states only the agents the overview names.
   expect(agentRows(element).map((row) => row.dataset.agent)).to.deep.equal(['main']);
+  await openTab(element, 'quality');
+  expect(findingRows(element).length).to.equal(1);
+  expect(text(findingRows(element)[0]!)).to.contain('Child agent');
 });
 
 it('states a clean Run as one calm line, with nothing to open', async () => {
@@ -647,15 +637,14 @@ it('states a clean Run as one calm line, with nothing to open', async () => {
     findings_total: 0,
   });
   const element = await mount(await readOverview(wire));
+  expect(element.querySelector('[data-quality-count]') === null, 'no badge on a clean Run').to.equal(true);
+  await openTab(element, 'quality');
   const quality = element.querySelector<HTMLElement>('[data-quality]')!;
   expect(quality.getAttribute('data-quality-state')).to.equal('clean');
   expect(text(quality.querySelector<HTMLElement>('[data-quality-line]')!)).to.equal(
     'The Run completed with nothing to flag.',
   );
-  expect(quality.querySelector('[data-quality-toggle]') === null, 'nothing to disclose on a clean Run').to.equal(true);
-  expect(quality.querySelector('[data-quality-head] button') === null, 'the head is alone').to.equal(true);
-  expect(quality.querySelector('#run-overview-quality-details') === null).to.equal(true);
-  expect(element.querySelector('[data-attention-empty]') === null).to.equal(true);
+  expect(element.querySelector('[data-attention-counts]') === null).to.equal(true);
   expect(text(quality)).to.not.contain('Failed');
 });
 
@@ -699,25 +688,24 @@ it('draws its copy in the language showing, placeholders included', async () => 
       lead: listed('main', {status: 'succeeded'}),
       entries: [listed('child-1', {status: 'succeeded'})],
     });
-    const words = text(element);
-    expect(words).to.contain('构成');
-    expect(words).to.contain('交付');
-    expect(words).to.contain('代理');
-    expect(words).to.contain('主代理');
-    expect(words).to.contain('运行质量');
-    // The legend's counts are templates: the number and the word must both be there.
-    expect(words).to.contain('3 步');
-    expect(words).to.contain('失败 1');
-    // A child is named by its objective, and its row's steps are its own.
-    expect(words).to.contain('读招股书');
-    // The calm line names no mark: the words above are the folded details it controls.
+    const agentsWords = text(element);
+    expect(agentsWords).to.contain('代理');
+    expect(agentsWords).to.contain('质量');
+    expect(agentsWords).to.contain('概览');
+    expect(agentsWords).to.contain('主代理');
+    expect(agentsWords).to.contain('3 步');
+    expect(agentsWords).to.contain('读招股书');
+
+    await openTab(element, 'quality');
+    const qualityWords = text(element);
+    expect(qualityWords).to.contain('失败 1');
     const line = text(element.querySelector<HTMLElement>('[data-quality-line]')!);
     expect(line).to.equal('运行期间记录了 1 条细节（重试、降级或交付提示）。');
-    const toggle = element.querySelector<HTMLButtonElement>('[data-quality-toggle]')!;
-    expect(toggle.textContent!.trim()).to.equal('查看细节');
-    expect(toggle.textContent!).to.not.contain('1');
-    expect(element.querySelector('#run-overview-quality-details')!.getAttribute('aria-label'))
-      .to.equal('运行细节');
+
+    await openTab(element, 'summary');
+    const summaryWords = text(element);
+    expect(summaryWords).to.contain('构成');
+    expect(summaryWords).to.contain('交付');
   } finally {
     await setLanguagePreference('en');
   }
@@ -771,8 +759,9 @@ it('draws an empty Run without inventing numbers', async () => {
   serve({});
   const empty = await sourceFor().source.overview!(new AbortController().signal);
   const element = await mount(empty, {run: run({status: 'running', finishedAt: null}), lead: listed('main')});
-  expect(element.querySelectorAll('[data-bar-segment]').length).to.equal(0);
-  expect(text(element.querySelector<HTMLElement>('[data-composition-empty]')!)).to.equal('No steps yet.');
   expect(agentRows(element).length, 'the Run still has its own agent').to.equal(1);
   expect(text(agentRows(element)[0]!)).to.not.contain('tokens');
+  await openTab(element, 'summary');
+  expect(element.querySelectorAll('[data-bar-segment]').length).to.equal(0);
+  expect(text(element.querySelector<HTMLElement>('[data-composition-empty]')!)).to.equal('No steps yet.');
 });

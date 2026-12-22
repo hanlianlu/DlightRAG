@@ -32,14 +32,14 @@ import type {
 } from '../api/conversations.ts';
 import {icon} from '../design-system/index.ts';
 import {type AgentId, agentIdOf, agentKey, agentOfRow, MAIN_AGENT, RUN_AGENT, sameAgent} from '../lib/agent-id.ts';
-import {agentName} from '../lib/agent-name.ts';
+import {agentName, childDisplayTitle} from '../lib/agent-name.ts';
 import {elapsed, timeOfDay, toolTime} from '../lib/date-format.ts';
 import {LightElement, NarrowController} from '../lib/lit-host.ts';
 import {KeysetPager} from '../lib/paged.ts';
 import {type AnswerRunEvent, statesSomething} from '../lib/run-controller.ts';
 import {runDurationMs, runTokens} from '../lib/run-overview.ts';
 import {readStored, writeStored} from '../lib/storage.ts';
-import {toolDisplay, toolVerbText} from '../lib/tool-display.ts';
+import {toolActionDisplay, toolVerbText} from '../lib/tool-display.ts';
 import {type AppHandles, productionHandles} from '../stores/app-handles.ts';
 import type {TracesSource} from '../stores/traces-source.ts';
 import styles from '../styles/inspector-traces.module.css';
@@ -98,6 +98,7 @@ type ReloadMode = 'open' | 'follow' | 'reconcile';
 interface RunFocus {
   readonly agent: AgentId;
   readonly sequence: number;
+  readonly nonce: number;
 }
 
 function listed(children: readonly AgentChildStatus[]): ListedChild[] {
@@ -166,6 +167,7 @@ export class DlInspectorTraces extends LightElement {
 
   /** The step a finding asked the agent page to ring; the page clears it when the reader moves on. */
   #focus: RunFocus | null = null;
+  #focusNonce = 0;
   /** Whether the agent on show was restored from storage and still has to be checked against the roster. */
   #restoredPick = false;
 
@@ -205,6 +207,11 @@ export class DlInspectorTraces extends LightElement {
     this.answerFeedbackEnabled = false;
   }
 
+  override connectedCallback(): void {
+    super.connectedCallback();
+    document.addEventListener('keydown', this.#keydown, {signal: this.lifetime});
+  }
+
   override disconnectedCallback(): void {
     this.#cancelFollow();
     this.#stopReconcile();
@@ -213,6 +220,50 @@ export class DlInspectorTraces extends LightElement {
     this.#searchAbort?.abort();
     this.#searchAbort = null;
     super.disconnectedCallback();
+  }
+
+  /** Keyboard agent cycling (`Alt+[` / `Alt+]` / `⌘1`) stays active even when the wide left rail
+   *  replaces the duplicate top switcher bar. */
+  #keydown = (event: KeyboardEvent): void => {
+    if (!this.active || event.defaultPrevented || event.isComposing) return;
+    // When the switcher is mounted, it handles its own shortcuts (including search-narrowed sets).
+    if (this.querySelector('dl-agent-switcher') !== null) return;
+    const target = event.composedPath()[0];
+    if (
+      target instanceof HTMLElement
+      && (target.isContentEditable
+        || target instanceof HTMLInputElement
+        || target instanceof HTMLTextAreaElement
+        || target instanceof HTMLSelectElement)
+    ) {
+      return;
+    }
+    if (event.metaKey && (event.code === 'Digit1' || event.key === '1')) {
+      event.preventDefault();
+      this.#setPicked(RUN_AGENT);
+      return;
+    }
+    if (event.altKey && (event.code === 'BracketLeft' || event.key === '[')) {
+      event.preventDefault();
+      this.#stepAgent(-1);
+      return;
+    }
+    if (event.altKey && (event.code === 'BracketRight' || event.key === ']')) {
+      event.preventDefault();
+      this.#stepAgent(1);
+    }
+  };
+
+  #stepAgent(delta: number): void {
+    const agents: AgentId[] = [RUN_AGENT, ...(this.entries ?? []).map(agentOfRow)];
+    if (agents.length === 0) return;
+    const current = this.#shown();
+    const at = agents.findIndex((agent) => sameAgent(agent, current));
+    const next = at < 0
+      ? (delta > 0 ? 0 : agents.length - 1)
+      : (at + delta + agents.length) % agents.length;
+    const agent = agents[next];
+    if (agent !== undefined) this.#setPicked(agent);
   }
 
   /** What the followed Run just said, as the reason to read its pages again.
@@ -549,14 +600,15 @@ export class DlInspectorTraces extends LightElement {
     this.picked = sameAgent(agent, RUN_AGENT) ? null : agent;
     this.#restoredPick = false;
     this.#rememberSelected(agent);
-    this.#focus = {agent, sequence: event.detail.sequence};
+    this.#focusNonce += 1;
+    this.#focus = {agent, sequence: event.detail.sequence, nonce: this.#focusNonce};
     this.requestUpdate();
   };
 
   /** What the agent page is told to ring, in the wire's spelling; null when nothing is focused. */
-  #passFocus(): {agent: string; sequence: number} | null {
+  #passFocus(): {agent: string; sequence: number; nonce: number} | null {
     const focus = this.#focus;
-    return focus === null ? null : {agent: agentKey(focus.agent), sequence: focus.sequence};
+    return focus === null ? null : {agent: agentKey(focus.agent), sequence: focus.sequence, nonce: focus.nonce};
   }
 
   #loadOlderChildren = (): void => {
@@ -739,10 +791,17 @@ export class DlInspectorTraces extends LightElement {
         @dl-trace-inspect-step=${this.#inspectStep}></dl-agent-session>
     `;
     const panel = this.#panelVisible() ? this.#panel(narrow) : null;
+    // In wide mode with the overview dossier loaded and expanded (and not showing search results),
+    // the left rail's Agents tab IS the primary agent navigator — hide the duplicate switcher bar.
+    const railShowsAgents = !narrow
+      && !this.#wideOverviewCollapsed
+      && this.#query.trim() === ''
+      && this.#overview !== null
+      && this.#overview.totals.steps > 0;
+    const showSwitcher = !railShowsAgents;
     return html`
       <div class=${styles.root}>
         ${this.failed ? this.#failure() : nothing}
-        ${all.length > 0 ? this.#toolbar(all) : nothing}
         <dl-trace-search .source=${source.search ? source : null}
                          @dl-trace-query=${this.#asked}></dl-trace-search>
         ${narrow ? html`
@@ -766,10 +825,15 @@ export class DlInspectorTraces extends LightElement {
             ${panel === null ? nothing : html`
               <div class=${styles.overviewColumn}>${panel}</div>
             `}
-            <div class=${styles.agentColumn}>${switcher}${loading}${page}</div>
+            <div class=${styles.agentColumn}>${showSwitcher ? switcher : nothing}${loading}${page}</div>
           </div>
         `}
-        <dl-trajectory-dialog></dl-trajectory-dialog>
+        <dl-trajectory-dialog
+          .entries=${all}
+          .run=${this.run}
+          .overview=${this.#overview}
+          .presentation=${this.#presentation()}
+        ></dl-trajectory-dialog>
       </div>
     `;
   }
@@ -860,13 +924,18 @@ export class DlInspectorTraces extends LightElement {
         `
         : nothing;
     }
+    const railIsPrimary = !this.#narrow.narrow
+      && !this.#wideOverviewCollapsed
+      && this.#query.trim() === '';
     return html`
       <dl-run-overview .overview=${overview} .loading=${this.#overviewLoading}
         .failed=${this.#overviewFailed} .entries=${this.entries ?? []}
         .lead=${this.source?.mainAgent(this.run) ?? null} .run=${this.run}
         .presentation=${this.#presentation()} .selected=${agentKey(this.#shown())}
+        .paging=${this.#switcherPaging()} .primaryNav=${railIsPrimary}
         @dl-run-agent-select=${this.#agentSelected}
-        @dl-run-finding-select=${this.#findingSelected}></dl-run-overview>
+        @dl-run-finding-select=${this.#findingSelected}
+        @dl-agent-load-older=${this.#loadOlderChildren}></dl-run-overview>
     `;
   }
 
@@ -973,10 +1042,10 @@ export class DlInspectorTraces extends LightElement {
     `;
   }
 
-  /** The verb a matching step leads with: the Tool's own, or the kind of step it is. */
+  /** The verb a matching step leads with: the Tool's settled action label, or the kind of step. */
   #searchVerb(row: RunStep): string {
     if (row.kind === 'tool' && row.name !== null) {
-      const display = toolDisplay(row.name);
+      const display = toolActionDisplay(row.name);
       return toolVerbText(display.verb, display.verbId);
     }
     switch (row.kind) {
@@ -988,11 +1057,12 @@ export class DlInspectorTraces extends LightElement {
     }
   }
 
-  /** The agent a matching step names: the Run's own agent in the product's words, a child by the
-   *  roster label the search carried. */
+  /** The agent a matching step names: the Run's own agent in the product's words, a child by its
+   *  distinguishing display title. */
   #searchAgentName(row: RunStep): string {
     const agent = agentIdOf(row.agent);
-    return agent.kind === 'run' ? agentName(agent) : row.agentLabel ?? agentName(agent);
+    if (agent.kind === 'run') return agentName(agent);
+    return childDisplayTitle(undefined, row.agentLabel) ?? agentName(agent);
   }
 
   #failure(): TemplateResult {
@@ -1007,22 +1077,6 @@ export class DlInspectorTraces extends LightElement {
   #retry = (): void => {
     void this.#refresh('open');
   };
-
-  #toolbar(entries: readonly ListedChild[]): TemplateResult {
-    const total = `${entries.length}${this.#pager.hasOlder ? '+' : ''}`;
-    const running = entries.filter((child) => child.status === 'running').length;
-    return html`
-      <div class="dl-note ${styles.toolbar}">
-        <span>${entries.length === 1 && !this.#pager.hasOlder
-          ? msg('1 child', {id: 'tracesPanel.oneChild'})
-          : msg(str`${total} children`, {id: 'tracesPanel.children'})}</span>
-        ${running > 0 ? html`
-          <span aria-hidden="true">·</span>
-          <span class=${styles.live}>${msg(str`${running} running`, {id: 'tracesPanel.running'})}</span>
-        ` : nothing}
-      </div>
-    `;
-  }
 }
 
 customElements.define('dl-inspector-traces', DlInspectorTraces);

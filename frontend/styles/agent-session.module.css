@@ -58,12 +58,21 @@
     padding: var(--space-tight) 0 var(--space-related);
   }
 
+  .header {
+    border-block-end: 1px solid var(--color-border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3xs);
+    padding-block-end: var(--space-tight);
+  }
+
   .title {
     border-radius: var(--radius-control);
     color: var(--color-text-primary);
-    font-size: var(--font-size-body);
+    font-size: var(--font-size-detail);
     font-weight: 500;
     line-height: var(--line-height-control);
+    margin: 0;
     overflow-wrap: anywhere;
   }
 
@@ -92,21 +101,27 @@
 
   .status {
     align-items: center;
-    color: var(--color-text-muted);
     display: flex;
     flex-wrap: wrap;
-    font-size: var(--font-size-detail);
-    gap: var(--space-tight);
-    margin-top: var(--space-inline);
+    gap: var(--space-inline);
   }
 
   .status .glyph {
     height: 1rem;
   }
 
+  .role {
+    color: var(--color-text-primary);
+    font-weight: 600;
+  }
+
   .state {
     color: var(--color-text-secondary);
     font-weight: 500;
+  }
+
+  .meta {
+    font-variant-numeric: tabular-nums;
   }
 
   /* ── The parent's question ── */

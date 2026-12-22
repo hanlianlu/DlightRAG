@@ -145,3 +145,26 @@ def test_child_result_lineage_gates_the_terminal_outcome_summary() -> None:
     assert lineage is not None
     assert lineage["summary"] == MASK_PLACEHOLDER
     assert lineage["handles"] == ["ev-1"]
+
+
+def test_public_child_status_projects_and_gates_optional_title() -> None:
+    row = {
+        "child_session_id": "child-1",
+        "status": "running",
+        "objective": "You are a research sub-session for ONC.",
+        "host_state": {"title": "Patent & LOE Audit"},
+    }
+    assert public_child_status(row, reader=reader_of())["title"] == "Patent & LOE Audit"
+
+    protected_row = {
+        "child_session_id": "child-2",
+        "status": "running",
+        "host_state": {"title": _PROTECTED_PARAGRAPH},
+    }
+    assert (
+        public_child_status(protected_row, reader=reader_of(_protected_index()))["title"]
+        == MASK_PLACEHOLDER
+    )
+
+    untitled = {"child_session_id": "child-3", "status": "running"}
+    assert public_child_status(untitled, reader=reader_of())["title"] is None

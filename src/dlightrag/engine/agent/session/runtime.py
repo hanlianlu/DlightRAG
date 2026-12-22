@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -118,6 +119,7 @@ from dlightrag.engine.agent.skill_delivery import DeliveryFindings
 from dlightrag.engine.agent.tools.contracts import (
     OBSERVED_TRUNCATED_DETAIL,
     AgentTool,
+    RepeatGuard,
     SourceOrder,
     already_in_source_order,
 )
@@ -175,10 +177,17 @@ class ProviderContextOverflow(Exception):
 class ProviderAttemptFailed(Exception):
     """Typed provider failure used for bounded durable recovery."""
 
-    def __init__(self, detail: str, *, retryable: bool) -> None:
+    def __init__(
+        self,
+        detail: str,
+        *,
+        retryable: bool,
+        retry_after_seconds: float | None = None,
+    ) -> None:
         super().__init__(detail)
         self.detail = detail
         self.retryable = retryable
+        self.retry_after_seconds = retry_after_seconds
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,6 +414,7 @@ class AgentSessionRuntime[HostDeltaT]:
         delivery_check: DeliveryCheck | None = None,
         initial_snapshot: AgentSessionSnapshotSeed[HostDeltaT] | None = None,
         max_turns: int | None = None,
+        provider_retry_backoff_seconds: float = 0.5,
     ) -> None:
         if fencing_epoch < 1:
             raise ValueError("Agent Session Runtime fencing epoch must be positive")
@@ -414,6 +424,8 @@ class AgentSessionRuntime[HostDeltaT]:
             raise ValueError("provider attempt limit must be positive")
         if max_turns is not None and max_turns < 1:
             raise ValueError("max_turns must be positive")
+        if provider_retry_backoff_seconds < 0:
+            raise ValueError("provider retry backoff must be non-negative")
         self._holder = holder
         self._repository = repository
         self._effects = effects
@@ -422,6 +434,7 @@ class AgentSessionRuntime[HostDeltaT]:
             raise ValueError("Agent Session Runtime Tool names must be unique")
         self._fencing_epoch = fencing_epoch
         self._max_turns = max_turns
+        self._provider_retry_backoff_seconds = provider_retry_backoff_seconds
         self._provider_attempt_limit = provider_attempt_limit
         self._event_sink = event_sink
         self._controls = controls
@@ -904,6 +917,7 @@ class AgentSessionRuntime[HostDeltaT]:
         assembled = await self._effects.assemble_request(
             view.context, compaction_declined=compaction_declined
         )
+        wrap_up = bool(getattr(view.state, "wrap_up", False))
         if isinstance(assembled, CompactionRequired):
             plan = AgentRunPlan.from_payload(_json_object(view.context.meta.plan_json))
             state = CompactionPending(
@@ -912,6 +926,7 @@ class AgentSessionRuntime[HostDeltaT]:
                 attempt=1,
                 max_attempts=plan.compaction_attempt_limit,
                 steers=getattr(view.state, "steers", ()),
+                wrap_up=wrap_up,
             )
             await self._replace_state(view, state, event="compaction_required")
             return
@@ -927,6 +942,7 @@ class AgentSessionRuntime[HostDeltaT]:
             turn_number=turn_number,
             provider_attempts=0,
             steers=getattr(view.state, "steers", ()),
+            wrap_up=wrap_up,
         )
         await self._write_state_and_request(view, state, request)
 
@@ -973,6 +989,7 @@ class AgentSessionRuntime[HostDeltaT]:
                 max_attempts=plan.compaction_attempt_limit,
                 steers=started.steers,
                 cause="provider_context_overflow",
+                wrap_up=started.wrap_up,
             )
             await self._replace_state(
                 refreshed,
@@ -982,6 +999,11 @@ class AgentSessionRuntime[HostDeltaT]:
             return
         except ProviderAttemptFailed as exc:
             if exc.retryable and started.provider_attempts < self._provider_attempt_limit:
+                delay = _retry_backoff_seconds(
+                    attempt=started.provider_attempts,
+                    base_seconds=self._provider_retry_backoff_seconds,
+                    retry_after_seconds=exc.retry_after_seconds,
+                )
                 await self._emit_observe_only(
                     AgentSessionEvent(
                         kind="provider_attempt_unknown",
@@ -989,10 +1011,12 @@ class AgentSessionRuntime[HostDeltaT]:
                         lane_id=view.context.lane_id,
                         operation_id=view.context.operation_id,
                         commit_sequence=None,
-                        data={"attempt_id": attempt_id.value},
+                        data={"attempt_id": attempt_id.value, "retry_delay_seconds": delay},
                         ephemeral=True,
                     )
                 )
+                if delay > 0:
+                    await asyncio.sleep(delay)
                 return
             if exc.retryable:
                 # Keep ProviderAttemptStarted durable and let the owning Run
@@ -1058,40 +1082,75 @@ class AgentSessionRuntime[HostDeltaT]:
         )
         plan = AgentRunPlan.from_payload(_json_object(view.context.meta.plan_json))
         read_only_tools = frozenset(tool.name for tool in plan.tools if tool.read_only)
-        repeated = _repeated_search_calls(view, assistant, read_only_tools=read_only_tools)
-        trip = (
-            _repeated_call_trip(view, repeated)
-            if repeated
-            else _turn_cycle_trip(view, assistant, read_only_tools=read_only_tools)
-        )
-        if trip:
-            await self._fail(view, kind="repeated_call_loop", detail=trip)
-            return
-        batch, arguments = self._tool_batch_for_meta(view.context.meta, entry, assistant, repeated)
-        if batch.items and self._max_turns is not None and state.turn_number >= self._max_turns:
-            await self._fail(
+        repeat_guards: dict[str, RepeatGuard] = {
+            tool.name: tool.repeat_guard for tool in plan.tools
+        }
+        if state.wrap_up:
+            if assistant.tool_calls:
+                await self._fail(
+                    view,
+                    kind="turn_budget_exhausted",
+                    detail=(
+                        f"Reached the {self._max_turns}-turn ceiling and the wrap-up turn "
+                        "still requested tool calls."
+                    ),
+                )
+                return
+            batch = ToolBatchPlan(entry.entry_id, ())
+            arguments: tuple[ToolArguments, ...] = ()
+        else:
+            repeated = _repeated_search_calls(
                 view,
-                kind="turn_budget_exhausted",
-                detail=(
-                    f"Reached the {self._max_turns}-turn budget while requesting additional tool "
-                    "calls."
-                ),
+                assistant,
+                read_only_tools=read_only_tools,
+                repeat_guards=repeat_guards,
             )
-            return
+            trip = (
+                _repeated_call_trip(view, repeated)
+                if repeated
+                else _turn_cycle_trip(
+                    view,
+                    assistant,
+                    read_only_tools=read_only_tools,
+                    repeat_guards=repeat_guards,
+                )
+            )
+            if trip:
+                await self._fail(view, kind="repeated_call_loop", detail=trip)
+                return
+            if (
+                assistant.tool_calls
+                and self._max_turns is not None
+                and state.turn_number >= self._max_turns
+            ):
+                # Do not hard-kill on the turn ceiling: settle paired synthetic refusals for
+                # every requested call and grant one tool-free synthesis turn (tool_choice="none")
+                # so the work already gathered is returned cleanly.
+                batch = _wrap_up_batch(entry, assistant, max_turns=self._max_turns)
+                arguments = ()
+            else:
+                batch, arguments = self._tool_batch_for_meta(
+                    view.context.meta, entry, assistant, repeated
+                )
         warning: DeliveryWarningEntry | None = None
         if batch.items:
+            entering_wrap_up = (
+                not state.wrap_up
+                and self._max_turns is not None
+                and state.turn_number >= self._max_turns
+            )
             next_state: RunOperationState = ToolBatchReady(
                 view.context.operation_id,
                 turn_number=state.turn_number,
                 batch=batch,
                 steers=state.steers,
+                wrap_up=entering_wrap_up,
             )
         elif assistant.stop_reason == "length" and not assistant.text.strip():
             # The provider cut this turn off before the model emitted any text or
             # tool call, so it is neither an answer nor a finished operation.
             # Recover the way an input overflow does: compact, then ask for the
             # same turn again, bounded by the pinned compaction attempt limit.
-            plan = AgentRunPlan.from_payload(_json_object(view.context.meta.plan_json))
             next_state = CompactionPending(
                 view.context.operation_id,
                 turn_count=state.turn_number - 1,
@@ -1099,7 +1158,18 @@ class AgentSessionRuntime[HostDeltaT]:
                 max_attempts=plan.compaction_attempt_limit,
                 steers=state.steers,
                 cause="empty_output",
+                wrap_up=state.wrap_up,
             )
+        elif state.wrap_up and not assistant.text.strip():
+            await self._fail(
+                view,
+                kind="turn_budget_exhausted",
+                detail=(
+                    f"Reached the {self._max_turns}-turn ceiling and the wrap-up turn "
+                    "produced no final answer."
+                ),
+            )
+            return
         else:
             next_state, warning, labels = await self._delivery_state(view, entry, state)
             text = _label_unsealed(entry.content, labels)
@@ -1432,29 +1502,26 @@ class AgentSessionRuntime[HostDeltaT]:
             for position, (item, attempt_id) in enumerate(zip(items, attempts, strict=True))
         ]
         try:
-            for item, attempt_id, task in zip(items, attempts, tasks, strict=True):
-                effect = await task
-                current = await self.restore(
-                    session_id=view.context.session_id,
-                    operation_id=view.context.operation_id,
-                )
-                pending = current.state
-                if not (
-                    isinstance(pending, ToolEffectPending)
-                    and pending.source_index == item.source_index
-                    and pending.attempt_id == attempt_id
-                ):
-                    # Only a worker that took the Operation over moves it while this
-                    # group runs, so this one must stop without writing anything.
-                    raise SessionLeaseLostError(view.context.session_id.value)
-                await self._append_tool_result(
-                    current,
-                    item,
-                    _contract_changed_result(item) if effect is None else effect.result,
-                    attempt_id=attempt_id,
-                    host_delta=None if effect is None else effect.host_delta,
-                    duration_ms=None if effect is None else effect.duration_ms,
-                )
+            index = 0
+            total = len(items)
+            while index < total:
+                effect = await tasks[index]
+                chunk: list[
+                    tuple[ToolBatchItem, AttemptId, ToolEffectResult[HostDeltaT] | None]
+                ] = [(items[index], attempts[index], effect)]
+                index += 1
+                # Adaptive group commit: coalesce any contiguous following siblings whose
+                # work already completed without ever blocking on a still-running sibling.
+                while index < total:
+                    if not tasks[index].done():
+                        await asyncio.sleep(0)
+                    if not tasks[index].done():
+                        break
+                    if tasks[index].cancelled() or tasks[index].exception() is not None:
+                        break
+                    chunk.append((items[index], attempts[index], tasks[index].result()))
+                    index += 1
+                await self._settle_concurrent_group(view, chunk)
         finally:
             for task in tasks:
                 task.cancel()
@@ -1466,6 +1533,158 @@ class AgentSessionRuntime[HostDeltaT]:
                         "Agent Runtime concurrent Tool call failed outside its effect (%s)",
                         type(outcome).__name__,
                     )
+
+    async def _settle_concurrent_group(
+        self,
+        view: OperationView,
+        completed: Sequence[tuple[ToolBatchItem, AttemptId, ToolEffectResult[HostDeltaT] | None]],
+    ) -> None:
+        """Atomically commit a contiguous completed prefix of concurrent read-only Tool results."""
+        if not completed:
+            return
+        current = await self.restore(
+            session_id=view.context.session_id,
+            operation_id=view.context.operation_id,
+        )
+        pending = current.state
+        first_item, first_attempt, _ = completed[0]
+        if not (
+            isinstance(pending, ToolEffectPending)
+            and pending.source_index == first_item.source_index
+            and pending.attempt_id == first_attempt
+        ):
+            # Only a worker that took the Operation over moves it while this
+            # group runs, so this one must stop without writing anything.
+            raise SessionLeaseLostError(view.context.session_id.value)
+        try:
+            await self._commit_concurrent_results(current, pending, completed)
+        except UnrepresentablePayloadError:
+            logger.warning(
+                "Concurrent Tool batch carried an unrepresentable payload; "
+                "falling back to per-item settlement",
+                exc_info=True,
+            )
+            for item, attempt_id, effect in completed:
+                step_view = await self.restore(
+                    session_id=view.context.session_id,
+                    operation_id=view.context.operation_id,
+                )
+                step_state = step_view.state
+                if not (
+                    isinstance(step_state, ToolEffectPending)
+                    and step_state.source_index == item.source_index
+                    and step_state.attempt_id == attempt_id
+                ):
+                    raise SessionLeaseLostError(view.context.session_id.value) from None
+                await self._append_tool_result(
+                    step_view,
+                    item,
+                    _contract_changed_result(item) if effect is None else effect.result,
+                    attempt_id=attempt_id,
+                    host_delta=None if effect is None else effect.host_delta,
+                    duration_ms=None if effect is None else effect.duration_ms,
+                )
+
+    async def _commit_concurrent_results(
+        self,
+        view: OperationView,
+        state: ToolEffectPending,
+        completed: Sequence[tuple[ToolBatchItem, AttemptId, ToolEffectResult[HostDeltaT] | None]],
+    ) -> None:
+        snapshot = view.context.snapshot
+        head_record = _require_register(snapshot, LaneHead(view.context.lane_id, None).ref)
+        state_record = _state_record(snapshot, view.context.operation_id)
+        parent_id = _lane_head(snapshot, view.context.lane_id).entry_id
+        entries: list[ToolResultMessageEntry] = []
+        settled_rows: list[tuple[ToolBatchItem, ToolResultEntry, int | None]] = []
+        writes: list[RegisterWrite] = []
+        expectations: list[RegisterExpectation] = [
+            RegisterExpectation(head_record.ref, head_record.sequence),
+            RegisterExpectation(state_record.ref, state_record.sequence),
+        ]
+        deltas: list[HostDeltaSettlement[HostDeltaT]] = []
+        now = _now()
+        for item, attempt_id, effect in completed:
+            result = _contract_changed_result(item) if effect is None else effect.result
+            durable_result = replace(result, details=None)
+            entry = ToolResultMessageEntry(
+                entry_id=item.result_entry_id,
+                session_id=view.context.session_id,
+                timestamp=now,
+                parent_entry_id=parent_id,
+                result=durable_result,
+                intent_id=item.intent_id,
+                source_index=item.source_index,
+                contract_version=item.contract_version,
+                input_schema_digest=item.input_schema_digest,
+                replay_policy=item.replay_policy,
+                attempt_id=attempt_id,
+                effective_input_digest=item.effective_input_digest,
+            )
+            parent_id = entry.entry_id
+            entries.append(entry)
+            settled_rows.append((item, result, None if effect is None else effect.duration_ms))
+            if item.intent_id is not None:
+                args_record = _require_register(
+                    snapshot, RegisterRef("tool_arguments", item.intent_id.value)
+                )
+                writes.append(DeleteRegister(args_record.ref))
+                expectations.append(RegisterExpectation(args_record.ref, args_record.sequence))
+                if effect is not None and effect.host_delta is not None:
+                    deltas.append(HostDeltaSettlement(item.intent_id, effect.host_delta))
+        settled_count = len(completed)
+        next_index = state.source_index + settled_count
+        remaining_concurrent = state.concurrent_attempt_ids[settled_count - 1 :]
+        if remaining_concurrent:
+            next_state: RunOperationState = replace(
+                state,
+                source_index=next_index,
+                attempt_id=remaining_concurrent[0],
+                concurrent_attempt_ids=remaining_concurrent[1:],
+            )
+        elif next_index == len(state.batch.items):
+            next_state = ReadyForProvider(
+                view.context.operation_id,
+                turn_count=state.turn_number,
+                steers=state.steers,
+            )
+        else:
+            next_state = ToolBatchReady(
+                view.context.operation_id,
+                turn_number=state.turn_number,
+                batch=state.batch,
+                next_source_index=next_index,
+                steers=state.steers,
+            )
+        writes = [
+            SetRegister(LaneHead(view.context.lane_id, entries[-1].entry_id)),
+            SetRegister(OperationStateRegister(next_state)),
+            *writes,
+        ]
+        commit = await self._transact(
+            view.context.session_id,
+            SessionTransaction.from_parts(
+                entries=entries,
+                register_writes=writes,
+                expectations=expectations,
+                host_deltas=deltas,
+            ),
+        )
+        for entry, sequence, (item, result, duration_ms) in zip(
+            entries, commit.appended_sequences, settled_rows, strict=True
+        ):
+            await self._emit_commit(
+                "tool_result_committed",
+                session_id=view.context.session_id,
+                lane_id=view.context.lane_id,
+                operation_id=view.context.operation_id,
+                commit=commit,
+                data={
+                    "entry_id": entry.entry_id.value,
+                    "entry_sequence": sequence,
+                    **_settlement_facts(item, result, duration_ms),
+                },
+            )
 
     def _contract_changed(self, item: ToolBatchItem) -> bool:
         resolved = self._tools.get(item.tool_name)
@@ -1657,6 +1876,13 @@ class AgentSessionRuntime[HostDeltaT]:
                 attempt_id=state.concurrent_attempt_ids[0],
                 concurrent_attempt_ids=state.concurrent_attempt_ids[1:],
             )
+        elif item.source_index + 1 == len(batch.items):
+            next_state = ReadyForProvider(
+                view.context.operation_id,
+                turn_count=turn_number,
+                steers=steers,
+                wrap_up=bool(getattr(state, "wrap_up", False)),
+            )
         else:
             next_state = ToolBatchReady(
                 view.context.operation_id,
@@ -1664,6 +1890,7 @@ class AgentSessionRuntime[HostDeltaT]:
                 batch=batch,
                 next_source_index=item.source_index + 1,
                 steers=steers,
+                wrap_up=bool(getattr(state, "wrap_up", False)),
             )
         snapshot = view.context.snapshot
         head_record = _require_register(snapshot, LaneHead(view.context.lane_id, None).ref)
@@ -1721,6 +1948,7 @@ class AgentSessionRuntime[HostDeltaT]:
             view.context.operation_id,
             turn_count=state.turn_number,
             steers=state.steers,
+            wrap_up=state.wrap_up,
         )
         await self._replace_state(view, ready, event="tool_batch_completed")
 
@@ -1742,6 +1970,7 @@ class AgentSessionRuntime[HostDeltaT]:
             view.context.operation_id,
             turn_count=_turn_count(state),
             steers=steers[1:],
+            wrap_up=bool(getattr(state, "wrap_up", False)),
         )
         await self._append_entry_and_state(view, entry, ready, "steer_consumed")
 
@@ -1817,6 +2046,7 @@ class AgentSessionRuntime[HostDeltaT]:
                     turn_count=state.turn_count,
                     steers=state.steers,
                     compaction_declined=True,
+                    wrap_up=state.wrap_up,
                 ),
                 event="compaction_declined",
             )
@@ -1831,6 +2061,7 @@ class AgentSessionRuntime[HostDeltaT]:
             view.context.operation_id,
             turn_count=state.turn_count,
             steers=state.steers,
+            wrap_up=state.wrap_up,
         )
         await self._append_entry_and_state(
             view,
@@ -2324,14 +2555,18 @@ _CONTRACT_CHANGED = (
     'Tool "{name}" contract changed; call was not executed. This Run is pinned to the earlier '
     "contract, and the next turn starts with the new one."
 )
-#: Three-tier loop-guard policy:
-#: 1. Any tool whose identical call failed is refused immediately on retry.
-#: 2. ``_LOOP_GUARD_TOOLS`` (``search_web`` — billed external search; ``bash`` — observed runaway
-#:    verbatim heredoc retries) are refused immediately on verbatim retry within ``_LOOP_GUARD_TURNS``.
-#: 3. Other ``read_only`` tools (derived declaratively from ``AgentToolPlan.read_only``) are allowed
-#:    to re-read after edits and are guarded instead by exact turn-cycle detection and low-entropy
-#:    stagnation across ``_STAGNATION_WINDOW_TURNS``.
-_LOOP_GUARD_TOOLS = frozenset({"search_web", "bash"})
+#: Maximum delay in seconds for one retryable provider backoff sleep.
+_MAX_RETRY_BACKOFF_SECONDS = 30.0
+#: Declarative three-tier loop-guard policy (derived from ``AgentToolPlan.repeat_guard`` and
+#: ``AgentToolPlan.read_only`` — zero tool names are hardcoded in the Session Runtime):
+#: 1. ``"failed_until_mutation"`` (default): identical retries of failed calls are refused until
+#:    a mutating (non-``read_only``) Tool succeeds in between.
+#: 2. ``"until_mutation"`` (e.g. shell commands): identical retries of succeeded or failed calls
+#:    are refused until a different mutating Tool succeeds in between.
+#: 3. ``"window"`` (e.g. external web search): identical retries are refused across the full
+#:    ``_LOOP_GUARD_TURNS`` window regardless of local workspace mutations.
+#: Read-only tools are additionally guarded by exact turn-cycle detection and low-entropy
+#: stagnation across ``_STAGNATION_WINDOW_TURNS``.
 _LOOP_GUARD_TURNS = 6
 #: How many repeated calls in a row, of any digest, the guard may refuse before the Run is stopped
 #: instead. The guard's own window includes the refused turns, so without the cap a model that
@@ -2359,6 +2594,46 @@ _STAGNATION_MAX_DISTINCT_RATIO = 0.35
 _LOOP_GUARD_FAILED_OUTCOMES = frozenset({"failed", "repeated_call"})
 
 
+def _retry_backoff_seconds(
+    *,
+    attempt: int,
+    base_seconds: float,
+    retry_after_seconds: float | None,
+) -> float:
+    """Bounded exponential backoff with jitter, honoring provider Retry-After when given."""
+    if base_seconds <= 0 and retry_after_seconds is None:
+        return 0.0
+    if retry_after_seconds is not None and retry_after_seconds > 0:
+        return min(_MAX_RETRY_BACKOFF_SECONDS, retry_after_seconds)
+    exponential = min(_MAX_RETRY_BACKOFF_SECONDS, base_seconds * (2 ** max(0, attempt - 1)))
+    return round(exponential * secrets.SystemRandom().uniform(0.8, 1.2), 3)
+
+
+def _wrap_up_batch(
+    assistant_entry: AssistantMessageEntry,
+    assistant: AssistantTurn,
+    *,
+    max_turns: int,
+) -> ToolBatchPlan:
+    """Convert all requested calls at the turn ceiling into paired synthetic wrap-up notices."""
+    items = tuple(
+        ToolBatchItem(
+            source_index=index,
+            call_id=call.id,
+            tool_name=call.name,
+            disposition="turn_budget_reached",
+            result_entry_id=EntryId.new(),
+            synthetic_message=(
+                f'Tool "{call.name}" was not executed because the {max_turns}-turn ceiling was '
+                "reached. No further tool calls will execute; immediately synthesize and return "
+                "your complete final answer using the evidence already gathered."
+            ),
+        )
+        for index, call in enumerate(assistant.tool_calls)
+    )
+    return ToolBatchPlan(assistant_entry.entry_id, items)
+
+
 def _current_operation_entries(ancestry: Sequence[SessionEntry]) -> list[SessionEntry]:
     """Entries since the most recent User or Control message (the current turn's work)."""
     for index in range(len(ancestry) - 1, -1, -1):
@@ -2376,24 +2651,16 @@ def _repeated_search_calls(
     assistant: AssistantTurn,
     *,
     read_only_tools: frozenset[str] = frozenset(),
+    repeat_guards: Mapping[str, RepeatGuard] | None = None,
 ) -> dict[str, str]:
     """Tool-call ids that repeat a guarded call in recent turns or a stagnated read-only window,
     each with why it is refused: ``"returned"``, ``"failed"``, or ``"stagnated"``.
 
-    A model that retries the same search or shell command can burn a Run on one call; the guard
-    turns a repeated identical call into a synthetic Tool result so the next turn has to change
-    strategy (and `_repeated_call_trip` stops the Run when the model does not). Shell commands are
-    included because the observed CAT run repeated one heredoc 227 times and another 124 times.
-
-    Any other Tool is guarded immediately once its identical call *failed*: a re-read of a file
-    after an edit is work, but a failing call re-issued unchanged is not. An extract child
-    re-issued the same two failing ``read`` calls for 265 turns over two hours before this covered
-    every Tool.
-
-    Finally, if the current operation spends ``_STAGNATION_WINDOW_TURNS`` consecutive turns calling
-    only ``read_only`` tools with a low distinct-call ratio (``<= _STAGNATION_MAX_DISTINCT_RATIO``),
-    any call in the incoming turn that already ran in that window is refused as ``"stagnated"`` so
-    the model must synthesize or change strategy instead of cycling over the same reads forever.
+    Local-state tools (``"failed_until_mutation"`` and ``"until_mutation"``) reset their repeat
+    memory as soon as any different mutating (non-``read_only``) Tool succeeds in between, so
+    normal ``run check -> edit file -> re-run check`` workflows are never falsely refused.
+    External-query tools (``"window"``) deduplicate across the full ``_LOOP_GUARD_TURNS`` window
+    even across local workspace edits.
     """
     graph = view.context.snapshot.graph
     if graph is None or not assistant.tool_calls:
@@ -2408,22 +2675,37 @@ def _repeated_search_calls(
         for item in op_entries
         if isinstance(item, ToolResultMessageEntry)
     }
-    returned: set[tuple[str, str]] = set()
-    failed: set[tuple[str, str]] = set()
-    for entry in prior:
-        for call in entry.tool_calls:
-            key = _call_signature(call)
-            if outcomes.get(call.id) in _LOOP_GUARD_FAILED_OUTCOMES:
-                failed.add(key)
-            elif call.name in _LOOP_GUARD_TOOLS:
-                returned.add(key)
+    guards = repeat_guards or {}
     repeated: dict[str, str] = {}
     for call in assistant.tool_calls:
         key = _call_signature(call)
-        if key in failed:
-            repeated[call.id] = "failed"
-        elif key in returned:
-            repeated[call.id] = "returned"
+        guard: RepeatGuard = guards.get(call.name, "failed_until_mutation")
+        for entry in reversed(prior):
+            matched_reason: str | None = None
+            mutated_workspace = False
+            for prior_call in entry.tool_calls:
+                prior_key = _call_signature(prior_call)
+                outcome = outcomes.get(prior_call.id)
+                if prior_key == key:
+                    if outcome in _LOOP_GUARD_FAILED_OUTCOMES:
+                        matched_reason = "failed"
+                        break
+                    if guard in {"window", "until_mutation"}:
+                        matched_reason = "returned"
+                        break
+                elif (
+                    guard != "window"
+                    and prior_call.name not in read_only_tools
+                    and outcome == "succeeded"
+                ):
+                    mutated_workspace = True
+            if matched_reason is not None:
+                repeated[call.id] = matched_reason
+                break
+            if mutated_workspace:
+                # A different mutating tool succeeded more recently than anything earlier in
+                # the window, so local workspace state has moved on.
+                break
     if read_only_tools and len(previous) >= _STAGNATION_WINDOW_TURNS - 1:
         window_prior = previous[-(_STAGNATION_WINDOW_TURNS - 1) :]
         window_call_lists = [
@@ -2450,6 +2732,7 @@ def _turn_cycle_trip(
     assistant: AssistantTurn,
     *,
     read_only_tools: frozenset[str] = frozenset(),
+    repeat_guards: Mapping[str, RepeatGuard] | None = None,
 ) -> str:
     """Failure detail when the tail of the current operation is an exact repeating turn cycle.
 
@@ -2468,7 +2751,10 @@ def _turn_cycle_trip(
         if isinstance(item, AssistantMessageEntry) and item.tool_calls
     ]
     signatures.append(tuple(_call_signature(call) for call in assistant.tool_calls))
-    read_only_or_guarded = read_only_tools | _LOOP_GUARD_TOOLS
+    window_guarded = frozenset(
+        name for name, guard in (repeat_guards or {}).items() if guard != "failed_until_mutation"
+    )
+    read_only_or_guarded = read_only_tools | window_guarded
     for period in range(1, _CYCLE_MAX_PERIOD + 1):
         if len(signatures) < period * _CYCLE_READ_ONLY_MULTI_REPEATS:
             continue

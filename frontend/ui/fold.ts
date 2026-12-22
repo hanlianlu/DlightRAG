@@ -30,6 +30,8 @@ interface FoldView {
   /** The step this fold stands for, so a search can walk back to it; the same value the steps
    *  drawn by hand carry in `data-sequence`, key included. */
   sequence?: number | symbol;
+  /** The tool result message sequence (what RunFinding.sequence points to for tool findings). */
+  resultSequence?: number | symbol;
   /** The Tool call this fold stands for, so the Run timeline can name its row from the outside. */
   callId?: string;
   /** What kind of step this is, so the Run timeline can find the row it came from. */
@@ -51,6 +53,7 @@ export function foldView({
   className = '',
   as = 'li',
   sequence,
+  resultSequence,
   callId,
   stepKind,
   prefix = nothing,
@@ -79,6 +82,7 @@ export function foldView({
   // the one drawn as `li`; anything else gets a box that looks the same.
   return as === 'li'
     ? html`<li class="${styles.step} ${tone} ${className}" data-sequence=${sequence ?? nothing}
+            data-result-sequence=${resultSequence ?? nothing}
             data-call-id=${callId ?? nothing} data-step-kind=${stepKind ?? nothing}>${inside}</li>`
     : inside;
 }

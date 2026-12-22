@@ -182,8 +182,10 @@ export function runDurationMs(
 export interface RunLedgerRow {
   readonly agent: string;
   readonly main: boolean;
-  /** What the server calls it: the Run's own agent's label is 'main', a child's its objective. */
+  /** Short display title or label for this agent: 'main' for the Run's own agent, explicit child title or objective. */
   readonly label: string | null;
+  /** Full original objective when known, kept for hover tooltips when `label` is shortened. */
+  readonly objective: string | null;
   /** Where the roster says it stands; null for an agent the roster page has not named. */
   readonly status: string | null;
   /** Who stopped it, when a cancellation states one; null otherwise. */
@@ -268,7 +270,12 @@ export function ledgerRows(
     rows.push({
       agent: agent.agent,
       main,
-      label: agent.label,
+      label: main ? MAIN_AGENT : (roster?.title || agent.label || roster?.objective || null),
+      objective: main
+        ? null
+        : (roster?.title
+          ? (roster.objective ?? (agent.label || null))
+          : (agent.label || roster?.objective || null)),
       status,
       cancellationOrigin: roster?.cancellationOrigin ?? null,
       running,
@@ -314,7 +321,8 @@ function rosterOnlyRow(
   return {
     agent: row.childSessionId,
     main,
-    label: main ? MAIN_AGENT : row.objective ?? null,
+    label: main ? MAIN_AGENT : (row.title ?? row.objective ?? null),
+    objective: main ? null : (row.objective ?? null),
     status,
     cancellationOrigin: row.cancellationOrigin,
     running,

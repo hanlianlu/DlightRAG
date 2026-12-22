@@ -1542,6 +1542,7 @@ async def test_runtime_cache_decodes_thousand_entry_history_once_across_many_reg
         fencing_epoch=1,
         holder="run",
         provider_attempt_limit=attempts,
+        provider_retry_backoff_seconds=0.0,
     )
     accepted = await runtime.accept(
         session_id=session_id,
@@ -3371,6 +3372,7 @@ def _bash_tool() -> AgentTool:
         name="bash",
         description="bash",
         input_model=_Args,
+        repeat_guard="until_mutation",
         execute=_tool,
     )
 
@@ -3449,12 +3451,30 @@ async def test_identical_refusals_past_the_limit_stop_the_run_instead_of_floodin
 
 @pytest.mark.asyncio
 async def test_refusals_alternating_between_two_calls_stop_the_run() -> None:
-    """A, B, A, B: each turn is refused against the other's, so no one digest ever repeats."""
-    a, b = "command a", "command b"
-    calls = [ToolCall(f"call-{i}", "bash", {"value": (a, b)[i % 2]}) for i in range(6)]
-    final, effects, entries = await _drive_bash_turns(
-        [_assistant(call) for call in calls] + [_assistant(text="done")]
+    """A, B, A, B on a window-guarded tool: each turn is refused against the other's."""
+    search = AgentTool(
+        name="search_web",
+        description="search",
+        input_model=_Args,
+        read_only=True,
+        repeat_guard="window",
+        execute=_tool,
     )
+    a, b = "query a", "query b"
+    calls = [ToolCall(f"call-{i}", "search_web", {"value": (a, b)[i % 2]}) for i in range(6)]
+    effects = _Effects([_assistant(call) for call in calls] + [_assistant(text="done")])
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, search)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="alternating-window",
+        content="question",
+        plan=_plan(search),
+    )
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    entries = list((await store.load(session_id)).entries)
     assert isinstance(final.state, OperationFailed)
     assert final.state.kind == "repeated_call_loop"
     assert len(effects.tool_attempts) == 2
@@ -3462,6 +3482,257 @@ async def test_refusals_alternating_between_two_calls_stop_the_run() -> None:
         entry.result.outcome for entry in entries if isinstance(entry, ToolResultMessageEntry)
     ]
     assert outcomes.count("repeated_call") == 3
+
+
+@pytest.mark.asyncio
+async def test_workspace_mutation_resets_local_repeat_guard_but_not_window_guard() -> None:
+    """Editing a file lets the agent re-run a previously failing/succeeded bash check and
+    re-read a previously missing file, while an external window-guarded search still dedupes."""
+    bash = _bash_tool()
+    edit = AgentTool(name="edit", description="edit", input_model=_Args, execute=_tool)
+    search = AgentTool(
+        name="search_web",
+        description="search",
+        input_model=_Args,
+        read_only=True,
+        repeat_guard="window",
+        execute=_tool,
+    )
+
+    class FailFirstBash(_Effects):
+        def __init__(self, turns: list[AssistantTurn]) -> None:
+            super().__init__(turns)
+            self.bash_runs = 0
+
+        async def execute_tool(
+            self,
+            context: RuntimeContext,
+            item: ToolBatchItem,
+            arguments: Mapping[str, Any],
+            attempt_id: AttemptId,
+            emit_ephemeral: Any,
+            in_source_order: Any = None,
+        ) -> ToolEffectResult[dict[str, Any]]:
+            self.tool_attempts.append(attempt_id)
+            failed = False
+            if item.tool_name == "bash":
+                self.bash_runs += 1
+                failed = self.bash_runs == 1
+            return ToolEffectResult(
+                ToolResultEntry.text(
+                    tool_name=item.tool_name,
+                    call_id=item.call_id,
+                    outcome="failed" if failed else "succeeded",
+                    text=f"{item.tool_name}:{'failed' if failed else 'succeeded'}",
+                ),
+                host_delta=None,
+            )
+
+    effects = FailFirstBash(
+        [
+            _assistant(ToolCall("s1", "search_web", {"value": "onc 10-k"})),
+            _assistant(ToolCall("b1", "bash", {"value": "pytest"})),
+            _assistant(ToolCall("e1", "edit", {"value": "fix.py"})),
+            _assistant(ToolCall("b2", "bash", {"value": "pytest"})),
+            _assistant(ToolCall("s2", "search_web", {"value": "onc 10-k"})),
+            _assistant(text="all verified"),
+        ]
+    )
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, bash, edit, search)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="mutation-reset",
+        content="question",
+        plan=_plan(bash, edit, search),
+    )
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    results = [
+        (e.result.call_id, e.result.outcome)
+        for e in (await store.load(session_id)).entries
+        if isinstance(e, ToolResultMessageEntry)
+    ]
+    assert results == [
+        ("s1", "succeeded"),
+        ("b1", "failed"),
+        ("e1", "succeeded"),
+        ("b2", "succeeded"),
+        ("s2", "repeated_call"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_turn_ceiling_grants_graceful_tool_free_wrap_up_turn() -> None:
+    """Reaching max_turns while requesting tools does not hard-kill: paired synthetic refusals
+    settle and one wrap-up turn synthesizes the gathered work cleanly."""
+    tool = _agent_tool()
+    seen_wrap_up: list[bool] = []
+
+    class CaptureWrapUp(_Effects):
+        async def assemble_request(
+            self, context: RuntimeContext, *, compaction_declined: bool = False
+        ) -> AssembledRequest | CompactionRequired:
+            seen_wrap_up.append(bool(getattr(context.state, "wrap_up", False)))
+            return await super().assemble_request(context, compaction_declined=compaction_declined)
+
+    effects = CaptureWrapUp(
+        [
+            _assistant(ToolCall("c1", tool.name, {"value": "first"})),
+            _assistant(ToolCall("c2", tool.name, {"value": "second"})),
+            _assistant(text="Final synthesized report from gathered evidence."),
+        ]
+    )
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = AgentSessionRuntime(
+        repository=store,
+        effects=effects,
+        tools=[tool],
+        fencing_epoch=1,
+        holder="run",
+        max_turns=2,
+        provider_retry_backoff_seconds=0.0,
+    )
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="graceful-wrap-up",
+        content="research",
+        plan=_plan(tool),
+    )
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    assert seen_wrap_up == [False, False, True]
+    assert len(effects.tool_attempts) == 1
+    results = [
+        (e.result.call_id, e.result.outcome)
+        for e in (await store.load(session_id)).entries
+        if isinstance(e, ToolResultMessageEntry)
+    ]
+    assert results == [("c1", "succeeded"), ("c2", "turn_budget_reached")]
+
+
+@pytest.mark.asyncio
+async def test_wrap_up_turn_still_requesting_tools_fails_as_turn_budget_exhausted() -> None:
+    """If the model ignores the wrap-up synthesis instruction and calls tools again, fail."""
+    tool = _agent_tool()
+    effects = _Effects(
+        [
+            _assistant(ToolCall("c1", tool.name, {"value": "first"})),
+            _assistant(ToolCall("c2", tool.name, {"value": "still calling"})),
+        ]
+    )
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = AgentSessionRuntime(
+        repository=store,
+        effects=effects,
+        tools=[tool],
+        fencing_epoch=1,
+        holder="run",
+        max_turns=1,
+        provider_retry_backoff_seconds=0.0,
+    )
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="wrap-up-exhausted",
+        content="research",
+        plan=_plan(tool),
+    )
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationFailed)
+    assert final.state.kind == "turn_budget_exhausted"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_read_only_calls_coalesce_into_single_transaction() -> None:
+    """When adjacent read-only calls finish together, they commit in one atomic transaction
+    and jump straight to ReadyForProvider without a separate batch-completion commit."""
+    lookup = _batch_tool("lookup", read_only=True)
+    effects = _TimelineEffects(
+        [
+            _assistant(_call(0, "lookup"), _call(1, "lookup"), _call(2, "lookup")),
+            _assistant(text="done"),
+        ]
+    )
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    events: list[AgentSessionEvent] = []
+    runtime = _runtime(store, effects, lookup, events=events)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="coalesce-read-only",
+        content="question",
+        plan=_plan(lookup),
+    )
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    settled = [event for event in events if event.kind == "tool_result_committed"]
+    assert [event.data["call_id"] for event in settled] == ["c0", "c1", "c2"]
+    assert len({event.commit_sequence for event in settled}) == 1
+    assert not any(event.kind == "tool_batch_completed" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_retryable_provider_failure_backs_off_and_honors_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient provider retries sleep with bounded backoff and respect Retry-After."""
+    tool = _agent_tool()
+    slept: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    monkeypatch.setattr("dlightrag.engine.agent.session.runtime.asyncio.sleep", fake_sleep)
+
+    class FlakyProvider(_Effects):
+        def __init__(self) -> None:
+            super().__init__([_assistant(text="recovered")])
+            self.failures = [
+                ProviderAttemptFailed("rate limited", retryable=True, retry_after_seconds=4.5),
+                ProviderAttemptFailed("temporarily unavailable", retryable=True),
+            ]
+
+        async def call_provider(
+            self,
+            context: RuntimeContext,
+            request: RequestSnapshot,
+            attempt_id: AttemptId,
+            emit_ephemeral: Any,
+        ) -> AssistantTurn:
+            if self.failures:
+                raise self.failures.pop(0)
+            return await super().call_provider(context, request, attempt_id, emit_ephemeral)
+
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = AgentSessionRuntime(
+        repository=store,
+        effects=FlakyProvider(),
+        tools=[tool],
+        fencing_epoch=1,
+        holder="run",
+        provider_attempt_limit=3,
+        provider_retry_backoff_seconds=1.0,
+    )
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="retry-backoff",
+        content="question",
+        plan=replace(_plan(tool), provider_attempt_limit=3),
+    )
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    assert len(slept) == 2
+    assert slept[0] == 4.5
+    assert 1.6 <= slept[1] <= 2.4
 
 
 @pytest.mark.asyncio

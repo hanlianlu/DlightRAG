@@ -76,8 +76,8 @@ describe('the page of a child', () => {
       transcript: (agent) => (agent === null ? undefined : activityPage(says(40), {running: true})),
     });
     const dock = await mount(sourceFor().source, 800);
-    // A dock shorter than the page, so the page itself scrolls.
-    dock.style.height = '360px';
+    // A dock shorter than header + MIN_WINDOW, so the page itself scrolls.
+    dock.style.height = '220px';
     await waitFor(() => rows(dock).length === 2);
     rowFor(dock, 'a').click();
     await waitFor(() => title(dock) === 'objective a' && shown(dock).includes('Step 39'));
@@ -115,7 +115,7 @@ describe('the page of a child', () => {
     const dock = await mount(sourceFor().source, 420);
     await waitFor(() => rows(dock).length === 1);
     await openChild(dock, 'a');
-    await waitFor(() => shown(dock).includes('Reading a document'));
+    await waitFor(() => shown(dock).includes('Read document'));
     const box = pane(dock);
 
     // The reader opens the last step: its whole result lengthens the pane below where they stand.
@@ -184,9 +184,8 @@ describe('the page of a child', () => {
     const dock = await mount(sourceFor().source, 420);
     await waitFor(() => rows(dock).length === 1);
     await openChild(dock, 'a');
-    await waitFor(() => shown(dock).includes('Agent timeline · 40 steps'));
-    // Its activity is folded; the reader opens it, and it opens on the newest step.
-    session(dock).querySelector<HTMLDetailsElement>('details:has([data-activity-pane])')!.open = true;
+    await waitFor(() => shown(dock).includes('Step 39'));
+    // A settled child's activity opens directly on the newest step without an extra fold click.
     const box = pane(dock);
     await waitFor(() => box.scrollHeight > box.clientHeight + 100 && below(box) < 1);
     const stood = box.scrollTop;
@@ -348,7 +347,8 @@ describe('the Run overview panel', () => {
     expect(Math.round(band.getBoundingClientRect().height), 'the band is the switcher\'s own 44px')
       .to.equal(44);
     const column = dock.querySelector<HTMLElement>('[data-overview]')!.parentElement!;
-    const pane = dock.querySelector('dl-agent-switcher')!.parentElement!;
+    const pane = dock.querySelector('dl-agent-session')!.parentElement!;
+    expect(dock.querySelector('dl-agent-switcher') === null, 'no duplicate switcher beside the wide rail').to.equal(true);
     expect(column.getBoundingClientRect().width, 'the Run panel is the narrower column')
       .to.be.lessThan(pane.getBoundingClientRect().width);
     expect(column.getBoundingClientRect().right, 'the two columns meet without a gap')

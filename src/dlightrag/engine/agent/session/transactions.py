@@ -56,9 +56,12 @@ class SessionTransaction[HostDeltaT]:
     register_writes: tuple[RegisterWrite, ...] = ()
     expectations: tuple[RegisterExpectation, ...] = ()
     host_delta: HostDeltaSettlement[HostDeltaT] | None = None
+    host_deltas: tuple[HostDeltaSettlement[HostDeltaT], ...] = ()
     advances_durable_progress: bool = False
 
     def __post_init__(self) -> None:
+        if self.host_delta is not None and self.host_deltas:
+            raise ValueError("a Session transaction cannot specify both host_delta and host_deltas")
         if not self.entries and not self.register_writes:
             raise ValueError("a Session transaction requires at least one mutation")
         expectation_refs = [expectation.ref for expectation in self.expectations]
@@ -112,6 +115,15 @@ class SessionTransaction[HostDeltaT]:
             if not advances:
                 raise ValueError("an Entry transaction must advance a Lane Head")
 
+    @property
+    def settlements(self) -> tuple[HostDeltaSettlement[HostDeltaT], ...]:
+        """All Host delta settlements carried by this transaction, in source order."""
+        if self.host_deltas:
+            return self.host_deltas
+        if self.host_delta is not None:
+            return (self.host_delta,)
+        return ()
+
     @classmethod
     def from_parts(
         cls,
@@ -120,16 +132,19 @@ class SessionTransaction[HostDeltaT]:
         register_writes: Sequence[RegisterWrite] = (),
         expectations: Sequence[RegisterExpectation] = (),
         host_delta: HostDeltaSettlement[HostDeltaT] | None = None,
+        host_deltas: Sequence[HostDeltaSettlement[HostDeltaT]] = (),
         advances_durable_progress: bool | None = None,
     ) -> SessionTransaction[HostDeltaT]:
         frozen_entries = tuple(entries)
+        frozen_deltas = tuple(host_deltas)
         return cls(
             entries=frozen_entries,
             register_writes=tuple(register_writes),
             expectations=tuple(expectations),
             host_delta=host_delta,
+            host_deltas=frozen_deltas,
             advances_durable_progress=(
-                bool(frozen_entries or host_delta)
+                bool(frozen_entries or host_delta or frozen_deltas)
                 if advances_durable_progress is None
                 else advances_durable_progress
             ),

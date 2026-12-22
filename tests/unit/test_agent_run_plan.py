@@ -114,3 +114,31 @@ def test_agent_tool_plan_pins_compactable_and_defaults_legacy_payloads_to_true()
     legacy_payload = compactable.canonical_payload()
     legacy_payload["tools"][0].pop("compactable")
     assert AgentRunPlan.from_payload(legacy_payload).tools[0].compactable is True
+
+
+def test_agent_tool_plan_pins_repeat_guard_and_defaults_legacy_payloads() -> None:
+    default_plan = AgentRunPlan.from_tools(
+        (AgentTool("read", "Read file.", SearchArgs, execute=_execute),),
+        model_role="query",
+        context_policy_revision="policy-1",
+    )
+    window_plan = AgentRunPlan.from_tools(
+        (
+            AgentTool(
+                "read",
+                "Read file.",
+                SearchArgs,
+                execute=_execute,
+                repeat_guard="window",
+            ),
+        ),
+        model_role="query",
+        context_policy_revision="policy-1",
+    )
+    assert default_plan.digest != window_plan.digest
+    assert window_plan.tools[0].repeat_guard == "window"
+    assert AgentRunPlan.from_payload(window_plan.canonical_payload()) == window_plan
+    assert "repeat_guard" not in default_plan.canonical_payload()["tools"][0]
+    assert AgentRunPlan.from_payload(default_plan.canonical_payload()).tools[0].repeat_guard == (
+        "failed_until_mutation"
+    )

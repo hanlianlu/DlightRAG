@@ -144,6 +144,13 @@
     min-inline-size: 0;
   }
 
+  .verbAction {
+    color: var(--color-text-primary);
+    flex: none;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
   .thinkingPreview {
     flex: 1 1 0;
     min-inline-size: 0;
@@ -190,17 +197,14 @@
     background: var(--color-danger);
   }
 
-  /* The bounded subject a Tool reported (a query, a URL, a command): the Tool's own label, not its
-     raw argument or result payload, and never a substitute for its result. It sits beside the verb
-     and the result excerpt and truncates its own overflow, so a long subject cannot push either off
-     the row. */
+  /* The bounded subject sits cleanly inline beside the verb on one scannable baseline, truncating
+     gracefully before the right-aligned duration waterfall. */
   .subject {
-    display: inline-block;
-    margin-inline-start: var(--space-tight);
-    max-width: 100%;
+    flex: 1 1 0;
+    font-family: var(--font-mono);
+    min-inline-size: 0;
     overflow: hidden;
     text-overflow: ellipsis;
-    vertical-align: bottom;
     white-space: nowrap;
   }
 

@@ -26,6 +26,7 @@ type ToolResultOutcome = Literal[
     "plan_denied",
     "truncated_arguments",
     "repeated_call",
+    "turn_budget_reached",
 ]
 type JsonValue = Any
 

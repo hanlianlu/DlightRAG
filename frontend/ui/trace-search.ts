@@ -1,6 +1,6 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 /** The box a reader types into when they remember words and not where they were.
-
+ *
  * It owns the text and the pause after typing, so nothing outside can redraw what a reader is
  * writing and eat the space between two words. What is done with the words is the dock's, because
  * the answer narrows the dock's own panes rather than adding anything of its own.
@@ -8,6 +8,7 @@
 
 import {msg} from '@lit/localize';
 import {html, nothing, type TemplateResult} from 'lit';
+import {icon} from '../design-system/index.ts';
 import {raise} from '../lib/dom.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import styles from '../styles/trace-search.module.css';
@@ -64,12 +65,22 @@ export class DlTraceSearch extends LightElement {
     if (this.source === null) return nothing;
     return html`
       <div class=${styles.searchRow}>
-        <input class="dl-input ${styles.searchInput}" type="search" .value=${this.#query}
-               placeholder=${msg('Search every agent of this Run', {id: 'tracesPanel.search'})}
-               aria-label=${msg('Search every agent of this Run', {id: 'tracesPanel.search'})}
-               @input=${this.#typed}>
-        <button type="button" class="dl-btn ${styles.searchClear}" ?hidden=${this.#query === ''}
-                @click=${this.#cleared}>${msg('Clear', {id: 'tracesPanel.searchClear'})}</button>
+        <div class="dl-search-field ${styles.searchField}">
+          <span class="dl-search-field-icon" aria-hidden="true">${icon('search', {size: 'sm'})}</span>
+          <input class="dl-input" type="search" .value=${this.#query}
+                 placeholder=${msg('Search every agent of this Run', {id: 'tracesPanel.search'})}
+                 aria-label=${msg('Search every agent of this Run', {id: 'tracesPanel.search'})}
+                 @input=${this.#typed}>
+          <span class="dl-search-field-end">
+            <button type="button" class="dl-icon-button dl-icon-button--dense ${styles.searchClear}"
+                    ?hidden=${this.#query === ''}
+                    aria-label=${msg('Clear', {id: 'tracesPanel.searchClear'})}
+                    title=${msg('Clear', {id: 'tracesPanel.searchClear'})}
+                    @click=${this.#cleared}>
+              ${icon('close', {size: 'xs'})}
+            </button>
+          </span>
+        </div>
       </div>`;
   }
 

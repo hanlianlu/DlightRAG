@@ -139,6 +139,7 @@ def test_preparation_composes_closed_host_tools() -> None:
     names = {tool.name for tool in prepared.tools}
     assert "search_knowledge_base" in names
     assert "subagent_status" not in names
+    assert "message_subagent" not in names
 
 
 @pytest.mark.asyncio
@@ -349,12 +350,10 @@ def test_child_preparation_excludes_every_parent_subagent_control() -> None:
     assert names.isdisjoint(
         {
             "spawn_agent",
-            "subagent_status",
             "wait_subagent",
             "read_subagent",
             "cancel_subagent",
-            "steer_subagent",
-            "continue_subagent",
+            "message_subagent",
             "reply_subagent",
         }
     )
@@ -1214,6 +1213,14 @@ async def test_a_declined_compaction_still_assembles_the_request(tmp_path: Path)
     )
     assert isinstance(declined, RequestSnapshot)
     assert declined.turn_number == 4
+    assert declined.tool_choice == "auto"
+
+    runtime_context.state = MagicMock(turn_count=4, wrap_up=True)
+    wrap_up_req = await orchestrator.assemble_runtime_request(
+        run, runtime_context, compaction_declined=True
+    )
+    assert isinstance(wrap_up_req, RequestSnapshot)
+    assert wrap_up_req.tool_choice == "none"
 
 
 async def _request_messages(orchestrator: RunOrchestrator, run: Any) -> str:

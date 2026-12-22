@@ -20,22 +20,6 @@
     padding: var(--space-component) var(--space-related);
   }
 
-  /* A row that does not wrap holds counts and durations: a note may break a word anywhere, and these must not be
-     squeezed into pieces, so the row keeps its words whole. */
-  .toolbar {
-    align-items: center;
-    display: flex;
-    flex: none;
-    gap: var(--space-tight);
-    min-height: var(--size-button);
-    overflow-wrap: normal;
-    padding-inline: var(--space-related);
-  }
-
-  .live {
-    color: var(--color-accent-text);
-  }
-
   /* ── The two columns, and the narrow fallback ── */
 
   .widePane {

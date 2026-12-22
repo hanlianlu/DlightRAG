@@ -67,7 +67,9 @@ def _page(
     if more and after is None:
         lines.append("Earlier messages not shown.")
     if status != "running":
-        lines.append("The child has settled; subagent_status returns its result.")
+        lines.append(
+            "The child has settled; its result arrives via settlement notification or wait_subagent."
+        )
     lines.extend(entries)
     if more and after is not None:
         last = kept[-1]["sequence"]

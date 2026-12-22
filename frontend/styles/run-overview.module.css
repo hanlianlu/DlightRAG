@@ -1,17 +1,7 @@
 /* Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0 */
 
-/* The Run overview (ui/run-overview.ts): the Run as a dossier under the Inspector's title band.
- *
- * One column, top to bottom: the composition bar and the legend that names it, the delivery card,
- * the agents' ledger (one row per agent, with each agent's span over the Run's clock), and what needs
- * attention. The panel is read at a dock's width — about 400 to 560px wide, and usable from 320px —
- * so every row wraps or truncates instead of pushing the column sideways: an objective ends in an
- * ellipsis with the whole text in its title, the ledger's numbers wrap under their lane, and the
- * delivery card's files take the width that is left.
- *
- * Everything is a design token; the bar's palette is stated per dimension, kinds by kind and agents
- * by a small repeating tint, and no meaning rests on a colour alone (the legend names every part,
- * and every mark is a word).
+/* The Run overview (ui/run-overview.ts): three focused design-system tabs (Agents, Quality,
+ * Overview) under the Inspector's compact summary band.
  */
 
 @layer features {
@@ -19,14 +9,60 @@
 
   dl-run-overview {
     display: block;
+    min-inline-size: 0;
   }
 
   .overview {
     display: flex;
     flex-direction: column;
+    gap: var(--space-tight);
+    min-inline-size: 0;
+    padding: var(--space-tight) var(--space-related) var(--space-related);
+  }
+
+  /* ── Unified design-system tab bar ── */
+
+  .tabBarWrap {
+    min-inline-size: 0;
+  }
+
+  .tabs {
+    inline-size: 100%;
+  }
+
+  .tab {
+    align-items: center;
+    display: inline-flex;
+    gap: var(--space-3xs);
+    justify-content: center;
+    padding-inline: var(--space-tight);
+  }
+
+  .tabLabel {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tabCount {
+    color: var(--color-text-muted);
+    flex: none;
+    font-size: var(--font-size-caption);
+    font-variant-numeric: tabular-nums;
+    line-height: var(--line-height-control);
+  }
+
+  .tabCount[data-tone='alert'] {
+    color: var(--color-danger);
+    font-weight: 600;
+  }
+
+  .panel {
+    display: flex;
+    flex-direction: column;
     gap: var(--space-component);
     min-inline-size: 0;
-    padding: var(--space-component) var(--space-related) var(--space-related);
   }
 
   .section {
@@ -50,15 +86,6 @@
     text-transform: uppercase;
   }
 
-  .sectionCount {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-caption);
-    font-variant-numeric: tabular-nums;
-    line-height: var(--line-height-control);
-  }
-
-  /* A quiet line's type, ink and wrapping are the design system's `.dl-note`; this only takes the paragraph's
-     own margin away. */
   .note {
     margin: 0;
   }
@@ -101,9 +128,6 @@
     outline-offset: 2px;
   }
 
-  /* The Run's shape as one strip: each part is its count, the parts share rounded ends, and every
-     part names itself on hover. By kind the bar is decorative (the legend states it in words); by
-     agent each part is a button that opens that agent's page. */
   .bar {
     background: var(--color-bg-elevated);
     border-radius: var(--radius-pill);
@@ -123,9 +147,6 @@
     position: relative;
   }
 
-  /* A six-pixel strip is a hard thing to point at: the part answers a press well above and below it
-     (three-quarters of a rem each way takes the 6px strip past the product's 24px target floor), and
-     the tip it opens then sits in that space. */
   .barPart::before {
     content: '';
     inset-block: -0.75rem;
@@ -133,18 +154,12 @@
     position: absolute;
   }
 
-  /* The agent on show is already stated by the switcher line and by the page beside this dossier, so
-     a part that is always current wears no permanent selection token: `aria-current` carries it for
-     assistive tech, and the eye gets the same part as every other one until hover or focus. The
-     `--color-selected-row` token stays for lists where selection is an optional mode (conversations). */
   .barPart:focus-visible {
     outline: 2px solid var(--focus-ring-color);
     outline-offset: 2px;
     z-index: 2;
   }
 
-  /* The name a part states when a reader points at it or tabs to it: one line above the strip, never
-     moving the dossier, with the first and last parts pinned inside the bar's ends. */
   .barTip {
     background: var(--color-bg-elevated);
     border: 1px solid var(--color-border-subtle);
@@ -220,10 +235,6 @@
     background: var(--color-accent-border);
   }
 
-  /* The agents' tints repeat after six: a Run's ledger is main plus a handful of children, and the
-     legend beside the bar names every segment, so a repeated tint is not a lost meaning. An identity
-     is not a verdict, so the palette stays in the accent and neutral ramps: a successful green or a
-     danger red would read as a judgement about the agent whose segment wears it. */
   .barPart[data-agent-tint='0'],
   .swatch[data-agent-tint='0'] {
     background: var(--color-accent-indicator);
@@ -286,6 +297,11 @@
     min-inline-size: 0;
     padding: var(--space-3xs) var(--space-inline);
     text-align: start;
+  }
+
+  .legendAgent[aria-current='true'] {
+    background: var(--color-selected-row);
+    color: var(--color-text-primary);
   }
 
   .legendAgent:focus-visible {
@@ -408,8 +424,6 @@
     white-space: nowrap;
   }
 
-  /* The Answer's attestation line carries its own top padding for the placements; inside a compact
-     Artifact row that padding is the row's gap already. */
   .artifact :global(.artifact-attestation) {
     padding-top: 0;
   }
@@ -471,11 +485,12 @@
     overflow-wrap: anywhere;
   }
 
-  /* ── The agents' ledger ── */
+  /* ── The agents' ledger (Master navigator) ── */
 
   .ledger {
     display: flex;
     flex-direction: column;
+    gap: var(--space-3xs);
     list-style: none;
     margin: 0;
     padding: 0;
@@ -488,9 +503,9 @@
   .ledgerRow {
     composes: hoverTint from './step-row.module.css';
     composes: focusRing from './step-row.module.css';
-    background: none;
+    background: transparent;
     border: 0;
-    border-block-start: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-control);
     color: inherit;
     cursor: pointer;
     display: flex;
@@ -498,12 +513,15 @@
     font: inherit;
     gap: var(--space-3xs);
     inline-size: 100%;
-    padding: var(--space-tight) 0;
+    padding: var(--space-inline) var(--space-tight);
     text-align: start;
   }
 
-  .ledgerItem:first-child .ledgerRow {
-    border-block-start: 0;
+  /* Clear master-detail active indicator using the design system's selected-row and accent tokens. */
+  .ledgerRow[aria-current='true'],
+  .ledgerRow[aria-current='true']:hover {
+    background: var(--color-selected-row);
+    box-shadow: inset 2px 0 0 var(--color-accent-action);
   }
 
   .rowHead {
@@ -519,7 +537,7 @@
   }
 
   .rowName {
-    color: var(--color-text-primary);
+    color: var(--color-text-secondary);
     flex: 1;
     font-size: var(--font-size-detail);
     line-height: var(--line-height-control);
@@ -527,6 +545,11 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .ledgerRow[aria-current='true'] .rowName {
+    color: var(--color-text-primary);
+    font-weight: 500;
   }
 
   .rowState {
@@ -541,17 +564,14 @@
     color: var(--color-danger);
   }
 
-  /* The lane: the Run's clock as one thin track, the agent's own span on it, and a dot per decision
-     the agent's steps state. It is aria-hidden, and the row's words state the same marks. */
   .laneRow {
     display: block;
-    padding-inline-end: var(--space-related);
   }
 
   .lane {
     background: var(--color-bg-elevated);
     border-radius: var(--radius-pill);
-    block-size: 4px;
+    block-size: 3px;
     display: block;
     position: relative;
   }
@@ -577,8 +597,8 @@
 
   .laneDot {
     border-radius: var(--radius-circle);
-    block-size: 6px;
-    inline-size: 6px;
+    block-size: 5px;
+    inline-size: 5px;
     inset-block-start: 50%;
     position: absolute;
     translate: -50% -50%;
@@ -613,22 +633,17 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .metric[data-mark='failed'] {
-    color: var(--color-danger);
-  }
-
-  .metric[data-mark='degraded'],
-  .metric[data-mark='redirect'] {
-    color: var(--color-accent-text);
-  }
-
-  /* A separator is a word to a screen reader's contrast check even when it is decorative to the
-     eye, so it wears the muted ink rather than the subtle one. */
   .metricSeparator {
     color: var(--color-text-muted);
   }
 
-  /* ── Run quality: one calm line, with the technical details folded away ── */
+  .olderRow {
+    display: flex;
+    justify-content: center;
+    padding-block-start: var(--space-inline);
+  }
+
+  /* ── Quality tab: direct severity filter pills + findings list ── */
 
   .qualityLine {
     align-items: baseline;
@@ -651,47 +666,56 @@
     color: var(--color-success);
   }
 
-  /* The expanded triage detail is self-contained: a bounded, focusable scroll region under the calm
-     line, so opening it never grows the dossier past its own head and line (the same shape the
-     activity pane uses for a long transcript). The disclosure above it is the design system's text
-     action, placed by the section head's trailing slot. */
-  .qualityDetails {
-    composes: focusRing from './step-row.module.css';
-    border-block-start: 1px solid var(--color-border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-tight);
-    margin-block-start: var(--space-tight);
-    max-block-size: min(22rem, 45vh);
-    min-inline-size: 0;
-    overscroll-behavior: contain;
-    overflow-y: auto;
-    padding-block-start: var(--space-tight);
-    scrollbar-gutter: stable;
-  }
-
-  /* The class sets a display, so it has to give the hidden attribute back its meaning. */
-  .qualityDetails[hidden] {
-    display: none;
-  }
-
   .counts {
     display: flex;
     flex-wrap: wrap;
-    gap: var(--space-inline) var(--space-tight);
+    gap: var(--space-inline);
   }
 
   .countChip {
+    align-items: center;
+    background: transparent;
     border: 1px solid var(--color-border-subtle);
     border-radius: var(--radius-pill);
     color: var(--color-text-muted);
+    cursor: pointer;
+    display: inline-flex;
+    font: inherit;
     font-size: var(--font-size-caption);
+    font-variant-numeric: tabular-nums;
     line-height: var(--line-height-control);
-    padding-inline: var(--space-inline);
+    min-block-size: var(--size-target-min);
+    padding: 0 var(--space-tight);
+    transition:
+      background var(--duration-control) var(--easing-standard),
+      border-color var(--duration-control) var(--easing-standard),
+      color var(--duration-control) var(--easing-standard);
     white-space: nowrap;
   }
 
+  .countChip:hover {
+    background: var(--color-bg-hover);
+    color: var(--color-text-primary);
+  }
+
+  .countChip:focus-visible {
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: 2px;
+  }
+
+  .countChip[aria-pressed='true'] {
+    background: var(--color-action-bg-subtle);
+    border-color: var(--color-action-border);
+    color: var(--color-accent-text);
+  }
+
   .countChip[data-count-mark='failed'] {
+    border-color: var(--color-danger);
+    color: var(--color-danger);
+  }
+
+  .countChip[data-count-mark='failed'][aria-pressed='true'] {
+    background: var(--color-selected-row);
     border-color: var(--color-danger);
     color: var(--color-danger);
   }
@@ -727,7 +751,7 @@
     font: inherit;
     gap: var(--space-3xs);
     inline-size: 100%;
-    padding: var(--space-tight) 0;
+    padding: var(--space-tight) var(--space-inline);
     text-align: start;
   }
 
@@ -783,8 +807,6 @@
     white-space: nowrap;
   }
 
-  /* One decision mark, named on a row that also states it as a badge: the word is the mark, the
-     border and ink only repeat it. */
   .mark {
     border: 1px solid var(--color-border-subtle);
     border-radius: var(--radius-pill);

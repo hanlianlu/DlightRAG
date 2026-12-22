@@ -240,7 +240,11 @@ class ContextAssembler:
         evidence: EvidenceLedger,
         working: WorkingContextProjection,
     ) -> int:
-        """Measure the request about to be sent, and remember it for the next anchor.
+        """Measure the request about to be sent, and remember it for the next anchor."""
+        return self.accounted_tokens_for(self._compose_control_turn(evidence, working))
+
+    def accounted_tokens_for(self, composed: ComposedTurn) -> int:
+        """Record one already-composed turn's measurement as the next provider anchor.
 
         Only request assembly calls this. The remembered measure is the one the
         provider is about to answer, so only this path may record it: a measurement
@@ -248,10 +252,13 @@ class ContextAssembler:
         instance) would make the next anchor compare a billed count against
         something the provider never saw.
         """
-        messages = self._compose_control_turn(evidence, working).messages
-        measured = estimate_messages_tokens(messages)
+        measured = (
+            composed.measured_tokens
+            if composed.measured_tokens is not None
+            else estimate_messages_tokens(composed.messages)
+        )
         self._last_measured_tokens = measured
-        self._last_measured_had_pixels = carries_pixels(messages)
+        self._last_measured_had_pixels = carries_pixels(composed.messages)
         return measured + self._estimated_bias_tokens
 
     def corrected_input_tokens(
@@ -303,15 +310,15 @@ class ContextAssembler:
         messages: list[dict[str, Any]],
         *,
         additional_input_tokens: int = 0,
+        measured_tokens: int | None = None,
     ) -> int | None:
         """Preflight one exact model request and return its provider output cap."""
         if additional_input_tokens < 0:
             raise ValueError("additional_input_tokens cannot be negative")
-        input_tokens = (
-            estimate_messages_tokens(messages)
-            + additional_input_tokens
-            + self._estimated_bias_tokens
+        base_tokens = (
+            measured_tokens if measured_tokens is not None else estimate_messages_tokens(messages)
         )
+        input_tokens = base_tokens + additional_input_tokens + self._estimated_bias_tokens
         self._check_input_tokens(input_tokens)
         return self._context_policy.output_allowance(
             self._model_profile,
@@ -406,7 +413,12 @@ class ContextAssembler:
         stable = sum(
             len(item.messages) for item in contributions if item.authority in _STABLE_AUTHORITIES
         )
-        return ComposedTurn(messages=list(projected.messages), stable_prefix=stable)
+        messages = list(projected.messages)
+        return ComposedTurn(
+            messages=messages,
+            stable_prefix=stable,
+            measured_tokens=estimate_messages_tokens(messages),
+        )
 
     def _check_input_tokens(self, input_tokens: int) -> None:
         if input_tokens > self._input_limit:

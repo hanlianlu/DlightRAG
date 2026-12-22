@@ -857,13 +857,18 @@ class PGAgentSessionRepository:
                         last_entry_sequence + 1 + len(transaction.entries),
                     )
                 )
-                if transaction.host_delta is not None:
-                    settlement = transaction.host_delta
+                settlements = transaction.settlements
+                last_evidence_index = max(
+                    (idx for idx, item in enumerate(settlements) if item.value.evidence),
+                    default=-1,
+                )
+                for idx, settlement in enumerate(settlements):
                     await self._write_host_update(
                         conn,
                         session_id,
                         settlement.intent_id,
                         settlement.value,
+                        write_evidence=idx == last_evidence_index,
                     )
                     if settlement.value.memory_operation is not None:
                         await guard_payload(
@@ -893,9 +898,7 @@ class PGAgentSessionRepository:
                     owner_id=self._owner_id,
                     run_id=self._run_id,
                     entries=transaction.entries,
-                    update=(
-                        transaction.host_delta.value if transaction.host_delta is not None else None
-                    ),
+                    updates=tuple(item.value for item in settlements),
                 )
                 await self._insert_entries(conn, session_id, transaction.entries, entry_sequences)
                 await self._write_registers(
@@ -1218,18 +1221,21 @@ class PGAgentSessionRepository:
         session_id: SessionId,
         intent_id: IntentId,
         update: EffectHostUpdate,
+        *,
+        write_evidence: bool = True,
     ) -> str:
-        await _write_evidence_identities(
-            conn,
-            owner_id=self._owner_id,
-            run_id=self._run_id,
-            writes=await _changed_ledger_snapshots(
+        if write_evidence and update.evidence:
+            await _write_evidence_identities(
                 conn,
                 owner_id=self._owner_id,
                 run_id=self._run_id,
-                writes=update.evidence,
-            ),
-        )
+                writes=await _changed_ledger_snapshots(
+                    conn,
+                    owner_id=self._owner_id,
+                    run_id=self._run_id,
+                    writes=update.evidence,
+                ),
+            )
         for resource in update.resources:
             await self._write_evidence_resource(conn, resource)
         await write_fetched_resources(

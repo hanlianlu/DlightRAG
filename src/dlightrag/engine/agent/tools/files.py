@@ -1079,6 +1079,7 @@ def bash_declaration() -> ToolDeclaration:
         input_model=BashArgs,
         replay_policy="never",
         contract_version=4,
+        repeat_guard="until_mutation",
     )
 
 

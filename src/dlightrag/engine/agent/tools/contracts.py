@@ -26,6 +26,8 @@ from dlightrag.engine.ai.messages import AssistantTurn, ToolChoice, ToolDefiniti
 from dlightrag.engine.ai.tokens import estimate_tokens
 from dlightrag.engine.sources import DeclaredSource
 
+type RepeatGuard = Literal["failed_until_mutation", "until_mutation", "window"]
+
 
 def declaration_tokens(
     definitions: Iterable[ToolDefinition | Mapping[str, Any]],
@@ -570,6 +572,15 @@ class ToolDeclaration:
     of this Tool before the retained tail. Tools whose results carry active
     instructions, goal criteria, or recalled user memory set ``compactable=False``
     so their results stay verbatim until Tier-2 summarization.
+
+    ``repeat_guard`` declares how the runtime's repeated-call guard treats verbatim
+    duplicate calls within its lookback window:
+    - ``"failed_until_mutation"`` (default): refuse verbatim retries of failed calls
+      until a mutating (non-``read_only``) Tool succeeds in between.
+    - ``"until_mutation"``: refuse verbatim retries of succeeded or failed calls
+      until a mutating Tool succeeds in between (e.g. shell commands).
+    - ``"window"``: refuse verbatim retries across the full lookback window even after
+      local workspace mutations (e.g. external web searches).
     """
 
     name: str
@@ -580,11 +591,14 @@ class ToolDeclaration:
     input_schema_digest: str = field(init=False)
     read_only: bool = False
     compactable: bool = True
+    repeat_guard: RepeatGuard = "failed_until_mutation"
     definition: ToolDefinition = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.replay_policy not in {"replayable", "never"}:
             raise ValueError("AgentTool replay policy must be replayable or never")
+        if self.repeat_guard not in {"failed_until_mutation", "until_mutation", "window"}:
+            raise ValueError("AgentTool repeat_guard is invalid")
         if self.contract_version < 1:
             raise ValueError("AgentTool contract_version must be positive")
         schema = self.input_model.model_json_schema(schema_generator=_ToolSchema)
@@ -605,6 +619,7 @@ class ToolDeclaration:
             contract_version=self.contract_version,
             read_only=self.read_only,
             compactable=self.compactable,
+            repeat_guard=self.repeat_guard,
             execute=execute,
         )
 
@@ -631,6 +646,7 @@ __all__ = [
     "EvidenceSourceFact",
     "ExecutedTurn",
     "OBSERVED_TRUNCATED_DETAIL",
+    "RepeatGuard",
     "ResourceAttachmentBytes",
     "ResourceCopy",
     "SourceOrder",

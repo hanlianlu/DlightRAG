@@ -129,6 +129,11 @@ const agentRows = (element: DlRunOverview): HTMLElement[] => [
   ...element.querySelectorAll<HTMLElement>('[data-agent-row]'),
 ];
 
+async function openTab(element: DlRunOverview, tab: 'agents' | 'quality' | 'summary'): Promise<void> {
+  element.querySelector<HTMLButtonElement>(`[data-overview-tab="${tab}"]`)!.click();
+  await element.updateComplete;
+}
+
 const wideObjective = Array.from({length: 14}, (_, index) => `objective word ${index}`).join(' ');
 
 /** The harness the panel is drawn in: a dock's own width, on the product's page. */
@@ -177,6 +182,7 @@ it('keeps the column inside a dock-wide panel, with the Run\'s parts proportiona
       tool_time_ms: 0,
     },
   }));
+  await openTab(element, 'summary');
   const box = element.getBoundingClientRect();
   expect(box.width).to.be.at.most(400.5);
   expect(element.scrollWidth, 'nothing pushes the column sideways').to.be.at.most(element.clientWidth + 1);
@@ -245,33 +251,39 @@ it('keeps every press a finger can find, and the numbers readable, from 320px up
   });
   for (const width of [400, 320]) {
     const element = await drawn(busy, width);
-    element.querySelector<HTMLElement>('[data-dimension="agent"]')!.click();
-    await element.updateComplete;
-    // The panel's own controls, as the default surface draws them: the two dimension toggles, the
-    // agent legend buttons, the ledger rows, and the quality disclosure. (The delivery record's
-    // disclosure is the Answer's own control, and is tested where it lives.)
     const visible = (selector: string): HTMLElement[] => [...element.querySelectorAll<HTMLElement>(selector)]
       .filter((control) => control.getClientRects().length > 0);
-    const controls = visible('button[data-dimension], [data-legend-agent], [data-agent-row], [data-quality-toggle]');
-    expect(controls.length).to.be.greaterThan(6);
-    for (const control of controls) {
+
+    // Tabs + agent ledger rows meet target-size floor and never overflow sideways.
+    for (const control of visible('[data-overview-tab], [data-agent-row]')) {
       const area = pressArea(control);
-      const name = control.dataset.dimension ?? control.dataset.agent ?? control.dataset.sequence ?? 'quality';
+      const name = control.dataset.overviewTab ?? control.dataset.agent ?? 'control';
       expect(area.height, `${width}px: ${name}`).to.be.at.least(23.5);
     }
-    // The finding rows are behind the quality disclosure, and are a finger's target there too.
-    element.querySelector<HTMLButtonElement>('[data-quality-toggle]')!.click();
-    await element.updateComplete;
-    const findings = visible('[data-finding]');
-    expect(findings.length).to.equal(2);
-    for (const finding of findings) {
-      expect(pressArea(finding).height, `${width}px: finding ${finding.dataset.sequence}`).to.be.at.least(23.5);
-    }
     expect(element.scrollWidth, `${width}px: no sideways scroll`).to.be.at.most(element.clientWidth + 1);
-    // The metrics line wraps instead of running out of the row.
     for (const metrics of element.querySelectorAll<HTMLElement>('[data-metrics]')) {
       expect(metrics.getBoundingClientRect().right).to.be.at.most(element.getBoundingClientRect().right + 1);
     }
+
+    // Quality tab: filter chips + finding rows meet target-size floor.
+    await openTab(element, 'quality');
+    const findings = visible('[data-filter], [data-finding]');
+    expect(findings.length).to.be.at.least(4);
+    for (const finding of findings) {
+      expect(pressArea(finding).height, `${width}px: quality control`).to.be.at.least(23.5);
+    }
+    expect(element.scrollWidth, `${width}px quality: no sideways scroll`).to.be.at.most(element.clientWidth + 1);
+
+    // Overview tab: dimension toggles + agent legend buttons meet target-size floor.
+    await openTab(element, 'summary');
+    element.querySelector<HTMLElement>('[data-dimension="agent"]')!.click();
+    await element.updateComplete;
+    const summaryControls = visible('button[data-dimension], [data-legend-agent]');
+    expect(summaryControls.length).to.be.at.least(4);
+    for (const control of summaryControls) {
+      expect(pressArea(control).height, `${width}px summary control`).to.be.at.least(23.5);
+    }
+    expect(element.scrollWidth, `${width}px summary: no sideways scroll`).to.be.at.most(element.clientWidth + 1);
     harness.replaceChildren();
   }
 });
@@ -300,76 +312,17 @@ function manyFindings(count: number): Record<string, unknown> {
   });
 }
 
-it('keeps the quality disclosure in the section head, over a bounded scroll region', async () => {
+it('shows interactive severity filter pills and findings directly inside the Quality tab', async () => {
   const element = await drawn(manyFindings(30));
+  await openTab(element, 'quality');
   const quality = element.querySelector<HTMLElement>('[data-quality]')!;
-  const head = quality.querySelector<HTMLElement>('[data-quality-head]')!;
-  const line = quality.querySelector<HTMLElement>('[data-quality-line]')!;
-  const toggle = quality.querySelector<HTMLButtonElement>('[data-quality-toggle]')!;
-  const details = quality.querySelector<HTMLElement>('#run-overview-quality-details')!;
-
-  // Section chrome: the control is the head's trailing element, on the head's own line, not a stray
-  // link under the calm sentence.
-  expect(toggle.parentElement === head, 'the toggle sits in the section head').to.equal(true);
-  expect(head.querySelector('#run-overview-quality') !== null).to.equal(true);
-  const headBox = head.getBoundingClientRect();
-  const toggleBox = toggle.getBoundingClientRect();
-  expect(toggleBox.top).to.be.at.least(headBox.top - 0.5);
-  expect(toggleBox.bottom).to.be.at.most(headBox.bottom + 0.5);
-  expect(headBox.right - toggleBox.right, 'trailing in the head row').to.be.at.most(1);
-  expect(toggleBox.bottom, 'not a lone row under the calm line')
-    .to.be.at.most(line.getBoundingClientRect().top + 0.5);
-  expect(pressArea(toggle).height).to.be.at.least(23.5);
-  const mark = toggle.querySelector<SVGElement>('svg')!;
-  const shut = getComputedStyle(mark).transform;
-  expect(getComputedStyle(mark).transitionProperty).to.contain('transform');
-
-  // Folded: the section is just its head and its calm line.
-  const collapsed = quality.getBoundingClientRect().height;
-  expect(details.hidden).to.equal(true);
-
-  toggle.click();
-  await element.updateComplete;
-  for (const animation of mark.getAnimations()) animation.finish();
-  expect(details.hidden).to.equal(false);
-  expect(toggle.getAttribute('aria-expanded')).to.equal('true');
-  expect(getComputedStyle(mark).transform, 'the primitive turns its own chevron').to.not.equal(shut);
-  expect(getComputedStyle(mark).transform).to.contain('-1');
-
-  // The expanded body is self-contained: bounded, scrolling within itself, and labelled for a
-  // keyboard reader who scrolls it.
-  const style = getComputedStyle(details);
-  expect(style.overflowY).to.equal('auto');
-  expect(style.overscrollBehavior).to.equal('contain');
-  const bound = Number.parseFloat(style.maxBlockSize);
-  expect(bound, 'bounded by the region rule').to.be.at.most(22 * 16 + 0.5);
-  expect(bound, 'and never past the viewport share').to.be.at.most(window.innerHeight * 0.45 + 0.5);
-  expect(details.getAttribute('role')).to.equal('region');
-  expect(details.getAttribute('tabindex')).to.equal('0');
-  expect(details.getAttribute('aria-label')).to.equal('Run details');
-  expect(details.scrollHeight, 'thirty findings scroll inside it').to.be.greaterThan(details.clientHeight + 50);
-  const regionBox = details.getBoundingClientRect();
-  expect(regionBox.height).to.be.at.most(bound + 0.5);
-  // The section is head + line + the region, not the whole list: opening it stays bounded.
-  const open = quality.getBoundingClientRect().height;
-  expect(open).to.be.at.most(headBox.height + line.getBoundingClientRect().height + regionBox.height + 24);
-  expect(open, 'the dossier does not grow past the region').to.be.lessThan(600);
-  expect(open).to.be.greaterThan(collapsed);
-
-  details.focus();
-  expect(document.activeElement === details, 'the region is focusable').to.equal(true);
-  details.scrollTop = 120;
-  expect(details.scrollTop, 'the reader can scroll it from the keyboard').to.be.greaterThan(0);
+  const filters = quality.querySelectorAll<HTMLButtonElement>('[data-filter]');
+  expect(filters.length).to.be.at.least(2);
+  expect(quality.querySelectorAll('[data-finding]').length).to.equal(30);
   expect(await seriousViolations(element)).to.deep.equal([]);
-
-  // Closing puts the section back to head and line.
-  toggle.click();
-  await element.updateComplete;
-  expect(details.hidden).to.equal(true);
-  expect(quality.getBoundingClientRect().height).to.be.closeTo(collapsed, 1);
 });
 
-it('makes the agent bar pressable with a ring, and marks the shown agent', async () => {
+it('makes the agent bar pressable with a ring, and highlights the active agent in the ledger and legend', async () => {
   const element = await drawn(overviewWire({
     agents: [
       {
@@ -387,62 +340,52 @@ it('makes the agent bar pressable with a ring, and marks the shown agent', async
     findings_total: 0,
   }));
   element.selected = 'child-1';
+  await element.updateComplete;
+
+  // In the Agents ledger (primary master navigator), the active agent clearly wears the selected-row fill.
+  const currentRow = element.querySelector<HTMLElement>('[data-agent-row][data-agent="child-1"]')!;
+  const otherRow = element.querySelector<HTMLElement>('[data-agent-row][data-agent="main"]')!;
+  expect(currentRow.getAttribute('aria-current')).to.equal('true');
+  expect(otherRow.hasAttribute('aria-current')).to.equal(false);
+  expect(getComputedStyle(currentRow).backgroundColor, 'active ledger row wears selected fill')
+    .to.not.equal(getComputedStyle(otherRow).backgroundColor);
+
+  // Hovering an unselected row lights it and restores it cleanly when the pointer moves off.
+  const rowBox = otherRow.getBoundingClientRect();
+  const baseOtherBg = getComputedStyle(otherRow).backgroundColor;
+  await sendMouse({type: 'move', position: [Math.round(rowBox.left + 8), Math.round(rowBox.top + rowBox.height / 2)]});
+  expect(getComputedStyle(otherRow).backgroundColor, 'hover lights an unselected row').to.not.equal(baseOtherBg);
+  await resetMouse();
+  expect(getComputedStyle(otherRow).backgroundColor).to.equal(baseOtherBg);
+
+  // Overview tab: agent bar parts are pressable above/below the strip and show focus ring.
+  await openTab(element, 'summary');
   element.querySelector<HTMLElement>('[data-dimension="agent"]')!.click();
   await element.updateComplete;
 
   const part = element.querySelector<HTMLElement>('[data-bar-segment][data-key="child-1"]')!;
   expect(part.tagName).to.equal('BUTTON');
   expect(part.getAttribute('aria-current')).to.equal('true');
-  // The strip is six pixels tall; the pointer target reaches above and below it.
   const box = part.getBoundingClientRect();
   const above = document.elementFromPoint(box.left + box.width / 2, box.top - 4);
   const below = document.elementFromPoint(box.left + box.width / 2, box.bottom + 4);
   expect(above === part || part.contains(above), 'the part answers above the strip').to.equal(true);
   expect(below === part || part.contains(below), 'and below it').to.equal(true);
 
-  // A keyboard reader who reaches the part sees the product's focus ring.
   part.focus({focusVisible: true});
   expect(part.matches(':focus-visible')).to.equal(true);
   expect(getComputedStyle(part).outlineStyle).to.equal('solid');
+  part.blur();
 
-  // The shown agent is stated for assistive tech — and for nobody else: a row that is always
-  // current must not wear the selection token the conversations list uses for a mode.
-  const currentRow = element.querySelector<HTMLElement>('[data-agent-row][data-agent="child-1"]')!;
-  const otherRow = element.querySelector<HTMLElement>('[data-agent-row][data-agent="main"]')!;
   const legendCurrent = element.querySelector<HTMLElement>('[data-legend-agent="child-1"]')!;
   const legendOther = element.querySelector<HTMLElement>('[data-legend-agent="main"]')!;
-  expect(currentRow.getAttribute('aria-current')).to.equal('true');
-  expect(otherRow.hasAttribute('aria-current')).to.equal(false);
   expect(legendCurrent.getAttribute('aria-current')).to.equal('true');
-
-  // No permanent fill on the current row or legend entry: the current and the other compute alike.
-  expect(getComputedStyle(currentRow).backgroundColor, 'no permanent selected fill on the row')
-    .to.equal(getComputedStyle(otherRow).backgroundColor);
-  expect(getComputedStyle(legendCurrent).backgroundColor, 'no permanent selected fill on the legend')
-    .to.equal(getComputedStyle(legendOther).backgroundColor);
-
-  // The current bar part is not outlined either once focus has left it.
-  part.blur();
-  expect(getComputedStyle(part).outlineStyle, 'no permanent selected outline on the bar')
-    .to.equal('none');
-  expect(getComputedStyle(part).boxShadow).to.equal('none');
-
-  // Hover and focus remain the only emphasis a reader gets: a pointer over the row still lights it,
-  // and leaves it plain again when the pointer moves on.
-  const rowBox = currentRow.getBoundingClientRect();
-  await sendMouse({type: 'move', position: [Math.round(rowBox.left + 8), Math.round(rowBox.top + rowBox.height / 2)]});
-  expect(getComputedStyle(currentRow).backgroundColor, 'hover still lights the row')
-    .to.not.equal(getComputedStyle(otherRow).backgroundColor);
-  await resetMouse();
-  expect(getComputedStyle(currentRow).backgroundColor, 'and the row is plain again after it')
-    .to.equal(getComputedStyle(otherRow).backgroundColor);
-  part.focus({focusVisible: true});
-  expect(getComputedStyle(part).outlineStyle, 'focus is still drawn').to.equal('solid');
-  part.blur();
+  expect(getComputedStyle(legendCurrent).backgroundColor).to.not.equal(getComputedStyle(legendOther).backgroundColor);
 });
 
 it('marks the selected dimension, and only the selected one', async () => {
   const element = await drawn();
+  await openTab(element, 'summary');
   const agentToggle = element.querySelector<HTMLElement>('[data-dimension="agent"]')!;
   const kindToggle = element.querySelector<HTMLElement>('[data-dimension="kind"]')!;
   const before = getComputedStyle(kindToggle).backgroundColor;
@@ -450,12 +393,11 @@ it('marks the selected dimension, and only the selected one', async () => {
   await element.updateComplete;
   expect(agentToggle.getAttribute('aria-pressed')).to.equal('true');
   expect(kindToggle.getAttribute('aria-pressed')).to.equal('false');
-  // The accent moves with the choice: the pressed button wears it, the other gives it back.
   expect(getComputedStyle(kindToggle).backgroundColor).to.not.equal(before);
   expect(getComputedStyle(agentToggle).backgroundColor).to.equal(before);
 });
 
-it('has no serious accessibility violations in either color mode', async () => {
+it('has no serious accessibility violations across all three tabs', async () => {
   const busy = overviewWire({
     agents: [
       {
@@ -483,8 +425,6 @@ it('has no serious accessibility violations in either color mode', async () => {
   });
   harness.style.width = '400px';
   if (!harness.isConnected) document.body.append(harness);
-  // A delivered Answer whose Artifacts carry no attestation record: the delivery card's own
-  // shapes, without the Answer's separate disclosure control under test elsewhere.
   const panel = await mount(await readOverview(busy), {
     run: run(),
     lead: listed('main'),
@@ -493,11 +433,11 @@ it('has no serious accessibility violations in either color mode', async () => {
   });
   harness.replaceChildren(panel);
   await panel.updateComplete;
-  expect(await seriousViolations(panel), 'collapsed').to.deep.equal([]);
+  expect(await seriousViolations(panel), 'agents tab').to.deep.equal([]);
 
-  // The detail behind the disclosure is judged too: the triage list is what a reader can open.
-  panel.querySelector<HTMLButtonElement>('[data-quality-toggle]')!.click();
-  await panel.updateComplete;
-  expect(panel.querySelector<HTMLElement>('#run-overview-quality-details')!.hidden).to.equal(false);
-  expect(await seriousViolations(panel), 'expanded').to.deep.equal([]);
+  await openTab(panel, 'quality');
+  expect(await seriousViolations(panel), 'quality tab').to.deep.equal([]);
+
+  await openTab(panel, 'summary');
+  expect(await seriousViolations(panel), 'summary tab').to.deep.equal([]);
 });

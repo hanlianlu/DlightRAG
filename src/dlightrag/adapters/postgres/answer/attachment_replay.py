@@ -95,18 +95,28 @@ async def write_attachment_occurrences(
     owner_id: str,
     run_id: uuid.UUID,
     entries: Sequence[SessionEntry],
-    update: EffectHostUpdate | None,
+    update: EffectHostUpdate | None = None,
+    updates: Sequence[EffectHostUpdate] = (),
 ) -> None:
     """Bind each returned part to THIS atomic Host update, not a prior dedup intent."""
+    all_updates = tuple(updates) if updates else ((update,) if update is not None else ())
+    writes = tuple(item for one in all_updates for item in one.fetched)
     for entry in entries:
         if not isinstance(entry, ToolResultMessageEntry):
             continue
         for index, part in enumerate(entry.result.parts):
             if not isinstance(part, ToolResourceAttachmentPart):
                 continue
-            writes = () if update is None else update.fetched
             fetched = next(
-                (item for item in writes if item.resource.resource_id == part.resource_id), None
+                (
+                    item
+                    for item in writes
+                    if item.resource.resource_id == part.resource_id
+                    and (
+                        entry.intent_id is None or item.resource.intent_id == entry.intent_id.value
+                    )
+                ),
+                None,
             )
             if (
                 fetched is None

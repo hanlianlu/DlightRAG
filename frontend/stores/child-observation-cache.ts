@@ -143,20 +143,28 @@ function withChildObservationCache(
 
   const pageKey = (agent: string | null, cursor: string | null): string => `${agent ?? ''}|${cursor ?? ''}`;
 
-  const loadPage = (agent: string | null, cursor: string | null, signal: AbortSignal): Promise<ActivityPage> => {
+  const loadPage = (agent: string | null, cursor: string | null): Promise<ActivityPage> => {
     const bornUnder = readUnder;
     const key = pageKey(agent, cursor);
     const existing = pageInFlight.get(key);
     if (existing) return existing;
     const flight = source
-      .activity(agent, cursor, signal)
+      .activity(agent, cursor, new AbortController().signal)
       .then((page) => {
         if (bornUnder !== epoch()) return page; // as above, for a transcript page
+        // A running agent's newest page is still growing: never cache it (only settled pages or
+        // immutable older cursor slices are safe to keep).
+        if (page.running && cursor === null) return page;
+        const previous = pages.get(key);
+        if (previous) {
+          pages.delete(key);
+          pageHeld -= previous.bytes;
+        }
         const bytes = weighActivity(page);
         pages.set(key, {page, bytes});
         pageHeld += bytes;
         while (pageHeld > budgetBytes && pages.size > 1) {
-          const victim = [...pages.keys()].find((key) => key !== shownPage) ?? null;
+          const victim = [...pages.keys()].find((candidate) => candidate !== shownPage) ?? null;
           if (victim === null) break;
           const gone = pages.get(victim);
           pages.delete(victim);
@@ -183,7 +191,7 @@ function withChildObservationCache(
         pages.set(key, entry);
         return Promise.resolve(entry.page);
       }
-      return deliver(loadPage(agent, cursor, signal), signal);
+      return deliver(loadPage(agent, cursor), signal);
     },
     observe: (childSessionId, signal) => {
       forgetIfSignedOut();

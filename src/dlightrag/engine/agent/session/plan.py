@@ -8,7 +8,11 @@ from hashlib import sha256
 from typing import Any
 
 from dlightrag.engine.agent.session.effects import ReplayPolicy, canonical_json
-from dlightrag.engine.agent.tools.contracts import ToolDeclaration, declaration_tokens
+from dlightrag.engine.agent.tools.contracts import (
+    RepeatGuard,
+    ToolDeclaration,
+    declaration_tokens,
+)
 
 AGENT_RUN_PLAN_SCHEMA_VERSION = 4
 
@@ -23,6 +27,7 @@ class AgentToolPlan:
     input_schema_digest: str
     read_only: bool
     compactable: bool = True
+    repeat_guard: RepeatGuard = "failed_until_mutation"
 
     def __post_init__(self) -> None:
         definition = self.definition
@@ -31,6 +36,8 @@ class AgentToolPlan:
             raise ValueError("Agent Tool Plan requires a named definition")
         if self.replay_policy not in {"replayable", "never"}:
             raise ValueError("Agent Tool Plan replay policy must be replayable or never")
+        if self.repeat_guard not in {"failed_until_mutation", "until_mutation", "window"}:
+            raise ValueError("Agent Tool Plan repeat_guard is invalid")
         if self.contract_version < 1:
             raise ValueError("Agent Tool Plan contract version must be positive")
         if len(self.input_schema_digest) != 64:
@@ -45,6 +52,7 @@ class AgentToolPlan:
             input_schema_digest=tool.input_schema_digest,
             read_only=tool.read_only,
             compactable=tool.compactable,
+            repeat_guard=tool.repeat_guard,
         )
 
     @classmethod
@@ -52,6 +60,7 @@ class AgentToolPlan:
         definition = payload.get("definition")
         if not isinstance(definition, Mapping):
             raise ValueError("Agent Tool Plan definition must be an object")
+        raw_guard = payload.get("repeat_guard", "failed_until_mutation")
         return cls(
             definition_json=canonical_json(dict(definition)),
             replay_policy=payload["replay_policy"],
@@ -59,6 +68,7 @@ class AgentToolPlan:
             input_schema_digest=str(payload["input_schema_digest"]),
             read_only=bool(payload.get("read_only", False)),
             compactable=bool(payload.get("compactable", True)),
+            repeat_guard=raw_guard,  # type: ignore[arg-type]
         )
 
     @property
@@ -73,7 +83,7 @@ class AgentToolPlan:
         return str(self.definition["name"])
 
     def canonical_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "definition": self.definition,
             "replay_policy": self.replay_policy,
             "contract_version": self.contract_version,
@@ -81,6 +91,9 @@ class AgentToolPlan:
             "read_only": self.read_only,
             "compactable": self.compactable,
         }
+        if self.repeat_guard != "failed_until_mutation":
+            payload["repeat_guard"] = self.repeat_guard
+        return payload
 
 
 @dataclass(frozen=True, slots=True)

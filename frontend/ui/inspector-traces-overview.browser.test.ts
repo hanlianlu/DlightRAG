@@ -86,13 +86,16 @@ function observationOf(id: string): Response {
 
 const dossier = (dock: DlInspectorTraces): Element | null => dock.querySelector('dl-run-overview');
 
-/** Open the Run quality details: the findings a reader can follow live behind that disclosure. */
+/** Switch the Run overview rail to the requested tab. */
+async function openTab(dock: DlInspectorTraces, tab: 'agents' | 'quality' | 'summary'): Promise<void> {
+  dock.querySelector<HTMLButtonElement>(`dl-run-overview [data-overview-tab="${tab}"]`)!.click();
+  await dock.updateComplete;
+  await waitFor(() => dock.querySelector(`dl-run-overview [data-overview-panel="${tab}"]`) !== null);
+}
+
+/** Open the Quality tab directly: findings are shown immediately without a nested fold. */
 async function openQuality(dock: DlInspectorTraces): Promise<void> {
-  const toggle = dock.querySelector<HTMLButtonElement>('[data-quality-toggle]');
-  if (toggle !== null && toggle.getAttribute('aria-expanded') !== 'true') {
-    toggle.click();
-    await dock.updateComplete;
-  }
+  await openTab(dock, 'quality');
 }
 
 it('states the Run in one summary line: its state, duration, agents, steps and tokens', async () => {
@@ -112,20 +115,24 @@ it('states the Run in one summary line: its state, duration, agents, steps and t
     .to.equal('');
 });
 
-it('draws the dossier: the bar, what was delivered, the agents and a calm Run quality line', async () => {
+it('draws the dossier across its three unified tabs: Agents, Quality, and Overview', async () => {
   serve(servingRun());
   const dock = await mount(sourceFor().source, 800);
   await waitFor(() => dossier(dock) !== null);
   const panel = dossier(dock)!;
-  expect(panel.querySelector('[data-bar]') !== null, 'the Run\'s composition').to.equal(true);
-  expect(panel.querySelector('[data-delivery]') !== null, 'what the Run delivered').to.equal(true);
-  expect(panel.querySelector('[data-ledger]') !== null, 'its agents as a ledger').to.equal(true);
+  expect(panel.querySelector('[data-ledger]') !== null, 'Agents tab is active by default').to.equal(true);
   expect(panel.querySelector('[data-agent-row][data-agent="main"]') !== null).to.equal(true);
   expect(panel.querySelector('[data-agent-row][data-agent="a"]') !== null).to.equal(true);
+
+  await openTab(dock, 'quality');
   const attention = panel.querySelector<HTMLElement>('[data-attention]')!;
   expect(attention.textContent).to.contain('Failed 1');
   expect(attention.textContent).to.contain('Repeated 1');
-  expect(panel.querySelectorAll('[data-finding]').length, 'both findings are listed').to.equal(2);
+  expect(panel.querySelectorAll('[data-finding]').length, 'both findings are listed directly').to.equal(2);
+
+  await openTab(dock, 'summary');
+  expect(panel.querySelector('[data-bar]') !== null, 'the Run\'s composition').to.equal(true);
+  expect(panel.querySelector('[data-delivery]') !== null, 'what the Run delivered').to.equal(true);
 });
 
 it('opens a finding in its agent\'s page and rings the step where it sits', async () => {
@@ -163,6 +170,7 @@ it('selects an agent from its ledger row, and clears the finding\'s ring', async
   dock.querySelector<HTMLElement>('[data-finding][data-agent="main"]')!.click();
   await waitFor(() => dock.querySelector('dl-agent-session [data-focus="true"]') !== null);
 
+  await openTab(dock, 'agents');
   dock.querySelector<HTMLElement>('[data-agent-row][data-agent="a"]')!.click();
   await waitFor(() => session(dock).childSessionId === 'a');
   expect(dock.querySelector('dl-agent-session [data-focus="true"]') === null).to.equal(true);
@@ -182,6 +190,7 @@ it('marks the agent on show as current across the dossier, and moves the mark wi
   await waitFor(() => dock.querySelector('[data-agent-row][data-agent="a"]')?.getAttribute('aria-current') === 'true');
   expect(dock.querySelector('[data-agent-row][data-agent="main"]')!.hasAttribute('aria-current')).to.equal(false);
 
+  await openTab(dock, 'summary');
   dock.querySelector<HTMLElement>('[data-dimension="agent"]')!.click();
   await waitFor(
     () => dock.querySelector('[data-legend-agent="a"]')?.getAttribute('aria-current') === 'true',
@@ -261,8 +270,63 @@ it('draws the delivery card from the answer the chat holds', async () => {
     state: 'succeeded', presentation: answer, usage: {usage_details: {total_tokens: 9000}},
   })).source, 800);
   await waitFor(() => dossier(dock) !== null);
+  await openTab(dock, 'summary');
   const delivery = dock.querySelector<HTMLElement>('dl-run-overview [data-delivery]')!;
   expect(delivery.getAttribute('data-delivery-state')).to.equal('delivered');
   expect(delivery.textContent).to.contain('Delivered');
   expect(delivery.textContent).to.contain('Sources');
+});
+
+it('locates a tool finding by tool_result sequence, auto-loads earlier pages, and opens its fold', async () => {
+  serve({
+    page: () => roster([], null, 'succeeded'),
+    overview: () => Response.json({
+      ...runOverview(),
+      findings: [
+        {
+          agent: 'main',
+          agent_label: 'main',
+          sequence: 3, // tool_result sequence (assistant call was sequence 1; older page!)
+          at: '2026-10-05T12:00:01Z',
+          kind: 'tool',
+          name: 'run_command',
+          subject: 'python3 sort.py',
+          outcome: 'failed',
+          marks: ['failed'],
+          excerpt: 'ColumnNotFoundError: date',
+        },
+      ],
+      findings_total: 1,
+    }),
+    transcript: (_agent, cursor) => {
+      if (cursor === '10') {
+        return activityPage([
+          {
+            sequence: 1,
+            role: 'assistant',
+            reasoning: 'Let me sort prices.',
+            content: '',
+            tool_calls: [
+              {id: 'c-ok', name: 'run_command', subject: 'ls'},
+              {id: 'c-fail', name: 'run_command', subject: 'python3 sort.py'},
+            ],
+          },
+          {sequence: 2, role: 'tool', tool_call_id: 'c-ok', name: 'run_command', content: 'ok', is_error: false},
+          {sequence: 3, role: 'tool', tool_call_id: 'c-fail', name: 'run_command', content: 'ColumnNotFoundError: date\nfull traceback', is_error: true},
+        ], {running: false});
+      }
+      return activityPage([
+        {sequence: 10, role: 'assistant', content: 'Final check complete.'},
+      ], {running: false, nextBefore: 10});
+    },
+  });
+  const dock = await mount(sourceFor().source, 800);
+  await waitFor(() => dossier(dock) !== null);
+  await openQuality(dock);
+  dock.querySelector<HTMLElement>('[data-finding][data-sequence="3"]')!.click();
+
+  await waitFor(() => dock.querySelector('dl-agent-session [data-result-sequence="3"][data-focus="true"]') !== null);
+  const focused = dock.querySelector<HTMLElement>('dl-agent-session [data-result-sequence="3"][data-focus="true"]')!;
+  expect(focused.dataset.callId).to.equal('c-fail');
+  expect(focused.querySelector<HTMLDetailsElement>(':scope > details')?.open).to.equal(true);
 });

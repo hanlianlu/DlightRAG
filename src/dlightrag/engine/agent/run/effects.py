@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from dlightrag.engine.agent.run.children.persistence import (
@@ -104,6 +105,31 @@ from dlightrag.engine.runtime.settlements import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_retry_after_seconds(exc: BaseException) -> float | None:
+    """Read a provider Retry-After header from HTTP status exceptions when present."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(text)
+        except TypeError, ValueError:
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        seconds = (retry_at - datetime.now(UTC)).total_seconds()
+    return seconds if seconds > 0 else None
 
 
 def _http_suffix(exc: BaseException) -> str:
@@ -646,6 +672,11 @@ class RunRuntimeEffects:
     async def delivery_findings(self, context: RuntimeContext) -> DeliveryFindings:
         """The pre-delivery evidence for this Run, from the attempt's current ledger."""
         del context
+        host = self._orchestrator.subagent_host
+        if host is not None and await host.has_running_children():
+            # Ending the turn while children are running parks the Run to wait for their
+            # reactive wake notification rather than delivering the final answer.
+            return DeliveryFindings()
         return self._orchestrator.delivery_findings()
 
     async def assemble_request(
@@ -765,6 +796,7 @@ class RunRuntimeEffects:
             raise ProviderAttemptFailed(
                 provider_attempt_detail(exc, retryable=retryable),
                 retryable=retryable,
+                retry_after_seconds=_extract_retry_after_seconds(exc) if retryable else None,
             ) from exc
 
         streamed_text = "".join(emitted)

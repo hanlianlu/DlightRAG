@@ -7,7 +7,7 @@
  *  Pure, so the timeline's rules are tested without a page. */
 
 import type {ActivityMessage} from '../api/conversations.ts';
-import {toolDisplay, toolVerbText} from './tool-display.ts';
+import {toolActionDisplay, toolDisplay, toolVerbText} from './tool-display.ts';
 
 /** The first line of a result stands for it on a timeline row, at most this many characters. */
 const EXCERPT_LIMIT = 120;
@@ -195,7 +195,9 @@ export function projectActivity(
       const calledAt = instantOf(message);
       message.toolCalls.forEach((call, order) => {
         const result = call.id ? results.get(call.id) : undefined;
-        const display = toolDisplay(call.name || result?.name || '');
+        const toolName = call.name || result?.name || '';
+        const isRunning = result === undefined && context.running;
+        const display = isRunning ? toolDisplay(toolName) : toolActionDisplay(toolName);
         const verb = toolVerbText(display.verb, display.verbId);
         const key = call.id ? `tool:${call.id}` : `tool:${message.sequence}.${order}`;
         // A call still in flight is timed to the clock this render holds, so a reader watching one

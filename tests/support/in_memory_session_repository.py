@@ -152,10 +152,8 @@ class MemoryAgentSessionRepository[HostDeltaT]:
             elif isinstance(write, DeleteRegister):
                 session.registers.pop(write.ref, None)
                 register_sequences.append((write.ref, commit_sequence))
-        if transaction.host_delta is not None:
-            session.host_deltas.append(
-                (transaction.host_delta.intent_id, transaction.host_delta.value)
-            )
+        for settlement in transaction.settlements:
+            session.host_deltas.append((settlement.intent_id, settlement.value))
         session.commit_sequence = commit_sequence
         return TransactionCommit(
             commit_sequence=commit_sequence,

@@ -131,6 +131,7 @@ def web_search_declaration() -> ToolDeclaration:
         WebSearchInput,
         contract_version=2,
         read_only=True,
+        repeat_guard="window",
     )
 
 

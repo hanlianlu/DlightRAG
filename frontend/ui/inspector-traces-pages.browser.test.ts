@@ -43,9 +43,9 @@ it('shows a running child\'s question with when it expires, and its activity as 
   expect(text).to.contain('Running 2m 14s');
   expect(text).to.contain('Asking the parent · expires in 4 min Question q1?');
   expect(text.match(/Asking the parent/g), 'a question past its expiry is no longer waiting').to.have.length(1);
-  expect(text).to.contain('Agent timeline Turn 1 Searching the knowledge base 12 results');
+  expect(text).to.contain('Turn 1 Search knowledge base 12 results');
   expect(text).to.contain('Checking the amendment. Running: Reading a document');
-  expect(session(dock).querySelector('details')!.open, 'a running child\'s activity is open').to.equal(true);
+  expect(session(dock).querySelector('[data-activity-pane]') !== null, 'activity renders directly without an extra outer fold').to.equal(true);
   // Quiet history: what was answered, and what lapsed.
   expect(text).to.contain('Question q0? Answered · Parent Swedish law.');
   expect(text).to.contain('Question q9? Expired');
@@ -96,9 +96,9 @@ it('times each tool step on its own line, from the call to the result that settl
   await waitFor(() => shown(dock).includes('Checking.'));
 
   const text = shown(dock);
-  expect(text).to.contain('Searching the knowledge base 2.5s 12 results');
+  expect(text).to.contain('Search knowledge base 2.5s 12 results');
   // A step whose call the wire gave no clock for states no time at all.
-  expect(text).to.contain('Checking. Reading a document ok');
+  expect(text).to.contain('Checking. Read document ok');
 });
 
 it('says who sent each steer, even when a short one is part of an older one', async () => {
@@ -124,7 +124,7 @@ it('says who sent each steer, even when a short one is part of an older one', as
   await openChild(dock, 'a');
   await waitFor(() => shown(dock).includes('Continue with the amendment review'));
 
-  expect(shown(dock)).to.contain('Agent timeline Parent Continue with the amendment review You Continue');
+  expect(shown(dock)).to.contain('Parent Continue with the amendment review You Continue');
 });
 
 it('shows a settled child\'s own work and evidence, without saying its summary twice', async () => {
@@ -147,7 +147,7 @@ it('shows a settled child\'s own work and evidence, without saying its summary t
   const dock = await mount(sourceFor().source, 420);
   await waitFor(() => rows(dock).length === 1);
   await openChild(dock, 'a');
-  await waitFor(() => shown(dock).includes('Agent timeline · 1 step'));
+  await waitFor(() => shown(dock).includes('Read document'));
 
   const text = shown(dock);
   const headings = [...session(dock).querySelectorAll('h4')].map((one) => one.textContent?.trim());
@@ -158,10 +158,10 @@ it('shows a settled child\'s own work and evidence, without saying its summary t
   expect(text).to.contain('Done 1m 8s · 9.4K tokens');
   expect(rows(dock)[0]?.text, 'the row is where a settled child\'s summary belongs').to.contain('Clause 9.2 caps it at 6%.');
   expect(text).to.contain('Evidence · 2');
-  const [evidence, activity] = session(dock).querySelectorAll('details');
+  const evidence = session(dock).querySelector('details');
   expect(evidence!.open).to.equal(false);
-  expect(activity!.open, 'a settled child\'s activity is folded').to.equal(false);
   expect(evidence!.textContent).to.contain('ev-1');
+  expect(session(dock).querySelector('[data-activity-pane]') !== null, 'settled activity is immediately readable').to.equal(true);
   expect(button(session(dock), 'Cancel child'), 'nothing is left to cancel').to.equal(null);
 });
 
@@ -244,7 +244,7 @@ it('shows the main agent\'s token count, and repeats neither the answer nor the 
   await waitFor(() => shown(dock).includes('Final answer'));
 
   const text = shown(dock);
-  expect(text).to.contain('Main agent What changed? Show full objective Done 9.4K tokens');
+  expect(text).to.contain('Main agent Done 9.4K tokens What changed? Show full objective');
   expect(
     text.includes('Result') || text.includes('Evidence'),
     'the chat shows the answer and the sources it cites; this pane stands beside that chat',

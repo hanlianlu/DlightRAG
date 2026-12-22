@@ -1097,7 +1097,7 @@
                 }
               },
               {
-                "description": "Start child agents, each working on its own objective in its own context. A handle for each comes back at once and the children run beside you, in parallel as capacity allows. A child has your tools except those that spend the Run's authority: controlling children, changing memory (memory_remember, memory_forget, memory_undo) holding the Run's goal (create_goal, get_goal, update_goal), keeping the user's Schedules (list_schedules, create_schedule, update_schedule, delete_schedule), and publishing (attach_artifact, publish_skill, delete_skill, set_skill_enabled). What a child finds becomes citable once you read its result with wait_subagent or subagent_status; if you end your turn first, the Run stays open and sends you the results when every child of this call has settled, unless wake says otherwise.\nModel selectors are recommendations, not task categories or permissions; objectives are unrestricted. query is the default selector. Effective configured capabilities follow (tiers are intent, not guarantees):\nextract: routine extraction, normalization and structured work; model=golden-extract; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nkeyword: lightweight keywords, labels and query rewriting; model=golden-keyword; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nquery: preferred strongest reasoning tier: hardest research, planning, evidence adjudication and final review; model=golden-query; images=False; context_tokens=80192; agentic_reasoning_request=medium; agentic_reasoning_effective=medium.\nvlm: visual evidence, images, charts and document pages; not inherently cheap or fast; model=golden-vlm; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\ndefault: general-purpose tier below query: ordinary analysis, synthesis, drafting and routine review; model=golden-default; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nReasoning max is a configured request level, not a universal capability guarantee. Image support follows the effective profile, not the vlm label. All selectors use the supported tool-calling wrapper; provider rejection is explicit.",
+                "description": "Start child agents, each working on its own objective in its own context. A handle for each comes back at once and the children run beside you, in parallel as capacity allows. A child has your tools except those that spend the Run's authority: controlling children, changing memory (memory_remember, memory_forget, memory_undo) holding the Run's goal (create_goal, get_goal, update_goal), keeping the user's Schedules (list_schedules, create_schedule, update_schedule, delete_schedule), and publishing (attach_artifact, publish_skill, delete_skill, set_skill_enabled). Children run in the background and their results and citable handles arrive automatically once they settle: end your turn whenever you have no other work to do (never poll). If you need to block on one specific child mid-turn before another tool call, use wait_subagent.\nModel selectors are recommendations, not task categories or permissions; objectives are unrestricted. query is the default selector. Effective configured capabilities follow (tiers are intent, not guarantees):\nextract: routine extraction, normalization and structured work; model=golden-extract; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nkeyword: lightweight keywords, labels and query rewriting; model=golden-keyword; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nquery: preferred strongest reasoning tier: hardest research, planning, evidence adjudication and final review; model=golden-query; images=False; context_tokens=80192; agentic_reasoning_request=medium; agentic_reasoning_effective=medium.\nvlm: visual evidence, images, charts and document pages; not inherently cheap or fast; model=golden-vlm; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\ndefault: general-purpose tier below query: ordinary analysis, synthesis, drafting and routine review; model=golden-default; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nReasoning max is a configured request level, not a universal capability guarantee. Image support follows the effective profile, not the vlm label. All selectors use the supported tool-calling wrapper; provider rejection is explicit.",
                 "name": "spawn_agent",
                 "parameters": {
                   "$defs": {
@@ -1129,7 +1129,7 @@
                         "max_turns": {
                           "anyOf": [
                             {
-                              "maximum": 60,
+                              "maximum": 200,
                               "minimum": 1,
                               "type": "integer"
                             },
@@ -1138,7 +1138,7 @@
                             }
                           ],
                           "default": null,
-                          "description": "Maximum model turns this child may take before wrapping up; omit for the default (30)."
+                          "description": "Optional turn cap for quick bounded probes. Omit for standard or deep research so the child finishes naturally."
                         },
                         "model_role": {
                           "$ref": "#/$defs/ChildModelRole",
@@ -1149,6 +1149,20 @@
                           "description": "What the child must do and report back.",
                           "minLength": 1,
                           "type": "string"
+                        },
+                        "title": {
+                          "anyOf": [
+                            {
+                              "maxLength": 80,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Short 2-6 word label shown in the trace tree to distinguish sibling children (e.g. '10-K Financials', 'Patent & LOE Audit')."
                         },
                         "tools": {
                           "anyOf": [
@@ -1200,25 +1214,7 @@
                 }
               },
               {
-                "description": "Read one child's state: running, or settled as succeeded, failed or cancelled, with its result once settled. Does not wait.",
-                "name": "subagent_status",
-                "parameters": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "child_session_id": {
-                      "description": "The child's id, from spawn_agent.",
-                      "minLength": 1,
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "child_session_id"
-                  ],
-                  "type": "object"
-                }
-              },
-              {
-                "description": "Wait for one child. It returns when the child settles, and earlier, with the child still running, when another child settles (that result comes with it) or a child asks a question; call it again if it reports running.",
+                "description": "Block until one specific child settles (or another child settles / asks a question). Prefer ending your turn when waiting for a spawned batch — the Run wakes you automatically with all settled results at zero token cost.",
                 "name": "wait_subagent",
                 "parameters": {
                   "additionalProperties": false,
@@ -1254,32 +1250,8 @@
                 }
               },
               {
-                "description": "Send guidance to a running child; it applies to the work in progress only. Once a child has settled, use continue_subagent instead.",
-                "name": "steer_subagent",
-                "parameters": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "child_session_id": {
-                      "description": "The child's id, from spawn_agent.",
-                      "minLength": 1,
-                      "type": "string"
-                    },
-                    "content": {
-                      "maxLength": 20000,
-                      "minLength": 1,
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "child_session_id",
-                    "content"
-                  ],
-                  "type": "object"
-                }
-              },
-              {
-                "description": "Give a settled child a new task. It continues in the same session with its earlier work in context, the same model and the same tools. A running child takes steer_subagent instead.",
-                "name": "continue_subagent",
+                "description": "Send guidance to a running child, or give a settled child a follow-up task in the same session with its earlier work, model, and tools intact.",
+                "name": "message_subagent",
                 "parameters": {
                   "additionalProperties": false,
                   "properties": {
@@ -1326,7 +1298,7 @@
                 }
               },
               {
-                "description": "Read what one child has done so far: its newest messages, oldest first, with its own words, the tools it called, and short excerpts of what they returned. Use it to decide whether to steer or cancel a child, not to poll: wait_subagent tells you when something changes, and a child's result comes with its settlement.",
+                "description": "Read what one child has done so far: its newest messages, oldest first, with its own words, the tools it called, and short excerpts of what they returned. Use it to inspect progress before messaging or cancelling a child, never to poll for completion.",
                 "name": "read_subagent",
                 "parameters": {
                   "additionalProperties": false,
@@ -1391,7 +1363,7 @@
                 ]
               },
               {
-                "content": "Child 917374b7-41f3-5282-b825-24e3fd2c8317 [running]: Child session accepted; use status, wait, or cancel with this handle.",
+                "content": "Child 917374b7-41f3-5282-b825-24e3fd2c8317 [running]: Child session accepted and running in the background. End your turn once you have no other work to do and the Run will wake you automatically with its result (never poll).",
                 "is_error": false,
                 "name": "spawn_agent",
                 "role": "tool",
@@ -2301,7 +2273,7 @@
                 }
               },
               {
-                "description": "Start child agents, each working on its own objective in its own context. A handle for each comes back at once and the children run beside you, in parallel as capacity allows. A child has your tools except those that spend the Run's authority: controlling children, changing memory (memory_remember, memory_forget, memory_undo) holding the Run's goal (create_goal, get_goal, update_goal), keeping the user's Schedules (list_schedules, create_schedule, update_schedule, delete_schedule), and publishing (attach_artifact, publish_skill, delete_skill, set_skill_enabled). What a child finds becomes citable once you read its result with wait_subagent or subagent_status; if you end your turn first, the Run stays open and sends you the results when every child of this call has settled, unless wake says otherwise.\nModel selectors are recommendations, not task categories or permissions; objectives are unrestricted. query is the default selector. Effective configured capabilities follow (tiers are intent, not guarantees):\nextract: routine extraction, normalization and structured work; model=golden-extract; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nkeyword: lightweight keywords, labels and query rewriting; model=golden-keyword; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nquery: preferred strongest reasoning tier: hardest research, planning, evidence adjudication and final review; model=golden-query; images=False; context_tokens=80192; agentic_reasoning_request=medium; agentic_reasoning_effective=medium.\nvlm: visual evidence, images, charts and document pages; not inherently cheap or fast; model=golden-vlm; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\ndefault: general-purpose tier below query: ordinary analysis, synthesis, drafting and routine review; model=golden-default; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nReasoning max is a configured request level, not a universal capability guarantee. Image support follows the effective profile, not the vlm label. All selectors use the supported tool-calling wrapper; provider rejection is explicit.",
+                "description": "Start child agents, each working on its own objective in its own context. A handle for each comes back at once and the children run beside you, in parallel as capacity allows. A child has your tools except those that spend the Run's authority: controlling children, changing memory (memory_remember, memory_forget, memory_undo) holding the Run's goal (create_goal, get_goal, update_goal), keeping the user's Schedules (list_schedules, create_schedule, update_schedule, delete_schedule), and publishing (attach_artifact, publish_skill, delete_skill, set_skill_enabled). Children run in the background and their results and citable handles arrive automatically once they settle: end your turn whenever you have no other work to do (never poll). If you need to block on one specific child mid-turn before another tool call, use wait_subagent.\nModel selectors are recommendations, not task categories or permissions; objectives are unrestricted. query is the default selector. Effective configured capabilities follow (tiers are intent, not guarantees):\nextract: routine extraction, normalization and structured work; model=golden-extract; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nkeyword: lightweight keywords, labels and query rewriting; model=golden-keyword; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nquery: preferred strongest reasoning tier: hardest research, planning, evidence adjudication and final review; model=golden-query; images=False; context_tokens=80192; agentic_reasoning_request=medium; agentic_reasoning_effective=medium.\nvlm: visual evidence, images, charts and document pages; not inherently cheap or fast; model=golden-vlm; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\ndefault: general-purpose tier below query: ordinary analysis, synthesis, drafting and routine review; model=golden-default; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nReasoning max is a configured request level, not a universal capability guarantee. Image support follows the effective profile, not the vlm label. All selectors use the supported tool-calling wrapper; provider rejection is explicit.",
                 "name": "spawn_agent",
                 "parameters": {
                   "$defs": {
@@ -2333,7 +2305,7 @@
                         "max_turns": {
                           "anyOf": [
                             {
-                              "maximum": 60,
+                              "maximum": 200,
                               "minimum": 1,
                               "type": "integer"
                             },
@@ -2342,7 +2314,7 @@
                             }
                           ],
                           "default": null,
-                          "description": "Maximum model turns this child may take before wrapping up; omit for the default (30)."
+                          "description": "Optional turn cap for quick bounded probes. Omit for standard or deep research so the child finishes naturally."
                         },
                         "model_role": {
                           "$ref": "#/$defs/ChildModelRole",
@@ -2353,6 +2325,20 @@
                           "description": "What the child must do and report back.",
                           "minLength": 1,
                           "type": "string"
+                        },
+                        "title": {
+                          "anyOf": [
+                            {
+                              "maxLength": 80,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Short 2-6 word label shown in the trace tree to distinguish sibling children (e.g. '10-K Financials', 'Patent & LOE Audit')."
                         },
                         "tools": {
                           "anyOf": [
@@ -2404,25 +2390,7 @@
                 }
               },
               {
-                "description": "Read one child's state: running, or settled as succeeded, failed or cancelled, with its result once settled. Does not wait.",
-                "name": "subagent_status",
-                "parameters": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "child_session_id": {
-                      "description": "The child's id, from spawn_agent.",
-                      "minLength": 1,
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "child_session_id"
-                  ],
-                  "type": "object"
-                }
-              },
-              {
-                "description": "Wait for one child. It returns when the child settles, and earlier, with the child still running, when another child settles (that result comes with it) or a child asks a question; call it again if it reports running.",
+                "description": "Block until one specific child settles (or another child settles / asks a question). Prefer ending your turn when waiting for a spawned batch — the Run wakes you automatically with all settled results at zero token cost.",
                 "name": "wait_subagent",
                 "parameters": {
                   "additionalProperties": false,
@@ -2458,32 +2426,8 @@
                 }
               },
               {
-                "description": "Send guidance to a running child; it applies to the work in progress only. Once a child has settled, use continue_subagent instead.",
-                "name": "steer_subagent",
-                "parameters": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "child_session_id": {
-                      "description": "The child's id, from spawn_agent.",
-                      "minLength": 1,
-                      "type": "string"
-                    },
-                    "content": {
-                      "maxLength": 20000,
-                      "minLength": 1,
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "child_session_id",
-                    "content"
-                  ],
-                  "type": "object"
-                }
-              },
-              {
-                "description": "Give a settled child a new task. It continues in the same session with its earlier work in context, the same model and the same tools. A running child takes steer_subagent instead.",
-                "name": "continue_subagent",
+                "description": "Send guidance to a running child, or give a settled child a follow-up task in the same session with its earlier work, model, and tools intact.",
+                "name": "message_subagent",
                 "parameters": {
                   "additionalProperties": false,
                   "properties": {
@@ -2530,7 +2474,7 @@
                 }
               },
               {
-                "description": "Read what one child has done so far: its newest messages, oldest first, with its own words, the tools it called, and short excerpts of what they returned. Use it to decide whether to steer or cancel a child, not to poll: wait_subagent tells you when something changes, and a child's result comes with its settlement.",
+                "description": "Read what one child has done so far: its newest messages, oldest first, with its own words, the tools it called, and short excerpts of what they returned. Use it to inspect progress before messaging or cancelling a child, never to poll for completion.",
                 "name": "read_subagent",
                 "parameters": {
                   "additionalProperties": false,
@@ -2595,7 +2539,7 @@
                 ]
               },
               {
-                "content": "Child 917374b7-41f3-5282-b825-24e3fd2c8317 [running]: Child session accepted; use status, wait, or cancel with this handle.",
+                "content": "Child 917374b7-41f3-5282-b825-24e3fd2c8317 [running]: Child session accepted and running in the background. End your turn once you have no other work to do and the Run will wake you automatically with its result (never poll).",
                 "is_error": false,
                 "name": "spawn_agent",
                 "role": "tool",
@@ -3526,7 +3470,7 @@
                 }
               },
               {
-                "description": "Start child agents, each working on its own objective in its own context. A handle for each comes back at once and the children run beside you, in parallel as capacity allows. A child has your tools except those that spend the Run's authority: controlling children, changing memory (memory_remember, memory_forget, memory_undo) holding the Run's goal (create_goal, get_goal, update_goal), keeping the user's Schedules (list_schedules, create_schedule, update_schedule, delete_schedule), and publishing (attach_artifact, publish_skill, delete_skill, set_skill_enabled). What a child finds becomes citable once you read its result with wait_subagent or subagent_status; if you end your turn first, the Run stays open and sends you the results when every child of this call has settled, unless wake says otherwise.\nModel selectors are recommendations, not task categories or permissions; objectives are unrestricted. query is the default selector. Effective configured capabilities follow (tiers are intent, not guarantees):\nextract: routine extraction, normalization and structured work; model=golden-extract; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nkeyword: lightweight keywords, labels and query rewriting; model=golden-keyword; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nquery: preferred strongest reasoning tier: hardest research, planning, evidence adjudication and final review; model=golden-query; images=False; context_tokens=80192; agentic_reasoning_request=medium; agentic_reasoning_effective=medium.\nvlm: visual evidence, images, charts and document pages; not inherently cheap or fast; model=golden-vlm; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\ndefault: general-purpose tier below query: ordinary analysis, synthesis, drafting and routine review; model=golden-default; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nReasoning max is a configured request level, not a universal capability guarantee. Image support follows the effective profile, not the vlm label. All selectors use the supported tool-calling wrapper; provider rejection is explicit.",
+                "description": "Start child agents, each working on its own objective in its own context. A handle for each comes back at once and the children run beside you, in parallel as capacity allows. A child has your tools except those that spend the Run's authority: controlling children, changing memory (memory_remember, memory_forget, memory_undo) holding the Run's goal (create_goal, get_goal, update_goal), keeping the user's Schedules (list_schedules, create_schedule, update_schedule, delete_schedule), and publishing (attach_artifact, publish_skill, delete_skill, set_skill_enabled). Children run in the background and their results and citable handles arrive automatically once they settle: end your turn whenever you have no other work to do (never poll). If you need to block on one specific child mid-turn before another tool call, use wait_subagent.\nModel selectors are recommendations, not task categories or permissions; objectives are unrestricted. query is the default selector. Effective configured capabilities follow (tiers are intent, not guarantees):\nextract: routine extraction, normalization and structured work; model=golden-extract; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nkeyword: lightweight keywords, labels and query rewriting; model=golden-keyword; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nquery: preferred strongest reasoning tier: hardest research, planning, evidence adjudication and final review; model=golden-query; images=False; context_tokens=80192; agentic_reasoning_request=medium; agentic_reasoning_effective=medium.\nvlm: visual evidence, images, charts and document pages; not inherently cheap or fast; model=golden-vlm; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\ndefault: general-purpose tier below query: ordinary analysis, synthesis, drafting and routine review; model=golden-default; images=False; context_tokens=80192; agentic_reasoning_request=provider default; agentic_reasoning_effective=provider default.\nReasoning max is a configured request level, not a universal capability guarantee. Image support follows the effective profile, not the vlm label. All selectors use the supported tool-calling wrapper; provider rejection is explicit.",
                 "name": "spawn_agent",
                 "parameters": {
                   "$defs": {
@@ -3558,7 +3502,7 @@
                         "max_turns": {
                           "anyOf": [
                             {
-                              "maximum": 60,
+                              "maximum": 200,
                               "minimum": 1,
                               "type": "integer"
                             },
@@ -3567,7 +3511,7 @@
                             }
                           ],
                           "default": null,
-                          "description": "Maximum model turns this child may take before wrapping up; omit for the default (30)."
+                          "description": "Optional turn cap for quick bounded probes. Omit for standard or deep research so the child finishes naturally."
                         },
                         "model_role": {
                           "$ref": "#/$defs/ChildModelRole",
@@ -3578,6 +3522,20 @@
                           "description": "What the child must do and report back.",
                           "minLength": 1,
                           "type": "string"
+                        },
+                        "title": {
+                          "anyOf": [
+                            {
+                              "maxLength": 80,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Short 2-6 word label shown in the trace tree to distinguish sibling children (e.g. '10-K Financials', 'Patent & LOE Audit')."
                         },
                         "tools": {
                           "anyOf": [
@@ -3629,25 +3587,7 @@
                 }
               },
               {
-                "description": "Read one child's state: running, or settled as succeeded, failed or cancelled, with its result once settled. Does not wait.",
-                "name": "subagent_status",
-                "parameters": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "child_session_id": {
-                      "description": "The child's id, from spawn_agent.",
-                      "minLength": 1,
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "child_session_id"
-                  ],
-                  "type": "object"
-                }
-              },
-              {
-                "description": "Wait for one child. It returns when the child settles, and earlier, with the child still running, when another child settles (that result comes with it) or a child asks a question; call it again if it reports running.",
+                "description": "Block until one specific child settles (or another child settles / asks a question). Prefer ending your turn when waiting for a spawned batch — the Run wakes you automatically with all settled results at zero token cost.",
                 "name": "wait_subagent",
                 "parameters": {
                   "additionalProperties": false,
@@ -3683,32 +3623,8 @@
                 }
               },
               {
-                "description": "Send guidance to a running child; it applies to the work in progress only. Once a child has settled, use continue_subagent instead.",
-                "name": "steer_subagent",
-                "parameters": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "child_session_id": {
-                      "description": "The child's id, from spawn_agent.",
-                      "minLength": 1,
-                      "type": "string"
-                    },
-                    "content": {
-                      "maxLength": 20000,
-                      "minLength": 1,
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "child_session_id",
-                    "content"
-                  ],
-                  "type": "object"
-                }
-              },
-              {
-                "description": "Give a settled child a new task. It continues in the same session with its earlier work in context, the same model and the same tools. A running child takes steer_subagent instead.",
-                "name": "continue_subagent",
+                "description": "Send guidance to a running child, or give a settled child a follow-up task in the same session with its earlier work, model, and tools intact.",
+                "name": "message_subagent",
                 "parameters": {
                   "additionalProperties": false,
                   "properties": {
@@ -3755,7 +3671,7 @@
                 }
               },
               {
-                "description": "Read what one child has done so far: its newest messages, oldest first, with its own words, the tools it called, and short excerpts of what they returned. Use it to decide whether to steer or cancel a child, not to poll: wait_subagent tells you when something changes, and a child's result comes with its settlement.",
+                "description": "Read what one child has done so far: its newest messages, oldest first, with its own words, the tools it called, and short excerpts of what they returned. Use it to inspect progress before messaging or cancelling a child, never to poll for completion.",
                 "name": "read_subagent",
                 "parameters": {
                   "additionalProperties": false,
@@ -3943,7 +3859,7 @@
               "call_id": "call-1",
               "capacity_tokens": 24000,
               "ceiling_tokens": 24000,
-              "content_chars": 123,
+              "content_chars": 225,
               "is_error": false,
               "observed_truncated": false,
               "outcome": "succeeded",
@@ -4060,7 +3976,7 @@
               "call_id": "call-2",
               "entry_sequence": 5,
               "outcome": "succeeded",
-              "session_commit_sequence": 13,
+              "session_commit_sequence": 12,
               "source_index": 0,
               "tool_name": "wait_subagent"
             }

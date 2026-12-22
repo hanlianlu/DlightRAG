@@ -32,6 +32,7 @@ class ComposedTurn:
 
     messages: list[dict[str, Any]]
     stable_prefix: int
+    measured_tokens: int | None = None
 
 
 class RequestContext(Protocol):
@@ -53,6 +54,8 @@ class RequestContext(Protocol):
         self, *, evidence: EvidenceLedger, working: WorkingContextProjection
     ) -> int: ...
 
+    def accounted_tokens_for(self, composed: ComposedTurn) -> int: ...
+
     def corrected_input_tokens(
         self, *, evidence: EvidenceLedger, working: WorkingContextProjection
     ) -> int: ...
@@ -62,7 +65,11 @@ class RequestContext(Protocol):
     ) -> None: ...
 
     def output_allowance(
-        self, messages: list[dict[str, Any]], *, additional_input_tokens: int = 0
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        additional_input_tokens: int = 0,
+        measured_tokens: int | None = None,
     ) -> int | None: ...
 
 

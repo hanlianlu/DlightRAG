@@ -4999,7 +4999,7 @@ class TestChildToolRefusals:
         )
         return {tool.name: tool for tool in subagent_tools_of(host)}, parent_id
 
-    @pytest.mark.parametrize("tool", ["steer_subagent", "continue_subagent"])
+    @pytest.mark.parametrize("tool", ["message_subagent"])
     @pytest.mark.parametrize("unknown", [UNISSUED_ID, "not-a-uuid"])
     async def test_a_child_id_the_run_never_issued_is_refused_not_raised(
         self, store, tool: str, unknown: str
@@ -5017,7 +5017,7 @@ class TestChildToolRefusals:
             f"Unknown child session {unknown}. This Run's children: {live.child_session_id}."
         )
 
-    @pytest.mark.parametrize("tool", ["steer_subagent", "continue_subagent"])
+    @pytest.mark.parametrize("tool", ["message_subagent"])
     async def test_a_child_of_another_parent_is_refused_by_the_store_outcome(
         self, store, tool: str
     ) -> None:

@@ -3104,3 +3104,47 @@ async def test_a_run_without_a_plane_promotes_nothing() -> None:
     await effects._promote_session_notes()
 
     assert prepared.trace == {}
+
+
+@pytest.mark.asyncio
+async def test_delivery_findings_are_deferred_while_children_are_running() -> None:
+    """Ending a turn to park on reactive child wakeup must not fire premature delivery gates."""
+    from dlightrag.engine.agent.skill_delivery import DeliveryFindings
+
+    running = True
+
+    class _Host:
+        async def has_running_children(self) -> bool:
+            return running
+
+    orchestrator = SimpleNamespace(
+        subagent_host=_Host(),
+        delivery_findings=lambda: DeliveryFindings(lines=("not sealed yet",)),
+    )
+    prepared = SimpleNamespace(tools=(), model_profile=answer_model_profile(), trace={})
+    effects = RunRuntimeEffects(
+        telemetry=NOOP_TELEMETRY,
+        orchestrator=cast(Any, orchestrator),
+        prepared=prepared,
+        session=_Session(),  # type: ignore[arg-type]
+        session_id=SessionId.new(),
+        fetched_buffer=FetchedResourceBuffer(),
+        persist_child_intent=None,
+    )
+    ctx = cast(Any, SimpleNamespace())
+    assert await effects.delivery_findings(ctx) == DeliveryFindings()
+    running = False
+    assert (await effects.delivery_findings(ctx)).lines == ("not sealed yet",)
+
+
+def test_extract_retry_after_seconds_parses_numeric_and_ignores_invalid() -> None:
+    from dlightrag.engine.agent.run.effects import _extract_retry_after_seconds
+
+    class _Err(Exception):
+        def __init__(self, headers: dict[str, str]) -> None:
+            self.response = SimpleNamespace(headers=headers)
+
+    assert _extract_retry_after_seconds(_Err({"Retry-After": "3.5"})) == 3.5
+    assert _extract_retry_after_seconds(_Err({"retry-after": "0"})) is None
+    assert _extract_retry_after_seconds(_Err({"retry-after": "garbage"})) is None
+    assert _extract_retry_after_seconds(RuntimeError("no response")) is None

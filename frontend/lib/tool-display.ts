@@ -10,6 +10,7 @@ import {msg} from '@lit/localize';
  *  recognized structurally rather than listed. */
 const MCP_TOOL_PREFIX = 'mcp_';
 
+/** Progressive verbs for tools currently running (live status bar and in-flight steps). */
 const TOOL_VERBS: Record<string, string> = {
   search_knowledge_base: 'Searching the knowledge base',
   search_web: 'Searching the web',
@@ -18,7 +19,7 @@ const TOOL_VERBS: Record<string, string> = {
   browser: 'Using the browser',
   write: 'Writing a file',
   materialize: 'Copying a resource into the workspace',
-  read_conversation: "Reading another conversation",
+  read_conversation: 'Reading another conversation',
   copy_from_conversation: 'Copying from another conversation',
   send_to_conversation: 'Sending a message to another conversation',
   edit: 'Editing a file',
@@ -36,12 +37,49 @@ const TOOL_VERBS: Record<string, string> = {
   memory_lookup: 'Looking up memories',
   spawn_agent: 'Dispatching a child agent',
   wait_subagent: 'Waiting for a child agent',
+  message_subagent: 'Messaging a child agent',
   steer_subagent: 'Steering a child agent',
   continue_subagent: 'Continuing a child agent',
   cancel_subagent: 'Cancelling a child agent',
   reply_subagent: 'Replying to a child agent',
   subagent_status: 'Checking a child agent',
   read_subagent: 'Reading a child agent',
+};
+
+/** Concise action labels for settled (completed or failed) tool steps in traces, findings, and search. */
+const TOOL_ACTION_LABELS: Record<string, string> = {
+  search_knowledge_base: 'Search knowledge base',
+  search_web: 'Web search',
+  read: 'Read document',
+  read_resource: 'Read document',
+  browser: 'Browser',
+  write: 'Write file',
+  materialize: 'Copy resource to workspace',
+  read_conversation: 'Read conversation',
+  copy_from_conversation: 'Copy from conversation',
+  send_to_conversation: 'Send to conversation',
+  edit: 'Edit file',
+  grep: 'Search files',
+  bash: 'Run command',
+  find: 'Find files',
+  ls: 'List files',
+  load_skill: 'Load skill',
+  publish_skill: 'Publish skill',
+  delete_skill: 'Remove skill',
+  set_skill_enabled: 'Update skill',
+  memory_remember: 'Save memory',
+  memory_forget: 'Remove memory',
+  memory_undo: 'Undo memory change',
+  memory_lookup: 'Look up memories',
+  spawn_agent: 'Dispatch child agent',
+  wait_subagent: 'Wait for child agent',
+  message_subagent: 'Message child agent',
+  steer_subagent: 'Steer child agent',
+  continue_subagent: 'Continue child agent',
+  cancel_subagent: 'Cancel child agent',
+  reply_subagent: 'Reply to child agent',
+  subagent_status: 'Check child agent',
+  read_subagent: 'Read child agent',
 };
 
 interface ToolDisplay {
@@ -59,6 +97,18 @@ export function toolDisplay(name: string): ToolDisplay {
     // A pinned Connection tool whose display label did not resolve still names its
     // kind: a row shows the Connection label, never the model-facing local name.
     return {verb: 'Calling an MCP tool', verbId: 'chatFeature.tool.mcp', known: false};
+  }
+  return {verb: prettyToolName(name), verbId: null, known: false};
+}
+
+/** Concise action label for a settled (completed or failed) tool call. */
+export function toolActionDisplay(name: string): ToolDisplay {
+  const verb = TOOL_ACTION_LABELS[name];
+  if (verb !== undefined) {
+    return {verb, verbId: `chatFeature.toolDone.${name}`, known: true};
+  }
+  if (name.startsWith(MCP_TOOL_PREFIX)) {
+    return {verb: 'MCP tool', verbId: 'chatFeature.toolDone.mcp', known: false};
   }
   return {verb: prettyToolName(name), verbId: null, known: false};
 }

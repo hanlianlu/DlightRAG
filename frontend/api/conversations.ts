@@ -300,6 +300,7 @@ const agentChildStatus = v.pipe(
   v.object({
     child_session_id: v.optional(v.string()),
     status: v.string(),
+    title: v.optional(v.nullable(v.string())),
     objective: v.optional(v.nullable(v.string())),
     model_role: v.optional(v.nullable(v.string())),
     usage: v.optional(v.nullable(v.record(v.string(), v.number()))),
@@ -318,6 +319,7 @@ const agentChildStatus = v.pipe(
   v.transform((w) => ({
     childSessionId: w.child_session_id,
     status: w.status,
+    ...(w.title ? {title: w.title} : {}),
     objective: w.objective ?? undefined,
     modelRole: w.model_role ?? undefined,
     usage: w.usage ?? null,

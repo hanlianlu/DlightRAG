@@ -420,7 +420,7 @@ async def test_wait_subagent_wakes_on_pending_question_without_settling(asker: s
     await host.stop(cancel=False)
 
 
-async def test_continue_subagent_cannot_reauthorize_cancelled_children() -> None:
+async def test_message_subagent_cannot_reauthorize_cancelled_children() -> None:
     captured: dict[str, Any] = {}
 
     async def continue_child(**kwargs: Any) -> dict[str, Any]:
@@ -433,15 +433,50 @@ async def test_continue_subagent_cannot_reauthorize_cancelled_children() -> None
         owner_id="owner",
         continue_child=continue_child,
     )
-    tool = next(item for item in subagent_tools_of(host) if item.name == "continue_subagent")
+    tool = next(item for item in subagent_tools_of(host) if item.name == "message_subagent")
     result = await tool.execute(
         tool.input_model(child_session_id=SessionId.new().value, content="retry cancelled work"),
-        tool_runtime(tool_name="continue_subagent"),
+        tool_runtime(tool_name="message_subagent"),
     )
 
     assert captured["reauthorize_user_cancelled"] is False
     assert captured["origin"] == "parent"
     assert "reauthorization_required" in result.text_content
+
+
+async def test_message_subagent_routes_running_to_steer_and_settled_to_continue() -> None:
+    calls: list[str] = []
+
+    async def steer_child(**_kwargs: Any) -> dict[str, Any]:
+        calls.append("steer")
+        if len(calls) == 1:
+            return {"outcome": "queued", "control_sequence": 1}
+        return {"outcome": "terminal_child"}
+
+    async def continue_child(**_kwargs: Any) -> dict[str, Any]:
+        calls.append("continue")
+        return {"outcome": "accepted", "operation_id": "op-2"}
+
+    host = SubagentHost(
+        parent_session_id=SessionId.new(),
+        run_id=SessionId.new().value,
+        owner_id="owner",
+        steer_child=steer_child,
+        continue_child=continue_child,
+    )
+    tool = next(item for item in subagent_tools_of(host) if item.name == "message_subagent")
+    first = await tool.execute(
+        tool.input_model(child_session_id="child-1", content="focus on 10-K"),
+        tool_runtime(tool_name="message_subagent"),
+    )
+    second = await tool.execute(
+        tool.input_model(child_session_id="child-1", content="follow up on patents"),
+        tool_runtime(tool_name="message_subagent"),
+    )
+
+    assert calls == ["steer", "steer", "continue"]
+    assert '"outcome":"queued"' in first.text_content
+    assert '"outcome":"accepted"' in second.text_content
 
 
 def test_subagent_cancel_is_never_replayed_without_durable_reconciliation() -> None:
@@ -543,7 +578,7 @@ async def test_a_result_the_parent_has_read_is_not_sent_to_it_again() -> None:
         list_children=list_children,
         load_child=load_child,
     )
-    status = subagent_tools_of(host)[1]
+    wait_tool = subagent_tools_of(host)[1]
 
     async def pending() -> str:
         notifications = await host.completed_dispatch_notifications(seen=set())
@@ -554,14 +589,14 @@ async def test_a_result_the_parent_has_read_is_not_sent_to_it_again() -> None:
     assert "child-a found it" in before and "child-b found it" in before
 
     # Reading one result does not send it again; the unread one still arrives.
-    await status.execute(
-        ChildControlInput(child_session_id="child-a"), tool_runtime(tool_name="subagent_status")
+    await wait_tool.execute(
+        ChildControlInput(child_session_id="child-a"), tool_runtime(tool_name="wait_subagent")
     )
     after_one = await pending()
     assert "child-a found it" not in after_one and "child-b found it" in after_one
 
-    await status.execute(
-        ChildControlInput(child_session_id="child-b"), tool_runtime(tool_name="subagent_status")
+    await wait_tool.execute(
+        ChildControlInput(child_session_id="child-b"), tool_runtime(tool_name="wait_subagent")
     )
     assert await pending() == ""
 
@@ -599,7 +634,7 @@ async def test_a_notified_result_is_not_sent_again_when_a_sibling_continues() ->
         list_children=list_children,
         load_child=load_child,
     )
-    status = subagent_tools_of(host)[1]
+    wait_tool = subagent_tools_of(host)[1]
     seen: set[str] = set()
 
     ((notification_id, content),) = await host.completed_dispatch_notifications(seen=seen)
@@ -611,8 +646,8 @@ async def test_a_notified_result_is_not_sent_again_when_a_sibling_continues() ->
     seen.add(notification_id)
     host.note_notification_accepted(notification_id)
     operations["child-a"] = "a-2"
-    await status.execute(
-        ChildControlInput(child_session_id="child-a"), tool_runtime(tool_name="subagent_status")
+    await wait_tool.execute(
+        ChildControlInput(child_session_id="child-a"), tool_runtime(tool_name="wait_subagent")
     )
 
     assert await host.completed_dispatch_notifications(seen=seen) == ()
@@ -773,7 +808,7 @@ async def test_wait_hands_over_what_a_sibling_settled_once_and_then_blocks_again
     final = await asyncio.wait_for(third, timeout=2)
     assert _reported(final) == [(main, "succeeded")]
     assert await fleet.host.completed_dispatch_notifications(seen=set()) == ()
-    explicit = await fleet.call("subagent_status", "early")
+    explicit = await fleet.call("wait_subagent", "early")
     assert "early found it" in explicit.text_content
 
 
@@ -872,12 +907,10 @@ def test_parent_tools_include_spawn_and_child_omits_it() -> None:
     parent = composed_tools(run)
     child = composed_tools(run, child=True)
     controls = {
-        "subagent_status",
         "wait_subagent",
         "read_subagent",
         "cancel_subagent",
-        "steer_subagent",
-        "continue_subagent",
+        "message_subagent",
         "reply_subagent",
     }
     assert {"spawn_agent", *controls} <= {tool.name for tool in parent}
@@ -992,7 +1025,8 @@ async def test_async_spawn_persists_full_envelope_before_returning_handles(
     assert [call["host_state"] for call in persisted] == [host_state, host_state]
 
     release.set()
-    waited = await subagent_tools_of(host)[2].execute(
+    wait_tool = next(tool for tool in subagent_tools_of(host) if tool.name == "wait_subagent")
+    waited = await wait_tool.execute(
         ChildControlInput(child_session_id=child_id),
         tool_runtime(tool_name="wait_subagent"),
     )
@@ -1143,11 +1177,9 @@ def test_child_contracts_keep_what_recovery_compares() -> None:
 
     assert set(tools) == {
         "spawn_agent",
-        "subagent_status",
         "wait_subagent",
         "cancel_subagent",
-        "steer_subagent",
-        "continue_subagent",
+        "message_subagent",
         "reply_subagent",
         "read_subagent",
     }
@@ -1155,7 +1187,7 @@ def test_child_contracts_keep_what_recovery_compares() -> None:
     # not a tool's wording.
     assert all(tool.contract_version == 5 for tool in tools.values())
     assert tools["spawn_agent"].input_schema_digest == (
-        "7cd58dc6d12f5aa81516fa646b084cb2e8c33ba24a2813e880147662ce295341"
+        "e732c7b963ba78aeede7951e544eb6d6128990d64e7f57f8b2483a60d93ef5b8"
     )
 
 
@@ -1171,6 +1203,52 @@ def test_child_request_validates_optional_max_turns_bounds() -> None:
         ChildRequest(objective="zero", max_turns=0)
     with pytest.raises(ValueError):
         ChildRequest(objective="excessive", max_turns=MAX_CHILD_MAX_TURNS + 1)
+
+
+def test_child_request_title_round_trips_through_dispatch_host_state() -> None:
+    from dlightrag.engine.agent.run.children.subagents import (
+        ChildRequest,
+        _dispatch_from_row,
+        _with_dispatch_state,
+    )
+
+    parent_id = SessionId.new()
+    child_id = SessionId.new()
+    envelope = _with_dispatch_state(
+        {"host_state": {"existing": True}},
+        wake="all",
+        max_turns=None,
+        title="  Patent & LOE Audit  ",
+    )
+    assert envelope["host_state"] == {"existing": True, "title": "Patent & LOE Audit"}
+
+    host = SubagentHost(parent_session_id=parent_id, run_id=SessionId.new().value)
+    restored = _dispatch_from_row(
+        host,
+        {
+            "child_session_id": child_id.value,
+            "parent_call_id": "call-1",
+            "objective": "You are a research sub-session...",
+            "context": "isolated",
+            "model_role": "query",
+            "tools": None,
+            "host_state": envelope["host_state"],
+            "context_snapshot": {
+                "parent_session_id": parent_id.value,
+                "parent_entry_id": EntryId.new().value,
+                "depth": 0,
+                "messages": [],
+                "attachment_occurrences": [],
+                "evidence_state": {},
+            },
+        },
+    )
+    assert restored is not None
+    _, request, _, _ = restored
+    assert request == ChildRequest(
+        title="Patent & LOE Audit",
+        objective="You are a research sub-session...",
+    )
 
 
 def test_spawn_agent_names_the_authority_a_child_never_holds(tmp_path: Path) -> None:
@@ -1250,7 +1328,8 @@ async def test_cancel_tool_joins_a_known_in_process_child() -> None:
     await started.wait()
     host = SubagentHost(tasks={"child-1": task})
 
-    result = await subagent_tools_of(host)[3].execute(
+    cancel_tool = next(tool for tool in subagent_tools_of(host) if tool.name == "cancel_subagent")
+    result = await cancel_tool.execute(
         ChildControlInput(child_session_id="child-1"),
         tool_runtime(tool_name="cancel_subagent"),
     )
@@ -1328,7 +1407,7 @@ async def test_terminal_persisted_spawn_replay_never_reenters_child_execution() 
     finish.assert_not_awaited()
 
 
-@pytest.mark.parametrize("path", ["notification", "status", "wait", "cancel"])
+@pytest.mark.parametrize("path", ["notification", "wait", "cancel"])
 async def test_every_adoption_path_labels_child_evidence_with_the_dispatching_call(
     path: str,
 ) -> None:
@@ -1369,7 +1448,7 @@ async def test_every_adoption_path_labels_child_evidence_with_the_dispatching_ca
     if path == "notification":
         assert await host.completed_dispatch_notifications(seen=set())
     else:
-        tool = {"status": 1, "wait": 2, "cancel": 3}[path]
+        tool = {"wait": 1, "cancel": 2}[path]
         await subagent_tools_of(host)[tool].execute(
             ChildControlInput(child_session_id=child_id),
             tool_runtime(call_id="call-control", tool_name=f"{path}_subagent"),
@@ -1416,7 +1495,7 @@ async def _claim(
     ledger = _parent_ledger(host)
     add_rows(ledger, own)
     claimed = await subagent_tools_of(host)[1].execute(
-        ChildControlInput(child_session_id="child-1"), tool_runtime(tool_name="subagent_status")
+        ChildControlInput(child_session_id="child-1"), tool_runtime(tool_name="wait_subagent")
     )
     claimed = _with_admitted_evidence(
         claimed, evidence=ledger, budget_tokens=1_000_000, intent_key="claim"
@@ -2172,7 +2251,7 @@ class _Controls:
         tool = self.tool(name)
         if name == "reply_subagent":
             arguments = tool.input_model(request_id=target, content="use the filing")
-        elif name in {"steer_subagent", "continue_subagent"}:
+        elif name == "message_subagent":
             arguments = tool.input_model(child_session_id=target, content="look again")
         else:
             arguments = tool.input_model(child_session_id=target)
@@ -2180,11 +2259,9 @@ class _Controls:
 
 
 _CHILD_TOOLS = [
-    "subagent_status",
     "wait_subagent",
     "cancel_subagent",
-    "steer_subagent",
-    "continue_subagent",
+    "message_subagent",
     "read_subagent",
 ]
 
@@ -2217,7 +2294,7 @@ async def test_a_run_without_children_says_where_a_child_id_comes_from(name: str
 async def test_the_refusal_lists_sixteen_children_and_counts_the_rest() -> None:
     children = tuple(f"child-{number:02d}" for number in range(20))
 
-    result = await _Controls(*children).call("subagent_status", "child-x")
+    result = await _Controls(*children).call("wait_subagent", "child-x")
 
     assert result.is_error
     assert result.text_content == (
@@ -2231,10 +2308,10 @@ async def test_a_host_without_a_roster_lists_the_children_it_started() -> None:
         outcomes={"child-a": ChildOutcome(status="succeeded", summary="done")},
         parent_call_ids={"child-a": "call", "child-b": "call"},
     )
-    status = next(tool for tool in subagent_tools_of(host) if tool.name == "subagent_status")
+    wait_tool = next(tool for tool in subagent_tools_of(host) if tool.name == "wait_subagent")
 
-    result = await status.execute(
-        ChildControlInput(child_session_id="child-x"), tool_runtime(tool_name="subagent_status")
+    result = await wait_tool.execute(
+        ChildControlInput(child_session_id="child-x"), tool_runtime(tool_name="wait_subagent")
     )
 
     assert result.is_error
@@ -2244,26 +2321,24 @@ async def test_a_host_without_a_roster_lists_the_children_it_started() -> None:
     )
 
 
-@pytest.mark.parametrize("name", ["steer_subagent", "continue_subagent"])
-async def test_a_child_the_store_does_not_know_is_refused_not_relayed(name: str) -> None:
+async def test_a_child_the_store_does_not_know_is_refused_not_relayed() -> None:
     controls = _Controls("child-a")
     controls.receipt = {"outcome": "unknown_child"}
 
     # Another parent's child is in the roster, so only the store can tell it is not ours.
     controls.rows["child-b"] = {"child_session_id": "child-b", "parent_session_id": "elsewhere"}
-    result = await controls.call(name, "child-b")
+    result = await controls.call("message_subagent", "child-b")
 
     assert controls.stored == ["child-b"]
     assert result.is_error
     assert result.text_content == "Unknown child session child-b. This Run's children: child-a."
 
 
-@pytest.mark.parametrize("name", ["steer_subagent", "continue_subagent"])
-async def test_a_known_child_still_gets_the_store_receipt(name: str) -> None:
+async def test_a_known_child_still_gets_the_store_receipt() -> None:
     controls = _Controls("child-a")
     controls.receipt = {"outcome": "queued"}
 
-    result = await controls.call(name, "child-a")
+    result = await controls.call("message_subagent", "child-a")
 
     assert not result.is_error
     assert result.text_content == '{"outcome":"queued"}'

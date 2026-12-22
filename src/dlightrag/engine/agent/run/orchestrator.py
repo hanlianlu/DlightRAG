@@ -146,6 +146,7 @@ from dlightrag.engine.ai.media import decode_image_base64, detect_image_mime
 from dlightrag.engine.ai.messages import AssistantTurn, ToolDefinition
 from dlightrag.engine.ai.providers.base import provider_input_tokens, usage_counters
 from dlightrag.engine.ai.telemetry import Telemetry
+from dlightrag.engine.ai.tokens import estimate_messages_tokens
 from dlightrag.engine.evidence.ledger import ChildMerge, EvidenceLedger
 from dlightrag.engine.evidence.model import EvidenceItem
 from dlightrag.engine.runtime.agentspace import AgentspaceStore, SessionNoteRecord
@@ -560,10 +561,17 @@ class RunOrchestrator:
             _last_provider_input_tokens(runtime_context.snapshot),
             tool_schema_tokens=tool_schema_tokens,
         )
-        accounted = (
-            run.context.accounted_input_tokens(evidence=run.evidence, working=run.working)
-            + tool_schema_tokens
+        composed = await run.context.control_turn(
+            evidence=run.evidence,
+            working=run.working,
         )
+        if composed.measured_tokens is not None:
+            accounted = run.context.accounted_tokens_for(composed) + tool_schema_tokens
+        else:
+            accounted = (
+                run.context.accounted_input_tokens(evidence=run.evidence, working=run.working)
+                + tool_schema_tokens
+            )
         if not compaction_declined and should_compact(
             run.model_profile,
             input_tokens=accounted,
@@ -571,20 +579,28 @@ class RunOrchestrator:
         ):
             self._require_compactable_floor(run, tool_schema_tokens)
             return CompactionRequired()
-        composed = await run.context.control_turn(
-            evidence=run.evidence,
-            working=run.working,
-        )
         messages = composed.messages
+        measured_tokens = composed.measured_tokens
         repair = _pending_repair(runtime_context)
         if repair:
             # The repair envelope is this request's alone, after the tail: it is no part of the
             # prefix the next request repeats.
-            messages = [*messages, *run.context.repair_messages(repair)]
-        max_tokens = run.context.output_allowance(
-            messages,
-            additional_input_tokens=tool_schema_tokens,
-        )
+            repair_msgs = run.context.repair_messages(repair)
+            messages = [*messages, *repair_msgs]
+            if measured_tokens is not None:
+                measured_tokens = measured_tokens + estimate_messages_tokens(repair_msgs)
+        try:
+            max_tokens = run.context.output_allowance(
+                messages,
+                additional_input_tokens=tool_schema_tokens,
+                measured_tokens=measured_tokens,
+            )
+        except TypeError:
+            max_tokens = run.context.output_allowance(
+                messages,
+                additional_input_tokens=tool_schema_tokens,
+            )
+        wrap_up = getattr(runtime_context.state, "wrap_up", False) is True
         return RequestSnapshot.from_values(
             operation_id=runtime_context.operation_id,
             turn_number=getattr(runtime_context.state, "turn_count", 0) + 1,
@@ -592,7 +608,7 @@ class RunOrchestrator:
             model_role=run.model_role,
             messages=messages,
             tools=[asdict(tool.definition) for tool in run.tools],
-            tool_choice="auto",
+            tool_choice="none" if wrap_up else "auto",
             max_tokens=max_tokens,
             stable_prefix=composed.stable_prefix,
         )

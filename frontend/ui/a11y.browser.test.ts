@@ -791,34 +791,33 @@ async function withDock<T>(judge: () => Promise<T>): Promise<T> {
   }
 }
 
-it('Agent traces has no serious axe violations as a list, narrow, with the Run quality details both folded and open', async () => {
+it('Agent traces has no serious axe violations as a list, narrow, across Agents, Quality, and Overview tabs', async () => {
   await withDock(async () => {
     const inspector = await openDock(420);
     expect(await seriousViolations(inspector), 'collapsed').to.deep.equal([]);
 
-    // The narrow Run panel folds its dossier; opening it and then the quality disclosure is the one
-    // path to the triage detail, and it is judged on the product page too.
     const overview = inspector.querySelector<HTMLDetailsElement>('[data-overview]')!;
     overview.open = true;
     overview.dispatchEvent(new Event('toggle'));
-    await waitFor(() => inspector.querySelector('[data-quality-toggle]') !== null);
-    inspector.querySelector<HTMLButtonElement>('[data-quality-toggle]')!.click();
-    await waitFor(() => inspector.querySelector<HTMLElement>('#run-overview-quality-details')?.hidden === false);
-    // The expanded body is one labelled, focusable scroll region a keyboard reader can operate.
-    const details = inspector.querySelector<HTMLElement>('#run-overview-quality-details')!;
-    expect(details.getAttribute('role')).to.equal('region');
-    expect(details.getAttribute('tabindex')).to.equal('0');
-    expect(details.getAttribute('aria-label')).to.equal('Run details');
-    details.focus();
-    expect(document.activeElement === details, 'the region takes focus').to.equal(true);
-    expect(await seriousViolations(inspector), 'expanded').to.deep.equal([]);
+    await waitFor(() => inspector.querySelector('dl-run-overview [data-overview-tab="quality"]') !== null);
+    expect(await seriousViolations(inspector), 'agents tab').to.deep.equal([]);
+
+    inspector.querySelector<HTMLButtonElement>('dl-run-overview [data-overview-tab="quality"]')!.click();
+    await waitFor(() => inspector.querySelector('dl-run-overview [data-overview-panel="quality"]') !== null);
+    expect(await seriousViolations(inspector), 'quality tab').to.deep.equal([]);
+
+    inspector.querySelector<HTMLButtonElement>('dl-run-overview [data-overview-tab="summary"]')!.click();
+    await waitFor(() => inspector.querySelector('dl-run-overview [data-overview-panel="summary"]') !== null);
+    expect(await seriousViolations(inspector), 'summary tab').to.deep.equal([]);
   });
 });
 
 it('Agent traces keeps its Run composition accessible when it is grouped by agent', async () => {
   await withDock(async () => {
     const inspector = await openDock(null);
-    await waitFor(() => inspector.querySelector('dl-run-overview [data-run-overview]') !== null);
+    await waitFor(() => inspector.querySelector('dl-run-overview [data-overview-tab="summary"]') !== null);
+    inspector.querySelector<HTMLButtonElement>('dl-run-overview [data-overview-tab="summary"]')!.click();
+    await waitFor(() => inspector.querySelector('[data-dimension="agent"]') !== null);
     inspector.querySelector<HTMLElement>('[data-dimension="agent"]')!.click();
     await waitFor(() => inspector.querySelector('button[data-bar-segment]') !== null);
 
@@ -844,14 +843,11 @@ it('the main agent\'s page, with its answer, evidence and earlier steps to show,
     await waitFor(() => inspector.querySelector('dl-agent-session dl-activity ol') !== null);
     expect(inspector.querySelector('dl-agent-session [data-load-older="activity"]') !== null).to.equal(true);
     inspector.querySelector<HTMLElement>('dl-agent-session summary:has(+ pre)')!.click();
-    inspector.querySelector<HTMLDetailsElement>('dl-agent-session details')!.open = true;
-    // The Run panel's quality detail is part of the wide dock's surface, folded and open.
-    const toggle = inspector.querySelector<HTMLButtonElement>('[data-quality-toggle]');
-    if (toggle !== null) {
-      toggle.click();
-      await waitFor(() => inspector.querySelector<HTMLElement>('#run-overview-quality-details')?.hidden === false);
-    }
-    expect(await seriousViolations(inspector)).to.deep.equal([]);
+    // Both Agents and Quality tabs in the wide rail pass axe.
+    expect(await seriousViolations(inspector), 'wide agents tab').to.deep.equal([]);
+    inspector.querySelector<HTMLButtonElement>('dl-run-overview [data-overview-tab="quality"]')!.click();
+    await waitFor(() => inspector.querySelector('dl-run-overview [data-overview-panel="quality"]') !== null);
+    expect(await seriousViolations(inspector), 'wide quality tab').to.deep.equal([]);
   });
 });
 
@@ -890,7 +886,7 @@ it('a running child with its question and activity has no serious axe violations
     const inspector = await openDock(null);
     inspector.querySelector<HTMLElement>('[data-agent-session="c1"]')!.click();
     await waitFor(() => inspector.querySelector('dl-agent-session dl-activity') !== null);
-    await waitFor(() => inspector.querySelector('[data-switcher-current]')!.textContent!.includes('Child 1'));
+    await waitFor(() => inspector.querySelector('dl-agent-session')?.childSessionId === 'c1');
     // The running child's question is a state, not a box: the Inspector only reads.
     expect(inspector.querySelector('dl-agent-session [data-draft], dl-agent-session form') === null).to.equal(true);
     expect(buttonNamed(inspector, 'Answer instead') === null).to.equal(true);

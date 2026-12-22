@@ -24,6 +24,7 @@ ToolCallDisposition = Literal[
     "truncated_call",
     "contract_changed",
     "repeated_call",
+    "turn_budget_reached",
 ]
 TerminalFailureKind = Literal[
     "provider_unavailable",
@@ -197,6 +198,9 @@ class ReadyForProvider:
     #: a provider call; a later turn may compact again, because a new exchange can
     #: give the projection something to cover.
     compaction_declined: bool = False
+    #: True once the turn ceiling triggered a synthetic tool refusal and the next model
+    #: call must synthesize a final answer with tool calls disabled (``tool_choice="none"``).
+    wrap_up: bool = False
     state_type: Literal["ready_for_provider"] = "ready_for_provider"
 
 
@@ -207,6 +211,7 @@ class ProviderRequestPending:
     provider_attempts: int
     attempt_ids: tuple[AttemptId, ...] = ()
     steers: tuple[AcceptedSteer, ...] = ()
+    wrap_up: bool = False
     state_type: Literal["provider_request_pending"] = "provider_request_pending"
 
     def __post_init__(self) -> None:
@@ -221,6 +226,7 @@ class ToolBatchReady:
     batch: ToolBatchPlan
     next_source_index: int = 0
     steers: tuple[AcceptedSteer, ...] = ()
+    wrap_up: bool = False
     state_type: Literal["tool_batch_ready"] = "tool_batch_ready"
 
     def __post_init__(self) -> None:
@@ -269,6 +275,7 @@ class CompactionPending:
     #: call: there the same request would fail the same way, so a compaction that cannot advance
     #: ends the Operation instead of sending it again.
     cause: CompactionCause = "trigger"
+    wrap_up: bool = False
     state_type: Literal["compaction_pending"] = "compaction_pending"
 
     def __post_init__(self) -> None:
@@ -379,6 +386,8 @@ def operation_state_payload(state: RunOperationState) -> dict[str, Any]:
             provider_attempts=state.provider_attempts,
             steers=[item.canonical_payload() for item in state.steers],
         )
+        if state.wrap_up:
+            payload["wrap_up"] = True
     elif isinstance(state, ProviderRequestPending):
         payload.update(
             turn_number=state.turn_number,
@@ -386,6 +395,8 @@ def operation_state_payload(state: RunOperationState) -> dict[str, Any]:
             attempt_ids=[attempt.value for attempt in state.attempt_ids],
             steers=[item.canonical_payload() for item in state.steers],
         )
+        if state.wrap_up:
+            payload["wrap_up"] = True
     elif isinstance(state, ToolBatchReady):
         payload.update(
             turn_number=state.turn_number,
@@ -393,6 +404,8 @@ def operation_state_payload(state: RunOperationState) -> dict[str, Any]:
             next_source_index=state.next_source_index,
             steers=[item.canonical_payload() for item in state.steers],
         )
+        if state.wrap_up:
+            payload["wrap_up"] = True
     elif isinstance(state, ToolEffectPending):
         payload.update(
             turn_number=state.turn_number,
@@ -410,6 +423,8 @@ def operation_state_payload(state: RunOperationState) -> dict[str, Any]:
         )
         if state.cause != "trigger":
             payload["cause"] = state.cause
+        if state.wrap_up:
+            payload["wrap_up"] = True
     elif isinstance(state, CompletionReady):
         payload.update(
             assistant_entry_id=state.assistant_entry_id.value,
@@ -488,6 +503,7 @@ def decode_operation_state(payload: dict[str, Any]) -> RunOperationState:
             turn_count=turn_count,
             provider_attempts=int(payload.get("provider_attempts") or 0),
             steers=_steers(payload),
+            wrap_up=bool(payload.get("wrap_up", False)),
         )
     if kind == "provider_request_pending":
         return ProviderRequestPending(
@@ -498,6 +514,7 @@ def decode_operation_state(payload: dict[str, Any]) -> RunOperationState:
                 AttemptId(str(attempt_id)) for attempt_id in payload.get("attempt_ids") or ()
             ),
             steers=_steers(payload),
+            wrap_up=bool(payload.get("wrap_up", False)),
         )
     if kind == "tool_batch_ready":
         return ToolBatchReady(
@@ -506,6 +523,7 @@ def decode_operation_state(payload: dict[str, Any]) -> RunOperationState:
             batch=_batch(dict(payload["batch"])),
             next_source_index=int(payload.get("next_source_index") or 0),
             steers=_steers(payload),
+            wrap_up=bool(payload.get("wrap_up", False)),
         )
     if kind == "tool_effect_pending":
         return ToolEffectPending(
@@ -525,6 +543,7 @@ def decode_operation_state(payload: dict[str, Any]) -> RunOperationState:
             max_attempts=int(payload["max_attempts"]),
             steers=_steers(payload),
             cause=_compaction_cause(payload.get("cause")),
+            wrap_up=bool(payload.get("wrap_up", False)),
         )
     if kind == "completion_ready":
         return CompletionReady(
