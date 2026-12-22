@@ -4,10 +4,21 @@
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 
 from dlightrag.application.model_connections.audit import AuditEntry
 from dlightrag.application.model_connections.bindings import ModelBindings
+
+#: Outcome of deleting a single historical revision.
+type DeleteRevisionOutcome = Literal["deleted", "not_found", "active_head", "pinned_by_run"]
+
+
+@dataclass(frozen=True, slots=True)
+class PruneRevisionsResult:
+    """What a bulk prune removed, and how many non-head revisions stayed pinned by in-flight Runs."""
+
+    deleted: tuple[str, ...]
+    kept_in_use: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +85,26 @@ class ModelBindingsStore(Protocol):
         that exists keeps its row."""
         ...
 
+    async def delete_revision(
+        self, revision: str, *, actor: str, at: datetime
+    ) -> tuple[DeleteRevisionOutcome, str | None]:
+        """Delete one unused historical revision and write its audit row in one transaction.
+
+        Returns ``(outcome, head_revision)``; refuses the active head and any revision pinned by a
+        non-terminal (``queued`` or ``running``) Run.
+        """
+        ...
+
+    async def prune_revisions(
+        self, *, actor: str, at: datetime
+    ) -> tuple[PruneRevisionsResult, str | None]:
+        """Delete all unused non-head historical revisions and write one audit row per deletion.
+
+        Returns ``(result, head_revision)``; keeps the active head and any revision pinned by a
+        non-terminal Run, reporting how many non-head revisions were kept in ``kept_in_use``.
+        """
+        ...
+
     async def exclusive_seed[T](self, apply: Callable[[], Awaitable[T]]) -> T:
         """Run ``apply`` holding the deployment-wide first-start seed lock, so that of the writers
         starting together one applies the seed at a time and the others find its head."""
@@ -84,4 +115,11 @@ class ModelBindingsStore(Protocol):
     async def aclose(self) -> None: ...
 
 
-__all__ = ["CommittedState", "ModelBindingsStore", "PublishedBindings", "RevisionSummary"]
+__all__ = [
+    "CommittedState",
+    "DeleteRevisionOutcome",
+    "ModelBindingsStore",
+    "PruneRevisionsResult",
+    "PublishedBindings",
+    "RevisionSummary",
+]

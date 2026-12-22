@@ -162,6 +162,17 @@ export type CatalogueModel = v.InferOutput<typeof catalogue>[number];
 export const BINDINGS_REVISION_CONFLICT = 'bindings_revision_conflict';
 export const isRevisionConflict = (error: unknown): boolean => error instanceof ApiError && error.errorKind === BINDINGS_REVISION_CONFLICT;
 
+/** What a revision deletion refused because the revision is published or pinned by an active Run answers. */
+export const BINDINGS_REVISION_IN_USE = 'bindings_revision_in_use';
+export const isRevisionInUse = (error: unknown): boolean => error instanceof ApiError && error.errorKind === BINDINGS_REVISION_IN_USE;
+
+const deletedRevision = v.strictObject({deleted: v.string()});
+const prunedRevisions = v.pipe(
+  v.strictObject({deleted: v.array(v.string()), kept_in_use: v.number()}),
+  v.transform((w) => ({deleted: w.deleted, keptInUse: w.kept_in_use})),
+);
+export type PruneRevisionsResult = v.InferOutput<typeof prunedRevisions>;
+
 const publicationResults = v.array(v.strictObject({where: v.string(), step: v.string(), reason: v.string()}));
 
 /** A publication that failed a step: nothing was published, and each place that failed is named. */
@@ -185,7 +196,7 @@ async function refused(response: Response): Promise<ApiError> {
 // ── Requests ──
 
 async function send<Input, Output>(
-  method: 'GET' | 'POST' | 'PATCH', path: string, schema: v.GenericSchema<Input, Output>, body?: unknown, signal?: AbortSignal,
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, schema: v.GenericSchema<Input, Output>, body?: unknown, signal?: AbortSignal,
 ): Promise<Output> {
   const init: RequestInit = method === 'GET' ? {signal} : {
     method, headers: csrfHeaders(body === undefined ? undefined : 'application/json'),
@@ -241,6 +252,12 @@ export const publishBindings = (expectedRevision: string | null, document: Bindi
 export const getRevisions = (signal?: AbortSignal): Promise<RevisionSummary[]> => send('GET', '/bindings/revisions', revisions, undefined, signal);
 export const getRevision = (revision: string, signal?: AbortSignal): Promise<BindingsDocument> =>
   send('GET', `/bindings/revisions/${encodeURIComponent(revision)}`, revisionDocument, undefined, signal);
+/** Delete one unused historical revision; refuses the published head and revisions pinned by in-flight Runs. */
+export const deleteRevision = (revision: string, signal?: AbortSignal): Promise<{deleted: string}> =>
+  send('DELETE', `/bindings/revisions/${encodeURIComponent(revision)}`, deletedRevision, undefined, signal);
+/** Delete every unused non-head historical revision, keeping any pinned by in-flight Runs. */
+export const pruneRevisions = (signal?: AbortSignal): Promise<PruneRevisionsResult> =>
+  send('POST', '/bindings/revisions/prune', prunedRevisions, undefined, signal);
 /** Publish an old revision again, over the head the writer read; it is judged as any publication is. */
 export const restoreBindings = (revision: string, expectedRevision: string | null, signal?: AbortSignal): Promise<Publication> =>
   send('POST', '/bindings/restore', publication, {revision, expected_revision: expectedRevision}, signal);

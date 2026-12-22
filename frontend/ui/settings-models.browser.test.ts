@@ -783,7 +783,7 @@ describe('Roles, Web chains', () => {
 describe('History', () => {
   const pathOf = (revision: string): string => `/web/api/models/bindings/revisions/${encodeURIComponent(revision)}`;
 
-  async function openHistory(routes: Record<string, Handler> = {}) {
+  async function openHistory(routes: Record<string, Handler> = {}, expectedCount = 2) {
     const opened = await openModels({
       'GET /web/api/models/bindings/revisions': () => Response.json({revisions: [wireRevision(REVISION, 'alice', '2026-12-04T10:05:00Z'), wireRevision(OLDER, 'bob')]}),
       [`GET ${pathOf(REVISION)}`]: () => Response.json({...wireRevision(REVISION), document: wireDocument()}),
@@ -792,7 +792,7 @@ describe('History', () => {
     });
     opened.page.querySelector<HTMLElement>('#models-tab-history')!.click();
     const history = opened.page.querySelector('dl-settings-models-history')!;
-    await waitFor(() => history.querySelectorAll('[data-revision]').length === 2);
+    await waitFor(() => history.querySelectorAll('[data-revision]').length === expectedCount);
     return {...opened, history, older: history.querySelector(`[data-revision="${OLDER}"]`)!};
   }
 
@@ -845,6 +845,78 @@ describe('History', () => {
     older.querySelector<HTMLElement>('[data-restore]')!.click();
     await waitFor(() => older.querySelector('[data-conflict]') !== null);
     expect(older.querySelector('[data-conflict]')!.textContent).to.contain('nothing was restored');
+  });
+
+  it('deletes an unused revision only after confirmation, and surfaces in-use refusals inline', async () => {
+    let list = [wireRevision(REVISION, 'alice', '2026-12-04T10:05:00Z'), wireRevision(OLDER, 'bob')];
+    let refuseInUse = true;
+    const {history, older, sent} = await openHistory({
+      'GET /web/api/models/bindings/revisions': () => Response.json({revisions: list}),
+      [`DELETE ${pathOf(OLDER)}`]: () => {
+        if (refuseInUse) {
+          return Response.json(
+            {detail: 'pinned by an in-flight Run', error_type: 'conflict', error_kind: 'bindings_revision_in_use'},
+            {status: 409},
+          );
+        }
+        list = list.filter((item) => item.revision !== OLDER);
+        return Response.json({deleted: OLDER});
+      },
+    });
+    expect(history.querySelector(`[data-revision="${REVISION}"] [data-delete]`) === null).to.equal(true);
+    const del = older.querySelector<HTMLButtonElement>('[data-delete]')!;
+    expect([del.textContent!.trim(), del.getAttribute('aria-label')]).to.deep.equal(['Delete', 'Delete sha256:bbbbbbbb']);
+    const confirm = history.querySelector<HTMLDialogElement>('#models-history-confirm')!;
+
+    // Cancel leaves the revision untouched and sends nothing.
+    del.click();
+    await waitFor(() => confirm.open);
+    confirm.querySelector<HTMLButtonElement>('[value="cancel"]')!.click();
+    await waitFor(() => !confirm.open);
+    expect(sent('DELETE', pathOf(OLDER))).to.have.length(0);
+
+    // An in-use 409 shows an inline refusal on that row without removing it.
+    del.click();
+    await waitFor(() => confirm.open);
+    confirm.querySelector<HTMLButtonElement>('[value="confirm"]')!.click();
+    await waitFor(() => older.querySelector('[data-in-use]') !== null);
+    expect(older.querySelector('[data-in-use]')!.textContent).to.contain('in-flight Run');
+
+    // Once free, confirming deletes the revision and reloads the list.
+    refuseInUse = false;
+    del.click();
+    await waitFor(() => confirm.open);
+    confirm.querySelector<HTMLButtonElement>('[value="confirm"]')!.click();
+    await waitFor(() => history.querySelectorAll('[data-revision]').length === 1);
+    expect(history.querySelector('[data-prune]') === null).to.equal(true);
+  });
+
+  it('prunes all unused revisions in one step after confirmation and reports any kept for in-flight Runs', async () => {
+    const THIRD = `sha256:${'c'.repeat(64)}`;
+    let list = [
+      wireRevision(REVISION, 'alice', '2026-12-04T10:05:00Z'),
+      wireRevision(OLDER, 'bob', '2026-12-04T09:05:00Z'),
+      wireRevision(THIRD, 'carol', '2026-12-04T08:05:00Z'),
+    ];
+    const toasts: string[] = [];
+    const {history, sent} = await openHistory({
+      'GET /web/api/models/bindings/revisions': () => Response.json({revisions: list}),
+      'POST /web/api/models/bindings/revisions/prune': () => {
+        list = [list[0]!, list[1]!];
+        return Response.json({deleted: [THIRD], kept_in_use: 1});
+      },
+    }, 3);
+    history.addEventListener('dl-toast-request', (event) => {
+      toasts.push((event as CustomEvent<{message: string}>).detail.message);
+    });
+    const prune = history.querySelector<HTMLButtonElement>('[data-prune]')!;
+    const confirm = history.querySelector<HTMLDialogElement>('#models-history-confirm')!;
+    prune.click();
+    await waitFor(() => confirm.open);
+    confirm.querySelector<HTMLButtonElement>('[value="confirm"]')!.click();
+    await waitFor(() => sent('POST', '/revisions/prune').length === 1);
+    await waitFor(() => history.querySelectorAll('[data-revision]').length === 2);
+    expect(toasts.at(-1)).to.contain('1 kept for in-flight Runs');
   });
 });
 

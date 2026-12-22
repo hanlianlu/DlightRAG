@@ -41,6 +41,7 @@ from dlightrag.application.model_connections.models import ModelConnectionsSchem
 from dlightrag.application.model_connections.publication import (
     ModelBindingsRejected,
     ModelBindingsRevisionConflict,
+    ModelBindingsRevisionInUseError,
 )
 from dlightrag.application.notices.errors import NoticesSchemaError
 from dlightrag.application.schedules.errors import ScheduleTriggerLimitError
@@ -202,6 +203,14 @@ def install_error_handlers(app: FastAPI) -> None:
         exc: ModelBindingsRevisionConflict,
     ) -> JSONResponse:
         """The head moved since the writer read it: a conflict a client tells from any other 409."""
+        return error_response(409, str(exc), error_kind=exc.error_kind)
+
+    @app.exception_handler(ModelBindingsRevisionInUseError)
+    async def bindings_revision_in_use(
+        request: Request,  # noqa: ARG001
+        exc: ModelBindingsRevisionInUseError,
+    ) -> JSONResponse:
+        """A revision is published or pinned by an in-flight Run and cannot be deleted."""
         return error_response(409, str(exc), error_kind=exc.error_kind)
 
     @app.exception_handler(ApplicationNotFoundError)

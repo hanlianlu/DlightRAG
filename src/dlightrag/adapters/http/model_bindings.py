@@ -23,6 +23,7 @@ from dlightrag.adapters.http.model_connections import (
 from dlightrag.adapters.validation_errors import describe_invalid_fields
 from dlightrag.application.model_connections.bindings import ModelBindings
 from dlightrag.application.model_connections.bindings_store import (
+    PruneRevisionsResult,
     PublishedBindings,
     RevisionSummary,
 )
@@ -86,6 +87,15 @@ class PublishedRevisionResponse(RevisionResponse):
     document: ModelBindings
 
 
+class DeleteRevisionResponse(BaseModel):
+    deleted: str
+
+
+class PruneRevisionsResponse(BaseModel):
+    deleted: list[str]
+    kept_in_use: int
+
+
 def _uses_of(view: BindingsView) -> dict[str, list[str]]:
     uses: defaultdict[str, list[str]] = defaultdict(list)
     for bound in () if view.document is None else view.document.bound_uses():
@@ -117,6 +127,14 @@ def revisions_response(revisions: tuple[RevisionSummary, ...]) -> RevisionsRespo
 
 def published_response(published: PublishedBindings) -> PublishedRevisionResponse:
     return PublishedRevisionResponse.model_validate(published)
+
+
+def delete_revision_response(revision: str) -> DeleteRevisionResponse:
+    return DeleteRevisionResponse(deleted=revision)
+
+
+def prune_revisions_response(result: PruneRevisionsResult) -> PruneRevisionsResponse:
+    return PruneRevisionsResponse(deleted=list(result.deleted), kept_in_use=result.kept_in_use)
 
 
 def _place(location: tuple[Any, ...]) -> str:
@@ -161,12 +179,16 @@ class BindingsRoute(APIRoute):
 __all__ = [
     "BindingsResponse",
     "BindingsRoute",
+    "DeleteRevisionResponse",
+    "PruneRevisionsResponse",
     "PublicationResponse",
     "PublishBindingsPayload",
     "PublishedRevisionResponse",
     "RestoreBindingsPayload",
     "RevisionsResponse",
     "bindings_response",
+    "delete_revision_response",
+    "prune_revisions_response",
     "publication_response",
     "published_response",
     "revisions_response",

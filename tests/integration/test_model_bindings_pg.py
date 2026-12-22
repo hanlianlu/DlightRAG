@@ -509,3 +509,72 @@ async def test_of_writers_starting_together_one_applies_the_seed(
             "SELECT actor FROM dlightrag_model_config_audit WHERE action = 'publish'"
         )
     assert [row["actor"] for row in published] == ["seed"]
+
+
+async def test_delete_and_prune_protect_head_and_in_flight_runs_in_postgresql(pool: Any) -> None:
+    store = await store_of(pool)
+    first, second, third = document(), document(temperature=0.5), document(temperature=0.7)
+    assert await publish(store, first, expected=None, actor="a")
+    assert await publish(store, second, expected=first.revision, actor="a")
+    assert await publish(store, third, expected=second.revision, actor="a")
+
+    # Install a minimal dlightrag_runs table with one running Run pinning `second`
+    # and one succeeded Run (prepared_input_json NULL) to prove only active Runs block removal.
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            CREATE TABLE dlightrag_runs (
+                run_id UUID PRIMARY KEY,
+                status TEXT NOT NULL,
+                prepared_input_json JSONB
+            )
+            """
+        )
+        await conn.execute(
+            "INSERT INTO dlightrag_runs (run_id, status, prepared_input_json) VALUES ($1, 'running', $2::jsonb)",
+            uuid.uuid4(),
+            json.dumps({"model_bindings_revision": second.revision}),
+        )
+        await conn.execute(
+            "INSERT INTO dlightrag_runs (run_id, status, prepared_input_json) VALUES ($1, 'succeeded', NULL)",
+            uuid.uuid4(),
+        )
+
+    now = datetime.now(UTC)
+    assert await store.delete_revision(third.revision, actor="admin", at=now) == (
+        "active_head",
+        third.revision,
+    )
+    assert await store.delete_revision(second.revision, actor="admin", at=now) == (
+        "pinned_by_run",
+        third.revision,
+    )
+
+    pruned, head = await store.prune_revisions(actor="admin", at=now)
+    assert head == third.revision
+    assert pruned.deleted == (first.revision,)
+    assert pruned.kept_in_use == 1
+    assert [item.revision for item in await store.revisions(limit=10)] == [
+        third.revision,
+        second.revision,
+    ]
+
+    # Once the in-flight Run settles, `second` can be deleted cleanly.
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE dlightrag_runs SET status = 'succeeded', prepared_input_json = NULL"
+        )
+    assert await store.delete_revision(second.revision, actor="admin", at=now) == (
+        "deleted",
+        third.revision,
+    )
+    assert [item.revision for item in await store.revisions(limit=10)] == [third.revision]
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT action, from_revision, to_revision FROM dlightrag_model_config_audit "
+            "WHERE action IN ('delete', 'prune') ORDER BY audit_id"
+        )
+    assert [(r["action"], r["from_revision"], r["to_revision"]) for r in rows] == [
+        ("prune", first.revision, third.revision),
+        ("delete", second.revision, third.revision),
+    ]

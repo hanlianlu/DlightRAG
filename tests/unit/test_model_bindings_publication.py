@@ -14,6 +14,7 @@ from dlightrag.application.model_connections.publication import (
     ModelBindingsReadOnlyError,
     ModelBindingsRejected,
     ModelBindingsRevisionConflict,
+    ModelBindingsRevisionInUseError,
 )
 from dlightrag.engine.ai.catalog import (
     ModelCatalogue,
@@ -421,3 +422,75 @@ async def test_the_history_page_reads_a_revision_from_storage_and_opens_no_key()
     assert await deployment.admin.revision(old.revision) == stored
     with pytest.raises(ApplicationNotFoundError):
         await deployment.admin.revision("sha256:" + "0" * 64)
+
+
+async def test_delete_revision_removes_unused_evicts_cache_and_refuses_head_or_pinned_run() -> None:
+    deployment = await Deployment().start()
+    first = deployment.document()
+    await deployment.admin.publish(first, expected_revision=None, actor="admin")
+    second = edited(first, temperature=0.5)
+    await deployment.admin.publish(second, expected_revision=first.revision, actor="admin")
+    # Warm the process cache with the older revision to confirm eviction on delete.
+    await deployment.registry.at(first.revision)
+    assert first.revision in deployment.registry._revisions  # noqa: SLF001
+
+    # Active head cannot be deleted.
+    with pytest.raises(ModelBindingsRevisionInUseError) as head_err:
+        await deployment.admin.delete_revision(second.revision, actor="admin")
+    assert head_err.value.reason == "active_head"
+
+    # A revision pinned by an in-flight Run cannot be deleted.
+    deployment.bindings_store.pinned_revisions.add(first.revision)
+    with pytest.raises(ModelBindingsRevisionInUseError) as run_err:
+        await deployment.admin.delete_revision(first.revision, actor="admin")
+    assert run_err.value.reason == "pinned_by_run"
+    assert first.revision in deployment.bindings_store.published
+
+    # Once unpinned, deletion removes the row, records an audit entry, and evicts the cache.
+    deployment.bindings_store.pinned_revisions.clear()
+    deleted = await deployment.admin.delete_revision(first.revision, actor="cleaner")
+    assert deleted == first.revision
+    assert first.revision not in deployment.bindings_store.published
+    assert first.revision not in deployment.registry._revisions  # noqa: SLF001
+    entry = deployment.bindings_store.audit[-1]
+    assert (entry.action, entry.actor, entry.from_revision, entry.to_revision) == (
+        "delete",
+        "cleaner",
+        first.revision,
+        second.revision,
+    )
+
+    with pytest.raises(ApplicationNotFoundError):
+        await deployment.admin.delete_revision(first.revision, actor="cleaner")
+
+
+async def test_prune_revisions_removes_only_unused_and_reports_pinned_revisions() -> None:
+    deployment = await Deployment().start()
+    first = deployment.document()
+    await deployment.admin.publish(first, expected_revision=None, actor="admin")
+    second = edited(first, temperature=0.4)
+    await deployment.admin.publish(second, expected_revision=first.revision, actor="admin")
+    third = edited(first, temperature=0.8)
+    await deployment.admin.publish(third, expected_revision=second.revision, actor="admin")
+    deployment.bindings_store.pinned_revisions.add(second.revision)
+
+    result = await deployment.admin.prune_revisions(actor="cleaner")
+
+    assert result.deleted == (first.revision,)
+    assert result.kept_in_use == 1
+    assert set(deployment.bindings_store.published) == {second.revision, third.revision}
+    entry = deployment.bindings_store.audit[-1]
+    assert (entry.action, entry.actor, entry.from_revision, entry.to_revision) == (
+        "prune",
+        "cleaner",
+        first.revision,
+        third.revision,
+    )
+
+
+async def test_a_read_only_replica_refuses_delete_and_prune() -> None:
+    deployment = await Deployment(read_only=True).start()
+    with pytest.raises(ModelBindingsReadOnlyError):
+        await deployment.admin.delete_revision("sha256:" + "0" * 64, actor="admin")
+    with pytest.raises(ModelBindingsReadOnlyError):
+        await deployment.admin.prune_revisions(actor="admin")

@@ -10,7 +10,8 @@ import {msg, str} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import {repeat} from 'lit/directives/repeat.js';
 import {
-  type BindingsDocument, type BindingsHead, getRevision, getRevisions, type ModelConnection, restoreBindings, type RevisionSummary,
+  type BindingsDocument, type BindingsHead, deleteRevision, getRevision, getRevisions, isRevisionInUse, type ModelConnection,
+  pruneRevisions, restoreBindings, type RevisionSummary,
 } from '../api/models.ts';
 import {icon} from '../design-system/index.ts';
 import {getLocale} from '../i18n/locale.ts';
@@ -19,13 +20,17 @@ import {raise} from '../lib/dom.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import {changes, draftOf, shortRevision} from '../lib/model-bindings.ts';
 import styles from '../styles/settings-models.module.css';
-import {changeList, connectionName, failureNote, publication} from './settings-models-parts.ts';
+import {modalResult} from './modal.ts';
+import {changeList, connectionName, failureNote, publication, reasonOf} from './settings-models-parts.ts';
 import {requestToast} from './toast-request.ts';
+
+const PRUNE_SCOPE = '__prune__';
+type ConfirmState = {kind: 'delete'; revision: string} | {kind: 'prune'};
 
 class DlSettingsModelsHistory extends LightElement {
   static properties = {
     head: {attribute: false}, connections: {attribute: false}, revisions: {state: true}, viewing: {state: true}, pending: {state: true},
-    failure: {state: true}, unread: {state: true},
+    failure: {state: true}, unread: {state: true}, confirming: {state: true},
   };
 
   declare head: BindingsHead | null;
@@ -34,10 +39,12 @@ class DlSettingsModelsHistory extends LightElement {
   /** The revision being looked at, and what it holds. */
   declare viewing: {revision: string; document: BindingsDocument} | null;
   declare pending: boolean;
-  /** Why the last read or restore did not happen, and the revision it was for. */
+  /** Why the last read, restore, delete or prune did not happen, and the revision (or prune bar) it was for. */
   declare failure: {error: unknown; revision: string} | null;
   /** The list could not be read. */
   declare unread: boolean;
+  /** The destructive action waiting for confirmation in `#models-history-confirm`. */
+  declare confirming: ConfirmState | null;
 
   constructor() {
     super();
@@ -48,6 +55,7 @@ class DlSettingsModelsHistory extends LightElement {
     this.pending = false;
     this.failure = null;
     this.unread = false;
+    this.confirming = null;
   }
 
   /** Read the list when the page opens, and again whenever the head moves: a new revision is the newest row. */
@@ -104,6 +112,79 @@ class DlSettingsModelsHistory extends LightElement {
     raise(this, 'dl-models-changed');
   }
 
+  async #delete(revision: string, trigger: HTMLElement): Promise<void> {
+    const dialog = this.querySelector<HTMLDialogElement>('#models-history-confirm');
+    const signal = this.lifetime;
+    if (!dialog || this.pending || signal.aborted) return;
+    this.confirming = {kind: 'delete', revision};
+    await this.updateComplete;
+    const outcome = await modalResult(this, dialog, () => trigger.focus(), signal);
+    this.confirming = null;
+    if (outcome !== 'confirm' || signal.aborted) return;
+    this.pending = true;
+    this.failure = null;
+    const result = await publication(signal, (sending) => deleteRevision(revision, sending));
+    if (result === null) return;
+    this.pending = false;
+    if ('error' in result) {
+      this.failure = {error: result.error, revision};
+      if (isRevisionInUse(result.error)) void this.#load();
+      return;
+    }
+    if (this.viewing?.revision === revision) this.viewing = null;
+    requestToast(this, {message: msg(str`Deleted ${shortRevision(revision)}.`, {id: 'models.deleted'})});
+    await this.#load();
+    await this.updateComplete;
+    this.querySelector<HTMLElement>('[data-view]')?.focus();
+  }
+
+  async #prune(trigger: HTMLElement): Promise<void> {
+    const dialog = this.querySelector<HTMLDialogElement>('#models-history-confirm');
+    const signal = this.lifetime;
+    if (!dialog || this.pending || signal.aborted) return;
+    this.confirming = {kind: 'prune'};
+    await this.updateComplete;
+    const outcome = await modalResult(this, dialog, () => trigger.focus(), signal);
+    this.confirming = null;
+    if (outcome !== 'confirm' || signal.aborted) return;
+    this.pending = true;
+    this.failure = null;
+    const result = await publication(signal, (sending) => pruneRevisions(sending));
+    if (result === null) return;
+    this.pending = false;
+    if ('error' in result) {
+      this.failure = {error: result.error, revision: PRUNE_SCOPE};
+      return;
+    }
+    const {deleted, keptInUse} = result.result;
+    if (this.viewing && deleted.includes(this.viewing.revision)) this.viewing = null;
+    const message = deleted.length === 0
+      ? keptInUse > 0
+        ? msg(str`No revisions removed (${keptInUse} still pinned by in-flight Runs).`, {id: 'models.prunedNoneKept'})
+        : msg('History is already clean.', {id: 'models.prunedNone'})
+      : keptInUse > 0
+        ? msg(str`Removed ${deleted.length} unused revisions (${keptInUse} kept for in-flight Runs).`, {id: 'models.prunedWithKept'})
+        : deleted.length === 1
+          ? msg('Removed 1 unused revision.', {id: 'models.prunedOne'})
+          : msg(str`Removed ${deleted.length} unused revisions.`, {id: 'models.prunedMany'});
+    requestToast(this, {message});
+    await this.#load();
+    await this.updateComplete;
+    (this.querySelector<HTMLElement>('[data-prune]') ?? this.querySelector<HTMLElement>('[data-view]'))?.focus();
+  }
+
+  #rowFailure(error: unknown): TemplateResult {
+    if (isRevisionInUse(error)) {
+      return html`<p class="dl-callout" data-tone="alert" role="alert" data-failure data-in-use>${msg(
+        'This revision is published or pinned by an in-flight Run, so it could not be deleted.',
+        {id: 'models.deleteInUse'},
+      )}</p>`;
+    }
+    return failureNote(error, {
+      note: msg('Someone else published first, so nothing was restored. The changes above are against their version now.', {id: 'models.restoreConflict'}),
+    });
+  }
+
   #row(item: RevisionSummary): TemplateResult {
     const current = item.revision === this.head?.revision;
     const viewing = this.viewing?.revision === item.revision ? this.viewing : null;
@@ -115,9 +196,14 @@ class DlSettingsModelsHistory extends LightElement {
         <span class=${styles.heading}>
           <h4 class=${styles.title}><code>${short}</code></h4>${current ? html`<span class="dl-tag">${msg('Published', {id: 'models.current'})}</span>` : nothing}
         </span>
-        <button type="button" class="dl-text-action dl-text-action--disclosure" data-view aria-expanded=${String(viewing !== null)} aria-controls=${changesId}
-          aria-label=${msg(str`View ${short}`, {id: 'models.viewRevision'})}
-          @click=${() => { void this.#view(item.revision); }}>${msg('View', {id: 'models.view'})}${icon('chevron-down', {size: 'xs'})}</button>
+        <span class=${styles.heading}>
+          <button type="button" class="dl-text-action dl-text-action--disclosure" data-view aria-expanded=${String(viewing !== null)} aria-controls=${changesId}
+            aria-label=${msg(str`View ${short}`, {id: 'models.viewRevision'})}
+            @click=${() => { void this.#view(item.revision); }}>${msg('View', {id: 'models.view'})}${icon('chevron-down', {size: 'xs'})}</button>
+          ${current ? nothing : html`<button type="button" class="dl-btn dl-btn-danger-text" data-delete ?disabled=${this.pending}
+            aria-label=${msg(str`Delete ${short}`, {id: 'models.deleteRevision'})}
+            @click=${(event: Event) => { if (event.currentTarget instanceof HTMLElement) void this.#delete(item.revision, event.currentTarget); }}>${msg('Delete', {id: 'models.delete'})}</button>`}
+        </span>
       </div>
       <p class="dl-note">${msg(str`${dateTime(item.publishedAt.toISOString(), getLocale())} by ${item.publishedBy}`, {id: 'models.publishedBy'})}</p>
       <div id=${changesId} ?hidden=${viewing === null}>${viewing === null ? nothing : html`<div class=${styles.stack}>
@@ -129,9 +215,7 @@ class DlSettingsModelsHistory extends LightElement {
             @click=${() => { void this.#restore(item.revision); }}>${msg('Restore', {id: 'models.restore'})}</button>
         </div>`}
       </div>`}</div>
-      ${this.failure?.revision === item.revision ? failureNote(this.failure.error, {
-        note: msg('Someone else published first, so nothing was restored. The changes above are against their version now.', {id: 'models.restoreConflict'}),
-      }) : nothing}
+      ${this.failure?.revision === item.revision ? this.#rowFailure(this.failure.error) : nothing}
     </li>`;
   }
 
@@ -139,9 +223,43 @@ class DlSettingsModelsHistory extends LightElement {
   #list(revisions: RevisionSummary[] | null): TemplateResult | typeof nothing {
     if (revisions === null) return this.unread ? nothing : html`<p class="dl-note" role="status">${msg('Loading history…', {id: 'models.historyLoading'})}</p>`;
     if (revisions.length === 0) return html`<p class="dl-note">${msg('Nothing has been published yet.', {id: 'models.noHistory'})}</p>`;
-    return html`<ul class="dl-list-card" role="list">
-      ${repeat(revisions, (item) => item.revision, (item) => this.#row(item))}
-    </ul>`;
+    const olderCount = revisions.filter((item) => item.revision !== this.head?.revision).length;
+    return html`${olderCount > 0 ? html`<div class=${styles.head}>
+        <p class="dl-note">${olderCount === 1
+          ? msg('1 inactive revision', {id: 'models.historyOneOlder'})
+          : msg(str`${olderCount} inactive revisions`, {id: 'models.historyManyOlder'})}</p>
+        <button type="button" class="dl-btn dl-btn-danger-text" data-prune ?disabled=${this.pending}
+          @click=${(event: Event) => { if (event.currentTarget instanceof HTMLElement) void this.#prune(event.currentTarget); }}>${msg('Clean unused history', {id: 'models.pruneHistory'})}</button>
+      </div>` : nothing}
+      ${this.failure?.revision === PRUNE_SCOPE ? html`<p class="dl-callout" data-tone="alert" role="alert" data-failure>${reasonOf(this.failure.error)}</p>` : nothing}
+      <ul class="dl-list-card" role="list">
+        ${repeat(revisions, (item) => item.revision, (item) => this.#row(item))}
+      </ul>`;
+  }
+
+  #confirmDialog(): TemplateResult {
+    const c = this.confirming;
+    const title = c?.kind === 'prune'
+      ? msg('Clean unused history?', {id: 'models.pruneTitle'})
+      : c?.kind === 'delete'
+        ? msg(str`Delete ${shortRevision(c.revision)}?`, {id: 'models.deleteTitle'})
+        : msg('Delete this revision?', {id: 'models.deleteTitleEmpty'});
+    const body = c?.kind === 'prune'
+      ? msg('Removes all saved revisions except the published version and any pinned by in-flight Runs. This cannot be undone.', {id: 'models.pruneBody'})
+      : msg('This removes the saved snapshot from history and cannot be undone. In-flight Runs are never affected.', {id: 'models.deleteBody'});
+    const action = c?.kind === 'prune'
+      ? msg('Clean unused history', {id: 'models.pruneHistory'})
+      : msg('Delete', {id: 'models.delete'});
+    return html`<dialog id="models-history-confirm" class="confirm-dialog" aria-labelledby="models-history-confirm-title">
+      <form method="dialog" novalidate>
+        <h2 id="models-history-confirm-title">${title}</h2>
+        <p>${body}</p>
+        <div class="dl-dialog-actions">
+          <button type="submit" value="cancel">${msg('Cancel', {id: 'models.cancel'})}</button>
+          <button type="submit" value="confirm" class="dl-dialog-danger">${action}</button>
+        </div>
+      </form>
+    </dialog>`;
   }
 
   protected override render(): TemplateResult {
@@ -149,6 +267,7 @@ class DlSettingsModelsHistory extends LightElement {
       ${this.unread ? html`<p class="dl-callout" data-tone="alert" role="alert">${msg('Could not read the history.', {id: 'models.historyFailed'})}</p>
         <button type="button" class="dl-btn ${styles.lone}" @click=${() => { void this.#load(); }}>${msg('Retry', {id: 'models.retry'})}</button>` : nothing}
       ${this.#list(this.revisions)}
+      ${this.#confirmDialog()}
     </div>`;
   }
 }

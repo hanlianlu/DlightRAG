@@ -44,6 +44,7 @@ from dlightrag.application.model_connections.bindings import (
 from dlightrag.application.model_connections.bindings_store import (
     CommittedState,
     ModelBindingsStore,
+    PruneRevisionsResult,
     PublishedBindings,
     RevisionSummary,
 )
@@ -96,6 +97,24 @@ class ModelBindingsRevisionConflict(ApplicationConflictError):
     def __init__(self, current_revision: str | None) -> None:
         self.current_revision = current_revision
         super().__init__(f"Model Bindings revision changed; current={current_revision}")
+
+
+class ModelBindingsRevisionInUseError(ApplicationConflictError):
+    """A historical revision cannot be deleted because it is published or pinned by an active Run."""
+
+    #: Stable for a client to tell an in-use deletion refusal from any other 409.
+    error_kind = "bindings_revision_in_use"
+
+    def __init__(self, revision: str, reason: Literal["active_head", "pinned_by_run"]) -> None:
+        self.revision = revision
+        self.reason = reason
+        if reason == "active_head":
+            detail = "The published Model Bindings revision cannot be deleted."
+        else:
+            detail = (
+                "This Model Bindings revision is pinned by an in-flight Run and cannot be deleted."
+            )
+        super().__init__(detail)
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +216,49 @@ class ModelBindingsAdmin:
         return await self._publish(
             published.document, expected_revision=expected_revision, actor=actor, action="restore"
         )
+
+    async def delete_revision(self, revision: str, *, actor: str) -> str:
+        """Delete one unused historical revision; refuses the published head and revisions pinned
+        by in-flight Runs."""
+        if self._read_only:
+            raise ModelBindingsReadOnlyError()
+        async with self._publishing:
+            at = self._clock()
+            outcome, head = await self._store.delete_revision(revision, actor=actor, at=at)
+            if outcome == "not_found":
+                raise ApplicationNotFoundError("Model Bindings revision not found")
+            if outcome in ("active_head", "pinned_by_run"):
+                raise ModelBindingsRevisionInUseError(revision, outcome)
+            AuditEntry(
+                at=at,
+                actor=actor,
+                action="delete",
+                subject=BINDINGS_SUBJECT,
+                from_revision=revision,
+                to_revision=head,
+            ).record()
+            self._registry.evict((revision,))
+            return revision
+
+    async def prune_revisions(self, *, actor: str) -> PruneRevisionsResult:
+        """Delete all unused non-head historical revisions, keeping any pinned by in-flight Runs."""
+        if self._read_only:
+            raise ModelBindingsReadOnlyError()
+        async with self._publishing:
+            at = self._clock()
+            result, head = await self._store.prune_revisions(actor=actor, at=at)
+            for revision in result.deleted:
+                AuditEntry(
+                    at=at,
+                    actor=actor,
+                    action="prune",
+                    subject=BINDINGS_SUBJECT,
+                    from_revision=revision,
+                    to_revision=head,
+                ).record()
+            if result.deleted:
+                self._registry.evict(result.deleted)
+            return result
 
     async def _publish(
         self,
@@ -387,5 +449,7 @@ __all__ = [
     "ModelBindingsReadOnlyError",
     "ModelBindingsRejected",
     "ModelBindingsRevisionConflict",
+    "ModelBindingsRevisionInUseError",
+    "PruneRevisionsResult",
     "RejectedItem",
 ]

@@ -124,8 +124,12 @@ The engine does not learn about Connections.
 
 - A revision is `sha256:` over the document's canonical JSON (an integral number is one number whichever client
   wrote it). Revisions are rows in `dlightrag_model_bindings_revisions (revision PK, document JSONB,
-  parent_revision, published_at, published_by)`, never updated and kept indefinitely: each is a few kilobytes, and
-  they are the history Settings shows (the newest 100).
+  parent_revision, published_at, published_by)` and are never updated: each is a few kilobytes, there is no automatic
+  TTL sweep, and Settings lists the newest 100. An administrator holding `models.manage` may actively delete a single
+  unused revision or prune all unused non-head revisions; the active head and any revision pinned by a non-terminal
+  (`queued` or `running`) Run are protected atomically under the model-configuration advisory lock (single deletion
+  refuses them with 409 `bindings_revision_in_use`, bulk prune skips them and reports `kept_in_use`), and each removal
+  writes a `delete` or `prune` audit row in the same transaction while the audit table itself stays append-only.
 - `dlightrag_model_bindings_head` is a singleton row holding the active revision. A publication inserts the
   revision if it is new, moves the head with `UPDATE … WHERE revision = $expected`, writes its audit row and sends
   `pg_notify` on the bindings channel, in one transaction. A stale writer gets a conflict carrying the current
@@ -403,7 +407,8 @@ granting it on every workspace. It has three panes:
   options the role has. Edits are a draft; the pane lists what publishing would change against the head, and a head
   that moved since the draft was read refuses the publication and keeps the draft.
 - **History**: the newest revisions with actor and time, each viewed as its changes against the head; Restore
-  publishes one again.
+  publishes one again, and unused historical revisions can be deleted individually or pruned in one step after
+  confirmation (the published revision and revisions pinned by in-flight Runs are protected).
 
 The same operations are REST endpoints (`/models/connections`, `/models/bindings`, `/models/catalogue`) and browser
 routes under `/web/api`, through one application service each (`ModelConnections`, `ModelBindingsAdmin`,

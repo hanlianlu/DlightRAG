@@ -20,6 +20,7 @@ from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.errors import ApplicationConflictError
 from dlightrag.application.model_connections.bindings import ModelBindings
 from dlightrag.application.model_connections.bindings_store import (
+    PruneRevisionsResult,
     PublishedBindings,
     RevisionSummary,
 )
@@ -28,6 +29,7 @@ from dlightrag.application.model_connections.publication import (
     BindingsView,
     ModelBindingsRejected,
     ModelBindingsRevisionConflict,
+    ModelBindingsRevisionInUseError,
     RejectedItem,
 )
 from tests.support.application_double import application_double
@@ -272,7 +274,9 @@ def test_a_body_refused_beside_its_document_stays_the_plain_request_refusal(
 EVERY_ROUTE = [
     ("GET", "/models/bindings", None, "head"),
     ("GET", "/models/bindings/revisions", None, "revisions"),
+    ("POST", "/models/bindings/revisions/prune", None, "prune_revisions"),
     ("GET", f"/models/bindings/revisions/{OTHER}", None, "revision"),
+    ("DELETE", f"/models/bindings/revisions/{OTHER}", None, "delete_revision"),
     (
         "POST",
         "/models/bindings/publish",
@@ -307,6 +311,8 @@ def test_every_route_needs_the_deployment_wide_model_action(
     answers: dict[str, Any] = {
         "revisions": (RevisionSummary(OTHER, None, AT, "admin"),),
         "revision": PublishedBindings(DOCUMENT.revision, DOCUMENT, None, AT, "admin"),
+        "delete_revision": OTHER,
+        "prune_revisions": PruneRevisionsResult(deleted=(OTHER,), kept_in_use=0),
     }
     getattr(service, service_call).return_value = answers.get(service_call, _head())
     access.side_effect = HTTPException(status_code=403, detail="not an administrator")
@@ -343,3 +349,44 @@ def test_the_browser_routes_need_the_same_action_and_record_the_signed_in_user(
     application.model_bindings.restore.assert_awaited_once_with(
         OTHER, expected_revision=OTHER, actor="alice"
     )
+
+
+def test_deleting_an_in_use_revision_answers_409_with_its_own_error_kind(application: Any) -> None:
+    application.model_bindings.delete_revision.side_effect = ModelBindingsRevisionInUseError(
+        OTHER, "pinned_by_run"
+    )
+
+    response = _client(application).delete(f"/models/bindings/revisions/{OTHER}")
+
+    assert response.status_code == 409
+    assert response.json()["error_kind"] == "bindings_revision_in_use"
+    assert "in-flight Run" in response.json()["detail"]
+
+
+def test_prune_and_delete_browser_routes_forward_the_signed_in_actor(
+    application: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = AsyncMock()
+    monkeypatch.setattr(browser_routes, "enforce_web_access", gate)
+    application.model_bindings.delete_revision.return_value = OTHER
+    application.model_bindings.prune_revisions.return_value = PruneRevisionsResult(
+        deleted=(OTHER,), kept_in_use=1
+    )
+    app = FastAPI()
+    install_error_handlers(app)
+    app.include_router(browser_routes.router)
+    app.state.application = application
+
+    @app.middleware("http")
+    async def signed_in(request: Any, call_next: Any) -> Any:
+        request.state.user_context = UserContext(user_id="alice", auth_mode="jwt")
+        return await call_next(request)
+
+    client = TestClient(app)
+    deleted = client.delete(f"/models/bindings/revisions/{OTHER}")
+    pruned = client.post("/models/bindings/revisions/prune")
+
+    assert (deleted.status_code, deleted.json()) == (200, {"deleted": OTHER})
+    assert (pruned.status_code, pruned.json()) == (200, {"deleted": [OTHER], "kept_in_use": 1})
+    application.model_bindings.delete_revision.assert_awaited_once_with(OTHER, actor="alice")
+    application.model_bindings.prune_revisions.assert_awaited_once_with(actor="alice")

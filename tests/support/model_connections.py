@@ -21,13 +21,15 @@ import pytest
 from pydantic import SecretStr
 
 from dlightrag.application.model_connections import checks
-from dlightrag.application.model_connections.audit import AuditEntry
+from dlightrag.application.model_connections.audit import BINDINGS_SUBJECT, AuditEntry
 from dlightrag.application.model_connections.bindings import (
     ModelBindings,
     ModelBindingsSchemaError,
 )
 from dlightrag.application.model_connections.bindings_store import (
     CommittedState,
+    DeleteRevisionOutcome,
+    PruneRevisionsResult,
     PublishedBindings,
     RevisionSummary,
 )
@@ -355,6 +357,8 @@ class MemoryModelBindingsStore:
         self.published: dict[str, PublishedBindings] = {}
         #: Revisions this release cannot read, as the PostgreSQL store reports one that no longer fits.
         self.unreadable: set[str] = set()
+        #: Revisions pinned by simulated in-flight Runs, which cannot be deleted or pruned.
+        self.pinned_revisions: set[str] = set()
         self.head: str | None = None
         self.audit: list[AuditEntry] = []
         #: The catalogue overlay as committed, which a publication is checked against.
@@ -407,6 +411,49 @@ class MemoryModelBindingsStore:
         self.head = document.revision
         self.audit.append(audit)
         return True
+
+    async def delete_revision(
+        self, revision: str, *, actor: str, at: datetime
+    ) -> tuple[DeleteRevisionOutcome, str | None]:
+        if revision not in self.published:
+            return "not_found", self.head
+        if revision == self.head:
+            return "active_head", self.head
+        if revision in self.pinned_revisions:
+            return "pinned_by_run", self.head
+        del self.published[revision]
+        self.audit.append(
+            AuditEntry(
+                at=at,
+                actor=actor,
+                action="delete",
+                subject=BINDINGS_SUBJECT,
+                from_revision=revision,
+                to_revision=self.head,
+            )
+        )
+        return "deleted", self.head
+
+    async def prune_revisions(
+        self, *, actor: str, at: datetime
+    ) -> tuple[PruneRevisionsResult, str | None]:
+        found = sorted(self.published.values(), key=lambda item: item.published_at, reverse=True)
+        candidates = [item.revision for item in found if item.revision != self.head]
+        removable = [rev for rev in candidates if rev not in self.pinned_revisions]
+        kept_in_use = len(candidates) - len(removable)
+        for rev in removable:
+            del self.published[rev]
+            self.audit.append(
+                AuditEntry(
+                    at=at,
+                    actor=actor,
+                    action="prune",
+                    subject=BINDINGS_SUBJECT,
+                    from_revision=rev,
+                    to_revision=self.head,
+                )
+            )
+        return PruneRevisionsResult(deleted=tuple(removable), kept_in_use=kept_in_use), self.head
 
     async def exclusive_seed[T](self, apply: Callable[[], Awaitable[T]]) -> T:
         async with self.seed_lock:

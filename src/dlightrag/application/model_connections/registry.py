@@ -13,7 +13,7 @@ the revision, never a key (Decision 4).
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -286,6 +286,12 @@ class ModelBindingsRegistry:
             if held is None or (isinstance(held, ClosedConnection) and held.reason == "unreadable"):
                 await self._hold(connection_id)
         return self._revisions.setdefault(revision, resolved)
+
+    def evict(self, revisions: Iterable[str]) -> None:
+        """Drop deleted historical revisions from this process's cache, never the current head."""
+        for revision in revisions:
+            if revision != self._head_revision:
+                self._revisions.pop(revision, None)
 
     async def reload_head(self) -> None:
         """Follow the head as PostgreSQL has it; a periodic resynchronization costs one row read."""

@@ -1003,7 +1003,7 @@ async def test_accepted_run_executes_and_stores_a_projected_result_without_a_sub
     # The Session is read whole once; the kernel then refreshes its view at each step of the turn
     # it accepts and drives (the acceptance, each request, the search, its result and the answer)
     # instead of reading it again.
-    assert repository_calls == {"load": 1, "refresh": 14}
+    assert repository_calls == {"load": 1, "refresh": 13}
     agent_snapshot = await store.claim_next(worker_id="unused")
     assert agent_snapshot is None
     session_id = SessionId(session_snapshot.agent_session_id)

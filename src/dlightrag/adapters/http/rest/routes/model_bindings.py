@@ -10,12 +10,16 @@ from fastapi import APIRouter, Depends, Request
 from dlightrag.adapters.http.model_bindings import (
     BindingsResponse,
     BindingsRoute,
+    DeleteRevisionResponse,
+    PruneRevisionsResponse,
     PublicationResponse,
     PublishBindingsPayload,
     PublishedRevisionResponse,
     RestoreBindingsPayload,
     RevisionsResponse,
     bindings_response,
+    delete_revision_response,
+    prune_revisions_response,
     publication_response,
     published_response,
     revisions_response,
@@ -50,12 +54,28 @@ async def list_model_bindings_revisions(
     return revisions_response(await bindings.revisions())
 
 
+@router.post("/models/bindings/revisions/prune", response_model=PruneRevisionsResponse)
+async def prune_model_bindings_revisions(
+    request: Request, user: UserContext = Depends(get_current_user)
+) -> PruneRevisionsResponse:
+    bindings = await _manager(request, user)
+    return prune_revisions_response(await bindings.prune_revisions(actor=user.user_id))
+
+
 @router.get("/models/bindings/revisions/{revision}", response_model=PublishedRevisionResponse)
 async def read_model_bindings_revision(
     revision: str, request: Request, user: UserContext = Depends(get_current_user)
 ) -> PublishedRevisionResponse:
     bindings = await _manager(request, user)
     return published_response(await bindings.revision(revision))
+
+
+@router.delete("/models/bindings/revisions/{revision}", response_model=DeleteRevisionResponse)
+async def delete_model_bindings_revision(
+    revision: str, request: Request, user: UserContext = Depends(get_current_user)
+) -> DeleteRevisionResponse:
+    bindings = await _manager(request, user)
+    return delete_revision_response(await bindings.delete_revision(revision, actor=user.user_id))
 
 
 @router.post("/models/bindings/publish", response_model=PublicationResponse)

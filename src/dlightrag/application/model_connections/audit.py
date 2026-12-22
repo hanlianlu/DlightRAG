@@ -17,7 +17,17 @@ from dlightrag.application.model_connections.models import LastCheck
 logger = logging.getLogger(__name__)
 
 type AuditAction = Literal[
-    "create", "rename", "rotate", "retire", "revoke", "check", "publish", "restore", "catalogue"
+    "create",
+    "rename",
+    "rotate",
+    "retire",
+    "revoke",
+    "check",
+    "publish",
+    "restore",
+    "delete",
+    "prune",
+    "catalogue",
 ]
 
 #: What a publication of the Model Bindings or of the catalogue changed, as an audit row's subject.
