@@ -97,7 +97,7 @@
     flex-wrap: wrap;
     font-size: var(--font-size-detail);
     gap: var(--space-tight);
-    margin-top: var(--space-component);
+    margin-top: var(--space-inline);
   }
 
   .status .glyph {
@@ -148,7 +148,7 @@
     color: var(--color-text-muted);
     font-size: var(--font-size-caption);
     font-weight: 500;
-    margin-bottom: var(--space-tight);
+    margin-bottom: var(--space-3xs);
   }
 
   .resultText {

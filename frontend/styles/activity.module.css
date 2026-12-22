@@ -135,11 +135,29 @@
   }
 
   .verb {
+    align-items: center;
     color: var(--color-text-secondary);
     display: flex;
     font-size: var(--font-size-detail);
     gap: var(--space-tight);
     line-height: var(--line-height-control);
+    min-inline-size: 0;
+  }
+
+  .thinkingPreview {
+    flex: 1 1 0;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .durationGroup {
+    align-items: center;
+    display: inline-flex;
+    flex: none;
+    gap: var(--space-inline);
+    margin-inline-start: auto;
   }
 
   /* The time a step took, at the far end of its own line: a reader scanning the timeline reads
@@ -147,8 +165,29 @@
   .duration {
     color: var(--color-text-subtle);
     flex: none;
+    font-family: var(--font-mono);
     font-size: var(--font-size-caption);
-    margin-inline-start: auto;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .waterfallTrack {
+    background: var(--color-divider);
+    block-size: 0.25rem;
+    border-radius: var(--radius-pill);
+    inline-size: 2.5rem;
+    overflow: hidden;
+  }
+
+  .waterfallFill {
+    background: var(--color-accent-indicator);
+    block-size: 100%;
+    border-radius: var(--radius-pill);
+    display: block;
+    inline-size: var(--wf, 0%);
+  }
+
+  .waterfallFill[data-state='failed'] {
+    background: var(--color-danger);
   }
 
   /* The bounded subject a Tool reported (a query, a URL, a command): the Tool's own label, not its
@@ -261,9 +300,16 @@
 
   .turnHeader {
     align-items: baseline;
+    border-block-start: 1px solid var(--color-divider);
     display: flex;
     gap: var(--space-2xs);
     margin-block-end: var(--space-3xs);
+    padding-block-start: var(--space-tight);
+  }
+
+  .step:first-child > .turnHeader {
+    border-block-start: 0;
+    padding-block-start: 0;
   }
 
   .turnBadge {

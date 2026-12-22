@@ -48,6 +48,11 @@ class LiveToolModel:
         with self._lease() as model:
             return model.fingerprint
 
+    @property
+    def supports_prompt_cache_key(self) -> bool:
+        with self._lease() as model:
+            return model.supports_prompt_cache_key
+
     async def __call__(self, **kwargs: Any) -> AssistantTurn:
         with self._lease() as model:
             return await model(**kwargs)

@@ -53,6 +53,9 @@ import type {TraceQueryDetail} from './trace-search.ts';
 import './trace-search.ts';
 import './run-overview.ts';
 import type {ListedChild} from './run-overview.ts';
+import type {TraceInspectStepDetail} from './activity.ts';
+import './trajectory-dialog.ts';
+import type {DlTrajectoryDialog} from './trajectory-dialog.ts';
 
 /** A followed roster refetches at most this often while its run streams child activity. */
 const FOLLOW_REFRESH_INTERVAL_MS = 1000;
@@ -268,6 +271,36 @@ export class DlInspectorTraces extends LightElement {
   #showsMovingPage(): boolean {
     return this.picked === null ? this.run?.status === 'running' : this.#showsRunningChild();
   }
+
+  /** Open the wide Trajectory Inspector modal for the currently active Run and agent. */
+  async openTrajectoryStudio(
+    options: {focusKey?: string | null; focusSequence?: number | null; trigger?: HTMLElement | null} = {},
+  ): Promise<void> {
+    const source = this.source;
+    if (!source) return;
+    const dialog = this.querySelector<DlTrajectoryDialog>('dl-trajectory-dialog');
+    if (!dialog) return;
+    await dialog.open({
+      source,
+      agent: this.#shown(),
+      entries: this.entries ?? [],
+      run: this.run,
+      overview: this.#overview,
+      presentation: this.#presentation(),
+      focusKey: options.focusKey ?? null,
+      focusSequence: options.focusSequence ?? null,
+      trigger: options.trigger ?? null,
+    });
+  }
+
+  #inspectStep = (event: CustomEvent<TraceInspectStepDetail>): void => {
+    event.stopPropagation();
+    void this.openTrajectoryStudio({
+      focusKey: event.detail.key,
+      focusSequence: event.detail.sequence,
+      trigger: event.detail.trigger,
+    });
+  };
 
   /** The agent page on show, which follows the Run the dock follows. */
   #agentPage(): DlAgentSession | null {
@@ -702,7 +735,8 @@ export class DlInspectorTraces extends LightElement {
       <dl-agent-session class=${styles.detail}
         .handles=${this.handles} .source=${source} .childSessionId=${agentKey(shown)} .entry=${entry}
         .terms=${this.#terms} .found=${this.#hitsFor(shown)} .stepFocus=${this.#passFocus()}
-        .answerFeedbackEnabled=${this.answerFeedbackEnabled}></dl-agent-session>
+        .answerFeedbackEnabled=${this.answerFeedbackEnabled}
+        @dl-trace-inspect-step=${this.#inspectStep}></dl-agent-session>
     `;
     const panel = this.#panelVisible() ? this.#panel(narrow) : null;
     return html`
@@ -735,6 +769,7 @@ export class DlInspectorTraces extends LightElement {
             <div class=${styles.agentColumn}>${switcher}${loading}${page}</div>
           </div>
         `}
+        <dl-trajectory-dialog></dl-trajectory-dialog>
       </div>
     `;
   }

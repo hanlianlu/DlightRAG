@@ -185,6 +185,41 @@ def _render_resource_contents(contents: Sequence[Any]) -> str:
     return "\n".join(rendered)
 
 
+def _same_json_payload(raw_text: str, structured: Any) -> bool:
+    """Whether ``raw_text`` is the MCP backwards-compatibility JSON echo of ``structured``."""
+    stripped = raw_text.strip()
+    if not stripped or stripped[0] not in "{[":
+        return False
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return False
+    return json.dumps(
+        parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ) == json.dumps(structured, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _render_tool_text(text_parts: Sequence[str], structured_content: Any) -> str:
+    """Combine text parts and structured content without duplicating a JSON echo.
+
+    MCP servers returning ``structuredContent`` routinely emit the same JSON in a ``TextContent``
+    block for older clients. Concatenating both doubles token cost and halves the effective
+    ``max_result_bytes`` ceiling (e.g. long PubMed Central full texts). When a text part already
+    carries the exact same JSON value, keep one copy; when prose differs from structured data,
+    keep both.
+    """
+    if structured_content is None:
+        return "\n".join(text_parts)
+    serialized = json.dumps(structured_content, ensure_ascii=False)
+    if not text_parts:
+        return serialized
+    if len(text_parts) == 1 and _same_json_payload(text_parts[0], structured_content):
+        return serialized
+    if any(_same_json_payload(part, structured_content) for part in text_parts):
+        return "\n".join(text_parts)
+    return "\n".join([*text_parts, serialized])
+
+
 def _bounded_resource_result(
     content: str, *, policy: ConnectionPolicy, access: CredentialAccess | None
 ) -> ToolResult:
@@ -433,9 +468,7 @@ class PersonalMcpClient:
                             )
                         )
                     )
-                if result.structured_content is not None:
-                    text.append(json.dumps(result.structured_content, ensure_ascii=False))
-                content = "\n".join(text)
+                content = _render_tool_text(text, result.structured_content)
                 if access is not None:
                     content = content.replace(access.token.get_secret_value(), "[redacted]")
                 if len(content.encode()) > policy.max_result_bytes:

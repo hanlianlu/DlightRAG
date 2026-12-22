@@ -78,10 +78,10 @@ PROVIDERS_LLM: dict[str, ProviderSpec] = {
         structured_output="json_object",
     ),
     "OpenRouter": ProviderSpec(
-        "openai", "https://openrouter.ai/api/v1", default_model="google/gemini-4-hydrogen"
+        "openai", "https://openrouter.ai/api/v1", default_model="google/gemini-helium"
     ),
-    "Anthropic": ProviderSpec("anthropic", None, default_model="claude-sonnet-5-5"),
-    "Gemini": ProviderSpec("gemini", None, default_model="gemini-4-hydrogen"),
+    "Anthropic": ProviderSpec("anthropic", None, default_model="claude-sonnet-5-6"),
+    "Gemini": ProviderSpec("gemini", None, default_model="gemini-helium"),
     "Azure OpenAI": ProviderSpec("openai", None, requires_url=True),
     "Other (OpenAI-compatible)": ProviderSpec(
         "openai", None, requires_url=True, requires_key=False

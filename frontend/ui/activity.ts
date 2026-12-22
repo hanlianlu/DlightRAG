@@ -25,6 +25,12 @@ import {
   projectActivity,
   summarizeActivitySteps,
 } from '../lib/activity.ts';
+import {
+  maxStepDurationMs,
+  summarizeToolSubject,
+  thinkingPreview,
+  waterfallRatio,
+} from '../lib/trajectory.ts';
 import {toolTime} from '../lib/date-format.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import {KeysetPager} from '../lib/paged.ts';
@@ -49,6 +55,12 @@ interface ActivityReader {
 export interface TraceOpenFileDetail {
   readonly runId: string | null;
   readonly path: string;
+}
+
+export interface TraceInspectStepDetail {
+  readonly key: string;
+  readonly sequence: number | null;
+  readonly trigger: HTMLElement | null;
 }
 
 function formatCompactTokens(value: unknown): string | null {
@@ -605,6 +617,8 @@ export class DlActivity extends LightElement {
         ? 'all'
         : this.#filter;
     const shownSteps = filterActivitySteps(steps, activeFilter);
+    const maxDuration = maxStepDurationMs(shownSteps);
+    const totalTurns = new Set([...turnIndex.values()].map((item) => item.turn)).size;
     const showFilterBar =
       this.found === null
       && (counts.failed > 0
@@ -627,7 +641,7 @@ export class DlActivity extends LightElement {
       ${shownSteps.length === 0 && this.brief.trim() === ''
         ? html`<p class="dl-note ${sessionStyles.quiet}">${msg('No activity yet.', {id: 'activity.none'})}</p>`
         : html`<ol class=${styles.steps} role="list">
-            ${repeat(shownSteps, (step) => step.key, (step) => this.#step(step, toolSequences, turnIndex))}
+            ${repeat(shownSteps, (step) => step.key, (step) => this.#step(step, toolSequences, turnIndex, maxDuration, totalTurns))}
           </ol>`}
     `;
   }
@@ -708,6 +722,14 @@ export class DlActivity extends LightElement {
     }));
   }
 
+  #inspectStep(key: string, sequence: number | typeof nothing, trigger: HTMLElement | null): void {
+    this.dispatchEvent(new CustomEvent<TraceInspectStepDetail>('dl-trace-inspect-step', {
+      bubbles: true,
+      composed: true,
+      detail: {key, sequence: typeof sequence === 'number' ? sequence : null, trigger},
+    }));
+  }
+
   async #copyArguments(text: string): Promise<void> {
     try {
       await navigator.clipboard.writeText(text);
@@ -723,14 +745,17 @@ export class DlActivity extends LightElement {
     }
   }
 
-  #turnHeader(meta: ActivityStepMeta | undefined): TemplateResult | typeof nothing {
-    if (meta === undefined || !meta.turnFirst || meta.turnToolCount < 2) return nothing;
+  #turnHeader(meta: ActivityStepMeta | undefined, totalTurns: number): TemplateResult | typeof nothing {
+    if (meta === undefined || !meta.turnFirst) return nothing;
+    if (meta.turnToolCount < 2 && totalTurns < 2) return nothing;
     return html`
       <div class=${styles.turnHeader} data-turn=${meta.turn}>
         <span class=${styles.turnBadge}>${msg(str`Turn ${meta.turn}`, {id: 'activity.turn'})}</span>
-        <span class="dl-note">${msg(str`${meta.turnToolCount} parallel tools`, {
-          id: 'activity.turnParallelTools',
-        })}</span>
+        ${meta.turnToolCount >= 2 ? html`
+          <span class="dl-note">${msg(str`${meta.turnToolCount} parallel tools`, {
+            id: 'activity.turnParallelTools',
+          })}</span>
+        ` : nothing}
       </div>
     `;
   }
@@ -773,12 +798,11 @@ export class DlActivity extends LightElement {
     const formattedArgs = call ? formatToolArgs(call.arguments) : '';
     const pills = usagePills(state.usage);
     const targetPath = extractAgentspacePath(meta?.toolName, step.subject, call?.arguments);
-    if (formattedArgs === '' && pills.length === 0 && targetPath === null) return nothing;
     return html`
       <div class=${styles.detailBox} data-step-detail>
-        ${pills.length > 0 || targetPath !== null ? html`
-          <div class=${styles.detailMeta}>
-            ${pills.length > 0 ? html`<span class="dl-note ${styles.usagePill}">${pills.join(' · ')}</span>` : nothing}
+        <div class=${styles.detailMeta}>
+          ${pills.length > 0 ? html`<span class="dl-note ${styles.usagePill}">${pills.join(' · ')}</span>` : nothing}
+          <div class="dl-action-row">
             ${targetPath !== null ? html`
               <button type="button" class="dl-text-action" data-open-agentspace-file
                       @click=${() => this.#openAgentspaceFile(targetPath)}>
@@ -787,8 +811,15 @@ export class DlActivity extends LightElement {
                 })}
               </button>
             ` : nothing}
+            <button type="button" class="dl-text-action" data-inspect-step
+                    @click=${(event: Event) => {
+                      const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+                      this.#inspectStep(step.key, sequence, trigger);
+                    }}>
+              ${icon('expand', {size: 'xs'})}${msg('Inspect in full view', {id: 'activity.inspectStep'})}
+            </button>
           </div>
-        ` : nothing}
+        </div>
         ${formattedArgs !== '' ? html`
           <div class=${styles.argsHeader}>
             <span class=${styles.argsLabel}>${msg('Arguments', {id: 'activity.arguments'})}</span>
@@ -829,6 +860,8 @@ export class DlActivity extends LightElement {
     step: ActivityStep,
     toolSequences: ReadonlyMap<string, number>,
     turnIndex: ReadonlyMap<string, ActivityStepMeta>,
+    maxDuration: number,
+    totalTurns: number,
   ): TemplateResult {
     const sequence = this.#sequenceOf(step, toolSequences);
     const meta = turnIndex.get(step.key);
@@ -853,7 +886,7 @@ export class DlActivity extends LightElement {
     if (step.kind === 'thinking') {
       // Reasoning with no words of its own to hang on: a step before the calls it explains, in the
       // same fold a say step's reasoning is. It names the message it came from, like the words do.
-      return html`<li class=${styles.step} data-sequence=${sequence} data-step-kind="thinking">${this.#turnHeader(meta)}${this.#thinkingFold(step.text)}</li>`;
+      return html`<li class=${styles.step} data-sequence=${sequence} data-step-kind="thinking">${this.#turnHeader(meta, totalTurns)}${this.#thinkingFold(step.text)}</li>`;
     }
     if (step.kind === 'compaction') {
       const range =
@@ -924,12 +957,26 @@ export class DlActivity extends LightElement {
       : step.state === 'failed' ? msg('Failed', {id: 'agentSession.state.failed'}) : '';
     // How long this step took, by the one rule every surface that times a Tool call uses.
     const duration = toolTime(step.durationMs, step.state === 'running');
+    const ratio = waterfallRatio(step.durationMs, maxDuration);
+    const displaySubject = summarizeToolSubject(meta?.toolName, step.subject);
     const line = html`
       ${state ? html`<span class="dl-sr-only">${state}: </span>` : nothing}
-      <span class=${styles.verb}>${step.verb} ${duration === ''
-        ? nothing
-        : html`<span class=${styles.duration}>${duration}</span>`}</span>
-      ${step.subject ? html`<span class="dl-note ${styles.subject}">${step.subject}</span>` : nothing}
+      <span class=${styles.verb}>
+        <span>${step.verb}</span>
+        ${duration === ''
+          ? nothing
+          : html`
+            <span class=${styles.durationGroup}>
+              <span class=${styles.duration}>${duration}</span>
+              ${ratio > 0 ? html`
+                <span class=${styles.waterfallTrack} aria-hidden="true">
+                  <span class=${styles.waterfallFill}
+                    data-state=${step.state === 'failed' ? 'failed' : 'ok'}
+                    style=${`--wf: ${Math.round(ratio * 100)}%`}></span>
+                </span>` : nothing}
+            </span>`}
+      </span>
+      ${displaySubject ? html`<span class="dl-note ${styles.subject}" title=${step.subject}>${displaySubject}</span>` : nothing}
       ${step.excerpt ? html`<span class="dl-note ${styles.excerpt}">${step.excerpt}</span>` : nothing}
     `;
     const tone = step.state === 'running' ? styles.stepRunning : step.state === 'failed' ? styles.stepFailed : '';
@@ -937,7 +984,7 @@ export class DlActivity extends LightElement {
     const callId = step.key.startsWith('tool:') && !/^\d+\.\d+$/.test(step.key.slice(5))
       ? step.key.slice(5)
       : undefined;
-    const prefix = this.#turnHeader(meta);
+    const prefix = this.#turnHeader(meta, totalTurns);
     const canInspect = typeof sequence === 'number' && this.source?.entryDetail !== undefined;
     const hasLongOutput = step.full.trim() !== step.excerpt;
     const onToggle = canInspect && typeof sequence === 'number'
@@ -968,9 +1015,15 @@ export class DlActivity extends LightElement {
    *  did. One helper, so a say step's reasoning, a standalone thinking step, and a conclusion's
    *  reasoning look and behave the same. */
   #thinkingFold(text: string): TemplateResult {
+    const preview = thinkingPreview(text);
     return html`<div class=${styles.thinking}>${foldView({
       as: 'div',
-      label: html`<span class=${styles.verb}>${msg('Thinking', {id: 'activity.thinking'})}</span>`,
+      label: html`
+        <span class=${styles.verb}>
+          <span>${msg('Thinking', {id: 'activity.thinking'})}</span>
+          ${preview ? html`<span class="dl-note ${styles.thinkingPreview}">${preview}</span>` : nothing}
+        </span>
+      `,
       body: text,
       wordless: true,
       prose: true,
@@ -987,5 +1040,6 @@ declare global {
 
   interface HTMLElementEventMap {
     'dl-trace-open-file': CustomEvent<TraceOpenFileDetail>;
+    'dl-trace-inspect-step': CustomEvent<TraceInspectStepDetail>;
   }
 }

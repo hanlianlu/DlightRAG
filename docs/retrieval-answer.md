@@ -810,6 +810,13 @@ citation/Artifact finalization changes the terminal text. Persisted Request
 Snapshots, Assistant Turns, tool settlements, and the canonical result remain
 the recovery authorities.
 
+#### Skill Verification: Two Layers
+
+When an Answer Run activates an [Agent Skill](domain-language.md) that declares verification hooks (`required_reads`, `attestation`, `sealed_artifact`), the harness splits responsibility into two layers rather than inventing per-step gates:
+
+1. **In-loop check (while the Run can still fix it)**: the Skill's declared `required_reads` (tracked via full-document `read` coverage in the Session) and `attach_artifact` preview / verifier checks surface missing reads or unverified deliverables during the Run without silently dropping files.
+2. **Post-delivery attestation & seal (what ships and what readers see)**: the Run-derived `attestation` record reports verifier execution (`attested` / `unattested` / `unknown`) and `required_reads_missing` as evidence beside each Artifact without withholding it; only a declared `sealed_artifact` gate (`sealed` / `unsealed` / `none`) withholds unsealed bytes or marks the Answer as unsealed ([Interfaces](interfaces.md#common-answer-terms)).
+
 ## Context And Model Budgets
 
 Each call uses an immutable model profile pinned by normalized provider, model,
@@ -1087,6 +1094,12 @@ schedules ignores that wait, since a new Run is new evidence. The look reads eac
 against its progress row and probes the indexes only for those that are behind, so it stays cheap as
 conversations accumulate; processes that sweep at once may be offered the same Sessions, and the claim
 lets one pass run.
+
+Internal terms for this consolidation loop:
+
+- **Session Memory Watermark**: the per-Session progress row holding the last read entry `sequence`, cross-process claim, stored batch plan, re-enable context floor, and failure backoff state.
+- **Session Memory Sweep**: the periodic low-frequency scan (startup + every 10 minutes) that feeds pending Sessions whose watermark lags unread text back into the same pass path.
+- **Session Memory Pass Provenance**: `origin_kind=session_pass` (plus triggering `run_id`), distinguishing pass-consolidated records from tool-written (`answer_run`) or owner-managed records.
 
 ## Evidence And Images In Context
 

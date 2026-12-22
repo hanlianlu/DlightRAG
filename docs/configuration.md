@@ -620,7 +620,7 @@ Its API Family is always `interactions`, and no other value is accepted:
 ```yaml
 chat:
   roles:
-    query: {connection: Gemini, provider: gemini, model: gemini-4-hydrogen, reasoning: high}
+    query: {connection: Gemini, provider: gemini, model: gemini-4-neon, reasoning: high}
 ```
 
 Every request carries the full local context with `store=false`, so the API
@@ -634,7 +634,7 @@ when it is left unset none is sent.
 
 Typed `reasoning` maps through the catalogue's `gemini` format to
 `generation_config.thinking_level`, one of `minimal`, `low`, `medium`, `high`, or
-`xhigh` (`gemini-4-hydrogen` takes `low`, `medium`, `high`, and `xhigh`; a Gemini
+`xhigh` (`gemini-4-neon` takes `low`, `medium`, `high`, and `xhigh`; a Gemini
 model the catalogue does not list is asked for `minimal` to `high` only, since an
 older model answers `xhigh` with a 400). An unsupported level
 clamps to the nearest supported one, and `off` cannot be honored because Gemini

@@ -50,7 +50,7 @@ async def _sent(
         sdk.return_value.messages.create = AsyncMock(return_value=response)
         cast(Any, provider)._client = None
         await provider.complete_tool_turn(
-            messages, "claude-sonnet-5-5", tools=[_TOOL], stable_prefix=stable_prefix
+            messages, "claude-sonnet-5-6", tools=[_TOOL], stable_prefix=stable_prefix
         )
     return cast(dict[str, Any], sdk.return_value.messages.create.call_args[1])
 
@@ -448,7 +448,7 @@ class TestHowLongAnEntryLives:
             cast(Any, provider)._client = None
             await provider.complete(
                 [{"role": "system", "content": "S."}, {"role": "user", "content": "Q."}],
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
             )
 
         request = sdk.return_value.messages.create.call_args[1]

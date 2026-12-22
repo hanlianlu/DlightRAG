@@ -1,0 +1,474 @@
+/* Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0 */
+
+/* Layout inside the wide Trajectory Inspector workspace dialog (`.dl-wide-dialog`).
+ *
+ * All controls, pills, tabs, chips, quote cards, asides, callouts, search fields, and the
+ * resizable split come from `frontend/design-system/`. This stylesheet owns only the studio
+ * grid, Turn + Waterfall hierarchy, and Step Detail reading layout. */
+
+@layer features {
+  .frame {
+    display: flex;
+    flex: 1 1 0;
+    flex-direction: column;
+    min-block-size: 0;
+    min-inline-size: 0;
+  }
+
+  /* ── Top bar ── */
+
+  .topbar {
+    align-items: center;
+    border-block-end: 1px solid var(--color-border-subtle);
+    display: flex;
+    flex: none;
+    gap: var(--space-component);
+    padding: var(--space-component) var(--space-section);
+  }
+
+  .titleGroup {
+    align-items: center;
+    display: flex;
+    flex: none;
+    gap: var(--space-tight);
+    min-inline-size: 0;
+  }
+
+  .title {
+    color: var(--color-text-primary);
+    font-size: var(--font-size-subhead);
+    font-weight: 600;
+    line-height: var(--line-height-control);
+    margin: 0;
+    white-space: nowrap;
+  }
+
+  .metricsRow {
+    flex: none;
+  }
+
+  .searchWrap {
+    flex: 1 1 15rem;
+    max-inline-size: 26rem;
+    min-inline-size: 0;
+  }
+
+  .topbarActions {
+    align-items: center;
+    display: flex;
+    flex: none;
+    gap: var(--space-inline);
+    margin-inline-start: auto;
+  }
+
+  .back {
+    display: none;
+  }
+
+  /* ── Multi-agent switcher strip ── */
+
+  .agentStrip {
+    align-items: center;
+    border-block-end: 1px solid var(--color-divider);
+    display: flex;
+    flex: none;
+    gap: var(--space-tight);
+    overflow-x: auto;
+    padding: var(--space-tight) var(--space-section);
+    scrollbar-width: thin;
+  }
+
+  .agentChips {
+    flex-wrap: nowrap;
+  }
+
+  .agentChipLabel {
+    align-items: center;
+    display: inline-flex;
+    gap: var(--space-inline);
+    max-inline-size: 16rem;
+    white-space: nowrap;
+  }
+
+  .agentChipText {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ── Main split body ── */
+
+  .body {
+    display: flex;
+    flex: 1 1 0;
+    min-block-size: 0;
+    min-inline-size: 0;
+  }
+
+  .split {
+    block-size: 100%;
+    flex: 1 1 0;
+    inline-size: 100%;
+    min-block-size: 0;
+    min-inline-size: 0;
+  }
+
+  /* ── Left pane: Turn + Waterfall Trajectory Tree ── */
+
+  .treePane {
+    display: flex;
+    flex-direction: column;
+    min-block-size: 0;
+    min-inline-size: 0;
+    overflow: hidden;
+  }
+
+  .treeControls {
+    border-block-end: 1px solid var(--color-divider);
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    gap: var(--space-tight);
+    padding: var(--space-tight) var(--space-component);
+  }
+
+  .treeScroll {
+    flex: 1 1 0;
+    min-block-size: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: var(--space-component);
+    scrollbar-width: thin;
+  }
+
+  .olderRow {
+    display: flex;
+    justify-content: center;
+    margin-block-end: var(--space-component);
+  }
+
+  .turnList {
+    display: grid;
+    gap: var(--space-component);
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .turnBlock {
+    display: grid;
+    gap: var(--space-inline);
+    min-inline-size: 0;
+  }
+
+  .turnHead {
+    align-items: center;
+    display: flex;
+    gap: var(--space-tight);
+    padding-inline: var(--space-inline);
+  }
+
+  .turnBadge {
+    color: var(--color-accent-text);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-caption);
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+  }
+
+  .turnDuration {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    margin-inline-start: auto;
+  }
+
+  .stepList {
+    display: grid;
+    gap: var(--space-3xs);
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  /* Composes on `.dl-nav-item` for hover, selected row tint, focus ring, and forced colors. */
+  .stepBtn {
+    align-items: stretch;
+    flex-direction: column;
+    gap: var(--space-3xs);
+    padding: var(--space-tight) var(--space-component);
+  }
+
+  .stepTop {
+    align-items: center;
+    display: flex;
+    gap: var(--space-inline);
+    min-inline-size: 0;
+  }
+
+  .stepDot {
+    background: var(--color-border-strong);
+    block-size: 0.4375rem;
+    border-radius: var(--radius-circle);
+    flex: none;
+    inline-size: 0.4375rem;
+  }
+
+  .stepDot[data-state='running'] {
+    animation: var(--duration-pulse-slow) global(dl-pulse) ease-in-out infinite;
+    background: var(--color-accent-indicator);
+  }
+
+  .stepDot[data-state='failed'] {
+    background: var(--color-danger);
+  }
+
+  .stepDot[data-state='compaction'],
+  .stepDot[data-state='brief'] {
+    background: var(--color-accent-text);
+  }
+
+  .stepDot[data-state='done'] {
+    background: var(--color-success);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .stepDot[data-state='running'] {
+      animation: none;
+    }
+  }
+
+  .stepTitle {
+    color: var(--color-text-primary);
+    flex: 1 1 0;
+    font-size: var(--font-size-detail);
+    font-weight: 500;
+    line-height: var(--line-height-control);
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .stepBtn[data-kind='thinking'] .stepTitle {
+    color: var(--color-text-secondary);
+    font-weight: 400;
+  }
+
+  .stepTiming {
+    align-items: center;
+    display: inline-flex;
+    flex: none;
+    gap: var(--space-inline);
+  }
+
+  .stepDuration {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .waterfallTrack {
+    background: var(--color-divider);
+    block-size: 0.25rem;
+    border-radius: var(--radius-pill);
+    inline-size: 2.75rem;
+    overflow: hidden;
+  }
+
+  .waterfallFill {
+    background: var(--color-accent-indicator);
+    block-size: 100%;
+    border-radius: var(--radius-pill);
+    display: block;
+    inline-size: var(--wf, 0%);
+  }
+
+  .waterfallFill[data-state='failed'] {
+    background: var(--color-danger);
+  }
+
+  .stepSub {
+    overflow: hidden;
+    padding-inline-start: calc(0.4375rem + var(--space-inline));
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .stepSubFailed {
+    color: var(--color-danger);
+    font-size: var(--font-size-caption);
+    line-height: var(--line-height-control);
+    overflow: hidden;
+    padding-inline-start: calc(0.4375rem + var(--space-inline));
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* ── Right pane: Step Inspector & Overview canvas ── */
+
+  .detailPane {
+    min-block-size: 0;
+    min-inline-size: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+
+  .detailInner {
+    box-sizing: border-box;
+    display: grid;
+    gap: var(--space-section);
+    margin-inline: auto;
+    max-inline-size: 56rem;
+    padding: var(--space-section) var(--space-layout) var(--space-layout);
+    width: 100%;
+  }
+
+  .detailHeader {
+    border-block-end: 1px solid var(--color-divider);
+    display: grid;
+    gap: var(--space-tight);
+    padding-block-end: var(--space-component);
+  }
+
+  .detailTitleRow {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-tight);
+    justify-content: space-between;
+  }
+
+  .detailHeading {
+    color: var(--color-text-primary);
+    font-size: var(--font-size-subhead);
+    font-weight: 600;
+    line-height: var(--line-height-control);
+    margin: 0;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .detailActions {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-inline);
+  }
+
+  .detailBadges {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-inline);
+  }
+
+  .monoTag {
+    font-family: var(--font-mono);
+  }
+
+  .sectionBlock {
+    display: grid;
+    gap: var(--space-tight);
+    min-inline-size: 0;
+  }
+
+  .sectionHead {
+    align-items: center;
+    display: flex;
+    gap: var(--space-tight);
+    justify-content: space-between;
+  }
+
+  .sectionLabel {
+    color: var(--color-text-muted);
+    font-size: var(--font-size-caption);
+    font-weight: 600;
+    margin: 0;
+  }
+
+  .codeBlock {
+    background: var(--color-bg-elevated);
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-control);
+    color: var(--color-text-primary);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-caption);
+    line-height: var(--line-height-message);
+    margin: 0;
+    max-block-size: 24rem;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    padding: var(--space-component);
+    white-space: pre-wrap;
+  }
+
+  .proseBlock {
+    color: var(--color-text-primary);
+    font-size: var(--font-size-body);
+    line-height: var(--line-height-message);
+    margin: 0;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .paramValue {
+    font-family: var(--font-mono);
+    font-size: var(--font-size-caption);
+    overflow-wrap: anywhere;
+  }
+
+  .chipCount {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    margin-inline-start: var(--space-3xs);
+  }
+
+  .failedBadgeBtn {
+    background: none;
+    border: 0;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .failedBadgeBtn:focus-visible {
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: 2px;
+  }
+
+  /* ── Phone two-level drill-down ── */
+
+  @media (width <= 720px), (height <= 480px) {
+    .topbar {
+      flex-wrap: wrap;
+      gap: var(--space-tight);
+      padding: var(--space-tight) var(--space-component);
+    }
+
+    .metricsRow {
+      display: none;
+    }
+
+    .searchWrap {
+      flex: 1 1 100%;
+      max-inline-size: none;
+      order: 3;
+    }
+
+    .expandBtn {
+      display: none;
+    }
+
+    .frame[data-level='detail'] .back {
+      display: inline-flex;
+    }
+
+    .treePane,
+    .detailPane {
+      flex: 1 1 0;
+      inline-size: 100%;
+    }
+
+    .detailInner {
+      padding: var(--space-component) var(--space-component) var(--space-layout);
+    }
+  }
+}

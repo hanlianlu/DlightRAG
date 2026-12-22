@@ -456,3 +456,34 @@ async def test_the_audit_counts_the_trees_of_a_page_it_could_not_judge_as_unread
     report = await audit_session_heads(workspace_root=root, store=_Store(fail=True))
 
     assert (report.trees, report.orphan_count, report.unreadable) == (1, 0, 1)
+
+
+async def test_the_sweep_honors_a_live_tree_retention_override_and_falls_back_on_error(
+    root: Path,
+) -> None:
+    three_day_orphan = _tree(root, _OWNER, _session(), idle_days=3)
+    store = _Store()
+    days = 7
+
+    async def retention() -> datetime.timedelta:
+        return datetime.timedelta(days=days)
+
+    reclaimer = AgentspaceReclaimer(root, tree_retention=retention)
+    assert await reclaimer.sweep_orphans(store) == 0
+    assert three_day_orphan.is_dir()
+
+    days = 2
+    assert await reclaimer.sweep_orphans(store) == 1
+    assert not three_day_orphan.exists()
+
+    # An unreadable policy falls back cleanly to the 7-day code default without failing the sweep.
+    eight_day_orphan = _tree(root, _OWNER, _session(), idle_days=8)
+    young_orphan = _tree(root, _OWNER, _session(), idle_days=3)
+
+    async def broken_retention() -> datetime.timedelta:
+        raise RuntimeError("policy unreadable")
+
+    fallback_reclaimer = AgentspaceReclaimer(root, tree_retention=broken_retention)
+    assert await fallback_reclaimer.sweep_orphans(store) == 1
+    assert not eight_day_orphan.exists()
+    assert young_orphan.is_dir()

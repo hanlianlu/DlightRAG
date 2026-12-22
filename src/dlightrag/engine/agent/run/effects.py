@@ -3,6 +3,7 @@
 executing its tools and compacting its context, and the settlement each leaves."""
 
 import asyncio
+import hashlib
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -721,13 +722,27 @@ class RunRuntimeEffects:
             await self._session.emit_reasoning(text)
 
         requested_at = datetime.now(UTC)
+        selected_model = self._prepared.model_func or getattr(
+            self._orchestrator, "_model_func", None
+        )
+        provider_call_kwargs: dict[str, Any] = {
+            "model_profile": self._prepared.model_profile,
+            "model_func": self._prepared.model_func,
+            "emit_text": emit_text if self._publish_provider_text else None,
+            "emit_reasoning": emit_reasoning if self._publish_provider_text else None,
+        }
+        if getattr(selected_model, "supports_prompt_cache_key", False) is True:
+            model_role = getattr(request, "model_role", "") or ""
+            provider_call_kwargs["prompt_cache_key"] = (
+                "dl-"
+                + hashlib.sha256(
+                    f"{context.session_id.value}:{context.lane_id.value}:{model_role}".encode()
+                ).hexdigest()[:32]
+            )
         try:
             assistant = await self._orchestrator.call_runtime_provider(
                 request,
-                model_profile=self._prepared.model_profile,
-                model_func=self._prepared.model_func,
-                emit_text=emit_text if self._publish_provider_text else None,
-                emit_reasoning=emit_reasoning if self._publish_provider_text else None,
+                **provider_call_kwargs,
             )
         except asyncio.CancelledError:
             raise

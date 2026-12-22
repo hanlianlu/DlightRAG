@@ -256,8 +256,22 @@ export class DlInspector extends LightElement {
             .handles=${this.handles}
             .active=${files}
           ></dl-ingest-target>
-          <dl-icon-button class="panel-close" id="panel-close-btn" name="close" size="sm"
-                  aria-label=${msg('Close panel', {id: 'inspector.closePanel'})} @click=${() => this.close()}></dl-icon-button>
+          <div class="panel-header-actions">
+            <dl-icon-button
+              class="panel-action"
+              id="traces-expand-btn"
+              name="expand"
+              size="sm"
+              ?hidden=${!children || this.tracesSource === null}
+              aria-label=${msg('Open full trajectory inspector', {id: 'inspector.expandTraces'})}
+              @click=${(event: Event) => {
+                const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+                void this.#children()?.openTrajectoryStudio({trigger});
+              }}
+            ></dl-icon-button>
+            <dl-icon-button class="panel-close" id="panel-close-btn" name="close" size="sm"
+                    aria-label=${msg('Close panel', {id: 'inspector.closePanel'})} @click=${() => this.close()}></dl-icon-button>
+          </div>
         </div>
         <div id="panel-content" class="panel-content">
           <dl-inspector-sources

@@ -7,6 +7,7 @@ import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from typing import Any
+from urllib.parse import urlparse
 
 from dlightrag.engine.ai.messages import (
     AssistantTurn,
@@ -32,6 +33,31 @@ from dlightrag.engine.ai.response_policy import (
 _RESPONSE_REPLAY_KEY = "response_replay"
 _RESPONSE_REPLAY_VERSION = 1
 _RESPONSE_IMAGE_DETAILS = frozenset({"auto", "low", "high"})
+_OFFICIAL_OPENAI_HOST = "api.openai.com"
+_PROMPT_CACHE_KEY_MAX_LEN = 64
+_ENCRYPTED_REASONING_INCLUDE = "reasoning.encrypted_content"
+
+
+def is_official_openai_base_url(base_url: str | None) -> bool:
+    """Return whether ``base_url`` targets OpenAI's own Responses endpoint.
+
+    Optional OpenAI-specific stateless optimizations (``prompt_cache_key`` and
+    ``include=["reasoning.encrypted_content"]``) are enabled only on OpenAI's own host so
+    third-party OpenAI-compatible gateways never receive fields they reject.
+    """
+    if base_url is None or not base_url.strip():
+        return True
+    return (urlparse(base_url).hostname or "").casefold() == _OFFICIAL_OPENAI_HOST
+
+
+def _has_active_reasoning(reasoning: object) -> bool:
+    """Return whether a Responses request asks the model to produce reasoning."""
+    if not isinstance(reasoning, Mapping) or not reasoning:
+        return False
+    effort = reasoning.get("effort")
+    if effort is None:
+        return True
+    return isinstance(effort, str) and effort.strip().casefold() not in {"", "none", "off"}
 
 
 class ResponseStatusError(RuntimeError):
@@ -496,6 +522,8 @@ def _call_kwargs(
     max_tokens: int | None,
     response_format: dict[str, Any] | None,
     model_kwargs: dict[str, Any] | None,
+    prompt_cache_key: str | None = None,
+    official_openai: bool = False,
 ) -> dict[str, Any]:
     call_kwargs: dict[str, Any] = {
         "model": model,
@@ -519,6 +547,11 @@ def _call_kwargs(
             call_kwargs["reasoning"] = reasoning
         if options:
             call_kwargs["extra_body"] = options
+    if official_openai:
+        if prompt_cache_key:
+            call_kwargs["prompt_cache_key"] = prompt_cache_key[:_PROMPT_CACHE_KEY_MAX_LEN]
+        if _has_active_reasoning(call_kwargs.get("reasoning")):
+            call_kwargs["include"] = [_ENCRYPTED_REASONING_INCLUDE]
     return call_kwargs
 
 
@@ -743,6 +776,8 @@ async def complete_response(
     max_tokens: int | None,
     response_format: dict[str, Any] | None,
     model_kwargs: dict[str, Any] | None,
+    prompt_cache_key: str | None = None,
+    official_openai: bool = False,
 ) -> CompletionOutput:
     """Issue one foreground, stateless non-streaming Responses request."""
     call_kwargs = _call_kwargs(
@@ -752,6 +787,8 @@ async def complete_response(
         max_tokens=max_tokens,
         response_format=response_format,
         model_kwargs=model_kwargs,
+        prompt_cache_key=prompt_cache_key,
+        official_openai=official_openai,
     )
     response = await client.responses.create(**call_kwargs)
     return _completion_output(response)
@@ -767,6 +804,8 @@ async def complete_response_tool_turn(
     temperature: float | None,
     max_tokens: int | None,
     model_kwargs: dict[str, Any] | None,
+    prompt_cache_key: str | None = None,
+    official_openai: bool = False,
 ) -> AssistantTurn:
     """Issue one local-function Response turn and retain finalized replay items."""
     call_kwargs = _call_kwargs(
@@ -776,6 +815,8 @@ async def complete_response_tool_turn(
         max_tokens=max_tokens,
         response_format=None,
         model_kwargs=model_kwargs,
+        prompt_cache_key=prompt_cache_key,
+        official_openai=official_openai,
     )
     if tools:
         call_kwargs["tools"] = _response_tools(tools)
@@ -797,6 +838,8 @@ async def complete_response_tool_turn_streaming(
     temperature: float | None,
     max_tokens: int | None,
     model_kwargs: dict[str, Any] | None,
+    prompt_cache_key: str | None = None,
+    official_openai: bool = False,
 ) -> AssistantTurn:
     """Stream one tool turn while retaining only terminal finalized replay."""
     call_kwargs = _call_kwargs(
@@ -806,6 +849,8 @@ async def complete_response_tool_turn_streaming(
         max_tokens=max_tokens,
         response_format=None,
         model_kwargs=model_kwargs,
+        prompt_cache_key=prompt_cache_key,
+        official_openai=official_openai,
     )
     if tools:
         call_kwargs["tools"] = _response_tools(tools)
@@ -830,6 +875,8 @@ async def stream_response_text(
     model_kwargs: dict[str, Any] | None,
     usage_holder: dict[str, Any] | None,
     set_reasoning: Callable[[str], None],
+    prompt_cache_key: str | None = None,
+    official_openai: bool = False,
 ) -> AsyncGenerator[str]:
     """Stream terminal-validated Response text through the provider contract."""
     call_kwargs = _call_kwargs(
@@ -839,6 +886,8 @@ async def stream_response_text(
         max_tokens=max_tokens,
         response_format=response_format,
         model_kwargs=model_kwargs,
+        prompt_cache_key=prompt_cache_key,
+        official_openai=official_openai,
     )
     accumulator = _ResponseStreamAccumulator()
     events = _response_events(client, call_kwargs, accumulator)
@@ -859,6 +908,7 @@ __all__ = [
     "complete_response",
     "complete_response_tool_turn",
     "complete_response_tool_turn_streaming",
+    "is_official_openai_base_url",
     "response_input",
     "response_text_config",
     "stream_response_text",

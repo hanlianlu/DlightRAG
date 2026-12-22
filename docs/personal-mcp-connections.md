@@ -7,9 +7,9 @@ resource reading, server instructions, OAuth, and retention.
 decision, [ADR
 0062](adr/0062-mcp-tools-are-declared-whole-and-resources-read-on-demand.md)
 records the flat declaration and the on-demand resource decision, and [Domain
-Language](domain-language.md#personal-connections) defines Connection, Credential
-Grant, Capability Catalogue, Connection Generation, Run Connection Binding,
-Connection Activation Epoch, MCP Resource, Resource Read, and Server Instructions.
+Language](domain-language.md#personal-connections) defines **Connection** and
+**MCP Resource**; the connection-internal lifecycle terms below belong to this
+contract.
 
 ## Product contract
 
@@ -63,11 +63,24 @@ or invocation-permit ledger. Product policy can deny authority but never grant
 it. Connections stay separate from models, Skills, Profile Memory, and Web
 resources.
 
+## Connection lifecycle terms
+
+These terms are internal to the Personal Connections subsystem (global product vocabulary in [Domain Language](domain-language.md#personal-connections) keeps only **Connection** and **MCP Resource**):
+
+- **Credential Grant**: an owner's authorization to one external account and resource audience for a Connection, holding the sealed credential (token plus optional custom header name and prefix). Refresh can preserve a Grant; credential/account replacement or consented scope expansion creates a new Grant.
+- **Capability Catalogue**: the complete validated set of remote tool definitions observed for one Connection at publication time — untrusted remote description data, never a tool-by-tool allowlist.
+- **Connection Generation**: an immutable published version of a Connection's endpoint, Credential Grant identity, Capability Catalogue, and bounded Server Instructions. Fixes local definitions only, not remote behavior.
+- **Run Connection Binding**: an owner-scoped association between an accepted Answer Run and one Connection Generation at a specific Connection Activation Epoch; preserves the Run's selected definitions without overriding a later disable or Grant revocation.
+- **Connection Activation Epoch**: the identity of one continuous enabled period of a Connection; a later re-enable starts a new epoch and cannot revive an older binding.
+- **Resource Read**: one call of `mcp_read_resource`, `mcp_list_resources`, or `mcp_list_resource_templates`, resolved against a Run's pinned Connection token and admitted by that Connection's live authority gate; read-only and replayable.
+- **Server Instructions**: the bounded `initialize` result's `instructions` text stored with an immutable Connection Generation and framed in the Run prompt as untrusted external guidance, never DlightRAG authority.
+- **Outbound MCP Tool**: an owner-bound remote tool invoked over a bounded foreground Streamable-HTTP MCP session after the Run/Child pending-effect gate.
+
 ## Starter presets
 
 Settings offers a short, static, hand-reviewed list of presets: Notion
 (`oauth`), Figma (`oauth`), alphaXiv (`oauth`), Hugging Face (`none`), Wolfram
-(`none`), Feishu/Lark (`header`), and Kuaicha (`header`). Each is a
+(`none`), PubMed (`none`), Feishu/Lark (`header`), and Kuaicha (`header`). Each is a
 first-party public HTTPS endpoint, and none asks for a pasted secret. A preset
 fills the create form's label, endpoint, stated headers, and credential-header
 defaults, and after the create command succeeds, Settings opens the new

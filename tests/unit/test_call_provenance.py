@@ -153,7 +153,7 @@ def test_the_options_digest_never_refuses_an_option_it_cannot_describe() -> None
     ("stated", "kept"),
     [
         pytest.param("deepseek-v4-flash-2026-10-01", "deepseek-v4-flash-2026-10-01", id="dated"),
-        pytest.param("google/gemini-4-hydrogen:free", "google/gemini-4-hydrogen:free", id="routed"),
+        pytest.param("google/gemini-helium:free", "google/gemini-helium:free", id="routed"),
         pytest.param("  padded  ", "padded", id="padded"),
         pytest.param("", None, id="empty"),
         pytest.param("   ", None, id="blank"),

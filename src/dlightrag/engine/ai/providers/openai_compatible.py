@@ -31,6 +31,7 @@ from dlightrag.engine.ai.providers.openai_response import (
     complete_response,
     complete_response_tool_turn,
     complete_response_tool_turn_streaming,
+    is_official_openai_base_url,
     stream_response_text,
 )
 
@@ -191,6 +192,10 @@ class OpenAICompatibleProvider(CompletionProvider):
         super().__init__(**kwargs)
         self._client: AsyncOpenAI | None = None
 
+    @property
+    def supports_prompt_cache_key(self) -> bool:
+        return self._api_family == "response" and is_official_openai_base_url(self._base_url)
+
     async def aclose(self) -> None:
         if self._client is not None:
             await self._client.close()
@@ -234,6 +239,7 @@ class OpenAICompatibleProvider(CompletionProvider):
                 max_tokens=max_tokens,
                 response_format=response_format,
                 model_kwargs=model_kwargs,
+                official_openai=is_official_openai_base_url(self._base_url),
             )
         call_kwargs: dict[str, Any] = {"model": model, "messages": _openai_tool_messages(messages)}
         if temperature is not None:
@@ -268,6 +274,7 @@ class OpenAICompatibleProvider(CompletionProvider):
         temperature: float | None = None,
         max_tokens: int | None = None,
         model_kwargs: dict[str, Any] | None = None,
+        prompt_cache_key: str | None = None,
     ) -> AssistantTurn:
         if self._api_family == "response":
             return await complete_response_tool_turn(
@@ -279,6 +286,8 @@ class OpenAICompatibleProvider(CompletionProvider):
                 temperature=temperature,
                 max_tokens=max_tokens,
                 model_kwargs=model_kwargs,
+                prompt_cache_key=prompt_cache_key,
+                official_openai=is_official_openai_base_url(self._base_url),
             )
         call_kwargs: dict[str, Any] = {
             "model": model,
@@ -329,6 +338,7 @@ class OpenAICompatibleProvider(CompletionProvider):
         temperature: float | None = None,
         max_tokens: int | None = None,
         model_kwargs: dict[str, Any] | None = None,
+        prompt_cache_key: str | None = None,
     ) -> AssistantTurn:
         if self._api_family == "response":
             return await complete_response_tool_turn_streaming(
@@ -342,6 +352,8 @@ class OpenAICompatibleProvider(CompletionProvider):
                 temperature=temperature,
                 max_tokens=max_tokens,
                 model_kwargs=model_kwargs,
+                prompt_cache_key=prompt_cache_key,
+                official_openai=is_official_openai_base_url(self._base_url),
             )
         call_kwargs: dict[str, Any] = {
             "model": model,
@@ -500,6 +512,7 @@ class OpenAICompatibleProvider(CompletionProvider):
                 model_kwargs=model_kwargs,
                 usage_holder=usage_holder,
                 set_reasoning=lambda value: setattr(self, "last_reasoning", value),
+                official_openai=is_official_openai_base_url(self._base_url),
             )
             async with aclosing(stream):
                 async for token in stream:

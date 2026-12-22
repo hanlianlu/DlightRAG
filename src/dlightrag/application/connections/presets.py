@@ -42,6 +42,7 @@ PRESETS: tuple[ConnectionPreset, ...] = (
     ConnectionPreset("alphaxiv", "alphaXiv", "https://api.alphaxiv.org/mcp/v1", "oauth"),
     ConnectionPreset("huggingface", "Hugging Face", "https://huggingface.co/mcp", "none"),
     ConnectionPreset("wolfram", "Wolfram", "https://agenttools.wolfram.com/mcp", "none"),
+    ConnectionPreset("pubmed", "PubMed", "https://pubmed.mcp.claude.com/mcp", "none"),
     # Feishu/Lark's remote MCP takes two headers and no OAuth: a tenant (or user) access token
     # in a header of its own, with no prefix, and a tool allowlist without which the server
     # discovers nothing at all. No wildcard is documented, so the list below names every tool

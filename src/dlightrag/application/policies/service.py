@@ -30,6 +30,7 @@ from dlightrag.application.errors import (
     ApplicationUnavailableError,
 )
 from dlightrag.application.notices import settings as notices_settings
+from dlightrag.application.policies import agentspace as agentspace_settings
 from dlightrag.application.policies.shape import LOCALES, describe_document
 from dlightrag.application.policies.targeted import Targeted, resolve
 from dlightrag.application.web_conversations import message_settings
@@ -295,6 +296,31 @@ POLICIES: Mapping[str, Policy[Any]] = MappingProxyType(
                         "sweep.",
                         "关闭推送后所有设备立刻不再收到推送，通知仍保留在网页里。缩短保留期后，更早的已解决通知"
                         "会在下一次清理时被删除。",
+                    ),
+                ),
+            ),
+            Policy(
+                agentspace_settings.AGENTSPACE_RETENTION,
+                agentspace_settings.AgentspaceRetentionSettings,
+                agentspace_settings.AgentspaceRetentionSettings(),
+                _words(
+                    (
+                        "Agentspace retention",
+                        "How many Agentspace snapshots each conversation keeps, and how long finished "
+                        "runs' temporary working directories stay on disk.",
+                    ),
+                    (
+                        "Agentspace 保留策略",
+                        "每个对话保留多少个 Agentspace 快照，以及已结束运行的临时工作目录在磁盘上保留多久。",
+                    ),
+                    consequence=(
+                        "Lowering the snapshot count trims older snapshots the next time a conversation "
+                        "finishes a run, always keeping each branch's current head. Lowering the working-tree "
+                        "days lets the next background sweep reclaim older finished directories. Committed "
+                        "snapshots still end when the conversation itself is deleted or expires.",
+                        "调低快照数后，对话下次运行结束时会清理更早的快照，各分支当前最新快照始终保留。"
+                        "调低临时工作目录天数后，下一次后台清理会回收更早结束的目录。"
+                        "已提交快照仍随对话删除或到期一同清理。",
                     ),
                 ),
             ),
@@ -615,6 +641,11 @@ class RuntimePolicies:
         """The Notices settings as they are now: read where they are used, never at start."""
         state = await self.read(notices_settings.NOTICES)
         return cast(notices_settings.NoticesSettings, state.document)
+
+    async def agentspace_retention(self) -> agentspace_settings.AgentspaceRetentionSettings:
+        """The Agentspace retention limits as they are set now: read at commit and sweep time."""
+        state = await self.read(agentspace_settings.AGENTSPACE_RETENTION)
+        return cast(agentspace_settings.AgentspaceRetentionSettings, state.document)
 
 
 def _present(

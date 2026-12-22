@@ -43,7 +43,7 @@ it('shows a running child\'s question with when it expires, and its activity as 
   expect(text).to.contain('Running 2m 14s');
   expect(text).to.contain('Asking the parent · expires in 4 min Question q1?');
   expect(text.match(/Asking the parent/g), 'a question past its expiry is no longer waiting').to.have.length(1);
-  expect(text).to.contain('Agent timeline Searching the knowledge base 12 results');
+  expect(text).to.contain('Agent timeline Turn 1 Searching the knowledge base 12 results');
   expect(text).to.contain('Checking the amendment. Running: Reading a document');
   expect(session(dock).querySelector('details')!.open, 'a running child\'s activity is open').to.equal(true);
   // Quiet history: what was answered, and what lapsed.
@@ -504,7 +504,8 @@ it('folds an agent message\'s reasoning into a Thinking block above the words it
   const fold = says[0]!.querySelector<HTMLDetailsElement>('details');
   expect(fold !== null, 'the reasoning is folded inside the step').to.equal(true);
   expect(fold!.open, 'shut until a reader asks for it').to.equal(false);
-  expect(fold!.querySelector('summary')?.textContent?.trim()).to.equal('Thinking');
+  const summaryText = fold!.querySelector('summary')?.textContent?.replace(/\s+/g, ' ').trim();
+  expect(summaryText).to.equal('Thinking The indemnity clause is the one to read.');
   expect(fold!.textContent).to.contain('The indemnity clause is the one to read.');
   // The block leads: the words the message spoke come after it.
   const words = [...says[0]!.querySelectorAll('p')]
@@ -546,7 +547,8 @@ it('keeps the reasoning of a tool choice and of the final answer in the pane', a
   expect(thinking, 'the tool choice states the reasoning that chose it').to.not.equal(undefined);
   const thinkingFold = thinking.querySelector<HTMLDetailsElement>('details')!;
   expect(thinkingFold.open, 'shut until a reader asks for it').to.equal(false);
-  expect(thinkingFold.querySelector('summary')?.textContent?.trim()).to.equal('Thinking');
+  expect(thinkingFold.querySelector('summary')?.textContent?.replace(/\s+/g, ' ').trim())
+    .to.equal('Thinking The filing is what to search.');
   expect(thinkingFold.textContent).to.contain('The filing is what to search.');
   const tool = steps.find((step) => step.dataset.stepKind === 'tool')!;
   expect(
@@ -561,7 +563,8 @@ it('keeps the reasoning of a tool choice and of the final answer in the pane', a
   const briefThinking = briefFold.querySelector<HTMLDetailsElement>('details')!;
   expect(briefThinking !== null, 'the conclusion keeps the reasoning that produced it').to.equal(true);
   expect(briefThinking.open, 'and keeps it folded').to.equal(false);
-  expect(briefThinking.querySelector('summary')?.textContent?.trim()).to.equal('Thinking');
+  expect(briefThinking.querySelector('summary')?.textContent?.replace(/\s+/g, ' ').trim())
+    .to.equal('Thinking The cap is the answer.');
   expect(briefThinking.textContent).to.contain('The cap is the answer.');
   expect(briefFold.textContent).to.contain('Clause 9.2 caps it at 6%.');
 });

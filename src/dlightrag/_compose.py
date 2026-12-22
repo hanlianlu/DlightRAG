@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import datetime
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from functools import partial
@@ -522,6 +523,11 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     # An administrator's settings are kept in the Run store's schema, which every process shares,
     # and each request reads them afresh.
     policies = RuntimePolicies(store=run_store)
+
+    async def agentspace_snapshot_history() -> int:
+        return (await policies.agentspace_retention()).snapshot_history
+
+    run_store.set_agentspace_snapshot_history(agentspace_snapshot_history)
     # One key ring seals Connection credentials, Agent Account passwords and Model Connection
     # keys alike, and one writer's upkeep re-seals them all after a rotation.
     cipher = deployment_cipher(config.working_dir_path / KEYRING_FILE, create=not config.is_reader)
@@ -764,9 +770,10 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     # An owner's Conversation Contribution lives in the same schema, one row per owner who chose.
     privacy = Privacy(store=run_store)
     # Memory's dense leg is whatever embedding the Model Bindings head names, read at each call.
+    head_embedder = HeadMemoryEmbedder(model_bindings_registry, clients=embedding_clients)
     memory_store = PostgresMemoryStore(
         pool_factory=_operational_pool_factory(),
-        embedder=HeadMemoryEmbedder(model_bindings_registry, clients=embedding_clients),
+        embedder=head_embedder,
         languages=ProfileBM25Languages(config.corpus.retrieval.bm25_profiles),
     )
     memory_settings = PGMemorySettingsStore()
@@ -1082,10 +1089,15 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         "answer": answer_executor,
         "retrieval": retrieval_executor,
     }
+
+    async def agentspace_tree_retention() -> datetime.timedelta:
+        return datetime.timedelta(days=(await policies.agentspace_retention()).working_tree_days)
+
     workspace_reclaimers: list[RunAgentspaceReclaimer] = []
     agent_reclaimer = agentspace_reclaimer(
         execution_environment=config.answer.agent.execution_environment,
         workspace_root=config.answer.agent.workspace_root,
+        tree_retention=agentspace_tree_retention,
     )
     if agent_reclaimer is not None:
         workspace_reclaimers.append(agent_reclaimer)

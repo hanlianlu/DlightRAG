@@ -678,6 +678,7 @@ export class DlConversationSidebar extends LightElement {
           .enabled=${this.enabled}
           @dl-schedule-intent=${this.#scheduleIntent}
         ></dl-schedule-section>
+        ${this.#verticalSlot('nav')}
         <div class="conversation-recents-header">
           <p class="dl-nav-group-label">${msg('Recents', {id: 'conversationSidebar.recents'})}</p>
           ${!selecting && canSelect ? html`
@@ -750,6 +751,11 @@ export class DlConversationSidebar extends LightElement {
     `;
   }
 
+  #verticalSlot(slot: 'nav' | 'dialogs'): TemplateResult | typeof nothing {
+    void slot;
+    return nothing;
+  }
+
   #conversationDialogs(): TemplateResult {
     return html`
       <dl-notices-dialog
@@ -761,6 +767,7 @@ export class DlConversationSidebar extends LightElement {
         .handles=${this.handles}
         @dl-conversation-select=${this.#selectConversation}
       ></dl-schedule-dialogs>
+      ${this.#verticalSlot('dialogs')}
       <dialog id="delete-conversation-dialog" class="confirm-dialog"
               aria-labelledby="delete-conversation-title"
               aria-describedby="delete-conversation-message">

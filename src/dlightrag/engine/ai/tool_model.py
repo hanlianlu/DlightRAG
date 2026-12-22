@@ -48,6 +48,10 @@ class ToolModel:
         self._agentic_model_kwargs = settings.agentic_model_kwargs_copy()
         self._provider: CompletionProvider = provider_for(settings)
 
+    @property
+    def supports_prompt_cache_key(self) -> bool:
+        return self._provider.supports_prompt_cache_key
+
     async def __call__(
         self,
         *,
@@ -57,6 +61,7 @@ class ToolModel:
         max_tokens: int | None = None,
         model_profile: ModelProfile | None = None,
         stable_prefix: int | None = None,
+        prompt_cache_key: str | None = None,
     ) -> AssistantTurn:
         asked = time.monotonic()
         return await self._scheduler.run(
@@ -68,6 +73,7 @@ class ToolModel:
                 model_profile=model_profile,
                 asked=asked,
                 stable_prefix=stable_prefix,
+                prompt_cache_key=prompt_cache_key,
             )
         )
 
@@ -82,6 +88,7 @@ class ToolModel:
         max_tokens: int | None = None,
         model_profile: ModelProfile | None = None,
         stable_prefix: int | None = None,
+        prompt_cache_key: str | None = None,
     ) -> AssistantTurn:
         """Run one tool-capable turn and forward native provider deltas."""
         asked = time.monotonic()
@@ -96,6 +103,7 @@ class ToolModel:
                 emit_text=emit_text,
                 emit_reasoning=emit_reasoning,
                 stable_prefix=stable_prefix,
+                prompt_cache_key=prompt_cache_key,
             )
         )
 
@@ -111,6 +119,7 @@ class ToolModel:
         emit_text: Callable[[str], Awaitable[None]] | None = None,
         emit_reasoning: Callable[[str], Awaitable[None]] | None = None,
         stable_prefix: int | None = None,
+        prompt_cache_key: str | None = None,
     ) -> AssistantTurn:
         # The scheduler starts this the moment it admits the request, so the time since the
         # caller asked is the time the request waited for a slot.
@@ -157,6 +166,8 @@ class ToolModel:
                     # Only a wire that caches by marker is told where the stable prefix ends: the
                     # others cache by the bytes they are sent and are sent nothing new.
                     provider_kwargs["stable_prefix"] = stable_prefix
+                if prompt_cache_key and self._provider.supports_prompt_cache_key is True:
+                    provider_kwargs["prompt_cache_key"] = prompt_cache_key
                 outbound = messages_for_model(messages, self.fingerprint)
                 sent_at = time.monotonic()
                 turn = await provider_method(outbound, self.settings.model, **provider_kwargs)

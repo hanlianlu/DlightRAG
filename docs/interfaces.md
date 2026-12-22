@@ -21,10 +21,16 @@ Application instance.
 
 The interfaces share Application services and authorization, while exposing
 operations suited to their callers. Web's `/web/api/*` contracts support the
-first-party experience. Public REST also supports custom clients, explicit
-child-agent supervision, owner-scoped Memory management, and authorized service
-administration. MCP exposes knowledge tasks and answer-level interaction; it
-does not mirror every REST route or browser action.
+first-party experience (including browser-only workflows such as Conversations,
+Personal Connections, Notices, Skills settings, Runtime Policies, and privacy
+controls). Public REST keeps a bounded set of top-level resource families
+(`/answer`, `/retrieve`, `/runs`, `/workspaces`, `/files`, `/metadata`,
+`/images`, `/memory`, `/schedules`, `/models`, `/health`, `/ready`) for custom
+clients, explicit child-agent supervision, owner-scoped Memory management, and
+authorized service administration; new UI or internal orchestration features
+belong under `/web/api/*` or existing resources rather than introducing new
+top-level public REST namespaces. MCP exposes knowledge tasks and answer-level
+interaction; it does not mirror every REST route or browser action.
 
 ```python
 from dlightrag import DlightragConfig, create_application
@@ -1484,6 +1490,18 @@ arguments before storage, with the same pointer to `memory_lookup`; the tool sch
 plain strings, because a Run's tool schemas are pinned when it is accepted. MCP adds
 `memory_fuse`, which the Agent never holds, and its `memory_undo` names a change id.
 
+### Profile Memory Package Internals
+
+Global product vocabulary in [Domain Language](domain-language.md) keeps only **Memory Record** and **Session Memory Pass**. The storage and operation mechanics owned by `packages/memory` use these internal terms:
+
+- **Memory Subject**: the host-bound owner identity that scopes every Memory store operation (JWT owner, deployment owner under `none`/`simple`, or stdio MCP `--subject`), never accepted from a model tool argument.
+- **RecallResult**: the structured query-aware recall outcome returned by the package (relevant section + standing section sharing one character budget, filtered by active Skill scopes), never a pre-rendered prompt fragment.
+- **Memory Operation / Vocabulary**: one host-bound, owner-scoped `remember`, `forget`, `undo`, `fuse`, `recall`, `lookup`, `browse`, or `clear` request carrying an idempotency key and trusted provenance; tool names prefix the package method with `memory_` (`memory_remember`, `memory_forget`, `memory_undo`, `memory_lookup`, plus MCP-only `memory_fuse`).
+- **Memory Fusion**: one atomic operation superseding 2–10 active records with one supplied replacing sentence (from a Session Memory Pass verdict, Settings, or MCP — never an Agent tool).
+- **Memory Undo Addressing**: compensating one change (by `change_id` over REST/MCP, or by active `memory_id`/exact body from the Agent's `memory_undo`); an undo writes a restored record and cannot itself be undone.
+- **Memory Operation Receipt / Journal**: the replay-stable outcome (`change_id`, action, affected ids, provenance, links) committed atomically with record transitions in the package's owner-scoped journal.
+- **Memory Record Lifecycle**: `active → superseded` or `active → forgotten` (idempotent tombstone, retained under the shared retention floor; `POST /memory/clear` physically erases records and journal without touching conversation history).
+
 ## Model Connections
 
 A [Model Connection](security.md#model-connections) is an endpoint and the keys that call it. Every route
@@ -1605,7 +1623,7 @@ These policies are registered:
 
 | Key | Value | Code default | Decides |
 |---|---|---|---|
-| `answer_feedback` | `true` or `false` | `true` | Whether an owner is offered the thumbs under an answered message ([Answer Feedback](domain-language.md)). |
+| `answer_feedback` | `true` or `false` | `true` | Whether an owner is offered the thumbs under an answered message ([Answer Feedback](web-theme-design.md#answer-feedback)). |
 | `agent_effort_ceiling` | `"low"`, `"high"` or `"max"` | `"max"` (no ceiling) | The highest agent effort an Answer's agents may run at, for the callers the policy reaches (see [Request Fields](#request-fields)). |
 | `active_answer_runs` | a whole number of 1 or more, or `null` | `null` (no limit) | How many Answers one owner may have queued or running at once. |
 | `sandbox_egress` | `"open"` or `"allowlist"` | `"open"` | How far the Agent's processes may reach out from their sandbox: the public network, or only the operator's `answer.agent.sandbox.egress_allow` domains. The non-public ranges are denied either way. Read when an Answer is accepted and pinned into its Run. |

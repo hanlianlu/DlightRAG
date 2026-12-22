@@ -270,6 +270,43 @@ export const ICON_REGISTRY = {
       ]
     ]
   },
+  "collapse": {
+    source: "lucide",
+    sourceName: "minimize-2",
+    derivedFrom: null,
+    viewBox: "0 0 24 24",
+    opticalScale: 1,
+    opticalX: 0,
+    opticalY: 0,
+    fill: "none",
+    stroke: "currentColor",
+    nodes: [
+      [
+        "path",
+        {
+          "d": "m14 10 7-7"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M20 10h-6V4"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "m3 21 7-7"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M4 14h6v6"
+        }
+      ]
+    ]
+  },
   "connections": {
     source: "lucide",
     sourceName: "plug",
@@ -328,6 +365,36 @@ export const ICON_REGISTRY = {
         "path",
         {
           "d": "M20 9a2 2 0 0 1 2 2v10.286a.71.71 0 0 1-1.212.502l-2.202-2.202A2 2 0 0 0 17.172 19H10a2 2 0 0 1-2-2v-1"
+        }
+      ]
+    ]
+  },
+  "copy": {
+    source: "lucide",
+    sourceName: "copy",
+    derivedFrom: null,
+    viewBox: "0 0 24 24",
+    opticalScale: 1,
+    opticalX: 0,
+    opticalY: 0,
+    fill: "none",
+    stroke: "currentColor",
+    nodes: [
+      [
+        "rect",
+        {
+          "width": "14",
+          "height": "14",
+          "x": "8",
+          "y": "8",
+          "rx": "2",
+          "ry": "2"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"
         }
       ]
     ]
@@ -507,6 +574,43 @@ export const ICON_REGISTRY = {
       ]
     ]
   },
+  "expand": {
+    source: "lucide",
+    sourceName: "maximize-2",
+    derivedFrom: null,
+    viewBox: "0 0 24 24",
+    opticalScale: 1,
+    opticalX: 0,
+    opticalY: 0,
+    fill: "none",
+    stroke: "currentColor",
+    nodes: [
+      [
+        "path",
+        {
+          "d": "M15 3h6v6"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "m21 3-7 7"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "m3 21 7-7"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M9 21H3v-6"
+        }
+      ]
+    ]
+  },
   "files": {
     source: "lucide",
     sourceName: "folder",
@@ -653,6 +757,43 @@ export const ICON_REGISTRY = {
         "path",
         {
           "d": "M14 18h6"
+        }
+      ]
+    ]
+  },
+  "library": {
+    source: "lucide",
+    sourceName: "library",
+    derivedFrom: null,
+    viewBox: "0 0 24 24",
+    opticalScale: 1,
+    opticalX: 0,
+    opticalY: 0,
+    fill: "none",
+    stroke: "currentColor",
+    nodes: [
+      [
+        "path",
+        {
+          "d": "m16 6 4 14"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M12 6v14"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M8 8v12"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M4 4v16"
         }
       ]
     ]
@@ -1145,6 +1286,43 @@ export const ICON_REGISTRY = {
       ]
     ]
   },
+  "refresh": {
+    source: "lucide",
+    sourceName: "refresh-cw",
+    derivedFrom: null,
+    viewBox: "0 0 24 24",
+    opticalScale: 1,
+    opticalX: 0,
+    opticalY: 0,
+    fill: "none",
+    stroke: "currentColor",
+    nodes: [
+      [
+        "path",
+        {
+          "d": "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M21 3v5h-5"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"
+        }
+      ],
+      [
+        "path",
+        {
+          "d": "M8 16H3v5"
+        }
+      ]
+    ]
+  },
   "remove": {
     source: "lucide",
     sourceName: "trash",
@@ -1184,6 +1362,33 @@ export const ICON_REGISTRY = {
         "path",
         {
           "d": "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"
+        }
+      ]
+    ]
+  },
+  "search": {
+    source: "lucide",
+    sourceName: "search",
+    derivedFrom: null,
+    viewBox: "0 0 24 24",
+    opticalScale: 1,
+    opticalX: 0,
+    opticalY: 0,
+    fill: "none",
+    stroke: "currentColor",
+    nodes: [
+      [
+        "path",
+        {
+          "d": "m21 21-4.34-4.34"
+        }
+      ],
+      [
+        "circle",
+        {
+          "cx": "11",
+          "cy": "11",
+          "r": "8"
         }
       ]
     ]

@@ -605,6 +605,7 @@ class RunOrchestrator:
         model_func: ToolModelFunc | None = None,
         emit_text: ProviderTextSink | None = None,
         emit_reasoning: ProviderTextSink | None = None,
+        prompt_cache_key: str | None = None,
     ) -> AssistantTurn:
         """Execute one already-persisted exact provider Request Snapshot."""
         definitions = [ToolDefinition(**definition) for definition in request.tools]
@@ -619,6 +620,8 @@ class RunOrchestrator:
             kwargs["stable_prefix"] = request.stable_prefix
         kwargs["model_profile"] = model_profile or self._model_profile
         selected_model = model_func if model_func is not None else self._model_func
+        if prompt_cache_key and getattr(selected_model, "supports_prompt_cache_key", False) is True:
+            kwargs["prompt_cache_key"] = prompt_cache_key
         stream_turn = getattr(selected_model, "stream_turn", None)
         if emit_text is not None and callable(stream_turn):
             kwargs["emit_text"] = emit_text

@@ -55,9 +55,7 @@ def _capture_provider(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
 
 def test_model_profiles_resolve_independently_per_endpoint() -> None:
-    default = ModelSettings(
-        model="google/gemini-4-hydrogen", base_url="https://openrouter.ai/api/v1"
-    )
+    default = ModelSettings(model="google/gemini-4-neon", base_url="https://openrouter.ai/api/v1")
     extract = ModelSettings(
         model="deepseek-flash", base_url="https://api.deepseek.com", api_key=None
     )
@@ -282,7 +280,7 @@ async def test_explicit_json_schema_overrides_custom_endpoint(monkeypatch) -> No
 
 @pytest.mark.parametrize(
     ("provider", "model_name"),
-    [("anthropic", "claude-sonnet-5-5"), ("gemini", "gemini-4-hydrogen")],
+    [("anthropic", "claude-sonnet-5-6"), ("gemini", "gemini-4-neon")],
 )
 async def test_native_provider_auto_uses_json_schema(
     monkeypatch,

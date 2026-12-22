@@ -48,7 +48,7 @@
     },
     {
       "provider": "anthropic",
-      "model": "claude-opus-5-5",
+      "model": "claude-opus-5-6",
       "base_url": null,
       "profile": {
         "context_window_tokens": 1000000,
@@ -71,7 +71,7 @@
     },
     {
       "provider": "openai",
-      "model": "anthropic/claude-opus-5.5",
+      "model": "anthropic/claude-opus-5.6",
       "base_url": "https://openrouter.ai/api/v1",
       "profile": {
         "context_window_tokens": 1000000,
@@ -94,7 +94,7 @@
     },
     {
       "provider": "anthropic",
-      "model": "claude-sonnet-5-5",
+      "model": "claude-sonnet-5-6",
       "base_url": null,
       "profile": {
         "context_window_tokens": 1000000,
@@ -117,53 +117,7 @@
     },
     {
       "provider": "openai",
-      "model": "anthropic/claude-sonnet-5.5",
-      "base_url": "https://openrouter.ai/api/v1",
-      "profile": {
-        "context_window_tokens": 1000000,
-        "max_input_tokens": null,
-        "max_output_tokens": 128000,
-        "supports_images": true,
-        "reasoning": {
-          "format": "openrouter",
-          "levels": {
-            "off": null,
-            "minimal": null,
-            "low": "low",
-            "medium": "medium",
-            "high": "high",
-            "xhigh": "xhigh",
-            "max": "max"
-          }
-        }
-      }
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-haiku-5-5",
-      "base_url": null,
-      "profile": {
-        "context_window_tokens": 1000000,
-        "max_input_tokens": null,
-        "max_output_tokens": 128000,
-        "supports_images": true,
-        "reasoning": {
-          "format": "anthropic",
-          "levels": {
-            "off": null,
-            "minimal": null,
-            "low": "low",
-            "medium": "medium",
-            "high": "high",
-            "xhigh": "xhigh",
-            "max": "max"
-          }
-        }
-      }
-    },
-    {
-      "provider": "openai",
-      "model": "anthropic/claude-haiku-5.5",
+      "model": "anthropic/claude-sonnet-5.6",
       "base_url": "https://openrouter.ai/api/v1",
       "profile": {
         "context_window_tokens": 1000000,
@@ -214,7 +168,7 @@
       "profile": {
         "context_window_tokens": 1048576,
         "max_input_tokens": null,
-        "max_output_tokens": 393216,
+        "max_output_tokens": 943718,
         "supports_images": true,
         "reasoning": {
           "format": "openrouter",
@@ -232,7 +186,53 @@
     },
     {
       "provider": "gemini",
-      "model": "gemini-4-hydrogen",
+      "model": "gemini-helium",
+      "base_url": null,
+      "profile": {
+        "context_window_tokens": 1048576,
+        "max_input_tokens": null,
+        "max_output_tokens": 65536,
+        "supports_images": true,
+        "reasoning": {
+          "format": "gemini",
+          "levels": {
+            "off": null,
+            "minimal": "minimal",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": null
+          }
+        }
+      }
+    },
+    {
+      "provider": "openai",
+      "model": "google/gemini-helium",
+      "base_url": "https://openrouter.ai/api/v1",
+      "profile": {
+        "context_window_tokens": 1048576,
+        "max_input_tokens": null,
+        "max_output_tokens": 65536,
+        "supports_images": true,
+        "reasoning": {
+          "format": "openrouter",
+          "levels": {
+            "off": null,
+            "minimal": "minimal",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": null,
+            "max": null
+          }
+        }
+      }
+    },
+    {
+      "provider": "gemini",
+      "model": "gemini-4-neon",
       "base_url": null,
       "profile": {
         "context_window_tokens": 1048576,
@@ -255,7 +255,7 @@
     },
     {
       "provider": "openai",
-      "model": "google/gemini-4-hydrogen",
+      "model": "google/gemini-4-neon",
       "base_url": "https://openrouter.ai/api/v1",
       "profile": {
         "context_window_tokens": 1048576,
@@ -324,6 +324,52 @@
     },
     {
       "provider": "openai",
+      "model": "gpt-6.3-astra",
+      "base_url": null,
+      "profile": {
+        "context_window_tokens": 1050000,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "supports_images": true,
+        "reasoning": {
+          "format": "openai",
+          "levels": {
+            "off": null,
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+          }
+        }
+      }
+    },
+    {
+      "provider": "openai",
+      "model": "openai/gpt-6.3-astra",
+      "base_url": "https://openrouter.ai/api/v1",
+      "profile": {
+        "context_window_tokens": 1050000,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "supports_images": true,
+        "reasoning": {
+          "format": "openrouter",
+          "levels": {
+            "off": null,
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+          }
+        }
+      }
+    },
+    {
+      "provider": "openai",
       "model": "gpt-6.2-sol",
       "base_url": null,
       "profile": {
@@ -370,11 +416,11 @@
     },
     {
       "provider": "openai",
-      "model": "qwen/qwen3.8-flash",
+      "model": "qwen/qwen4-max",
       "base_url": "https://openrouter.ai/api/v1",
       "profile": {
         "context_window_tokens": 1000000,
-        "max_input_tokens": 983616,
+        "max_input_tokens": null,
         "max_output_tokens": 131072,
         "supports_images": true,
         "reasoning": {
@@ -383,8 +429,31 @@
             "off": "disabled",
             "minimal": null,
             "low": "low",
-            "medium": "medium",
-            "high": null,
+            "medium": null,
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": null
+          }
+        }
+      }
+    },
+    {
+      "provider": "openai",
+      "model": "qwen/qwen4-35b-a3b",
+      "base_url": "https://openrouter.ai/api/v1",
+      "profile": {
+        "context_window_tokens": 1048576,
+        "max_input_tokens": null,
+        "max_output_tokens": 65536,
+        "supports_images": true,
+        "reasoning": {
+          "format": "openrouter",
+          "levels": {
+            "off": "disabled",
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
             "xhigh": "xhigh",
             "max": null
           }
@@ -462,6 +531,52 @@
     },
     {
       "provider": "openai",
+      "model": "glm-5.4",
+      "base_url": "https://api.z.ai/api/paas/v4",
+      "profile": {
+        "context_window_tokens": 1000000,
+        "max_input_tokens": null,
+        "max_output_tokens": 131072,
+        "supports_images": true,
+        "reasoning": {
+          "format": "openai",
+          "levels": {
+            "off": null,
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": null,
+            "max": "max"
+          }
+        }
+      }
+    },
+    {
+      "provider": "openai",
+      "model": "z-ai/glm-5.4",
+      "base_url": "https://openrouter.ai/api/v1",
+      "profile": {
+        "context_window_tokens": 1048576,
+        "max_input_tokens": null,
+        "max_output_tokens": 943718,
+        "supports_images": true,
+        "reasoning": {
+          "format": "openrouter",
+          "levels": {
+            "off": null,
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": null,
+            "max": "max"
+          }
+        }
+      }
+    },
+    {
+      "provider": "openai",
       "model": "glm-5.3-flash",
       "base_url": "https://api.z.ai/api/paas/v4",
       "profile": {
@@ -490,7 +605,7 @@
       "profile": {
         "context_window_tokens": 1048576,
         "max_input_tokens": null,
-        "max_output_tokens": 943717,
+        "max_output_tokens": 943718,
         "supports_images": true,
         "reasoning": {
           "format": "openrouter",
@@ -517,6 +632,29 @@
         "supports_images": true,
         "reasoning": {
           "format": "openai",
+          "levels": {
+            "off": null,
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+          }
+        }
+      }
+    },
+    {
+      "provider": "openai",
+      "model": "minimax/minimax-m4",
+      "base_url": "https://openrouter.ai/api/v1",
+      "profile": {
+        "context_window_tokens": 1048576,
+        "max_input_tokens": null,
+        "max_output_tokens": 943718,
+        "supports_images": true,
+        "reasoning": {
+          "format": "openrouter",
           "levels": {
             "off": null,
             "minimal": null,

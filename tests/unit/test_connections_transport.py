@@ -431,6 +431,114 @@ def test_an_unshowable_result_says_the_call_completed() -> None:
     assert "unknown" not in result.text_content and "Do not retry" in result.text_content
 
 
+@pytest.mark.asyncio
+async def test_call_deduplicates_structured_content_echoed_as_text_json(monkeypatch):
+    """MCP servers often echo structuredContent as pretty JSON in TextContent; keep one copy."""
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    payload = {"pmcid": "PMC9046468", "full_text": "x" * 200}
+    pretty_echo = json.dumps(payload, indent=2, sort_keys=True)
+    handler = json_rpc(
+        {
+            "tools/call": {
+                "content": [{"type": "text", "text": pretty_echo}],
+                "structuredContent": payload,
+            }
+        }
+    )
+    mcp = PersonalMcpClient(transport_factory=lambda: httpx2.MockTransport(handler))
+    compact = json.dumps(payload, ensure_ascii=False)
+    # Tight enough to reject a doubled payload, wide enough for one deduplicated copy.
+    limit = len(compact.encode()) + 16
+    assert len(pretty_echo.encode()) + len(compact.encode()) > limit
+
+    result = await mcp.call(
+        endpoint="https://fixture.example/mcp",
+        access=None,
+        policy=ConnectionPolicy(max_result_bytes=limit),
+        name="get_full_text_article",
+        arguments={"pmc_ids": ["PMC9046468"]},
+    )
+
+    assert result.text_content == compact
+
+
+@pytest.mark.asyncio
+async def test_call_keeps_distinct_prose_alongside_structured_content(monkeypatch):
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    payload = {"pmids": ["25315507"]}
+    handler = json_rpc(
+        {
+            "tools/call": {
+                "content": [{"type": "text", "text": "Found 1 article."}],
+                "structuredContent": payload,
+            }
+        }
+    )
+    mcp = PersonalMcpClient(transport_factory=lambda: httpx2.MockTransport(handler))
+
+    result = await mcp.call(
+        endpoint="https://fixture.example/mcp",
+        access=None,
+        policy=ConnectionPolicy(),
+        name="search_articles",
+        arguments={"query": "CRISPR"},
+    )
+
+    assert result.text_content == f"Found 1 article.\n{json.dumps(payload, ensure_ascii=False)}"
+
+
+@pytest.mark.asyncio
+async def test_call_does_not_confuse_json_bool_and_int_when_deduplicating(monkeypatch):
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    handler = json_rpc(
+        {
+            "tools/call": {
+                "content": [{"type": "text", "text": '{"flag": 1}'}],
+                "structuredContent": {"flag": True},
+            }
+        }
+    )
+    mcp = PersonalMcpClient(transport_factory=lambda: httpx2.MockTransport(handler))
+
+    result = await mcp.call(
+        endpoint="https://fixture.example/mcp",
+        access=None,
+        policy=ConnectionPolicy(),
+        name="check",
+        arguments={},
+    )
+
+    assert result.text_content == '{"flag": 1}\n{"flag": true}'
+
+
+@pytest.mark.asyncio
+async def test_call_deduplicates_when_multiple_text_parts_include_structured_echo(monkeypatch):
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    payload = {"count": 1}
+    handler = json_rpc(
+        {
+            "tools/call": {
+                "content": [
+                    {"type": "text", "text": "Summary"},
+                    {"type": "text", "text": json.dumps(payload, indent=2)},
+                ],
+                "structuredContent": payload,
+            }
+        }
+    )
+    mcp = PersonalMcpClient(transport_factory=lambda: httpx2.MockTransport(handler))
+
+    result = await mcp.call(
+        endpoint="https://fixture.example/mcp",
+        access=None,
+        policy=ConnectionPolicy(),
+        name="check",
+        arguments={},
+    )
+
+    assert result.text_content == f"Summary\n{json.dumps(payload, indent=2)}"
+
+
 def test_a_failed_exchange_names_what_is_inside_the_group() -> None:
     """The SDK reports its reason wrapped in a group, and the group's own name says nothing."""
     from dlightrag.adapters.mcp.personal_http import oauth_failure_category

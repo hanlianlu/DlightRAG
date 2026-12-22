@@ -11,6 +11,7 @@ import pytest
 
 from dlightrag.application.access.principal import UserContext
 from dlightrag.application.notices.settings import NOTICES
+from dlightrag.application.policies.agentspace import AGENTSPACE_RETENTION
 from dlightrag.application.policies.service import (
     ACTIVE_ANSWER_RUNS,
     AGENT_EFFORT_CEILING,
@@ -351,3 +352,70 @@ class TestWhatTheConversationMessagesPolicyHolds:
             await RuntimePolicies(store=store).write(CONVERSATION_MESSAGES, document, "admin")
 
         assert store.rows == {}
+
+
+class TestWhatTheAgentspaceRetentionPolicyHolds:
+    """How many snapshots a conversation keeps and how long finished working trees stay on disk."""
+
+    async def test_a_policy_nobody_wrote_holds_the_limits_it_ships_with(self) -> None:
+        settings = await RuntimePolicies(store=InMemoryPolicyStore()).agentspace_retention()
+
+        assert (settings.snapshot_history, settings.working_tree_days) == (32, 7)
+
+    async def test_what_an_administrator_writes_is_read_back_whole(self) -> None:
+        policies = RuntimePolicies(store=InMemoryPolicyStore())
+
+        await policies.write(
+            AGENTSPACE_RETENTION, {"snapshot_history": 12, "working_tree_days": 3}, "admin"
+        )
+
+        settings = await policies.agentspace_retention()
+        assert (settings.snapshot_history, settings.working_tree_days) == (12, 3)
+
+    @pytest.mark.parametrize(
+        "document",
+        [
+            {"snapshot_history": 0},
+            {"snapshot_history": 201},
+            {"snapshot_history": True},
+            {"snapshot_history": 12.5},
+            {"working_tree_days": 0},
+            {"working_tree_days": 366},
+            {"working_tree_days": "seven"},
+            {"extra_knob": 1},
+        ],
+    )
+    async def test_a_document_that_does_not_fit_is_refused_and_nothing_is_kept(
+        self, document: dict[str, Any]
+    ) -> None:
+        store = InMemoryPolicyStore()
+
+        with pytest.raises(PolicyDocumentError):
+            await RuntimePolicies(store=store).write(AGENTSPACE_RETENTION, document, "admin")
+
+        assert store.rows == {}
+
+    async def test_pg_run_store_resolves_live_snapshot_history_and_falls_back_on_error(
+        self,
+    ) -> None:
+        from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
+
+        store = PGRunStore()
+        assert await store._resolve_agentspace_snapshot_history() == 32
+
+        limit = 14
+
+        async def provider() -> int:
+            return limit
+
+        store.set_agentspace_snapshot_history(provider)
+        assert await store._resolve_agentspace_snapshot_history() == 14
+
+        limit = 5
+        assert await store._resolve_agentspace_snapshot_history() == 5
+
+        async def broken() -> int:
+            raise RuntimeError("policy unreadable")
+
+        store.set_agentspace_snapshot_history(broken)
+        assert await store._resolve_agentspace_snapshot_history() == 32

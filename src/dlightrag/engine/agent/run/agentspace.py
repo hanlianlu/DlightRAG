@@ -20,7 +20,7 @@ import stat
 import tarfile
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence, Set
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, NoReturn
@@ -217,7 +217,12 @@ def session_heads_root(workspace_root: Path, owner_id: str, session_id: str) -> 
     )
 
 
-def prune_session_head_trees(heads_root: Path, *, keep_run_ids: Set[str] = frozenset()) -> int:
+def prune_session_head_trees(
+    heads_root: Path,
+    *,
+    keep_run_ids: Set[str] = frozenset(),
+    tree_retention: datetime.timedelta = _TREE_RETENTION,
+) -> int:
     """Remove every head tree but the committed one, and stale staging leftovers.
 
     A Run stages its tree before the terminal write, so a crash or a refused CAS can
@@ -232,7 +237,7 @@ def prune_session_head_trees(heads_root: Path, *, keep_run_ids: Set[str] = froze
     except FileNotFoundError:
         return 0
     removed = 0
-    cutoff = time.time() - _TREE_RETENTION.total_seconds()
+    cutoff = time.time() - tree_retention.total_seconds()
     for entry in entries:
         try:
             mode = entry.lstat().st_mode
@@ -1468,12 +1473,31 @@ class AgentspaceReclaimer:
         *,
         page_size: int = _ORPHAN_SWEEP_PAGE_SIZE,
         now: Callable[[], datetime.datetime] | None = None,
+        tree_retention: Callable[[], Awaitable[datetime.timedelta]] | None = None,
     ) -> None:
         if not workspace_root.is_absolute():
             raise ValueError("workspace root must be an absolute path")
         self._root = workspace_root
         self._page_size = max(1, int(page_size))
         self._now = now or (lambda: datetime.datetime.now(datetime.UTC))
+        self._tree_retention = tree_retention
+
+    async def _resolve_tree_retention(self) -> datetime.timedelta:
+        provider = self._tree_retention
+        if provider is None:
+            return _TREE_RETENTION
+        try:
+            retention = await provider()
+        except Exception:
+            logger.warning(
+                "Failed to read Agentspace working-tree retention policy; using default %s",
+                _TREE_RETENTION,
+                exc_info=True,
+            )
+            return _TREE_RETENTION
+        if not isinstance(retention, datetime.timedelta) or retention <= datetime.timedelta(0):
+            return _TREE_RETENTION
+        return retention
 
     async def reclaim(self, deletion: RunDeletion) -> None:
         """Remove the roots of the Runs a prune deleted and the head trees of its Sessions."""
@@ -1507,9 +1531,17 @@ class AgentspaceReclaimer:
         answers both, which is what the Corpus Mutation stage sweep does with its own root. The
         second walk is `_sweep_session_heads`.
         """
-        return await self._sweep_run_roots(store) + await self._sweep_session_heads(store)
+        tree_retention = await self._resolve_tree_retention()
+        return await self._sweep_run_roots(
+            store, tree_retention=tree_retention
+        ) + await self._sweep_session_heads(store, tree_retention=tree_retention)
 
-    async def _sweep_run_roots(self, store: RunSweepReader) -> int:
+    async def _sweep_run_roots(
+        self,
+        store: RunSweepReader,
+        *,
+        tree_retention: datetime.timedelta = _TREE_RETENTION,
+    ) -> int:
         """Remove the run roots whose Run is gone, or over for the tree clock.
 
         A root is made by the claim of a Run that has a row (the row is written at acceptance, the
@@ -1551,7 +1583,9 @@ class AgentspaceReclaimer:
                         exc_info=True,
                     )
                     continue
-                if record is not None and not self._tree_is_done(record):
+                if record is not None and not self._tree_is_done(
+                    record, tree_retention=tree_retention
+                ):
                     # A live claim owns its epoch directory, and a live claim has a row.
                     continue
                 try:
@@ -1579,7 +1613,12 @@ class AgentspaceReclaimer:
             after = (page[-1].parent.name, page[-1].name)
         return total
 
-    async def _sweep_session_heads(self, store: AgentSessionExistenceReader) -> int:
+    async def _sweep_session_heads(
+        self,
+        store: AgentSessionExistenceReader,
+        *,
+        tree_retention: datetime.timedelta = _TREE_RETENTION,
+    ) -> int:
         """Remove the head trees of Sessions whose rows are gone, and only those it can prove.
 
         A deletion removes a Session's head trees after its transaction commits, so a crash or a
@@ -1598,7 +1637,7 @@ class AgentspaceReclaimer:
         a deployment whose every Session was deleted, and there every tree would read as an orphan
         and go, when they are what a restore needs most. Such a sweep removes nothing and says why.
         """
-        modified_before = (self._now() - _TREE_RETENTION).timestamp()
+        modified_before = (self._now() - tree_retention).timestamp()
         found = list_session_head_trees(self._root, modified_before=modified_before)
         page = await asyncio.to_thread(self._next_page, found)
         if not page:
@@ -1657,7 +1696,12 @@ class AgentspaceReclaimer:
                 )
         return removed
 
-    def _tree_is_done(self, record: object) -> bool:
+    def _tree_is_done(
+        self,
+        record: object,
+        *,
+        tree_retention: datetime.timedelta = _TREE_RETENTION,
+    ) -> bool:
         """Whether this Run is over and has been for longer than its tree is kept.
 
         A Run that never finished keeps its tree: nothing else may decide that an agent
@@ -1669,7 +1713,7 @@ class AgentspaceReclaimer:
         finished_at = getattr(record, "finished_at", None)
         if not isinstance(finished_at, datetime.datetime):
             return False
-        return self._now() - finished_at >= _TREE_RETENTION
+        return self._now() - finished_at >= tree_retention
 
     async def reclaim_session(self, *, owner_id: str, session_id: str) -> None:
         """Remove one Session's committed heads, best effort.
@@ -1733,6 +1777,7 @@ def agentspace_reclaimer(
     *,
     execution_environment: ExecutionMode,
     workspace_root: str | None,
+    tree_retention: Callable[[], Awaitable[datetime.timedelta]] | None = None,
 ) -> AgentspaceReclaimer | None:
     """Return a reclaimer when a workspace root is configured.
 
@@ -1744,7 +1789,7 @@ def agentspace_reclaimer(
     root = resolve_agentspace_root(
         execution_environment=execution_environment, workspace_root=workspace_root
     )
-    return None if root is None else AgentspaceReclaimer(root)
+    return None if root is None else AgentspaceReclaimer(root, tree_retention=tree_retention)
 
 
 def resolve_agentspace_root(

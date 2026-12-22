@@ -65,7 +65,7 @@ _VIEW_TOOL = ToolDefinition(
 )
 _MODELS = {
     "openai": "gpt-5.4",
-    "anthropic": "claude-sonnet-5-5",
+    "anthropic": "claude-sonnet-5-6",
 }
 _ENTRYPOINTS = (
     "complete",
@@ -342,7 +342,7 @@ def _anthropic_complete_json() -> dict[str, Any]:
         "type": "message",
         "role": "assistant",
         "content": [{"type": "text", "text": _MODEL_TEXT}],
-        "model": "claude-sonnet-5-5",
+        "model": "claude-sonnet-5-6",
         "stop_reason": "end_turn",
         "stop_sequence": None,
         "usage": {"input_tokens": 11, "output_tokens": 2},
@@ -360,7 +360,7 @@ def _anthropic_stream_sse() -> bytes:
                     "type": "message",
                     "role": "assistant",
                     "content": [],
-                    "model": "claude-sonnet-5-5",
+                    "model": "claude-sonnet-5-6",
                     "stop_reason": None,
                     "stop_sequence": None,
                     "usage": {"input_tokens": 11, "output_tokens": 0},
@@ -1361,7 +1361,7 @@ async def test_openai_plain_text_complete_has_no_follow_up_user_turn() -> None:
 async def test_completion_model_replays_same_model_anthropic_thinking_bytes() -> None:
     settings = ModelSettings(
         provider="anthropic",
-        model="claude-sonnet-5-5",
+        model="claude-sonnet-5-6",
         api_key="test-key",
         max_retries=0,
     )
@@ -1415,13 +1415,13 @@ async def test_completion_model_replays_same_model_anthropic_thinking_bytes() ->
 async def test_completion_model_strips_cross_model_anthropic_thinking() -> None:
     source = ModelSettings(
         provider="anthropic",
-        model="claude-sonnet-5-5",
+        model="claude-sonnet-5-6",
         api_key="test-key",
         max_retries=0,
     )
     target = ModelSettings(
         provider="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         api_key="test-key",
         max_retries=0,
     )
@@ -1472,7 +1472,7 @@ async def test_anthropic_multipage_view_uses_two_rendered_pages_through_tool_mod
     capture = _HttpCapture("anthropic")
     settings = ModelSettings(
         provider="anthropic",
-        model="claude-sonnet-5-5",
+        model="claude-sonnet-5-6",
         api_key="test-key",
         max_retries=0,
     )

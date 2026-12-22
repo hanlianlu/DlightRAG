@@ -128,6 +128,16 @@ Stored results and events hold transport-neutral identities, never projected
 URLs or image bytes; every read projects URLs for the caller's current
 permissions and never rewrites what is stored.
 
+### Execution And Recovery Terms
+
+These durability and recovery mechanics belong to `RunRuntime` rather than global product vocabulary ([Domain Language](domain-language.md)):
+
+- **Fencing Epoch**: the monotonically increasing write-generation of one Run lease; every durable write is predicated on the current epoch and lease owner, and only a reclaim bumps it.
+- **Durable Progress**: a monotonically increasing Run fact advanced only by live fenced execution boundaries that recovery must not repeat.
+- **Prepared Input & Public Request Fingerprint**: Prepared Input is the immutable bounded execution envelope accepted after authorization and pinning; Public Request Fingerprint is the digest of the normalized caller request used for owner-scoped idempotency before Prepared Input is built.
+- **Routing Record**: the Answer-owned 1:1 record mapping an Answer Run to its Agent Session, Lane, pinned model fingerprints, and Fork Point.
+- **Upstream Handoff / Waiting For Repair / Reset Supersession**: Corpus Mutation durability boundaries — Upstream Handoff is committed before destructive/non-idempotent LightRAG effects; ambiguous post-handoff state enters `waiting_for_repair` for explicit operator repair/resume or supersession by a full Corpus Reset / Workspace Delete.
+
 ### Agent Session Recovery
 
 An Answer's routing row maps the Run to one Agent Session and Lane. Session

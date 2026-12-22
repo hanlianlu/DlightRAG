@@ -1414,6 +1414,156 @@ dl-picker:not([open]) > [data-picker-panel] {
  *   that is a product decision, not a refactor.
  */
 
+/* === Wide Workspace Dialog ===
+ *
+ * A spacious, centered modal surface for dense master-detail, catalog, and reading workspaces.
+ * Follows the same surface, hairline border, radius, shadow, scrim, and control hit-target ladder
+ * as the narrower Settings and Schedules dialogs, with room for two panes and long-form reading.
+ * Setting `data-expanded="true"` grows the surface to near-full viewport on desktop; on the phone
+ * layout it fills the viewport edge to edge. */
+.dl-wide-dialog {
+    --control-hit-target: var(--size-button);
+
+    background: var(--color-bg-surface);
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-dialog);
+    box-shadow: var(--shadow-overlay);
+    color: var(--color-text-secondary);
+    font-family: var(--font-body);
+    height: min(52rem, calc(100dvh - 2 * var(--space-layout)));
+    inset: 0;
+    margin: auto;
+    max-height: none;
+    max-width: none;
+    overflow: hidden;
+    padding: 0;
+    transition:
+        width var(--duration-control) var(--easing-standard),
+        height var(--duration-control) var(--easing-standard),
+        border-radius var(--duration-control) var(--easing-standard);
+    width: min(76rem, calc(100vw - 2 * var(--space-layout)));
+}
+
+.dl-wide-dialog[open] {
+    display: flex;
+    flex-direction: column;
+}
+
+.dl-wide-dialog::backdrop {
+    background: var(--color-scrim-strong);
+}
+
+.dl-wide-dialog[data-expanded='true'] {
+    border-radius: var(--radius-card);
+    height: calc(100dvh - 2 * var(--space-component));
+    width: calc(100vw - 2 * var(--space-component));
+}
+
+@media (width <= 720px), (height <= 480px) {
+    .dl-wide-dialog,
+    .dl-wide-dialog[data-expanded='true'] {
+        border: 0;
+        border-radius: 0;
+        box-shadow: none;
+        height: 100dvh;
+        width: 100vw;
+    }
+}
+
+@media (forced-colors: active) {
+    .dl-wide-dialog {
+        border-color: CanvasText;
+    }
+}
+
+/* === Search Field ===
+ *
+ * A `.dl-input` search box paired with a leading decorative icon (`.dl-search-field-icon`) and an
+ * optional trailing adornment (`.dl-search-field-end`: a dense clear button or a quiet shortcut
+ * hint). The input keeps its own `.dl-input` face, height, border, and inset focus ring; the
+ * wrapper only reserves inline room so typed text never collides with the adornments. */
+.dl-search-field {
+    align-items: center;
+    display: flex;
+    min-inline-size: 0;
+    position: relative;
+}
+
+.dl-search-field-icon {
+    color: var(--color-text-muted);
+    display: inline-flex;
+    inset-inline-start: var(--space-tight);
+    pointer-events: none;
+    position: absolute;
+}
+
+.dl-search-field > .dl-input {
+    box-sizing: border-box;
+    inline-size: 100%;
+    padding-inline-start: calc(var(--space-tight) + var(--dl-icon-size-sm) + var(--space-inline));
+}
+
+.dl-search-field:has(> .dl-search-field-end) > .dl-input {
+    padding-inline-end: calc(var(--size-button) + var(--space-inline));
+}
+
+.dl-search-field-end {
+    align-items: center;
+    display: inline-flex;
+    inset-inline-end: var(--space-inline);
+    position: absolute;
+}
+
+.dl-search-field-kbd {
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-highlight);
+    color: var(--color-text-muted);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-caption);
+    line-height: var(--line-height-control);
+    padding-inline: var(--space-3xs);
+    pointer-events: none;
+}
+
+/* === Empty State ===
+ *
+ * A calm, centred placeholder inside a pane or card when a collection has nothing to show yet or a
+ * filter matches nothing: optional soft circular icon, short title, and a `.dl-note` sentence. */
+.dl-empty-state {
+    align-content: center;
+    display: grid;
+    gap: var(--space-inline);
+    justify-items: center;
+    min-block-size: 100%;
+    padding: var(--space-layout) var(--space-section);
+    text-align: center;
+}
+
+.dl-empty-state-icon {
+    align-items: center;
+    background: var(--color-bg-hover);
+    border-radius: var(--radius-circle);
+    color: var(--color-text-muted);
+    display: flex;
+    height: 2.25rem;
+    justify-content: center;
+    margin-block-end: var(--space-inline);
+    width: 2.25rem;
+}
+
+.dl-empty-state-title {
+    color: var(--color-text-primary);
+    font-size: var(--font-size-detail);
+    font-weight: 600;
+    line-height: var(--line-height-control);
+    margin: 0;
+}
+
+.dl-empty-state-body {
+    margin: 0;
+    max-width: 26rem;
+}
+
 /* === Pulse ===
  *
  * The breathing of a mark that stands for work in progress: a streaming dot, a running step, a loading

@@ -3145,6 +3145,7 @@ class PGRunStore(
         corpus_mutation_max_nonterminal_runs: int = DEFAULT_CORPUS_MUTATION_MAX_NONTERMINAL_RUNS,
         promotion_doc_threshold: int | None = None,
         promotion_chunk_threshold: int | None = None,
+        agentspace_snapshot_history: Callable[[], Awaitable[int]] | None = None,
     ) -> None:
         super().__init__(pool=pool, notifications=notifications)
         self._query_max_nonterminal_runs = max(1, int(query_max_nonterminal_runs))
@@ -3153,7 +3154,29 @@ class PGRunStore(
         )
         self._promotion_doc_threshold = promotion_doc_threshold
         self._promotion_chunk_threshold = promotion_chunk_threshold
+        self._agentspace_snapshot_history = agentspace_snapshot_history
         self._initialized = False
+
+    def set_agentspace_snapshot_history(
+        self, provider: Callable[[], Awaitable[int]] | None
+    ) -> None:
+        """Install the live provider for how many committed snapshots each Session retains."""
+        self._agentspace_snapshot_history = provider
+
+    async def _resolve_agentspace_snapshot_history(self) -> int:
+        provider = self._agentspace_snapshot_history
+        if provider is None:
+            return _WORKSPACE_SNAPSHOT_HISTORY
+        try:
+            limit = int(await provider())
+        except Exception:
+            logger.warning(
+                "Failed to read Agentspace snapshot retention policy; using default %d",
+                _WORKSPACE_SNAPSHOT_HISTORY,
+                exc_info=True,
+            )
+            return _WORKSPACE_SNAPSHOT_HISTORY
+        return max(1, limit)
 
     async def _run_read[T](self, operation: Callable[[Any], Awaitable[T]]) -> T:
         return await self._run(operation)
@@ -3433,7 +3456,12 @@ class PGRunStore(
         return await self._run_write(_operation)
 
     async def _commit_agentspace_head(
-        self, conn: Any, owner: str, head: AgentspaceHeadCommit
+        self,
+        conn: Any,
+        owner: str,
+        head: AgentspaceHeadCommit,
+        *,
+        snapshot_history: int = _WORKSPACE_SNAPSHOT_HISTORY,
     ) -> None:
         """Apply one staged head pointer inside the Run's terminal transaction."""
         try:
@@ -3479,7 +3507,7 @@ class PGRunStore(
                 head.session_id,
             )
         await conn.execute(
-            _PRUNE_WORKSPACE_SNAPSHOTS, owner, session_uuid, _WORKSPACE_SNAPSHOT_HISTORY
+            _PRUNE_WORKSPACE_SNAPSHOTS, owner, session_uuid, max(1, int(snapshot_history))
         )
 
     async def _write_publications(
@@ -5161,6 +5189,12 @@ class PGRunStore(
         if run_uuid is None:
             return TerminalOutcome(committed=False, status=None, event_sequence=None)
 
+        snapshot_history = (
+            await self._resolve_agentspace_snapshot_history()
+            if status == "succeeded" and workspace_head is not None
+            else _WORKSPACE_SNAPSHOT_HISTORY
+        )
+
         async def _operation(conn: Any) -> TerminalOutcome:
             async with conn.transaction():
                 outcome = await finish_fenced_run(
@@ -5185,7 +5219,9 @@ class PGRunStore(
                     if status == "succeeded" and publications:
                         await self._write_publications(conn, owner, run_uuid, publications)
                     if status == "succeeded" and workspace_head is not None:
-                        await self._commit_agentspace_head(conn, owner, workspace_head)
+                        await self._commit_agentspace_head(
+                            conn, owner, workspace_head, snapshot_history=snapshot_history
+                        )
                     await conn.execute(
                         "DELETE FROM dlightrag_answer_committed_spills"
                         " WHERE owner_id = $1 AND run_id = $2",

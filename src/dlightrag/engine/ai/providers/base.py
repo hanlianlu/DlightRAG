@@ -535,6 +535,12 @@ class CompletionProvider(ABC):
     #: it is sent leaves this False and its requests carry nothing for the cache.
     marks_cache_prefix: bool = False
 
+    @property
+    def supports_prompt_cache_key(self) -> bool:
+        """Whether this wire routes prompt-cache affinity by a caller-supplied opaque key
+        (``prompt_cache_key``) while staying stateless."""
+        return False
+
     def __init__(
         self,
         *,

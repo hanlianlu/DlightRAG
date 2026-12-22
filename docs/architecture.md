@@ -546,6 +546,20 @@ lazily, newest first within the count limit. Retention and conversation deletion
 release blobs only when no surviving Run references them. See
 [Interfaces](interfaces.md#web) for browser contracts.
 
+### Web Streaming And Presentation Terms
+
+These browser-transport and UI engineering terms belong to the Web frontend and transport boundary rather than global product vocabulary ([Domain Language](domain-language.md)):
+
+- **Event Cursor**: the client's consumed position in one Answer Run's event stream, carried across reconnects; bounds replay only and never outlives its Run.
+- **Attachment Lease**: the exactly-once client ownership settlement of a locally attached file during submission handshake (`accept` keeps it on the stored turn, `restore` returns it to the composer, `discard` releases it).
+- **Optimistic Turn**: the transient local turn shown while submission is in flight, swapped for the stored turn on acceptance and dropped on failure.
+- **Turn Projection**: the deterministic browser-side fold of one Answer Run's event stream into a presentable turn view.
+- **Tool Activity vs Agent Activity**: **Tool Activity** is the ephemeral live viewer rows folded from Tool events while a Run executes; **Agent Activity** is the durable paginated trace projected from an agent's Session transcript (survives reloads and covers Child Sessions).
+- **Tool Subject**: the single bounded one-line target a Tool call reports while running (query, Agentspace path, command, pattern, skill name, public URL, or Resource Handle).
+- **Wire Format**: the `snake_case` REST/SSE payload spelling, translated once at the `frontend/api` edge and never leaked into UI modules.
+- **Artifact Canvas / Active HTML Preview / External Video Playback**: Web presentation surfaces — Artifact Canvas opens presentable Published Artifacts; Active HTML Preview is the opt-in opaque-origin sandboxed iframe for self-contained HTML Artifacts; External Video Playback is reader-activated viewing of a linked video's official player.
+- **Conversation History Page / File Panel Page**: sealed keyset pages bounding a single Web history or finalized-file read, never retention or full inventory snapshots.
+
 ## Deployment and Storage
 
 | Path | PostgreSQL | Parser | Security |

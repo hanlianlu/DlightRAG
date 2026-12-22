@@ -9,8 +9,10 @@ a page read as a browser renders it follows
 [ADR 0033](adr/0033-resource-materialization.md), stored bytes share one read surface
 under [ADR 0016](adr/0016-one-run-resource-read-surface.md), and adoption follows
 [ADR 0013](adr/0013-lineage-adoption-of-earlier-run-resources.md).
-[Domain Language](domain-language.md) defines Resource Handle, Web Resource,
-Rendered Read, Browser Capture, Resource Materialization, and Blob.
+[Domain Language](domain-language.md) defines **Resource** and **Evidence**;
+this document owns Resource Handles, acquisition modes (direct fetch, rendered
+read, browser capture, browser download), `materialize`, held images,
+`source_access`, and Blob storage.
 
 ## Scope
 
@@ -636,3 +638,17 @@ claim:
   holds nor can adopt is refused with that remedy. Cursors stay per Run: an
   earlier turn's cursor is refused, and calling `read_resource` or `view` on the Resource
   again returns a current one.
+
+## Resource terms and acquisition modes
+
+Global product vocabulary in [Domain Language](domain-language.md) keeps **Resource** as one unified concept; the acquisition modes, actions, and storage terms owned by this contract are:
+
+- **Resource Handle**: owner/run-scoped address through which prepared, fetched, evidence-backed, spilled, or published content survives recovery (opaque except for a Published Artifact's deterministic `artifact-<hash>` handle). Later Runs on the same Session may adopt earlier handles on first use.
+- **Web Resource & acquisition modes**: a run-scoped public HTTP(S) Resource admitted from a caller, Web Search, an Agent-selected URL, or the Agent Browser. Admission origin and acquisition mode are distinct provenance facts:
+  - direct fetch / Extract chain (first admitted durable snapshot for a normalized URL within one Run);
+  - **Rendered Read** (`browser_render`): appends a browser-rendered representation to the same Web Resource under the same handle without replacing its admitted snapshot;
+  - **Browser Capture** (`browser_capture`) and **browser download** (`browser_download`): each creates its own distinct Resource and never rebinds its URL's snapshot.
+- **Resource Materialization (`materialize`)**: explicitly copying a Resource into the Agentspace (`format=original` bytes or `format=markdown` extracted text whose line numbers match `read_resource`). The copy is mutable working data, not citable Evidence; citations still come from `read_resource`.
+- **Held Image**: pixels an Answer Run itself holds as a Resource (e.g. a viewed page picture), placed by the model with `![label](evidence:<resource id>)`; an observation rather than a citable source.
+- **Source Access (`source_access`)**: the Run-level record of how far a Session reached each public source (`read`, `copied`, or `excerpt`), projected on sources and optionally written for a Skill that declares `source_access` — a record, never a gate.
+- **Blob / Orphan Blob**: owner-scoped immutable content bytes addressed by digest, stored independently from Run/Resource references; an unreferenced complete Blob is eligible for grace-delayed cleanup.

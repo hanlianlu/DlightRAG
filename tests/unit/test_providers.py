@@ -181,7 +181,7 @@ class TestAnthropicProvider:
                     {"role": "system", "content": "You are helpful."},
                     {"role": "user", "content": "hi"},
                 ],
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
             )
             call_kwargs = MockSDK.return_value.messages.create.call_args[1]
             assert call_kwargs["system"] == [
@@ -222,7 +222,7 @@ class TestAnthropicProvider:
                     {"role": "assistant", "content": "looking"},
                     {"role": "user", "content": "two"},
                 ],
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
                 tools=[tool],
             )
 
@@ -250,7 +250,7 @@ class TestAnthropicProvider:
         with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as MockSDK:
             MockSDK.return_value.messages.create = AsyncMock(return_value=response)
             cast(Any, p)._client = None
-            await p.complete([{"role": "user", "content": "hi"}], "claude-sonnet-5-5")
+            await p.complete([{"role": "user", "content": "hi"}], "claude-sonnet-5-6")
 
         request = MockSDK.return_value.messages.create.call_args[1]
         assert "system" not in request
@@ -302,7 +302,7 @@ class TestAnthropicProvider:
             sdk.return_value.messages.create = AsyncMock(return_value=response)
             cast(Any, p)._client = None
             await p.complete_tool_turn(
-                messages, "claude-sonnet-5-5", tools=[tool], stable_prefix=stable_prefix
+                messages, "claude-sonnet-5-6", tools=[tool], stable_prefix=stable_prefix
             )
 
         request = sdk.return_value.messages.create.call_args[1]
@@ -354,7 +354,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             await p.complete_tool_turn_streaming(
                 messages,
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
                 tools=[],
                 emit_text=emit_text,
                 stable_prefix=stable_prefix,
@@ -392,7 +392,7 @@ class TestAnthropicProvider:
         with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
             sdk.return_value.messages.create = AsyncMock(return_value=response)
             cast(Any, p)._client = None
-            await p.complete_tool_turn(messages, "claude-sonnet-5-5", tools=[], stable_prefix=2)
+            await p.complete_tool_turn(messages, "claude-sonnet-5-6", tools=[], stable_prefix=2)
 
         sent = sdk.return_value.messages.create.call_args[1]["messages"]
         assert sent[0]["content"][-1]["cache_control"] == _HOUR_MARKER
@@ -410,7 +410,7 @@ class TestAnthropicProvider:
         with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
             sdk.return_value.messages.create = AsyncMock(return_value=response)
             cast(Any, p)._client = None
-            await p.complete_tool_turn(messages, "claude-sonnet-5-5", tools=[])
+            await p.complete_tool_turn(messages, "claude-sonnet-5-6", tools=[])
 
         sent = sdk.return_value.messages.create.call_args[1]["messages"]
         assert sent[-1]["content"][-1]["cache_control"] == _HOUR_MARKER
@@ -429,7 +429,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             result = await p.complete(
                 [{"role": "user", "content": "hi"}],
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
             )
 
         assert result == "partial"
@@ -466,7 +466,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             turn = await p.complete_tool_turn_streaming(
                 [{"role": "user", "content": "q"}],
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
                 tools=[],
                 emit_text=emit_text,
             )
@@ -482,7 +482,7 @@ class TestAnthropicProvider:
         with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as MockSDK:
             MockSDK.return_value.messages.create = AsyncMock(return_value=mock_response)
             cast(Any, p)._client = None
-            await p.complete([{"role": "user", "content": "hi"}], "claude-sonnet-5-5")
+            await p.complete([{"role": "user", "content": "hi"}], "claude-sonnet-5-6")
             call_kwargs = MockSDK.return_value.messages.create.call_args[1]
             assert call_kwargs["max_tokens"] == 8192
 
@@ -550,7 +550,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             turn = await p.complete_tool_turn(
                 messages,
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
                 tools=[tool],
                 tool_choice="required",
             )
@@ -678,7 +678,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             turn = await p.complete_tool_turn_streaming(
                 [{"role": "user", "content": "latest inflation"}],
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
                 tools=[],
                 emit_text=emit_text,
             )
@@ -704,7 +704,7 @@ class TestAnthropicProvider:
                 type="message_start",
                 message=SimpleNamespace(
                     usage=SimpleNamespace(input_tokens=5),
-                    model="claude-sonnet-5-5",
+                    model="claude-sonnet-5-6",
                 ),
             )
             yield SimpleNamespace(
@@ -753,7 +753,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             turn = await p.complete_tool_turn_streaming(
                 [{"role": "user", "content": "latest inflation"}],
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
                 tools=[],
                 emit_text=emit_text,
                 emit_reasoning=emit_reasoning,
@@ -774,7 +774,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             await p.complete(
                 [{"role": "user", "content": "hi"}],
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
                 model_kwargs={"thinking": {"type": "enabled", "budget_tokens": 1024}},
             )
             call_kwargs = MockSDK.return_value.messages.create.call_args[1]
@@ -789,7 +789,7 @@ class TestAnthropicProvider:
             with pytest.raises(ValueError, match="json_schema"):
                 await p.complete(
                     [{"role": "user", "content": "hi"}],
-                    "claude-sonnet-5-5",
+                    "claude-sonnet-5-6",
                     response_format={"type": "json_object"},
                 )
             MockSDK.return_value.messages.create.assert_not_called()
@@ -810,7 +810,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             await p.complete(
                 [{"role": "user", "content": "hi"}],
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
                 response_format={
                     "type": "json_schema",
                     "json_schema": {"name": "demo_plan", "schema": schema, "strict": True},
@@ -838,7 +838,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             await p.complete(
                 [{"role": "user", "content": "hi"}],
-                "claude-opus-5-5",
+                "claude-opus-5-6",
                 response_format={
                     "type": "json_schema",
                     "json_schema": {"name": "demo_plan", "schema": schema, "strict": True},
@@ -876,7 +876,7 @@ class TestAnthropicProvider:
                         ],
                     }
                 ],
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
             )
             call_kwargs = MockSDK.return_value.messages.create.call_args[1]
             assert call_kwargs["messages"][0]["content"][0] == {
@@ -903,7 +903,7 @@ class TestAnthropicProvider:
             cast(Any, p)._client = None
             result = await p.complete(
                 [{"role": "user", "content": "hi"}],
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
                 model_kwargs={"thinking": {"type": "enabled", "budget_tokens": 1024}},
             )
         assert result == "answer"
@@ -938,7 +938,7 @@ class TestAnthropicProvider:
                 t
                 async for t in cast(Any, p).stream(
                     [{"role": "user", "content": "hi"}],
-                    "claude-sonnet-5-5",
+                    "claude-sonnet-5-6",
                     usage_holder=holder,
                 )
             ]
@@ -997,7 +997,7 @@ class TestAnthropicProvider:
                 token
                 async for token in p.stream_tool_text(
                     messages,
-                    "claude-sonnet-5-5",
+                    "claude-sonnet-5-6",
                 )
             ]
 
@@ -2282,7 +2282,7 @@ class TestGeminiProvider:
         try:
             turn = await provider.complete_tool_turn_streaming(
                 [{"role": "user", "content": "q"}],
-                "gemini-4-hydrogen",
+                "gemini-4-neon",
                 tools=[],
                 emit_text=emit_text,
                 emit_reasoning=emit_reasoning,
@@ -2640,3 +2640,144 @@ class TestReasoningControlRejection:
         assert reasoning_control_rejection_message(overflow) is None
         # A temporal verdict keeps its own wording even if the text matches.
         assert "temporarily unavailable" in provider_attempt_detail(rejection, retryable=True)
+
+
+class TestOpenAIResponseStatelessOptimizations:
+    """Stateless OpenAI Responses optimizations stay provider-scoped and never cede control plane."""
+
+    @staticmethod
+    def _completed_reasoning_response() -> SimpleNamespace:
+        return SimpleNamespace(
+            status="completed",
+            model="gpt-5.4",
+            output=[
+                SimpleNamespace(
+                    id="rs-1",
+                    type="reasoning",
+                    status="completed",
+                    summary=[SimpleNamespace(type="summary_text", text="Checking.")],
+                    encrypted_content="enc-opaque-blob-1",
+                ),
+                SimpleNamespace(
+                    id="msg-1",
+                    type="message",
+                    role="assistant",
+                    status="completed",
+                    content=[SimpleNamespace(type="output_text", text="done")],
+                ),
+            ],
+            usage=None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_official_openai_responses_emits_prompt_cache_key_and_encrypted_reasoning(
+        self,
+    ) -> None:
+        from dlightrag.engine.ai.providers.openai_compatible import OpenAICompatibleProvider
+        from dlightrag.engine.ai.providers.openai_response import response_input
+
+        p = get_provider("openai", api_key="test-key", api_family="response")
+        assert isinstance(p, OpenAICompatibleProvider)
+        assert p.supports_prompt_cache_key is True
+        create = AsyncMock(return_value=self._completed_reasoning_response())
+        with patch.object(p, "_get_client") as mock_client:
+            mock_client.return_value.responses.create = create
+            turn = await p.complete_tool_turn(
+                [{"role": "user", "content": "hi"}],
+                "gpt-5.4",
+                tools=[],
+                model_kwargs={"reasoning": {"effort": "high"}},
+                prompt_cache_key="dl-session-key-123",
+            )
+
+        assert create.await_args is not None
+        kwargs = create.await_args.kwargs
+        assert kwargs["store"] is False
+        assert kwargs["background"] is False
+        assert kwargs["truncation"] == "disabled"
+        assert kwargs["prompt_cache_key"] == "dl-session-key-123"
+        assert kwargs["include"] == ["reasoning.encrypted_content"]
+        assert "previous_response_id" not in kwargs
+        assert "context_management" not in kwargs
+        assert "conversation" not in kwargs
+
+        # Encrypted reasoning item round-trips verbatim back into stateless replay.
+        replayed = response_input(
+            [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": turn.text,
+                    "provider_state": turn.provider_state,
+                },
+                {"role": "user", "content": "next"},
+            ]
+        )
+        assert replayed[1]["type"] == "reasoning"
+        assert replayed[1]["encrypted_content"] == "enc-opaque-blob-1"
+
+    @pytest.mark.asyncio
+    async def test_non_official_gateway_omits_openai_specific_cache_and_include_fields(
+        self,
+    ) -> None:
+        from dlightrag.engine.ai.providers.openai_compatible import OpenAICompatibleProvider
+
+        p = get_provider(
+            "openai",
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            api_family="response",
+        )
+        assert isinstance(p, OpenAICompatibleProvider)
+        assert p.supports_prompt_cache_key is False
+        create = AsyncMock(return_value=self._completed_reasoning_response())
+        with patch.object(p, "_get_client") as mock_client:
+            mock_client.return_value.responses.create = create
+            await p.complete_tool_turn(
+                [{"role": "user", "content": "hi"}],
+                "gpt-5.4",
+                tools=[],
+                model_kwargs={"reasoning": {"effort": "high"}},
+                prompt_cache_key="dl-session-key-123",
+            )
+
+        assert create.await_args is not None
+        kwargs = create.await_args.kwargs
+        assert "prompt_cache_key" not in kwargs
+        assert "include" not in kwargs
+        assert kwargs["store"] is False
+        assert kwargs["truncation"] == "disabled"
+
+    @pytest.mark.asyncio
+    async def test_off_reasoning_omits_encrypted_reasoning_include(self) -> None:
+        p = get_provider("openai", api_key="test-key", api_family="response")
+        create = AsyncMock(return_value=self._completed_reasoning_response())
+        with patch.object(p, "_get_client") as mock_client:
+            mock_client.return_value.responses.create = create
+            await p.complete_tool_turn(
+                [{"role": "user", "content": "hi"}],
+                "gpt-5.4",
+                tools=[],
+                model_kwargs={"reasoning": {"effort": "none"}},
+            )
+
+        assert create.await_args is not None
+        assert "include" not in create.await_args.kwargs
+
+    def test_control_plane_and_region_edit_invariants_hold(self) -> None:
+        from dlightrag.engine.agent.tools.files import EditArgs, EditOperation
+        from dlightrag.engine.ai.response_policy import (
+            ResponseRequestError,
+            validate_response_extensions,
+        )
+
+        # Server-side state and compaction fields remain forbidden from provider kwargs.
+        for forbidden in ("previous_response_id", "conversation", "context_management", "store"):
+            with pytest.raises(ResponseRequestError, match=forbidden):
+                validate_response_extensions({forbidden: "x"})
+
+        # Region-addressed editing (ADR 0072) stays the contract; no unified-diff apply_patch.
+        assert {"path", "edits"} <= set(EditArgs.model_fields)
+        op_fields = set(EditOperation.model_fields)
+        assert {"old_text", "new_text", "symbol", "start_marker", "end_marker"} <= op_fields
+        assert "patch" not in op_fields and "patch" not in set(EditArgs.model_fields)

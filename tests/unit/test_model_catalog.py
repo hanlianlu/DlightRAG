@@ -48,6 +48,8 @@ _GEMINI_LEVELS = {
 }
 # OpenRouter documents no xhigh for Gemini, so the routed entry stays at high.
 _GEMINI_ROUTER_LEVELS = {**_GEMINI_LEVELS, "xhigh": None}
+_GEMINI_HELIUM_LEVELS = {**_GEMINI_LEVELS, "minimal": "minimal"}
+_GEMINI_HELIUM_ROUTER_LEVELS = {**_GEMINI_ROUTER_LEVELS, "minimal": "minimal"}
 _KIMI_LEVELS = {
     "off": None,
     "minimal": None,
@@ -93,12 +95,12 @@ _GROK_LEVELS = {
     "xhigh": "xhigh",
     "max": None,
 }
-_QWEN_ROUTER_LEVELS = {
+_QWEN4_ROUTER_LEVELS = {
     "off": "disabled",
     "minimal": None,
     "low": "low",
-    "medium": "medium",
-    "high": None,
+    "medium": None,
+    "high": "high",
     "xhigh": "xhigh",
     "max": None,
 }
@@ -185,6 +187,16 @@ def test_packaged_catalog_revision_is_derived_from_models() -> None:
     [
         (
             "openai",
+            "gpt-6.3-astra",
+            None,
+            1_050_000,
+            922_000,
+            128_000,
+            "openai",
+            {**_OPENAI_LEVELS, "off": None},
+        ),
+        (
+            "openai",
             "gpt-6.2-sol",
             None,
             1_050_000,
@@ -205,7 +217,7 @@ def test_packaged_catalog_revision_is_derived_from_models() -> None:
         ),
         (
             "anthropic",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             None,
             1_000_000,
             None,
@@ -215,17 +227,7 @@ def test_packaged_catalog_revision_is_derived_from_models() -> None:
         ),
         (
             "anthropic",
-            "claude-haiku-5-5",
-            None,
-            1_000_000,
-            None,
-            128_000,
-            "anthropic",
-            {**_ANTHROPIC_LEVELS, "off": None},
-        ),
-        (
-            "anthropic",
-            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             None,
             1_000_000,
             None,
@@ -235,7 +237,17 @@ def test_packaged_catalog_revision_is_derived_from_models() -> None:
         ),
         (
             "gemini",
-            "gemini-4-hydrogen",
+            "gemini-helium",
+            None,
+            1_048_576,
+            None,
+            65_536,
+            "gemini",
+            _GEMINI_HELIUM_LEVELS,
+        ),
+        (
+            "gemini",
+            "gemini-4-neon",
             None,
             1_048_576,
             None,
@@ -262,6 +274,16 @@ def test_packaged_catalog_revision_is_derived_from_models() -> None:
             450_000,
             "openai",
             _GROK_LEVELS,
+        ),
+        (
+            "openai",
+            "glm-5.4",
+            "https://api.z.ai/api/paas/v4",
+            1_000_000,
+            None,
+            131_072,
+            "openai",
+            _KIMI_LEVELS,
         ),
         (
             "openai",
@@ -315,9 +337,11 @@ def test_packaged_catalogue_contains_requested_endpoint_profiles(
 @pytest.mark.parametrize(
     ("provider", "model", "endpoint"),
     [
+        ("openai", "gpt-6.3-astra", "https://api.openai.com/v1"),
         ("openai", "gpt-6.2-sol", "https://api.openai.com/v1"),
-        ("anthropic", "claude-opus-5-5", "https://api.anthropic.com/"),
-        ("gemini", "gemini-4-hydrogen", "https://generativelanguage.googleapis.com"),
+        ("anthropic", "claude-opus-5-6", "https://api.anthropic.com/"),
+        ("gemini", "gemini-helium", "https://generativelanguage.googleapis.com"),
+        ("gemini", "gemini-4-neon", "https://generativelanguage.googleapis.com"),
     ],
 )
 def test_a_provider_default_endpoint_written_out_resolves_its_catalogue_entry(
@@ -372,7 +396,7 @@ def test_packaged_catalogue_contains_native_multimodal_deepseek_profile() -> Non
             {**_ANTHROPIC_LEVELS, "off": None},
         ),
         (
-            "anthropic/claude-opus-5.5",
+            "anthropic/claude-opus-5.6",
             1_000_000,
             None,
             128_000,
@@ -380,15 +404,7 @@ def test_packaged_catalogue_contains_native_multimodal_deepseek_profile() -> Non
             {**_ANTHROPIC_LEVELS, "off": None},
         ),
         (
-            "anthropic/claude-haiku-5.5",
-            1_000_000,
-            None,
-            128_000,
-            True,
-            {**_ANTHROPIC_LEVELS, "off": None},
-        ),
-        (
-            "anthropic/claude-sonnet-5.5",
+            "anthropic/claude-sonnet-5.6",
             1_000_000,
             None,
             128_000,
@@ -399,12 +415,20 @@ def test_packaged_catalogue_contains_native_multimodal_deepseek_profile() -> Non
             "deepseek/deepseek-v4.1-flash",
             1_048_576,
             None,
-            393_216,
+            943_718,
             True,
             _DEEPSEEK_ROUTER_LEVELS,
         ),
         (
-            "google/gemini-4-hydrogen",
+            "google/gemini-helium",
+            1_048_576,
+            None,
+            65_536,
+            True,
+            _GEMINI_HELIUM_ROUTER_LEVELS,
+        ),
+        (
+            "google/gemini-4-neon",
             1_048_576,
             None,
             943_718,
@@ -420,6 +444,14 @@ def test_packaged_catalogue_contains_native_multimodal_deepseek_profile() -> Non
             _KIMI_LEVELS,
         ),
         (
+            "openai/gpt-6.3-astra",
+            1_050_000,
+            922_000,
+            128_000,
+            True,
+            {**_OPENAI_LEVELS, "off": None},
+        ),
+        (
             "openai/gpt-6.2-sol",
             1_050_000,
             922_000,
@@ -428,12 +460,20 @@ def test_packaged_catalogue_contains_native_multimodal_deepseek_profile() -> Non
             {**_OPENAI_LEVELS, "off": None},
         ),
         (
-            "qwen/qwen3.8-flash",
+            "qwen/qwen4-max",
             1_000_000,
-            983_616,
+            None,
             131_072,
             True,
-            _QWEN_ROUTER_LEVELS,
+            _QWEN4_ROUTER_LEVELS,
+        ),
+        (
+            "qwen/qwen4-35b-a3b",
+            1_048_576,
+            None,
+            65_536,
+            True,
+            _QWEN4_ROUTER_LEVELS,
         ),
         (
             "x-ai/grok-4.7",
@@ -452,12 +492,28 @@ def test_packaged_catalogue_contains_native_multimodal_deepseek_profile() -> Non
             _MIMO_LEVELS,
         ),
         (
+            "z-ai/glm-5.4",
+            1_048_576,
+            None,
+            943_718,
+            True,
+            _KIMI_LEVELS,
+        ),
+        (
             "z-ai/glm-5.3-flash",
             1_048_576,
             None,
-            943_717,
+            943_718,
             True,
             _KIMI_LEVELS,
+        ),
+        (
+            "minimax/minimax-m4",
+            1_048_576,
+            None,
+            943_718,
+            True,
+            {**_OPENAI_LEVELS, "off": None},
         ),
     ],
 )

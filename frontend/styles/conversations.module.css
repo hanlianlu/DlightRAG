@@ -82,7 +82,8 @@
  * Recents' beside it. Every pill then starts on it, and a control's `--space-tight` of padding (a nav
  * item's, a conversation's) puts an icon and a title on one x. Notices and Scheduled are such nav rows. */
 :global(dl-notices-section),
-:global(dl-schedule-section) {
+:global(dl-schedule-section),
+:global(.sidebar-nav-section) {
     flex: 0 0 auto;
     padding: 0 var(--space-component);
 }

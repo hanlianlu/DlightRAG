@@ -64,7 +64,7 @@ from tests.support.loopback import (
     reset_on_accept,
 )
 
-_MODEL = "gemini-4-hydrogen"
+_MODEL = "gemini-4-neon"
 _URL = "https://generativelanguage.googleapis.com/v1/interactions"
 _PAGE = base64.b64encode(b"\x89PNG\r\n\x1a\npage-two").decode()
 _PAGE_URL = f"data:image/png;base64,{_PAGE}"
@@ -461,7 +461,7 @@ def _named_stream(model: str) -> httpx2.Response:
 
 
 async def test_the_model_a_stream_names_is_stated_apart_from_its_usage() -> None:
-    gemini = _Gemini(_named_stream("gemini-4-hydrogen-001"))
+    gemini = _Gemini(_named_stream("gemini-4-neon-001"))
     model = _completion_model(gemini)
     usage: dict[str, Any] = {}
     call: dict[str, Any] = {}
@@ -471,19 +471,19 @@ async def test_the_model_a_stream_names_is_stated_apart_from_its_usage() -> None
     finally:
         await model.aclose()
 
-    assert call["call"].served_model == "gemini-4-hydrogen-001"
+    assert call["call"].served_model == "gemini-4-neon-001"
     assert usage == {"usage_details": _COUNTERS}
 
 
 async def test_the_model_a_streamed_turn_names_reaches_the_turn() -> None:
-    model = _tool_model(_Gemini(_named_stream("gemini-4-hydrogen-001")))
+    model = _tool_model(_Gemini(_named_stream("gemini-4-neon-001")))
     try:
         turn, _emitted = await _stream_turn(model)
     finally:
         await model.aclose()
 
-    assert turn.served_model == "gemini-4-hydrogen-001"
-    assert turn.call is not None and turn.call.served_model == "gemini-4-hydrogen-001"
+    assert turn.served_model == "gemini-4-neon-001"
+    assert turn.call is not None and turn.call.served_model == "gemini-4-neon-001"
 
 
 class _Answer(BaseModel):
@@ -861,7 +861,7 @@ async def test_a_turn_cut_off_by_its_token_cap_keeps_its_text_and_reports_its_ca
         _text("The table shows"),
         {"type": "function_call", "id": "call-1", "name": "view", "arguments": {}},
         status="incomplete",
-        model="gemini-4-hydrogen-001",
+        model="gemini-4-neon-001",
     )
     model = _tool_model(_Gemini(cut))
     try:
@@ -871,14 +871,14 @@ async def test_a_turn_cut_off_by_its_token_cap_keeps_its_text_and_reports_its_ca
 
     # The turn also states the model the interaction names and how the wrapper called it; the
     # rest of it is what the interaction held.
-    assert turn.call is not None and turn.call.served_model == "gemini-4-hydrogen-001"
+    assert turn.call is not None and turn.call.served_model == "gemini-4-neon-001"
     assert dataclasses.replace(turn, call=None) == AssistantTurn(
         text="The table shows",
         reasoning="Page 2 holds the table.",
         tool_calls=(ToolCall(id="call-1", name="view", arguments={}),),
         stop_reason="length",
         usage_details=_COUNTERS_WITH_INITIAL_INPUT,
-        served_model="gemini-4-hydrogen-001",
+        served_model="gemini-4-neon-001",
     )
 
 
