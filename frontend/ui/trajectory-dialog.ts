@@ -250,7 +250,38 @@ export class DlTrajectoryDialog extends LightElement {
       showOwnedModal(this, dialog);
     }
     this.#searchRef.value?.focus();
+    if (this.overview === null || this.#isRunActive()) {
+      void this.#refreshGlobal(options.source, signal);
+    }
     await this.#loadAgent(options.agent);
+  }
+
+  #isRunActive(): boolean {
+    return this.running || this.run?.status === 'running';
+  }
+
+  async #refreshGlobal(source: TracesSource, signal: AbortSignal): Promise<void> {
+    if (signal.aborted || !this.openDialog) return;
+    const overviewPromise = source.overview(signal).catch(() => null);
+    const pagePromise = this.run?.status === 'running'
+      ? source.page(null, signal).catch(() => null)
+      : Promise.resolve(null);
+    const [nextOverview, rosterPage] = await Promise.all([overviewPromise, pagePromise]);
+    if (signal.aborted || !this.openDialog || this.#source !== source) return;
+    if (nextOverview !== null) this.overview = nextOverview;
+    if (rosterPage !== null) {
+      if (rosterPage.run !== null) this.run = rosterPage.run;
+      const listed = rosterPage.children.filter(
+        (child): child is ListedChild => typeof child.childSessionId === 'string' && child.childSessionId !== '',
+      );
+      if (rosterPage.nextCursor === null) {
+        this.entries = listed;
+      } else if (listed.length > 0) {
+        const merged = new Map(this.entries.map((item) => [item.childSessionId, item]));
+        for (const child of listed) merged.set(child.childSessionId, child);
+        this.entries = [...merged.values()];
+      }
+    }
   }
 
   #agentWire(): string | null {
@@ -281,7 +312,7 @@ export class DlTrajectoryDialog extends LightElement {
       this.running = page.running;
       this.loaded = true;
       this.#selectInitialStep();
-      if (this.running && this.openDialog) this.#scheduleFollow();
+      if (this.#isRunActive() && this.openDialog) this.#scheduleFollow();
     }, () => {
       this.failed = true;
     });
@@ -297,7 +328,7 @@ export class DlTrajectoryDialog extends LightElement {
   }
 
   #scheduleFollow(): void {
-    if (this.#followTimer !== null || !this.running || !this.openDialog || !this.#source) return;
+    if (this.#followTimer !== null || !this.#isRunActive() || !this.openDialog || !this.#source) return;
     this.#followTimer = setTimeout(() => {
       this.#followTimer = null;
       void this.#pollLive();
@@ -306,44 +337,48 @@ export class DlTrajectoryDialog extends LightElement {
 
   async #pollLive(): Promise<void> {
     const source = this.#source;
-    if (!source || !this.running || !this.openDialog) return;
+    if (!source || !this.#isRunActive() || !this.openDialog) return;
     const agent = this.activeAgent;
     const agentWire = this.#agentWire();
     this.#liveAbort?.abort();
     const controller = new AbortController();
     this.#liveAbort = controller;
     try {
-      const held = this.messages.reduce((newest, message) => Math.max(newest, message.sequence), 0);
-      if (held > 0 && source.since) {
-        const delta = await source.since(agentWire, held, controller.signal);
-        if (controller.signal.aborted || !sameAgent(this.activeAgent, agent)) return;
-        const appended = delta.messages.filter((message) => message.sequence > held);
-        const hadOnlyInitial = this.messages.length <= 1 && appended.length > 0;
-        if (appended.length > 0) {
-          this.messages = [...this.messages, ...appended];
+      const globalRefresh = this.#refreshGlobal(source, controller.signal);
+      if (this.running) {
+        const held = this.messages.reduce((newest, message) => Math.max(newest, message.sequence), 0);
+        if (held > 0 && source.since) {
+          const delta = await source.since(agentWire, held, controller.signal);
+          if (controller.signal.aborted || !sameAgent(this.activeAgent, agent)) return;
+          const appended = delta.messages.filter((message) => message.sequence > held);
+          const hadOnlyInitial = this.messages.length <= 1 && appended.length > 0;
+          if (appended.length > 0) {
+            this.messages = [...this.messages, ...appended];
+          }
+          this.running = delta.running;
+          if (this.selectedKey === null || hadOnlyInitial) {
+            this.#selectInitialStep();
+          }
+        } else {
+          const page = await source.activity(agentWire, null, controller.signal);
+          if (controller.signal.aborted || !sameAgent(this.activeAgent, agent)) return;
+          const joined = joinActivity(this.messages, page.messages);
+          if (joined === null) this.#pager.reset(page.nextCursor);
+          const nextMessages = joined ?? page.messages;
+          const hadOnlyInitial = this.messages.length <= 1 && nextMessages.length > this.messages.length;
+          this.messages = nextMessages;
+          this.running = page.running;
+          if (this.selectedKey === null || hadOnlyInitial) {
+            this.#selectInitialStep();
+          }
         }
-        this.running = delta.running;
-        if (this.selectedKey === null || hadOnlyInitial) {
-          this.#selectInitialStep();
-        }
-        return;
       }
-      const page = await source.activity(agentWire, null, controller.signal);
-      if (controller.signal.aborted || !sameAgent(this.activeAgent, agent)) return;
-      const joined = joinActivity(this.messages, page.messages);
-      if (joined === null) this.#pager.reset(page.nextCursor);
-      const nextMessages = joined ?? page.messages;
-      const hadOnlyInitial = this.messages.length <= 1 && nextMessages.length > this.messages.length;
-      this.messages = nextMessages;
-      this.running = page.running;
-      if (this.selectedKey === null || hadOnlyInitial) {
-        this.#selectInitialStep();
-      }
+      await globalRefresh;
     } catch {
-      // Transient poll errors retry on the next tick while the agent is still running.
+      // Transient poll errors retry on the next tick while the Run is still active.
     } finally {
       if (this.#liveAbort === controller) this.#liveAbort = null;
-      if (this.running && this.openDialog && sameAgent(this.activeAgent, agent)) {
+      if (this.#isRunActive() && this.openDialog && sameAgent(this.activeAgent, agent)) {
         this.#scheduleFollow();
       }
     }
@@ -571,12 +606,15 @@ export class DlTrajectoryDialog extends LightElement {
     void this.#loadAgent(agent);
   }
 
-  #renderTopbar(failedCount: number): TemplateResult {
+  #renderTopbar(localFailedCount: number): TemplateResult {
     const overview = this.overview;
-    const duration = overview && this.run && this.run.status !== 'running'
-      ? runDurationMs(overview, this.run, Date.now())
-      : null;
+    const runRunning = this.#isRunActive();
+    const agentCount = overview
+      ? overview.agents.length
+      : (this.entries.length > 0 ? this.entries.length + 1 : 0);
+    const duration = overview ? runDurationMs(overview, this.run, Date.now()) : null;
     const tokens = overview ? runTokens(overview).total : null;
+    const globalFailed = overview ? overview.totals.marks.failed : localFailedCount;
     const hasQuery = this.query.length > 0;
     return html`
       <header class=${styles.topbar}>
@@ -589,29 +627,41 @@ export class DlTrajectoryDialog extends LightElement {
           </h2>
         </div>
 
-        <div class="dl-action-row ${styles.metricsRow}">
-          ${this.running ? html`
+        <div class="dl-action-row ${styles.metricsRow}" data-trajectory-metrics>
+          ${runRunning ? html`
             <span class="dl-tag" data-tone="action" data-trajectory-live>
               ${msg('Running', {id: 'agentSession.state.running'})}
             </span>` : nothing}
+          ${agentCount > 1 ? html`
+            <span class="dl-note" data-trajectory-agents>
+              ${msg(str`${agentCount} agents`, {id: 'tracesPanel.overviewAgents'})}
+            </span>` : nothing}
           ${overview ? html`
-            <span class="dl-note">
+            <span class="dl-note" data-trajectory-steps>
               ${msg(str`${overview.totals.steps} steps`, {id: 'tracesPanel.overviewSteps'})}
             </span>` : nothing}
           ${duration !== null ? html`<span class="dl-note">${elapsed(duration, getLocale())}</span>` : nothing}
           ${tokens !== null ? html`<span class="dl-note">${tokenCountLabel(tokens)}</span>` : nothing}
-          ${failedCount > 0 ? html`
+          ${globalFailed > 0 ? html`
             <button
               type="button"
               class=${styles.failedBadgeBtn}
               data-jump-failed
               @click=${() => {
-                this.filter = this.filter === 'failed' ? 'all' : 'failed';
-                this.rightMode = 'step';
+                if (localFailedCount > 0) {
+                  this.filter = this.filter === 'failed' ? 'all' : 'failed';
+                  this.rightMode = 'step';
+                } else if (overview !== null) {
+                  this.rightMode = 'overview';
+                  this.level = 'detail';
+                  void this.updateComplete.then(() => {
+                    this.querySelector<HTMLButtonElement>('dl-run-overview [data-overview-tab="quality"]')?.click();
+                  });
+                }
               }}
             >
               <span class="dl-tag" data-tone="alert">
-                ${msg(str`${failedCount} failed`, {id: 'trajectory.failedPill'})}
+                ${msg(str`${globalFailed} failed`, {id: 'trajectory.failedPill'})}
               </span>
             </button>` : nothing}
         </div>
@@ -669,6 +719,19 @@ export class DlTrajectoryDialog extends LightElement {
   #renderAgentStrip(): TemplateResult | typeof nothing {
     if (this.entries.length === 0) return nothing;
     const lead = this.#source?.mainAgent(this.run) ?? null;
+    const rollups = new Map((this.overview?.agents ?? []).map((item) => [item.agent, item]));
+    const agentBadge = (key: string): TemplateResult | typeof nothing => {
+      const rollup = rollups.get(key);
+      if (!rollup || rollup.steps <= 0) return nothing;
+      return html`
+        <span class=${styles.chipCount} data-agent-chip-steps=${key}>${rollup.steps}</span>
+        ${rollup.marks.failed > 0 ? html`
+          <span class=${styles.chipFailed} data-agent-chip-failed=${key}
+                aria-label=${msg(str`${rollup.marks.failed} failed`, {id: 'trajectory.failedPill'})}>
+            · ${rollup.marks.failed}
+          </span>` : nothing}
+      `;
+    };
     return html`
       <div class=${styles.agentStrip}>
         <div class="dl-chips ${styles.agentChips}" role="radiogroup"
@@ -684,6 +747,7 @@ export class DlTrajectoryDialog extends LightElement {
             <span class=${styles.agentChipLabel}>
               ${lead ? agentGlyph(lead) : nothing}
               <span class=${styles.agentChipText}>${agentName(RUN_AGENT)}</span>
+              ${agentBadge(MAIN_AGENT)}
             </span>
           </label>
           ${this.entries.map((child) => {
@@ -702,6 +766,7 @@ export class DlTrajectoryDialog extends LightElement {
                 <span class=${styles.agentChipLabel}>
                   ${agentGlyph(child)}
                   <span class=${styles.agentChipText}>${label}</span>
+                  ${agentBadge(child.childSessionId)}
                 </span>
               </label>`;
           })}
@@ -816,6 +881,8 @@ export class DlTrajectoryDialog extends LightElement {
       {key: 'failed', label: msg('Failed', {id: 'trajectory.filterFailed'}), count: counts.failed, show: counts.failed > 0},
       {key: 'compaction', label: msg('Compacted', {id: 'trajectory.filterCompaction'}), count: counts.compaction, show: counts.compaction > 0},
     ];
+    const activeRollup = this.overview?.agents.find((item) => item.agent === agentKey(this.activeAgent)) ?? null;
+    const agentTotal = activeRollup && activeRollup.steps > counts.all ? activeRollup.steps : null;
     return html`
       <aside class=${styles.treePane} slot="start"
              aria-label=${msg('Trajectory steps', {id: 'trajectory.treeLabel'})}>
@@ -833,6 +900,12 @@ export class DlTrajectoryDialog extends LightElement {
                 <span class=${styles.chipCount}>${item.count}</span>
               </label>`)}
           </div>
+          ${this.#pager.hasOlder ? html`
+            <p class="dl-note ${styles.treeScopeNote}" data-trajectory-scope>
+              ${agentTotal !== null
+                ? msg(str`Showing latest ${counts.all} of ${agentTotal} steps`, {id: 'activity.loadedOfTotal'})
+                : msg(str`Showing latest ${counts.all} steps (earlier steps not loaded)`, {id: 'activity.loadedPartial'})}
+            </p>` : nothing}
         </div>
 
         <div class=${styles.treeScroll}>

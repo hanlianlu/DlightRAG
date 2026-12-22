@@ -783,10 +783,13 @@ export class DlInspectorTraces extends LightElement {
     const loading = this.entries === null && !this.failed
       ? html`<p class="dl-note ${styles.quiet}" role="status" data-roster-loading>${msg('Loading agents…', {id: 'tracesPanel.loading'})}</p>`
       : nothing;
+    const activeAgentTotalSteps =
+      this.#overview?.agents.find((item) => item.agent === agentKey(shown))?.steps ?? null;
     const page = html`
       <dl-agent-session class=${styles.detail}
         .handles=${this.handles} .source=${source} .childSessionId=${agentKey(shown)} .entry=${entry}
         .terms=${this.#terms} .found=${this.#hitsFor(shown)} .stepFocus=${this.#passFocus()}
+        .agentTotalSteps=${activeAgentTotalSteps}
         .answerFeedbackEnabled=${this.answerFeedbackEnabled}
         @dl-trace-inspect-step=${this.#inspectStep}></dl-agent-session>
     `;

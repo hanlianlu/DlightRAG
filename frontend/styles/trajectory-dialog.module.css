@@ -422,6 +422,20 @@
     margin-inline-start: var(--space-3xs);
   }
 
+  .chipFailed {
+    color: var(--color-danger);
+    flex: none;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+  }
+
+  .treeScopeNote {
+    flex: 1 0 100%;
+    font-variant-numeric: tabular-nums;
+    margin: 0;
+  }
+
   .failedBadgeBtn {
     background: none;
     border: 0;

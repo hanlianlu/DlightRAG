@@ -166,6 +166,8 @@ export class DlActivity extends LightElement {
     focusSequence: {attribute: false},
     /** Monotonic click counter so clicking the same finding again re-scrolls and re-opens it. */
     focusNonce: {attribute: false},
+    /** Whole-agent step total from RunOverview, shown beside filter tabs when earlier pages remain. */
+    totalSteps: {attribute: false},
   };
 
   declare source: ActivityReader | null;
@@ -201,6 +203,7 @@ export class DlActivity extends LightElement {
    *  rings it when the step arrives. */
   declare focusSequence: number | null;
   declare focusNonce: number;
+  declare totalSteps: number | null;
 
   declare loaded: boolean;
   /** The first page could not be read, so there is nothing to show yet. */
@@ -258,6 +261,7 @@ export class DlActivity extends LightElement {
     // shadow the accessor Lit installs, and the pane would never redraw when a search hands it
     // the messages it found.
     this.terms = [];
+    this.totalSteps = null;
     this.brief = '';
     this.found = null;
     // A page that owns no clock of its own still has one: the host redraws it with every tick.
@@ -596,14 +600,46 @@ export class DlActivity extends LightElement {
       brief: this.brief,
       now: this.now,
     });
+    const ready = this.loaded || this.found !== null;
+    const counts = ready ? summarizeActivitySteps(steps) : null;
+    const activeFilter: ActivityFilter =
+      counts === null
+      || this.found !== null
+      || (this.#filter === 'failed' && counts.failed === 0)
+      || (this.#filter === 'thinking' && counts.thinking === 0)
+      || (this.#filter === 'compaction' && counts.compaction === 0)
+        ? 'all'
+        : this.#filter;
+    const showFilterBar =
+      counts !== null
+      && this.found === null
+      && (counts.failed > 0
+        || counts.compaction > 0
+        || (counts.all >= 6 && counts.tools > 0 && counts.thinking > 0));
+    const showScopeNote = counts !== null && this.found === null && this.#pager.hasOlder;
+    const total = counts !== null && this.totalSteps !== null && this.totalSteps > counts.all
+      ? this.totalSteps
+      : null;
 
     return html`
+      ${(showFilterBar || showScopeNote) && counts !== null ? html`
+        <div class=${styles.filterBarWrap} data-activity-filters>
+          ${showFilterBar ? this.#filterBar(counts, activeFilter) : nothing}
+          ${showScopeNote ? html`
+            <span class="dl-note ${styles.scopeNote}" data-activity-scope>
+              ${total !== null
+                ? msg(str`Showing latest ${counts.all} of ${total} steps`, {id: 'activity.loadedOfTotal'})
+                : msg(str`Showing latest ${counts.all} steps (earlier steps not loaded)`, {id: 'activity.loadedPartial'})}
+            </span>
+          ` : nothing}
+        </div>
+      ` : nothing}
       <div class=${styles.pane} data-activity-pane tabindex="0" role="region"
-           aria-label=${msg('Agent timeline', {id: 'activity.title'})}>${this.#timeline(steps)}</div>
+           aria-label=${msg('Agent timeline', {id: 'activity.title'})}>${this.#timeline(steps, activeFilter)}</div>
     `;
   }
 
-  #timeline(steps: readonly ActivityStep[]): TemplateResult {
+  #timeline(steps: readonly ActivityStep[], activeFilter: ActivityFilter): TemplateResult {
     // A pane holding what a search found is not waiting for a page: those messages are it.
     if (!this.loaded && this.found === null) {
       return this.failed
@@ -617,24 +653,10 @@ export class DlActivity extends LightElement {
     const toolSequences = this.#toolSequences();
     const toolResultSequences = this.#toolResultSequences();
     const turnIndex = this.found !== null ? new Map<string, ActivityStepMeta>() : activityTurnIndex(this.messages);
-    const counts = summarizeActivitySteps(steps);
-    const activeFilter =
-      this.found !== null
-      || (this.#filter === 'failed' && counts.failed === 0)
-      || (this.#filter === 'thinking' && counts.thinking === 0)
-      || (this.#filter === 'compaction' && counts.compaction === 0)
-        ? 'all'
-        : this.#filter;
     const shownSteps = filterActivitySteps(steps, activeFilter);
     const maxDuration = maxStepDurationMs(shownSteps);
     const totalTurns = new Set([...turnIndex.values()].map((item) => item.turn)).size;
-    const showFilterBar =
-      this.found === null
-      && (counts.failed > 0
-        || counts.compaction > 0
-        || (counts.all >= 6 && counts.tools > 0 && counts.thinking > 0));
     return html`
-      ${showFilterBar ? this.#filterBar(counts, activeFilter) : nothing}
       ${this.found !== null ? nothing : loadOlderControl({
         list: 'activity',
         pages: this.#pager,

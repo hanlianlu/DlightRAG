@@ -23,7 +23,14 @@
   /* ── Unified design-system tab bar ── */
 
   .tabBarWrap {
+    background: var(--color-bg-surface);
+    inset-block-start: 0;
+    margin-block-start: calc(-1 * var(--space-tight));
+    margin-inline: calc(-1 * var(--space-related));
     min-inline-size: 0;
+    padding: var(--space-tight) var(--space-related);
+    position: sticky;
+    z-index: 3;
   }
 
   .tabs {

@@ -183,9 +183,11 @@ it('shows a child\'s newest steps first and the earlier ones on request', async 
   await waitFor(() => shown(dock).includes('Step 40.'));
 
   expect(shown(dock)).to.not.contain('Step 20.');
+  expect(session(dock).querySelector('[data-activity-scope]')?.textContent).to.contain('Showing latest');
   session(dock).querySelector<HTMLButtonElement>('[data-load-older="activity"]')!.click();
   await waitFor(() => shown(dock).includes('Step 1.Step 2.'));
 
+  expect(session(dock).querySelector('[data-activity-scope]') === null, 'scope note clears once all steps are loaded').to.equal(true);
   expect(session(dock).querySelector('[data-load-older="activity"]') === null, 'the start has been reached').to.equal(true);
   expect(transcriptRequests(requests)).to.deep.equal(['', '?child=a', '?child=a&before=21']);
 });

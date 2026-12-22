@@ -70,6 +70,8 @@ export class DlAgentSession extends LightElement {
     // The step a finding asked this page to show, when it belongs to this agent. (`focus` is the
     // DOM's own method, so the step a finding names is `stepFocus`.)
     stepFocus: {attribute: false},
+    /** Whole-agent step count from RunOverview, so paginated activity panes can show loaded vs total. */
+    agentTotalSteps: {attribute: false},
   };
 
   declare handles: AppHandles;
@@ -89,6 +91,7 @@ export class DlAgentSession extends LightElement {
    *  its sequence in that agent's own Session. The activity pane scrolls to it and rings it. Named
    *  `stepFocus` because `focus` is the DOM's own method on an element. */
   declare stepFocus: {agent: string; sequence: number; nonce?: number} | null;
+  declare agentTotalSteps: number | null;
   /** Whether the reader is offered the thumbs for what a child answered. */
   declare answerFeedbackEnabled: boolean;
   declare observation: ChildObservation | null;
@@ -127,6 +130,7 @@ export class DlAgentSession extends LightElement {
     this.terms = [];
     this.found = null;
     this.stepFocus = null;
+    this.agentTotalSteps = null;
   }
 
   override connectedCallback(): void {
@@ -335,6 +339,7 @@ export class DlAgentSession extends LightElement {
       <dl-activity .source=${this.source} .terms=${this.terms} .found=${this.found}
         .brief=${child?.summary ?? ''} .now=${this.#now} .focusSequence=${this.#focusSequence()}
         .focusNonce=${this.#focusNonce()}
+        .totalSteps=${this.agentTotalSteps}
         .agent=${this.#main() ? null : this.childSessionId}
         .objective=${this.#main() ? '' : child?.objective ?? ''} .controls=${this.observation?.controls ?? NO_CONTROLS}></dl-activity>
     `;

@@ -1316,6 +1316,8 @@ export const templates: Record<
   'activity.filterThinking': str`思考 (${0})`,
   'activity.filterFailed': str`失败 (${0})`,
   'activity.filterCompaction': str`压缩 (${0})`,
+  'activity.loadedOfTotal': str`当前显示最近 ${0} / 共 ${1} 步`,
+  'activity.loadedPartial': str`当前显示最近 ${0} 步（含未加载的更早步骤）`,
   'activity.turn': str`第 ${0} 轮`,
   'activity.turnParallelTools': str`${0} 个并行工具`,
   'activity.compacted': '上下文已压缩',

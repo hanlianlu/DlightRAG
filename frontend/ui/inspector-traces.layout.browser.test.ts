@@ -378,4 +378,68 @@ describe('the Run overview panel', () => {
     const switcher = dock.querySelector<HTMLElement>('[data-switcher-current]')!;
     expect(line.getBoundingClientRect().bottom).to.be.at.most(switcher.getBoundingClientRect().top + 0.5);
   });
+
+  it('keeps both the left 3-tab strip and right activity filter bar pinned while scrolling long lists', async () => {
+    const manyFindings = Array.from({length: 25}, (_, i) => ({
+      agent: 'main',
+      agent_label: 'main',
+      sequence: i + 1,
+      at: '2026-10-05T12:00:05Z',
+      kind: 'tool',
+      name: 'run_command',
+      subject: `cmd-${i}`,
+      outcome: 'failed',
+      marks: ['failed'],
+      excerpt: `Error ${i}`,
+    }));
+    const manySteps = Array.from({length: 25}, (_, i) => [
+      {
+        role: 'assistant',
+        reasoning: `Thinking step ${i}`,
+        content: '',
+        tool_calls: [{id: `t-${i}`, name: 'run_command', subject: `echo ${i}`}],
+      },
+      {
+        role: 'tool',
+        tool_call_id: `t-${i}`,
+        name: 'run_command',
+        content: `output ${i}`,
+        is_error: i === 0,
+      },
+    ]).flat();
+    serve({
+      page: () => roster([row('a', 'succeeded')], null, 'succeeded'),
+      observe: () => observation(row('a', 'succeeded')),
+      overview: () => Response.json(overview({
+        ...runOverview(),
+        findings: manyFindings,
+        findings_total: manyFindings.length,
+      })),
+      transcript: () => activityPage(manySteps, {running: false}),
+    });
+    const dock = await mount(sourceFor().source, 960);
+    dock.style.height = '420px';
+    await waitFor(() => dock.querySelector('dl-run-overview [data-overview-tab="quality"]') !== null);
+    await waitFor(() => dock.querySelector('[data-activity-filters]') !== null);
+
+    // Switch left rail to Quality (25 findings) and scroll down: the 3-tab strip stays pinned.
+    dock.querySelector<HTMLButtonElement>('dl-run-overview [data-overview-tab="quality"]')!.click();
+    await waitFor(() => dock.querySelectorAll('dl-run-overview [data-finding]').length === 25);
+    const leftBody = dock.querySelector<HTMLElement>('[data-overview-body]')!;
+    const leftTabs = dock.querySelector<HTMLElement>('dl-run-overview [role="tablist"]')!;
+    leftBody.scrollTop = 240;
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    expect(leftBody.scrollTop).to.be.greaterThan(0);
+    expect(leftTabs.getBoundingClientRect().top).to.be.at.least(leftBody.getBoundingClientRect().top - 1);
+
+    // Scroll the right activity pane down: the category filter bar sits outside and never scrolls away.
+    const filterBar = dock.querySelector<HTMLElement>('[data-activity-filters]')!;
+    const activityPane = dock.querySelector<HTMLElement>('[data-activity-pane]')!;
+    const filterTopBefore = filterBar.getBoundingClientRect().top;
+    activityPane.scrollTop = 300;
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    expect(activityPane.scrollTop).to.be.greaterThan(0);
+    expect(filterBar.getBoundingClientRect().top).to.be.closeTo(filterTopBefore, 1);
+    expect(filterBar.getBoundingClientRect().bottom).to.be.at.most(activityPane.getBoundingClientRect().top + 1);
+  });
 });

@@ -192,11 +192,13 @@ describe('Wide Trajectory Inspector dialog', () => {
     const baseSource = sourceFor('run-live', answeredTurn({state: 'streaming'})).source;
     const liveSource = {
       ...baseSource,
+      overview: async () => null as never,
+      page: async () => ({children: [], nextCursor: null, run: {status: 'running', startedAt: '2026-10-05T12:00:00Z', finishedAt: null}}),
       activity: async () => ({
         messages: [{
           sequence: 1,
           role: 'user' as const,
-          content: 'Analyze ONC',
+          content: 'Analyze quarterly metrics',
           agent: RUN_AGENT,
           agentLabel: null,
           snippet: '',
@@ -224,7 +226,7 @@ describe('Wide Trajectory Inspector dialog', () => {
                 snippet: '',
                 at: '2026-10-05T12:00:01.000Z',
                 reasoning: 'Checking live filings now.',
-                toolCalls: [{id: 'c-live', name: 'web_search', subject: 'BeOne Q3 2026'}],
+                toolCalls: [{id: 'c-live', name: 'web_search', subject: 'Northwind Q3 report'}],
                 toolCallId: '',
                 name: '',
                 isError: false,
@@ -232,7 +234,7 @@ describe('Wide Trajectory Inspector dialog', () => {
               {
                 sequence: 3,
                 role: 'tool' as const,
-                content: 'Revenue $1.89B',
+                content: 'Throughput 1.89M',
                 agent: RUN_AGENT,
                 agentLabel: null,
                 snippet: '',
@@ -266,7 +268,7 @@ describe('Wide Trajectory Inspector dialog', () => {
     await waitFor(() => host.querySelector('[data-trajectory-live]') !== null);
     await waitFor(() => host.querySelector('[data-trajectory-step="tool:c-live"]') !== null, 4000);
     expect(polls).to.be.greaterThan(0);
-    expect(host.querySelector('[data-trajectory-detail="tool:c-live"]')?.textContent).to.include('Revenue $1.89B');
+    expect(host.querySelector('[data-trajectory-detail="tool:c-live"]')?.textContent).to.include('Throughput 1.89M');
   });
 
   it('jumps from a Run overview tool finding by tool_result sequence straight to that exact tool step', async () => {
@@ -380,5 +382,94 @@ describe('Wide Trajectory Inspector dialog', () => {
 
     await waitFor(() => host.querySelector('[data-trajectory-detail="tool:c-2"]') !== null);
     expect(host.querySelector('[data-trajectory-detail="tool:c-2"]')?.textContent).to.include('ColumnNotFoundError: date');
+  });
+
+  it('displays Run-wide global metrics and failed counts even when viewing a child with zero local failures', async () => {
+    const childRow = row('child-clean', 'succeeded', {objective: 'Clean Subagent'});
+    serve({
+      page: () => roster([childRow], null, 'succeeded'),
+      transcript: () => activityPage([
+        {role: 'assistant', reasoning: 'All checks clean.', content: 'Done cleanly.'},
+      ], {running: false, nextBefore: 1}),
+    });
+    const source = sourceFor('run-1', answeredTurn({state: 'succeeded'})).source;
+    const host = document.createElement('dl-trajectory-dialog') as DlTrajectoryDialog;
+    document.body.append(host);
+    await host.open({
+      source,
+      agent: {kind: 'child', id: 'child-clean'},
+      entries: [{
+        childSessionId: 'child-clean',
+        status: 'succeeded',
+        objective: 'Clean Subagent',
+        modelRole: 'research',
+        usage: null,
+        operationId: 'op-clean',
+        operationSequence: 1,
+        operationStatus: 'succeeded',
+        cancellationOrigin: null,
+        summary: null,
+        resultHandles: [],
+        startedAt: '2026-10-05T12:00:01Z',
+        finishedAt: '2026-10-05T12:00:04Z',
+        pendingQuestions: 0,
+        resultSequence: null,
+        feedback: null,
+      }],
+      run: {status: 'succeeded', startedAt: '2026-10-05T12:00:00Z', finishedAt: '2026-10-05T12:00:10Z'},
+      overview: overview({
+        totals: {
+          steps: 42,
+          kinds: {thinking: 12, tool: 25, say: 4, answer: 1, instruction: 0, delivery: 0},
+          decisions: 0,
+          marks: {failed: 3, degraded: 0, repeated: 0, redirect: 0},
+          tool_time_ms: 4000,
+        },
+        agents: [
+          {
+            agent: 'main', label: 'main', order: 0, steps: 30, tool_calls: 20,
+            marks: {failed: 3, degraded: 0, repeated: 0, redirect: 0},
+            tool_time_ms: 3500, first_at: '2026-10-05T12:00:00Z', last_at: '2026-10-05T12:00:10Z',
+          },
+          {
+            agent: 'child-clean', label: 'Clean Subagent', order: 1, steps: 12, tool_calls: 5,
+            marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0},
+            tool_time_ms: 500, first_at: '2026-10-05T12:00:01Z', last_at: '2026-10-05T12:00:04Z',
+          },
+        ],
+        findings: [
+          {
+            agent: 'main',
+            agent_label: 'main',
+            sequence: 5,
+            at: '2026-10-05T12:00:03Z',
+            kind: 'tool',
+            name: 'run_command',
+            subject: 'pytest',
+            outcome: 'failed',
+            marks: ['failed'],
+            excerpt: 'exit 1',
+          },
+        ],
+        findings_total: 1,
+      }) as never,
+      presentation: null,
+    });
+
+    await waitFor(() => host.querySelector('[data-trajectory-metrics]') !== null);
+    const metrics = host.querySelector('[data-trajectory-metrics]')!.textContent!.replace(/\s+/g, ' ');
+    expect(metrics).to.include('2 agents');
+    expect(metrics).to.include('42 steps');
+    expect(metrics).to.include('3 failed');
+    // Agent strip shows each agent's whole-agent step count and failure badge from RunOverview.
+    expect(host.querySelector('[data-agent-chip-steps="main"]')?.textContent?.trim()).to.equal('30');
+    expect(host.querySelector('[data-agent-chip-failed="main"]')?.textContent?.trim()).to.include('3');
+    expect(host.querySelector('[data-agent-chip-steps="child-clean"]')?.textContent?.trim()).to.equal('12');
+    // Paginated tree transparently states how many of the active agent's steps are currently loaded.
+    expect(host.querySelector('[data-trajectory-scope]')?.textContent).to.include('of 12 steps');
+
+    // Clicking the global failed pill when the current child has 0 local failures opens Run Overview → Quality.
+    host.querySelector<HTMLButtonElement>('[data-jump-failed]')!.click();
+    await waitFor(() => host.querySelector('dl-run-overview [data-overview-tab="quality"]')?.getAttribute('aria-selected') === 'true');
   });
 });
