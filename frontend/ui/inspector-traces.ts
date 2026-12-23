@@ -58,7 +58,7 @@ import './trajectory-dialog.ts';
 import type {DlTrajectoryDialog} from './trajectory-dialog.ts';
 
 /** A followed roster refetches at most this often while its run streams child activity. */
-const FOLLOW_REFRESH_INTERVAL_MS = 1000;
+const FOLLOW_REFRESH_INTERVAL_MS = 2000;
 /** From this width, in rem (736px), the dock shows the Run panel beside the agent page. */
 const WIDE_REM = 46;
 /** How often a followed Run's pages are read again with nothing to say they moved: the events are
@@ -464,7 +464,7 @@ export class DlInspectorTraces extends LightElement {
    *  answered after it rather than dropped, and a Run whose version has not moved revalidates
    *  without a body. */
   #requestOverview(mode: ReloadMode): void {
-    if (this.#overviewLoading) {
+    if (this.#overviewAbort !== null) {
       this.#overviewQueued = true;
       return;
     }
@@ -783,13 +783,10 @@ export class DlInspectorTraces extends LightElement {
     const loading = this.entries === null && !this.failed
       ? html`<p class="dl-note ${styles.quiet}" role="status" data-roster-loading>${msg('Loading agents…', {id: 'tracesPanel.loading'})}</p>`
       : nothing;
-    const activeAgentTotalSteps =
-      this.#overview?.agents.find((item) => item.agent === agentKey(shown))?.steps ?? null;
     const page = html`
       <dl-agent-session class=${styles.detail}
         .handles=${this.handles} .source=${source} .childSessionId=${agentKey(shown)} .entry=${entry}
         .terms=${this.#terms} .found=${this.#hitsFor(shown)} .stepFocus=${this.#passFocus()}
-        .agentTotalSteps=${activeAgentTotalSteps}
         .answerFeedbackEnabled=${this.answerFeedbackEnabled}
         @dl-trace-inspect-step=${this.#inspectStep}></dl-agent-session>
     `;

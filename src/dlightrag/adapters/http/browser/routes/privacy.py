@@ -28,7 +28,7 @@ class PrivacySettingsInput(BaseModel):
 class PrivacySettingsView(BaseModel):
     contribute: bool
     since: str | None
-    """When the permission began, UTC ISO 8601 with a ``Z``; null while it is off."""
+    """When re-enabled after turning off, UTC ISO 8601 with a ``Z``; null while on by default or off."""
 
 
 def _owner(request: Request) -> str:

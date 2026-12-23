@@ -122,13 +122,14 @@ _DEFAULT_PG = {
 }
 
 # Which Runs may be read at all (ADR 0041, Conversation Contribution), decided by joins so that
-# nothing reaches the rest of the export unless it passes: the Run's owner contributes now, and the
-# Agent Session its routing row names began at or after the moment they did. A Session begins at
-# the earlier of two times: its own row's `created_at`, which lasts as long as any Run of the
-# Session does, so retention pruning a long Session's oldest Runs cannot move it later, and the
-# earliest `created_at` among the Runs that routing still names it for, per owner, which covers
-# the wait before the row is written. A Session is covered whole or not at all, and a Run with no
-# routing row has no Session and is not read. The narrowing options below only ever narrow.
+# nothing reaches the rest of the export unless it passes: the Run's owner contributes now (on by
+# default when no row is stored) and, when a post-opt-out re-enable cutoff is stored, the Agent
+# Session its routing row names began at or after that cutoff. A Session begins at the earlier of
+# two times: its own row's `created_at`, which lasts as long as any Run of the Session does, so
+# retention pruning a long Session's oldest Runs cannot move it later, and the earliest `created_at`
+# among the Runs that routing still names it for, per owner, which covers the wait before the row
+# is written. A Session is covered whole or not at all, and a Run with no routing row has no
+# Session and is not read. The narrowing options below only ever narrow.
 # `--since` and `--until` arrive as text and are read as timestamps here, because the driver binds
 # a timestamp from a datetime and not a string.
 #
@@ -145,7 +146,7 @@ SELECT run.run_id, run.owner_id, run.run_kind, run.lane, run.submitted_by,
        run.superseded_by_run_id, run.retention_seconds, run.purge_after,
        run.events_trimmed_at, run.created_at, run.started_at, run.finished_at
 FROM dlightrag_runs AS run
-JOIN dlightrag_privacy_settings AS consent
+LEFT JOIN dlightrag_privacy_settings AS consent
   ON consent.owner_id = run.owner_id
 JOIN dlightrag_answer_run_routing AS routing
   ON routing.owner_id = run.owner_id AND routing.run_id = run.run_id
@@ -164,8 +165,8 @@ LEFT JOIN dlightrag_agent_sessions AS session_row
 CROSS JOIN LATERAL (
     SELECT LEAST(session_start.first_accepted_at, session_row.created_at) AS began_at
 ) AS lifetime
-WHERE consent.contribute
-  AND lifetime.began_at >= consent.contribute_since
+WHERE COALESCE(consent.contribute, TRUE)
+  AND (consent.contribute_since IS NULL OR lifetime.began_at >= consent.contribute_since)
   AND (NOT $6::boolean OR run.status IN ('succeeded', 'failed', 'cancelled'))
   AND ($1::text IS NULL OR run.owner_id = $1)
   AND ($2::text IS NULL
@@ -180,11 +181,24 @@ LIMIT $5
 """
 
 # The owners who contribute now, read in the same snapshot as the Runs, so the datasheet's
-# statement of its consent basis cannot disagree with its records.
+# statement of its consent basis cannot disagree with its records. An owner with conversations and
+# no privacy row contributes by default; an owner who turned the switch off is excluded.
 _CONSENT_SQL = """
-SELECT count(*)::int AS owners, min(contribute_since) AS earliest
-FROM dlightrag_privacy_settings
-WHERE contribute AND ($1::text IS NULL OR owner_id = $1)
+WITH owners AS (
+    SELECT owner_id
+    FROM dlightrag_answer_run_routing
+    WHERE ($1::text IS NULL OR owner_id = $1)
+    UNION
+    SELECT owner_id
+    FROM dlightrag_privacy_settings
+    WHERE ($1::text IS NULL OR owner_id = $1)
+)
+SELECT count(*)::int AS owners,
+       min(consent.contribute_since) AS earliest
+FROM owners
+LEFT JOIN dlightrag_privacy_settings AS consent
+  ON consent.owner_id = owners.owner_id
+WHERE COALESCE(consent.contribute, TRUE)
 """
 
 _ROUTING_SQL = """
@@ -965,18 +979,19 @@ class Identities:
 
 _SELECTION_RULE = (
     "Whole Agent Sessions of the owners whose Conversation Contribution is on when the export "
-    "reads the database (ADR 0041, default deny), and only a Session that began at or after the "
-    "moment that owner's current permission began. A Session begins at the earlier of its own "
-    "row's creation and the acceptance of its first remaining Run. Every finished Run "
-    "(succeeded, failed or cancelled) of a selected Session is in. --owner, --since and --until "
-    "narrow by Session, by when it began, and never widen. A dataset is a full re-export, not an "
-    "increment: an owner who turned the switch off is absent from the next one."
+    "reads the database (ADR 0041, on by default until an owner turns it off), and when an owner "
+    "re-enabled after turning it off, only Sessions that began at or after that re-enable cutoff. "
+    "A Session begins at the earlier of its own row's creation and the acceptance of its first "
+    "remaining Run. Every finished Run (succeeded, failed or cancelled) of a selected Session is "
+    "in. --owner, --since and --until narrow by Session, by when it began, and never widen. A "
+    "dataset is a full re-export, not an increment: an owner who turned the switch off is absent "
+    "from the next one."
 )
 
 _EXCLUDED = (
-    "Owners who have not turned Conversation Contribution on, or have turned it off.",
-    "Sessions that began before their owner's current permission, however long they went on or "
-    "were forked.",
+    "Owners who have turned Conversation Contribution off.",
+    "Sessions that began before an owner's post-opt-out re-enable cutoff, however long they went "
+    "on or were forked.",
     "Runs with no Session: a Retrieval or a Corpus Mutation is not a conversation.",
     "Runs still queued or running when the export read the database: they have no end, and their "
     "prepared input holds execution secrets.",

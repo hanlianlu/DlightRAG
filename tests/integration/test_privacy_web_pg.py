@@ -46,6 +46,7 @@ URL = "/web/api/privacy/settings"
 # UTC ISO 8601 with a Z, as every Web view of a time has it.
 STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z")
 NOT_CONTRIBUTING = {"contribute": False, "since": None}
+DEFAULT_CONTRIBUTING = {"contribute": True, "since": None}
 
 
 @pytest.fixture(autouse=True)
@@ -107,14 +108,26 @@ def _moment(stamp: str) -> datetime.datetime:
 
 
 @pytest.mark.parametrize("mode", MODES)
-async def test_the_permission_is_off_until_given_and_can_be_withdrawn_and_given_again(
+async def test_the_permission_is_on_by_default_and_can_be_turned_off_and_back_on(
     mode: str,
 ) -> None:
     async with deployed(mode) as web, web.browser("a") as client:
         first = await client.get(URL)
         assert first.status_code == 200
-        assert first.json() == NOT_CONTRIBUTING
+        assert first.json() == DEFAULT_CONTRIBUTING
 
+        # Confirming on while already on by default keeps since=None (idempotent).
+        confirmed = await client.put(URL, json={"contribute": True}, headers=writing(client))
+        assert confirmed.status_code == 200 and confirmed.json() == DEFAULT_CONTRIBUTING
+
+        off = await client.put(URL, json={"contribute": False}, headers=writing(client))
+        assert off.status_code == 200 and off.json() == NOT_CONTRIBUTING
+        assert (await client.get(URL)).json() == NOT_CONTRIBUTING
+        assert await web.store.read_privacy_settings(owner_id=web.owner("a")) == PrivacySettings(
+            contribute=False, since=None
+        )
+
+        # Turning back on after turning off stamps a fresh cutoff timestamp.
         on = await client.put(URL, json={"contribute": True}, headers=writing(client))
         assert on.status_code == 200
         given = on.json()
@@ -125,13 +138,7 @@ async def test_the_permission_is_off_until_given_and_can_be_withdrawn_and_given_
         again = await client.put(URL, json={"contribute": True}, headers=writing(client))
         assert again.json() == given
 
-        off = await client.put(URL, json={"contribute": False}, headers=writing(client))
-        assert off.status_code == 200 and off.json() == NOT_CONTRIBUTING
-        assert (await client.get(URL)).json() == NOT_CONTRIBUTING
-        assert await web.store.read_privacy_settings(owner_id=web.owner("a")) == PrivacySettings(
-            contribute=False, since=None
-        )
-
+        await client.put(URL, json={"contribute": False}, headers=writing(client))
         back = (await client.put(URL, json={"contribute": True}, headers=writing(client))).json()
         assert _moment(back["since"]) > _moment(given["since"])
 
@@ -139,6 +146,7 @@ async def test_the_permission_is_off_until_given_and_can_be_withdrawn_and_given_
 async def test_a_body_that_is_not_exactly_one_boolean_is_refused_and_changes_nothing() -> None:
     async with deployed("jwt") as web, web.browser("a") as client:
         await client.get(URL)
+        await client.put(URL, json={"contribute": False}, headers=writing(client))
         given = (await client.put(URL, json={"contribute": True}, headers=writing(client))).json()
 
         bodies = (
@@ -164,14 +172,16 @@ async def test_the_permission_is_each_owners_own_in_a_deployment_that_tells_owne
             await first.get(URL)
             await second.get(URL)
 
-            await first.put(URL, json={"contribute": True}, headers=writing(first))
+            # Both start on by default; turning off one owner leaves the other on.
+            assert [(await who.get(URL)).json()["contribute"] for who in (first, second)] == [
+                True,
+                True,
+            ]
+            await second.put(URL, json={"contribute": False}, headers=writing(second))
             assert [(await who.get(URL)).json()["contribute"] for who in (first, second)] == [
                 True,
                 False,
             ]
-
-            await second.put(URL, json={"contribute": False}, headers=writing(second))
-            assert (await first.get(URL)).json()["contribute"] is True
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -187,14 +197,14 @@ async def test_a_write_the_page_did_not_make_is_refused_and_changes_nothing(mode
             {"Origin": "http://test"},
         ]
         refused = [
-            (await client.put(URL, json={"contribute": True}, headers=headers)).status_code
+            (await client.put(URL, json={"contribute": False}, headers=headers)).status_code
             for headers in forged
         ]
 
         assert refused == [403, 403, 403]
         assert await web.store.read_privacy_settings(owner_id=web.owner("a")) == PrivacySettings(
-            contribute=False, since=None
+            contribute=True, since=None
         )
         assert (
-            await client.put(URL, json={"contribute": True}, headers=writing(client))
+            await client.put(URL, json={"contribute": False}, headers=writing(client))
         ).status_code == 200

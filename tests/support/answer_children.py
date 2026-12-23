@@ -137,6 +137,20 @@ class InMemoryChildStore:
     async def load_agent_transcript(self, **_scope: Any) -> tuple[()]:
         return ()
 
+    async def load_agent_transcript_counts(self, **_scope: Any) -> dict[str, int]:
+        return {
+            "tools": 0,
+            "thinking": 0,
+            "failed_results": 0,
+            "tool_results": 0,
+            "compaction": 0,
+            "assistant_steps": 0,
+            "other_steps": 0,
+        }
+
+    async def load_agent_transcript_filtered(self, **_scope: Any) -> tuple[tuple[()], None]:
+        return (), None
+
     async def load_agent_transcript_entry(self, **_scope: Any) -> None:
         return None
 

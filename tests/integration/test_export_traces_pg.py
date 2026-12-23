@@ -277,6 +277,13 @@ class Scratch:
 
         return await asyncio.to_thread(run)
 
+    async def reenable(self, owner: str) -> datetime.datetime:
+        """Opt an owner out and then back in, returning the fresh re-enable cutoff."""
+        await self.turn(owner, False)
+        since = await self.turn(owner, True)
+        assert since is not None
+        return since
+
     async def turn(self, owner: str, contribute: bool) -> datetime.datetime | None:
         """The owner's switch, through the product's own write; the moment it began, if on."""
         kept = await self.store.write_privacy_settings(owner_id=owner, contribute=contribute)
@@ -569,20 +576,21 @@ class Interposed:
         return rows
 
 
-async def test_an_owner_who_never_chose_has_nothing_exported(scratch: Scratch) -> None:
-    await scratch.accept(
-        "alice", at=datetime.datetime.now(datetime.UTC), session=uuid.uuid4(), text="never-chose"
+async def test_an_owner_who_never_chose_contributes_by_default(scratch: Scratch) -> None:
+    run = await scratch.accept(
+        "alice", at=datetime.datetime.now(datetime.UTC), session=uuid.uuid4(), text="default-on"
     )
 
-    assert await scratch.exported() == []
+    assert await scratch.run_ids() == {run}
 
 
 async def test_an_export_of_nothing_prints_its_summary_instead_of_crashing(
     scratch: Scratch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Nothing exported is the usual case until someone opts in, and the command still reports it."""
+    """Nothing exported when every owner opted out, and the command still reports it cleanly."""
+    await scratch.turn("alice", False)
     await scratch.accept(
-        "alice", at=datetime.datetime.now(datetime.UTC), session=uuid.uuid4(), text="never-chose"
+        "alice", at=datetime.datetime.now(datetime.UTC), session=uuid.uuid4(), text="opted-out"
     )
 
     assert await asyncio.to_thread(export_traces.main, []) == 0
@@ -592,11 +600,10 @@ async def test_an_export_of_nothing_prints_its_summary_instead_of_crashing(
     assert "0 run(s), 0 step(s)" in written.err
 
 
-async def test_only_sessions_first_accepted_since_the_owner_contributed_are_exported(
+async def test_only_sessions_first_accepted_since_reenabling_are_exported(
     scratch: Scratch,
 ) -> None:
-    since = await scratch.turn("alice", True)
-    assert since is not None
+    since = await scratch.reenable("alice")
     begun_before, begun_a_moment_before = uuid.uuid4(), uuid.uuid4()
     begun_after, begun_at_the_moment = uuid.uuid4(), uuid.uuid4()
 
@@ -660,8 +667,7 @@ async def test_the_words_of_a_fork_the_owner_deleted_are_in_no_record(scratch: S
     they wrote: those stay in the Session for as long as another Run routes there, and so does a
     note a deleted Run wrote. They are words the owner deleted, they sit between and after the
     surviving Runs' own, and no record may carry them."""
-    since = await scratch.turn("alice", True)
-    assert since is not None
+    since = await scratch.reenable("alice")
     session, start = uuid.uuid4(), since + HOUR
 
     first = await scratch.accept("alice", at=start, session=session, text="run-a")
@@ -791,8 +797,7 @@ async def test_runs_that_write_into_one_session_by_turns_export_exactly_their_ow
 ) -> None:
     """The Runs of a Session do not take turns neatly. A Run reclaimed after its lease lapsed writes
     after the next Run of its Session has begun, so the Session's entries alternate between them."""
-    since = await scratch.turn("alice", True)
-    assert since is not None
+    since = await scratch.reenable("alice")
     session, start = uuid.uuid4(), since + HOUR
     resumed = await scratch.accept("alice", at=start, session=session, text="run-x")
     other = await scratch.accept(
@@ -820,8 +825,7 @@ async def test_runs_that_write_into_one_session_by_turns_export_exactly_their_ow
 async def test_a_runs_steps_stay_in_the_order_of_their_sequence(scratch: Scratch) -> None:
     """A message carries the clock of its writer, and a Run reclaimed on a host whose clock is behind
     writes times that step back. Sequence is the Session's own order, so it is what orders steps."""
-    since = await scratch.turn("alice", True)
-    assert since is not None
+    since = await scratch.reenable("alice")
     session, start = uuid.uuid4(), since + HOUR
     run = await scratch.accept("alice", at=start, session=session, text="run-clock")
     await scratch.chat("alice", session, run, at=start + 5 * SECOND, text="run-clock later")
@@ -839,8 +843,7 @@ async def test_a_session_begun_before_the_grant_stays_out_when_retention_prunes_
 ) -> None:
     """Retention deletes a long conversation's oldest Runs one by one while the Session lives on in
     its newer ones, so the oldest Run left is no guide to when the Session began."""
-    since = await scratch.turn("alice", True)
-    assert since is not None
+    since = await scratch.reenable("alice")
     session = uuid.uuid4()
     oldest = await scratch.accept("alice", at=since - 3 * HOUR, session=session, text="oldest")
     older = await scratch.accept("alice", at=since - 2 * HOUR, session=session, text="older")
@@ -872,8 +875,7 @@ async def test_the_export_reads_one_snapshot_so_what_happens_after_it_chose_its_
     would land in its record if the reads were not one snapshot. The connection here lets that
     happen between the choosing of the Runs and the reading of entries.
     """
-    since = await scratch.turn("alice", True)
-    assert since is not None
+    since = await scratch.reenable("alice")
     session = uuid.uuid4()
     run = await scratch.accept("alice", at=since + HOUR, session=session, text="before-the-export")
 
@@ -909,11 +911,10 @@ async def test_the_export_reads_one_snapshot_so_what_happens_after_it_chose_its_
 async def test_turning_it_off_exports_nothing_and_turning_it_on_again_starts_over(
     scratch: Scratch,
 ) -> None:
-    first = await scratch.turn("alice", True)
-    assert first is not None
+    now = datetime.datetime.now(datetime.UTC)
     first_window = await scratch.accept(
         "alice",
-        at=first + datetime.timedelta(milliseconds=1),
+        at=now - HOUR,
         session=uuid.uuid4(),
         text="first-window",
     )
@@ -924,9 +925,9 @@ async def test_turning_it_off_exports_nothing_and_turning_it_on_again_starts_ove
 
     await asyncio.sleep(0.05)
     second = await scratch.turn("alice", True)
-    assert second is not None and second > first
-    # Neither the conversation begun in the first window nor one begun while the switch was off
-    # is read again: turning it on covers no conversation begun earlier.
+    assert second is not None and second > now - HOUR
+    # Neither the conversation begun while default-on nor one begun while the switch was off
+    # is read again: turning it back on covers no conversation begun earlier.
     await scratch.accept(
         "alice",
         at=second - datetime.timedelta(milliseconds=1),
@@ -941,26 +942,23 @@ async def test_turning_it_off_exports_nothing_and_turning_it_on_again_starts_ove
 
 
 async def test_one_owners_choice_never_exports_another_owners_runs(scratch: Scratch) -> None:
-    alice_since = await scratch.turn("alice", True)
-    assert alice_since is not None
-    await scratch.turn("carol", True)
+    alice_since = await scratch.reenable("alice")
     await scratch.turn("carol", False)
     at = alice_since + HOUR
     alices = await scratch.accept("alice", at=at, session=uuid.uuid4(), text="alice")
-    bobs = await scratch.accept("bob", at=at, session=uuid.uuid4(), text="bob never chose")
+    bobs = await scratch.accept("bob", at=at, session=uuid.uuid4(), text="bob default-on")
     carols = await scratch.accept("carol", at=at, session=uuid.uuid4(), text="carol withdrew")
 
-    assert await scratch.run_ids() == {alices}
+    assert await scratch.run_ids() == {alices, bobs}
     # Asking for an owner, or for a Run by name, narrows what is exported and never widens it.
-    assert await scratch.run_ids(owner="bob") == set()
+    assert await scratch.run_ids(owner="bob") == {bobs}
     assert await scratch.run_ids(owner="carol") == set()
-    assert await scratch.run_ids(run_ids=[bobs]) == set()
-    assert await scratch.run_ids(run_ids=[bobs, carols, alices]) == {alices}
+    assert await scratch.run_ids(run_ids=[carols]) == set()
+    assert await scratch.run_ids(run_ids=[bobs, carols, alices]) == {alices, bobs}
 
 
 async def test_the_other_selections_still_narrow_what_is_exported(scratch: Scratch) -> None:
-    alice, dave = await scratch.turn("alice", True), await scratch.turn("dave", True)
-    assert alice is not None and dave is not None
+    alice, dave = await scratch.reenable("alice"), await scratch.reenable("dave")
     base = max(alice, dave) + HOUR
     runs = {
         name: await scratch.accept(owner, at=base + number * HOUR, session=uuid.uuid4(), text=name)
@@ -1044,8 +1042,8 @@ async def _sequence(scratch: Scratch, entry: str) -> int:
 
 
 async def build_world(scratch: Scratch) -> World:
-    alice, dave = await scratch.turn("alice", True), await scratch.turn(DAVE, True)
-    assert alice is not None and dave is not None
+    alice, dave = await scratch.reenable("alice"), await scratch.reenable(DAVE)
+    await scratch.turn("bob", False)
     start = max(alice, dave) + HOUR
     # Two conversations on the train side, interleaved in time, and one held out.
     s1, s2 = session_where(0.1, 1.0, "world-1"), session_where(0.1, 1.0, "world-2")
@@ -1641,8 +1639,7 @@ async def test_a_sessions_side_is_a_hash_of_its_id_and_never_moves(scratch: Scra
     """A Session, its Runs and its Children are on one side, which only its stored id decides: no
     secret and no list, so exporting more never moves a Session, and a larger share held out only
     takes Sessions from train."""
-    since = await scratch.turn("alice", True)
-    assert since is not None
+    since = await scratch.reenable("alice")
     start = since + HOUR
     sessions = {
         "held": session_where(0.0, 0.1, "held"),
@@ -1719,10 +1716,8 @@ async def test_a_dataset_takes_whole_sessions_of_the_owners_who_contribute_and_n
     before the permission is out however it went on, an owner who never chose or took it back is
     absent, a Run still going is not an episode yet and holds secrets, and an owner who turns the
     switch off is gone from the next dataset."""
-    alice, dave = await scratch.turn("alice", True), await scratch.turn("dave", True)
-    await scratch.turn("carol", True)
+    alice, dave = await scratch.reenable("alice"), await scratch.reenable("dave")
     await scratch.turn("carol", False)
-    assert alice is not None and dave is not None
     base = max(alice, dave) + HOUR
     early, whole, late, mine = (uuid.uuid4() for _ in range(4))
     await scratch.accept("alice", at=alice - HOUR, session=early, text="begun-before-the-grant")
@@ -1745,7 +1740,7 @@ async def test_a_dataset_takes_whole_sessions_of_the_owners_who_contribute_and_n
         status="running",
         after=scratch.entries[d1][-1],
     )
-    await scratch.accept("bob", at=base, session=uuid.uuid4(), text="never-chose")
+    b1 = await scratch.accept("bob", at=base, session=uuid.uuid4(), text="bob-default-on")
     await scratch.accept("carol", at=base, session=uuid.uuid4(), text="withdrew")
     await scratch.accept(
         "alice", at=base, session=uuid.uuid4(), text="a-retrieval", kind="retrieval"
@@ -1761,21 +1756,23 @@ async def test_a_dataset_takes_whole_sessions_of_the_owners_who_contribute_and_n
         return {record["run"]["run_id"] for record in written.records}
 
     everything = await made()
-    assert runs(everything) == {pseudonym(run) for run in (w1, w2, l1, d1)}
-    assert scratch.words_in(everything.everything) == {w1, w2, l1, d1}
+    assert runs(everything) == {pseudonym(run) for run in (w1, w2, l1, d1, b1)}
+    assert scratch.words_in(everything.everything) == {w1, w2, l1, d1, b1}
     assert f"secret-{going}" not in everything.everything, "a Run still going holds secrets"
 
     # The bounds are of when a Session began: `whole` began early and its second Run came late.
     after = await made("--since", (base + 5 * HOUR).isoformat())
     assert runs(after) == {pseudonym(l1)}
     before = await made("--until", (base + 5 * HOUR).isoformat())
-    assert runs(before) == {pseudonym(run) for run in (w1, w2, d1)}
+    assert runs(before) == {pseudonym(run) for run in (w1, w2, d1, b1)}
     assert runs(await made("--owner", "dave")) == {pseudonym(d1)}
     assert (await made("--owner", "dave")).sheet["selection"]["owner"] == pseudonym("dave")
 
-    # Turning the switch off takes the owner out of the next dataset, and the last out of the
+    # Turning the switch off takes each owner out of the next dataset, and the last out of the
     # dataset altogether, which is then empty and says so.
     await scratch.turn("alice", False)
+    assert runs(await made()) == {pseudonym(d1), pseudonym(b1)}
+    await scratch.turn("bob", False)
     assert runs(await made()) == {pseudonym(d1)}
     await scratch.turn("dave", False)
     empty = await made()
@@ -1854,8 +1851,7 @@ async def test_a_dataset_says_when_each_tool_ran_and_how_long_each_child_took(
     an id two results claim, a Run whose events were trimmed. A Child took from its row's making to
     its last entry, or to its row's last change when it wrote none, and has not finished if it is
     still running. The model call's own timings are the step's, as the Runtime stored them."""
-    since = await scratch.turn("alice", True)
-    assert since is not None
+    since = await scratch.reenable("alice")
     session, start = uuid.uuid4(), since + HOUR
     run = await scratch.accept("alice", at=start, session=session, text="timed")
     at = start + 20 * SECOND

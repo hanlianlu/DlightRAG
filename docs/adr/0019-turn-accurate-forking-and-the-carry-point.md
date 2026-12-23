@@ -170,7 +170,7 @@ rules. Its line numbers are not stable: a turn whose Run was running when it was
 finishes, and a turn the retention removed takes its lines away, so a place in it is found by its heading
 (`## Turn <n>`), never by a number remembered from an earlier call, and a continuation printed with
 `offset` is only good for the call after it, and `files/`
-is what its Lane's head carries, listed by directory. The rest of what the owner sees or the conversation
+is what its Lane's head carries, listed by directory and readable by line or literal `find` when a file is text (binary or oversized files direct the caller to `copy_from_conversation`). The rest of what the owner sees or the conversation
 holds is in the tree too, each part a file or a directory that exists only when the conversation has it:
 `published/turn-<n>/<name>` are the Artifacts its turns published that are still available to download (`n`
 is the turn the transcript names, the name is the one the download carries, and a name two files of a turn
@@ -199,7 +199,7 @@ and adopts nothing of [ADR 0023](0023-a-published-product-is-a-resource.md)), is
 the workspace's quota, and goes on with the Run's own conversation like a file the Agent wrote. An existing file is never replaced unless `overwrite=true`, a
 directory in the way is never overwritten, and what is in the way is judged while the workspace is held, as
 the write is, so a call that held it first has finished and what it made is what is found. A path that ends
-in `/` names a directory, and a single file copied to it keeps its name. No file lands under the
+in `/`, or names an existing directory when copying a single file, puts the file inside that directory under its own name. No file lands under the
 Agent Skills' copy (`skills/`): every file's own path is judged, so a directory copied to `.` cannot bring
 one in. A copy of an Artifact is read from the owner's download within a time, and one that is not read
 in time fails the whole copy. A copy lands whole or not at all: the files are

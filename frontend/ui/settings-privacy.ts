@@ -1,10 +1,10 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 /** Settings → Privacy: the owner's one switch for letting their conversations improve DlightRAG.
  *
- * The permission is off until the owner turns it on and is theirs alone, so the page holds one switch
- * and says what it covers. No switch is drawn until the setting has been read, because an unchecked
- * one would claim "off" for a state nobody read. Every press is committed pessimistically, so the
- * switch shows what the server stores.
+ * Contribution is on by default for every owner until they turn it off, so the page holds one
+ * switch and says what it covers. No switch is drawn until the setting has been read, so the page
+ * never displays a guessed state. Every press is committed pessimistically, so the switch shows
+ * what the server stores.
  */
 
 import {msg, str} from '@lit/localize';
@@ -89,18 +89,22 @@ export class DlSettingsPrivacy extends LightElement {
         )}</dd>
         <dt>${msg('How it works', {id: 'settings.privacy.worksTerm'})}</dt>
         <dd>${msg(
-          'It applies to conversations you start after you turn it on, and stops as soon as you turn it off.',
+          'On by default. Turning it off stops immediately; turning it back on applies only to conversations started afterwards.',
           {id: 'settings.privacy.works'},
         )}</dd>
       </dl>`;
   }
 
-  /** The sentence under the switch. The unit of consent is the conversation, so while the permission is
-   * on it names the day from which conversations count, and reads as true next week as it does today. */
+  /** The sentence under the switch: off, on by default (no cutoff), or re-enabled since a day. */
   #caption(settings: PrivacySettings): string {
     if (!settings.contribute) {
       return msg('Off: DlightRAG does not use your conversations to evaluate or train models', {
         id: 'settings.privacy.contributeOff',
+      });
+    }
+    if (settings.since === null) {
+      return msg('On: your conversations may be used to evaluate and train models', {
+        id: 'settings.privacy.contributeOn',
       });
     }
     const since = shortDate(settings.since, new Date(), getLocale());

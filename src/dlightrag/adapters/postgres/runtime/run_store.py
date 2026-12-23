@@ -57,9 +57,17 @@ from dlightrag.adapters.postgres.runtime._child import (
     _LOCK_CHILD_SESSION,
     _LOCK_CONTROL_RUN,
     _NEXT_CONTROL_SEQUENCE,
+    _SELECT_AGENT_CALLERS_BY_CALL_IDS,
+    _SELECT_AGENT_TOOL_RESULTS_BY_CALL_IDS,
+    _SELECT_AGENT_TOOL_RESULTS_SINCE,
+    _SELECT_AGENT_TRANSCRIPT_COMPACTION,
+    _SELECT_AGENT_TRANSCRIPT_COUNTS,
     _SELECT_AGENT_TRANSCRIPT_ENTRY,
+    _SELECT_AGENT_TRANSCRIPT_FAILED_RESULTS,
     _SELECT_AGENT_TRANSCRIPT_LANE,
     _SELECT_AGENT_TRANSCRIPT_RUN,
+    _SELECT_AGENT_TRANSCRIPT_THINKING,
+    _SELECT_AGENT_TRANSCRIPT_TOOL_CALLERS,
     _SELECT_PENDING_CHILD_CONTROLS,
     _SELECT_PENDING_PARENT_CONTROLS,
     _SELECT_RUN_TIMELINE_STEPS,
@@ -1123,18 +1131,18 @@ CREATE TABLE IF NOT EXISTS dlightrag_runtime_policy_changes (
 """
 
 # Each owner's Conversation Contribution: whether their conversations may be used to evaluate and
-# train models, and since when. A row exists only once the owner has chosen, and an owner with none
-# contributes nothing. The permission is the moment it began, so the flag and the moment cannot
-# disagree: turning it off clears the moment, and the table refuses a row that says otherwise.
+# train models, and any post-opt-out re-enable cutoff (ADR 0041). An owner with no row contributes
+# by default (contribute = TRUE, contribute_since = NULL). Turning it off clears the cutoff, and
+# the table refuses an off row that still carries a cutoff.
 _CREATE_PRIVACY_SETTINGS = """
 CREATE TABLE IF NOT EXISTS dlightrag_privacy_settings (
     owner_id         TEXT        NOT NULL,
-    contribute       BOOLEAN     NOT NULL DEFAULT FALSE,
+    contribute       BOOLEAN     NOT NULL DEFAULT TRUE,
     contribute_since TIMESTAMPTZ,
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (owner_id),
     CONSTRAINT dlightrag_privacy_settings_since_check
-        CHECK (contribute = (contribute_since IS NOT NULL))
+        CHECK (contribute OR contribute_since IS NULL)
 )
 """
 
@@ -3753,6 +3761,235 @@ class PGRunStore(
 
         return await self._run_read(_operation)
 
+    async def load_agent_transcript_counts(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        session_id: str,
+    ) -> dict[str, int]:
+        """Whole-agent step-category aggregates for one Session within a Run."""
+        empty = {
+            "tools": 0,
+            "thinking": 0,
+            "failed_results": 0,
+            "tool_results": 0,
+            "compaction": 0,
+            "assistant_steps": 0,
+            "other_steps": 0,
+        }
+        owner = _require_owner(owner_id)
+        run_uuid = parse_run_id(run_id)
+        session_uuid = parse_run_id(session_id)
+        if run_uuid is None or session_uuid is None:
+            return empty
+
+        async def _operation(conn: Any) -> dict[str, int]:
+            row = await conn.fetchrow(
+                _SELECT_AGENT_TRANSCRIPT_COUNTS,
+                owner,
+                run_uuid,
+                session_uuid,
+            )
+            if row is None:
+                return dict(empty)
+            return {key: int(row[key] or 0) for key in empty}
+
+        return await self._run_read(_operation)
+
+    async def load_agent_transcript_filtered(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        session_id: str,
+        activity_filter: str,
+        limit: int,
+        before: int | None = None,
+        since: int | None = None,
+    ) -> tuple[tuple[dict[str, Any], ...], int | None]:
+        """Load one server-filtered transcript page plus its ``next_before`` cursor."""
+        owner = _require_owner(owner_id)
+        run_uuid = parse_run_id(run_id)
+        session_uuid = parse_run_id(session_id)
+        if run_uuid is None or session_uuid is None:
+            return (), None
+        cap = max(1, min(int(limit), 100))
+        delta = since is not None
+
+        def _row_to_message(row: Any) -> dict[str, Any] | None:
+            return _transcript_message(
+                payload_json=row["payload_json"],
+                entry_type=str(row["entry_type"]),
+                sequence=int(row["sequence"]),
+                timestamp=row["timestamp"],
+            )
+
+        async def _operation(conn: Any) -> tuple[tuple[dict[str, Any], ...], int | None]:
+            if activity_filter in ("thinking", "compaction"):
+                query = (
+                    _SELECT_AGENT_TRANSCRIPT_THINKING
+                    if activity_filter == "thinking"
+                    else _SELECT_AGENT_TRANSCRIPT_COMPACTION
+                )
+                rows = await conn.fetch(
+                    query, owner, run_uuid, session_uuid, before, since, cap + 1
+                )
+                ordered = list(reversed(rows)) if not delta else list(rows)
+                shortened = len(ordered) > cap
+                kept = ordered[:cap] if delta else (ordered[1:] if shortened else ordered)
+                messages: list[dict[str, Any]] = []
+                for row in kept:
+                    msg = _row_to_message(row)
+                    if msg is None:
+                        continue
+                    if activity_filter == "thinking" and msg.get("tool_calls"):
+                        msg = {**msg, "tool_calls": []}
+                    messages.append(msg)
+                next_before = (
+                    None if delta or not shortened or not messages else int(messages[0]["sequence"])
+                )
+                return tuple(messages), next_before
+
+            if activity_filter == "tools":
+                caller_rows = await conn.fetch(
+                    _SELECT_AGENT_TRANSCRIPT_TOOL_CALLERS,
+                    owner,
+                    run_uuid,
+                    session_uuid,
+                    before,
+                    since,
+                    cap + 1,
+                )
+                ordered_callers = list(reversed(caller_rows)) if not delta else list(caller_rows)
+                shortened = len(ordered_callers) > cap
+                kept_callers = (
+                    ordered_callers[:cap]
+                    if delta
+                    else (ordered_callers[1:] if shortened else ordered_callers)
+                )
+                by_seq: dict[int, dict[str, Any]] = {}
+                call_ids: list[str] = []
+                for row in kept_callers:
+                    msg = _row_to_message(row)
+                    if msg is None:
+                        continue
+                    by_seq[int(msg["sequence"])] = msg
+                    for tc in msg.get("tool_calls") or ():
+                        cid = str(tc.get("id") or "") if isinstance(tc, Mapping) else ""
+                        if cid:
+                            call_ids.append(cid)
+                if delta and since is not None:
+                    new_results = await conn.fetch(
+                        _SELECT_AGENT_TOOL_RESULTS_SINCE,
+                        owner,
+                        run_uuid,
+                        session_uuid,
+                        since,
+                        cap * 4,
+                    )
+                    missing_caller_ids: list[str] = []
+                    for row in new_results:
+                        msg = _row_to_message(row)
+                        if msg is None:
+                            continue
+                        by_seq[int(msg["sequence"])] = msg
+                        cid = str(msg.get("tool_call_id") or "")
+                        if cid and cid not in call_ids:
+                            missing_caller_ids.append(cid)
+                    if missing_caller_ids:
+                        extra_callers = await conn.fetch(
+                            _SELECT_AGENT_CALLERS_BY_CALL_IDS,
+                            owner,
+                            run_uuid,
+                            session_uuid,
+                            missing_caller_ids,
+                        )
+                        for row in extra_callers:
+                            msg = _row_to_message(row)
+                            if msg is not None:
+                                by_seq.setdefault(int(msg["sequence"]), msg)
+                if call_ids:
+                    result_rows = await conn.fetch(
+                        _SELECT_AGENT_TOOL_RESULTS_BY_CALL_IDS,
+                        owner,
+                        run_uuid,
+                        session_uuid,
+                        list(dict.fromkeys(call_ids)),
+                    )
+                    for row in result_rows:
+                        msg = _row_to_message(row)
+                        if msg is not None:
+                            by_seq[int(msg["sequence"])] = msg
+                messages = [by_seq[seq] for seq in sorted(by_seq)]
+                oldest_caller_seq = int(kept_callers[0]["sequence"]) if kept_callers else None
+                next_before = None if delta or not shortened else oldest_caller_seq
+                return tuple(messages), next_before
+
+            if activity_filter == "failed":
+                failed_rows = await conn.fetch(
+                    _SELECT_AGENT_TRANSCRIPT_FAILED_RESULTS,
+                    owner,
+                    run_uuid,
+                    session_uuid,
+                    before,
+                    since,
+                    cap + 1,
+                )
+                ordered_failed = list(reversed(failed_rows)) if not delta else list(failed_rows)
+                shortened = len(ordered_failed) > cap
+                kept_failed = (
+                    ordered_failed[:cap]
+                    if delta
+                    else (ordered_failed[1:] if shortened else ordered_failed)
+                )
+                by_seq = {}
+                failed_call_ids: set[str] = set()
+                for row in kept_failed:
+                    msg = _row_to_message(row)
+                    if msg is None:
+                        continue
+                    by_seq[int(msg["sequence"])] = msg
+                    cid = str(msg.get("tool_call_id") or "")
+                    if cid:
+                        failed_call_ids.add(cid)
+                if failed_call_ids:
+                    caller_rows = await conn.fetch(
+                        _SELECT_AGENT_CALLERS_BY_CALL_IDS,
+                        owner,
+                        run_uuid,
+                        session_uuid,
+                        sorted(failed_call_ids),
+                    )
+                    for row in caller_rows:
+                        msg = _row_to_message(row)
+                        if msg is None:
+                            continue
+                        # Keep only the failed tool calls from this parallel turn so sibling
+                        # succeeded calls without results here are not misrendered as failed.
+                        raw_tcs = msg.get("tool_calls") or ()
+                        trimmed_tcs = [
+                            tc
+                            for tc in raw_tcs
+                            if isinstance(tc, Mapping)
+                            and str(tc.get("id") or "") in failed_call_ids
+                        ]
+                        if trimmed_tcs:
+                            cleaned = {k: v for k, v in msg.items() if k != "reasoning"}
+                            by_seq[int(msg["sequence"])] = {
+                                **cleaned,
+                                "content": "",
+                                "tool_calls": trimmed_tcs,
+                            }
+                messages = [by_seq[seq] for seq in sorted(by_seq)]
+                oldest_failed_seq = int(kept_failed[0]["sequence"]) if kept_failed else None
+                next_before = None if delta or not shortened else oldest_failed_seq
+                return tuple(messages), next_before
+
+            return (), None
+
+        return await self._run_read(_operation)
+
     async def load_agent_transcript_entry(
         self,
         *,
@@ -3818,6 +4055,12 @@ class PGRunStore(
                     if isinstance(raw_calls, list)
                     else ()
                 )
+                raw_fps = _json_value(row["tool_call_fingerprints"])
+                call_fingerprints = (
+                    {str(k): str(v) for k, v in raw_fps.items() if k and v}
+                    if isinstance(raw_fps, Mapping)
+                    else {}
+                )
                 steps.append(
                     {
                         "session_id": str(row["session_id"]),
@@ -3833,6 +4076,7 @@ class PGRunStore(
                         "failed": bool(row["failed"]),
                         "degraded": bool(row["degraded"]),
                         "tool_call_ids": call_ids,
+                        "tool_call_fingerprints": call_fingerprints,
                     }
                 )
             return tuple(steps)

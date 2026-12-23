@@ -61,6 +61,7 @@ from dlightrag.application.policies.service import (
     RuntimePolicies,
 )
 from dlightrag.application.privacy import Privacy
+from dlightrag.application.provenance import RunAttestationCache
 from dlightrag.application.retrieval.service import RetrievalService
 from dlightrag.application.runs import RunService
 from dlightrag.application.schedules.service import ScheduleService
@@ -205,6 +206,9 @@ class _UnprotectedSkills(SkillProtection):
     def mask(self, text: str) -> str:
         return text
 
+    async def ensure_index(self) -> ProtectedTextIndex:
+        return ProtectedTextIndex.empty()
+
 
 class _ApplicationDouble(NonCallableMagicMock):
     """Admits Application's public attributes and builds each on first access."""
@@ -234,6 +238,8 @@ class _ApplicationDouble(NonCallableMagicMock):
         name = str(kwargs.get("_new_name"))
         if name == "skill_protection":
             return _UnprotectedSkills()
+        if name == "attestation_cache":
+            return RunAttestationCache()
         if name in _SERVICE_TYPES:
             return _ServiceDouble(spec_set=_SERVICE_TYPES[name], **kwargs)
         if _is_method(Application, name):

@@ -600,6 +600,7 @@ export const templates: Record<
   'settings.privacy.retry': '重试',
   'settings.privacy.saveFailed': '无法保存隐私设置。',
   'settings.privacy.contribute': '用我的会话来改进 DlightRAG',
+  'settings.privacy.contributeOn': '已开启：你的会话可能会被用于评估和训练模型',
   'settings.privacy.contributeSince': str`${0} 及之后发起的会话可能会被用于评估和训练模型`,
   'settings.privacy.contributeOff': '已关闭：DlightRAG 不会用你的会话来评估或训练模型',
   'settings.privacy.includesTerm': '可能包含',
@@ -607,7 +608,7 @@ export const templates: Record<
   'settings.privacy.excludesTerm': '绝不包含',
   'settings.privacy.excludes': '你的代理账号的密码和你的连接的密钥。',
   'settings.privacy.worksTerm': '生效方式',
-  'settings.privacy.works': '适用于你开启之后发起的会话，关闭后立即停止。',
+  'settings.privacy.works': '默认开启。关闭后立即停止；重新开启后仅适用于重新开启之后发起的会话。',
   // Models (the administrator's page: Connections, Roles, History)
   'models.title': '模型',
   'models.paneConnections': '连接',

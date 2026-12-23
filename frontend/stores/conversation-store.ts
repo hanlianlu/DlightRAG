@@ -48,12 +48,16 @@ const browserConversationApi: ConversationApi = {
   deleteAll: deleteAllConversations,
 };
 
+const HISTORY_CACHE_LIMIT = 20;
+
 /** Route-selected conversation data and its async lifecycle. */
 export class ConversationStore extends Store {
   readonly #api: ConversationApi;
   #conversations: ConversationSummary[] = [];
   #activeConversationId: string | null = null;
   #history: ConversationHistory | null = null;
+  /** Bounded LRU cache of loaded conversation histories for instant stale-while-revalidate switching. */
+  readonly #historyCache = new Map<string, ConversationHistory>();
   /** Commands the server executed for a conversation whose history is not loaded yet. The next
    *  history page states them again; keeping them here means a command posted into a view that is
    *  open but not read does not disappear until the page arrives. */
@@ -179,17 +183,27 @@ export class ConversationStore extends Store {
     options: {showLoading?: boolean; preserveOnError?: boolean} = {},
   ): Promise<ConversationOpenResult> {
     const sameConversation = this.#activeConversationId === conversationId;
-    const hadHistory = sameConversation && this.#history !== null;
+    const cached = sameConversation ? this.#history : (this.#historyCache.get(conversationId) ?? null);
+    const hadHistory = cached !== null;
     const showing = sameConversation && this.#viewState === 'ready';
+    const restoredFromCache = !sameConversation && cached !== null;
     // A refresh in place keeps an older page the reader already asked for.
-    this.#abortView({keepOlderMessages: hadHistory});
+    this.#abortView({keepOlderMessages: sameConversation && this.#history !== null});
     const signal = this.#viewRead.start();
     this.#activeConversationId = conversationId;
-    if (!sameConversation) {
+    if (restoredFromCache) {
+      this.#history = cached;
+      this.#olderMessages.reset(cached.nextCursor ?? null);
+      this.#viewState = 'ready';
+      this.#publishView();
+    } else if (!sameConversation) {
       this.#history = null;
       this.#olderMessages.reset(null);
-    }
-    if (options.showLoading !== false) {
+      if (options.showLoading !== false) {
+        this.#viewState = 'loading';
+        this.#publishView();
+      }
+    } else if (options.showLoading !== false && !hadHistory) {
       this.#viewState = 'loading';
       this.#publishView();
     }
@@ -200,16 +214,18 @@ export class ConversationStore extends Store {
       if (recent.conversation.conversationId !== conversationId) {
         throw new Error('conversation history response changed conversation identity');
       }
-      const replaceHistory = sameConversation && this.#history !== null
-        && this.#recentPageHasGap(this.#history.turns, recent.turns);
-      const turns = sameConversation && this.#history !== null && !replaceHistory
-        ? this.#mergeTurns(this.#history.turns, recent.turns, true)
+      const base = this.#history !== null && this.#history.conversation.conversationId === conversationId
+        ? this.#history
+        : null;
+      const replaceHistory = base !== null && this.#recentPageHasGap(base.turns, recent.turns);
+      const turns = base !== null && !replaceHistory
+        ? this.#mergeTurns(base.turns, recent.turns, true)
         : this.#mergeTurns([], recent.turns, true);
       // Commands share the turns' ordering space and arrive on the same page. A refresh that joins the
       // loaded range keeps the commands already read; one that opens a gap drops them with the turns.
       // A command posted before the conversation's history was ever read is waiting here to join it.
-      const heldCommands = sameConversation && this.#history !== null && !replaceHistory
-        ? this.#history.commands ?? []
+      const heldCommands = base !== null && !replaceHistory
+        ? base.commands ?? []
         : [];
       const pendingCommands = this.#unloadedCommands.get(conversationId) ?? [];
       this.#unloadedCommands.delete(conversationId);
@@ -219,18 +235,19 @@ export class ConversationStore extends Store {
       ]);
       // A refresh that joins the loaded range keeps paging from its oldest
       // page, and any older page in flight still extends it.
-      const nextCursor = hadHistory && !replaceHistory
-        ? this.#history?.nextCursor ?? null
+      const nextCursor = base !== null && !replaceHistory
+        ? base.nextCursor ?? null
         : recent.nextCursor ?? null;
       // Messages share the ordering space too and arrive on the same page, a window of it each.
       const messages = this.#mergeMessages(
-        sameConversation && this.#history !== null && !replaceHistory
-          ? this.#history.messages
+        base !== null && !replaceHistory
+          ? base.messages
           : [],
         recent.messages,
       );
       this.#history = {...recent, turns, commands, messages, nextCursor};
-      if (!hadHistory || replaceHistory) this.#olderMessages.reset(nextCursor);
+      this.#cacheHistory(conversationId, this.#history);
+      if (base === null || replaceHistory) this.#olderMessages.reset(nextCursor);
       this.#activeConversationId = conversationId;
       this.#upsertHead(recent.conversation);
       this.#viewState = 'ready';
@@ -240,6 +257,7 @@ export class ConversationStore extends Store {
       if (isAbortError(error) || !this.#viewRead.isCurrent(signal)) return 'stale';
       if (this.#isRouteUnavailable(error)) {
         this.#removeSummary(conversationId);
+        this.#historyCache.delete(conversationId);
         this.#history = null;
         this.#olderMessages.reset(null);
         this.#activeConversationId = conversationId;
@@ -249,8 +267,8 @@ export class ConversationStore extends Store {
       }
       // An adopted conversation is ready with its live answer on screen and no
       // loaded history; a failed refresh leaves that view alone, as it leaves a
-      // loaded history alone.
-      if (options.preserveOnError && showing) {
+      // loaded or cached history alone.
+      if ((options.preserveOnError && showing) || restoredFromCache) {
         return 'error';
       }
       this.#history = null;
@@ -275,6 +293,7 @@ export class ConversationStore extends Store {
         messages: this.#mergeMessages(this.#history.messages, older.messages),
         nextCursor: older.nextCursor,
       };
+      this.#cacheHistory(older.conversation.conversationId, this.#history);
       this.#upsertHead(older.conversation);
     });
   }
@@ -288,8 +307,16 @@ export class ConversationStore extends Store {
         ...this.#history,
         commands: this.#mergeCommands(this.#history.commands ?? [], [command]),
       };
+      this.#cacheHistory(conversationId, this.#history);
       this.#publishView();
       return;
+    }
+    const cached = this.#historyCache.get(conversationId);
+    if (cached !== undefined) {
+      this.#cacheHistory(conversationId, {
+        ...cached,
+        commands: this.#mergeCommands(cached.commands ?? [], [command]),
+      });
     }
     const waiting = this.#unloadedCommands.get(conversationId) ?? [];
     this.#unloadedCommands.set(
@@ -327,11 +354,17 @@ export class ConversationStore extends Store {
   ): Promise<ConversationMutationResult> {
     return this.#mutate(async () => {
       try {
-        this.#upsert(await this.#api.rename(conversationId, title, signal));
+        const renamed = await this.#api.rename(conversationId, title, signal);
+        this.#upsert(renamed);
+        const cached = this.#historyCache.get(conversationId);
+        if (cached !== undefined) {
+          this.#cacheHistory(conversationId, {...cached, conversation: renamed});
+        }
         return 'ok';
       } catch (error) {
         if (!this.#isMissing(error)) return 'error';
         this.#removeSummary(conversationId);
+        this.#historyCache.delete(conversationId);
         if (this.#activeConversationId === conversationId) {
           this.#abortView();
           this.#history = null;
@@ -360,6 +393,7 @@ export class ConversationStore extends Store {
         result = 'missing';
       }
       this.#removeSummary(conversationId);
+      this.#historyCache.delete(conversationId);
       this.#unloadedCommands.delete(conversationId);
       if (this.#activeConversationId === conversationId) {
         this.#abortView();
@@ -382,6 +416,7 @@ export class ConversationStore extends Store {
         return 'error';
       }
       this.#conversations = [];
+      this.#historyCache.clear();
       this.#unloadedCommands.clear();
       this.openNew();
       return 'ok';
@@ -391,6 +426,17 @@ export class ConversationStore extends Store {
   dispose(): void {
     this.#listPages.cancel();
     this.#abortView();
+    this.#historyCache.clear();
+  }
+
+  #cacheHistory(conversationId: string, entry: ConversationHistory): void {
+    this.#historyCache.delete(conversationId);
+    this.#historyCache.set(conversationId, entry);
+    while (this.#historyCache.size > HISTORY_CACHE_LIMIT) {
+      const oldest = this.#historyCache.keys().next().value;
+      if (oldest !== undefined) this.#historyCache.delete(oldest);
+      else break;
+    }
   }
 
   async #mutate(

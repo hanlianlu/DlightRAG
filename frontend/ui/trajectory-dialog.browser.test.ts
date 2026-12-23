@@ -390,7 +390,11 @@ describe('Wide Trajectory Inspector dialog', () => {
       page: () => roster([childRow], null, 'succeeded'),
       transcript: () => activityPage([
         {role: 'assistant', reasoning: 'All checks clean.', content: 'Done cleanly.'},
-      ], {running: false, nextBefore: 1}),
+      ], {
+        running: false,
+        nextBefore: 1,
+        counts: {all: 12, tools: 5, thinking: 1, failed: 0, compaction: 0},
+      }),
     });
     const source = sourceFor('run-1', answeredTurn({state: 'succeeded'})).source;
     const host = document.createElement('dl-trajectory-dialog') as DlTrajectoryDialog;

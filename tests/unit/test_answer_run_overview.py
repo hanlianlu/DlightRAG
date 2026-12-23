@@ -222,6 +222,24 @@ def test_findings_are_capped_and_the_total_states_the_rest() -> None:
     assert narrowed_total == FINDINGS_MAX + 5
 
 
+def test_findings_prioritize_failures_and_delivery_ahead_of_repeats_when_capped() -> None:
+    repeated = [_step(second=i, sequence=i + 1, subject="a.md") for i in range(10)]
+    late_fail = _step(second=11, sequence=12, subject="b.md", failed=True)
+    late_delivery = _step(second=12, sequence=13, kind="delivery", name=None)
+    steps = [*repeated, late_fail, late_delivery]
+    marks = {
+        **{(step.agent, step.sequence): ("repeated",) for step in repeated},
+        (late_fail.agent, late_fail.sequence): ("failed",),
+    }
+
+    findings, total = findings_of(steps, marks, limit=4)
+
+    assert total == 12
+    assert len(findings) == 4
+    # Late failure and delivery warning are preserved ahead of lower-severity repeats, in merge order.
+    assert [finding.sequence for finding in findings] == [1, 2, 12, 13]
+
+
 def test_an_excerpt_is_the_first_stripped_line_bounded() -> None:
     assert excerpt_of("  the first line  \n second line") == "the first line"
     assert excerpt_of("x" * 500) == "x" * FINDING_EXCERPT_MAX_CHARS

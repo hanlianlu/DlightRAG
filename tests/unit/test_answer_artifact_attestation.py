@@ -26,9 +26,11 @@ from dlightrag.application.provenance import (
     ArtifactAttestationResponse,
     MissingRead,
     RecordedToolCall,
+    RunAttestationCache,
     SkillContract,
     attest_projected_artifacts,
     derive_run_attestation,
+    run_attestation,
     stamp_projected_artifacts,
     tool_calls_from_events,
 )
@@ -1219,3 +1221,33 @@ async def test_the_whole_path_reads_a_run_recorded_before_activations_as_undeter
     # The verdict is "the Skill declares no verifier", which publishes no record; had it been
     # judged from the old window facts, the skipped card would be drawn here as "not read".
     assert stamped["artifacts"][0]["attestation"] is None
+
+
+async def test_run_attestation_cache_reuses_settled_verdict_without_rescanning(
+    test_config: DlightragConfig,
+) -> None:
+    class _CountingReader(_Reader):
+        def __init__(self, *events: Any) -> None:
+            super().__init__(*events)
+            self.scans = 0
+
+        def subscribe(
+            self, *, owner_id: str, run_id: str, after_sequence: int = 0
+        ) -> AsyncIterator[RunEvent]:
+            self.scans += 1
+            return super().subscribe(
+                owner_id=owner_id, run_id=run_id, after_sequence=after_sequence
+            )
+
+    reader = _CountingReader(*_load_events("c1", _READER_SKILL))
+    cache = RunAttestationCache()
+
+    first = await run_attestation(
+        runs=reader, config=test_config, owner_id="owner-1", run_id=_RUN_ID, cache=cache
+    )
+    second = await run_attestation(
+        runs=reader, config=test_config, owner_id="owner-1", run_id=_RUN_ID, cache=cache
+    )
+
+    assert first == second
+    assert reader.scans == 1

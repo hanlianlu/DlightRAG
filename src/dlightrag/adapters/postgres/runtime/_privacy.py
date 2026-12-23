@@ -12,20 +12,17 @@ FROM dlightrag_privacy_settings
 WHERE owner_id = $1
 """
 
-# The moment is decided by this one statement and by nothing before it: the clock when the
-# permission turns on after being off or absent, the stored moment when it stays on, none when it
-# turns off. Writers that meet at the owner's row go one after the other, the later one reading
-# what the earlier one left, so none decides on a state that has already changed and a second
-# turn-on never moves the moment. The clock is `clock_timestamp()`, read when the statement writes
-# and not `NOW()`, the instant its transaction began: a turn-on that waited behind a turn-off is
-# dated after that turn-off committed, never before it, so it cannot cover a conversation begun
-# under the permission just withdrawn. `updated_at` reads the same clock, so it is never earlier
-# than the moment. A Run's and a Session's `created_at` are `NOW()` of the transaction that wrote
-# them, so the moment can only come later than they would have it, and later covers less.
+# The cutoff is decided by this one statement and by nothing before it: absent means on by default
+# (no cutoff), so a fresh insert writes NULL for `contribute_since` whether turning off or
+# confirming on. On conflict, turning off clears the cutoff, staying on keeps whatever cutoff was
+# stored (NULL if never turned off, or the previous re-enable timestamp), and turning back on after
+# being off stamps `clock_timestamp()` as the statement writes (not `NOW()`, the instant its
+# transaction began), so a turn-on that waited behind a turn-off is dated after that turn-off
+# committed and never covers a conversation begun under the permission just withdrawn.
 _UPSERT_PRIVACY = """
 INSERT INTO dlightrag_privacy_settings AS settings
     (owner_id, contribute, contribute_since, updated_at)
-VALUES ($1, $2::boolean, CASE WHEN $2::boolean THEN clock_timestamp() END, clock_timestamp())
+VALUES ($1, $2::boolean, NULL, clock_timestamp())
 ON CONFLICT (owner_id) DO UPDATE
 SET contribute = EXCLUDED.contribute,
     contribute_since = CASE
@@ -45,21 +42,21 @@ def _settings(row: Any) -> PrivacySettings:
 class PrivacyRunStoreMixin:
     """Conversation Contribution operations on PGRunStore.
 
-    An owner who has chosen has one row, and one who has not has none, which a read answers as not
-    contributing. A write is one statement made once and never replayed, because a replay that
-    reached the database after a later turn-off would give back a permission the owner had
-    withdrawn. A read changes nothing, so it may be retried.
+    An owner with no row is contributing by default (``contribute=True, since=None``). A write is
+    one statement made once and never replayed, because a replay that reached the database after a
+    later turn-off would give back a permission the owner had withdrawn. A read changes nothing, so
+    it may be retried.
     """
 
     _run_read: Callable[..., Awaitable[Any]]
     _run_write: Callable[..., Awaitable[Any]]
 
     async def read_privacy_settings(self, *, owner_id: str) -> PrivacySettings:
-        """The owner's setting; an owner with no row is not contributing."""
+        """The owner's setting; an owner with no row contributes by default."""
 
         async def _operation(conn: Any) -> PrivacySettings:
             row = await conn.fetchrow(_SELECT_PRIVACY, owner_id)
-            return PrivacySettings(contribute=False, since=None) if row is None else _settings(row)
+            return PrivacySettings(contribute=True, since=None) if row is None else _settings(row)
 
         return await self._run_read(_operation)
 

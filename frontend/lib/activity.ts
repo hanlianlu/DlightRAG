@@ -396,6 +396,18 @@ export function joinActivity(
   return [...shown.filter((message) => message.sequence < first.sequence), ...newest];
 }
 
+/** Merge two transcript message slices by sequence (second wins on collision), ordered oldest first. */
+export function mergeActivityMessages(
+  first: readonly ActivityMessage[],
+  second: readonly ActivityMessage[],
+): ActivityMessage[] {
+  const bySequence = new Map<number, ActivityMessage>(
+    first.map((message) => [message.sequence, message]),
+  );
+  for (const message of second) bySequence.set(message.sequence, message);
+  return [...bySequence.values()].sort((a, b) => a.sequence - b.sequence);
+}
+
 /** The list a reader ends on: what the agent concluded, said once, after the work it did. The
  *  conclusion takes over the say step it folds, and the reasoning that produced its words with it. */
 function concluded(steps: ActivityStep[], context: ActivityContext): ActivityStep[] {

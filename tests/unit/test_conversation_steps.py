@@ -81,25 +81,11 @@ class SessionedStore(FakeRunStore):
         super().__init__(**kwargs)
         self.by_session: dict[str | None, tuple[Mapping[str, Any], ...]] = {}
 
-    async def load_agent_transcript(  # type: ignore[override]
-        self,
-        *,
-        owner_id: str,
-        run_id: str,
-        session_id: str | None,
-        limit: int,
-        before: int | None = None,
-        scope: str = "run",
-        since: int | None = None,
-    ) -> tuple[Mapping[str, Any], ...]:
-        if owner_id != ANSWER_OWNER or run_id != self._run.run_id:
-            return ()
+    def _session_transcript_rows(self, session_id: str | None) -> tuple[Mapping[str, Any], ...]:
         wanted = (
             SESSION["agent_session_id"] if session_id == SESSION["agent_session_id"] else session_id
         )
-        rows = self.by_session.get(wanted, ())
-        rows = rows if before is None else tuple(row for row in rows if row["sequence"] < before)
-        return rows[-limit:]
+        return self.by_session.get(wanted, ())
 
 
 class History:

@@ -291,3 +291,60 @@ it('keeps no clock once the child on show has settled', async () => {
 
   expect(ticks.size).to.equal(0);
 });
+
+it('shows global tab counts from the server and fetches filtered pages across the whole agent', async () => {
+  const requests = serve({
+    transcript: (_agent, _before, _since, filter) => {
+      const counts = {all: 290, tools: 186, thinking: 104, failed: 5, compaction: 0};
+      if (filter === 'failed') {
+        return Response.json({
+          messages: [
+            {
+              sequence: 10, role: 'assistant', content: '',
+              tool_calls: [{id: 'c-old', name: 'bash', subject: 'pytest'}],
+              at: '2026-08-12T12:00:10Z',
+            },
+            {
+              sequence: 11, role: 'tool', content: 'Traceback: boom',
+              tool_call_id: 'c-old', name: 'bash', is_error: true,
+              at: '2026-08-12T12:00:11Z',
+            },
+          ],
+          next_before: null,
+          running: false,
+          counts,
+        });
+      }
+      return Response.json({
+        messages: [
+          {
+            sequence: 289, role: 'assistant', content: '', reasoning: 'Thinking hard.',
+            tool_calls: [{id: 'c-new', name: 'read', subject: 'a.md'}],
+            at: '2026-08-12T12:10:00Z',
+          },
+          {
+            sequence: 290, role: 'tool', content: 'ok',
+            tool_call_id: 'c-new', name: 'read', is_error: false,
+            at: '2026-08-12T12:10:01Z',
+          },
+        ],
+        next_before: 289,
+        running: false,
+        counts,
+      });
+    },
+  });
+  const session = mountSession(sourceFor().source, 'main', listed('main', {status: 'succeeded'}));
+  await waitFor(() => session.querySelector('[data-activity-filter="failed"]') !== null);
+
+  expect(session.querySelector('[data-activity-filter="all"]')!.textContent!.trim()).to.equal('All (290)');
+  expect(session.querySelector('[data-activity-filter="tools"]')!.textContent!.trim()).to.equal('Tools (186)');
+  expect(session.querySelector('[data-activity-filter="thinking"]')!.textContent!.trim()).to.equal('Thinking (104)');
+  expect(session.querySelector('[data-activity-filter="failed"]')!.textContent!.trim()).to.equal('Failed (5)');
+
+  session.querySelector<HTMLButtonElement>('[data-activity-filter="failed"]')!.click();
+  await waitFor(() => transcriptReads(requests).some((req) => req.search.includes('filter=failed')));
+  await waitFor(() => text(session).includes('Traceback: boom'));
+  // Filtered view loaded all failures with no remaining older pages, so the partial-scope hint disappears.
+  expect(session.querySelector('[data-activity-scope]') === null).to.equal(true);
+});

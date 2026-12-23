@@ -320,6 +320,29 @@ class ChildObservation:
 ACTIVITY_PAGE_DEFAULT_LIMIT = 30
 ACTIVITY_PAGE_MAX_LIMIT = 50
 
+ActivityFilter = Literal["all", "tools", "thinking", "failed", "compaction"]
+ACTIVITY_FILTERS: frozenset[str] = frozenset({"all", "tools", "thinking", "failed", "compaction"})
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityCounts:
+    """Whole-agent step counts across the entire Run, independent of the loaded page slice."""
+
+    all: int
+    tools: int
+    thinking: int
+    failed: int
+    compaction: int
+
+    def payload(self) -> dict[str, int]:
+        return {
+            "all": self.all,
+            "tools": self.tools,
+            "thinking": self.thinking,
+            "failed": self.failed,
+            "compaction": self.compaction,
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class ActivityPage:
@@ -328,18 +351,24 @@ class ActivityPage:
     The page holds the newest messages older than the caller's cursor. ``next_before`` is the
     cursor of the next older page, or None when this page reaches the start. ``running`` says
     whether the Session's agent is still working, so a call without a result is in flight.
+    ``counts`` carries the whole-agent totals across every filter category so filter tabs always
+    reflect the entire agent rather than the currently loaded page.
     """
 
     messages: tuple[Mapping[str, Any], ...]
     next_before: int | None
     running: bool
+    counts: ActivityCounts | None = None
 
     def payload(self) -> dict[str, Any]:
-        return {
+        body: dict[str, Any] = {
             "messages": [dict(item) for item in self.messages],
             "next_before": self.next_before,
             "running": self.running,
         }
+        if self.counts is not None:
+            body["counts"] = self.counts.payload()
+        return body
 
 
 class AnswerRequestError(ApplicationInputError):
@@ -422,6 +451,26 @@ class AnswerRunRepository(AnswerRunAcceptor[RuntimeRunCreation], Protocol):
         scope: TranscriptScope = ...,
         since: int | None = None,
     ) -> tuple[Mapping[str, Any], ...]: ...
+
+    async def load_agent_transcript_counts(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        session_id: str,
+    ) -> Mapping[str, int]: ...
+
+    async def load_agent_transcript_filtered(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        session_id: str,
+        activity_filter: str,
+        limit: int,
+        before: int | None = None,
+        since: int | None = None,
+    ) -> tuple[tuple[Mapping[str, Any], ...], int | None]: ...
 
     async def load_agent_transcript_entry(
         self,

@@ -2869,7 +2869,7 @@ async def test_run_overview_states_the_whole_run_agents_and_findings() -> None:
         "delivery": 1,
     }
     assert overview.totals.decisions == 2
-    assert overview.totals.marks == {"failed": 1, "degraded": 0, "repeated": 2, "redirect": 0}
+    assert overview.totals.marks == {"failed": 1, "degraded": 0, "repeated": 1, "redirect": 0}
     assert overview.totals.tool_time_ms == 3_000
     main, child = overview.agents
     assert (main.agent, main.label, main.order) == ("main", "main", 0)
@@ -2889,7 +2889,7 @@ async def test_run_overview_states_the_whole_run_agents_and_findings() -> None:
         ("delivery", 4),
     ]
     first, repeated, delivery = overview.findings
-    assert first.marks == ("failed", "repeated")
+    assert first.marks == ("failed",)
     assert first.session_id == _MAIN_SESSION
     assert MASK_PLACEHOLDER in first.excerpt
     assert _PROTECTED_PARAGRAPH not in first.excerpt
@@ -3068,8 +3068,8 @@ async def test_search_run_steps_pages_matches_and_marks_them_from_the_whole_run(
     ]
     assert head.has_older is True
     assert head.matched == 3
-    # The page is marked by the whole Run: both halves of the repeat are marked on one page.
-    assert head.marks[("main", 2)] == ("repeated",)
+    # The page is marked by the whole Run: only the repeating call carries the repeated mark.
+    assert ("main", 2) not in head.marks
     assert head.marks[("main", 3)] == ("repeated",)
     assert [step.content for step in head.page] == ["two files", "two files again"]
     boundary = RunTimelinePosition(

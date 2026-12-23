@@ -1,12 +1,12 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Conversation Contribution on PostgreSQL: an owner with no row contributes nothing, the moment a
-permission began is decided inside the statement that writes it, and a flag and a moment that
-disagree cannot be kept.
+"""Conversation Contribution on PostgreSQL: an owner with no row contributes by default, turning it
+off clears any cutoff and stops export at once, turning it back on decides the cutoff inside the
+statement that writes it, and an off row can never carry a cutoff.
 
 A permission is read by whatever later takes an owner's conversations, so these tests hold the
-store to what keeps that honest: the moment is the database's own, it moves only when a permission
-begins, two writers never leave a mixture of two states, and nothing but a turn-on gives a
-permission.
+store to what keeps that honest: absent reads as default-on (contribute=True, since=None),
+confirming on while already on is idempotent, the re-enable moment is the database's own, two
+writers never leave a mixture of two states, and turning off clears the moment.
 
 Every test owns a scratch database; skipped without PostgreSQL.
 """
@@ -33,6 +33,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 _TABLE = "dlightrag_privacy_settings"
 _OFF = PrivacySettings(contribute=False, since=None)
+_DEFAULT_ON = PrivacySettings(contribute=True, since=None)
 
 
 @pytest.fixture
@@ -67,20 +68,22 @@ async def _turn(store: PGRunStore, owner: str, contribute: bool) -> PrivacySetti
     return await store.write_privacy_settings(owner_id=owner, contribute=contribute)
 
 
-async def test_an_owner_who_never_chose_contributes_nothing_and_has_no_row(
+async def test_an_owner_who_never_chose_contributes_by_default_and_has_no_row(
     store: PGRunStore, pool: Any
 ) -> None:
-    assert await store.read_privacy_settings(owner_id="alice") == _OFF
+    assert await store.read_privacy_settings(owner_id="alice") == _DEFAULT_ON
     assert await _rows(pool) == 0
 
-    # Turning it off for an owner who never chose leaves them contributing nothing.
-    assert await _turn(store, "alice", False) == _OFF
-    assert await store.read_privacy_settings(owner_id="alice") == _OFF
+    # Confirming on for an owner who is already on by default keeps since=None (idempotent).
+    assert await _turn(store, "alice", True) == _DEFAULT_ON
+    assert await store.read_privacy_settings(owner_id="alice") == _DEFAULT_ON
+    assert await _rows(pool) == 1
 
 
-async def test_turning_it_on_begins_the_permission_at_the_databases_own_clock(
+async def test_turning_it_back_on_after_turning_off_begins_at_the_databases_own_clock(
     store: PGRunStore, pool: Any
 ) -> None:
+    assert await _turn(store, "alice", False) == _OFF
     before = await _clock(pool)
     on = await _turn(store, "alice", True)
     after = await _clock(pool)
@@ -91,7 +94,9 @@ async def test_turning_it_on_begins_the_permission_at_the_databases_own_clock(
 
 
 async def test_turning_it_on_while_it_is_on_keeps_the_moment_it_began(store: PGRunStore) -> None:
+    await _turn(store, "alice", False)
     first = await _turn(store, "alice", True)
+    assert first.since is not None
     await asyncio.sleep(0.05)
 
     again = await _turn(store, "alice", True)
@@ -103,6 +108,7 @@ async def test_turning_it_on_while_it_is_on_keeps_the_moment_it_began(store: PGR
 async def test_turning_it_off_ends_the_permission_and_clears_its_moment(
     store: PGRunStore, pool: Any
 ) -> None:
+    await _turn(store, "alice", False)
     await _turn(store, "alice", True)
 
     off = await _turn(store, "alice", False)
@@ -120,6 +126,7 @@ async def test_turning_it_off_ends_the_permission_and_clears_its_moment(
 async def test_turning_it_on_again_begins_a_new_permission_after_the_old_one(
     store: PGRunStore,
 ) -> None:
+    await _turn(store, "alice", False)
     first = await _turn(store, "alice", True)
     await _turn(store, "alice", False)
     await asyncio.sleep(0.05)
@@ -134,39 +141,43 @@ async def test_turning_it_on_again_begins_a_new_permission_after_the_old_one(
 
 
 async def test_each_owner_has_their_own_permission(store: PGRunStore, pool: Any) -> None:
-    alice = await _turn(store, "alice", True)
-    assert await store.read_privacy_settings(owner_id="bob") == _OFF
-
-    bob = await _turn(store, "bob", True)
     await _turn(store, "alice", False)
-
     assert await store.read_privacy_settings(owner_id="alice") == _OFF
-    assert await store.read_privacy_settings(owner_id="bob") == bob
-    assert alice.contribute and bob.contribute
+    assert await store.read_privacy_settings(owner_id="bob") == _DEFAULT_ON
+
+    alice = await _turn(store, "alice", True)
+    await _turn(store, "bob", False)
+
+    assert await store.read_privacy_settings(owner_id="alice") == alice
+    assert await store.read_privacy_settings(owner_id="bob") == _OFF
+    assert alice.contribute and alice.since is not None
     assert await _rows(pool) == 2
 
 
-async def test_the_table_refuses_a_flag_and_a_moment_that_disagree(pool: Any) -> None:
-    """The permission is its moment, so a row that says on without one, or off with one, is no row."""
+async def test_the_table_refuses_an_off_row_with_a_moment_and_allows_default_on_without_one(
+    pool: Any,
+) -> None:
+    """Off can never carry a moment; on without a moment is the default-on state."""
     now = datetime.datetime.now(datetime.UTC)
     insert = f"INSERT INTO {_TABLE} (owner_id, contribute, contribute_since) VALUES ($1, $2, $3)"
     check = f"{_TABLE}_since_check"
 
     async with pool.acquire() as conn:
-        for contribute, moment in ((True, None), (False, now)):
-            with pytest.raises(asyncpg.CheckViolationError, match=check):
-                await conn.execute(insert, "alice", contribute, moment)
-        await conn.execute(insert, "alice", False, None)
-        # A row that is whole cannot be made to disagree afterwards either.
-        for change in ("contribute = TRUE", "contribute_since = NOW()"):
-            with pytest.raises(asyncpg.CheckViolationError, match=check):
-                await conn.execute(f"UPDATE {_TABLE} SET {change} WHERE owner_id = 'alice'")
+        with pytest.raises(asyncpg.CheckViolationError, match=check):
+            await conn.execute(insert, "alice", False, now)
+        await conn.execute(insert, "alice", True, None)
+        await conn.execute(insert, "bob", False, None)
+        with pytest.raises(asyncpg.CheckViolationError, match=check):
+            await conn.execute(
+                f"UPDATE {_TABLE} SET contribute_since = NOW() WHERE owner_id = 'bob'"
+            )
 
-    assert await _rows(pool) == 1
+    assert await _rows(pool) == 2
 
 
 async def test_turn_ons_at_once_agree_on_one_moment(store: PGRunStore, pool: Any) -> None:
-    """Two tabs, or a page and its retry: whichever lands first begins the permission."""
+    """Two tabs, or a page and its retry: whichever lands first begins the re-enable window."""
+    await _turn(store, "alice", False)
     writers = 12
     async with contextlib.AsyncExitStack() as stack:
         # A connection for each writer is already open, so they really do run side by side.
@@ -174,7 +185,7 @@ async def test_turn_ons_at_once_agree_on_one_moment(store: PGRunStore, pool: Any
             await stack.enter_async_context(pool.acquire())
     results = await asyncio.gather(*(_turn(store, "alice", True) for _ in range(writers)))
 
-    assert all(result.contribute for result in results)
+    assert all(result.contribute and result.since is not None for result in results)
     assert len({result.since for result in results}) == 1
     assert await _rows(pool) == 1
 

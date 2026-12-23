@@ -705,6 +705,8 @@ export class DlRunOverview extends LightElement {
         ? this.#qualityFilter
         : 'all';
     const visibleFindings = attention.findings.filter((finding) => matchesQualityFilter(finding, activeFilter));
+    const activeTotal = activeFilter === 'all' ? attention.total : counts[activeFilter];
+    const activeTruncated = activeTotal - visibleFindings.length;
     const hasCounts = SEVERITY_ORDER.some((mark) => counts[mark] > 0) || counts.delivery > 0;
     return html`
       <section class=${styles.section} aria-labelledby="run-overview-quality"
@@ -753,9 +755,9 @@ export class DlRunOverview extends LightElement {
                 ${visibleFindings.map((finding) => this.#finding(finding, rows))}
               </ul>
             `}
-          ${attention.truncated > 0 && activeFilter === 'all' ? html`
+          ${activeTruncated > 0 ? html`
             <p class="dl-note ${styles.note}" data-attention-truncated>
-              ${msg(str`Showing the first ${attention.findings.length} of ${attention.total} findings.`, {id: 'runOverview.findingsTruncated'})}
+              ${msg(str`Showing the first ${visibleFindings.length} of ${activeTotal} findings.`, {id: 'runOverview.findingsTruncated'})}
             </p>
           ` : nothing}
         `}

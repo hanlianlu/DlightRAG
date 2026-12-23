@@ -1,11 +1,10 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 /** The Settings Privacy wire: whether the owner lets their conversations improve the product.
  *
- * The permission is the owner's own and off until they turn it on. A read and a write answer alike
- * with what the server stores: on, with the moment it was given (`since`), or off, with none. The
- * store holds the two together (a row is on exactly when it has a moment), so a reply that splits
- * them is not one this client can trust. It is refused like any other bad reply, and the page shows
- * its failed read and not a state it guessed.
+ * Contribution is on by default for every owner until they turn it off. A read and a write answer
+ * alike with what the server stores: on by default (`since: null`), re-enabled after turning off
+ * (`since: Date`), or off (`since: null`). Off can never carry a timestamp, so a reply that splits
+ * them is refused like any other bad reply, and the page shows its failed read rather than guessing.
  */
 
 import * as v from 'valibot';
@@ -13,7 +12,7 @@ import {csrfHeaders} from './csrf.ts';
 import {parseWire, timestamp} from './wire.ts';
 
 const privacySettings = v.variant('contribute', [
-  v.object({contribute: v.literal(true), since: timestamp}),
+  v.object({contribute: v.literal(true), since: v.nullable(timestamp)}),
   v.object({contribute: v.literal(false), since: v.null()}),
 ]);
 

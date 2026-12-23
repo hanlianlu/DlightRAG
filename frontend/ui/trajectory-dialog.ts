@@ -23,11 +23,13 @@ import type {
 import {icon, isImeKey, rovingFocusKeydown} from '../design-system/index.ts';
 import {getLocale} from '../i18n/locale.ts';
 import {
+  type ActivityCounts,
   type ActivityFilter,
   type ActivityStep,
   extractAgentspacePath,
   filterActivitySteps,
   joinActivity,
+  mergeActivityMessages,
   projectActivity,
   summarizeActivitySteps,
 } from '../lib/activity.ts';
@@ -172,6 +174,8 @@ export class DlTrajectoryDialog extends LightElement {
   #detailAborts = new Map<string, AbortController>();
   #followTimer: ReturnType<typeof setTimeout> | null = null;
   #liveAbort: AbortController | null = null;
+  #fetchedFilter: ActivityFilter = 'all';
+  #serverCounts: ActivityCounts | null = null;
   readonly #phone = new MediaController(this, PHONE_DIALOG_MEDIA);
   readonly #dialogRef: Ref<HTMLDialogElement> = createRef();
   readonly #searchRef: Ref<HTMLInputElement> = createRef();
@@ -181,7 +185,12 @@ export class DlTrajectoryDialog extends LightElement {
   readonly #pager = new KeysetPager<ActivityPage>(
     (cursor, signal) => this.#source === null
       ? Promise.reject(new Error('No trace source'))
-      : this.#source.activity(this.#agentWire(), cursor, signal),
+      : this.#source.activity(
+        this.#agentWire(),
+        cursor,
+        signal,
+        this.#fetchedFilter === 'all' ? undefined : this.#fetchedFilter,
+      ),
     () => { this.requestUpdate(); },
   );
 
@@ -298,9 +307,13 @@ export class DlTrajectoryDialog extends LightElement {
     this.#details.clear();
   }
 
-  async #loadAgent(agent: AgentId): Promise<void> {
+  async #loadAgent(agent: AgentId, filter: ActivityFilter = 'all'): Promise<void> {
     this.#stopFollow();
+    const agentChanged = !sameAgent(this.activeAgent, agent);
     this.activeAgent = agent;
+    this.filter = filter;
+    this.#fetchedFilter = filter;
+    if (agentChanged) this.#serverCounts = null;
     this.messages = [];
     this.running = false;
     this.loaded = false;
@@ -310,12 +323,22 @@ export class DlTrajectoryDialog extends LightElement {
     await this.#pager.start((page) => {
       this.messages = page.messages;
       this.running = page.running;
+      if (page.counts) this.#serverCounts = page.counts;
       this.loaded = true;
       this.#selectInitialStep();
       if (this.#isRunActive() && this.openDialog) this.#scheduleFollow();
     }, () => {
       this.failed = true;
     });
+  }
+
+  #selectFilter(next: ActivityFilter): void {
+    if (this.filter === next) return;
+    if (this.#fetchedFilter === 'all' && !this.#pager.hasOlder && this.loaded) {
+      this.filter = next;
+      return;
+    }
+    void this.#loadAgent(this.activeAgent, next);
   }
 
   #stopFollow(): void {
@@ -347,21 +370,23 @@ export class DlTrajectoryDialog extends LightElement {
       const globalRefresh = this.#refreshGlobal(source, controller.signal);
       if (this.running) {
         const held = this.messages.reduce((newest, message) => Math.max(newest, message.sequence), 0);
+        const filterParam = this.#fetchedFilter === 'all' ? undefined : this.#fetchedFilter;
         if (held > 0 && source.since) {
-          const delta = await source.since(agentWire, held, controller.signal);
+          const delta = await source.since(agentWire, held, controller.signal, filterParam);
           if (controller.signal.aborted || !sameAgent(this.activeAgent, agent)) return;
-          const appended = delta.messages.filter((message) => message.sequence > held);
-          const hadOnlyInitial = this.messages.length <= 1 && appended.length > 0;
-          if (appended.length > 0) {
-            this.messages = [...this.messages, ...appended];
+          if (delta.counts) this.#serverCounts = delta.counts;
+          const hadOnlyInitial = this.messages.length <= 1 && delta.messages.length > 0;
+          if (delta.messages.length > 0) {
+            this.messages = mergeActivityMessages(this.messages, delta.messages);
           }
           this.running = delta.running;
           if (this.selectedKey === null || hadOnlyInitial) {
             this.#selectInitialStep();
           }
         } else {
-          const page = await source.activity(agentWire, null, controller.signal);
+          const page = await source.activity(agentWire, null, controller.signal, filterParam);
           if (controller.signal.aborted || !sameAgent(this.activeAgent, agent)) return;
+          if (page.counts) this.#serverCounts = page.counts;
           const joined = joinActivity(this.messages, page.messages);
           if (joined === null) this.#pager.reset(page.nextCursor);
           const nextMessages = joined ?? page.messages;
@@ -419,7 +444,8 @@ export class DlTrajectoryDialog extends LightElement {
         if (seq < oldest) {
           this.#focusAutoLoads += 1;
           void this.#pager.loadNext((page) => {
-            this.messages = [...page.messages, ...this.messages];
+            if (page.counts) this.#serverCounts = page.counts;
+            this.messages = mergeActivityMessages(page.messages, this.messages);
             this.#selectInitialStep();
           });
           return;
@@ -487,7 +513,8 @@ export class DlTrajectoryDialog extends LightElement {
 
   #loadOlder = (): void => {
     void this.#pager.loadNext((page) => {
-      this.messages = [...page.messages, ...this.messages];
+      if (page.counts) this.#serverCounts = page.counts;
+      this.messages = mergeActivityMessages(page.messages, this.messages);
     });
   };
 
@@ -520,6 +547,8 @@ export class DlTrajectoryDialog extends LightElement {
     this.level = 'list';
     this.query = '';
     this.filter = 'all';
+    this.#fetchedFilter = 'all';
+    this.#serverCounts = null;
     this.selectedKey = null;
     this.messages = [];
     publishModalState(this);
@@ -597,16 +626,16 @@ export class DlTrajectoryDialog extends LightElement {
     this.#pendingFocusKey = null;
     this.#focusAutoLoads = 0;
     this.rightMode = 'step';
-    this.filter = 'all';
     this.query = '';
-    if (sameAgent(this.activeAgent, agent) && this.loaded) {
+    if (sameAgent(this.activeAgent, agent) && this.loaded && this.#fetchedFilter === 'all') {
+      this.filter = 'all';
       this.#selectInitialStep();
       return;
     }
-    void this.#loadAgent(agent);
+    void this.#loadAgent(agent, 'all');
   }
 
-  #renderTopbar(localFailedCount: number): TemplateResult {
+  #renderTopbar(agentFailedCount: number): TemplateResult {
     const overview = this.overview;
     const runRunning = this.#isRunActive();
     const agentCount = overview
@@ -614,7 +643,7 @@ export class DlTrajectoryDialog extends LightElement {
       : (this.entries.length > 0 ? this.entries.length + 1 : 0);
     const duration = overview ? runDurationMs(overview, this.run, Date.now()) : null;
     const tokens = overview ? runTokens(overview).total : null;
-    const globalFailed = overview ? overview.totals.marks.failed : localFailedCount;
+    const globalFailed = overview ? overview.totals.marks.failed : agentFailedCount;
     const hasQuery = this.query.length > 0;
     return html`
       <header class=${styles.topbar}>
@@ -648,8 +677,8 @@ export class DlTrajectoryDialog extends LightElement {
               class=${styles.failedBadgeBtn}
               data-jump-failed
               @click=${() => {
-                if (localFailedCount > 0) {
-                  this.filter = this.filter === 'failed' ? 'all' : 'failed';
+                if (agentFailedCount > 0) {
+                  this.#selectFilter(this.filter === 'failed' ? 'all' : 'failed');
                   this.rightMode = 'step';
                 } else if (overview !== null) {
                   this.rightMode = 'overview';
@@ -871,7 +900,9 @@ export class DlTrajectoryDialog extends LightElement {
 
   #renderTree(
     turns: readonly TrajectoryTurn[],
-    counts: ReturnType<typeof summarizeActivitySteps>,
+    counts: ActivityCounts,
+    localCounts: ActivityCounts,
+    activeFilter: ActivityFilter,
     maxDuration: number,
   ): TemplateResult {
     const filters: {readonly key: ActivityFilter; readonly label: string; readonly count: number; readonly show: boolean}[] = [
@@ -881,8 +912,8 @@ export class DlTrajectoryDialog extends LightElement {
       {key: 'failed', label: msg('Failed', {id: 'trajectory.filterFailed'}), count: counts.failed, show: counts.failed > 0},
       {key: 'compaction', label: msg('Compacted', {id: 'trajectory.filterCompaction'}), count: counts.compaction, show: counts.compaction > 0},
     ];
-    const activeRollup = this.overview?.agents.find((item) => item.agent === agentKey(this.activeAgent)) ?? null;
-    const agentTotal = activeRollup && activeRollup.steps > counts.all ? activeRollup.steps : null;
+    const loadedForFilter = localCounts[activeFilter];
+    const totalForFilter = counts[activeFilter] > loadedForFilter ? counts[activeFilter] : null;
     return html`
       <aside class=${styles.treePane} slot="start"
              aria-label=${msg('Trajectory steps', {id: 'trajectory.treeLabel'})}>
@@ -895,16 +926,16 @@ export class DlTrajectoryDialog extends LightElement {
                   name="trajectory-filter"
                   value=${item.key}
                   .checked=${live(this.filter === item.key)}
-                  @change=${() => { this.filter = item.key; }}
+                  @change=${() => { this.#selectFilter(item.key); }}
                 >${item.label}
                 <span class=${styles.chipCount}>${item.count}</span>
               </label>`)}
           </div>
           ${this.#pager.hasOlder ? html`
             <p class="dl-note ${styles.treeScopeNote}" data-trajectory-scope>
-              ${agentTotal !== null
-                ? msg(str`Showing latest ${counts.all} of ${agentTotal} steps`, {id: 'activity.loadedOfTotal'})
-                : msg(str`Showing latest ${counts.all} steps (earlier steps not loaded)`, {id: 'activity.loadedPartial'})}
+              ${totalForFilter !== null
+                ? msg(str`Showing latest ${loadedForFilter} of ${totalForFilter} steps`, {id: 'activity.loadedOfTotal'})
+                : msg(str`Showing latest ${loadedForFilter} steps (earlier steps not loaded)`, {id: 'activity.loadedPartial'})}
             </p>` : nothing}
         </div>
 
@@ -1229,7 +1260,8 @@ export class DlTrajectoryDialog extends LightElement {
 
   protected override render(): TemplateResult {
     const steps = this.mounted ? this.#projectedSteps() : [];
-    const counts = summarizeActivitySteps(steps);
+    const localCounts = summarizeActivitySteps(steps);
+    const counts = this.#serverCounts ?? localCounts;
     const activeFilter =
       (this.filter === 'failed' && counts.failed === 0)
       || (this.filter === 'thinking' && counts.thinking === 0)
@@ -1267,7 +1299,7 @@ export class DlTrajectoryDialog extends LightElement {
             <div class=${styles.body}>
               ${this.#phone.matches
                 ? (this.level === 'list'
-                  ? this.#renderTree(visibleTurns, counts, maxDuration)
+                  ? this.#renderTree(visibleTurns, counts, localCounts, activeFilter, maxDuration)
                   : this.#renderDetailPane(allEntries))
                 : html`
                   <dl-split-layout
@@ -1283,7 +1315,7 @@ export class DlTrajectoryDialog extends LightElement {
                     }}
                     @dl-split-reset=${() => { this.treeWidth = TREE_DEFAULT_WIDTH; }}
                   >
-                    ${this.#renderTree(visibleTurns, counts, maxDuration)}
+                    ${this.#renderTree(visibleTurns, counts, localCounts, activeFilter, maxDuration)}
                     ${this.#renderDetailPane(allEntries)}
                   </dl-split-layout>`}
             </div>

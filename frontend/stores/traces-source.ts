@@ -53,9 +53,9 @@ export interface TracesSource {
    *  cursor the previous page stated. */
   searchSteps(text: string, before: string | null, signal: AbortSignal): Promise<StepSearchPage>;
   /** One page of an agent's transcript: the Run's main agent when `agent` is null. */
-  activity(agent: string | null, cursor: string | null, signal: AbortSignal): Promise<ActivityPage>;
+  activity(agent: string | null, cursor: string | null, signal: AbortSignal, filter?: string): Promise<ActivityPage>;
   /** The messages written after a sequence the reader holds; absent from a source that cannot say. */
-  since?(agent: string | null, sequence: number, signal: AbortSignal): Promise<ActivityPage>;
+  since?(agent: string | null, sequence: number, signal: AbortSignal, filter?: string): Promise<ActivityPage>;
   /** On-demand ReaderView-masked detail for one transcript entry (tool arguments + turn usage). */
   entryDetail?(agent: string | null, sequence: number, signal: AbortSignal): Promise<ActivityEntryDetail>;
 }
@@ -76,8 +76,8 @@ export function runTracesSource(runId: string, deps: RunTracesDeps): TracesSourc
     observe: (childSessionId, signal) => getAnswerRunChild(runId, childSessionId, signal),
     overview: (signal) => getAnswerRunOverview(runId, signal),
     searchSteps: (text, before, signal) => getAnswerStepSearch(runId, text, before, signal),
-    activity: (agent, cursor, signal) => getAnswerActivityPage(runId, agent, cursor, signal),
-    since: (agent, sequence, signal) => getAnswerActivitySince(runId, agent, sequence, signal),
+    activity: (agent, cursor, signal, filter) => getAnswerActivityPage(runId, agent, cursor, signal, filter),
+    since: (agent, sequence, signal, filter) => getAnswerActivitySince(runId, agent, sequence, signal, filter),
     entryDetail: (agent, sequence, signal) => getAnswerActivityEntryDetail(runId, agent, sequence, signal),
     search: (text) => getAnswerTraceSearch(runId, text),
   };

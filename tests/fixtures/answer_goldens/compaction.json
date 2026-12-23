@@ -819,7 +819,7 @@
                       "type": "boolean"
                     },
                     "path": {
-                      "description": "Workspace-relative destination: the file, or the directory the files land in.",
+                      "description": "Workspace-relative destination: a file path, or a directory (existing or ending in '/') to copy into.",
                       "maxLength": 4096,
                       "minLength": 1,
                       "type": "string"
@@ -1995,7 +1995,7 @@
                       "type": "boolean"
                     },
                     "path": {
-                      "description": "Workspace-relative destination: the file, or the directory the files land in.",
+                      "description": "Workspace-relative destination: a file path, or a directory (existing or ending in '/') to copy into.",
                       "maxLength": 4096,
                       "minLength": 1,
                       "type": "string"
@@ -3196,7 +3196,7 @@
                       "type": "boolean"
                     },
                     "path": {
-                      "description": "Workspace-relative destination: the file, or the directory the files land in.",
+                      "description": "Workspace-relative destination: a file path, or a directory (existing or ending in '/') to copy into.",
                       "maxLength": 4096,
                       "minLength": 1,
                       "type": "string"
@@ -3636,7 +3636,7 @@
           "compactions": [
             {
               "accounted_after": 4004,
-              "accounted_before": 16987,
+              "accounted_before": 16993,
               "covered_through_sequence": 3,
               "durable_handles": 1,
               "first_retained_sequence": 4,

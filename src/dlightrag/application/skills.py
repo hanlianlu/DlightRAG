@@ -1,6 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Application-level Agent Skill slice for transports and composition."""
 
+import asyncio
 import logging
 import threading
 import time
@@ -149,6 +150,20 @@ class SkillProtection:
             return ReaderView.administrator()
         return ReaderView(mask=self.mask, index=self.index)
 
+    async def ensure_index(self) -> ProtectedTextIndex:
+        """Ensure the protected text index is warm without blocking the asyncio event loop."""
+        now = time.monotonic()
+        if self._index is not None and now - self._built_at < self._revalidate_seconds:
+            return self._index
+        return await asyncio.to_thread(lambda: self.index)
+
+    async def areader(self, *, administrator: bool) -> ReaderView:
+        """Async-safe reader view that builds/revalidates the protected text index off-loop."""
+        if administrator:
+            return ReaderView.administrator()
+        index = await self.ensure_index()
+        return ReaderView(mask=self.mask, index=index)
+
     @property
     def index(self) -> ProtectedTextIndex:
         now = time.monotonic()
@@ -280,18 +295,19 @@ async def reader_view(
     the placeholders, and so does a caller whose access check cannot be made: a check that fails is
     never read as a grant.
     """
+    is_admin = True
     try:
         await access.check(subject, AccessAction.PROTECTED_SKILL_TEXT_READ)
     except AccessDeniedError:
-        return protection.reader(administrator=False)
+        is_admin = False
     except Exception:  # noqa: BLE001 - an access store that is down must not unmask a reader
         logger.warning(
             "The %s access check failed; the reader is shown the placeholders",
             AccessAction.PROTECTED_SKILL_TEXT_READ,
             exc_info=True,
         )
-        return protection.reader(administrator=False)
-    return protection.reader(administrator=True)
+        is_admin = False
+    return await protection.areader(administrator=is_admin)
 
 
 class SkillOutputProtection:

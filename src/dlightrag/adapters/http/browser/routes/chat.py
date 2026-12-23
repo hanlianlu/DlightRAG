@@ -72,6 +72,7 @@ from dlightrag.application.answer.service.contracts import (
     ACTIVITY_PAGE_DEFAULT_LIMIT,
     ACTIVITY_PAGE_MAX_LIMIT,
     ActiveRunLimitError,
+    ActivityFilter,
     child_control_receipt_payload,
     child_control_succeeded,
 )
@@ -425,12 +426,14 @@ async def answer_run_activity(
     child: Annotated[str | None, Query(min_length=1)] = None,
     before: Annotated[int | None, Query(ge=1)] = None,
     since: Annotated[int | None, Query(ge=1)] = None,
+    filter: Annotated[ActivityFilter, Query()] = "all",
     limit: Annotated[int, Query(ge=1, le=ACTIVITY_PAGE_MAX_LIMIT)] = ACTIVITY_PAGE_DEFAULT_LIMIT,
 ) -> dict[str, Any]:
     """One page of the Run's main agent transcript, or of the Child named by ``child``.
 
     ``since`` reads forward from a sequence instead: the messages written after it, oldest first,
-    which is how a client holding a transcript appends the ones that landed since.
+    which is how a client holding a transcript appends the ones that landed since. ``filter``
+    narrows the transcript server-side across the whole agent so category tabs are global.
     """
     response.headers["Cache-Control"] = "private, no-store"
     if before is not None and since is not None:
@@ -448,6 +451,7 @@ async def answer_run_activity(
         before=before,
         limit=limit,
         since=since,
+        activity_filter=filter,
         reader=await request_reader(request),
     )
     if page is None:

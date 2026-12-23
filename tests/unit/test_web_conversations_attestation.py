@@ -21,6 +21,7 @@ from dlightrag.adapters.http.browser.routes import conversations as route
 from dlightrag.application.provenance import (
     ArtifactAttestation,
     MissingRead,
+    RunAttestationCache,
     stamp_when_publishing,
 )
 from tests.support.reader_gate import reader_of
@@ -95,9 +96,12 @@ async def test_the_route_derives_only_for_runs_that_published_artifacts(
     """One derivation per Artifact-publishing Run: a page of chatter costs nothing."""
     derived: list[str] = []
 
+    cache = RunAttestationCache()
+
     async def fake_attestation(**kwargs: Any) -> ArtifactAttestation:
         derived.append(kwargs["run_id"])
         assert kwargs["records_pruned"] is True  # the caller's own trim knowledge travels
+        assert kwargs["cache"] is cache
         return _attested()
 
     monkeypatch.setattr(route, "run_attestation", fake_attestation)
@@ -105,7 +109,9 @@ async def test_the_route_derives_only_for_runs_that_published_artifacts(
     monkeypatch.setattr(
         route,
         "get_application",
-        lambda _: SimpleNamespace(config=SimpleNamespace(), runs=SimpleNamespace()),
+        lambda _: SimpleNamespace(
+            config=SimpleNamespace(), runs=SimpleNamespace(), attestation_cache=cache
+        ),
     )
     request = SimpleNamespace(state=SimpleNamespace(user_context=None))
     page = _page(

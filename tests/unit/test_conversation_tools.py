@@ -437,7 +437,41 @@ async def test_a_conversation_shows_its_parts_and_files_by_directory(world: Simp
     for path in ("files/missing", "../x", "/files", "other"):
         assert (await world.read(conversation_id=found, path=path)).is_error
     file = await world.read(conversation_id=found, path="files/top.txt")
-    assert file.is_error and "copy_from_conversation" in file.text_content
+    assert not file.is_error and file.text_content == "top"
+    cursor_on_file = await world.read(conversation_id=found, path="files/top.txt", cursor="x")
+    assert cursor_on_file.is_error
+
+
+async def test_a_workspace_text_file_reads_by_line_and_find_while_binary_and_oversized_direct_to_copy(
+    world: SimpleWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dlightrag.agent_modules.conversations import tools as module_under_test
+
+    found = world.add(
+        title="Case",
+        age=1,
+        files={
+            "artifacts/notes.txt": b"alpha\nbeta\ngamma\ndelta\n",
+            "artifacts/raw.bin": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+            "artifacts/bad.dat": b"\xff\xfe\x00\xd8",
+            "artifacts/big.txt": b"x" * 128,
+        },
+    )
+
+    paged = await world.read(
+        conversation_id=found, path="files/artifacts/notes.txt", offset=2, limit=2
+    )
+    hits = await world.read(conversation_id=found, path="files/artifacts/notes.txt", find="gam")
+    binary = await world.read(conversation_id=found, path="files/artifacts/raw.bin")
+    bad_utf = await world.read(conversation_id=found, path="files/artifacts/bad.dat")
+    monkeypatch.setattr(module_under_test, "MAX_READ_FILE_BYTES", 64)
+    oversized = await world.read(conversation_id=found, path="files/artifacts/big.txt")
+
+    assert not paged.is_error and paged.text_content.splitlines()[:2] == ["beta", "gamma"]
+    assert not hits.is_error and hits.text_content == "3:gamma"
+    assert binary.is_error and "is not text: copy_from_conversation" in binary.text_content
+    assert bad_utf.is_error and "is not text: copy_from_conversation" in bad_utf.text_content
+    assert oversized.is_error and "too large to read directly" in oversized.text_content
 
 
 async def test_the_listing_of_a_directory_pages_and_refuses_a_cursor_of_another_listing(
@@ -610,11 +644,25 @@ async def test_an_existing_file_is_refused_unless_overwrite_is_given(world: Simp
 
     assert not replaced.is_error
     assert workspace_files(world.workspace) == {"out/a.txt": b"new", "out/b.txt": b"b"}
+    # POSIX cp semantics: copying a single file to an existing directory (even without a trailing '/')
+    # lands inside that directory under its own filename, while still refusing to overwrite an existing
+    # file unless overwrite=true or to overwrite a directory sitting at the final file path.
     (world.workspace / "dir").mkdir()
+    into_existing = await world.copy(conversation_id=found, source="files/d/a.txt", path="dir")
+    assert not into_existing.is_error and "dir/a.txt" in into_existing.text_content
+    assert (world.workspace / "dir" / "a.txt").read_bytes() == b"new"
+    duplicate = await world.copy(conversation_id=found, source="files/d/a.txt", path="dir")
+    assert duplicate.is_error and "dir/a.txt" in duplicate.text_content
+    (world.workspace / "dir" / "sub").mkdir()
+    (world.workspace / "dir" / "sub" / "a.txt").mkdir()
     in_the_way = await world.copy(
-        conversation_id=found, source="files/d/a.txt", path="dir", overwrite=True
+        conversation_id=found, source="files/d/a.txt", path="dir/sub", overwrite=True
     )
     assert in_the_way.is_error and "directory" in in_the_way.text_content
+    dir_in_dir_copy = await world.copy(
+        conversation_id=found, source="files/d", path="dir/sub", overwrite=True
+    )
+    assert dir_in_dir_copy.is_error and "directory" in dir_in_dir_copy.text_content
 
 
 async def test_the_other_owners_conversation_cannot_be_copied_and_nothing_is_written(

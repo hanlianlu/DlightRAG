@@ -42,7 +42,10 @@ def protection_of(mask: Callable[[str], str], *, index: ProtectedTextIndex | Non
             return ReaderView.administrator()
         return ReaderView(mask=mask, index=held)
 
-    return SimpleNamespace(mask=mask, index=held, reader=reader)
+    async def areader(*, administrator: bool) -> ReaderView:
+        return reader(administrator=administrator)
+
+    return SimpleNamespace(mask=mask, index=held, reader=reader, areader=areader)
 
 
 def gate_ordinary_readers(

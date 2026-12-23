@@ -21,6 +21,7 @@ def _step(
     sequence: int | None = None,
     name: str | None = "read",
     subject: str | None = None,
+    call_fingerprint: str | None = None,
     failed: bool = False,
     degraded: bool = False,
 ) -> RunTimelineStep:
@@ -36,6 +37,7 @@ def _step(
         kind=kind,
         name=None if kind != "tool" else name,
         subject=None if kind != "tool" else subject,
+        call_fingerprint=None if kind != "tool" else call_fingerprint,
         failed=failed,
         degraded=degraded,
     )
@@ -57,7 +59,7 @@ def test_a_failed_degraded_repeated_call_and_a_redirect_are_the_four_decisions()
 
     marks = decision_marks(steps)
 
-    assert marks[(steps[0].agent, steps[0].sequence)] == ("repeated",)
+    assert (steps[0].agent, steps[0].sequence) not in marks, "the first call is not a repeat"
     assert marks[(steps[1].agent, steps[1].sequence)] == ("repeated",)
     assert marks[(steps[2].agent, steps[2].sequence)] == ("degraded",)
     assert marks[(steps[3].agent, steps[3].sequence)] == ("failed",)
@@ -124,3 +126,60 @@ def test_the_main_agents_own_answer_does_not_make_a_redirect() -> None:
     marks = decision_marks([first, answer, next_call])
 
     assert (next_call.agent, next_call.sequence) not in marks
+
+
+def test_call_fingerprint_prevents_truncated_subject_and_cross_agent_false_repeats() -> None:
+    # Different arguments sharing an identical truncated display subject are not repeats.
+    steps = [
+        _step(
+            second=0,
+            name="read_resource",
+            subject="res-10k",
+            call_fingerprint="fp-find-revenue",
+        ),
+        _step(
+            second=1,
+            name="read_resource",
+            subject="res-10k",
+            call_fingerprint="fp-find-ownership",
+        ),
+        _step(
+            second=2,
+            name="bash",
+            subject="python3 - <<'EOF' import json ...",
+            call_fingerprint="fp-script-a",
+        ),
+        _step(
+            second=3,
+            name="bash",
+            subject="python3 - <<'EOF' import json ...",
+            call_fingerprint="fp-script-b",
+        ),
+        # Another agent making the exact same call is scoped to its own session, not a repeat.
+        _step(
+            second=4,
+            agent="child-a",
+            name="read_resource",
+            subject="res-10k",
+            call_fingerprint="fp-find-revenue",
+        ),
+    ]
+
+    assert decision_marks(steps) == {}
+
+
+def test_workspace_mutation_resets_repeat_epoch_while_consecutive_identical_calls_flag() -> None:
+    steps = [
+        _step(second=0, name="bash", subject="validate", call_fingerprint="fp-validate"),
+        _step(second=1, name="edit", subject="case.inputs.json", call_fingerprint="fp-edit-1"),
+        # Re-validating after editing is legitimate verification, not a redundant repeat.
+        _step(second=2, name="bash", subject="validate", call_fingerprint="fp-validate"),
+        # Re-validating a second time with no intervening mutation IS a repeat.
+        _step(second=3, name="bash", subject="validate", call_fingerprint="fp-validate"),
+    ]
+
+    marks = decision_marks(steps)
+
+    assert (steps[0].agent, steps[0].sequence) not in marks
+    assert (steps[2].agent, steps[2].sequence) not in marks
+    assert marks[(steps[3].agent, steps[3].sequence)] == ("repeated",)

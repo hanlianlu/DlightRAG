@@ -16,7 +16,6 @@ service layer is what applies the reader content gate once.
 from __future__ import annotations
 
 import datetime
-from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -167,6 +166,7 @@ class RunTimelineStep:
     failed: bool = False
     degraded: bool = False
     content: str = ""
+    call_fingerprint: str | None = None
 
     def key(self) -> tuple[datetime.datetime, int, int]:
         """This step's position in the one order the whole Run is read in.
@@ -261,9 +261,10 @@ def merge_steps(
             order=len(agents) + position,
         )
 
-    # The call's own clock, read from the Assistant entry that named it: a Tool result times itself
-    # against its own Session's call, so two agents reusing "call_0" cannot swap clocks.
-    calls: dict[tuple[str, str], list[tuple[int, datetime.datetime]]] = {}
+    # The call's own clock and canonical argument fingerprint, read from the Assistant entry that
+    # named it: a Tool result matches its own Session's call, so two agents reusing "call_0" cannot
+    # swap clocks or fingerprints.
+    calls: dict[tuple[str, str], list[tuple[int, datetime.datetime, str | None]]] = {}
     for row in rows:
         if row.get("entry_type") != "assistant_message":
             continue
@@ -271,12 +272,16 @@ def merge_steps(
         call_ids = row.get("tool_call_ids")
         if instant is None or not isinstance(call_ids, (list, tuple)):
             continue
+        raw_fps = row.get("tool_call_fingerprints")
+        fingerprints = raw_fps if isinstance(raw_fps, Mapping) else {}
         session = _session_key(row.get("session_id"))
         sequence = int(row.get("sequence") or 0)
         for call_id in call_ids:
             key = str(call_id or "")
             if key:
-                calls.setdefault((session, key), []).append((sequence, instant))
+                fp_raw = fingerprints.get(key)
+                fp = str(fp_raw) if isinstance(fp_raw, str) and fp_raw else None
+                calls.setdefault((session, key), []).append((sequence, instant, fp))
 
     steps: list[RunTimelineStep] = []
     for row in rows:
@@ -311,14 +316,15 @@ def merge_steps(
         # The latest call before the result: a retried turn reusing an id is timed from its own
         # attempt, not from whichever row the store happened to return first.
         call_instant = None
+        call_fingerprint = None
         if tool and call_id:
             preceding = [
-                (call_sequence, call_at)
-                for call_sequence, call_at in calls.get((session, call_id), ())
+                (call_sequence, call_at, call_fp)
+                for call_sequence, call_at, call_fp in calls.get((session, call_id), ())
                 if call_sequence < sequence
             ]
             if preceding:
-                call_instant = max(preceding, key=lambda call: call[0])[1]
+                _, call_instant, call_fingerprint = max(preceding, key=lambda call: call[0])
         duration_ms = (
             max(0, round((instant - call_instant).total_seconds() * 1000))
             if call_instant is not None
@@ -343,6 +349,7 @@ def merge_steps(
                     duration_ms=duration_ms if tool else None,
                     failed=bool(row.get("failed")) if tool else False,
                     degraded=bool(row.get("degraded")) if tool else False,
+                    call_fingerprint=call_fingerprint if tool else None,
                 )
             )
     steps.sort(key=RunTimelineStep.key)
@@ -417,6 +424,43 @@ __all__ = [
 ]
 
 
+_STATE_MUTATING_TOOLS: frozenset[str] = frozenset(
+    {
+        "write",
+        "write_file",
+        "edit",
+        "edit_file",
+        "apply_patch",
+        "delete",
+        "delete_file",
+        "remove",
+        "remove_file",
+        "move",
+        "move_file",
+        "rename",
+        "copy",
+        "copy_file",
+    }
+)
+_EXECUTION_TOOLS: frozenset[str] = frozenset({"bash", "shell"})
+
+
+def _call_identity(step: RunTimelineStep) -> str | None:
+    """Stable invocation identity for repeat detection.
+
+    Prefers the canonical argument digest computed from the Assistant's full call arguments so
+    distinct reads/offsets/queries or long shell commands that share a 64-char display subject
+    never collide. Falls back to ``(name, subject)`` only when no digest is available.
+    """
+    if step.kind != "tool":
+        return None
+    if step.call_fingerprint:
+        return step.call_fingerprint
+    if step.name and step.subject:
+        return f"{step.name}\u0000{step.subject}"
+    return None
+
+
 def decision_marks(
     steps: Sequence[RunTimelineStep],
 ) -> dict[tuple[str, int], tuple[str, ...]]:
@@ -427,7 +471,8 @@ def decision_marks(
 
     ① ``failed``: the call's outcome is failed.
     ② ``degraded``: the facts say the search degraded, or name an empty provider.
-    ③ ``repeated``: the same tool called on the same subject at least twice in the Run.
+    ③ ``repeated``: the same agent invokes the same tool with identical arguments again without an
+       intervening workspace mutation (only the 2nd and subsequent calls carry the mark).
     ④ ``redirect``: after a Child answered, the main agent's next call looks at something it has
        not looked at before. Only steps the main agent has already acted on can be redirected
        from, so the first main call after a Child's answer never marks one.
@@ -439,17 +484,10 @@ def decision_marks(
         if one not in marks:
             marks.append(one)
 
-    identities: list[str | None] = []
-    for step in steps:
-        identity = None
-        if step.kind == "tool" and step.name and step.subject:
-            identity = f"{step.name}\u0000{step.subject}"
-        identities.append(identity)
-    seen = Counter(identity for identity in identities if identity is not None)
-
+    seen_by_agent: dict[str, set[str]] = {}
     main_subjects: set[str] = set()
     child_answered = False
-    for step, identity in zip(steps, identities, strict=True):
+    for step in steps:
         # A thinking step is the reasoning of a turn, not an action the Run took: it moves through
         # here without stating or clearing anything, and no mark is ever keyed to it.
         if step.kind == "thinking":
@@ -458,8 +496,23 @@ def decision_marks(
             mark(step, "failed")
         if step.kind == "tool" and step.degraded:
             mark(step, "degraded")
-        if identity is not None and seen[identity] > 1:
-            mark(step, "repeated")
+
+        identity = _call_identity(step)
+        if step.kind == "tool":
+            agent_seen = seen_by_agent.setdefault(step.agent, set())
+            is_repeat = identity is not None and identity in agent_seen
+            if is_repeat:
+                mark(step, "repeated")
+            tool_name = (step.name or "").lower()
+            if tool_name in _STATE_MUTATING_TOOLS or (
+                tool_name in _EXECUTION_TOOLS and not is_repeat
+            ):
+                # A workspace edit or a different shell command can mutate files, so subsequent
+                # reads or verification re-runs operate on new state rather than repeating old work.
+                agent_seen.clear()
+            if identity is not None:
+                agent_seen.add(identity)
+
         if step.kind == "answer" and step.agent != MAIN_AGENT:
             # A Child's conclusion is what the main agent may react to; the main agent's own answer
             # is the Run ending, not a decision to redirect from.

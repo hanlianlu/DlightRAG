@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.errors import ApplicationClosedError
 from dlightrag.application.process_parts import ProcessHost
+from dlightrag.application.provenance import RunAttestationCache
 from dlightrag.application.skills import SkillProtection
 
 if TYPE_CHECKING:
@@ -205,7 +206,9 @@ class Application:
         self._schedule_look_task: asyncio.Task[None] | None = None
         self._notice_upkeep_task: asyncio.Task[None] | None = None
         self._push_delivery_task: asyncio.Task[None] | None = None
+        self._skill_protection_warmup: asyncio.Task[None] | None = None
         self._late_coordinator_start: asyncio.Task[None] | None = None
+        self._attestation_cache = RunAttestationCache()
 
     @property
     def config(self) -> DlightragConfig:
@@ -237,6 +240,11 @@ class Application:
     def runs(self) -> RunService:
         """The common owner-scoped durable lifecycle service."""
         return self._open().runs
+
+    @property
+    def attestation_cache(self) -> RunAttestationCache:
+        """Bounded process-local cache for settled Runs' Artifact attestations."""
+        return self._attestation_cache
 
     @property
     def live_browser(self) -> LiveBrowserService:
@@ -450,6 +458,7 @@ class Application:
             await self._start_memory_janitor()
             self._start_notice_upkeep()
             self._start_push_delivery()
+            self._start_skill_protection_warmup()
             # Last, once the stores it reads are initialized: the sweep for Sessions whose pass a
             # restart or a failed model call lost. A store that is not ready only costs it a look.
             components.start_session_memory_passes()
@@ -920,6 +929,37 @@ class Application:
         except asyncio.CancelledError:
             return
 
+    def _start_skill_protection_warmup(self) -> None:
+        """Warm the protected Skill text index off-loop so the first non-admin read never stalls."""
+        if self._components.skill_protection is None or self._skill_protection_warmup is not None:
+            return
+        self._skill_protection_warmup = asyncio.create_task(
+            self._warm_skill_protection(),
+            name="dlightrag-skill-protection-warmup",
+        )
+
+    async def _warm_skill_protection(self) -> None:
+        protection = self._components.skill_protection
+        if protection is None:
+            return
+        try:
+            await protection.ensure_index()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Protected Skill text index warmup failed", exc_info=True)
+
+    async def _stop_skill_protection_warmup(self) -> None:
+        task = self._skill_protection_warmup
+        self._skill_protection_warmup = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            return
+
     async def _stop_memory_janitor(self) -> None:
         task = self._memory_janitor
         self._memory_janitor = None
@@ -984,6 +1024,7 @@ class Application:
             ),
             *((f"{part.name} (stop)", part.stop) for part in reversed(components.process_parts)),
             ("memory janitor", self._stop_memory_janitor),
+            ("Skill protection warmup", self._stop_skill_protection_warmup),
             ("Web Push delivery", self._stop_push_delivery),
             ("Notice upkeep", self._stop_notice_upkeep),
             ("goal recovery sweep", self._stop_goal_recovery),

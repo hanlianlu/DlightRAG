@@ -404,22 +404,35 @@ export type ActivityMessage = Omit<v.InferOutput<typeof activityMessage>, 'agent
   agent: AgentId;
 };
 
+const activityCountsWire = v.object({
+  all: v.optional(v.number(), 0),
+  tools: v.optional(v.number(), 0),
+  thinking: v.optional(v.number(), 0),
+  failed: v.optional(v.number(), 0),
+  compaction: v.optional(v.number(), 0),
+});
+export type ActivityPageCounts = v.InferOutput<typeof activityCountsWire>;
+
 /** One page of an agent's transcript, oldest message first; the newest page has no cursor. */
 const activityPage = v.pipe(
   v.object({
     messages: v.array(activityMessage),
     next_before: v.nullable(v.number()),
     running: v.boolean(),
+    counts: v.optional(v.nullable(activityCountsWire)),
   }),
   v.transform((w) => ({
     messages: w.messages,
     nextCursor: w.next_before === null ? null : String(w.next_before),
     /** Whether the agent is still working, so a call without a result is in flight. */
     running: w.running,
+    /** Whole-agent step counts across the entire Run, when stated by the server. */
+    counts: w.counts ?? null,
   })),
 );
-export type ActivityPage = Omit<v.InferOutput<typeof activityPage>, 'messages'> & {
+export type ActivityPage = Omit<v.InferOutput<typeof activityPage>, 'messages' | 'counts'> & {
   messages: ActivityMessage[];
+  counts?: ActivityPageCounts | null;
 };
 /** One mechanical decision the Run states about a step, as the server judges it. */
 const decisionMark = v.picklist(['failed', 'degraded', 'repeated', 'redirect']);
@@ -1451,10 +1464,12 @@ export async function getAnswerActivityPage(
   childSessionId: string | null,
   cursor: string | null = null,
   signal?: AbortSignal,
+  filter?: string,
 ): Promise<ActivityPage> {
   const query = new URLSearchParams();
   if (childSessionId !== null) query.set('child', childSessionId);
   if (cursor !== null) query.set('before', cursor);
+  if (filter && filter !== 'all') query.set('filter', filter);
   return readActivityPage(runId, query, signal);
 }
 
@@ -1465,10 +1480,12 @@ export async function getAnswerActivitySince(
   childSessionId: string | null,
   sequence: number,
   signal?: AbortSignal,
+  filter?: string,
 ): Promise<ActivityPage> {
   const query = new URLSearchParams();
   if (childSessionId !== null) query.set('child', childSessionId);
   query.set('since', String(sequence));
+  if (filter && filter !== 'all') query.set('filter', filter);
   return readActivityPage(runId, query, signal);
 }
 

@@ -437,7 +437,7 @@ from changing, not to stop anyone rating. Whether feedback is offered to them at
 [Runtime Policy](interfaces.md#runtime-policies). Whether their conversations may be used to
 evaluate and train models is theirs in the same way: their Conversation Contribution
 ([ADR 0041](adr/0041-a-conversation-improves-the-product-only-when-its-owner-asked.md)) is kept
-under their owner id, is off until they turn it on, and no action guards it. In `none` and
+under their owner id, is on by default until they turn it off, and no action guards it. In `none` and
 `simple` authentication every caller is the same owner, so one switch covers the whole
 deployment, REST and MCP clients included.
 

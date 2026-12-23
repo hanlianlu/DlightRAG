@@ -46,7 +46,7 @@ stale. Statuses are quoted from each ADR's own `## Status` section.
 | [0038](0038-an-interactive-report-is-built-by-a-toolkit.md) | An interactive report is built by a toolkit | Accepted and implemented. |
 | [0039](0039-observability-is-always-on-and-the-seam-masks-private-data.md) | Observability is always on, and the seam masks private data | Accepted and implemented. |
 | [0040](0040-observability-lands-in-clickstack.md) | Observability lands in ClickStack, holds only product work, and counts each token once | Accepted and implemented. |
-| [0041](0041-a-conversation-improves-the-product-only-when-its-owner-asked.md) | A conversation improves the product only when its owner asked | Accepted and implemented. |
+| [0041](0041-a-conversation-improves-the-product-only-when-its-owner-asked.md) | Conversation Contribution is on by default and each owner can turn it off or back on | Accepted and implemented. |
 | [0042](0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md) | Runtime Policies are read at the door and pinned into the Run | Accepted and implemented. |
 | [0043](0043-a-step-records-the-model-parameters-and-prompt-digests-it-ran-on.md) | A step records the model, parameters and prompt digests it ran on | Accepted and implemented. |
 | [0044](0044-the-training-dataset-is-a-full-re-export-of-whole-consented-sessions.md) | The training dataset is a full re-export of whole consented Sessions | Accepted and implemented. |

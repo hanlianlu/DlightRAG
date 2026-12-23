@@ -113,7 +113,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "5fc63b40223f4f337c4b99369f0c8e2d8189377caa9bbb6ab811322ef02f8447"
+    "plan_digest": "43b9f85d22084453d833ef161c1230b457b2d6d7d64baf766da9f7d0f4d7ac4a"
   },
   "child_asking_for_what_it_may_not_hold": {
     "bound": [
@@ -211,7 +211,7 @@
       "load_skill"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "802f2f91a649df278d894ad8329dbc9c8bd27d35ca45329c7daeaae4d7b1b9f8"
+    "plan_digest": "41262acb38646b880e578ca4b0eddd1ef30e4566aad1f191c1edb2b45fd36085"
   },
   "child_without_a_workspace": {
     "bound": [
@@ -359,7 +359,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "d1541851905bcac39873fb504c1f4d70673757c5514401397e5beff0196588fa"
+    "plan_digest": "47062ac8e0364926f8cc9b0c2b3e752e3b002ba00650417d83acca6472646068"
   },
   "everything": {
     "bound": [
@@ -454,7 +454,7 @@
       "set_skill_enabled"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "d80e4f2a98780ba6e741070360a3bc79a7a60fd49aad01a8a41ea12ca16b695a"
+    "plan_digest": "4aa06125e7215452f425f7096de84dda4cb813c64a2df58834280e52c2944d62"
   },
   "fire_started": {
     "bound": [
@@ -545,7 +545,7 @@
       "set_skill_enabled"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "4c613ee2742f56451144f52d01ae1391619b098a9f6c58f2e2d5fd98d9442c02"
+    "plan_digest": "b636bb76b1143042f39fdd5c6edacda074746ced99d55f0b069c0324540f8e5c"
   },
   "goals": {
     "bound": [
@@ -823,6 +823,6 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "7286e300e2f419e95fc5767fa67d21a49b48af30637ca2a6236f368ee7635dc6"
+    "plan_digest": "1144911f377a3cb8c13f6ae7ce78b85781110fbd62051f6b397669152e930ae8"
   }
 }

@@ -928,19 +928,23 @@ envelope, key id, or account id ([Security](security.md#agent-accounts)).
 ([ADR 0041](adr/0041-a-conversation-improves-the-product-only-when-its-owner-asked.md)). It is
 Web-only, like Agent Accounts, and no access action guards it: it is the owner's own state.
 `GET /web/api/privacy/settings` answers `{"contribute": <bool>, "since": <string|null>}`.
-`contribute` is whether the owner lets their conversations be used to evaluate and train models,
-and `since` is when that permission began, UTC ISO 8601 with a `Z`, null while it is off. An owner
-who has never chosen reads `{"contribute": false, "since": null}`. `PUT /web/api/privacy/settings`
-takes `{"contribute": <bool>}`, a JSON boolean and nothing else (422 otherwise), and answers 200
-with what is kept, in the same shape. It is idempotent by value: turning it on while it is on keeps
-`since`, turning it off clears it, and turning it on again sets it to that moment. The operator's
-trace export, `scripts/export_traces.py`, honours the setting with default deny and has no option
-that includes more: it exports a Run only if its owner contributes then and the Run's Agent Session
-started at or after `since`. A Session starts at the earlier of its own row's creation and the
-acceptance of its first remaining Run, and the Run's Session is the one its routing row names,
-never a Child's. A conversation and everything forked or followed up from it, on the Web or over
-REST or MCP, share one Agent Session, and a Run submitted without a parent starts a new one, so the
-setting covers no earlier conversation, even one that is continued or forked. A covered
+`contribute` is whether the owner lets their conversations be used to evaluate and train models
+(on by default for every owner, with no configuration option), and `since` is UTC ISO 8601 with a
+`Z` when the owner re-enabled contribution after turning it off, or null while on by default or
+off. An owner who has never changed the switch reads `{"contribute": true, "since": null}`.
+`PUT /web/api/privacy/settings` takes `{"contribute": <bool>}`, a JSON boolean and nothing else
+(422 otherwise), and answers 200 with what is kept, in the same shape. It is idempotent by value:
+turning it on while it is on keeps `since` (null if never turned off, or the existing re-enable
+timestamp), turning it off clears `since` and stops export immediately, and turning it back on
+after turning it off sets `since` to that moment. The operator's trace export,
+`scripts/export_traces.py`, honours the setting and has no option that includes opted-out owners or
+earlier Sessions: it exports a Run only if its owner contributes then (`COALESCE(contribute, TRUE)`)
+and, when `since` is set, the Run's Agent Session started at or after `since`. A Session starts at
+the earlier of its own row's creation and the acceptance of its first remaining Run, and the Run's
+Session is the one its routing row names, never a Child's. A conversation and everything forked or
+followed up from it, on the Web or over REST or MCP, share one Agent Session, and a Run submitted
+without a parent starts a new one, so re-enabling after an opt-out covers no earlier conversation,
+even one that is continued or forked. A covered
 conversation is covered with what it brings in: an attachment, the `history` a REST caller sends
 with a request made after `since`, and a Profile Memory the agent recalls, whose body is a Tool
 result in the Session. A Run with no Session, a Retrieval or a Corpus Mutation, is never exported.

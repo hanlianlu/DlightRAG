@@ -986,7 +986,7 @@
                       "type": "boolean"
                     },
                     "path": {
-                      "description": "Workspace-relative destination: the file, or the directory the files land in.",
+                      "description": "Workspace-relative destination: a file path, or a directory (existing or ending in '/') to copy into.",
                       "maxLength": 4096,
                       "minLength": 1,
                       "type": "string"
@@ -2162,7 +2162,7 @@
                       "type": "boolean"
                     },
                     "path": {
-                      "description": "Workspace-relative destination: the file, or the directory the files land in.",
+                      "description": "Workspace-relative destination: a file path, or a directory (existing or ending in '/') to copy into.",
                       "maxLength": 4096,
                       "minLength": 1,
                       "type": "string"
@@ -3359,7 +3359,7 @@
                       "type": "boolean"
                     },
                     "path": {
-                      "description": "Workspace-relative destination: the file, or the directory the files land in.",
+                      "description": "Workspace-relative destination: a file path, or a directory (existing or ending in '/') to copy into.",
                       "maxLength": 4096,
                       "minLength": 1,
                       "type": "string"
@@ -4753,7 +4753,7 @@
                       "type": "boolean"
                     },
                     "path": {
-                      "description": "Workspace-relative destination: the file, or the directory the files land in.",
+                      "description": "Workspace-relative destination: a file path, or a directory (existing or ending in '/') to copy into.",
                       "maxLength": 4096,
                       "minLength": 1,
                       "type": "string"
@@ -5979,7 +5979,7 @@
                       "type": "boolean"
                     },
                     "path": {
-                      "description": "Workspace-relative destination: the file, or the directory the files land in.",
+                      "description": "Workspace-relative destination: a file path, or a directory (existing or ending in '/') to copy into.",
                       "maxLength": 4096,
                       "minLength": 1,
                       "type": "string"

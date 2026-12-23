@@ -425,7 +425,8 @@ SELECT e.session_id,
                  OR coalesce(e.payload_json->'facts'->>'provider' = '', FALSE)
             ELSE FALSE END AS degraded,
        -- The ids an Assistant entry names, which is how a Tool result finds the clock its call
-       -- started at. Only ids travel: an argument or a result payload is not this read's business.
+       -- started at, plus a canonical argument digest per call so repeat detection compares true
+       -- invocation identity rather than truncated display labels (no raw argument text travels).
        CASE WHEN e.entry_type = 'assistant_message'
              AND jsonb_typeof(e.payload_json->'tool_calls') = 'array'
             THEN coalesce((
@@ -433,7 +434,24 @@ SELECT e.session_id,
                      FROM jsonb_array_elements(e.payload_json->'tool_calls') AS call
                      WHERE call ? 'id' AND coalesce(call->>'id', '') <> ''
                  ), '[]'::jsonb)
-            ELSE '[]'::jsonb END AS tool_call_ids
+            ELSE '[]'::jsonb END AS tool_call_ids,
+       CASE WHEN e.entry_type = 'assistant_message'
+             AND jsonb_typeof(e.payload_json->'tool_calls') = 'array'
+            THEN coalesce((
+                     SELECT jsonb_object_agg(
+                                call->>'id',
+                                md5(
+                                    length(coalesce(call->>'name', ''))::text
+                                    || ':'
+                                    || coalesce(call->>'name', '')
+                                    || ':'
+                                    || coalesce((call->'arguments')::text, '')
+                                )
+                            )
+                     FROM jsonb_array_elements(e.payload_json->'tool_calls') AS call
+                     WHERE call ? 'id' AND coalesce(call->>'id', '') <> ''
+                 ), '{}'::jsonb)
+            ELSE '{}'::jsonb END AS tool_call_fingerprints
 FROM dlightrag_agent_session_entries AS e
 JOIN dlightrag_answer_run_routing AS rt
   ON rt.owner_id = $1 AND rt.run_id = $2
@@ -496,6 +514,119 @@ FROM dlightrag_agent_session_entries
 WHERE owner_id = $1 AND run_id = $2 AND session_id = $3 AND sequence = $4
   AND entry_type IN ('user_message', 'assistant_message', 'tool_result', 'control_message', 'delivery_warning', 'compaction')
 LIMIT 1
+"""
+
+_SELECT_AGENT_TRANSCRIPT_COUNTS = """
+SELECT coalesce(sum(
+           CASE WHEN entry_type = 'assistant_message'
+                 AND jsonb_typeof(payload_json->'tool_calls') = 'array'
+                THEN jsonb_array_length(payload_json->'tool_calls') ELSE 0 END
+       ), 0) AS tools,
+       count(*) FILTER (
+           WHERE entry_type = 'assistant_message'
+             AND btrim(coalesce(payload_json->>'reasoning', ''), E' \t\n\r') <> ''
+       ) AS thinking,
+       count(*) FILTER (
+           WHERE entry_type = 'tool_result'
+             AND coalesce(payload_json->>'outcome', 'failed') <> 'succeeded'
+       ) AS failed_results,
+       count(*) FILTER (WHERE entry_type = 'tool_result') AS tool_results,
+       count(*) FILTER (WHERE entry_type = 'compaction') AS compaction,
+       count(*) FILTER (
+           WHERE entry_type = 'assistant_message'
+             AND (
+                 btrim(coalesce(payload_json->>'content', ''), E' \t\n\r') <> ''
+                 OR btrim(coalesce(payload_json->>'reasoning', ''), E' \t\n\r') <> ''
+             )
+       ) AS assistant_steps,
+       count(*) FILTER (
+           WHERE entry_type IN ('control_message', 'delivery_warning')
+             AND btrim(coalesce(payload_json->>'content', ''), E' \t\n\r') <> ''
+       ) AS other_steps
+FROM dlightrag_agent_session_entries
+WHERE owner_id = $1 AND run_id = $2 AND session_id = $3
+  AND entry_type IN ('user_message', 'assistant_message', 'tool_result', 'control_message', 'delivery_warning', 'compaction')
+"""
+
+_SELECT_AGENT_TRANSCRIPT_THINKING = """
+SELECT sequence, entry_type, timestamp, payload_json
+FROM dlightrag_agent_session_entries
+WHERE owner_id = $1 AND run_id = $2 AND session_id = $3
+  AND entry_type = 'assistant_message'
+  AND btrim(coalesce(payload_json->>'reasoning', ''), E' \t\n\r') <> ''
+  AND ($4::bigint IS NULL OR sequence < $4)
+  AND ($5::bigint IS NULL OR sequence > $5)
+ORDER BY CASE WHEN $5::bigint IS NULL THEN sequence ELSE -sequence END DESC
+LIMIT $6
+"""
+
+_SELECT_AGENT_TRANSCRIPT_COMPACTION = """
+SELECT sequence, entry_type, timestamp, payload_json
+FROM dlightrag_agent_session_entries
+WHERE owner_id = $1 AND run_id = $2 AND session_id = $3
+  AND entry_type = 'compaction'
+  AND ($4::bigint IS NULL OR sequence < $4)
+  AND ($5::bigint IS NULL OR sequence > $5)
+ORDER BY CASE WHEN $5::bigint IS NULL THEN sequence ELSE -sequence END DESC
+LIMIT $6
+"""
+
+_SELECT_AGENT_TRANSCRIPT_TOOL_CALLERS = """
+SELECT sequence, entry_type, timestamp, payload_json
+FROM dlightrag_agent_session_entries
+WHERE owner_id = $1 AND run_id = $2 AND session_id = $3
+  AND entry_type = 'assistant_message'
+  AND jsonb_typeof(payload_json->'tool_calls') = 'array'
+  AND jsonb_array_length(payload_json->'tool_calls') > 0
+  AND ($4::bigint IS NULL OR sequence < $4)
+  AND ($5::bigint IS NULL OR sequence > $5)
+ORDER BY CASE WHEN $5::bigint IS NULL THEN sequence ELSE -sequence END DESC
+LIMIT $6
+"""
+
+_SELECT_AGENT_TRANSCRIPT_FAILED_RESULTS = """
+SELECT sequence, entry_type, timestamp, payload_json
+FROM dlightrag_agent_session_entries
+WHERE owner_id = $1 AND run_id = $2 AND session_id = $3
+  AND entry_type = 'tool_result'
+  AND coalesce(payload_json->>'outcome', 'failed') <> 'succeeded'
+  AND ($4::bigint IS NULL OR sequence < $4)
+  AND ($5::bigint IS NULL OR sequence > $5)
+ORDER BY CASE WHEN $5::bigint IS NULL THEN sequence ELSE -sequence END DESC
+LIMIT $6
+"""
+
+_SELECT_AGENT_TOOL_RESULTS_BY_CALL_IDS = """
+SELECT sequence, entry_type, timestamp, payload_json
+FROM dlightrag_agent_session_entries
+WHERE owner_id = $1 AND run_id = $2 AND session_id = $3
+  AND entry_type = 'tool_result'
+  AND payload_json->>'call_id' = ANY($4::text[])
+ORDER BY sequence
+"""
+
+_SELECT_AGENT_TOOL_RESULTS_SINCE = """
+SELECT sequence, entry_type, timestamp, payload_json
+FROM dlightrag_agent_session_entries
+WHERE owner_id = $1 AND run_id = $2 AND session_id = $3
+  AND entry_type = 'tool_result'
+  AND sequence > $4
+ORDER BY sequence
+LIMIT $5
+"""
+
+_SELECT_AGENT_CALLERS_BY_CALL_IDS = """
+SELECT DISTINCT e.sequence, e.entry_type, e.timestamp, e.payload_json
+FROM dlightrag_agent_session_entries AS e
+WHERE e.owner_id = $1 AND e.run_id = $2 AND e.session_id = $3
+  AND e.entry_type = 'assistant_message'
+  AND jsonb_typeof(e.payload_json->'tool_calls') = 'array'
+  AND EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements(e.payload_json->'tool_calls') AS tc
+      WHERE tc->>'id' = ANY($4::text[])
+  )
+ORDER BY e.sequence
 """
 
 _AGENT_TRANSCRIPT_TAIL = """, matched AS (

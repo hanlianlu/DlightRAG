@@ -131,8 +131,25 @@ it('shows a permission that was given as on, and says what it covers and what it
   expect(statements).to.deep.equal([
     'Your messages and the agent\'s answers, its reasoning and tool calls, the passages it read, and your feedback on answers with its reasons and notes.',
     'The passwords of your agent accounts and the secrets of your connections.',
-    'It applies to conversations you start after you turn it on, and stops as soon as you turn it off.',
+    'On by default. Turning it off stops immediately; turning it back on applies only to conversations started afterwards.',
   ]);
+});
+
+it('shows the default-on state (no cutoff date) clearly in English and Chinese', async () => {
+  window.fetch = wire({'GET /web/api/privacy/settings': () => privacySettings(true, null)}).fetch;
+  const {settings} = mountSettings();
+  await openPrivacy(settings);
+  expect(contribution(settings).getAttribute('aria-checked')).to.equal('true');
+  expect(caption(settings)).to.equal('On: your conversations may be used to evaluate and train models');
+  expect(status(settings)).to.equal('On');
+
+  try {
+    await setLanguagePreference('zh');
+    await waitFor(() => caption(settings) === '已开启：你的会话可能会被用于评估和训练模型');
+    expect(status(settings)).to.equal('已启用');
+  } finally {
+    await setLanguagePreference('en');
+  }
 });
 
 it('names the day conversations count from in the app\'s own short date, with the year only when it is not this year\'s', async () => {
@@ -160,7 +177,7 @@ it('writes that date, what the permission applies to, and what off promises, in 
     expect([...page(settings).querySelectorAll('dd')].map((statement) => statement.textContent!.trim())).to.deep.equal([
       '你的消息和代理的回答、它的推理过程和工具调用、它读取的内容片段，以及你对回答的反馈（含原因和备注）。',
       '你的代理账号的密码和你的连接的密钥。',
-      '适用于你开启之后发起的会话，关闭后立即停止。',
+      '默认开启。关闭后立即停止；重新开启后仅适用于重新开启之后发起的会话。',
     ]);
     expect(status(settings)).to.equal('已启用');
 

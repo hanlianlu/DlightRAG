@@ -245,6 +245,37 @@ test('opening a route drops a superseded history response', async () => {
   assert.equal(store.history?.conversation.conversationId, 'second');
 });
 
+test('reopening a previously loaded conversation renders cached history immediately while revalidating', async () => {
+  let firstRevalidate: ReturnType<typeof deferred<ConversationHistory>> | null = null;
+  let firstCalls = 0;
+  const store = new ConversationStore(api({
+    history: async (id) => {
+      if (id === 'one') {
+        firstCalls += 1;
+        if (firstCalls === 1) {
+          return {...history('one'), turns: [turn(1)]};
+        }
+        firstRevalidate = deferred<ConversationHistory>();
+        return firstRevalidate.promise;
+      }
+      return {...history('two'), turns: [turn(1)]};
+    },
+  }));
+
+  await store.open('one');
+  await store.open('two');
+
+  const reopen = store.open('one');
+  // Cached view is immediately ready without flashing a loading state while the network refreshes.
+  assert.equal(store.viewState, 'ready');
+  assert.equal(store.activeConversationId, 'one');
+  assert.deepEqual(store.history?.turns.map((item) => item.turnNumber), [1]);
+
+  firstRevalidate!.resolve({...history('one'), turns: [turn(1), turn(2)]});
+  assert.equal(await reopen, 'ready');
+  assert.deepEqual(store.history?.turns.map((item) => item.turnNumber), [1, 2]);
+});
+
 test('message history traverses 205 turns by prepend with coalescing and overlap dedup', async () => {
   const calls: Array<string | null> = [];
   const store = new ConversationStore(api({

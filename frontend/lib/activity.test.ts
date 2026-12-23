@@ -9,6 +9,7 @@ import {
   extractAgentspacePath,
   filterActivitySteps,
   joinActivity,
+  mergeActivityMessages,
   projectActivity,
   summarizeActivitySteps,
   type ActivityStep,
@@ -388,4 +389,18 @@ test('projectActivity projects compaction checkpoints, turn batches, category fi
   assert.equal(extractAgentspacePath('read', '', {path: './scripts/model.py'}), 'scripts/model.py');
   assert.equal(extractAgentspacePath('read', 'skills/secret/SKILL.md'), null);
   assert.equal(extractAgentspacePath('bash', 'artifacts/report.md'), null);
+});
+
+test('mergeActivityMessages deduplicates by sequence with second winning and sorts ascending', () => {
+  const first = numbered(2, [assistant('old-2'), assistant('keep-3')]);
+  const second = [
+    ...numbered(1, [assistant('older-1')]),
+    ...numbered(2, [assistant('new-2')]),
+    ...numbered(4, [assistant('newer-4')]),
+  ];
+  const merged = mergeActivityMessages(first, second);
+  assert.deepEqual(
+    merged.map((message) => [message.sequence, message.content]),
+    [[1, 'older-1'], [2, 'new-2'], [3, 'keep-3'], [4, 'newer-4']],
+  );
 });

@@ -15,6 +15,7 @@ import type {ActivityEntryDetail, ActivityMessage, ActivityPage} from '../api/co
 import {icon, rovingFocusKeydown} from '../design-system/index.ts';
 import {
   type ActivityControl,
+  type ActivityCounts,
   type ActivityFilter,
   type ActivityStep,
   type ActivityStepMeta,
@@ -22,6 +23,7 @@ import {
   extractAgentspacePath,
   filterActivitySteps,
   joinActivity,
+  mergeActivityMessages,
   projectActivity,
   summarizeActivitySteps,
 } from '../lib/activity.ts';
@@ -45,9 +47,9 @@ import {requestToast} from './toast-request.ts';
 /** Where a timeline reads from: one page of an agent's transcript, the Run's main agent when `agent` is null. */
 interface ActivityReader {
   readonly runId?: string;
-  activity(agent: string | null, cursor: string | null, signal: AbortSignal): Promise<ActivityPage>;
+  activity(agent: string | null, cursor: string | null, signal: AbortSignal, filter?: string): Promise<ActivityPage>;
   /** The messages written after a sequence, when the reader can be handed them that way. */
-  since?(agent: string | null, sequence: number, signal: AbortSignal): Promise<ActivityPage>;
+  since?(agent: string | null, sequence: number, signal: AbortSignal, filter?: string): Promise<ActivityPage>;
   /** On-demand ReaderView-masked detail for one transcript entry (tool arguments + turn usage). */
   entryDetail?(agent: string | null, sequence: number, signal: AbortSignal): Promise<ActivityEntryDetail>;
 }
@@ -166,8 +168,6 @@ export class DlActivity extends LightElement {
     focusSequence: {attribute: false},
     /** Monotonic click counter so clicking the same finding again re-scrolls and re-opens it. */
     focusNonce: {attribute: false},
-    /** Whole-agent step total from RunOverview, shown beside filter tabs when earlier pages remain. */
-    totalSteps: {attribute: false},
   };
 
   declare source: ActivityReader | null;
@@ -203,7 +203,6 @@ export class DlActivity extends LightElement {
    *  rings it when the step arrives. */
   declare focusSequence: number | null;
   declare focusNonce: number;
-  declare totalSteps: number | null;
 
   declare loaded: boolean;
   /** The first page could not be read, so there is nothing to show yet. */
@@ -221,7 +220,12 @@ export class DlActivity extends LightElement {
     // A pane starts a read only while it has a source; one whose source was taken away mid-read ends as a failed load.
     (cursor, signal) => this.source === null
       ? Promise.reject(new Error('The activity pane has no source to read from'))
-      : this.source.activity(this.agent, cursor, signal),
+      : this.source.activity(
+        this.agent,
+        cursor,
+        signal,
+        this.#fetchedFilter === 'all' ? undefined : this.#fetchedFilter,
+      ),
     () => { this.requestUpdate(); },
   );
   #head: AbortController | null = null;
@@ -243,6 +247,10 @@ export class DlActivity extends LightElement {
   #roomObserver: ResizeObserver | null = null;
   /** Category filter for the trajectory pane. */
   #filter: ActivityFilter = 'all';
+  /** Which server-side filter produced the currently held `messages` slice. */
+  #fetchedFilter: ActivityFilter = 'all';
+  /** Whole-agent step counts reported by the server across the entire Run, if available. */
+  #serverCounts: ActivityCounts | null = null;
   /** Cached on-demand entry details keyed by session sequence. */
   #details = new Map<number, ActivityEntryDetail | 'loading' | 'failed'>();
   #detailAborts = new Map<number, AbortController>();
@@ -261,7 +269,6 @@ export class DlActivity extends LightElement {
     // shadow the accessor Lit installs, and the pane would never redraw when a search hands it
     // the messages it found.
     this.terms = [];
-    this.totalSteps = null;
     this.brief = '';
     this.found = null;
     // A page that owns no clock of its own still has one: the host redraws it with every tick.
@@ -322,14 +329,27 @@ export class DlActivity extends LightElement {
       this.#following = false;
       this.#anchor = null;
       this.#filter = 'all';
+      this.#fetchedFilter = 'all';
+      this.#serverCounts = null;
       this.#clearDetails();
       if (this.source && this.found === null) void this.#start();
     }
     // A finding jumps directly to its step (auto-loading older pages when the step predates the slice).
     if (changed.has('focusSequence') || changed.has('focusNonce')) {
       if (this.focusSequence !== null) {
+        const wasServerFiltered = this.#fetchedFilter !== 'all';
         this.#filter = 'all';
         this.#following = false;
+        if (wasServerFiltered && this.source && this.found === null) {
+          this.#fetchedFilter = 'all';
+          this.#pager.reset(null);
+          this.#head?.abort();
+          this.#head = null;
+          this.#headQueued = false;
+          this.messages = [];
+          this.loaded = false;
+          void this.#start();
+        }
       }
       this.#focusPending = true;
       this.#focusAutoLoads = 0;
@@ -502,12 +522,38 @@ export class DlActivity extends LightElement {
     await this.#pager.start((page) => {
       this.messages = page.messages;
       this.running = page.running;
+      if (page.counts) this.#serverCounts = page.counts;
       this.loaded = true;
       this.#lastPoke = performance.now();
     }, () => {
       this.failed = true;
     });
     this.#scheduleFollow();
+  }
+
+  /** Switch category filter, fetching a server-filtered slice across the whole agent when needed. */
+  #selectFilter(next: ActivityFilter): void {
+    if (this.#filter === next) return;
+    this.#filter = next;
+    // When the full unfiltered transcript is already in memory, filter instantaneously without I/O.
+    if (this.#fetchedFilter === 'all' && !this.#pager.hasOlder && this.loaded) {
+      this.requestUpdate();
+      return;
+    }
+    this.#fetchedFilter = next;
+    this.#stopFollow();
+    this.#pager.reset(null);
+    this.#head?.abort();
+    this.#head = null;
+    this.#headQueued = false;
+    this.messages = [];
+    this.loaded = false;
+    this.failed = false;
+    this.#placed = false;
+    this.#following = false;
+    this.#anchor = null;
+    this.requestUpdate();
+    if (this.source && this.found === null) void this.#start();
   }
 
   /** The newest sequence this pane holds, or 0 when it holds nothing. */
@@ -528,18 +574,20 @@ export class DlActivity extends LightElement {
     try {
       const signal = read.signal;
       const held = this.#newestSequence();
+      const filterParam = this.#fetchedFilter === 'all' ? undefined : this.#fetchedFilter;
       if (held > 0 && source.since) {
-        const delta = await source.since(this.agent, held, signal);
+        const delta = await source.since(this.agent, held, signal, filterParam);
         if (this.#head !== read) return;
-        this.messages = [
-          ...this.messages,
-          ...delta.messages.filter((message) => message.sequence > held),
-        ];
+        if (delta.counts) this.#serverCounts = delta.counts;
+        if (delta.messages.length > 0) {
+          this.messages = mergeActivityMessages(this.messages, delta.messages);
+        }
         this.running = delta.running;
         return;
       }
-      const page = await source.activity(this.agent, null, signal);
+      const page = await source.activity(this.agent, null, signal, filterParam);
       if (this.#head !== read) return;
+      if (page.counts) this.#serverCounts = page.counts;
       const joined = joinActivity(this.messages, page.messages);
       if (joined === null) this.#pager.reset(page.nextCursor);
       this.messages = joined ?? page.messages;
@@ -582,7 +630,8 @@ export class DlActivity extends LightElement {
   #loadOlderPage = (): Promise<void> => this.#pager.loadNext((page) => {
     const pane = this.#scroller;
     if (pane) this.#anchor = {height: pane.scrollHeight, top: pane.scrollTop};
-    this.messages = [...page.messages, ...this.messages];
+    if (page.counts) this.#serverCounts = page.counts;
+    this.messages = mergeActivityMessages(page.messages, this.messages);
   });
 
   #retry = (): void => {
@@ -601,7 +650,10 @@ export class DlActivity extends LightElement {
       now: this.now,
     });
     const ready = this.loaded || this.found !== null;
-    const counts = ready ? summarizeActivitySteps(steps) : null;
+    const localCounts = ready ? summarizeActivitySteps(steps) : null;
+    const counts = this.found === null && this.#serverCounts !== null
+      ? this.#serverCounts
+      : localCounts;
     const activeFilter: ActivityFilter =
       counts === null
       || this.found !== null
@@ -616,9 +668,12 @@ export class DlActivity extends LightElement {
       && (counts.failed > 0
         || counts.compaction > 0
         || (counts.all >= 6 && counts.tools > 0 && counts.thinking > 0));
-    const showScopeNote = counts !== null && this.found === null && this.#pager.hasOlder;
-    const total = counts !== null && this.totalSteps !== null && this.totalSteps > counts.all
-      ? this.totalSteps
+    const showScopeNote = ready && localCounts !== null && this.found === null && this.#pager.hasOlder;
+    const loadedForFilter = localCounts === null
+      ? 0
+      : localCounts[activeFilter];
+    const totalForFilter = counts !== null && counts[activeFilter] > loadedForFilter
+      ? counts[activeFilter]
       : null;
 
     return html`
@@ -627,9 +682,9 @@ export class DlActivity extends LightElement {
           ${showFilterBar ? this.#filterBar(counts, activeFilter) : nothing}
           ${showScopeNote ? html`
             <span class="dl-note ${styles.scopeNote}" data-activity-scope>
-              ${total !== null
-                ? msg(str`Showing latest ${counts.all} of ${total} steps`, {id: 'activity.loadedOfTotal'})
-                : msg(str`Showing latest ${counts.all} steps (earlier steps not loaded)`, {id: 'activity.loadedPartial'})}
+              ${totalForFilter !== null
+                ? msg(str`Showing latest ${loadedForFilter} of ${totalForFilter} steps`, {id: 'activity.loadedOfTotal'})
+                : msg(str`Showing latest ${loadedForFilter} steps (earlier steps not loaded)`, {id: 'activity.loadedPartial'})}
             </span>
           ` : nothing}
         </div>
@@ -684,10 +739,9 @@ export class DlActivity extends LightElement {
     }
   };
 
-  #filterBar(counts: ReturnType<typeof summarizeActivitySteps>, active: ActivityFilter): TemplateResult {
+  #filterBar(counts: ActivityCounts, active: ActivityFilter): TemplateResult {
     const select = (next: ActivityFilter) => () => {
-      this.#filter = next;
-      this.requestUpdate();
+      this.#selectFilter(next);
     };
     return html`
       <div class="dl-tabs ${styles.filterBar}" role="tablist" aria-label=${msg('Filter steps', {

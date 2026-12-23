@@ -8,8 +8,11 @@ from typing import Any
 from uuid import UUID
 
 from dlightrag.application.answer.service.contracts import (
+    ACTIVITY_FILTERS,
     ACTIVITY_PAGE_DEFAULT_LIMIT,
     ACTIVITY_PAGE_MAX_LIMIT,
+    ActivityCounts,
+    ActivityFilter,
     ActivityPage,
     AgentTranscriptTail,
     AnswerRunRepository,
@@ -210,6 +213,35 @@ class AnswerObservation:
             return None
         return child_session_id, str(row.get("status") or "") == "running"
 
+    async def _activity_counts(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        session_id: str,
+        running: bool,
+    ) -> ActivityCounts | None:
+        if not session_id:
+            return None
+        raw = await self._store.load_agent_transcript_counts(
+            owner_id=owner_id, run_id=run_id, session_id=session_id
+        )
+        tools = int(raw.get("tools") or 0)
+        thinking = int(raw.get("thinking") or 0)
+        failed_results = int(raw.get("failed_results") or 0)
+        tool_results = int(raw.get("tool_results") or 0)
+        compaction = int(raw.get("compaction") or 0)
+        assistant_steps = int(raw.get("assistant_steps") or 0)
+        other_steps = int(raw.get("other_steps") or 0)
+        unmatched_failed = max(0, tools - tool_results) if not running else 0
+        return ActivityCounts(
+            all=tools + assistant_steps + compaction + other_steps,
+            tools=tools,
+            thinking=thinking,
+            failed=failed_results + unmatched_failed,
+            compaction=compaction,
+        )
+
     async def activity_page(
         self,
         *,
@@ -219,12 +251,15 @@ class AnswerObservation:
         before: int | None = None,
         limit: int = ACTIVITY_PAGE_DEFAULT_LIMIT,
         since: int | None = None,
+        activity_filter: ActivityFilter = "all",
         reader: ReaderView,
     ) -> ActivityPage | None:
         """One page of a Run's main Session or of a Child Session, or None if unknown.
 
         ``before`` reads the page older than a sequence; ``since`` reads the messages written after
         one, oldest first, which is how a reader that already holds a transcript appends to it.
+        ``activity_filter`` narrows the page server-side across the agent's entire transcript so
+        category tabs reflect global counts and steps rather than only the newest loaded page.
         """
         record = await get_answer_run(self._store, owner_id=owner_id, run_id=run_id)
         if record is None:
@@ -236,27 +271,46 @@ class AnswerObservation:
             return None
         session_id, running = bound
         cap = max(1, min(int(limit), ACTIVITY_PAGE_MAX_LIMIT))
-        # One message beyond the page says whether an older page exists.
-        fetched = (
-            list(
-                await self._store.load_agent_transcript(
-                    owner_id=owner_id,
-                    run_id=run_id,
-                    session_id=session_id,
-                    limit=cap + 1,
-                    before=before,
-                    since=since,
-                )
-            )
-            if session_id
-            else []
+        normalized_filter: ActivityFilter = (
+            activity_filter if activity_filter in ACTIVITY_FILTERS else "all"
         )
-        # A page walks back from the newest and states the cursor that reaches the one before it. A
-        # delta keeps the oldest of what it found, so a reader asking again from the last message it
-        # holds never skips one, and it states no cursor: the older pages are not its business.
         delta = since is not None
-        shortened = len(fetched) > cap
-        messages = fetched[:cap] if delta else (fetched[1:] if shortened else fetched)
+        if normalized_filter != "all" and session_id:
+            messages_tuple, next_before = await self._store.load_agent_transcript_filtered(
+                owner_id=owner_id,
+                run_id=run_id,
+                session_id=session_id,
+                activity_filter=normalized_filter,
+                limit=cap,
+                before=before,
+                since=since,
+            )
+            messages = list(messages_tuple)
+        else:
+            # One message beyond the page says whether an older page exists.
+            fetched = (
+                list(
+                    await self._store.load_agent_transcript(
+                        owner_id=owner_id,
+                        run_id=run_id,
+                        session_id=session_id,
+                        limit=cap + 1,
+                        before=before,
+                        since=since,
+                    )
+                )
+                if session_id
+                else []
+            )
+            # A page walks back from the newest and states the cursor that reaches the one before it. A
+            # delta keeps the oldest of what it found, so a reader asking again from the last message it
+            # holds never skips one, and it states no cursor: the older pages are not its business.
+            shortened = len(fetched) > cap
+            messages = fetched[:cap] if delta else (fetched[1:] if shortened else fetched)
+            next_before = None if delta or not shortened else int(messages[0]["sequence"])
+        counts = await self._activity_counts(
+            owner_id=owner_id, run_id=run_id, session_id=session_id, running=running
+        )
         tool_subjects = await self._tool_subjects(
             owner_id=owner_id, run_id=run_id, messages=messages
         )
@@ -271,8 +325,9 @@ class AnswerObservation:
         )
         return ActivityPage(
             messages=projected,
-            next_before=None if delta or not shortened else int(messages[0]["sequence"]),
+            next_before=next_before,
             running=running,
+            counts=counts,
         )
 
     async def activity_entry_detail(

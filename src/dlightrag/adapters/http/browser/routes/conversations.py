@@ -1,6 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Web-only durable conversation lifecycle routes."""
 
+import asyncio
 from collections.abc import Sequence
 from typing import Annotated, Any
 from urllib.parse import quote
@@ -209,23 +210,32 @@ async def _turn_attestations(
     published, stamped by the same helper, so reopening a conversation shows what watching it showed.
 
     A turn with nothing published is skipped: a page costs one derivation per Artifact-publishing
-    Run, not one per turn, and a Run that published nothing has no Artifact to label.
+    Run, not one per turn, and a Run that published nothing has no Artifact to label. Settled Runs'
+    verdicts are cached per Application and cold misses derive concurrently.
     """
     application = get_application(request)
     owner = owner_id_from_user(_user(request))
-    derived: dict[str, ArtifactAttestation] = {}
-    for turn in page.turns:
-        run = turn.run
-        if run.status != "succeeded" or not (run.result or {}).get("artifacts"):
-            continue
-        derived[run.run_id] = await run_attestation(
+    eligible = [
+        turn.run
+        for turn in page.turns
+        if turn.run.status == "succeeded" and (turn.run.result or {}).get("artifacts")
+    ]
+    if not eligible:
+        return {}
+
+    async def _derive(run: Any) -> tuple[str, ArtifactAttestation]:
+        verdict = await run_attestation(
             runs=application.runs,
             config=application.config,
             owner_id=owner,
             run_id=run.run_id,
             records_pruned=run.events_trimmed_at is not None,
+            cache=application.attestation_cache,
         )
-    return derived
+        return run.run_id, verdict
+
+    results = await asyncio.gather(*(_derive(run) for run in eligible))
+    return dict(results)
 
 
 @router.get(

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 from dlightrag import create_application
 from dlightrag.adapters.http.errors import INVALID_REQUEST_RESPONSES, install_error_handlers
@@ -122,6 +123,9 @@ def create_app() -> FastAPI:
         max_bytes=max_body_bytes,
         multipart_path_max_bytes=multipart_path_max_bytes,
     )
+
+    # -- Response compression (Starlette's default exclusions already bypass SSE and binary media) --
+    application.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 
     # -- Request ID middleware --
     application.add_middleware(RequestIdMiddleware)

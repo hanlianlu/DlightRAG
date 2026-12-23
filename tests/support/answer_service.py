@@ -268,6 +268,10 @@ class FakeRunStore:
             fetched_rows=len(self.child_page_rows),
         )
 
+    def _session_transcript_rows(self, session_id: str | None) -> tuple[Mapping[str, Any], ...]:
+        del session_id
+        return self.transcript_rows
+
     async def load_agent_transcript(
         self,
         *,
@@ -283,12 +287,141 @@ class FakeRunStore:
         del scope, since
         if owner_id != ANSWER_OWNER or run_id != self._run.run_id:
             return ()
+        all_rows = self._session_transcript_rows(session_id)
         rows = (
-            self.transcript_rows
+            all_rows
             if before is None
-            else tuple(row for row in self.transcript_rows if row["sequence"] < before)
+            else tuple(row for row in all_rows if row["sequence"] < before)
         )
         return rows[-limit:]
+
+    async def load_agent_transcript_counts(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        session_id: str,
+    ) -> dict[str, int]:
+        counts = {
+            "tools": 0,
+            "thinking": 0,
+            "failed_results": 0,
+            "tool_results": 0,
+            "compaction": 0,
+            "assistant_steps": 0,
+            "other_steps": 0,
+        }
+        if owner_id != ANSWER_OWNER or run_id != self._run.run_id:
+            return counts
+        for row in self._session_transcript_rows(session_id):
+            role = str(row.get("role") or "")
+            if role == "assistant":
+                tcs = row.get("tool_calls") or ()
+                counts["tools"] += len(tcs)
+                has_reasoning = bool(str(row.get("reasoning") or "").strip())
+                has_content = bool(str(row.get("content") or "").strip())
+                if has_reasoning:
+                    counts["thinking"] += 1
+                if has_content or (has_reasoning and not tcs):
+                    counts["assistant_steps"] += 1
+            elif role == "tool":
+                counts["tool_results"] += 1
+                if row.get("is_error"):
+                    counts["failed_results"] += 1
+            elif role == "compaction":
+                counts["compaction"] += 1
+            elif role == "user" and str(row.get("content") or "").strip():
+                counts["other_steps"] += 1
+        return counts
+
+    async def load_agent_transcript_filtered(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        session_id: str,
+        activity_filter: str,
+        limit: int,
+        before: int | None = None,
+        since: int | None = None,
+    ) -> tuple[tuple[Mapping[str, Any], ...], int | None]:
+        if owner_id != ANSWER_OWNER or run_id != self._run.run_id:
+            return (), None
+        all_rows = self._session_transcript_rows(session_id)
+        delta = since is not None
+
+        def _window(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+            if before is not None:
+                rows = [r for r in rows if int(r["sequence"]) < before]
+            if since is not None:
+                rows = [r for r in rows if int(r["sequence"]) > since]
+            return list(rows)
+
+        if activity_filter == "thinking":
+            matched = _window(
+                [
+                    r
+                    for r in all_rows
+                    if r.get("role") == "assistant" and str(r.get("reasoning") or "").strip()
+                ]
+            )
+            shortened = len(matched) > limit
+            kept = matched[:limit] if delta else matched[-limit:]
+            out = tuple({**r, "tool_calls": []} if r.get("tool_calls") else r for r in kept)
+            next_before = None if delta or not shortened or not out else int(out[0]["sequence"])
+            return out, next_before
+        if activity_filter == "compaction":
+            matched = _window([r for r in all_rows if r.get("role") == "compaction"])
+            shortened = len(matched) > limit
+            kept = matched[:limit] if delta else matched[-limit:]
+            next_before = None if delta or not shortened or not kept else int(kept[0]["sequence"])
+            return tuple(kept), next_before
+        if activity_filter == "tools":
+            callers = _window(
+                [
+                    r
+                    for r in all_rows
+                    if r.get("role") == "assistant" and (r.get("tool_calls") or ())
+                ]
+            )
+            shortened = len(callers) > limit
+            kept = callers[:limit] if delta else callers[-limit:]
+            by_seq: dict[int, Mapping[str, Any]] = {int(r["sequence"]): r for r in kept}
+            call_ids = {
+                str(tc.get("id") or "")
+                for r in kept
+                for tc in (r.get("tool_calls") or ())
+                if isinstance(tc, Mapping) and tc.get("id")
+            }
+            for r in all_rows:
+                if r.get("role") == "tool" and str(r.get("tool_call_id") or "") in call_ids:
+                    by_seq[int(r["sequence"])] = r
+            ordered = tuple(by_seq[s] for s in sorted(by_seq))
+            next_before = None if delta or not shortened or not kept else int(kept[0]["sequence"])
+            return ordered, next_before
+        if activity_filter == "failed":
+            failed = _window(
+                [r for r in all_rows if r.get("role") == "tool" and bool(r.get("is_error"))]
+            )
+            shortened = len(failed) > limit
+            kept = failed[:limit] if delta else failed[-limit:]
+            by_seq = {int(r["sequence"]): r for r in kept}
+            failed_ids = {str(r.get("tool_call_id") or "") for r in kept if r.get("tool_call_id")}
+            for r in all_rows:
+                if r.get("role") != "assistant":
+                    continue
+                trimmed = [
+                    tc
+                    for tc in (r.get("tool_calls") or ())
+                    if isinstance(tc, Mapping) and str(tc.get("id") or "") in failed_ids
+                ]
+                if trimmed:
+                    cleaned = {k: v for k, v in r.items() if k != "reasoning"}
+                    by_seq[int(r["sequence"])] = {**cleaned, "content": "", "tool_calls": trimmed}
+            ordered = tuple(by_seq[s] for s in sorted(by_seq))
+            next_before = None if delta or not shortened or not kept else int(kept[0]["sequence"])
+            return ordered, next_before
+        return (), None
 
     async def load_agent_transcript_entry(
         self,

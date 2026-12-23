@@ -55,7 +55,7 @@ from dlightrag.engine.agent.environment.errors import (
     PathRejected,
 )
 from dlightrag.engine.agent.environment.execution import ExecutionEnvironment
-from dlightrag.engine.agent.environment.text import split_lines
+from dlightrag.engine.agent.environment.text import decode_agentspace_text, split_lines
 from dlightrag.engine.agent.run.agentspace import (
     AgentspaceIntegrityError,
     head_carries,
@@ -93,6 +93,8 @@ _STEP_TURN_DIRECTORY: Final = re.compile(r"^turn-(\d{1,9})$")
 _STEP_CHILD_FILE: Final = re.compile(r"^child-(\d{1,9})\.md$")
 
 DEFAULT_LIMIT: Final = 20
+#: Upper bound on direct text reads under ``files/`` before asking the caller to copy the file.
+MAX_READ_FILE_BYTES: Final = 16 * 1024 * 1024
 MAX_LIMIT: Final = 50
 MAX_LINES_LIMIT: Final = 100_000
 #: How many entries one page of a directory holds, and how many lines of matches a ``find`` shows.
@@ -201,7 +203,7 @@ class CopyFromConversationArgs(BaseModel):
     path: str = Field(
         min_length=1,
         max_length=4096,
-        description="Workspace-relative destination: the file, or the directory the files land in.",
+        description="Workspace-relative destination: a file path, or a directory (existing or ending in '/') to copy into.",
     )
     overwrite: bool = Field(
         default=False, description="Replace a file that is already there; otherwise refuse."
@@ -680,11 +682,51 @@ def read_conversation_tool(host: ConversationsHost) -> AgentTool:
             return ToolResult.text(
                 f"No file or directory {args.path!r} in that conversation.", is_error=True
             )
-        if any(file.path == "/".join(below) for file in carried):
-            return ToolResult.text(
-                f"{args.path!r} is a file: copy_from_conversation copies it into your workspace to read.",
-                is_error=True,
-            )
+        exact = next((file for file in carried if file.path == "/".join(below)), None)
+        if exact is not None:
+            if args.cursor is not None:
+                return ToolResult.text(
+                    "a text part is read by offset or find, not by cursor", is_error=True
+                )
+            if exact.size > MAX_READ_FILE_BYTES:
+                return ToolResult.text(
+                    f"{args.path!r} is too large to read directly ({exact.size} bytes): "
+                    "copy_from_conversation copies it into your workspace to inspect.",
+                    is_error=True,
+                )
+            try:
+                raw = await asyncio.to_thread(
+                    read_head_file,
+                    host.workspace_root,
+                    host.owner_id,
+                    head.session_id,
+                    head.head_run_id,
+                    exact.path,
+                    size=exact.size,
+                    digest=exact.digest,
+                )
+            except FileNotFoundError:
+                return ToolResult.text(
+                    "the conversation's files changed while they were read "
+                    "(it was deleted, a file was removed, or its workspace reset); read it again.",
+                    is_error=True,
+                )
+            except AgentspaceIntegrityError as exc:
+                return ToolResult.text(f"Cannot read {args.path!r}: {exc}", is_error=True)
+            is_utf16 = raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+            if not is_utf16 and b"\x00" in raw:
+                return ToolResult.text(
+                    f"{args.path!r} is not text: copy_from_conversation copies it into your workspace to open.",
+                    is_error=True,
+                )
+            try:
+                decoded = decode_agentspace_text(raw)
+            except ValueError:
+                return ToolResult.text(
+                    f"{args.path!r} is not text: copy_from_conversation copies it into your workspace to open.",
+                    is_error=True,
+                )
+            return _read_lines(decoded.text, conversation_id, f"{FILES}/{exact.path}", args)
         if args.find is not None or args.offset is not None:
             return ToolResult.text(
                 "find and offset read a text part: a directory is listed", is_error=True
@@ -844,8 +886,13 @@ def copy_from_conversation_tool(
         # are read only when they are written has no digest to state until they are.
         plan: list[tuple[Path, int, Any, str | None]] = []
 
+        single_target_name: str | None = None
+
         def destination_of(relative: str, *, single: bool, name: str) -> Path:
+            nonlocal single_target_name
             if single:
+                if not into_directory:
+                    single_target_name = name
                 return environment.resolve(f"{found.path}{name}" if into_directory else found.path)
             return environment.resolve(f"{found.path.rstrip('/')}/{relative}")
 
@@ -958,6 +1005,22 @@ def copy_from_conversation_tool(
         async with scheduler.hold(AgentspaceAccess()):
             if blocked := agentspace_integrity_refusal(environment):
                 return blocked
+            # POSIX cp semantics for a single file copied to an existing directory without a trailing '/':
+            # place the file inside that directory under its own filename, judged under the lock.
+            if (
+                single_target_name is not None
+                and len(plan) == 1
+                and environment.stat_kind(plan[0][0]) == "directory"
+            ):
+                try:
+                    landed = environment.resolve(f"{found.path.rstrip('/')}/{single_target_name}")
+                except PathRejected as exc:
+                    return ToolResult.text(str(exc), is_error=True)
+                canonical = landed.relative_to(root).as_posix()
+                if under_skills_directory(canonical):
+                    return _SKILLS_REFUSAL
+                _, size, produce, digest = plan[0]
+                plan[0] = (landed, size, produce, digest)
             # What is there is judged while the workspace is held, as the write is: another call
             # that held it first has finished, and what it made is what this one finds.
             taken = [

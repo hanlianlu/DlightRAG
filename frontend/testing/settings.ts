@@ -79,7 +79,7 @@ const DEFAULT_ROUTES: Record<string, Handler> = {
   'GET /web/api/connections/mcp': () => Response.json({revision: '0', connections: [], presets: []}),
   'GET /web/api/agent-accounts': () => Response.json(agentAccountsView()),
   'GET /web/api/skills/mine': () => Response.json({skills: [], limit: 20}),
-  'GET /web/api/privacy/settings': () => privacySettings(false),
+  'GET /web/api/privacy/settings': () => privacySettings(true, null),
 };
 
 /** Answer fetches by `METHOD /path`; a route here replaces the default for the same key. */

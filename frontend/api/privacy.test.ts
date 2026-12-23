@@ -18,7 +18,9 @@ test.afterEach(() => {
   Object.defineProperty(globalThis, 'document', {configurable: true, value: originalDocument});
 });
 
-test('the permission is read with the moment it was given, as the server writes it, and as a date', async () => {
+test('the permission is read as on by default, re-enabled with a moment, or off', async () => {
+  globalThis.fetch = async () => Response.json({contribute: true, since: null});
+  assert.deepEqual(await getPrivacySettings(), {contribute: true, since: null});
   // The server writes a moment with microseconds; a date holds milliseconds.
   globalThis.fetch = async () => Response.json({contribute: true, since: '2026-10-09T20:15:03.123456Z'});
   assert.deepEqual(await getPrivacySettings(), {contribute: true, since: new Date('2026-10-09T20:15:03.123Z')});
@@ -32,9 +34,8 @@ test('a reply that cannot be trusted is refused like any other bad reply, never 
     {contribute: 'yes', since: null},
     {contribute: null},
     [],
-    // The store holds the switch and its moment together; a reply that splits them is not its answer.
+    // Off can never carry a moment, and `since` must be explicitly present.
     {contribute: true},
-    {contribute: true, since: null},
     {contribute: true, since: 'not a time'},
     {contribute: false, since: '2026-10-09T20:15:03.123456Z'},
   ];

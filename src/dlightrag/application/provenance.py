@@ -88,6 +88,11 @@ never failed for its provenance, and the file it wrote is always handed over wit
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
+import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol
@@ -798,28 +803,110 @@ def skill_contracts(config: DlightragConfig, *, owner_id: str) -> dict[str, Skil
     }
 
 
-async def run_verdict(
+_ATTESTATION_CACHE_RUNS = 256
+_SKILL_CONTRACTS_TTL_SECONDS = 30.0
+
+
+def _contracts_digest(contracts: Mapping[str, SkillContract]) -> str:
+    """Stable digest of an owner's active Skill contracts for attestation cache validation."""
+    if not contracts:
+        return "empty"
+    material = [
+        [
+            name,
+            contract.verifier,
+            [[list(read.paths), read.when] for read in contract.required_reads],
+        ]
+        for name, contract in sorted(contracts.items())
+    ]
+    encoded = json.dumps(material, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:24]
+
+
+async def _derive_verdict(
     *,
     runs: RunRecordReader,
-    config: DlightragConfig,
+    contracts: Mapping[str, SkillContract],
     owner_id: str,
     run_id: str,
     records_pruned: bool,
 ) -> ArtifactAttestation:
-    """Read one settled Run's records and derive the verdict its Artifacts share.
-
-    Public because a transport that builds its own projection -- conversation history does, from the
-    same stored result the live Answer came from -- derives here and stamps with
-    ``stamp_projected_artifacts``, so the label a reader sees on reopening a conversation comes from
-    the one implementation that decides what an Artifact's record is.
-    """
-    calls, complete = await read_run_tool_calls(runs, owner_id=owner_id, run_id=run_id)
+    """Read one Run's durable tool calls and session record and derive its verdict."""
+    (calls, complete), earlier = await asyncio.gather(
+        read_run_tool_calls(runs, owner_id=owner_id, run_id=run_id),
+        read_session_record(runs, owner_id=owner_id, run_id=run_id),
+    )
     return derive_run_attestation(
-        contracts=skill_contracts(config, owner_id=owner_id),
+        contracts=contracts,
         calls=calls,
         records_complete=complete and not records_pruned,
-        earlier=await read_session_record(runs, owner_id=owner_id, run_id=run_id),
+        earlier=earlier,
     ).verdict
+
+
+class RunAttestationCache:
+    """Process-local bounded LRU cache for settled Runs' derived ArtifactAttestations.
+
+    A ``succeeded`` Run's event log and transcript are immutable (save for pruning, which
+    ``records_pruned`` captures), while Skill contracts can change when a Skill is updated on disk
+    (captured by ``contracts_digest`` with periodic revalidation). Caching here avoids re-scanning
+    thousands of run events and walking the Skill filesystem on every conversation history read.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = _ATTESTATION_CACHE_RUNS,
+        contracts_ttl_seconds: float = _SKILL_CONTRACTS_TTL_SECONDS,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._contracts_ttl = max(0.0, float(contracts_ttl_seconds))
+        self._entries: OrderedDict[tuple[str, str, bool, str], ArtifactAttestation] = OrderedDict()
+        self._contracts: dict[str, tuple[float, dict[str, SkillContract], str]] = {}
+
+    async def contracts_for(
+        self, config: DlightragConfig, *, owner_id: str
+    ) -> tuple[dict[str, SkillContract], str]:
+        now = time.monotonic()
+        cached = self._contracts.get(owner_id)
+        if cached is not None and now - cached[0] < self._contracts_ttl:
+            return cached[1], cached[2]
+        loaded = await asyncio.to_thread(skill_contracts, config, owner_id=owner_id)
+        digest = _contracts_digest(loaded)
+        self._contracts[owner_id] = (time.monotonic(), loaded, digest)
+        return loaded, digest
+
+    async def get_or_derive(
+        self,
+        *,
+        runs: RunRecordReader,
+        config: DlightragConfig,
+        owner_id: str,
+        run_id: str,
+        records_pruned: bool = False,
+    ) -> ArtifactAttestation:
+        contracts, digest = await self.contracts_for(config, owner_id=owner_id)
+        key = (owner_id, run_id, bool(records_pruned), digest)
+        held = self._entries.get(key)
+        if held is not None:
+            self._entries.move_to_end(key)
+            return held
+        verdict = await _derive_verdict(
+            runs=runs,
+            contracts=contracts,
+            owner_id=owner_id,
+            run_id=run_id,
+            records_pruned=records_pruned,
+        )
+        self._entries[key] = verdict
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+        return verdict
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._contracts.clear()
 
 
 async def attest_projected_artifacts(
@@ -838,7 +925,7 @@ async def attest_projected_artifacts(
     """
     if not projected.get("artifacts"):
         return dict(projected)
-    verdict = await run_verdict(
+    verdict = await run_attestation(
         runs=runs,
         config=config,
         owner_id=owner_id,
@@ -855,6 +942,7 @@ async def run_attestation(
     owner_id: str,
     run_id: str,
     records_pruned: bool = False,
+    cache: RunAttestationCache | None = None,
 ) -> ArtifactAttestation:
     """The record one Run's Artifact projections stamp, derived from that Run's records.
 
@@ -863,9 +951,18 @@ async def run_attestation(
     The projection that consumes the record is synchronous, which is why the derivation happens
     here and travels as an argument. Nothing is read until a caller has Artifacts to stamp.
     """
-    return await run_verdict(
+    if cache is not None:
+        return await cache.get_or_derive(
+            runs=runs,
+            config=config,
+            owner_id=owner_id,
+            run_id=run_id,
+            records_pruned=records_pruned,
+        )
+    contracts = await asyncio.to_thread(skill_contracts, config, owner_id=owner_id)
+    return await _derive_verdict(
         runs=runs,
-        config=config,
+        contracts=contracts,
         owner_id=owner_id,
         run_id=run_id,
         records_pruned=records_pruned,
@@ -952,6 +1049,7 @@ __all__ = [
     "MissingReadResponse",
     "RecordedToolCall",
     "RunAttestation",
+    "RunAttestationCache",
     "RunEventReader",
     "RunRecordReader",
     "SkillContract",

@@ -28,12 +28,14 @@ is a number of steps, never a guess at intent. The order is fixed so a mark tota
 shape that carries it cannot disagree about which marks exist.
 """
 
-FINDINGS_MAX = 40
+FINDINGS_MAX = 100
 """How many findings the overview states before the total stands in for the rest.
 
 A finding is a row a reader can click; a Run can carry hundreds of marked steps, and the Run panel
 is a dossier rather than the step list the search exists for. The cap bounds the projection and the
-entries the read loads; ``findings_total`` remains the whole Run's count.
+entries the read loads; ``findings_total`` remains the whole Run's count, and higher-severity
+findings (failures, degradations, delivery notes) are selected ahead of lower-severity ones so
+noisy repeats can never crowd out failures.
 """
 
 FINDING_EXCERPT_MAX_CHARS = 160
@@ -219,6 +221,20 @@ def agent_rollups(
     return tuple(rollups)
 
 
+def _finding_severity_rank(finding: RunFinding) -> int:
+    """Selection priority when the Run holds more findings than ``limit``."""
+    marks = finding.marks
+    if "failed" in marks:
+        return 0
+    if "degraded" in marks:
+        return 1
+    if finding.kind == "delivery":
+        return 2
+    if "redirect" in marks:
+        return 3
+    return 4
+
+
 def findings_of(
     steps: Sequence[RunTimelineStep],
     marks: Mapping[tuple[str, int], Sequence[str]],
@@ -229,9 +245,9 @@ def findings_of(
     A finding is a step a reader should look at: one the marks name, or a delivery step — the
     warning the Run states about its own delivery, which is a finding even when nothing marks it.
     Thinking steps never appear: reasoning is how a turn was reached, not an action the Run took,
-    and the Run panel does not ship reasoning to a list. The cap bounds what the read loads and the
-    wire states; the total is the count a reader is told, so a truncated list cannot read as the
-    Run's whole trouble.
+    and the Run panel does not ship reasoning to a list. When a Run exceeds ``limit``, higher
+    severity findings (failed, degraded, delivery, redirect) are retained ahead of lower-severity
+    ones while preserving merge order in the returned list; ``findings_total`` remains uncapped.
     """
     selected: list[RunFinding] = []
     for step in steps:
@@ -253,7 +269,15 @@ def findings_of(
                 marks=tuple(held),
             )
         )
-    return tuple(selected[: max(0, int(limit))]), len(selected)
+    cap = max(0, int(limit))
+    if len(selected) <= cap:
+        return tuple(selected), len(selected)
+    prioritized_indices = sorted(
+        range(len(selected)),
+        key=lambda idx: (_finding_severity_rank(selected[idx]), idx),
+    )[:cap]
+    kept = tuple(selected[idx] for idx in sorted(prioritized_indices))
+    return kept, len(selected)
 
 
 def excerpt_of(content: Any) -> str:

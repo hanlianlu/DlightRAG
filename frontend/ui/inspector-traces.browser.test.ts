@@ -205,7 +205,7 @@ it('refetches a followed roster at most once per interval, counting its opening'
   expect(pages).to.equal(1, 'activity right after opening waits for the window');
   const trailing = [...timers.values()].filter(({delay}) => delay > 0);
   expect(trailing).to.have.length(1, 'one trailing refresh carries it all');
-  expect(trailing[0]!.delay).to.be.at.most(1000);
+  expect(trailing[0]!.delay).to.be.at.most(2000);
   trailing[0]!.handler();
   await waitFor(() => pages === 2);
 

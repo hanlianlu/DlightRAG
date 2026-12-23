@@ -81,6 +81,7 @@ interface Routes {
     agent: string | null,
     before: string | null,
     since: number | null,
+    filter: string | null,
   ) => Response | Promise<Response> | undefined;
   /** The messages of every agent that hold the reader's words; answering nothing is an empty search. */
   search?: (text: string) => Response | Promise<Response> | undefined;
@@ -94,12 +95,21 @@ interface Routes {
  *  carry a sequence. */
 export function activityPage(
   messages: Record<string, unknown>[],
-  {nextBefore = null, running = false}: {nextBefore?: number | null; running?: boolean} = {},
+  {
+    nextBefore = null,
+    running = false,
+    counts,
+  }: {
+    nextBefore?: number | null;
+    running?: boolean;
+    counts?: {all: number; tools: number; thinking: number; failed: number; compaction: number} | null;
+  } = {},
 ): Response {
   return Response.json({
     messages: messages.map((message, index) => ({sequence: index + 1, ...message})),
     next_before: nextBefore,
     running,
+    ...(counts !== undefined ? {counts} : {}),
   });
 }
 
@@ -240,7 +250,12 @@ export function serve(routes: Routes): Served[] {
       const agent = url.searchParams.get('child');
       const rawSince = url.searchParams.get('since');
       const since = rawSince === null ? null : Number(rawSince);
-      const custom = routes.transcript?.(agent, url.searchParams.get('before'), since);
+      const custom = routes.transcript?.(
+        agent,
+        url.searchParams.get('before'),
+        since,
+        url.searchParams.get('filter'),
+      );
       if (custom !== undefined) return custom;
       const observed = agent === null ? undefined : transcripts.get(agent);
       const held = observed?.messages ?? [];
