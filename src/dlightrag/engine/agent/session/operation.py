@@ -15,6 +15,7 @@ from dlightrag.engine.agent.session.effects import ReplayPolicy, canonical_json
 from dlightrag.engine.agent.session.ids import AttemptId, EntryId, IntentId, LaneId, OperationId
 
 type CompactionCause = Literal["trigger", "provider_context_overflow", "empty_output"]
+type WrapUpCause = Literal["turn_budget_exhausted", "repeated_call_loop"]
 
 ToolCallDisposition = Literal[
     "executable",
@@ -51,6 +52,19 @@ TerminalFailureKind = Literal[
     #: A bounded Child Session reached its turn ceiling while still requesting more tools.
     "turn_budget_exhausted",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class WrapUp:
+    """Why an operation is made to answer with its tools off: the turn ceiling or the loop guard.
+
+    While the operation runs it forces the next model call (``tool_choice="none"``); on the
+    states that end it, it records that the answer did not end by the model's own choice.
+    """
+
+    cause: WrapUpCause
+    #: What the loop guard saw; the turn ceiling needs no detail.
+    detail: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,9 +212,7 @@ class ReadyForProvider:
     #: a provider call; a later turn may compact again, because a new exchange can
     #: give the projection something to cover.
     compaction_declined: bool = False
-    #: True once the turn ceiling triggered a synthetic tool refusal and the next model
-    #: call must synthesize a final answer with tool calls disabled (``tool_choice="none"``).
-    wrap_up: bool = False
+    wrap_up: WrapUp | None = None
     state_type: Literal["ready_for_provider"] = "ready_for_provider"
 
 
@@ -211,7 +223,7 @@ class ProviderRequestPending:
     provider_attempts: int
     attempt_ids: tuple[AttemptId, ...] = ()
     steers: tuple[AcceptedSteer, ...] = ()
-    wrap_up: bool = False
+    wrap_up: WrapUp | None = None
     state_type: Literal["provider_request_pending"] = "provider_request_pending"
 
     def __post_init__(self) -> None:
@@ -226,7 +238,7 @@ class ToolBatchReady:
     batch: ToolBatchPlan
     next_source_index: int = 0
     steers: tuple[AcceptedSteer, ...] = ()
-    wrap_up: bool = False
+    wrap_up: WrapUp | None = None
     state_type: Literal["tool_batch_ready"] = "tool_batch_ready"
 
     def __post_init__(self) -> None:
@@ -275,7 +287,7 @@ class CompactionPending:
     #: call: there the same request would fail the same way, so a compaction that cannot advance
     #: ends the Operation instead of sending it again.
     cause: CompactionCause = "trigger"
-    wrap_up: bool = False
+    wrap_up: WrapUp | None = None
     state_type: Literal["compaction_pending"] = "compaction_pending"
 
     def __post_init__(self) -> None:
@@ -291,6 +303,7 @@ class CompletionReady:
     turn_count: int
     assistant_entry_id: EntryId
     steers: tuple[AcceptedSteer, ...] = ()
+    wrap_up: WrapUp | None = None
     state_type: Literal["completion_ready"] = "completion_ready"
 
 
@@ -341,6 +354,7 @@ class OperationCompleted:
     operation_id: OperationId
     turn_count: int
     assistant_entry_id: EntryId
+    wrap_up: WrapUp | None = None
     state_type: Literal["completed"] = "completed"
 
 
@@ -386,8 +400,7 @@ def operation_state_payload(state: RunOperationState) -> dict[str, Any]:
             provider_attempts=state.provider_attempts,
             steers=[item.canonical_payload() for item in state.steers],
         )
-        if state.wrap_up:
-            payload["wrap_up"] = True
+        _encode_wrap_up(payload, state.wrap_up)
     elif isinstance(state, ProviderRequestPending):
         payload.update(
             turn_number=state.turn_number,
@@ -395,8 +408,7 @@ def operation_state_payload(state: RunOperationState) -> dict[str, Any]:
             attempt_ids=[attempt.value for attempt in state.attempt_ids],
             steers=[item.canonical_payload() for item in state.steers],
         )
-        if state.wrap_up:
-            payload["wrap_up"] = True
+        _encode_wrap_up(payload, state.wrap_up)
     elif isinstance(state, ToolBatchReady):
         payload.update(
             turn_number=state.turn_number,
@@ -404,8 +416,7 @@ def operation_state_payload(state: RunOperationState) -> dict[str, Any]:
             next_source_index=state.next_source_index,
             steers=[item.canonical_payload() for item in state.steers],
         )
-        if state.wrap_up:
-            payload["wrap_up"] = True
+        _encode_wrap_up(payload, state.wrap_up)
     elif isinstance(state, ToolEffectPending):
         payload.update(
             turn_number=state.turn_number,
@@ -423,13 +434,13 @@ def operation_state_payload(state: RunOperationState) -> dict[str, Any]:
         )
         if state.cause != "trigger":
             payload["cause"] = state.cause
-        if state.wrap_up:
-            payload["wrap_up"] = True
+        _encode_wrap_up(payload, state.wrap_up)
     elif isinstance(state, CompletionReady):
         payload.update(
             assistant_entry_id=state.assistant_entry_id.value,
             steers=[item.canonical_payload() for item in state.steers],
         )
+        _encode_wrap_up(payload, state.wrap_up)
     elif isinstance(state, Cancelling):
         payload.update(
             batch=state.batch.canonical_payload() if state.batch is not None else None,
@@ -442,6 +453,7 @@ def operation_state_payload(state: RunOperationState) -> dict[str, Any]:
         )
     elif isinstance(state, OperationCompleted):
         payload["assistant_entry_id"] = state.assistant_entry_id.value
+        _encode_wrap_up(payload, state.wrap_up)
     elif isinstance(state, OperationFailed):
         payload.update(
             kind=state.kind,
@@ -485,6 +497,27 @@ def _batch(payload: dict[str, Any]) -> ToolBatchPlan:
     )
 
 
+def _encode_wrap_up(payload: dict[str, Any], wrap_up: WrapUp | None) -> None:
+    if wrap_up is None:
+        return
+    payload["wrap_up"] = True
+    if wrap_up.cause != "turn_budget_exhausted":
+        payload["wrap_up_cause"] = wrap_up.cause
+    if wrap_up.detail:
+        payload["wrap_up_detail"] = wrap_up.detail
+
+
+def _wrap_up(payload: dict[str, Any]) -> WrapUp | None:
+    if not payload.get("wrap_up"):
+        return None
+    cause: WrapUpCause = (
+        "repeated_call_loop"
+        if payload.get("wrap_up_cause") == "repeated_call_loop"
+        else "turn_budget_exhausted"
+    )
+    return WrapUp(cause, str(payload.get("wrap_up_detail") or ""))
+
+
 def _compaction_cause(value: object) -> CompactionCause:
     if value == "provider_context_overflow":
         return "provider_context_overflow"
@@ -503,7 +536,7 @@ def decode_operation_state(payload: dict[str, Any]) -> RunOperationState:
             turn_count=turn_count,
             provider_attempts=int(payload.get("provider_attempts") or 0),
             steers=_steers(payload),
-            wrap_up=bool(payload.get("wrap_up", False)),
+            wrap_up=_wrap_up(payload),
         )
     if kind == "provider_request_pending":
         return ProviderRequestPending(
@@ -514,7 +547,7 @@ def decode_operation_state(payload: dict[str, Any]) -> RunOperationState:
                 AttemptId(str(attempt_id)) for attempt_id in payload.get("attempt_ids") or ()
             ),
             steers=_steers(payload),
-            wrap_up=bool(payload.get("wrap_up", False)),
+            wrap_up=_wrap_up(payload),
         )
     if kind == "tool_batch_ready":
         return ToolBatchReady(
@@ -523,7 +556,7 @@ def decode_operation_state(payload: dict[str, Any]) -> RunOperationState:
             batch=_batch(dict(payload["batch"])),
             next_source_index=int(payload.get("next_source_index") or 0),
             steers=_steers(payload),
-            wrap_up=bool(payload.get("wrap_up", False)),
+            wrap_up=_wrap_up(payload),
         )
     if kind == "tool_effect_pending":
         return ToolEffectPending(
@@ -543,7 +576,7 @@ def decode_operation_state(payload: dict[str, Any]) -> RunOperationState:
             max_attempts=int(payload["max_attempts"]),
             steers=_steers(payload),
             cause=_compaction_cause(payload.get("cause")),
-            wrap_up=bool(payload.get("wrap_up", False)),
+            wrap_up=_wrap_up(payload),
         )
     if kind == "completion_ready":
         return CompletionReady(
@@ -551,6 +584,7 @@ def decode_operation_state(payload: dict[str, Any]) -> RunOperationState:
             turn_count=turn_count,
             assistant_entry_id=EntryId(str(payload["assistant_entry_id"])),
             steers=_steers(payload),
+            wrap_up=_wrap_up(payload),
         )
     if kind == "cancelling":
         raw_batch = payload.get("batch")
@@ -576,6 +610,7 @@ def decode_operation_state(payload: dict[str, Any]) -> RunOperationState:
             operation_id,
             turn_count=turn_count,
             assistant_entry_id=EntryId(str(payload["assistant_entry_id"])),
+            wrap_up=_wrap_up(payload),
         )
     if kind == "cancelled":
         return OperationCancelled(operation_id, turn_count=turn_count)
@@ -611,6 +646,8 @@ __all__ = [
     "ToolBatchReady",
     "ToolCallDisposition",
     "ToolEffectPending",
+    "WrapUp",
+    "WrapUpCause",
     "decode_operation_state",
     "operation_state_payload",
 ]

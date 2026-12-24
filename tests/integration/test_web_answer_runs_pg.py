@@ -61,10 +61,11 @@ from dlightrag.engine.runtime.records import (
 from tests.conftest import FingerprintingRunStore
 from tests.support.pg import (
     PG_CONN_KWARGS,
+    RunOutcome,
     delete_runs,
     drop_database,
+    end_run,
     ensure_agent_session,
-    release_session_work,
     skip_without_postgres,
 )
 from tests.support.session_entries import (
@@ -311,7 +312,7 @@ async def _submit(
     idempotency_fingerprint: str | None = None,
     create_conversation: bool = False,
     pool: Any | None = None,
-    release_admission: bool = False,
+    cancel_run: bool = False,
 ):
     effective_request = {
         **(request if request is not None else _request()),
@@ -339,32 +340,15 @@ async def _submit(
         title_hint="why",
         create_conversation=create_conversation,
     )
-    if created is not None and release_admission:
-        assert pool is not None, "a released admission needs the pool the release runs on"
-        async with pool.acquire() as conn:
-            await release_session_work(conn, owner_id=owner, run_id=created.turn.answer_run_id)
+    if created is not None and cancel_run:
+        # A Session runs one turn at a time: end this one so that the next is admitted.
+        assert pool is not None, "cancelling the turn's Run needs the pool it is stored in"
+        await end_run(pool, owner_id=owner, run_id=created.turn.answer_run_id)
     return created
 
 
-async def _finish(pool: Any, run_id: str, *, status: str, error: str | None = None) -> None:
-    """Drive one run to a terminal state the way its worker eventually would.
-
-    The terminal transition also releases the Session work slot the Run was admitted under, so a
-    fixture that settles its turn may submit the next one under the real admission fence.
-    """
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE dlightrag_runs "
-            "SET status = $2, finished_at = NOW(), prepared_input_json = NULL, "
-            "    result_json = CASE WHEN $2 = 'succeeded' "
-            '        THEN \'{"answer": "done"}\'::jsonb ELSE NULL END, '
-            "    error_kind = $3, error_message = $3 "
-            "WHERE run_id = $1",
-            uuid.UUID(run_id),
-            status,
-            error,
-        )
-        await release_session_work(conn, owner_id=_OWNER, run_id=run_id)
+async def _finish(pool: Any, run_id: str, *, status: RunOutcome, error: str | None = None) -> None:
+    await end_run(pool, owner_id=_OWNER, run_id=run_id, status=status, error_kind=error)
 
 
 async def _backdate_finish(pool: Any, run_id: str, *, days: int) -> None:
@@ -605,7 +589,7 @@ async def test_submission_seed_names_the_conversations_newest_turn_as_parent(
         conversation_id,
         submission_id=str(uuid.uuid4()),
         pool=pool,
-        release_admission=True,
+        cancel_run=True,
     )
     assert first is not None
     empty = await store.submission_seed(_OWNER, conversation_id, attachment_limit=0)
@@ -1097,7 +1081,7 @@ async def test_a_snapshot_projects_each_turn_from_its_run(
 ) -> None:
     conversation_id = await _conversation(store)
     pending = await _submit(
-        store, conversation_id, request=_request("first"), pool=pool, release_admission=True
+        store, conversation_id, request=_request("first"), pool=pool, cancel_run=True
     )
     done = await _submit(store, conversation_id, request=_request("second"))
     assert pending is not None and done is not None
@@ -1111,7 +1095,7 @@ async def test_a_snapshot_projects_each_turn_from_its_run(
 
     assert page is not None
     assert [turn.turn_number for turn in page.turns] == [1, 2]
-    assert [turn.run.status for turn in page.turns] == ["queued", "succeeded"]
+    assert [turn.run.status for turn in page.turns] == ["cancelled", "succeeded"]
     assert page.turns[0].run.request_input()["query"] == "first"
     assert page.turns[1].run.result == {"answer": "done"}
 
@@ -1144,7 +1128,7 @@ async def test_a_turn_carries_the_users_steering_in_order_and_only_that(
 ) -> None:
     conversation_id = await _conversation(store)
     steered = await _submit(
-        store, conversation_id, request=_request("first"), pool=pool, release_admission=True
+        store, conversation_id, request=_request("first"), pool=pool, cancel_run=True
     )
     plain = await _submit(store, conversation_id, request=_request("second"))
     assert steered is not None and plain is not None
@@ -1190,9 +1174,7 @@ async def test_a_turn_names_the_message_its_run_answered_with_and_the_owners_jud
 ) -> None:
     conversation_id = await _conversation(store)
     created = [
-        await _submit(
-            store, conversation_id, request=_request(query), pool=pool, release_admission=True
-        )
+        await _submit(store, conversation_id, request=_request(query), pool=pool, cancel_run=True)
         for query in ("judged", "unjudged", "said nothing", "still working", "just asked")
     ]
     turns = [creation.turn for creation in created if creation is not None]
@@ -1854,7 +1836,7 @@ async def test_deleting_every_conversation_deletes_each_unreferenced_session(
     with_run, without_run = await _conversation(store), await _conversation(store)
     deleted = [with_run, without_run]
     kept = await _conversation(store)
-    assert await _submit(store, with_run, pool=pool, release_admission=True) is not None
+    assert await _submit(store, with_run, pool=pool, cancel_run=True) is not None
     async with pool.acquire() as conn:
         for conversation_id in (*deleted, kept):
             await _session_with_entries(conn, conversation_id, entries=2)
@@ -2014,7 +1996,7 @@ async def test_an_expired_event_log_is_still_trimmed_for_a_linked_run(
 
 @pytest.mark.parametrize("status", ["failed", "cancelled"])
 async def test_a_failed_or_cancelled_linked_run_prunes_and_cascades_its_turn(
-    store: PGWebConversationStore, runs: FingerprintingRunStore, pool: Any, status: str
+    store: PGWebConversationStore, runs: FingerprintingRunStore, pool: Any, status: RunOutcome
 ) -> None:
     conversation_id = await _conversation(store)
     creation = await _submit(store, conversation_id)
@@ -2198,7 +2180,7 @@ async def test_205_turn_keyset_traversal_is_stable_across_a_concurrent_append(
             conversation_id,
             request=_request(f"turn {number}"),
             pool=pool,
-            release_admission=True,
+            cancel_run=True,
         )
         assert created is not None
 
@@ -2218,7 +2200,7 @@ async def test_205_turn_keyset_traversal_is_stable_across_a_concurrent_append(
         conversation_id,
         request=_request("concurrent append"),
         pool=pool,
-        release_admission=True,
+        cancel_run=True,
     )
     assert appended is not None and appended.turn.turn_number == 206
     while cursor is not None:
@@ -2262,8 +2244,7 @@ async def test_older_turns_remain_durable_and_keyset_reachable(
             run_id=run_id,
             title_hint="why",
         )
-        async with pool.acquire() as conn:
-            await release_session_work(conn, owner_id=_OWNER, run_id=run_id)
+        await end_run(pool, owner_id=_OWNER, run_id=run_id)
 
     assert await _count(pool, "web_conversation_turns") == 3
     assert await _count(pool, "dlightrag_runs") == 3

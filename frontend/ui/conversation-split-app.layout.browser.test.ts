@@ -158,7 +158,7 @@ it('asks for the default width on a double-click, wherever the reader has dragge
   const opener = app.querySelector<HTMLButtonElement>('#conversation-sidebar-open')!;
   const stored = (): string | null => window.localStorage.getItem('dlightrag-conversation-sidebar-width');
   const doubleClick = (): boolean => split.divider.dispatchEvent(new MouseEvent('dblclick', {bubbles: true}));
-  // A default is a share of the viewport the conversation split spans (ADR 0068), not a token.
+  // A default is a share of the viewport the conversation split spans (ADR 0002), not a token.
   const listDefault = Math.round(0.18 * split.clientWidth);
 
   drag(split, [split.size, 340]);

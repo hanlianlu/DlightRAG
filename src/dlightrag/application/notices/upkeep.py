@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A writer's upkeep of Notices: reconcile each producer from durable state, then sweep (ADR 0131).
+"""A writer's upkeep of Notices: reconcile each producer from durable state, then sweep (ADR 0042).
 
 A producer raises after its own state change has committed, so a crash in between loses that one
 raise, and a lost resolve would leave a Notice nobody can end. Each producer therefore also says,

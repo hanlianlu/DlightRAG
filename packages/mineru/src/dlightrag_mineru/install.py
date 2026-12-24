@@ -4,7 +4,7 @@
 The venv is the service's whole runtime. Everything the background service needs is
 written *inside* it -- the interpreter-startup shim, the env reader, and the launcher
 that execs MinerU -- so launchd and systemd point at absolute paths in a directory
-that has nothing to do with the application's environment (ADR 0054).
+that has nothing to do with the application's environment (ADR 0008).
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ ENV_MODULE_NAME = "_env.py"
 ENV_SOURCE_NAME = "env.py"
 LAUNCHER_SOURCE = "_shim/launcher.py"
 # Inside site-packages: the interpreter-startup guards, imported by a .pth at every
-# start of this venv's interpreter — not only when this launcher starts it (ADR 0054).
+# start of this venv's interpreter — not only when this launcher starts it (ADR 0008).
 GUARD_MODULE = "_dlightrag_mineru_shim.py"
 GUARD_SOURCE = "_shim/_dlightrag_mineru_shim.py"
 PTH_NAME = "dlightrag-mineru.pth"

@@ -137,7 +137,7 @@ def public_transcript_message(
     """Keep useful conversation/tool lineage; the model's reasoning only when asked for.
 
     A protected Skill's text reads as a placeholder: the trace says what the Run read without
-    handing over its author's text (ADR 0061). The model's own transcript is untouched.
+    handing over its author's text (ADR 0046). The model's own transcript is untouched.
 
     ``include_reasoning`` is the Inspector activity page's surface alone: every other reader —
     child observation, the transcript tail, search, the step-search excerpt — states no reasoning.

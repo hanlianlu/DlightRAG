@@ -25,11 +25,7 @@ from dlightrag.engine.ai.response_policy import validate_response_extensions
 from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.structured import StructuredOutput
-from dlightrag.engine.ai.structured_transport import (
-    JSON_SCHEMA_TRANSPORT_CACHE,
-    confirms_json_schema_unsupported,
-    rejects_json_schema,
-)
+from dlightrag.engine.ai.structured_transport import StructuredTransport
 from dlightrag.engine.ai.telemetry import (
     Telemetry,
     telemetry_error_message,
@@ -49,61 +45,6 @@ def _optional(key: str, value: Any) -> dict[str, Any]:
     return {key: value} if value is not None else {}
 
 
-_JSON_OBJECT_HINT = "Respond with JSON."
-_JSON_OBJECT_FORMAT = {"type": "json_object"}
-
-
-def _content_mentions_json(content: Any) -> bool:
-    if isinstance(content, str):
-        return "json" in content.casefold()
-    if isinstance(content, list):
-        for part in content:
-            if isinstance(part, str) and "json" in part.casefold():
-                return True
-            if isinstance(part, dict) and "json" in str(part.get("text") or "").casefold():
-                return True
-    return False
-
-
-def _append_json_hint(content: Any) -> Any:
-    if isinstance(content, str):
-        return f"{content.rstrip()}\n{_JSON_OBJECT_HINT}"
-    if isinstance(content, list):
-        return [*content, {"type": "text", "text": _JSON_OBJECT_HINT}]
-    return _JSON_OBJECT_HINT
-
-
-def _messages_for_json_object(
-    messages: list[dict[str, Any]],
-    response_format: dict[str, Any] | None,
-) -> list[dict[str, Any]]:
-    """json_object requires the word json in some message; fold it into system."""
-    if response_format is None or response_format.get("type") != "json_object":
-        return messages
-    if any(_content_mentions_json(message.get("content")) for message in messages):
-        return messages
-    if messages and messages[0].get("role") == "system":
-        first = dict(messages[0])
-        first["content"] = _append_json_hint(first.get("content"))
-        return [first, *messages[1:]]
-    return [{"role": "system", "content": _JSON_OBJECT_HINT}, *messages]
-
-
-def structured_response_format(
-    structured_output: StructuredOutput,
-    settings: ModelSettings,
-) -> dict[str, Any]:
-    """Resolve the configured structured-output transport.
-
-    ``StructuredOutput.response_format_for_provider`` owns the protocol-to-transport
-    decision; this only applies the operator's explicit opt-out. Every protocol in
-    ``ChatProvider`` serves a strict schema, so ``auto`` and ``json_schema`` agree.
-    """
-    if settings.structured_output == "json_object":
-        return {"type": "json_object"}
-    return structured_output.response_format_for_provider(settings.provider)
-
-
 class CompletionModel:
     """One closeable messages-first model bound to immutable settings."""
 
@@ -119,6 +60,7 @@ class CompletionModel:
         self._scheduler = scheduler
         self._telemetry = telemetry
         self._provider = provider_for(settings)
+        self._structured = StructuredTransport(settings, self.fingerprint)
 
     async def __call__(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
         """Complete one chat request or return a telemetry-owned token stream.
@@ -210,19 +152,7 @@ class CompletionModel:
         if structured_output is not None:
             if not isinstance(structured_output, StructuredOutput):
                 raise TypeError("structured_output must be a StructuredOutput")
-            response_format = response_format or structured_response_format(
-                structured_output,
-                self.settings,
-            )
-            if (
-                isinstance(response_format, dict)
-                and response_format.get("type") == "json_schema"
-                and JSON_SCHEMA_TRANSPORT_CACHE.rejected(self.fingerprint)
-            ):
-                # This endpoint already rejected the type; skip the known 400.
-                # The runtime downgrade below would have produced the same
-                # json_object request anyway.
-                response_format = _JSON_OBJECT_FORMAT
+            response_format = self._structured.response_format(structured_output, response_format)
         raw = {**self.settings.model_kwargs_copy(), **request}
         if self.settings.api_family == "response":
             validate_response_extensions(raw)
@@ -246,50 +176,24 @@ class CompletionModel:
             "reasoning_effective": resolved.effective,
         }
 
-    def _approve_json_object_retry(
+    def _provider_request(
         self,
-        exc: BaseException,
-        *,
-        structured_output: object,
-        response_format: object,
-    ) -> bool:
-        """Decide, remember, and announce one json_object retry after a rejection."""
-        eligible = (
-            structured_output is not None
-            and self.settings.provider == "openai"
-            and isinstance(response_format, dict)
-            and response_format.get("type") == "json_schema"
-            and rejects_json_schema(exc)
-        )
-        if not eligible:
-            return False
-        if confirms_json_schema_unsupported(exc):
-            JSON_SCHEMA_TRANSPORT_CACHE.remember_rejected(self.fingerprint)
-        logger.warning(
-            "Strict structured output failed for %s; retrying with json_object: %s",
-            self.settings.model,
-            exc,
-        )
-        return True
-
-    def _provider_stream(
-        self,
-        *,
         messages: list[dict[str, Any]],
+        *,
+        structured_output: StructuredOutput | None,
         response_format: dict[str, Any] | None,
         max_tokens: Any,
         model_kwargs: dict[str, Any],
-        usage_holder: dict[str, Any],
-    ) -> AsyncGenerator[str]:
-        return self._provider.stream(
-            messages=_messages_for_json_object(messages, response_format),
-            model=self.settings.model,
-            temperature=self.settings.temperature,
-            max_tokens=max_tokens,
-            response_format=response_format,
-            model_kwargs=model_kwargs,
-            usage_holder=usage_holder,
-        )
+    ) -> dict[str, Any]:
+        """The keywords one attempt calls the provider with, complete or streaming."""
+        return {
+            "messages": self._structured.messages_for(messages, response_format, structured_output),
+            "model": self.settings.model,
+            "temperature": self.settings.temperature,
+            "max_tokens": max_tokens,
+            "response_format": response_format,
+            "model_kwargs": model_kwargs,
+        }
 
     async def _complete(
         self,
@@ -307,36 +211,32 @@ class CompletionModel:
             **observation_kwargs,
         ) as observation:
             prepared = messages_for_model(messages, self.fingerprint)
-            outbound = _messages_for_json_object(
-                prepared,
-                response_format,
-            )
             try:
                 result = await self._provider.complete(
-                    messages=outbound,
-                    model=self.settings.model,
-                    temperature=self.settings.temperature,
-                    max_tokens=max_tokens,
-                    response_format=response_format,
-                    model_kwargs=model_kwargs,
+                    **self._provider_request(
+                        prepared,
+                        structured_output=structured_output,
+                        response_format=response_format,
+                        max_tokens=max_tokens,
+                        model_kwargs=model_kwargs,
+                    )
                 )
             except Exception as exc:
-                if self._approve_json_object_retry(
+                fallback = self._structured.json_object_resend(
                     exc,
                     structured_output=structured_output,
                     response_format=response_format,
-                ):
+                )
+                if fallback is not None:
                     try:
                         result = await self._provider.complete(
-                            messages=_messages_for_json_object(
+                            **self._provider_request(
                                 prepared,
-                                _JSON_OBJECT_FORMAT,
-                            ),
-                            model=self.settings.model,
-                            temperature=self.settings.temperature,
-                            max_tokens=max_tokens,
-                            response_format=_JSON_OBJECT_FORMAT,
-                            model_kwargs=model_kwargs,
+                                structured_output=structured_output,
+                                response_format=fallback,
+                                max_tokens=max_tokens,
+                                model_kwargs=model_kwargs,
+                            )
                         )
                     except Exception as fallback_exc:
                         observation.update(
@@ -409,11 +309,14 @@ class CompletionModel:
 
             try:
                 sent_at = time.monotonic()
-                stream = self._provider_stream(
-                    messages=prepared,
-                    response_format=response_format,
-                    max_tokens=max_tokens,
-                    model_kwargs=model_kwargs,
+                stream = self._provider.stream(
+                    **self._provider_request(
+                        prepared,
+                        structured_output=structured_output,
+                        response_format=response_format,
+                        max_tokens=max_tokens,
+                        model_kwargs=model_kwargs,
+                    ),
                     usage_holder=provider_holder,
                 )
                 async with aclosing(stream):
@@ -426,25 +329,33 @@ class CompletionModel:
             except asyncio.CancelledError, GeneratorExit:
                 raise
             except BaseException as exc:
-                if yielded or not self._approve_json_object_retry(
-                    exc,
-                    structured_output=structured_output,
-                    response_format=response_format,
-                ):
+                fallback = (
+                    None
+                    if yielded
+                    else self._structured.json_object_resend(
+                        exc,
+                        structured_output=structured_output,
+                        response_format=response_format,
+                    )
+                )
+                if fallback is None:
                     observation.update(
                         level="ERROR",
                         status_message=telemetry_error_message(exc),
                         error_type=type(exc).__name__,
                     )
                     raise
-                sent_format = _JSON_OBJECT_FORMAT
+                sent_format = fallback
                 try:
                     sent_at = time.monotonic()
-                    stream = self._provider_stream(
-                        messages=prepared,
-                        response_format=_JSON_OBJECT_FORMAT,
-                        max_tokens=max_tokens,
-                        model_kwargs=model_kwargs,
+                    stream = self._provider.stream(
+                        **self._provider_request(
+                            prepared,
+                            structured_output=structured_output,
+                            response_format=fallback,
+                            max_tokens=max_tokens,
+                            model_kwargs=model_kwargs,
+                        ),
                         usage_holder=provider_holder,
                     )
                     async with aclosing(stream):
@@ -499,4 +410,4 @@ class CompletionModel:
         await self._provider.aclose()
 
 
-__all__ = ["CompletionModel", "structured_response_format"]
+__all__ = ["CompletionModel"]

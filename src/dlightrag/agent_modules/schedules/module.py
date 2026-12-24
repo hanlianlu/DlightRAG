@@ -92,7 +92,7 @@ class SchedulesModule:
         started; both pinned with the Run like its tools.
 
         Whoever sent a person's turn is kept first, as the owner's one record of the latest human
-        turn (ADR 0103 Decision 12): the Run's own input never holds it. A turn with no caller, a
+        turn (ADR 0007 §3): the Run's own input never holds it. A turn with no caller, a
         queued message delivered later, leaves the record as it was, and one that cannot be kept
         never fails the turn: the tools then refuse as unavailable.
         """

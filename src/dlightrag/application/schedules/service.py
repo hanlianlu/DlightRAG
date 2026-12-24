@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What an owner does with a Schedule (ADR 0103 Decision 12).
+"""What an owner does with a Schedule (ADR 0007 §3).
 
 Every method is scoped to the caller's owner: a Schedule that is not theirs is the same miss as
 one that does not exist, as a conversation is. Creating, editing and resuming record the caller as
@@ -339,7 +339,7 @@ class ScheduleService:
 
         ``external`` is a call from outside the product (the REST route, under its authentication):
         the Fire says so, it may carry ``text`` that the Run is given as data and never as an
-        instruction (ADR 0103 Decision 18), and a Schedule takes only
+        instruction (ADR 0007 §3), and a Schedule takes only
         ``schedules.external_triggers_per_hour`` of them an hour, counted on the Schedule itself so
         that how many Fires it keeps does not change it.
         """

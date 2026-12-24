@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The goal service is authority and compare-and-set over a narrow store (ADR 0077)."""
+"""The goal service is authority and compare-and-set over a narrow store (ADR 0007)."""
 
 from __future__ import annotations
 
@@ -331,7 +331,7 @@ async def test_pause_and_human_resume_move_the_phase() -> None:
 
 @pytest.mark.asyncio
 async def test_the_model_cannot_resume_a_paused_goal() -> None:
-    """Only the human's goal bar passes ``human_control``; the tool path is refused (ADR 0077)."""
+    """Only the human's goal bar passes ``human_control``; the tool path is refused (ADR 0007)."""
     service, store = _service()
     paused = await _paused(service)
 
@@ -351,7 +351,7 @@ async def test_the_model_cannot_resume_a_paused_goal() -> None:
 
 @pytest.mark.asyncio
 async def test_a_blocked_goal_may_be_resumed_by_the_model_on_a_human_turn() -> None:
-    """A blocking condition waits for the human's turn, not the human's button (ADR 0077)."""
+    """A blocking condition waits for the human's turn, not the human's button (ADR 0007)."""
     service, _ = _service()
     goal = await _created(service, max_rounds=6)
     started = goal

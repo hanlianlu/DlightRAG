@@ -29,7 +29,6 @@ from dlightrag.engine.agent.run.effects import (
     FetchedResourceBuffer,
     RunRuntimeEffects,
     _build_effect_host_update,
-    provider_attempt_detail,
 )
 from dlightrag.engine.agent.run.execution.operations import (
     RunRuntimeControls,
@@ -57,6 +56,7 @@ from dlightrag.engine.agent.session.ids import (
     OperationId,
     SessionId,
 )
+from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
 from dlightrag.engine.agent.session.operation import (
     OperationCompleted,
     OperationFailed,
@@ -97,7 +97,7 @@ from dlightrag.engine.rag.retrieval.results import (
 from dlightrag.engine.runtime.coordinator import RunCancellationObserved
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
 from tests.support.evidence import add_rows
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
+from tests.support.in_memory_session_repository import RecordingAgentSessionRepository
 from tests.support.modules import ACCEPTED, PORTLESS_MODULES, corpus_hosts
 from tests.unit.conftest import OtlpExport, answer_model_profile
 
@@ -1593,7 +1593,7 @@ async def test_runtime_effects_convert_one_resource_tool_to_host_delta() -> None
         model_profile=asdict(profile),
     )
     session_id = SessionId.new()
-    store = MemoryAgentSessionRepository[EffectHostUpdate]()
+    store = RecordingAgentSessionRepository[EffectHostUpdate]()
     runtime = AgentSessionRuntime(
         repository=store,
         effects=RunRuntimeEffects(
@@ -1869,29 +1869,6 @@ async def test_provider_overflow_compacts_shrinks_and_retries_through_host_effec
 @pytest.mark.asyncio
 async def test_a_child_tool_receives_child_session_fence_not_parent_fence():
     await _settle_bounded_tool(answer_model_profile(), "child", session_fencing_epoch=7)
-
-
-def test_provider_failure_detail_names_the_http_status_without_provider_text() -> None:
-    """A durable provider error classifies the failure and stores no prompt text."""
-
-    class Rejected(Exception):
-        def __init__(self) -> None:
-            super().__init__("max_tokens is too large: 384000 > 65536 for prompt 'secret'")
-            self.status_code = 400
-
-    detail = provider_attempt_detail(Rejected(), retryable=False)
-
-    assert detail == "Model provider rejected the request (HTTP 400)"
-    assert "secret" not in detail
-    assert "max_tokens" not in detail
-
-    assert provider_attempt_detail(Rejected(), retryable=True) == (
-        "Model provider is temporarily unavailable (HTTP 400)"
-    )
-    # Without a status there is nothing safe to add beyond the verdict.
-    assert provider_attempt_detail(ValueError("no status"), retryable=False) == (
-        "Model provider rejected the request"
-    )
 
 
 @pytest.mark.asyncio
@@ -3135,16 +3112,3 @@ async def test_delivery_findings_are_deferred_while_children_are_running() -> No
     assert await effects.delivery_findings(ctx) == DeliveryFindings()
     running = False
     assert (await effects.delivery_findings(ctx)).lines == ("not sealed yet",)
-
-
-def test_extract_retry_after_seconds_parses_numeric_and_ignores_invalid() -> None:
-    from dlightrag.engine.agent.run.effects import _extract_retry_after_seconds
-
-    class _Err(Exception):
-        def __init__(self, headers: dict[str, str]) -> None:
-            self.response = SimpleNamespace(headers=headers)
-
-    assert _extract_retry_after_seconds(_Err({"Retry-After": "3.5"})) == 3.5
-    assert _extract_retry_after_seconds(_Err({"retry-after": "0"})) is None
-    assert _extract_retry_after_seconds(_Err({"retry-after": "garbage"})) is None
-    assert _extract_retry_after_seconds(RuntimeError("no response")) is None

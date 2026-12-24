@@ -9,6 +9,7 @@ Where to read, by what you are doing. The product's front page is the
 |---|---|
 | Deploying for the first time | [README Quick Start](../README.md#quick-start) → [Configuration](configuration.md) → [Deployment and storage](architecture.md#deployment-and-storage) |
 | Operating a deployment | [Operations](operations.md) → [PostgreSQL](postgresql.md) → [Observability](observability.md) → [Security](security.md) |
+| Upgrading a deployment that keeps its data | [Upgrading](upgrading.md) |
 | Integrating over REST, MCP, or the in-process Python API | [Interfaces](interfaces.md) → [Retrieval and Answer](retrieval-answer.md) → [Run runtime](run-runtime.md) |
 | Understanding the design | [Architecture](architecture.md) → [Domain language](domain-language.md) → [Decision records](adr/README.md) |
 | Evaluating the built-in Skills and the Session Memory Pass | [Skills routing eval](skills-routing-eval.md) · [Memory pass eval](memory-pass-eval.md) |
@@ -36,10 +37,14 @@ why the product is shaped this way; they are not required reading to operate it.
 
 ## Diagrams
 
-[System](diagrams/system.svg) shows DlightRAG's service processes, the shared
-state they use, and the neighbours a deployment reaches;
-[architecture](diagrams/architecture.svg) shows the Python layers with the agent
-harness at the centre and the Agent Modules plugged into it, the composition root,
-and the separately distributed packages. The Web frontend's own layers are
+- [System](diagrams/system.svg): DlightRAG's service processes, the shared state they
+  use, and the neighbours a deployment reaches.
+- [Architecture](diagrams/architecture.svg): the Python layers with the agent harness at
+  the centre and the Agent Modules plugged into it, the composition root, and the
+  separately distributed packages.
+- [Agent run](diagrams/agent-run.svg): one Run of the agent, from acceptance through the
+  loop to its stored result, with what a call reaches and what each step commits.
+
+The Web frontend's own layers are
 in [Architecture](architecture.md#web-frontend-ownership).
 

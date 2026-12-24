@@ -1,8 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The delivery record a Run can see before it finishes, from what the Run itself recorded.
 
-A Skill declares what must be read and which verifier checks what it delivers (ADR 0057, ADR
-0058). Until now that record was derived only when a reader asked, after the Run could no longer act
+A Skill declares what must be read and which verifier checks what it delivers (ADR 0057). Until now that record was derived only when a reader asked, after the Run could no longer act
 on it. This module keeps a small ledger of the current attempt — the Skill loads, the Session's
 record of what each activation recorded and what was read, and the command lines the Run executed —
 so the Tool that attaches an Artifact can tell the Agent what the reader's record is about to say,
@@ -175,7 +174,7 @@ class VerifierEvidence:
 
 @dataclass(frozen=True, slots=True)
 class PageProvenance:
-    """Whether an HTML Artifact carries the toolkit's ``report-source`` block (ADR 0038, ADR 0051)."""
+    """Whether an HTML Artifact carries the toolkit's ``report-source`` block (ADR 0038)."""
 
     file: str
     toolkit_built: bool

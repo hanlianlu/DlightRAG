@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A run a Fire started paces its own Schedule: the tool it holds, and what stands behind it (ADR 0103).
+"""A run a Fire started paces its own Schedule: the tool it holds, and what stands behind it (ADR 0007).
 
 The tool and who holds it are first; then what the Application lets that run do to the Schedule that
 started it, over the in-memory Schedule store, and what it may never do.

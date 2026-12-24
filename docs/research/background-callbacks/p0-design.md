@@ -1,6 +1,6 @@
 # P0 design — Run activity: completion notification + run visibility (Web)
 
-Status: implemented and verified (P0 + P0.1: goal-round silence, one notification owner, an idle-sleeping watchdog). The drift fix (the goal-mode ADR, since merged into ADR 0077, and CONTEXT.md) is separate and was committed as 2d8eaea9.
+Status: implemented and verified (P0 + P0.1: goal-round silence, one notification owner, an idle-sleeping watchdog). The drift fix (the goal-mode ADR, since merged into ADR 0007, and CONTEXT.md) is separate and was committed as 2d8eaea9.
 Scope: a read-only projection + browser polling. No new Run state, no server notification table, no schema migration.
 
 ## Why this slice

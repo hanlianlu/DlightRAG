@@ -1,0 +1,177 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 664" width="1000" height="664" lang="en" role="img" aria-labelledby="title" aria-describedby="desc">
+  <title id="title">One Run of the agent</title>
+  <desc id="desc">How one Run of the agent goes. It is accepted before anything executes: identity, access and the admission limit are checked, Runtime Policies and the effort ceiling are read, the Model Bindings revision is pinned, the Agent Modules are admitted into one Plan, and the history is fitted to the models. A worker then claims the oldest eligible Run under a lease and a fencing epoch, reads the Session, assembles the Run, opens its Lane and claims its Agentspace. The loop is one pure function that reads the operation's durable state and names the next step: assemble the request, compacting the history first when it no longer fits; call the model; run the tools it called, adjacent read-only calls at once and any other alone, with repeats refused by the loop guard; settle the results in source order; and again. Steering and follow-ups are taken between turns. A call reaches what the Run's Modules hold: the corpus and the Web, Resources, the Agent Browser, the sandbox, Connections, Skills, Artifacts, memory, goals and Schedules, and Child Sessions, which run the same loop. A turn that calls no tool is the answer. Finishing checks the citations against the Evidence, checks the publication, and stores the result with one terminal event. What follows is queued turns, goal rounds, Notices and the Session's memory pass. Every step commits to PostgreSQL before the next begins (the Run, the Session's entries, the operation's state, Evidence and events), so another worker can take over where the last one stopped, and a reader can leave and come back.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; text-anchor: middle; }
+    .title { font-size: 13px; font-weight: 600; fill: #1c1917; }
+    .name { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; font-weight: 600; fill: #1c1917; }
+    .sub { font-size: 11.5px; fill: #57534e; }
+    .note { font-size: 11px; fill: #78716c; }
+    .path { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 11px; fill: #78716c; }
+    .layer { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; fill: #7e6c37; }
+    .start { text-anchor: start; }
+    .end { text-anchor: end; }
+    .bg { fill: #ffffff; }
+    .band { fill: #fafaf9; stroke: #e7e5e4; }
+    .band.core { fill: #fdfbf6; stroke: #d9c894; }
+    .band.centre { fill: #fdfbf6; stroke: #b39b52; }
+    .node { fill: #ffffff; stroke: #c8c2bc; }
+    .node.core { fill: #fbf7ec; stroke: #b39b52; }
+    .node.soft { fill: #f5f5f4; stroke: #a8a29e; }
+    .store { fill: #f5f5f4; stroke: #a8a29e; }
+    .optional { stroke-dasharray: 4 3; }
+    .wire { fill: none; stroke: #8a837d; stroke-width: 1.5; }
+    .dashed { stroke-dasharray: 4 3; }
+    .head { fill: #8a837d; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0c0a09; }
+      .title, .name { fill: #e7e5e4; }
+      .sub { fill: #b8b1a9; }
+      .note, .path { fill: #a8a29e; }
+      .layer { fill: #d2b661; }
+      .band { fill: #141210; stroke: #4a443e; }
+      .band.core { fill: #17140e; stroke: #6b5a33; }
+      .band.centre { fill: #17140e; stroke: #c2a85c; }
+      .node { fill: #1c1917; stroke: #6f6862; }
+      .node.core { fill: #2a2415; stroke: #c2a85c; }
+      .node.soft { fill: #231f1d; stroke: #9a9189; }
+      .store { fill: #231f1d; stroke: #9a9189; }
+      .wire { stroke: #a8a29e; }
+      .head { fill: #a8a29e; }
+    }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="head" d="M0,1 L9,5 L0,9 z"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="100%" height="100%"/>
+
+  <!-- Acceptance: everything a Run needs is pinned before anything executes -->
+  <rect class="band core" x="24" y="24" width="224" height="148" rx="12"/>
+  <text class="layer start" x="40" y="45">1  ACCEPT</text>
+  <text class="sub start" x="40" y="66">identity · access · admission limit</text>
+  <text class="sub start" x="40" y="87">Runtime Policies · effort ceiling</text>
+  <text class="sub start" x="40" y="108">models pinned by revision</text>
+  <text class="sub start" x="40" y="129">Modules admitted into one Plan</text>
+  <text class="sub start" x="40" y="150">history fitted to the models</text>
+  <path class="wire" d="M136,172 V206" marker-end="url(#arrow)"/>
+  <text class="note start" x="146" y="193">queued</text>
+
+  <!-- Claim -->
+  <rect class="band core" x="24" y="208" width="224" height="134" rx="12"/>
+  <text class="layer start" x="40" y="229">2  CLAIM</text>
+  <text class="sub start" x="40" y="252">oldest eligible Run</text>
+  <text class="sub start" x="40" y="273">lease and fencing epoch</text>
+  <text class="sub start" x="40" y="294">Session read, Run assembled</text>
+  <text class="sub start" x="40" y="315">Lane opened, Agentspace claimed</text>
+  <path class="wire" d="M248,252 H278" marker-end="url(#arrow)"/>
+
+  <!-- The loop -->
+  <rect class="band centre" x="280" y="24" width="464" height="318" rx="12"/>
+  <text class="layer start" x="296" y="45">3  THE LOOP</text>
+  <text class="path start" x="382" y="45">engine/agent/session</text>
+  <rect class="node core" x="296" y="58" width="200" height="84" rx="8"/>
+  <text class="title" x="396" y="80.5">Assemble the request</text>
+  <text class="sub" x="396" y="96.5">system prompt · transcript</text>
+  <text class="sub" x="396" y="112.5">notes · memory · Skills · date</text>
+  <text class="sub" x="396" y="128.5">compacted first if too long</text>
+  <rect class="node core" x="528" y="58" width="200" height="84" rx="8"/>
+  <text class="title" x="628" y="80.5">Call the model</text>
+  <text class="sub" x="628" y="96.5">streamed, retried on an outage</text>
+  <text class="sub" x="628" y="112.5">the turn and its calls</text>
+  <text class="sub" x="628" y="128.5">are committed together</text>
+  <rect class="node core" x="528" y="214" width="200" height="84" rx="8"/>
+  <text class="title" x="628" y="236.5">Run the tools</text>
+  <text class="sub" x="628" y="252.5">adjacent reads at once,</text>
+  <text class="sub" x="628" y="268.5">any other call alone;</text>
+  <text class="sub" x="628" y="284.5">repeats are refused</text>
+  <rect class="node core" x="296" y="214" width="200" height="84" rx="8"/>
+  <text class="title" x="396" y="236.5">Settle the results</text>
+  <text class="sub" x="396" y="252.5">in source order, fitted</text>
+  <text class="sub" x="396" y="268.5">to the context; the rest</text>
+  <text class="sub" x="396" y="284.5">is spilled, not lost</text>
+  <path class="wire" d="M496,100 H526" marker-end="url(#arrow)"/>
+  <path class="wire" d="M628,142 V212" marker-end="url(#arrow)"/>
+  <path class="wire" d="M528,256 H498" marker-end="url(#arrow)"/>
+  <path class="wire" d="M396,214 V144" marker-end="url(#arrow)"/>
+  <text class="title" x="512" y="174">next_action(state)</text>
+  <text class="note" x="512" y="191">one pure function names</text>
+  <text class="note" x="512" y="205">the next step</text>
+  <text class="note end" x="388" y="174">steering and</text>
+  <text class="note end" x="388" y="188">follow-ups</text>
+  <text class="note start" x="638" y="182">tool calls</text>
+  <text class="note" x="512" y="326">a turn that calls no tool is the answer</text>
+
+  <!-- What a call reaches -->
+  <rect class="band core" x="776" y="24" width="200" height="318" rx="12"/>
+  <text class="layer start" x="792" y="45">WHAT A CALL REACHES</text>
+  <rect class="node core" x="792" y="54" width="168" height="21.5" rx="8"/>
+  <text class="title" x="876" y="69.25">Corpus</text>
+  <rect class="node core" x="792" y="79.5" width="168" height="21.5" rx="8"/>
+  <text class="title" x="876" y="94.75">Web Search · Resources</text>
+  <rect class="node core" x="792" y="105" width="168" height="21.5" rx="8"/>
+  <text class="title" x="876" y="120.25">Agent Browser</text>
+  <rect class="node core" x="792" y="130.5" width="168" height="21.5" rx="8"/>
+  <text class="title" x="876" y="145.75">Sandbox: files · bash</text>
+  <rect class="node core" x="792" y="156" width="168" height="21.5" rx="8"/>
+  <text class="title" x="876" y="171.25">Connections (MCP)</text>
+  <rect class="node core" x="792" y="181.5" width="168" height="21.5" rx="8"/>
+  <text class="title" x="876" y="196.75">Skills · Artifacts</text>
+  <rect class="node core" x="792" y="207" width="168" height="21.5" rx="8"/>
+  <text class="title" x="876" y="222.25">Memory · Goals</text>
+  <rect class="node core" x="792" y="232.5" width="168" height="21.5" rx="8"/>
+  <text class="title" x="876" y="247.75">Schedules</text>
+  <rect class="node core" x="792" y="258" width="168" height="21.5" rx="8"/>
+  <text class="title" x="876" y="273.25">Conversations</text>
+  <rect class="node core" x="792" y="286" width="168" height="44" rx="8"/>
+  <text class="title" x="876" y="304.5">Child Sessions</text>
+  <text class="sub" x="876" y="320.5">a loop of their own</text>
+  <path class="wire" d="M728,256 H774" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+
+  <!-- The end of a Run and what follows it -->
+  <path class="wire" d="M512,342 V384" marker-end="url(#arrow)"/>
+  <rect class="band core" x="280" y="386" width="464" height="82" rx="12"/>
+  <text class="layer start" x="296" y="407">4  FINISH</text>
+  <text class="sub start" x="296" y="430">citations checked against the Evidence · publication checked</text>
+  <text class="sub start" x="296" y="450">the result and one terminal event, in one transaction</text>
+  <path class="wire" d="M744,427 H774" marker-end="url(#arrow)"/>
+  <rect class="band" x="776" y="386" width="200" height="82" rx="12"/>
+  <text class="layer start" x="792" y="407">WHAT FOLLOWS</text>
+  <text class="sub start" x="792" y="430">queued turns · goal rounds</text>
+  <text class="sub start" x="792" y="450">Notices · memory pass</text>
+  <rect class="band" x="24" y="386" width="224" height="82" rx="12"/>
+  <text class="layer start" x="40" y="407">READERS</text>
+  <text class="sub start" x="40" y="430">Web · REST · MCP follow the</text>
+  <text class="sub start" x="40" y="450">events, may leave and return</text>
+
+  <!-- Durable state -->
+  <rect class="band" x="24" y="508" width="952" height="132" rx="12"/>
+  <text class="layer start" x="40" y="529">DURABLE STATE</text>
+  <text class="path start" x="152" y="529">PostgreSQL</text>
+  <text class="note end" x="960" y="529">every step commits here before the next begins, so another worker can take over where one stopped</text>
+  <rect class="node soft" x="40" y="546" width="177.6" height="78" rx="8"/>
+  <text class="title" x="128.8" y="573.5">Run</text>
+  <text class="sub" x="128.8" y="589.5">status · lease · epoch</text>
+  <text class="sub" x="128.8" y="605.5">prepared input · result</text>
+  <rect class="node soft" x="225.6" y="546" width="177.6" height="78" rx="8"/>
+  <text class="title" x="314.4" y="573.5">Session</text>
+  <text class="sub" x="314.4" y="589.5">immutable, linked entries</text>
+  <text class="sub" x="314.4" y="605.5">Lanes and Fork Points</text>
+  <rect class="node soft" x="411.2" y="546" width="177.6" height="78" rx="8"/>
+  <text class="title" x="500" y="573.5">Operation</text>
+  <text class="sub" x="500" y="589.5">the loop's program counter</text>
+  <text class="sub" x="500" y="605.5">pending effects</text>
+  <rect class="node soft" x="596.8" y="546" width="177.6" height="78" rx="8"/>
+  <text class="title" x="685.6" y="573.5">Evidence</text>
+  <text class="sub" x="685.6" y="589.5">what the answer may cite</text>
+  <text class="sub" x="685.6" y="605.5">spills · Artifacts</text>
+  <rect class="node soft" x="782.4" y="546" width="177.6" height="78" rx="8"/>
+  <text class="title" x="871.2" y="573.5">Events</text>
+  <text class="sub" x="871.2" y="589.5">one gap-free log per Run</text>
+  <text class="sub" x="871.2" y="605.5">the reader's source</text>
+  <path class="wire" d="M136,506 V470" marker-end="url(#arrow)"/>
+  <path class="wire" d="M512,468 V506" marker-end="url(#arrow)"/>
+  <path class="wire" d="M264,506 V320 H278" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+</svg>

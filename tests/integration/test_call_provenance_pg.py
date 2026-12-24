@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The call behind each step a Run writes, as PostgreSQL keeps it and as clients and exports see it
-(ADR 0043).
+(ADR 0039).
 
 A Run is driven through the real coordinator and executor over a scratch database. Its models are
 real ``ToolModel`` and ``CompletionModel`` wrappers over scripted providers that record what they

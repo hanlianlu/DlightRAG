@@ -669,7 +669,7 @@ class AgentBrowserSettings:
 @dataclass(frozen=True, slots=True)
 class AgentBrowserBinding:
     """The Agent Browser a deployment composed: its provider, the settings it runs under, and
-    the Agent Accounts its Runs log in with and may register (ADR 0034)."""
+    the Agent Accounts its Runs log in with and may register (ADR 0032)."""
 
     provider: BrowserProvider
     settings: AgentBrowserSettings

@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The import contracts that list modules by hand name every module they are about (ADR 0128).
+"""The import contracts that list modules by hand name every module they are about (ADR 0001).
 
 import-linter and the wheel gate read a `forbidden` contract's `source_modules` as written, so a module added next to
 the listed ones sits outside the contract until someone lists it, and nothing fails. These tests read the contracts

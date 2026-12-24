@@ -902,11 +902,35 @@ it('names a publication issue on an unavailable card, and invents no Run-level r
   expect(element.querySelector('.answer-artifact-card .artifact-attestation') === null).to.equal(true);
   expect(element.querySelector('.answer-artifact-record') === null).to.equal(true);
   // The Run still says that not everything it was asked to publish made it through.
-  expect(element.querySelector('.artifact-publication-warning')?.textContent?.trim())
+  expect(element.querySelector('[data-publication-warning]')?.textContent?.trim())
     .to.equal('Some requested files could not be published.');
-  const warning = element.querySelector('.artifact-publication-warning')!;
+  const warning = element.querySelector('[data-publication-warning]')!;
   expect([warning.classList.contains('dl-callout'), warning.getAttribute('data-tone'), warning.getAttribute('role')])
     .to.deep.equal([true, 'alert', 'alert']);
+});
+
+it('says above the words that an answer was ended early, and why', async () => {
+  const element = document.createElement('dl-answer-presentation') as AnswerPresentationElement;
+  element.presentation = presentation;
+  document.body.appendChild(element);
+  await element.updateComplete;
+  expect(element.querySelector('[data-ended-early]') === null).to.equal(true);
+
+  const causes = [
+    ['repeated_call_loop',
+      'This answer was ended early: the agent kept repeating the same steps without getting anything new.'],
+    ['turn_budget_exhausted', 'This answer was ended early: the Run reached its limit of steps.'],
+  ] as const;
+  for (const [endedEarly, words] of causes) {
+    element.presentation = {...presentation, endedEarly};
+    await element.updateComplete;
+
+    const notice = element.querySelector('[data-ended-early]')!;
+    expect(notice.textContent?.trim()).to.equal(words);
+    expect([notice.classList.contains('dl-callout'), notice.getAttribute('data-tone'), notice.getAttribute('role')])
+      .to.deep.equal([true, null, 'status']);
+    expect(notice.nextElementSibling?.classList.contains('answer-parts')).to.equal(true);
+  }
 });
 
 it('draws one delivery record for a Run, with the attestation reason behind its disclosure', async () => {

@@ -145,7 +145,7 @@ class RunAgentspace:
 _SESSION_HEADS_DIRECTORY = "_session-heads"
 _HEAD_TREE_DIRECTORY = "workspace"
 
-#: What a head never carries. Scratch is not state, notes are the memory plane's (ADR 0022), and
+#: What a head never carries. Scratch is not state, notes are the memory plane's (ADR 0019), and
 #: ``skills/`` is a copy of the Skills the runtime lays down again in each Run: in no snapshot, no
 #: goal archive and no listing of what the Session holds.
 HEAD_EXCLUDED_TOP_LEVEL = frozenset({"tmp", "notes", SKILLS_DIRECTORY})
@@ -165,7 +165,7 @@ class AgentspaceSeed:
     manifest_digest: str
     workspace: Path
     #: What checks changed over this head since a Run last committed it: laid over the copy, so the
-    #: Run starts from the files a check left (ADR 0103).
+    #: Run starts from the files a check left (ADR 0007).
     overlay: CheckOverlay | None = None
 
 
@@ -787,7 +787,7 @@ def materialize_session_notes(
     materialization from leaving a half-written notes tree behind the handoff, and an
     empty note set materializes nothing at all.
 
-    A failure here is memory, not the Run (ADR 0022): the notes are discarded and the
+    A failure here is memory, not the Run (ADR 0019): the notes are discarded and the
     typed reason is returned for the Run's trace, because a Run that cannot be given
     its notes still has its transcript, its Evidence, and its Products.
     """

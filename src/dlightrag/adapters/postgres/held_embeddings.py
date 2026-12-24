@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What the stored vectors say they were made with, read from PostgreSQL (ADR 0127, Decision 4).
+"""What the stored vectors say they were made with, read from PostgreSQL (ADR 0127 §3).
 
 A corpus's answer is LightRAG's own: each registered workspace records, per vector target, the
 embedding baseline it was filled under in LightRAG's configuration storage, which is opened as

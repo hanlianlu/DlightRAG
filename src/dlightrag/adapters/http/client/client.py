@@ -218,6 +218,8 @@ class AnswerResult:
     trace: Mapping[str, Any]
     image_descriptions: tuple[str, ...]
     artifact_bindings: Mapping[str, str] = field(default_factory=dict)
+    ended_early: str | None = None
+    """Why the Run made the answer with its tools off; None for one that ended by itself."""
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> AnswerResult:
@@ -247,6 +249,7 @@ class AnswerResult:
             trace=dict(payload.get("trace") or {}),
             image_descriptions=tuple(str(item) for item in payload.get("image_descriptions") or ()),
             artifact_bindings=dict(payload.get("artifact_bindings") or {}),
+            ended_early=payload.get("ended_early"),
         )
 
 

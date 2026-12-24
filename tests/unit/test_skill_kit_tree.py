@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A Skill's kit is a directory tree (ADR 0066 decision 3.1).
+"""A Skill's kit is a directory tree (ADR 0080 §2).
 
 A kit is the code a Skill runs, copied under the layout it has in the Skill: a package beside its
 entry scripts, and the templates and catalogs the package reads. These tests pin the two halves of

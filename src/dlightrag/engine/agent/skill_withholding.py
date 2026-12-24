@@ -2,7 +2,7 @@
 """Which results carry a protected Skill's own text, judged by the path that produced them.
 
 A protected Skill's documents are read whole by the Run's model and never handed whole to a
-reader (ADR 0046, ADR 0061). The fingerprint index replaces a reproduction of 80 characters or
+reader (ADR 0046). The fingerprint index replaces a reproduction of 80 characters or
 more; a card's short lines and table rows fall below that, so a result that came from one of those
 files is withheld as a whole instead: the Tool marks it with the text a reader is shown
 (``ToolResult.reader_text``), settlement keeps the mark, and every reader surface shows that.

@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The session goal is a compare-and-set state machine and nothing else (ADR 0077)."""
+"""The session goal is a compare-and-set state machine and nothing else (ADR 0007)."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def test_a_new_goal_is_active_at_revision_one_with_the_house_cap() -> None:
 
 
 def test_the_goal_holds_no_process_activation_field() -> None:
-    """Continuation is the durable phase; there is no armed flag to persist or recover (ADR 0077)."""
+    """Continuation is the durable phase; there is no armed flag to persist or recover (ADR 0007)."""
     assert set(Goal.__dataclass_fields__) == {
         "id",
         "revision",

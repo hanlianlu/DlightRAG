@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The edit resolver: a target resolves to one region, and nothing else is touched.
 
-These tests cross the resolver's own seam (ADR 0072): text in, spans or a refusal out.
+These tests cross the resolver's own seam (ADR 0122): text in, spans or a refusal out.
 The tool's filesystem/contract behaviour stays in test_path_tools.py.
 """
 

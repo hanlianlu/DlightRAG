@@ -8,7 +8,7 @@ that parses documents, and a manager in the middle would change what "restart"
 means.
 
 Behaviour here is deliberately the same as the shell component it replaces, apart
-from the removed Gradio WebUI and the deviations ADR 0054 records: the same labels,
+from the removed Gradio WebUI and the deviations ADR 0008 records: the same labels,
 units, ordering, log locations and exit codes. ``tests/unit/test_mineru_package.py`` holds both the rendered
 artifacts and the command sequences to that.
 """

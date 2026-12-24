@@ -10,25 +10,12 @@ in [`config.yaml`](../../config.yaml)
 
 ## Why this is a package
 
-[ADR 0054](../../docs/adr/0054-mineru-is-a-workspace-package.md) writes the tier rule
-down: `packages/<name>` is a component **we own** as a distribution the application
-depends on — by import or by console script — and that stays host-neutral. MinerU
-qualifies because we chose to ship the manager as a product surface; before that it was
-a component directory, and that was a defensible home too. "Sidecar" names a topology,
-not a tier, which is why `packages/observability` also carries a sidecar (the ClickStack
-containers) while `postgres/` does not live here at all.
-
-Two consequences of the rule are visible in this directory:
-
-- **It is a development dependency, not a runtime one.** The application container has
-  no launchd, no systemd and no `uv`, and MinerU runs on the host, so the image's
-  `uv sync --no-dev` leaves this manager out. Every `make mineru-*` and `uv run` still
-  sees it.
-- **The service runtime never depends on the application environment.** `install`
-  writes everything the service needs *inside the service venv*, and the units point at
-  absolute paths there. The manager authors and drives the units; it is never on the
-  path the supervisor watches, so `KeepAlive` / `Restart=on-failure` keep acting on
-  MinerU itself.
+It is a distribution we own that the application depends on by console script, host-neutral
+([ADR 0008](../../docs/adr/0008-lightrag-owned-corpus-storage-composition.md)). It is a
+**development dependency**: the container has no launchd, systemd or `uv` and MinerU runs on the
+host, so `uv sync --no-dev` leaves it out. The service never depends on the application
+environment: `install` writes everything the service needs inside the service venv, so
+`KeepAlive` / `Restart=on-failure` act on MinerU itself.
 
 ## Commands
 
@@ -41,7 +28,7 @@ console script.
 | `dlightrag-mineru api` | `make mineru-api` | Runs the parsing backend in the foreground (`:8210`) |
 | `dlightrag-mineru service install` | `make mineru-service-install` | Writes the unit and starts it |
 | `dlightrag-mineru service {start,stop,status,logs,uninstall}` | `make mineru-service-*` | The rest of the lifecycle |
-| `dlightrag-mineru title-aided` | `make mineru-title-aided` | Writes the title-aided LLM config to `~/mineru.json` |
+| `dlightrag-mineru title-aided` | `make mineru-title-aided` (through `dlightrag-mineru-title-aided`) | Writes the title-aided LLM config to `~/mineru.json` |
 | `dlightrag-mineru purge [--yes] [--dry-run]` | — | Removes the service venv, after checking it is one of ours |
 
 `install` places the service's whole runtime inside the service venv:
@@ -111,17 +98,10 @@ pinned: `tests/unit/test_mineru_package.py` for the derivation,
 
 ## Background service
 
-One service, dispatched per OS: launchd (`com.hanlianlyu.dlightrag.mineru-api`) on
-macOS, `systemd --user` (`dlightrag-mineru-api.service`) on Linux and WSL2. The
-Gradio WebUI that used to run beside it is gone (ADR 0054 §6): the lifecycle commands manage
-the API service alone and do not touch an agent or unit of the WebUI that an older install left
-behind, which an operator removes by hand. macOS logs land in `~/Library/Logs/dlightrag/`;
-Linux logs go to the journal.
-`make mineru-service-logs` follows whichever applies.
-
-Real launchd/systemd behaviour is smoke-tested by hand; the artifacts and the command
-sequences are covered by tests, including a render-parity check against artifacts
-captured from the shell manager this replaced.
+One service per OS: launchd (`com.hanlianlyu.dlightrag.mineru-api`) on macOS, `systemd --user`
+(`dlightrag-mineru-api.service`) on Linux and WSL2. macOS logs are in `~/Library/Logs/dlightrag/`,
+Linux logs in the journal; `make mineru-service-logs` follows either. Real launchd and systemd
+behaviour is smoke-tested by hand; unit files and command sequences are covered by tests.
 
 ## Tests
 

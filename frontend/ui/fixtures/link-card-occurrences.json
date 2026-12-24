@@ -73,7 +73,7 @@
     "name": "image",
     "markdown": "![https://example.com/x](https://example.com/y)",
     "hrefs": [],
-    "html": "<p><img src=\"https://example.com/y\" alt=\"https://example.com/x\"></p>\n"
+    "html": "<p><a href=\"https://example.com/y\" class=\"answer-image-link\" target=\"_blank\" rel=\"noopener noreferrer\">https://example.com/x</a></p>\n"
   },
   {
     "name": "escaped",

@@ -36,6 +36,7 @@ function check(
     runId: `run-${number}`,
     state: 'succeeded',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation: presentation(answer),
     usage: {},

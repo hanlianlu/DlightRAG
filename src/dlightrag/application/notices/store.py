@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What the Notices service needs from durable storage (ADR 0131 Decision 8).
+"""What the Notices service needs from durable storage (ADR 0042 §4).
 
 A narrow port, like the Schedule store: the PostgreSQL adapter and the unit fake are
 interchangeable. ``apply`` is the one transaction that raises: it reads what stands for the

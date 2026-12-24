@@ -18,6 +18,7 @@ function turn(overrides: Partial<ChatTurnView> = {}): ChatTurnView {
     runId: 'r1',
     state: 'pending',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation: null,
     usage: {},
@@ -146,7 +147,7 @@ const doneFrame = {
     evidence_images: [],
     link_cards: [],
     artifacts: [],
-    artifact_outcome: {status: 'complete', issues: []},
+    artifact_outcome: {status: 'complete', issues: []}, ended_early: null,
   },
   usage: {usage_details: {total_tokens: 42}},
 };

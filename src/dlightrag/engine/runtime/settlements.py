@@ -168,7 +168,7 @@ class ArtifactAttachmentUpdate:
     intent_id: str
     #: The workspace files the root was built from, as Artifact-root-relative paths. They
     #: are published with it, are not deliverables of their own, and come back with it when
-    #: a later Run reopens the published version (ADR 0052).
+    #: a later Run reopens the published version (ADR 0038).
     sources: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:

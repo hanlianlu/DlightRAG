@@ -7,7 +7,7 @@ adds nothing to what an owner may do and takes nothing away: every call goes thr
 minimum interval, the cap on active Schedules, cadence validation and the refusal to edit a
 completed Schedule are the owner's own. What the Agent does not get is the two things only an owner
 decides: a Schedule made here has no goal and no spend ceiling of its own (the deployment's default
-applies), and an edit here never names either (ADR 0103 Decision 12).
+applies), and an edit here never names either (ADR 0007 §3).
 """
 
 from __future__ import annotations

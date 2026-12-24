@@ -496,9 +496,8 @@ class GeminiProvider(CompletionProvider):
     ``previous_interaction_id``, background run, webhook, environment or agent.
     ``model_kwargs`` accept only ``safety_settings``, ``service_tier`` and the
     thinking controls typed reasoning writes. Interactions take no sampling
-    parameters: ModelSettings refuses a configured temperature for Gemini, so the
-    shared ``temperature`` argument (an internal default such as the image probe's)
-    is never sent.
+    parameters: ModelSettings refuses a configured temperature for Gemini, and the
+    shared ``temperature`` argument is never sent.
     """
 
     def __init__(self, **kwargs: Any) -> None:
@@ -593,6 +592,7 @@ class GeminiProvider(CompletionProvider):
         temperature: float | None = None,
         max_tokens: int | None = None,
         model_kwargs: dict[str, Any] | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> AssistantTurn:
         del temperature
         request = interaction_request(
@@ -600,6 +600,7 @@ class GeminiProvider(CompletionProvider):
             model,
             max_tokens=max_tokens,
             model_kwargs=model_kwargs,
+            response_format=response_format,
             tools=tools,
             tool_choice=tool_choice,
         )

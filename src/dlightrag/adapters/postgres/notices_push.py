@@ -1,10 +1,10 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""PostgreSQL storage for Web Push VAPID keys and subscriptions (ADR 0131 Decision 12).
+"""PostgreSQL storage for Web Push VAPID keys and subscriptions (ADR 0042 §5).
 
 Both tables live inside the ``notices`` migration scope so every writer applies them alongside
 ``dlightrag_notices``. Both stores implement ``SealedStore`` so key ring maintenance re-seals
 their envelopes automatically when a deployment rotates its credential ring.
-``dlightrag_push_subscriptions`` carries ``owner_id`` and an ``envelope`` column, so ADR 0049
+``dlightrag_push_subscriptions`` carries ``owner_id`` and an ``envelope`` column, so ADR 0010
 export withholds the sealed capability and erasure deletes the owner's rows without a special case.
 """
 
@@ -185,6 +185,12 @@ _SELECT_SUB_ID_BY_OWNER_HASH = """
 SELECT subscription_id
 FROM dlightrag_push_subscriptions
 WHERE owner_id = $1 AND endpoint_hash = $2
+"""
+
+# An endpoint is one browser, and belongs to whoever is signed in on it now.
+_RELEASE_ENDPOINT_FROM_OTHERS = """
+DELETE FROM dlightrag_push_subscriptions
+WHERE endpoint_hash = $2 AND owner_id <> $1
 """
 
 _UPSERT_SUB = """
@@ -464,17 +470,19 @@ class PGPushSubscriptionStore(PostgresOperationRunner):
         origin: str,
     ) -> str:
         async def operation(conn: Any) -> str:
-            stored_id = await conn.fetchval(
-                _UPSERT_SUB,
-                subscription_id,
-                owner_id,
-                endpoint_hash,
-                key_id,
-                envelope,
-                _principal_to_json(principal),
-                locale,
-                origin,
-            )
+            async with conn.transaction():
+                await conn.execute(_RELEASE_ENDPOINT_FROM_OTHERS, owner_id, endpoint_hash)
+                stored_id = await conn.fetchval(
+                    _UPSERT_SUB,
+                    subscription_id,
+                    owner_id,
+                    endpoint_hash,
+                    key_id,
+                    envelope,
+                    _principal_to_json(principal),
+                    locale,
+                    origin,
+                )
             return str(stored_id)
 
         return await self._run(operation)

@@ -668,7 +668,7 @@ async def fork_answer_run(
     """Open a new conversation branch at the state one terminal Answer settled at.
 
     The browser offers no per-turn Follow-Up: a conversation continues through the
-    composer, which appends at the Lane tip (ADR 0022).
+    composer, which appends at the Lane tip (ADR 0019).
     """
     with _answer_command(
         reuse="continuation", unavailable="Answer submission is temporarily unavailable"
@@ -818,7 +818,7 @@ async def answer_artifact_presentation(
     response.headers["Cache-Control"] = "private, no-store"
     return build_answer_presentation(
         # The Artifact's own bytes are the answer this projection shows, so they pass the
-        # content gate like any other answer text (ADR 0061). Publication refused a file that
+        # content gate like any other answer text (ADR 0046). Publication refused a file that
         # reproduced a protected document; an older Artifact, or one whose passage sits below
         # that 320-character bar, still must not hand the words to a reader here.
         answer=reader(markdown),
@@ -828,6 +828,7 @@ async def answer_artifact_presentation(
         artifacts=projected["artifacts"],
         artifact_outcome=projected["artifact_outcome"],
         artifact_bindings=dict((descriptor or {}).get("artifact_bindings") or {}),
+        ended_early=projected["ended_early"],
     )
 
 

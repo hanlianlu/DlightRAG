@@ -41,6 +41,7 @@ from dlightrag.engine.agent.session.operation import (
     OperationCancelled,
     OperationCompleted,
     OperationFailed,
+    WrapUpCause,
 )
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.session.repository import (
@@ -457,7 +458,7 @@ async def run_child_session(
         if close_agent_page is not None:
             await close_agent_page(child_id.value)
     snapshot = await child_repository.load(child_id)
-    orchestrator.restore_runtime_snapshot(prepared, snapshot)
+    orchestrator.restore_runtime_snapshot(prepared, snapshot, ended=operation.state)
     await restore_durable_evidence(prepared, child_repository, child_id)
     if isinstance(operation.state, OperationCompleted):
         status: Literal["succeeded", "failed", "cancelled"] = "succeeded"
@@ -470,20 +471,24 @@ async def run_child_session(
             "run_execution_failed",
             "Child Agent Runtime returned a non-terminal operation.",
         )
-    if status == "succeeded":
-        summary = _child_summary(prepared, status)
-    elif (
-        isinstance(operation.state, OperationFailed)
-        and operation.state.kind == "turn_budget_exhausted"
-    ):
-        budget = request.max_turns or CHILD_SAFETY_MAX_TURNS
+    cut_short = _cut_short(operation.state)
+    if cut_short is None:
+        summary = (
+            _child_summary(prepared, status)
+            if status == "succeeded"
+            else f"Child session {status}."
+        )
+    else:
+        stopped = (
+            f"at its {request.max_turns or CHILD_SAFETY_MAX_TURNS}-turn ceiling"
+            if cut_short == "turn_budget_exhausted"
+            else "for repeating the same calls"
+        )
+        note = f"[Child stopped {stopped}; collected evidence handles remain attached.]"
         partial = (
             prepared.last_turn.assistant.text.strip() if prepared.last_turn is not None else ""
         )
-        note = f"[Child stopped at its {budget}-turn ceiling; collected evidence handles remain attached.]"
         summary = f"{partial}\n\n{note}" if partial else note
-    else:
-        summary = f"Child session {status}."
     return ChildOutcome(
         status=status,
         summary=summary,
@@ -554,6 +559,22 @@ async def _drive_child_with_lease_renewal(
             drive_task.cancel()
         heartbeat_task.cancel()
         await asyncio.gather(drive_task, heartbeat_task, return_exceptions=True)
+
+
+def _cut_short(state: object) -> WrapUpCause | None:
+    """Why a settled Child's report did not end by its own choice, or ``None``.
+
+    A Child made to answer reports it on its completed state; one whose wrap-up turn still gave
+    no answer failed under the same name.
+    """
+    if isinstance(state, OperationCompleted):
+        return None if state.wrap_up is None else state.wrap_up.cause
+    if isinstance(state, OperationFailed) and state.kind in (
+        "turn_budget_exhausted",
+        "repeated_call_loop",
+    ):
+        return state.kind
+    return None
 
 
 def _child_summary(prepared: Any, status: str) -> str:

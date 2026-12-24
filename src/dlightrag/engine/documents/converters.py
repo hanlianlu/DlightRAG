@@ -24,6 +24,7 @@ import binascii
 import codecs
 import io
 import os
+import re
 import time
 import zipfile
 from dataclasses import dataclass, replace
@@ -50,6 +51,9 @@ _MAX_OOXML_ENTRIES = 10_000
 _MAX_OOXML_ENTRY_BYTES = 100 * 1024 * 1024
 _MAX_OOXML_TOTAL_BYTES = 512 * 1024 * 1024
 _MAX_OOXML_EXPANSION_RATIO = 100
+#: The header of an inline XBRL document (a listed company's annual report): contexts, units and hidden facts for a machine,
+#: which the standard has no browser show. It stands before the first page of the report and can be as long as dozens of them.
+_INLINE_XBRL_HEADER = re.compile(rb"<ix:header\b.*?</ix:header\s*>", re.DOTALL | re.IGNORECASE)
 #: One conversion's budget, shared across preflight, candidate and (at most one)
 #: fallback. It is an adoption/start-work deadline, not a native thread kill.
 MAX_CONVERSION_SECONDS = 120.0
@@ -242,6 +246,8 @@ def _convert_sync(
     budget.check()
     if route.extension in {".docx", ".pdf", ".xlsx"}:
         return _convert_anydoc(content, route, budget, charset)
+    if route.mimetype == "text/html":
+        content = _INLINE_XBRL_HEADER.sub(b"", content)
     budget.check()
     result = _convert_markitdown(content, route, charset)
     budget.check()

@@ -64,7 +64,7 @@ def test_council_catalog_presence_does_not_widen_child_tools() -> None:
     assert with_names - without_names == {"load_skill"}
     # A catalog widens only how Skills are read. What a Child never holds is the Run's
     # authority — its roster, durable memory, and publication — rather than side
-    # effects, which its own workspace tools provide (ADR 0025).
+    # effects, which its own workspace tools provide (ADR 0019).
     assert (
         not {
             "spawn_agent",

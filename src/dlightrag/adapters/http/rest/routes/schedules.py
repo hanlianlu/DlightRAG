@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""REST Adapter for an owner's Schedules (ADR 0103)."""
+"""REST Adapter for an owner's Schedules (ADR 0007)."""
 
 from typing import Annotated, Any
 

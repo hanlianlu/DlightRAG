@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""``flag_for_owner``: which Runs hold it, what it carries, and that it can fail nothing (ADR 0103).
+"""``flag_for_owner``: which Runs hold it, what it carries, and that it can fail nothing (ADR 0007).
 
 The Application's side of it (the Notice a call raises, and what that Notice holds) is in
 test_schedule_flags.py.

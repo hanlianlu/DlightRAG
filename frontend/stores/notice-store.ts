@@ -1,5 +1,5 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-/** Shared store for the Web Notices inbox (ADR 0131 Decision 11).
+/** Shared store for the Web Notices inbox (ADR 0042 §5).
  *
  * Holds the unread summary for the sidebar row and compact drawer opener, the open and resolved
  * pages for the Notices dialog, freshness polling (on start, every 60 seconds while visible, on

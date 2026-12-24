@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Continue an active goal after a Run settles (ADR 0077).
+"""Continue an active goal after a Run settles (ADR 0007).
 
 The driver is application orchestration. It hears the coordinator's settlement observer, and
 when a settled Answer Run leaves a Session whose durable goal is active, under its round cap and
@@ -200,7 +200,7 @@ class GoalRoundDriver:
             )
 
     async def resume_after_restart(self) -> None:
-        """Take up every durable active goal on a recovery sweep (ADR 0077).
+        """Take up every durable active goal on a recovery sweep (ADR 0007).
 
         A process holds no activation state; the row is the whole record. For a goal whose Session
         is between Runs this delivers a continuation that was already requested, or starts the

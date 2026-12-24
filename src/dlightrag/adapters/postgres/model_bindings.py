@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Model Bindings revisions and their head in PostgreSQL (ADR 0127, Decision 2).
+"""Model Bindings revisions and their head in PostgreSQL (ADR 0127 §3).
 
 A revision is written once and never changed; unused non-head revisions that no in-flight Run
 pins may be actively deleted or pruned by an administrator. The head is a singleton row that names

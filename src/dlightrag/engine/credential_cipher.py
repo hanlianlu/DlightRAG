@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The deployment's key ring, and the AES-256-GCM envelopes sealed under it.
 
-Connection Grants (ADR 0012), Agent Accounts (ADR 0034) and Model Connections (ADR 0127) keep
+Connection Grants (ADR 0012), Agent Accounts (ADR 0032) and Model Connections (ADR 0127) keep
 their secrets as envelopes under one ring. Each consumer seals under a label of its own, so an
 envelope never opens as another's, and names what binds it, so an envelope never opens for
 another owner or row.

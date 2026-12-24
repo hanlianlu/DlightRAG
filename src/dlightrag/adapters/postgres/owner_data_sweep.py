@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Removing handover packages past their expiry (ADR 0049).
+"""Removing handover packages past their expiry (ADR 0010).
 
 An export writes a copy of a person's life in cleartext to a directory an
 operator hands over. The copy needs a bounded life, and this is the bound: a

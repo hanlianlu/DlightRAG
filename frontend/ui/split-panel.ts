@@ -208,7 +208,7 @@ export function syncPanelSplitState(next?: ShellSplitState): void {
   // unless the reader has stated a width of their own. An opening is an opening whatever Shell mode
   // the page is in; crossing the compact breakpoint (or a Canvas taking the screen) is a resize, not
   // a fresh opening, so it only clamps what is drawn. Everything else only clamps.
-  // A compact drawer asks for no share ("Compact drawers ... keep their existing behavior", ADR 0068):
+  // A compact drawer asks for no share ("Compact drawers ... keep their existing behavior", ADR 0002):
   // it fills a phone's column and opens at DRAWER_WIDTH beyond it. The share it was owed is asked for
   // when it docks.
   for (const state of states) {

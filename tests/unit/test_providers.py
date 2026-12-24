@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
 import pytest
+from openai import APIStatusError
 
 import dlightrag
 from dlightrag.engine.ai.messages import ToolDefinition
@@ -26,6 +27,7 @@ from dlightrag.engine.ai.providers.base import (
     CACHE_LIFETIME_HOUR,
     CompletionOutput,
     CompletionProvider,
+    is_provider_thinking_history_rejection,
     provider_cache_hit_tokens,
     provider_cache_lifetime,
     provider_cache_write_tokens,
@@ -43,11 +45,18 @@ from dlightrag.engine.ai.providers.openai_compatible import (
 )
 from dlightrag.engine.ai.providers.openai_response import ResponseStatusError
 from dlightrag.engine.ai.settings import ModelSettings
+from dlightrag.engine.dependencies import ProviderUnavailableError
 from tests.support.source_tree import python_files, syntax_tree
 
 #: What a tool turn's breakpoint says on an endpoint that keeps an entry an hour; the other
 #: requests an adapter sends keep the default five minutes, which is the bare ``ephemeral``.
 _HOUR_MARKER = {"type": "ephemeral", "ttl": "1h"}
+_LOOKUP = ToolDefinition(name="lookup", description="Look up.", parameters={"type": "object"})
+_REPLY_SCHEMA = {"type": "object", "properties": {"label": {"type": "string"}}}
+_REPLY_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {"name": "reply", "schema": _REPLY_SCHEMA, "strict": True},
+}
 
 
 def _openai_error_response(status_code: int) -> httpx2.Response:
@@ -126,6 +135,78 @@ class TestProviderRegistry:
         # A redirect never carries the Connection's credential headers to another host.
         assert http_client.follow_redirects is False
 
+    @pytest.mark.parametrize(
+        ("api_family", "path"),
+        [("chat_completion", "/chat/completions"), ("response", "/responses")],
+    )
+    @pytest.mark.parametrize(
+        ("base_url", "strict_root"),
+        [
+            ("https://api.deepseek.com", "https://api.deepseek.com/beta"),
+            ("https://api.deepseek.com/v1", "https://api.deepseek.com/beta"),
+            ("https://api.deepseek.com/beta", "https://api.deepseek.com/beta"),
+            ("https://gateway.example/v1", "https://gateway.example/v1"),
+        ],
+    )
+    async def test_only_a_strict_schema_request_to_deepseek_goes_to_beta(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        base_url: str,
+        strict_root: str,
+        api_family: str,
+        path: str,
+    ) -> None:
+        sent: list[tuple[str, str]] = []
+        pools: list[httpx2.AsyncClient] = []
+
+        def refuse(request: httpx2.Request) -> httpx2.Response:
+            sent.append((str(request.url), request.headers["authorization"]))
+            return httpx2.Response(400, json={"error": {"message": "recorded"}})
+
+        def pool(**kwargs: Any) -> httpx2.AsyncClient:
+            pools.append(httpx2.AsyncClient(transport=httpx2.MockTransport(refuse), **kwargs))
+            return pools[-1]
+
+        monkeypatch.setattr(
+            "dlightrag.engine.ai.providers.openai_compatible.DefaultAsyncHttpxClient", pool
+        )
+        provider = cast(
+            Any,
+            get_provider(
+                "openai",
+                api_key="test-key",
+                base_url=base_url,
+                api_family=cast(Any, api_family),
+                max_retries=0,
+            ),
+        )
+        strict = {
+            "type": "json_schema",
+            "json_schema": {"name": "reply", "schema": {"type": "object"}, "strict": True},
+        }
+        messages = [{"role": "user", "content": "json"}]
+
+        for response_format in (strict, {"type": "json_object"}, None):
+            with pytest.raises(APIStatusError):
+                await provider.complete(messages, "m", response_format=response_format)
+            with pytest.raises(APIStatusError):
+                async for _ in provider.stream(messages, "m", response_format=response_format):
+                    pass
+            with pytest.raises(APIStatusError):
+                await provider.complete_tool_turn(
+                    messages, "m", tools=[_LOOKUP], response_format=response_format
+                )
+        await provider.aclose()
+
+        assert [url for url, _ in sent] == [
+            *[strict_root + path] * 3,
+            *[base_url + path] * 6,
+        ]
+        assert {credential for _, credential in sent} == {"Bearer test-key"}
+        # The copy shares the Connection's one pool, which closing the provider closes.
+        assert len(pools) == 1
+        assert pools[0].is_closed
+
     def test_the_gemini_client_does_not_follow_a_redirect(self) -> None:
         provider = get_provider("gemini", api_key="test-key", api_family="interactions")
 
@@ -162,6 +243,98 @@ class TestProviderRegistry:
 
 
 class TestAnthropicProvider:
+    async def test_a_tool_turn_keeps_effort_and_reply_schema_beside_its_tools(self) -> None:
+        p = get_provider("anthropic", api_key="test-key")
+        create = AsyncMock(side_effect=RuntimeError("recorded"))
+
+        with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
+            sdk.return_value.messages.create = create
+            with pytest.raises(RuntimeError, match="recorded"):
+                await p.complete_tool_turn(
+                    [{"role": "user", "content": "q"}],
+                    "claude-sonnet-5-6",
+                    tools=[_LOOKUP],
+                    model_kwargs={"output_config": {"effort": "high"}},
+                    response_format=_REPLY_FORMAT,
+                )
+
+        assert create.await_args is not None
+        request = create.await_args.kwargs
+        assert request["output_config"] == {
+            "format": {"type": "json_schema", "schema": _REPLY_SCHEMA},
+            "effort": "high",
+        }
+        assert [tool["name"] for tool in request["tools"]] == ["lookup"]
+
+    @pytest.mark.parametrize("entrypoint", ["complete", "complete_tool_turn"])
+    async def test_a_reply_anthropic_could_not_hold_to_its_schema_is_discarded(
+        self, entrypoint: str
+    ) -> None:
+        p = get_provider("anthropic", api_key="test-key")
+        response = SimpleNamespace(
+            content=[SimpleNamespace(type="tool_use", id="c1", name="lookup", input={})],
+            stop_reason="schema_enforcement_failed",
+            usage=None,
+        )
+        options = {"tools": [_LOOKUP]} if entrypoint == "complete_tool_turn" else {}
+
+        with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
+            sdk.return_value.messages.create = AsyncMock(return_value=response)
+            with pytest.raises(ProviderUnavailableError):
+                await getattr(p, entrypoint)(
+                    [{"role": "user", "content": "q"}],
+                    "claude-sonnet-5-6",
+                    response_format=_REPLY_FORMAT,
+                    **options,
+                )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("entrypoint", ["stream", "complete_tool_turn_streaming"])
+    async def test_a_streamed_reply_anthropic_could_not_hold_to_its_schema_fails(
+        self, entrypoint: str
+    ) -> None:
+        async def events():
+            yield SimpleNamespace(
+                type="content_block_delta",
+                index=0,
+                delta=SimpleNamespace(type="text_delta", text='{"label":'),
+            )
+            yield SimpleNamespace(
+                type="message_delta",
+                delta=SimpleNamespace(stop_reason="schema_enforcement_failed"),
+                usage=SimpleNamespace(output_tokens=3),
+            )
+
+        async def emit_text(_text: str) -> None:
+            return None
+
+        p = get_provider("anthropic", api_key="test-key")
+        messages = [{"role": "user", "content": "q"}]
+        billed: dict[str, Any] = {}
+
+        with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
+            sdk.return_value.messages.create = AsyncMock(return_value=events())
+            with pytest.raises(ProviderUnavailableError):
+                if entrypoint == "stream":
+                    async for _ in p.stream(
+                        messages,
+                        "claude-sonnet-5-6",
+                        response_format=_REPLY_FORMAT,
+                        usage_holder=billed,
+                    ):
+                        pass
+                else:
+                    await p.complete_tool_turn_streaming(
+                        messages, "claude-sonnet-5-6", tools=[_LOOKUP], emit_text=emit_text
+                    )
+
+        if entrypoint == "stream":
+            assert billed["usage_details"] == {"output_tokens": 3}
+
+    def test_a_configured_temperature_is_refused_for_anthropic(self) -> None:
+        with pytest.raises(ValueError, match="temperature is not supported for anthropic"):
+            ModelSettings(provider="anthropic", model="claude-sonnet-5-6", temperature=1.0)
+
     def test_client_honours_the_configured_base_url(self):
         p = get_provider("anthropic", api_key="test-key", base_url="https://proxy.example/v1")
         with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
@@ -780,6 +953,327 @@ class TestAnthropicProvider:
             call_kwargs = MockSDK.return_value.messages.create.call_args[1]
             assert call_kwargs["thinking"] == {"type": "enabled", "budget_tokens": 1024}
             assert "extra_body" not in call_kwargs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "claude-sonnet-5-6",
+            "claude-opus-5-6",
+            "claude-fable-5-2",
+            "anthropic.claude-sonnet-5-6-v1:0",
+        ],
+    )
+    async def test_tool_turn_attaches_drop_block_and_beta_header_for_claude_5_models(
+        self, model: str
+    ) -> None:
+        p = get_provider("anthropic", api_key="test-key")
+        response = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="ok")],
+            stop_reason="end_turn",
+            usage=SimpleNamespace(input_tokens=10, output_tokens=2),
+        )
+        thinking_input = {"type": "adaptive"}
+        with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
+            sdk.return_value.messages.create = AsyncMock(return_value=response)
+            cast(Any, p)._client = None
+            await p.complete_tool_turn(
+                [{"role": "user", "content": "hi"}],
+                model,
+                tools=[],
+                model_kwargs={"thinking": thinking_input, "output_config": {"effort": "high"}},
+            )
+            call_kwargs = sdk.return_value.messages.create.call_args[1]
+
+        assert call_kwargs["thinking"] == {
+            "type": "adaptive",
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+        }
+        assert call_kwargs["extra_headers"] == {
+            "anthropic-beta": "thinking-binding-controls-2026-08-01"
+        }
+        # Caller dict is never mutated in place.
+        assert thinking_input == {"type": "adaptive"}
+
+    @pytest.mark.asyncio
+    async def test_streaming_tool_turn_attaches_drop_block_and_merges_existing_beta_header(
+        self,
+    ) -> None:
+        p = get_provider(
+            "anthropic",
+            api_key="test-key",
+            request_headers={"Anthropic-Beta": "context-1m-2025-08-07"},
+        )
+
+        async def fake_stream():
+            yield SimpleNamespace(
+                type="message_start",
+                message=SimpleNamespace(
+                    usage=SimpleNamespace(input_tokens=5),
+                    model="claude-fable-5-2",
+                    input_transformations=[],
+                ),
+            )
+            yield SimpleNamespace(
+                type="message_delta",
+                delta=SimpleNamespace(stop_reason="end_turn"),
+                usage=SimpleNamespace(output_tokens=2),
+            )
+
+        async def emit_text(_text: str) -> None:
+            return None
+
+        with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
+            sdk.return_value.messages.create = AsyncMock(return_value=fake_stream())
+            cast(Any, p)._client = None
+            await p.complete_tool_turn_streaming(
+                [{"role": "user", "content": "hi"}],
+                "claude-fable-5-2",
+                tools=[],
+                emit_text=emit_text,
+                model_kwargs={"thinking": {"type": "adaptive"}},
+            )
+            call_kwargs = sdk.return_value.messages.create.call_args[1]
+
+        assert call_kwargs["thinking"] == {
+            "type": "adaptive",
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+        }
+        assert call_kwargs["extra_headers"] == {
+            "anthropic-beta": "context-1m-2025-08-07,thinking-binding-controls-2026-08-01"
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "base_url", "thinking"),
+        [
+            # Older Claude 4.x / 3.x models never receive block_binding or the beta header.
+            ("claude-opus-4-6", None, {"type": "enabled", "budget_tokens": 2048}),
+            ("claude-sonnet-4-5-20250929", None, {"type": "adaptive"}),
+            ("claude-3-7-sonnet-20250219", None, {"type": "enabled", "budget_tokens": 2048}),
+            # Non-Anthropic gateways never receive Anthropic-only beta controls.
+            ("claude-sonnet-5-6", "https://gateway.example/v1", {"type": "adaptive"}),
+            ("claude-fable-5-2", "https://api.deepseek.com/anthropic", {"type": "adaptive"}),
+            # Disabled thinking never attaches block_binding.
+            ("claude-sonnet-5-6", None, {"type": "disabled"}),
+        ],
+    )
+    async def test_drop_block_is_omitted_for_older_models_gateways_and_disabled_thinking(
+        self,
+        model: str,
+        base_url: str | None,
+        thinking: dict[str, Any],
+    ) -> None:
+        p = get_provider("anthropic", api_key="test-key", base_url=base_url)
+        response = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="ok")],
+            stop_reason="end_turn",
+            usage=None,
+        )
+        with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
+            sdk.return_value.messages.create = AsyncMock(return_value=response)
+            cast(Any, p)._client = None
+            await p.complete_tool_turn(
+                [{"role": "user", "content": "hi"}],
+                model,
+                tools=[],
+                model_kwargs={"thinking": dict(thinking)},
+            )
+            call_kwargs = sdk.return_value.messages.create.call_args[1]
+
+        assert call_kwargs["thinking"] == thinking
+        assert "extra_headers" not in call_kwargs
+
+    @pytest.mark.asyncio
+    async def test_single_shot_complete_attaches_drop_block_when_replaying_thinking_blocks(
+        self,
+    ) -> None:
+        p = get_provider("anthropic", api_key="test-key")
+        response = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="ok")],
+            stop_reason="end_turn",
+            usage=None,
+        )
+        messages = [
+            {"role": "user", "content": "q1"},
+            {
+                "role": "assistant",
+                "content": "a1",
+                "provider_state": {
+                    "thinking_blocks": [{"type": "thinking", "thinking": "t1", "signature": "sig1"}]
+                },
+            },
+            {"role": "user", "content": "q2"},
+        ]
+        with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
+            sdk.return_value.messages.create = AsyncMock(return_value=response)
+            cast(Any, p)._client = None
+            await p.complete(
+                messages,
+                "claude-opus-5-6",
+                model_kwargs={"thinking": {"type": "adaptive"}},
+            )
+            call_kwargs = sdk.return_value.messages.create.call_args[1]
+
+        assert call_kwargs["thinking"] == {
+            "type": "adaptive",
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+        }
+        assert call_kwargs["extra_headers"] == {
+            "anthropic-beta": "thinking-binding-controls-2026-08-01"
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "base_url", "bound"),
+        [
+            # These models think adaptively with no `thinking` stated, so it can be stated.
+            ("claude-opus-5-6", None, True),
+            ("claude-opus-4-6", None, False),
+            ("claude-opus-5-6", "https://gateway.example/v1", False),
+        ],
+    )
+    async def test_a_tool_turn_with_no_reasoning_level_states_adaptive_thinking_to_bind(
+        self, model: str, base_url: str | None, bound: bool
+    ) -> None:
+        p = get_provider("anthropic", api_key="test-key", base_url=base_url)
+        response = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="ok")],
+            stop_reason="end_turn",
+            usage=None,
+        )
+        with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
+            sdk.return_value.messages.create = AsyncMock(return_value=response)
+            cast(Any, p)._client = None
+            await p.complete_tool_turn([{"role": "user", "content": "hi"}], model, tools=[])
+            call_kwargs = sdk.return_value.messages.create.call_args[1]
+
+        if bound:
+            assert call_kwargs["thinking"] == {
+                "type": "adaptive",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            }
+            assert call_kwargs["extra_headers"] == {
+                "anthropic-beta": "thinking-binding-controls-2026-08-01"
+            }
+        else:
+            assert "thinking" not in call_kwargs
+            assert "extra_headers" not in call_kwargs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("replays", [True, False])
+    async def test_a_single_shot_call_with_no_reasoning_level_binds_only_replayed_thinking(
+        self, replays: bool
+    ) -> None:
+        p = get_provider("anthropic", api_key="test-key")
+        response = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="ok")],
+            stop_reason="end_turn",
+            usage=None,
+        )
+        answer: dict[str, Any] = {"role": "assistant", "content": "a1"}
+        if replays:
+            answer["provider_state"] = {
+                "thinking_blocks": [{"type": "thinking", "thinking": "", "signature": "sig"}]
+            }
+        with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
+            sdk.return_value.messages.create = AsyncMock(return_value=response)
+            cast(Any, p)._client = None
+            await p.complete(
+                [{"role": "user", "content": "q1"}, answer, {"role": "user", "content": "q2"}],
+                "claude-opus-5-6",
+            )
+            call_kwargs = sdk.return_value.messages.create.call_args[1]
+
+        assert ("thinking" in call_kwargs) is replays
+        assert ("extra_headers" in call_kwargs) is replays
+
+    @pytest.mark.asyncio
+    async def test_caller_explicit_block_binding_is_respected_with_beta_header(self) -> None:
+        p = get_provider("anthropic", api_key="test-key")
+        response = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="ok")],
+            stop_reason="end_turn",
+            usage=None,
+            input_transformations=[
+                SimpleNamespace(
+                    type="thinking_dropped",
+                    path="messages.1.content.0",
+                    reason="prefix_binding_mismatch",
+                )
+            ],
+        )
+        with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk:
+            sdk.return_value.messages.create = AsyncMock(return_value=response)
+            cast(Any, p)._client = None
+            await p.complete_tool_turn(
+                [{"role": "user", "content": "hi"}],
+                "claude-sonnet-5-6",
+                tools=[],
+                model_kwargs={
+                    "thinking": {
+                        "type": "adaptive",
+                        "block_binding": {"prefix_mismatch_behavior": "error"},
+                    }
+                },
+            )
+            call_kwargs = sdk.return_value.messages.create.call_args[1]
+
+        assert call_kwargs["thinking"] == {
+            "type": "adaptive",
+            "block_binding": {"prefix_mismatch_behavior": "error"},
+        }
+        assert call_kwargs["extra_headers"] == {
+            "anthropic-beta": "thinking-binding-controls-2026-08-01"
+        }
+
+    @pytest.mark.asyncio
+    async def test_streaming_empty_delta_transformations_do_not_clobber_message_start_drops(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        p = get_provider("anthropic", api_key="test-key")
+
+        async def fake_stream():
+            yield SimpleNamespace(
+                type="message_start",
+                message=SimpleNamespace(
+                    usage=SimpleNamespace(input_tokens=5),
+                    model="claude-opus-5-6",
+                    input_transformations=[
+                        SimpleNamespace(
+                            type="thinking_dropped",
+                            path="messages.1.content.0",
+                            reason="prefix_binding_mismatch",
+                        )
+                    ],
+                ),
+            )
+            yield SimpleNamespace(
+                type="message_delta",
+                delta=SimpleNamespace(stop_reason="end_turn"),
+                usage=SimpleNamespace(output_tokens=2),
+                input_transformations=[],
+            )
+
+        async def emit_text(_text: str) -> None:
+            return None
+
+        with (
+            caplog.at_level("WARNING"),
+            patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as sdk,
+        ):
+            sdk.return_value.messages.create = AsyncMock(return_value=fake_stream())
+            cast(Any, p)._client = None
+            await p.complete_tool_turn_streaming(
+                [{"role": "user", "content": "hi"}],
+                "claude-opus-5-6",
+                tools=[],
+                emit_text=emit_text,
+                model_kwargs={"thinking": {"type": "adaptive"}},
+            )
+
+        assert "dropped 1 mismatched thinking block(s)" in caplog.text
 
     @pytest.mark.asyncio
     async def test_json_object_response_format_is_rejected(self):
@@ -1565,6 +2059,36 @@ class TestOpenAICompatibleProvider:
                 await task
 
         assert stream.closed is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("api_family", ["chat_completion", "response"])
+    async def test_a_tool_turn_sends_the_reply_schema_beside_its_tools(
+        self, api_family: str
+    ) -> None:
+        p = get_provider("openai", api_key="test-key", api_family=cast(Any, api_family))
+        create = AsyncMock(side_effect=RuntimeError("recorded"))
+
+        with patch.object(p, "_get_client") as mock_client:
+            mock_client.return_value.chat.completions.create = create
+            mock_client.return_value.responses.create = create
+            with pytest.raises(RuntimeError, match="recorded"):
+                await p.complete_tool_turn(
+                    [{"role": "user", "content": "q"}],
+                    "m",
+                    tools=[_LOOKUP],
+                    response_format=_REPLY_FORMAT,
+                )
+
+        assert create.await_args is not None
+        request = create.await_args.kwargs
+        assert [tool.get("function", tool)["name"] for tool in request["tools"]] == ["lookup"]
+        if api_family == "response":
+            assert request["text"]["format"] == {
+                "type": "json_schema",
+                **_REPLY_FORMAT["json_schema"],
+            }
+        else:
+            assert request["response_format"] == _REPLY_FORMAT
 
     @pytest.mark.asyncio
     async def test_complete_tool_turn_sends_tools_and_normalizes_calls(self):
@@ -2612,34 +3136,89 @@ class TestReasoningControlRejection:
             # means our replay is wrong, not that the endpoint lacks the level.
             ("400 invalid_request_error: reasoning_content is missing in assistant message", 400),
             ("400 invalid reasoning_details signature", 400),
+            # Anthropic preserved-thinking history / signature / block-binding errors must
+            # NEVER be misclassified as unsupported reasoning-effort controls.
+            (
+                "Error code: 400 - {'type': 'error', 'error': {'type': 'invalid_request_error', "
+                "'message': 'messages.3.content.0: Invalid `signature` in `thinking` block'}}",
+                400,
+            ),
+            (
+                "400 invalid_request_error: `thinking` or `redacted_thinking` blocks in the "
+                "latest assistant message cannot be modified.",
+                400,
+            ),
+            (
+                "400 invalid_request_error: thinking block failed conversation check "
+                "(prefix mismatch)",
+                400,
+            ),
+            (
+                "400 invalid_request_error: Invalid signature in thinking block. "
+                "The block is bound to a different conversation.",
+                400,
+            ),
+            (
+                "400 invalid_request_error: thinking block_binding verification failed",
+                400,
+            ),
+            (
+                "400 invalid_request_error: messages.1.content.0: Expected `thinking` or "
+                "`redacted_thinking`, but found `tool_use`.",
+                400,
+            ),
+            (
+                "400 invalid_request_error: redacted_thinking block cannot be modified",
+                400,
+            ),
+            (
+                "400 invalid_request_error: Unexpected value(s) "
+                "'thinking-binding-controls-2026-08-01' for the 'anthropic-beta' header",
+                400,
+            ),
         ],
     )
     def test_everything_else_stays_unclassified(self, message: str, status: int | None) -> None:
         assert provider_reasoning_rejection(self._Rejection(message, status)) is False
 
-    def test_the_failure_detail_names_the_control_and_the_remedy(self) -> None:
-        from dlightrag.engine.agent.run.effects import provider_attempt_detail
-        from dlightrag.engine.agent.run.errors import (
-            REASONING_CONTROL_REJECTED_MESSAGE,
-            reasoning_control_rejection_message,
-        )
 
-        rejection = self._Rejection(
-            "400 Unsupported value: 'reasoning_effort' does not support 'max'"
-        )
-        overflow = self._Rejection("400 prompt is too long: 300000 tokens > 200000 maximum")
+class TestThinkingHistoryRejection:
+    """A Claude 5+ refusal of replayed thinking is told apart by its message, at status 400."""
 
-        assert (
-            provider_attempt_detail(rejection, retryable=False)
-            == f"{REASONING_CONTROL_REJECTED_MESSAGE} (HTTP 400)"
-        )
-        # A refusal of anything else keeps the generic verdict.
-        assert provider_attempt_detail(overflow, retryable=False) == (
-            "Model provider rejected the request (HTTP 400)"
-        )
-        assert reasoning_control_rejection_message(overflow) is None
-        # A temporal verdict keeps its own wording even if the text matches.
-        assert "temporarily unavailable" in provider_attempt_detail(rejection, retryable=True)
+    _Rejection = TestReasoningControlRejection._Rejection
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Error code: 400 - messages.3.content.0: The block is bound to a different "
+            "conversation.",
+            "400 invalid_request_error: messages.3.content.0: Invalid `signature` in "
+            "`thinking` block",
+            # OpenRouter's wrapper: the provider's own error body, escaped inside its message.
+            "Error code: 400 - {'error': {'message': 'Provider returned error', 'metadata': "
+            """{'raw': '{"message":"Invalid \\`signature\\` in \\`thinking\\` block"}'}}}""",
+        ],
+    )
+    def test_a_refused_history_classifies_anywhere_in_the_chain(self, message: str) -> None:
+        refusal = self._Rejection(message)
+        wrapped = RuntimeError("the gateway failed")
+        wrapped.__cause__ = refusal
+
+        assert is_provider_thinking_history_rejection(refusal) is True
+        assert is_provider_thinking_history_rejection(wrapped) is True
+
+    @pytest.mark.parametrize(
+        ("message", "status"),
+        [
+            ("400 the block is bound to a different conversation", 429),
+            ("the block is bound to a different conversation", None),
+            ("400 thinking blocks in the latest assistant message cannot be modified", 400),
+            ("400 invalid reasoning_details signature", 400),
+            ("400 prompt is too long: 300000 tokens > 200000 maximum", 400),
+        ],
+    )
+    def test_everything_else_does_not(self, message: str, status: int | None) -> None:
+        assert is_provider_thinking_history_rejection(self._Rejection(message, status)) is False
 
 
 class TestOpenAIResponseStatelessOptimizations:
@@ -2696,6 +3275,7 @@ class TestOpenAIResponseStatelessOptimizations:
         assert kwargs["background"] is False
         assert kwargs["truncation"] == "disabled"
         assert kwargs["prompt_cache_key"] == "dl-session-key-123"
+        assert kwargs["prompt_cache_retention"] == "24h"
         assert kwargs["include"] == ["reasoning.encrypted_content"]
         assert "previous_response_id" not in kwargs
         assert "context_management" not in kwargs
@@ -2717,6 +3297,283 @@ class TestOpenAIResponseStatelessOptimizations:
         assert replayed[1]["encrypted_content"] == "enc-opaque-blob-1"
 
     @pytest.mark.asyncio
+    async def test_official_openai_responses_retention_gates_by_model_and_falls_back_on_400(
+        self,
+    ) -> None:
+        from openai import BadRequestError
+
+        from dlightrag.engine.ai.providers.openai_compatible import OpenAICompatibleProvider
+
+        p = get_provider("openai", api_key="test-key", api_family="response")
+        assert isinstance(p, OpenAICompatibleProvider)
+        # Legacy GPT-4o / o-series models omit prompt_cache_retention to avoid guaranteed 400s.
+        create = AsyncMock(return_value=self._completed_reasoning_response())
+        with patch.object(p, "_get_client") as mock_client:
+            mock_client.return_value.responses.create = create
+            await p.complete_tool_turn(
+                [{"role": "user", "content": "hi"}],
+                "gpt-4o",
+                tools=[],
+                prompt_cache_key="dl-session-key-123",
+            )
+        assert create.await_args is not None
+        assert create.await_args.kwargs["prompt_cache_key"] == "dl-session-key-123"
+        assert "prompt_cache_retention" not in create.await_args.kwargs
+
+        # One-shot non-tool completions omit 24h retention even on GPT-6 models.
+        create_oneshot = AsyncMock(return_value=self._completed_reasoning_response())
+        with patch.object(p, "_get_client") as mock_client:
+            mock_client.return_value.responses.create = create_oneshot
+            await p.complete([{"role": "user", "content": "hi"}], "gpt-6.3-astra")
+        assert create_oneshot.await_args is not None
+        assert "prompt_cache_retention" not in create_oneshot.await_args.kwargs
+
+        # If an org ZDR policy or snapshot rejects prompt_cache_retention with 400, retry without it.
+        rejected = BadRequestError(
+            "prompt_cache_retention is not supported under Zero Data Retention",
+            response=_openai_error_response(400),
+            body={
+                "error": {
+                    "message": "prompt_cache_retention is not supported under Zero Data Retention",
+                    "param": "prompt_cache_retention",
+                }
+            },
+        )
+        create_fallback = AsyncMock(side_effect=[rejected, self._completed_reasoning_response()])
+        with patch.object(p, "_get_client") as mock_client:
+            mock_client.return_value.responses.create = create_fallback
+            turn = await p.complete_tool_turn(
+                [{"role": "user", "content": "hi"}],
+                "gpt-6.3-astra",
+                tools=[],
+                prompt_cache_key="dl-session-key-123",
+            )
+        assert turn.text == "done"
+        assert create_fallback.await_count == 2
+        assert create_fallback.await_args_list[0].kwargs["prompt_cache_retention"] == "24h"
+        assert "prompt_cache_retention" not in create_fallback.await_args_list[1].kwargs
+
+    @pytest.mark.asyncio
+    async def test_official_openai_chat_emits_prompt_cache_key_retention_and_fallback(
+        self,
+    ) -> None:
+        from openai import BadRequestError
+
+        from dlightrag.engine.ai.providers.openai_compatible import OpenAICompatibleProvider
+
+        p = get_provider("openai", api_key="test-key", api_family="chat_completion")
+        assert isinstance(p, OpenAICompatibleProvider)
+        assert p.supports_prompt_cache_key is True
+        assert p.marks_cache_prefix is False
+        ok = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="ok", tool_calls=None, model_extra=None),
+                    finish_reason="stop",
+                )
+            ],
+            usage=None,
+            model="gpt-6.3-astra",
+        )
+        rejected = BadRequestError(
+            "prompt_cache_retention is unsupported",
+            response=_openai_error_response(400),
+            body={"error": {"param": "prompt_cache_retention", "message": "unsupported"}},
+        )
+        create = AsyncMock(side_effect=[rejected, ok])
+        with patch.object(p, "_get_client") as mock_client:
+            mock_client.return_value.chat.completions.create = create
+            turn = await p.complete_tool_turn(
+                [{"role": "user", "content": "hi"}],
+                "gpt-6.3-astra",
+                tools=[],
+                prompt_cache_key="dl-chat-key-456",
+            )
+        assert turn.text == "ok"
+        assert create.await_count == 2
+        first_kwargs = create.await_args_list[0].kwargs
+        second_kwargs = create.await_args_list[1].kwargs
+        assert first_kwargs["prompt_cache_key"] == "dl-chat-key-456"
+        assert first_kwargs["prompt_cache_retention"] == "24h"
+        assert second_kwargs["prompt_cache_key"] == "dl-chat-key-456"
+        assert "prompt_cache_retention" not in second_kwargs
+
+    @pytest.mark.asyncio
+    async def test_official_openai_chat_streaming_falls_back_on_retention_rejection(
+        self,
+    ) -> None:
+        from openai import BadRequestError
+
+        from dlightrag.engine.ai.providers.openai_compatible import OpenAICompatibleProvider
+
+        p = get_provider("openai", api_key="test-key", api_family="chat_completion")
+        assert isinstance(p, OpenAICompatibleProvider)
+        rejected = BadRequestError(
+            "prompt_cache_retention is not supported under ZDR",
+            response=_openai_error_response(400),
+            body={"error": {"param": "prompt_cache_retention", "message": "not supported"}},
+        )
+
+        async def ok_stream():
+            yield SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content="ok", tool_calls=None, model_extra=None),
+                        finish_reason="stop",
+                    )
+                ],
+                usage=None,
+                model="gpt-6.3-astra",
+            )
+
+        emitted: list[str] = []
+
+        async def emit_text(text: str) -> None:
+            emitted.append(text)
+
+        create = AsyncMock(side_effect=[rejected, ok_stream()])
+        with patch.object(p, "_get_client") as mock_client:
+            mock_client.return_value.chat.completions.create = create
+            turn = await p.complete_tool_turn_streaming(
+                [{"role": "user", "content": "hi"}],
+                "gpt-6.3-astra",
+                tools=[],
+                emit_text=emit_text,
+                prompt_cache_key="dl-stream-key-789",
+            )
+        assert turn.text == "ok"
+        assert emitted == ["ok"]
+        assert create.await_count == 2
+        assert create.await_args_list[0].kwargs["prompt_cache_retention"] == "24h"
+        assert "prompt_cache_retention" not in create.await_args_list[1].kwargs
+        assert create.await_args_list[1].kwargs["prompt_cache_key"] == "dl-stream-key-789"
+        assert create.await_args_list[1].kwargs["stream_options"] == {"include_usage": True}
+
+    @pytest.mark.asyncio
+    async def test_openrouter_uses_session_id_and_explicit_cache_control_where_needed(
+        self,
+    ) -> None:
+        from dlightrag.engine.ai.providers.openai_compatible import OpenAICompatibleProvider
+
+        # OpenRouter Responses uses extra_body["session_id"], never OpenAI-only fields.
+        p_resp = get_provider(
+            "openai",
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            api_family="response",
+        )
+        assert isinstance(p_resp, OpenAICompatibleProvider)
+        assert p_resp.supports_prompt_cache_key is True
+        assert p_resp.marks_cache_prefix is False
+        create_resp = AsyncMock(return_value=self._completed_reasoning_response())
+        with patch.object(p_resp, "_get_client") as mock_client:
+            mock_client.return_value.responses.create = create_resp
+            await p_resp.complete_tool_turn(
+                [{"role": "user", "content": "hi"}],
+                "openai/gpt-6.3-astra",
+                tools=[],
+                model_kwargs={"reasoning": {"effort": "high"}},
+                prompt_cache_key="dl-session-key-123",
+            )
+        assert create_resp.await_args is not None
+        resp_kwargs = create_resp.await_args.kwargs
+        assert "prompt_cache_key" not in resp_kwargs
+        assert "prompt_cache_retention" not in resp_kwargs
+        assert "include" not in resp_kwargs
+        assert resp_kwargs["extra_body"]["session_id"] == "dl-session-key-123"
+        assert resp_kwargs["store"] is False
+        assert resp_kwargs["truncation"] == "disabled"
+
+        # OpenRouter Chat Completions: anthropic/* and qwen/* receive explicit cache_control
+        # plus session_id; deepseek/* receives session_id only (implicit caching).
+        p_chat = get_provider(
+            "openai",
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            api_family="chat_completion",
+        )
+        assert isinstance(p_chat, OpenAICompatibleProvider)
+        assert p_chat.supports_prompt_cache_key is True
+        assert p_chat.marks_cache_prefix is True
+        ok = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="ok", tool_calls=None, model_extra=None),
+                    finish_reason="stop",
+                )
+            ],
+            usage=None,
+            model="anthropic/claude-opus-5.6",
+        )
+        # 1) Stable prefix covers full request -> system breakpoint + top-level cache_control.
+        create_chat = AsyncMock(return_value=ok)
+        with patch.object(p_chat, "_get_client") as mock_client:
+            mock_client.return_value.chat.completions.create = create_chat
+            await p_chat.complete_tool_turn(
+                [
+                    {"role": "system", "content": "System rules."},
+                    {"role": "user", "content": "Question."},
+                ],
+                "anthropic/claude-opus-5.6",
+                tools=[],
+                stable_prefix=2,
+                prompt_cache_key="dl-or-key-1",
+            )
+        assert create_chat.await_args is not None
+        kw = create_chat.await_args.kwargs
+        assert kw["extra_body"]["session_id"] == "dl-or-key-1"
+        assert kw["extra_body"]["cache_control"] == {"type": "ephemeral"}
+        assert kw["messages"][0]["content"] == [
+            {"type": "text", "text": "System rules.", "cache_control": {"type": "ephemeral"}}
+        ]
+        assert "prompt_cache_key" not in kw
+        assert "prompt_cache_retention" not in kw
+
+        # 2) Volatile tail trails stable_prefix -> no top-level cache_control; breakpoint stays
+        # strictly inside stable_prefix.
+        create_volatile = AsyncMock(return_value=ok)
+        with patch.object(p_chat, "_get_client") as mock_client:
+            mock_client.return_value.chat.completions.create = create_volatile
+            await p_chat.complete_tool_turn(
+                [
+                    {"role": "system", "content": "System rules."},
+                    {"role": "user", "content": "Stable question."},
+                    {"role": "user", "content": "Volatile repair envelope."},
+                ],
+                "qwen/qwen4-max",
+                tools=[],
+                stable_prefix=2,
+                prompt_cache_key="dl-or-key-2",
+            )
+        assert create_volatile.await_args is not None
+        kw_vol = create_volatile.await_args.kwargs
+        assert kw_vol["extra_body"]["session_id"] == "dl-or-key-2"
+        assert "cache_control" not in kw_vol["extra_body"]
+        assert kw_vol["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+        assert kw_vol["messages"][1]["content"][0]["cache_control"] == {"type": "ephemeral"}
+        assert "cache_control" not in json.dumps(kw_vol["messages"][2])
+
+        # 3) Implicit-cache OpenRouter model (deepseek/*) gets session_id only, no cache_control.
+        create_implicit = AsyncMock(return_value=ok)
+        with patch.object(p_chat, "_get_client") as mock_client:
+            mock_client.return_value.chat.completions.create = create_implicit
+            await p_chat.complete_tool_turn(
+                [
+                    {"role": "system", "content": "System rules."},
+                    {"role": "user", "content": "Question."},
+                ],
+                "deepseek/deepseek-v4.1-flash",
+                tools=[],
+                stable_prefix=2,
+                prompt_cache_key="dl-or-key-3",
+            )
+        assert create_implicit.await_args is not None
+        kw_imp = create_implicit.await_args.kwargs
+        assert kw_imp["extra_body"]["session_id"] == "dl-or-key-3"
+        assert "cache_control" not in kw_imp["extra_body"]
+        assert "cache_control" not in json.dumps(kw_imp["messages"])
+
+    @pytest.mark.asyncio
     async def test_non_official_gateway_omits_openai_specific_cache_and_include_fields(
         self,
     ) -> None:
@@ -2725,17 +3582,18 @@ class TestOpenAIResponseStatelessOptimizations:
         p = get_provider(
             "openai",
             api_key="test-key",
-            base_url="https://openrouter.ai/api/v1",
+            base_url="https://gateway.example/v1",
             api_family="response",
         )
         assert isinstance(p, OpenAICompatibleProvider)
         assert p.supports_prompt_cache_key is False
+        assert p.marks_cache_prefix is False
         create = AsyncMock(return_value=self._completed_reasoning_response())
         with patch.object(p, "_get_client") as mock_client:
             mock_client.return_value.responses.create = create
             await p.complete_tool_turn(
                 [{"role": "user", "content": "hi"}],
-                "gpt-5.4",
+                "gpt-6.3-astra",
                 tools=[],
                 model_kwargs={"reasoning": {"effort": "high"}},
                 prompt_cache_key="dl-session-key-123",
@@ -2744,7 +3602,9 @@ class TestOpenAIResponseStatelessOptimizations:
         assert create.await_args is not None
         kwargs = create.await_args.kwargs
         assert "prompt_cache_key" not in kwargs
+        assert "prompt_cache_retention" not in kwargs
         assert "include" not in kwargs
+        assert "session_id" not in (kwargs.get("extra_body") or {})
         assert kwargs["store"] is False
         assert kwargs["truncation"] == "disabled"
 
@@ -2776,7 +3636,7 @@ class TestOpenAIResponseStatelessOptimizations:
             with pytest.raises(ResponseRequestError, match=forbidden):
                 validate_response_extensions({forbidden: "x"})
 
-        # Region-addressed editing (ADR 0072) stays the contract; no unified-diff apply_patch.
+        # Region-addressed editing (ADR 0122) stays the contract; no unified-diff apply_patch.
         assert {"path", "edits"} <= set(EditArgs.model_fields)
         op_fields = set(EditOperation.model_fields)
         assert {"old_text", "new_text", "symbol", "start_marker", "end_marker"} <= op_fields

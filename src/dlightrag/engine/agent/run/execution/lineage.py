@@ -184,7 +184,7 @@ class RetainedResourceLoader:
             },
             source_url=_source_url(source),
             # What the product was built from, when it was published with declared sources:
-            # reopening a deliverable reopens its provenance (ADR 0052).
+            # reopening a deliverable reopens its provenance (ADR 0038).
             sources=declared_sources(source.capabilities),
         )
 

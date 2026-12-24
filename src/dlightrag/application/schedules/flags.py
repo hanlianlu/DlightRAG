@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A Run a Fire started tells its owner something (ADR 0103 Decision 14, ADR 0131 Decision 16).
+"""A Run a Fire started tells its owner something (ADR 0007 §3, ADR 0042 §4).
 
 The Schedules Module's ``flag_for_owner`` names no Schedule and takes one line of text. This is what
 stands behind it: it finds the Fire the Run belongs to, keeps the line on it, reads the Schedule's

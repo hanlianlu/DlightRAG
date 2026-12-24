@@ -118,7 +118,7 @@ class ToolResultEntry:
     cached: bool = False
     reader_text: str | None = None
     """What every reader surface shows in place of this result, when it is a protected Skill's text
-    (ADR 0046, ADR 0061); the Entry keeps the whole result for the Run's model."""
+    (ADR 0046); the Entry keeps the whole result for the Run's model."""
     facts: JsonValue | None = None
     """Bounded structured facts the Tool reported, as the reader's step card shows them.
 

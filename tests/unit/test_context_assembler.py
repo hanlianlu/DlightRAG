@@ -601,6 +601,43 @@ async def test_accounting_anchors_on_what_the_provider_billed() -> None:
     assert assembler.accounted_input_tokens(evidence=evidence, working=working) == raw * 2
 
 
+async def test_accounting_corrects_overestimation_proportionally_and_scales_after_shrink() -> None:
+    assembler = _assembler([])
+    evidence = _ledger(0)
+    working = WorkingContextProjection()
+    working.record([{"role": "user", "content": "x" * 40_000}])
+
+    big_raw = assembler.accounted_input_tokens(evidence=evidence, working=working)
+    # Provider bills 70% of the estimate (typical when BPE compresses ASCII/JSON):
+    # downward correction lowers accounted tokens instead of clamping at 0.
+    billed_lower = round(big_raw * 0.7)
+    assembler.observe_provider_input(billed_lower)
+    assert assembler.accounted_input_tokens(evidence=evidence, working=working) == billed_lower
+
+    # Extreme under-reporting is clamped at 0.5x so a broken gateway cannot zero out input.
+    assembler.observe_provider_input(max(1, big_raw // 10))
+    assert assembler.accounted_input_tokens(evidence=evidence, working=working) == round(
+        big_raw * 0.5
+    )
+
+    # Malformed counters whose billed text <= 0 (smaller than tool schema) are ignored.
+    assembler.observe_provider_input(500, tool_schema_tokens=600)
+    assert assembler.accounted_input_tokens(evidence=evidence, working=working) == round(
+        big_raw * 0.5
+    )
+
+    # Proportional scaling after compaction: a 1.5x anchor learned on a large transcript
+    # scales down with a compacted transcript instead of leaving a huge stale additive offset.
+    assembler.observe_provider_input(round(big_raw * 1.5))
+    compacted = WorkingContextProjection()
+    compacted.summarize({"role": "user", "content": "short summary"})
+    small_raw = assembler.measure_control_input(evidence=evidence, working=compacted)
+    assert small_raw < big_raw // 4
+    assert assembler.corrected_input_tokens(evidence=evidence, working=compacted) == round(
+        small_raw * 1.5
+    )
+
+
 async def test_accounting_ignores_an_unstated_or_stale_anchor() -> None:
     assembler = _assembler([])
     working = WorkingContextProjection()
@@ -1075,3 +1112,30 @@ async def test_a_repair_envelope_is_request_only_and_restates_the_question() -> 
         )
     ).messages
     assert after == before
+
+
+async def test_profile_contribution_folds_into_run_context_with_exact_stable_prefix() -> None:
+    """Any ``profile`` ContextContribution folds into this Run's ``<run_context>`` so
+    ``stable_prefix`` never undercounts and no uncounted message slips between authorities."""
+    from dlightrag.engine.agent.context import ContextContribution
+
+    assembler = ContextAssembler(
+        model_profile=ModelProfile(context_window_tokens=_WINDOW),
+        query="Summarize results",
+        history=PriorTurns(),
+        query_images=None,
+        resource_manifest=(),
+        contributions=(
+            ContextContribution(
+                source="test.profile",
+                authority="profile",
+                messages=({"role": "user", "content": "Owner prefers bullet lists."},),
+            ),
+        ),
+    )
+    turn = await assembler.control_turn(
+        evidence=EvidenceLedger(),
+        working=WorkingContextProjection(),
+    )
+    assert turn.stable_prefix == len(turn.messages) == 2
+    assert "Owner prefers bullet lists." in str(turn.messages[1]["content"])

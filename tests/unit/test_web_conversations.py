@@ -2636,7 +2636,7 @@ async def test_the_goal_bar_routes_show_an_administrator_the_whole_text(
     conversation_service: Any,
     application: Any,
 ) -> None:
-    """A deployment with no access rules has one operator, who holds every Action (ADR 0061)."""
+    """A deployment with no access rules has one operator, who holds every Action (ADR 0046)."""
     application.skill_protection = protection_of(_protected_index().mask)
     conversation_service.goal.return_value = _goal_written_from_a_protected_document()
     conversation_service.goal_command.return_value = _goal_written_from_a_protected_document()

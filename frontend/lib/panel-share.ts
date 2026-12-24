@@ -1,5 +1,5 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-/** The Shell's proportional panel defaults, in one place (ADR 0068).
+/** The Shell's proportional panel defaults, in one place (ADR 0002).
  *
  * Every docked panel opens at a share of the split it lives in — not at a fixed pixel token — so the
  * policy has one source: the table below and `shareWidth`. The split adapter in `ui/split-panel.ts`
@@ -16,7 +16,7 @@ export interface PanelShare {
   readonly max: number;
 }
 
-/** Owner-approved defaults (ADR 0068): see the table there for why each share is what it is. */
+/** Owner-approved defaults (ADR 0002): see the table there for why each share is what it is. */
 export const PANEL_SHARES: Readonly<Record<PanelGrain, PanelShare>> = {
   conversation: {fraction: 0.18, min: 240, max: 360},
   // Files, Sources and the live browser are the same read grain, and open at the same share.

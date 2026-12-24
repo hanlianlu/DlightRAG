@@ -111,7 +111,7 @@ class _AddressBoundary:
     module never reaches for its internals. The trailing ``*`` is trimmed here
     rather than left to markdown-it's inline pass, which trims it after the
     validator and would otherwise bound the same address differently from the
-    core pass (ADR 0026).
+    core pass (ADR 0016).
     """
 
     def __init__(self, reference: LinkifyIt) -> None:
@@ -132,7 +132,7 @@ def _configure_autolinking(md: MarkdownIt) -> None:
     built-in schemas are refused for the same reason they are useless here: the
     fragment sanitiser admits only http, https, data, and blob, so a
     `mailto:`, `ftp:`, or protocol-relative href would be stripped and leave an
-    inert link styled like a working one (ADR 0026).
+    inert link styled like a working one (ADR 0016).
 
     The boundary is applied through linkify's own schema-validation seam, so the
     match the library builds is the match this renderer means. markdown-it-py
@@ -144,7 +144,7 @@ def _configure_autolinking(md: MarkdownIt) -> None:
     space at all, is only reachable by the inline pass. Keeping both means the
     inline pass cannot see what precedes the scheme it matched, which is the one
     accepted edge: `blob:https://example.com/x` links its http(s) part
-    (ADR 0026).
+    (ADR 0016).
     """
     linkify = md.linkify
     if linkify is None:

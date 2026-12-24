@@ -62,6 +62,10 @@ class UserMessageEntry(SessionEntry):
     content: JsonValue
     origin: UserMessageOrigin | None = None
     run_context: str = ""
+    #: True when this Run's user message carried ephemeral inline ``query_images`` attached
+    #: only while this Run is active. Once a follow-up Run begins, those pixels no longer
+    #: replay on this entry, so Claude 5+ thinking blocks from this Run are stripped on fold.
+    has_ephemeral_images: bool = False
 
     entry_type: ClassVar[str] = "user_message"
 
@@ -71,6 +75,8 @@ class UserMessageEntry(SessionEntry):
             payload["origin"] = self.origin
         if self.run_context:
             payload["run_context"] = self.run_context
+        if self.has_ephemeral_images:
+            payload["has_ephemeral_images"] = True
         return payload
 
 
@@ -79,7 +85,7 @@ class AssistantMessageEntry(SessionEntry):
     """One complete validated provider response; partial streams are never durable.
 
     ``call`` is the model, parameters, prompt digests and timings the response was made with
-    (ADR 0043). It is written in the entry's own transaction, and is absent on an entry written
+    (ADR 0039). It is written in the entry's own transaction, and is absent on an entry written
     before it existed, on one whose model call left no record, and on one a recovery wrote from
     a result whose call was gone with its process.
     """
@@ -230,7 +236,7 @@ class CompactionEntry(SessionEntry):
     """One branch-local immutable context projection checkpoint.
 
     ``call`` is the model, parameters, prompt digests and timings of the call that wrote its
-    summary (ADR 0043), absent where the entry predates it or that call left no record.
+    summary (ADR 0039), absent where the entry predates it or that call left no record.
     """
 
     projection_id: ProjectionId
@@ -331,6 +337,7 @@ def decode_entry_payload(
             content=payload["content"],
             origin=origin,
             run_context=str(payload.get("run_context") or ""),
+            has_ephemeral_images=bool(payload.get("has_ephemeral_images", False)),
         )
     if entry_type == "assistant_message":
         calls = tuple(

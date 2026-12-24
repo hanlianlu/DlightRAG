@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import {afterEach, beforeEach, mock, test} from 'node:test';
-import type {RunMemoryChange} from '../api/memory.ts';
+import type {MemoryOperationEvent, RunMemoryChange} from '../api/memory.ts';
 import {MemoryNotices, type PageVisibility} from './memory-notices.ts';
 
 const change = (id: string, writer: RunMemoryChange['writer'] = 'conversation'): RunMemoryChange => ({
@@ -148,7 +148,11 @@ test('a live memory event for the turn is read as soon as it settles, before the
   remote.answers.set('run-1', [change('1', 'agent')]);
   const notices = new MemoryNotices({read: remote.read, visibility: page()});
 
-  notices.noteAgentWrote('run-1');
+  const operation: MemoryOperationEvent = {
+    operation: 'remember', outcome: 'changed', changeId: 'change-1', intentId: null, body: '', live: true,
+  };
+  assert.equal(notices.noteOperation('run-1', operation), true);
+  assert.equal(notices.noteOperation('run-1', operation), false, 'a stream read again tells it again');
   assert.deepEqual(remote.asked, [], 'it is read after the Run, not during it');
   notices.watch('run-1');
   await settle();

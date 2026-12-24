@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """A Run shape through the Module registry: the Modules a process holds for it, what the Run was
-accepted with, and the substrate it executes on (ADR 0124)."""
+accepted with, and the substrate it executes on (ADR 0001)."""
 
 from __future__ import annotations
 

@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A Notice and what it is made of (ADR 0131): its severity, audience and target, the draft a
+"""A Notice and what it is made of (ADR 0042): its severity, audience and target, the draft a
 producer raises, and the record the store keeps.
 
 This module has no I/O and no clock. A Notice points at state that is durable elsewhere and is

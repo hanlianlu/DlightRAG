@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What a tool's traits do to it when a Session composes it (ADR 0124, decision 2).
+"""What a tool's traits do to it when a Session composes it (ADR 0001 §4).
 
 No wrapper is applied by a tool's name: a Module declares the trait, and the composer applies it.
 """
@@ -45,7 +45,7 @@ def recording_delivery(tool: AgentTool, ledger: DeliveryLedger | None) -> AgentT
     The wrapper adds no behaviour: the Tool's declaration, result, effects and replay policy are
     the Tool's own. Only the command line of an execution Tool reaches the ledger here, because a
     command that names a declared verifier is the one in-loop fact a preview can state about it
-    (ADR 0058). The facts of a ``load_skill`` and of a ``read`` (what a Skill was activated with,
+    (ADR 0057). The facts of a ``load_skill`` and of a ``read`` (what a Skill was activated with,
     whether its declared document was read, ADR 0057) are not recorded here: the Runtime may cut
     the result to the model's residual capacity after the Tool returns, and the cut is part of the
     record, so the settlement records them (``RunOrchestrator.record_settlement``).

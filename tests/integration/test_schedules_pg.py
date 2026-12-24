@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Integration tests for Schedules and their Fires on PostgreSQL (ADR 0103).
+"""Integration tests for Schedules and their Fires on PostgreSQL (ADR 0007).
 
 The queue is the database, so the contract worth testing is the one only a database can keep: that
 two processes claiming at the same moment write one Fire for a slot, that a Fire's ending and its
@@ -1326,7 +1326,7 @@ async def test_ending_a_fire_while_its_schedule_is_deleted_never_deadlocks(
         assert not [item for item in results if isinstance(item, BaseException)], results
 
 
-# -- a check command (ADR 0103 Decision 17) ---------------------------------------------------------
+# -- a check command (ADR 0007 §3) ---------------------------------------------------------
 
 COMMAND = "python3 watch/check.py"
 
@@ -1679,7 +1679,7 @@ async def test_a_session_work_read_says_who_works_in_a_session_and_what_a_lane_h
     assert await work.active_run("someone-else", session) is None
 
 
-# -- an external call that triggers a Schedule (ADR 0103 Decision 18) -----------------------------------
+# -- an external call that triggers a Schedule (ADR 0007 §3) -----------------------------------
 
 _HOURLY = TriggerRate(2, timedelta(hours=1))
 

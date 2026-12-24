@@ -2,14 +2,14 @@
 
 [project]
 name = "dlightrag-mineru"
-version = "5.1.16"
+version = "5.1.17"
 description = "Host-side MinerU sidecar manager: install, launch, and background-service it"
 requires-python = ">=3.14"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 maintainers = [{ name = "HanlianLyu" }, { name = "hllyu" }]
 # Standard library only: a machine that needs a pip install to start its parser
-# sidecar fails on the machine that matters (ADR 0054).
+# sidecar fails on the machine that matters (ADR 0008).
 dependencies = []
 
 [project.scripts]

@@ -612,7 +612,7 @@ class BrowserToolHost:
     protected_digests: Collection[str] = frozenset()
     """The Skill documents no file leaves the workspace as: an upload is refused on them (ADR 0046)."""
     protected_index: Callable[[], ProtectedTextIndex] | None = None
-    """Asked for the fingerprints of their words only when a file is actually checked (ADR 0061)."""
+    """Asked for the fingerprints of their words only when a file is actually checked (ADR 0046)."""
 
 
 NEW_PAGE = "A new tab opened and is now the active page."
@@ -756,7 +756,7 @@ def browser_tool(
     """Bind the ``browser`` declaration to the Run's browser, Resources, and workspace.
 
     Without an ``image_preparer`` the model takes no images, so a screenshot is refused. A
-    ``child`` Session's registrations last only for the Run (ADR 0034).
+    ``child`` Session's registrations last only for the Run (ADR 0032).
     """
 
     wording = _wording(host.accounts.may_register)

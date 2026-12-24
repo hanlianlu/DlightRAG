@@ -161,7 +161,7 @@ class AgentBrowserRender:
     """Render the URL in the Run's Agent Browser."""
 
 
-# One step of the automatic Extract chain, tried in order (ADR 0005, ADR 0032).
+# One step of the automatic Extract chain, tried in order (ADR 0016, ADR 0032).
 type ExtractStep = HostedExtract | AgentBrowserRender
 
 
@@ -238,11 +238,11 @@ class _Registered:
     http_status: int | None = None
     #: Whether the page had gone quiet when it was serialized; a partial page says so.
     settled: bool = True
-    #: The public URL a browser capture or download is cited by; none where ADR 0005 keeps
+    #: The public URL a browser capture or download is cited by; none where ADR 0016 keeps
     #: its URL private, and the Resource is cited by its handle.
     citable_url: str | None = None
     #: What a published product was built from, carried through an adoption so reopening the
-    #: product also returns what rebuilds it (ADR 0052).
+    #: product also returns what rebuilds it (ADR 0038).
     sources: tuple[DeclaredSource, ...] = ()
 
 
@@ -740,7 +740,7 @@ class ResourceRegistry:
         showed after interaction never rebinds the snapshot its URL serves. It takes no
         attachment slot and no share of the request total, as a fetched URL takes none.
         Its bytes are inline, so a read converts or decodes them and never fetches,
-        extracts, or renders. A URL ADR 0005 keeps private is never stored: the durable
+        extracts, or renders. A URL ADR 0016 keeps private is never stored: the durable
         locator is the citable URL, or the handle.
         """
         self._ensure_open()
@@ -798,7 +798,7 @@ class ResourceRegistry:
         """Hydrate one settled capture or download under the handle it was admitted with.
 
         Its locator is the citable URL or the handle itself. A row that says otherwise
-        names a URL ADR 0005 keeps private, which admission never stores, so the catalog
+        names a URL ADR 0016 keeps private, which admission never stores, so the catalog
         does not describe this Run.
         """
         self._ensure_open()
@@ -917,7 +917,7 @@ class ResourceRegistry:
         The address is the Resource's own: the one it was fetched from, which a redirect may have
         changed, and the others the Run named it by (the address before the redirect) come with it
         so a reader that cites the one the Agent typed finds it. A Resource with no public address
-        (an upload, a spilled output, a capture whose URL ADR 0005 keeps private) has none to state.
+        (an upload, a spilled output, a capture whose URL ADR 0016 keeps private) has none to state.
         """
         resource = self._require(resource_id)
         url = (
@@ -1423,7 +1423,7 @@ class ResourceRegistry:
         """Read bound bytes that hold no text through the Extract chain, keeping them.
 
         The bytes stay the Resource's one representation, so a view and a read of it
-        agree whichever comes first (ADR 0029). The Extract text becomes their text
+        agree whichever comes first (ADR 0122). The Extract text becomes their text
         view: a conversion snapshot of exactly these bytes, which settles with the
         read and is restored with them. When the chain's browser rendered the page
         instead, the rendering is the text and the bytes settle beside it. Concurrent
@@ -2536,7 +2536,7 @@ def _is_rendered(representation: _Registered) -> bool:
 
 
 def _citable_agent_url(locator: str | None) -> str | None:
-    """The URL a browser Resource is cited by, or None where ADR 0005 keeps it private.
+    """The URL a browser Resource is cited by, or None where ADR 0016 keeps it private.
 
     A URL that carries a credential or a signature, and one that is not an HTTP(S) URL of
     a public host (``blob:``, ``data:``, ``about:``), is cited by the Resource's handle.

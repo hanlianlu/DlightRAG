@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The acceptance test ADR 0049 asks for: export, then erase with zero residue.
+"""The acceptance test ADR 0010 asks for: export, then erase with zero residue.
 
 Seeded across the real stores — a Run with an Artifact, a Web conversation, a Memory
 record, the contribution switch, a workspace tree and an owner Skills shard — the
@@ -32,6 +32,7 @@ from dlightrag.adapters.postgres.owner_data import (
 from dlightrag.adapters.postgres.owner_data_corpora import corpus_deletion_deliverer
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
 from dlightrag.adapters.postgres.web.web_conversations import PGWebConversationStore
+from dlightrag.application.answer.accepted_policies import AcceptedPolicies
 from dlightrag.application.notices.core_types import (
     OPERATOR_NOTE,
     SCHEDULE_PAUSED,
@@ -52,6 +53,7 @@ from dlightrag.engine.runtime.records import (
     PreparedRunEnvelope,
     RunAccessScope,
 )
+from tests.integration.test_connection_binding_pg import enabled_connection
 from tests.support.pg import PG_CONN_KWARGS, drop_database, skip_without_postgres
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -72,6 +74,8 @@ def _neighbour_in_the_shard_of(owner: str) -> str:
 
 OTHER_OWNER = _neighbour_in_the_shard_of(OWNER)
 _MEMORY_BODY = "The owner prefers charts in a dark theme."
+_QUEUED_WORDS = "and then compare the two themes"
+_ROUND_PROMPT = "Continue toward the objective."
 
 
 def _envelope(prepared_input: Mapping[str, Any], *, submission_key: str) -> PreparedRunEnvelope:
@@ -120,7 +124,26 @@ async def _seed(pool: Any, *, workspace_root: Path, skills_root: Path) -> str:
             run_id,
         )
     conversations = PGWebConversationStore(pool=pool)
-    await conversations.create_conversation(OWNER)
+    conversation_id = str((await conversations.create_conversation(OWNER))["conversation_id"])
+    # The words that still wait: the reader's queued message and a goal's next round.
+    assert await conversations.append_queued_message(
+        OWNER,
+        conversation_id,
+        content=_QUEUED_WORDS,
+        policies=AcceptedPolicies(
+            effort_ceiling="max", active_run_limit=None, sandbox_egress="open"
+        ),
+    )
+    assert await conversations.enqueue_goal_round(
+        OWNER,
+        conversation_id,
+        request_id=str(uuid.uuid4()),
+        content=_ROUND_PROMPT,
+        prompt_digest=hashlib.sha256(_ROUND_PROMPT.encode()).hexdigest(),
+        goal_id="goal-1",
+        goal_revision=1,
+        goal_round=1,
+    )
     memory = Memory(PostgresMemoryStore(pool=pool))
     await memory.remember(
         owner_id=OWNER,
@@ -253,6 +276,10 @@ async def test_export_and_erase_leave_no_residue(pool: Any, tmp_path: Path) -> N
         )
     assert exported.rows["dlightrag_runs"] == 1
     assert exported.rows["web_conversations"] == 1
+    assert exported.rows["web_conversation_queue"] == 1
+    assert exported.rows["web_conversation_goal_rounds"] == 1
+    assert _QUEUED_WORDS in (exported.path / "web_conversation_queue.jsonl").read_text()
+    assert _ROUND_PROMPT in (exported.path / "web_conversation_goal_rounds.jsonl").read_text()
     assert exported.rows["dlightrag_memory_records"] == 1
     assert exported.blob_count == 1
     # A Notice that is the owner's, and their receipts on it and on the deployment's.
@@ -293,8 +320,8 @@ async def test_export_and_erase_leave_no_residue(pool: Any, tmp_path: Path) -> N
 
     assert residue == {}
     assert erased.deleted["dlightrag_notices"] == 1
-    # The receipt on their own Notice went with it; the one on the deployment's is theirs to erase.
-    assert erased.deleted["dlightrag_notice_reads"] == 1
+    # Both receipts are theirs: the one on their own Notice and the one on the deployment's.
+    assert erased.deleted["dlightrag_notice_reads"] == 2
     async with pool.acquire() as conn:
         # The deployment's Notice is nobody's and another owner's is theirs, and another reader's
         # receipts on both are theirs; the deployment's stays resolved but no longer names who.
@@ -441,6 +468,67 @@ async def test_erase_refuses_while_a_run_is_queued(pool: Any, tmp_path: Path) ->
         )
     assert outcome == "refused"
     assert int(still_there) == 1
+
+
+async def test_erase_takes_an_owner_who_has_a_connection(pool: Any, tmp_path: Path) -> None:
+    """A Connection's head and generation reference each other, so they can only go together."""
+    await enabled_connection(pool, OWNER)
+
+    async with pool.acquire() as conn:
+        assert "dlightrag_connection_generations.owner_id" in await independent_residue(conn, OWNER)
+        erased = await erase_owner(
+            conn,
+            owner_id=OWNER,
+            telemetry=None,
+            workspace_root=tmp_path / "workspaces",
+            owner_skills_root=tmp_path / "skills",
+        )
+        assert await independent_residue(conn, OWNER) == {}
+
+    assert erased.deleted["dlightrag_connection_heads"] == 1
+    assert erased.deleted["dlightrag_connection_generations"] >= 1
+
+
+async def test_an_erase_that_cannot_finish_removes_nothing_and_runs_again(
+    pool: Any, tmp_path: Path
+) -> None:
+    workspace_root = tmp_path / "workspaces"
+    skills_root = tmp_path / "skills"
+    run_id = await _seed(pool, workspace_root=workspace_root, skills_root=skills_root)
+
+    async def erase(conn: Any) -> Any:
+        return await erase_owner(
+            conn,
+            owner_id=OWNER,
+            telemetry=None,
+            workspace_root=workspace_root,
+            owner_skills_root=skills_root,
+        )
+
+    async with pool.acquire() as conn:
+        # A reference from outside every owner plane: the Run it points at cannot be removed.
+        await conn.execute("CREATE TABLE held_run (run_id uuid REFERENCES dlightrag_runs (run_id))")
+        await conn.execute("INSERT INTO held_run VALUES ($1::uuid)", run_id)
+        held = await independent_residue(conn, OWNER)
+
+        with pytest.raises(RuntimeError, match="kept deleting"):
+            await erase(conn)
+
+        assert await independent_residue(conn, OWNER) == held
+        assert owner_skill_root(skills_root, OWNER).exists()
+        receipt = await conn.fetchrow(
+            "SELECT outcome, counts::text AS counts FROM dlightrag_owner_data_requests"
+            " WHERE owner_id = $1 AND operation = 'erase'",
+            OWNER,
+        )
+        assert receipt["outcome"] == "failed"
+        # The receipt claims no row of any table, because none went.
+        claimed = set(json.loads(receipt["counts"]))
+        assert claimed.isdisjoint(key.split(".")[0] for key in held)
+
+        await conn.execute("DROP TABLE held_run")
+        await erase(conn)
+        assert await independent_residue(conn, OWNER) == {}
 
 
 _CREATED_WORKSPACE = "ws_requester_created"

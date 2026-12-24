@@ -100,6 +100,7 @@ from dlightrag.engine.agent.session.fold import (
     project_session_messages,
 )
 from dlightrag.engine.agent.session.ids import EntryId, SessionId
+from dlightrag.engine.agent.session.operation import OperationCompleted, RunOperationState
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.session.projection import (
     AgentInputOverflowError,
@@ -145,6 +146,7 @@ from dlightrag.engine.ai.capacity import (
 from dlightrag.engine.ai.media import decode_image_base64, detect_image_mime
 from dlightrag.engine.ai.messages import AssistantTurn, ToolDefinition
 from dlightrag.engine.ai.providers.base import provider_input_tokens, usage_counters
+from dlightrag.engine.ai.replay import strip_message_thinking_blocks
 from dlightrag.engine.ai.telemetry import Telemetry
 from dlightrag.engine.ai.tokens import estimate_messages_tokens
 from dlightrag.engine.evidence.ledger import ChildMerge, EvidenceLedger
@@ -304,10 +306,10 @@ class RunOrchestrator:
         self._skill_memories: dict[str, str] = {}
         self._skills = skills
         self._skill_digests: frozenset[str] | None = None
-        # The reader's content gate for a published deliverable (ADR 0061); asked for the
+        # The reader's content gate for a published deliverable (ADR 0046); asked for the
         # process index only when an attach actually validates a file.
         self._protected_index = protected_index
-        # One Run's attempt: the in-loop record the attach preview reads (ADR 0058).
+        # One Run's attempt: the in-loop record the attach preview reads (ADR 0057).
         self._delivery_ledger: DeliveryLedger | None = None
         self._child_model_resolver = child_model_resolver
         self._child_model_identities = child_model_identities
@@ -583,8 +585,9 @@ class RunOrchestrator:
         measured_tokens = composed.measured_tokens
         repair = _pending_repair(runtime_context)
         if repair:
-            # The repair envelope is this request's alone, after the tail: it is no part of the
-            # prefix the next request repeats.
+            # The repair envelope is this request's alone, after the stable prefix: it is no
+            # part of the prefix the next request repeats, and stable_prefix < len(messages)
+            # tells the runtime to strip thinking_blocks from any turn generated over it.
             repair_msgs = run.context.repair_messages(repair)
             messages = [*messages, *repair_msgs]
             if measured_tokens is not None:
@@ -600,7 +603,7 @@ class RunOrchestrator:
                 messages,
                 additional_input_tokens=tool_schema_tokens,
             )
-        wrap_up = getattr(runtime_context.state, "wrap_up", False) is True
+        wrap_up = getattr(runtime_context.state, "wrap_up", None) is not None
         return RequestSnapshot.from_values(
             operation_id=runtime_context.operation_id,
             turn_number=getattr(runtime_context.state, "turn_count", 0) + 1,
@@ -750,14 +753,21 @@ class RunOrchestrator:
             return []
         return compose_session_notes(await self._workspace_store.load_inventory())
 
-    def restore_runtime_snapshot(self, run: PreparedRun, snapshot: Any) -> None:
+    def restore_runtime_snapshot(
+        self, run: PreparedRun, snapshot: Any, *, ended: RunOperationState | None = None
+    ) -> None:
         """Project a terminal Runtime snapshot into the product's live result cache.
 
         The snapshot is the whole Session, earlier Runs included, so it names the last
         answer but not this Run's turn count: the provider effect counts the Run's own
-        calls as it makes them.
+        calls as it makes them. ``ended`` is the state the Operation just driven ended in,
+        which says whether its answer was forced. One that ended by itself leaves an
+        earlier cause in place: a publication correction repairs only the files of the
+        answer and hands the same answer in again.
         """
         self._record_working_fold(run, snapshot)
+        if isinstance(ended, OperationCompleted) and ended.wrap_up is not None:
+            run.trace["wrap_up"] = {"cause": ended.wrap_up.cause, "detail": ended.wrap_up.detail}
         assistants = [
             entry for entry in snapshot.graph.ancestry() if isinstance(entry, AssistantMessageEntry)
         ]
@@ -935,7 +945,13 @@ class RunOrchestrator:
             child_model, child_stream, child_profile = self._child_model_resolver(
                 request.model_role
             )
-        inherited_messages = context_snapshot.messages if request.context == "parent" else []
+        # Children run with child_instructions and a narrowed tool list, so parent Anthropic
+        # thinking_blocks can never satisfy block binding against the child's prefix.
+        inherited_messages = (
+            [strip_message_thinking_blocks(message) for message in context_snapshot.messages]
+            if request.context == "parent"
+            else []
+        )
         if not child_profile.supports_images:
             if any(message.get("attachments") for message in inherited_messages) or any(
                 isinstance(block, dict) and block.get("type") == "image_url"
@@ -1154,7 +1170,7 @@ class RunOrchestrator:
             recall_skill=self._recall_for_skill if self._recall_skill is not None else None,
         )
         # Membership is composition's, and exactly one place decides it: a Child's default and
-        # the ceiling an explicit request narrows within (ADR 0025).
+        # the ceiling an explicit request narrows within (ADR 0019).
         pins = restore_pins(self._modules, self._accepted, run)
         if not child:
             # Held before anything composes, so a Session that fails to compose still closes what
@@ -1334,7 +1350,7 @@ def child_instructions(child_session_id: str) -> str:
 
     The scratch directory is this child's own, which is why the id is a parameter: the
     id exists before the child runs, and one shared workspace needs one convention to
-    keep simultaneous children from overwriting each other's work (ADR 0025). They hold
+    keep simultaneous children from overwriting each other's work (ADR 0019). They hold
     for every request of the child's Session, so they ride with its system prompt; the
     objective is the child's own User Entry and stays where it was asked, before any
     steer that redirects it.

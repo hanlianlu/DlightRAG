@@ -3,7 +3,7 @@
 
 A shape is one combination of capabilities. ``declared`` and ``bound`` compose it through the
 registry's Modules, and the tool-order record, made before the Modules existed, is what they
-must reproduce (ADR 0124). The flags are the ones a Run is accepted with: a Run always holds
+must reproduce (ADR 0001). The flags are the ones a Run is accepted with: a Run always holds
 Resources and Child Sessions, and the sandbox gives it the environment's tools and Artifacts
 together.
 """

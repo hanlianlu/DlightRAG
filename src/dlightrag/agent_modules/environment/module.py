@@ -66,7 +66,7 @@ reads it again. Write conclusions, not a running log.\
 
 #: What a Run's workspace holds, stated once, on the shell.
 #: The Session owns one workspace that each Run of this conversation continues (S1.1); a
-#: Resource becomes a file only when the Agent asks for a copy (ADR 0033), and a
+#: Resource becomes a file only when the Agent asks for a copy (ADR 0016), and a
 #: knowledge-base document is reached by search instead.
 WORKSPACE_FACT = (
     "Each Run's workspace is the Session's workspace: the files earlier Runs of this "
@@ -78,7 +78,7 @@ WORKSPACE_FACT = (
 _MATERIALIZE_CLAUSE = "; a Resource becomes one only when materialize copies its resource_id"
 
 #: What a Run that holds Skills is told of the directory their files are laid down in, on the tools
-#: that read, search and run what is in it (ADR 0024).
+#: that read, search and run what is in it (ADR 0122).
 SKILLS_FACT = (
     "`skills/` is a read-only copy of the activated Skills' files; the Session does not carry it."
 )

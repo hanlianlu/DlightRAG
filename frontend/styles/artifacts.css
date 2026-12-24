@@ -53,12 +53,8 @@
     flex-direction: column;
 }
 
-/* What went wrong with a file is a `.dl-callout`; these only place it: where it stands in the Canvas and the
-   Answer, and, for the two that hold more than a sentence, how their parts are laid out. */
-.artifact-publication-warning {
-    margin-bottom: var(--space-component);
-}
-
+/* What went wrong with a file is a `.dl-callout`; these only place the two that hold more than a sentence and
+   lay out their parts. */
 .artifact-unavailable,
 .artifact-error {
     display: grid;

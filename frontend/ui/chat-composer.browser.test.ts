@@ -275,6 +275,24 @@ it('stops a Run on Escape, but not on the Escape that cancels an IME composition
   expect(stops).to.equal(1);
 });
 
+it('closes the open skill menu on Escape before it stops the Run', async () => {
+  serveSkills();
+  const composer = mount();
+  composer.running = true;
+  const input = await openSkillMenu(composer);
+  const menu = composer.querySelector<HTMLElement>('#skill-menu')!;
+  let stops = 0;
+  composer.addEventListener('dl-composer-cancel', () => { stops += 1; });
+
+  expect(press(input, 'Escape').defaultPrevented, 'the key is spent on the menu').to.equal(true);
+  await composer.updateComplete;
+  expect(menu.hidden).to.equal(true);
+  expect(stops, 'the Run is left running').to.equal(0);
+
+  expect(press(input, 'Escape').defaultPrevented).to.equal(true);
+  expect(stops).to.equal(1);
+});
+
 it('leaves the keys of an IME composition alone while the skill menu is open', async () => {
   serveSkills();
   const composer = mount();

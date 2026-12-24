@@ -55,7 +55,6 @@ from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.structured import StructuredOutput
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.ai.tool_model import ToolModel
-from dlightrag.engine.ai.vision import probe_image_capability
 from dlightrag.engine.dependencies import classify_transient_dependency
 from tests.support.loopback import (
     bypass_proxies,
@@ -521,6 +520,20 @@ async def test_the_json_object_opt_out_asks_for_json_text_without_a_schema() -> 
     assert gemini.bodies[0]["response_format"] == {"type": "text", "mime_type": "application/json"}
 
 
+async def test_a_tool_turn_sends_the_reply_schema_beside_its_tools() -> None:
+    output = StructuredOutput(name="answer", schema=_Answer)
+    gemini = _Gemini(_interaction(_text('{"answer":"revenue","page":2}')))
+    model = _tool_model(gemini)
+    try:
+        await model(messages=[_QUESTION], tools=[_VIEW], structured_output=output)
+    finally:
+        await model.aclose()
+
+    (body,) = gemini.bodies
+    assert body["response_format"]["schema"] == output.json_schema()
+    assert [tool["name"] for tool in body["tools"]] == [_VIEW.name]
+
+
 async def test_a_tool_turn_round_trips_through_a_session_with_its_thought_in_place() -> None:
     first = _interaction(
         _THOUGHT, _text("Let me look."), _call("call-1", 2), status="requires_action"
@@ -818,16 +831,14 @@ def test_a_configured_temperature_is_refused_for_gemini() -> None:
         _settings(temperature=0.2)
 
 
-async def test_internal_sampling_defaults_never_reach_gemini() -> None:
-    # The image probe asks every provider for temperature 0.
+async def test_the_shared_temperature_argument_never_reaches_gemini() -> None:
     gemini = _Gemini(_interaction(_text("ok")))
     provider = _provider(gemini)
     try:
-        outcome = await probe_image_capability(provider, model=_MODEL)
+        await provider.complete([{"role": "user", "content": "q"}], _MODEL, temperature=0.2)
     finally:
         await provider.aclose()
 
-    assert outcome.status == "supported"
     assert "temperature" not in json.dumps(gemini.bodies[0])
 
 

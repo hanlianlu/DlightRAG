@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A Skill's record of how the Session reached each public source (ADR 0107).
+"""A Skill's record of how the Session reached each public source (ADR 0090).
 
 A Skill that declares ``source_access`` has the runtime write the Session's access to public sources
 into the workspace and keep it current: the Run read the original, copied it, or only saw it named in

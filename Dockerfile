@@ -45,7 +45,7 @@ COPY frontend/ frontend/
 # Vite writes HTML and hashed assets into ../src/dlightrag/adapters/http/browser/static/app, which the wheel picks up.
 RUN npm --prefix frontend run build
 
-FROM python:3.14.11-slim-trixie AS builder
+FROM python:3.14.11-slim-trixie AS dependencies
 
 WORKDIR /app
 ENV UV_LINK_MODE=copy
@@ -63,16 +63,21 @@ COPY packages/observability/pyproject.toml packages/observability/pyproject.toml
 RUN --mount=type=cache,target=/root/.cache/uv \
     UV_HTTP_TIMEOUT=300 uv sync --frozen --no-dev --no-install-workspace
 
+# LightRAG's default tokenizer (tiktoken o200k_base via gpt-4o-mini) downloads its 3.6 MB
+# encoding file from the public internet at every process start; bake it into the image.
+RUN TIKTOKEN_CACHE_DIR=/opt/tiktoken /app/.venv/bin/python -c "import tiktoken; tiktoken.encoding_for_model('gpt-4o-mini')"
+
+# This repository's own packages, as wheels. The final stage installs them over the dependencies, so
+# that a change of the code ships a layer of its own size and not the dependencies' gigabytes again.
+FROM dependencies AS packages
 COPY LICENSE NOTICE README.md ./
 COPY packages/ packages/
 COPY src/ src/
 COPY --from=frontend /app/src/dlightrag/adapters/http/browser/static/app/ src/dlightrag/adapters/http/browser/static/app/
 RUN --mount=type=cache,target=/root/.cache/uv \
-    UV_HTTP_TIMEOUT=300 uv sync --frozen --no-dev --no-editable
-
-# LightRAG's default tokenizer (tiktoken o200k_base via gpt-4o-mini) downloads its 3.6 MB
-# encoding file from the public internet at every process start; bake it into the image.
-RUN TIKTOKEN_CACHE_DIR=/opt/tiktoken /app/.venv/bin/python -c "import tiktoken; tiktoken.encoding_for_model('gpt-4o-mini')"
+    for package in dlightrag dlightrag-memory dlightrag-observability; do \
+        UV_HTTP_TIMEOUT=300 uv build --wheel --package "$package" --out-dir /wheels || exit 1; \
+    done
 
 # Charts (built-in charts Skill): the upstream resvg CLI, built from its pinned crates.io
 # release because upstream publishes no linux-aarch64 binary. The binary links its crates
@@ -161,12 +166,14 @@ RUN groupadd --gid 1000 app && useradd --uid 1000 --gid app --create-home app \
 
 # The venv stays root-owned, read-only for app. Dependencies are the lockfile's, preflighted rather
 # than installed at runtime: neither the service (LightRAG's pipmaster) nor an Agent process, which
-# runs in a sandbox of this same image, can change what the image ships. Bytecode is compiled in the
-# builder, so nothing needs to write here.
-COPY --from=builder /app/.venv /app/.venv
-# The tiktoken encoding file baked in the builder stage: root-owned, read-only for app (it
+# runs in a sandbox of this same image, can change what the image ships. Bytecode is compiled as it is
+# installed, so nothing needs to write here.
+COPY --from=dependencies /app/.venv /app/.venv
+# The tiktoken encoding file baked in the dependencies stage: root-owned, read-only for app (it
 # never writes it). TIKTOKEN_CACHE_DIR points every process of the image at it.
-COPY --from=builder /opt/tiktoken /opt/tiktoken
+COPY --from=dependencies /opt/tiktoken /opt/tiktoken
+RUN --mount=type=bind,from=packages,source=/wheels,target=/wheels \
+    uv pip install --python /app/.venv --no-deps --no-index --no-cache --compile-bytecode /wheels/*.whl
 
 ENV PATH="/app/.venv/bin:$PATH" \
     TIKTOKEN_CACHE_DIR=/opt/tiktoken

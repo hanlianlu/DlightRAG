@@ -84,7 +84,7 @@ const answerWire = {
     label: 'Figure 1',
   }],
   artifacts: [],
-  artifact_outcome: {status: 'complete', issues: []},
+  artifact_outcome: {status: 'complete', issues: []}, ended_early: null,
 };
 
 const workspaceRecords = ['default', 'research'].map((workspace) => ({
@@ -144,6 +144,7 @@ it('chat message list has no serious axe violations', async () => {
     runId: 'run-a11y',
     state: 'succeeded',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation,
     usage: {},
@@ -289,6 +290,7 @@ async function ratedAnswerWithReasons({changedNote = true} = {}): Promise<DlChat
     runId: 'run-rated',
     state: 'succeeded',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation,
     usage: {usage_details: {total_tokens: 9400}},

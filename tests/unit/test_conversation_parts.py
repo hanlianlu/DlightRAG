@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What a conversation holds besides its record and workspace, as a Run reads it (ADR 0019, ADR 0061).
+"""What a conversation holds besides its record and workspace, as a Run reads it (ADR 0019, ADR 0046).
 
 The files its turns published, the sources its answers cite, its notes and its goal are read from
 the same history the Web shows its owner, through the masked reader view; nothing of another owner's

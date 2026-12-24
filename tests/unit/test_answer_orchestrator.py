@@ -2,6 +2,7 @@
 """Answer Host coordination around the deep AgentSessionRuntime."""
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,7 +31,8 @@ from dlightrag.engine.agent.run.published_artifacts import PublicationLimits
 from dlightrag.engine.agent.run.wrappers import resource_evidence
 from dlightrag.engine.agent.sealed_artifact import SealedArtifact
 from dlightrag.engine.agent.session.entries import AssistantMessageEntry
-from dlightrag.engine.agent.session.ids import EntryId, ProjectionId, SessionId
+from dlightrag.engine.agent.session.ids import EntryId, OperationId, ProjectionId, SessionId
+from dlightrag.engine.agent.session.operation import OperationCompleted, WrapUp
 from dlightrag.engine.agent.session.projection import ContextProjection
 from dlightrag.engine.agent.session.registers import RequestSnapshot
 from dlightrag.engine.agent.skill_delivery import DeliveryLedger
@@ -126,7 +128,7 @@ def test_skills_bundle_tool_membership_differs_between_parent_and_child(tmp_path
     owner_skill_authority = {"publish_skill", "delete_skill", "set_skill_enabled"}
     assert {"load_skill"} | owner_skill_authority <= parent
     assert child == {"load_skill"}
-    # Both mechanisms of ADR 0025 withhold them: the bundle offers a Child only `load_skill`,
+    # Both mechanisms of ADR 0019 withhold them: the bundle offers a Child only `load_skill`,
     # and the table keeps a `tools` list from naming them back.
     assert owner_skill_authority <= child_forbidden_tools(registry_of(ToolShape(), tmp_path))
 
@@ -365,7 +367,7 @@ async def test_a_child_states_its_objective_once_and_a_steer_keeps_the_last_word
 
     Simultaneous children share one workspace, so the instructions name the child's own
     corner: nothing enforces it — two children that write one path are last-writer-wins
-    — which is exactly why the convention is stated where the child reads it (ADR 0025).
+    — which is exactly why the convention is stated where the child reads it (ADR 0019).
     The objective is its own User Entry rather than part of those instructions: restating
     it after the transcript would land behind the parent's steer that redirected it.
     """
@@ -442,7 +444,7 @@ def test_a_childs_default_is_its_parents_capability_minus_authority(tmp_path: Pa
     Listing what a Child may hold made the default wrong for every Child that has to
     compute something, and left a new capability off a Child until somebody remembered
     it. Subtracting the authority groups instead means the two sets differ by exactly
-    that table, which is what this pins (ADR 0025).
+    that table, which is what this pins (ADR 0019).
     """
     orchestrator = owner_with_subagents(tmp_path)
     forbidden = child_forbidden_tools(orchestrator._modules)
@@ -558,6 +560,7 @@ async def test_a_parent_context_child_inherits_only_what_the_parent_has_settled(
         UserMessageEntry,
     )
     from dlightrag.engine.agent.session.ids import AttemptId, EntryId, IntentId, LaneId, SessionId
+    from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
     from dlightrag.engine.agent.session.registers import LaneHead, LaneState, SetRegister
     from dlightrag.engine.agent.session.transactions import (
         RegisterExpectation,
@@ -567,7 +570,6 @@ async def test_a_parent_context_child_inherits_only_what_the_parent_has_settled(
     from dlightrag.engine.ai.messages import ToolCall
     from dlightrag.engine.ai.providers.openai_response import response_input
     from dlightrag.engine.evidence.ledger import EvidenceLedger
-    from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 
     store = MemoryAgentSessionRepository[None]()
     session_id = SessionId.new()
@@ -1147,7 +1149,7 @@ async def test_response_input_usage_stops_a_systematically_undercounted_request(
         entries=[_assistant_entry({"input_tokens": previous_estimate * 2})],
     )
     runtime_context.operation_id = OperationId.new()
-    runtime_context.state = MagicMock(turn_count=1)
+    runtime_context.state = MagicMock(turn_count=1, wrap_up=None)
     runtime_context.meta.plan_digest = "a" * 64
 
     assembled = await build_orchestrator().assemble_runtime_request(
@@ -1202,7 +1204,7 @@ async def test_a_declined_compaction_still_assembles_the_request(tmp_path: Path)
     # anchor has no ancestry to read a previous request from.
     runtime_context.snapshot = SimpleNamespace(active_projection=None, graph=None, entries=[])
     runtime_context.operation_id = "operation-1"
-    runtime_context.state = MagicMock(turn_count=3)
+    runtime_context.state = MagicMock(turn_count=3, wrap_up=None)
     runtime_context.meta.plan_digest = "a" * 64
 
     required = await orchestrator.assemble_runtime_request(run, runtime_context)
@@ -1215,7 +1217,7 @@ async def test_a_declined_compaction_still_assembles_the_request(tmp_path: Path)
     assert declined.turn_number == 4
     assert declined.tool_choice == "auto"
 
-    runtime_context.state = MagicMock(turn_count=4, wrap_up=True)
+    runtime_context.state = MagicMock(turn_count=4, wrap_up=WrapUp("turn_budget_exhausted"))
     wrap_up_req = await orchestrator.assemble_runtime_request(
         run, runtime_context, compaction_declined=True
     )
@@ -1228,7 +1230,7 @@ async def _request_messages(orchestrator: RunOrchestrator, run: Any) -> str:
     runtime_context = MagicMock()
     runtime_context.snapshot = SimpleNamespace(active_projection=None, graph=None, entries=[])
     runtime_context.operation_id = "operation-1"
-    runtime_context.state = MagicMock(turn_count=0)
+    runtime_context.state = MagicMock(turn_count=0, wrap_up=None)
     runtime_context.meta.plan_digest = "a" * 64
     request = await orchestrator.assemble_runtime_request(run, runtime_context)
     assert isinstance(request, RequestSnapshot)
@@ -1771,6 +1773,28 @@ def test_restoring_a_snapshot_without_an_assistant_turn_states_the_model_stopped
     assert prepared.stop_reason == "model_stop"
 
 
+def test_restoring_a_forced_ending_states_why_in_the_trace() -> None:
+    async def model(**_kwargs: Any) -> AssistantTurn:
+        return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
+
+    orchestrator = build_orchestrator(model=model)
+    prepared = orchestrator.prepare_run("question")
+    snapshot = _terminal_snapshot(assistant_stop_reason="stop")
+    forced = OperationCompleted(
+        OperationId.new(),
+        turn_count=2,
+        assistant_entry_id=EntryId.new(),
+        wrap_up=WrapUp("repeated_call_loop", "why"),
+    )
+
+    orchestrator.restore_runtime_snapshot(prepared, snapshot, ended=forced)
+    assert prepared.trace["wrap_up"] == {"cause": "repeated_call_loop", "detail": "why"}
+
+    # A publication correction ends by itself and hands the same answer in again.
+    orchestrator.restore_runtime_snapshot(prepared, snapshot, ended=replace(forced, wrap_up=None))
+    assert prepared.trace["wrap_up"] == {"cause": "repeated_call_loop", "detail": "why"}
+
+
 def test_a_goal_cannot_complete_while_a_sealed_skill_delivery_is_unattested() -> None:
     """The goal tool's completion gate reuses the attempt's delivery evidence, not a second rule."""
     orchestrator = build_orchestrator()
@@ -1844,3 +1868,84 @@ def test_a_corrected_sealed_artifact_clears_the_earlier_refusal_and_can_complete
     assert preview is not None
     assert preview.sealed_refused == ()
     assert orchestrator.goal_completion_refusal() is None
+
+
+def test_prepare_child_session_strips_parent_anthropic_thinking_blocks() -> None:
+    """Children run with child_instructions and a narrowed tool set, so inherited parent
+    Anthropic thinking_blocks must be stripped while non-Anthropic provider_state stays intact."""
+    from dlightrag.engine.agent.run.children.subagents import ChildContextSnapshot, ChildRequest
+    from dlightrag.engine.agent.session.ids import EntryId, SessionId
+
+    orchestrator = build_orchestrator(model=AsyncMock())
+    anthropic_state = {
+        "_dlightrag_replay": {
+            "v": 2,
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-6",
+            "endpoint_fingerprint": None,
+            "api_family": "chat_completion",
+        },
+        "payload": {
+            "thinking_blocks": [{"type": "thinking", "thinking": "parent", "signature": "sig"}]
+        },
+    }
+    deepseek_state = {
+        "_dlightrag_replay": {
+            "v": 2,
+            "provider": "openai",
+            "model": "deepseek-flash",
+            "endpoint_fingerprint": None,
+            "api_family": "chat_completion",
+        },
+        "payload": {"reasoning_content": "parent reasoning"},
+    }
+    openrouter_claude5_state = {
+        "_dlightrag_replay": {
+            "v": 2,
+            "provider": "openai",
+            "model": "anthropic/claude-opus-5.6",
+            "endpoint_fingerprint": "https://openrouter.ai/api/v1",
+            "api_family": "chat_completion",
+        },
+        "payload": {
+            "reasoning_details": [{"type": "reasoning.text", "text": "parent", "signature": "sig"}]
+        },
+    }
+    claude4_state = {
+        "_dlightrag_replay": {
+            "v": 2,
+            "provider": "anthropic",
+            "model": "claude-opus-4-6",
+            "endpoint_fingerprint": None,
+            "api_family": "chat_completion",
+        },
+        "payload": {
+            "thinking_blocks": [{"type": "thinking", "thinking": "c4", "signature": "sig"}]
+        },
+    }
+    snapshot = ChildContextSnapshot.from_values(
+        parent_session_id=SessionId.new(),
+        parent_entry_id=EntryId.new(),
+        depth=0,
+        messages=[
+            {"role": "user", "content": "parent question"},
+            {"role": "assistant", "content": "anthropic turn", "provider_state": anthropic_state},
+            {
+                "role": "assistant",
+                "content": "openrouter c5 turn",
+                "provider_state": openrouter_claude5_state,
+            },
+            {"role": "assistant", "content": "claude4 turn", "provider_state": claude4_state},
+            {"role": "assistant", "content": "deepseek turn", "provider_state": deepseek_state},
+        ],
+    )
+    child = orchestrator.prepare_child_session(
+        ChildRequest(objective="dig deeper", context="parent"),
+        context_snapshot=snapshot,
+        child_session_id="child-1",
+    )
+    inherited = child.context._history.messages  # type: ignore[attr-defined]
+    assert "provider_state" not in inherited[1]
+    assert "provider_state" not in inherited[2]
+    assert inherited[3]["provider_state"] == claude4_state
+    assert inherited[4]["provider_state"] == deepseek_state

@@ -366,7 +366,7 @@ async def test_http_masks_protected_text_in_a_memory_body(list_memories, applica
 async def test_http_shows_an_administrator_a_memory_body_whole(
     list_memories, application: Any
 ) -> None:
-    """A deployment with no access rules has one operator, who holds every Action (ADR 0061)."""
+    """A deployment with no access rules has one operator, who holds every Action (ADR 0046)."""
     application.memory.list_active_page.return_value = MemoryListPage(
         records=(_record(owner="deployment", body=f"Kept:\n{_PROTECTED_PARAGRAPH}"),),
         next_cursor=None,

@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A publication does not move the space the stored vectors live in (ADR 0127, Decision 4)."""
+"""A publication does not move the space the stored vectors live in (ADR 0127 §3)."""
 
 from types import SimpleNamespace
 from typing import Any

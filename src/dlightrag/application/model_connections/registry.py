@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Every process holds the Model Bindings head and can resolve any revision (ADR 0127, Decision 3).
+"""Every process holds the Model Bindings head and can resolve any revision (ADR 0127 §3).
 
 The registry follows the head through the bindings channel, and the Connections' secrets through
 the connections channel; a lost wake heals at the next resynchronization. A revision never
@@ -8,7 +8,7 @@ secret does change: the keys the process holds are read again at every change to
 by one statement that reads no more of a Connection than a call needs, so a rotation reaches the
 next call and a revocation fails it, and a revision resolves its uses from those keys with no I/O.
 Keys the ring could not open are tried again whenever a revision is asked for. What a Run pins is
-the revision, never a key (Decision 4).
+the revision, never a key.
 """
 
 import asyncio

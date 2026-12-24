@@ -298,7 +298,7 @@ async def test_a_first_run_of_a_session_starts_empty_and_asks_nothing(root: Path
     assert store.asked_for_settled == []
 
 
-# -- what checks left over a head (ADR 0103 Decision 17) ---------------------------------------------
+# -- what checks left over a head (ADR 0007 §3) ---------------------------------------------
 
 
 def _check_left(

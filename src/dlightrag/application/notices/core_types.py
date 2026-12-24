@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The Notice types the harness itself raises (ADR 0131 Decision 9).
+"""The Notice types the harness itself raises (ADR 0042 §4).
 
 Each producer imports its type from here and builds its drafts with it, so a type's shape, its
 words and the producers that raise it have one definition. A vertical registers its own types at
@@ -68,7 +68,7 @@ class ScheduleFireParams(NoticeParams):
 
 #: The one line a Run wrote to tell its owner something, the text ``schedule.flagged`` carries: plain
 #: text on one line, at most 200 characters, shown as text and never as a link. The other text of a
-#: Run's that a Notice carries is ``schedule.check_set``'s command (ADR 0131 Decision 2).
+#: Run's that a Notice carries is ``schedule.check_set``'s command (ADR 0042 §4).
 type RunLine = Annotated[
     str, AfterValidator(one_line), Field(min_length=1, max_length=MESSAGE_MAX_CHARS)
 ]

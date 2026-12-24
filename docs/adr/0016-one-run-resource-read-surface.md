@@ -1,43 +1,98 @@
-# One read surface for a Run's stored bytes
+# ADR 0016 — Resources, Artifacts, Materialization, and Lineage Adoption
 
-Every byte one Answer Run stores is reachable through a single owner-scoped resource address: an accepted upload, a publication, and an image the run fetched, rendered, or adopted are all named by the `resource_id` their own registry recorded, and one reader serves them from the content-addressed blob plane. A conversation addresses the images its answers show through that surface, so a third-party URL expiring no longer breaks a stored answer. There is no positional attachment address.
+**Domain**: Agent Harness, Context & Tools
 
 ## Status
 
-Accepted and implemented. It is the read surface over the blob plane of [ADR 0010](0010-separate-run-blob-plane-from-operational-state.md) and over the Resources [ADR 0013](0013-lineage-adoption-of-earlier-run-resources.md) adopts.
+Accepted and implemented. Every Run byte is served through one owner-scoped Run-resource surface over the Blob Plane, reading separates mutable Agentspace paths from immutable Resources, public Web acquisition runs behind provider-neutral seams, Published Artifacts use structured parent-only authority and register as adoptable Session Resources, and video Artifacts and links render safely without loosening HTML sanitization.
 
 ## Context
 
-A Run records bytes in two registries over one blob plane: `dlightrag_answer_run_artifacts` (the accepted input uploads and the publications) and `dlightrag_answer_resources` (what a worker fetched, rendered, or adopted). A browser that could reach only the first would show an uploaded image forever and a fetched one only for as long as its third-party URL lived.
-
-That is the failure to avoid: an answer that renders figures from a third-party host writes the host's image URL into its own text. The run has stored the images (`dlightrag_answer_resources` rows with a blob digest and a recorded `source_locator` naming that exact URL), yet the browser would display the hotlink, which later returns 404. The screenshots in the conversation break while the bytes sit intact in Postgres, because the *address* in the answer text was never ours. URL expiry, not a service restart, is the cause.
-
-Two facts shape the repair. First, the publication path already refuses a non-self-contained document ("Active HTML must be a self-contained single file"), so the artifact surface has no such leak; only the answer body has to follow the rule. Second, the id spaces do not collide: uploads are `attachment-<ordinal>`, carried-forward uploads `history-attachment-<ordinal>`, and resources `res-…`, `res-view-…`, or `attachment-occurrence:<entry>:<part>`, so one reader can resolve all of them without inventing new identity.
+A Run works across two planes of bytes: **Resources** (immutable, content-addressed, owner-scoped blobs in the
+Run Blob Plane, [ADR 0010](0010-separate-run-blob-plane-from-operational-state.md): uploads, fetched pages,
+captures, tool attachments, spills, Published Artifacts) and the mutable **Agentspace**
+([ADR 0122](0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)). Blurring
+them breaks third-party image links in stored answers, makes models retype large files for `bash`, breaks
+follow-ups that name earlier handles, turns prose links into publications and couples tool schemas to Web
+search vendors.
 
 ## Decision
 
-**One reader, one address family.** `AnswerArtifacts.resource` (`application/answer/service/artifacts.py`) resolves an owned `(run_id, resource_id)` across both registries, accepted artifacts first, with a current upload taking precedence over a carried-forward one sharing its ordinal, then run resources. `open_resource`, `resource_size`, and `read_resource` stream, size, and read the digest it resolves. `open` and `size` for a Published Artifact delegate to the same primitive, so a published artifact is not read by a second implementation. An id another owner or another run registered resolves to nothing rather than leaking its existence.
+### 1. Split Reading Surface: `read`, `read_resource`, and `materialize`
 
-**One browser address.** `GET /web/api/runs/{run_id}/resources/{resource_id}` and its `/thumbnail` variant serve the bytes (`WebConversationService.run_resource` and `thumbnail`), keep the download disposition for non-images, serve an SVG under an inert content-security policy, and derive thumbnails for image resources. The frontend never constructs these URLs itself; they are projected per turn (`run_resource_url`).
+Reading separates the two planes, so no argument depends on the kind of target: `read` takes an Agentspace
+path, `read_resource` a `resource_id` or public `url` (a `url` read registers the Resource), and `materialize`
+copies a Resource into the Agentspace (`original` bytes by default or extracted text), only under `sandbox`. A
+tool's contract version and schema digest are pinned at acceptance; drift ends as `tool_contract_changed`.
 
-**Stored answer images are addressed on our origin.** For a run, `AnswerArtifacts.external_source_map` maps each recorded external URL (normalized the way admission normalized it, plus recorded aliases) to its resource id, and the browser projection (`rewrite_image_sources`) rewrites `<img src>` in an answer to the run-resource address. Only public HTTP(S) URLs that this run holds bytes for are rewritten: an unknown URL, a `data:` payload, a relative path, and a plain link the answer cites are all left exactly as the answer wrote them.
+- **Lines and literal `find`**: both readers split on LF like `rg`; `find` is case-folded, whitespace-collapsed
+  literal matching that is not Evidence (cite by reading at an `offset`).
+- **Evidence and Children**: continuations always name `read_resource`, and a Child given `read` keeps it.
+- **Materialization is a write**: rooted path, quota, never `skills/`, and a receipt only, so bytes never enter
+  model context; citations still name the immutable Resource.
 
-**No fetch on publication.** A URL the model wrote but never had fetched keeps pointing at the third party. The engine does not go and get it on the answer's behalf: a stored answer must stay a record of what the run actually read, and adding network work to the read path would put a third-party failure between a user and their own history.
+Parameters and formats are in [Resource Reading](../resource-reading.md).
 
-**Rendered images are addressable too.** `view` output (`res-view-…`) is served by the same surface, which is what makes a conversation's images one system rather than two.
+### 2. One Owner-Scoped Read Surface and Held Images
 
-## Considered options
+- **Single resolver and origin**: any owned `(run_id, resource_id)`, upload, publication or fetched, resolves
+  in one place; there is no positional attachment route.
+- **No foreign images**: `GET /web/api/runs/{run_id}/resources/{resource_id}` serves held bytes (SVG under an
+  inert CSP). An Answer's HTML loads no image from another site: a recorded external source is pointed at our
+  origin and any other becomes a link, so third-party URL expiry never breaks history. Link-card covers and
+  video posters do load from outside ([Security](../security.md#images-in-an-answer)).
+- **Held Images**: an image a Run holds appears in the answer only when the model places
+  `![label](evidence:<id>)`; it is checked against the Run's own rows and is an observation, not a citable
+  source.
 
-- **Widen the artifact route to serve resources.** Rejected: `/answer/{run_id}/artifacts/{resource_id}` names publications, and a canvas that lists artifacts would then advertise bytes the answer never published as its own.
-- **Register fetched images as publications.** Rejected: it promotes run state into the answer's deliverables, changing what the artifact canvas lists and what a publication budget counts.
-- **Keep a positional `attachments/{ordinal}` address and add a third family.** Rejected: two address families for one blob plane is the split that caused this defect, and the positional address stops meaning anything once a resource id exists. Old browser data paths get no compatibility alias.
-- **Rewrite markdown at answer time so the stored answer is self-contained.** Rejected for now: it mutates durable answer text and the run's result contract, where a projection-time rewrite is reversible and leaves the record untouched. Revisit if exports or other viewers need self-contained answers.
-- **Fetch missing images when the answer is published.** Rejected: it invents reads the run never performed, spends the deployment's reputation on third-party requests, and turns a missing image into a new failure mode on the write path.
+### 3. Public Web Resource Acquisition and Provider-Neutral Web Sources
 
-## Consequences
+- **Host-attested acquisition**: `read_resource(url)` and `view(url)` normalize the URL, admit only public
+  HTTP(S) targets (no credentials in the URL, pinned DNS, every redirect revalidated, no HTTPS downgrade,
+  bounded responses), persist the bytes before the tool settles and then admit Evidence. One normalized URL
+  reuses its first snapshot across the Run and its Children; failures pin nothing; recovery does not refetch.
+  Raw `bash`/`curl` output is not citable.
+- **Provider-neutral Search and Extract** (`engine/web_sources`): ordered Search and Extract chains in the
+  pinned Model Bindings ([ADR 0127](0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)),
+  direct HTTP before hosted extraction or a browser render. `search_web` exposes only neutral intent (query,
+  result count, domain and date filters, effort), stops at the first valid response (empty included) with no
+  quality fallback, and cools a refused credential for a minute.
 
-A conversation's images survive on our own origin for as long as the Run's bytes are retained, which is the same promise its uploaded attachments always had; a third-party URL can no longer break a stored answer, and the browser stops leaking the reader's address to an image host. Rendered pages are reachable in the UI, and the artifact route and the resource route read through one implementation, so a future registry joins by resolving an id rather than by adding a route.
+### 4. Lineage Adoption and Published Products as Resources
 
-Retention is unchanged: a resource is pruned with its Run (the `run_retention_days` floor), and an answer whose bytes aged out shows a broken image. The rewrite is bounded work on read: only a succeeded answer that may name an external image costs a registry lookup, and only the rows of that one run are read.
+- **Lazy adoption**: a later Run of the same owner and Session adopts earlier Resources on first use (fetched
+  bodies, tool attachments, Published Artifacts, adopted Resources), gated by
+  `answer.generation.lineage_adoption` (default on).
+- **No retroactive reparse**: adoption verifies the origin digest, reuses the stored conversion verbatim,
+  registers the Run's own row under the earlier handle and charges this Run's budgets; recovery restores adopted
+  rows without re-reading lineage.
+- **Published Artifacts are Session Resources** under a deterministic `artifact-…` handle
+  ([ADR 0038](0038-an-interactive-report-is-built-by-a-toolkit.md)), so later turns read them or re-attach them
+  unchanged in one call.
 
-Stop conditions, to revisit this decision rather than extend it silently: a stored answer rewritten to a resource that no longer resolves without the conversation saying so; the read path becoming a source of new third-party traffic; or a second registry appearing whose ids cannot be resolved by this reader.
+### 5. Structured Artifact Publication Authority
+
+The Answer is the default deliverable; Published Artifacts are optional separate surfaces guided by capability-gated prompt instructions rather than Host similarity rejections.
+
+- **Parent-only authority**: only a settled parent `attach_artifact` call, binding a path to its content digest
+  and label, publishes (Children hold none,
+  [ADR 0019](0019-turn-accurate-forking-and-the-carry-point.md)).
+- **Closure and correction**: publication cleans citations once, resolves dependencies (`artifact:` links, HTML
+  `href`/`src`, declared `sources`) without rewriting authored bytes, sends unresolved references into a bounded
+  correction pass and appends omitted roots.
+
+### 6. Video Artifacts, Narrow Autolinking, Video Link Cards, and Reader-Activated Players
+
+- **Video Artifacts** (`.mp4`, `.m4v`, `.mov`, `.webm`) publish as video, stream with range requests and have no
+  reading path; inline placement renders a native `<video>` in the answer, never inside the Active HTML frame.
+- **Narrow autolinking and link cards**: only explicit `http`/`https` URLs autolink; at settlement a few answer
+  links are fetched anonymously (SSRF-guarded, bounded) to make Open Graph video cards, without changing stored
+  Markdown or loosening the HTML allowlist.
+- **Reader-activated playback**: candidates are matched locally against a bundled oEmbed registry and
+  `additional_player_domains`; nothing loads from a provider until the reader presses Play, which parses one
+  HTTPS iframe as data through the authenticated `POST /web/api/video-playback`, one player at a time.
+
+## Consequences & Boundaries
+
+- **Durability and safety**: Stored answers keep the images the Run stored on our origin for its retention window; lineage adoption preserves per-Run isolation and budgets; and video playback keeps the HTML sanitizer and Active HTML iframe closed.
+- **Accepted residuals**: `materialize` allows an agent-steered Run to move an upload's full bytes into Agentspace in one step (mitigated by sandbox egress policy, [ADR 0122](0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)); video validation is header-based and codec playback depends on the reader's browser; external video playback exposes the reader's IP/cookies to the provider only after Play activation; and a Run that attaches a deliverable before failing leaves an unresolved handle in its transcript.

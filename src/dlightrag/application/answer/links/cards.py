@@ -11,7 +11,7 @@ it. Nothing here is a site list: YouTube (`og:video:url`) and Bilibili
 
 Cards are bounded on every axis: how many are read per answer, how many bytes each
 page may return, how long the whole read may take including waiting for the shared
-network admission, and how much of a page is parsed. ADR 0026 records the
+network admission, and how much of a page is parsed. ADR 0016 records the
 decision, including that the card is a link out rather than an embed.
 """
 

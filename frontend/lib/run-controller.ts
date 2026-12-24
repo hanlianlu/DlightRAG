@@ -9,13 +9,17 @@ import {
   parseMemoryOperationEvent,
   type MemoryOperationEvent,
 } from '../api/memory.ts';
-import {noteRefusal} from '../api/wire.ts';
+import {ApiError, noteRefusal} from '../api/wire.ts';
 import {createSSEParser, parseData} from '../api/sse.ts';
+import {browserConnectivity, type PageConnectivity} from './connectivity.ts';
 import type {LocalizedText} from './localized-text.ts';
 import {SERVICE_ERROR_TEXT} from './run-errors.ts';
 
-const DEFAULT_MAX_RECONNECT_ATTEMPTS = 5;
-const DEFAULT_RECONNECT_DELAY_MS = 500;
+/** A lost stream is tried again after a pause that doubles up to the cap, for about a minute without a new
+ *  event; then it waits for the reader, the network, or the page to be shown again. */
+const FIRST_RETRY_MS = 500;
+const MAX_RETRY_MS = 15_000;
+const RETRY_WINDOW_MS = 60_000;
 
 /** Whether a batch states something a trace can read: a tool step, a phase, the end.
  *
@@ -50,10 +54,16 @@ interface FrameTicket {
   handle: unknown;
 }
 
+/** Receives what the stream said since the last delivery, and the sequence of the last Run event in it:
+ *  the position a view that folded the events in may resume after. */
+type AnswerRunBatchSink = (events: readonly AnswerRunEvent[], lastSequence: number) => void;
+
 interface AnswerRunBatch {
-  readonly onBatch: (events: readonly AnswerRunEvent[]) => void;
+  readonly onBatch: AnswerRunBatchSink;
   pending: PendingAnswerRunEvent[];
   frame: FrameTicket | null;
+  /** The sequence of the last Run event read off the stream, which a reconnect resumes after. */
+  lastSequence: number;
 }
 
 type RunFrameScheduler = (callback: () => void) => unknown;
@@ -80,30 +90,40 @@ function cancelDefaultFrame(value: unknown): void {
   }
 }
 
+/** How a follow ended. `error` is only for a Run the server no longer holds; a stream that could not be
+ *  read, whatever became of the Run, is `retryable`. */
 export type FollowResult =
   | {kind: 'aborted'}
   | {kind: 'terminal'; stored?: ConversationTurn}
-  | {kind: 'retryable'; stored: ConversationTurn}
+  | {kind: 'retryable'; cancelRequested: boolean}
   | {kind: 'error'; message: LocalizedText};
 
-/** Where a Run's replay position is kept: how far the stream has been consumed, per conversation. */
-interface RunCursors {
-  lastSequence(conversationId: string, runId: string): number;
-  recordSequence(conversationId: string, runId: string, sequence: number): void;
+/** How one reading of the event stream ended: the Run ended, the server holds no such stream, it refused
+ *  this reader, or the connection was lost. */
+type StreamOutcome = 'terminal' | 'gone' | 'refused' | 'lost';
+
+function sleepFor(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, {once: true});
+  });
 }
 
 interface RunControllerOptions {
   fetch?: typeof fetch;
   getRun?: typeof getRun;
   cancelRun?: typeof cancelRun;
-  maxReconnectAttempts?: number;
-  reconnectDelayMs?: number;
+  /** The pause between tries, which ends early when the signal aborts. */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  connectivity?: PageConnectivity;
   onStateChange?: () => void;
   scheduleFrame?: RunFrameScheduler;
   cancelFrame?: RunFrameCanceller;
-  /** Where replay cursors persist, asked for at each use: the bag a Feature is handed after it was
-   *  built is the one that holds them, so the controller cannot keep the one it started with. */
-  cursorStore: () => RunCursors;
 }
 
 /** Owns the transport and lifecycle resources for this tab's one followed run. */
@@ -111,35 +131,32 @@ export class RunController {
   readonly #fetch: typeof fetch;
   readonly #getRun: typeof getRun;
   readonly #cancelRun: typeof cancelRun;
-  readonly #maxReconnectAttempts: number;
-  readonly #reconnectDelayMs: number;
+  readonly #sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+  readonly #connectivity: PageConnectivity;
   readonly #onStateChange: () => void;
   readonly #scheduleFrame: RunFrameScheduler;
   readonly #cancelFrame: RunFrameCanceller;
-  readonly #cursors: () => RunCursors;
 
   #lifecycleController: AbortController | null = null;
   readonly #cancelControllers = new Map<string, AbortController>();
   readonly #readers = new Set<ReadableStreamDefaultReader<Uint8Array>>();
   #batch: AnswerRunBatch | null = null;
-  #timer: ReturnType<typeof setTimeout> | null = null;
   #active = false;
   #stopping = false;
   #runId: string | null = null;
 
-  constructor(options: RunControllerOptions) {
+  constructor(options: RunControllerOptions = {}) {
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.#getRun = options.getRun ?? getRun;
     this.#cancelRun = options.cancelRun ?? cancelRun;
-    this.#maxReconnectAttempts = options.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS;
-    this.#reconnectDelayMs = options.reconnectDelayMs ?? DEFAULT_RECONNECT_DELAY_MS;
+    this.#sleep = options.sleep ?? sleepFor;
+    this.#connectivity = options.connectivity ?? browserConnectivity;
     this.#onStateChange = options.onStateChange ?? (() => {});
     if ((options.scheduleFrame === undefined) !== (options.cancelFrame === undefined)) {
       throw new Error('scheduleFrame and cancelFrame must be provided together');
     }
     this.#scheduleFrame = options.scheduleFrame ?? scheduleDefaultFrame;
     this.#cancelFrame = options.cancelFrame ?? cancelDefaultFrame;
-    this.#cursors = options.cursorStore;
   }
 
   get active(): boolean {
@@ -174,7 +191,6 @@ export class RunController {
   /** Stop this tab's reader and timers without asking the server to cancel. */
   detach(): void {
     this.#releaseBatch();
-    this.#clearTimer();
     this.#lifecycleController?.abort();
     this.#lifecycleController = null;
     this.#cancelReaders();
@@ -186,21 +202,25 @@ export class RunController {
     if (runId === undefined || this.#runId === runId) this.detach();
   }
 
-  /** Ask the server to stop the durable run; disconnecting alone never does this. */
-  async cancel(): Promise<void> {
+  /** Ask the server to stop the durable run; disconnecting alone never does this. False when the request
+   *  failed, so the Run was not stopped. */
+  async cancel(): Promise<boolean> {
     const runId = this.#runId;
-    if (!runId || this.#stopping || this.#cancelControllers.has(runId)) return;
+    if (!runId || this.#stopping || this.#cancelControllers.has(runId)) return true;
     this.#stopping = true;
     this.#notify();
     const controller = new AbortController();
     this.#cancelControllers.set(runId, controller);
     try {
       await this.#cancelRun(runId, controller.signal);
+      return true;
     } catch {
-      if (!controller.signal.aborted && this.#runId === runId) {
+      if (controller.signal.aborted) return true;
+      if (this.#runId === runId) {
         this.#stopping = false;
         this.#notify();
       }
+      return false;
     } finally {
       if (this.#cancelControllers.get(runId) === controller) {
         this.#cancelControllers.delete(runId);
@@ -215,89 +235,104 @@ export class RunController {
     this.#cancelControllers.clear();
   }
 
-  /** Follow and replay one durable event stream from its last consumed sequence. */
+  /** Follow and replay one durable event stream, resuming after `after` (0 reads it from its start). */
   async follow(
-    conversationId: string,
     runId: string,
-    onBatch: (events: readonly AnswerRunEvent[]) => void,
+    after: number,
+    onBatch: AnswerRunBatchSink,
   ): Promise<FollowResult> {
     const signal = this.#lifecycleController?.signal;
     if (!signal || signal.aborted || this.#runId !== runId) return {kind: 'aborted'};
-    const batch: AnswerRunBatch = {onBatch, pending: [], frame: null};
+    const batch: AnswerRunBatch = {onBatch, pending: [], frame: null, lastSequence: after};
     this.#batch = batch;
-    let barrenAttempts = 0;
-
-    const mayRetry = (before: number): boolean => {
-      barrenAttempts = this.#cursors().lastSequence(conversationId, runId) > before
-        ? 0
-        : barrenAttempts + 1;
-      return barrenAttempts <= this.#maxReconnectAttempts;
-    };
+    let pause = FIRST_RETRY_MS;
+    let waited = 0;
 
     try {
       while (!signal.aborted) {
-        const after = this.#cursors().lastSequence(conversationId, runId);
-        let response: Response;
-        try {
-          response = await this.#fetch(`/web/api/runs/${encodeURIComponent(runId)}/events`, {
-            signal,
-            headers: after > 0 ? {'Last-Event-ID': String(after)} : undefined,
-          });
-        } catch {
-          this.#flushBatch(batch);
-          if (signal.aborted) return {kind: 'aborted'};
-          if (!mayRetry(after)) break;
-          if (!await this.#delay(signal)) return {kind: 'aborted'};
-          continue;
-        }
-        if (response.status === 404 || response.status === 410) break;
-        if (!response.ok) {
-          noteRefusal(response.status);
-          return {kind: 'error', message: SERVICE_ERROR_TEXT};
-        }
-
-        let terminal = false;
-        try {
-          terminal = await this.#readEvents(
-            response,
-            conversationId,
-            runId,
-            signal,
-            batch,
-          );
-        } catch {
-          this.#flushBatch(batch);
-          if (signal.aborted) return {kind: 'aborted'};
-          if (!mayRetry(after)) break;
-          if (!await this.#delay(signal)) return {kind: 'aborted'};
-          continue;
-        }
-        this.#flushBatch(batch);
-        if (terminal) return {kind: 'terminal'};
-        if (!mayRetry(after)) break;
-        if (!await this.#delay(signal)) return {kind: 'aborted'};
-      }
-
-      if (signal.aborted) return {kind: 'aborted'};
-      try {
-        const stored = await this.#getRun(runId, signal);
-        if (stored.status === 'queued' || stored.status === 'running') {
-          return {kind: 'retryable', stored};
-        }
-        return {kind: 'terminal', stored};
-      } catch {
+        const before = batch.lastSequence;
+        const outcome = await this.#readStream(runId, signal, batch);
         if (signal.aborted) return {kind: 'aborted'};
-        return {kind: 'error', message: SERVICE_ERROR_TEXT};
+        if (outcome === 'terminal') return {kind: 'terminal'};
+        if (outcome === 'refused') return this.#retryable();
+        if (outcome === 'gone') break;
+        const offline = !this.#connectivity.online();
+        // A new event, or the network coming back, starts the tries again.
+        if (offline || batch.lastSequence > before) {
+          pause = FIRST_RETRY_MS;
+          waited = 0;
+        }
+        if (offline) {
+          await this.#networkReturn(signal);
+          continue;
+        }
+        if (waited >= RETRY_WINDOW_MS) break;
+        await this.#sleep(pause, signal);
+        waited += pause;
+        pause = Math.min(pause * 2, MAX_RETRY_MS);
       }
+      if (signal.aborted) return {kind: 'aborted'};
+      return await this.#readStoredRun(runId, signal);
     } finally {
-      this.#flushBatch(batch);
       if (this.#batch === batch) this.#batch = null;
     }
   }
 
+  /** Read the event stream once, from the last event of this follow, until it ends or breaks. */
+  async #readStream(runId: string, signal: AbortSignal, batch: AnswerRunBatch): Promise<StreamOutcome> {
+    try {
+      const response = await this.#fetch(`/web/api/runs/${encodeURIComponent(runId)}/events`, {
+        signal,
+        headers: batch.lastSequence > 0 ? {'Last-Event-ID': String(batch.lastSequence)} : undefined,
+      });
+      if (response.status === 404 || response.status === 410) return 'gone';
+      if (response.status === 401 || response.status === 403) {
+        noteRefusal(response.status);
+        return 'refused';
+      }
+      if (!response.ok) return 'lost';
+      return await this.#readEvents(response, signal, batch) ? 'terminal' : 'lost';
+    } catch {
+      return 'lost';
+    } finally {
+      this.#flushBatch(batch);
+    }
+  }
+
+  /** What the stored Run says when the stream cannot be read to its end. */
+  async #readStoredRun(runId: string, signal: AbortSignal): Promise<FollowResult> {
+    try {
+      const stored = await this.#getRun(runId, signal);
+      return stored.status === 'queued' || stored.status === 'running'
+        ? this.#retryable(stored.cancelRequested)
+        : {kind: 'terminal', stored};
+    } catch (error) {
+      if (signal.aborted) return {kind: 'aborted'};
+      if (error instanceof ApiError && (error.status === 404 || error.status === 410)) {
+        return {kind: 'error', message: SERVICE_ERROR_TEXT};
+      }
+      return this.#retryable();
+    }
+  }
+
+  #retryable(cancelRequested = false): FollowResult {
+    return {kind: 'retryable', cancelRequested: cancelRequested || this.#stopping};
+  }
+
+  #networkReturn(signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      const done = (): void => {
+        stop();
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const stop = this.#connectivity.onReturn(done);
+      signal.addEventListener('abort', done, {once: true});
+    });
+  }
+
   #startLifecycle(): void {
     this.#releaseBatch();
-    this.#clearTimer();
     this.#lifecycleController?.abort();
     this.#cancelReaders();
     this.#lifecycleController = new AbortController();
@@ -352,16 +387,19 @@ export class RunController {
       if (event.kind === 'reasoning') return {kind: 'reasoning', text: event.parts.join('')};
       return event;
     });
-    batch.onBatch(events);
+    batch.onBatch(events, batch.lastSequence);
   }
 
-  #queueEvent(batch: AnswerRunBatch, event: AnswerRunEvent): void {
+  #queueEvent(batch: AnswerRunBatch, event: AnswerRunEvent, sequence: number): void {
     if (event.kind === 'reset' || event.kind === 'error' || event.kind === 'done') {
+      // What came before is delivered at its own position, so it is flushed before this event's is taken.
       this.#flushBatch(batch);
+      batch.lastSequence = sequence;
       batch.pending.push(event);
       this.#flushBatch(batch);
       return;
     }
+    batch.lastSequence = sequence;
     if (event.kind === 'token') {
       const previous = batch.pending.at(-1);
       if (previous?.kind === 'token') previous.parts.push(event.text);
@@ -401,32 +439,8 @@ export class RunController {
     this.#readers.clear();
   }
 
-  #clearTimer(): void {
-    if (this.#timer === null) return;
-    clearTimeout(this.#timer);
-    this.#timer = null;
-  }
-
-  #delay(signal: AbortSignal): Promise<boolean> {
-    if (signal.aborted) return Promise.resolve(false);
-    return new Promise((resolve) => {
-      const onAbort = (): void => {
-        this.#clearTimer();
-        resolve(false);
-      };
-      signal.addEventListener('abort', onAbort, {once: true});
-      this.#timer = setTimeout(() => {
-        this.#timer = null;
-        signal.removeEventListener('abort', onAbort);
-        resolve(!signal.aborted);
-      }, this.#reconnectDelayMs);
-    });
-  }
-
   async #readEvents(
     response: Response,
-    conversationId: string,
-    runId: string,
     signal: AbortSignal,
     batch: AnswerRunBatch,
   ): Promise<boolean> {
@@ -434,14 +448,16 @@ export class RunController {
     let terminal = false;
     const parser = createSSEParser((eventType, data, id) => {
       if (signal.aborted || this.#batch !== batch) return;
-      const sequence = Number(id);
-      if (Number.isFinite(sequence) && sequence > 0) {
-        if (sequence <= this.#cursors().lastSequence(conversationId, runId)) return;
-        this.#cursors().recordSequence(conversationId, runId, sequence);
-      }
+      const stated = Number(id);
+      const numbered = Number.isFinite(stated) && stated > 0;
+      if (numbered && stated <= batch.lastSequence) return;
+      const sequence = numbered ? stated : batch.lastSequence;
       const event = this.#interpretEvent(eventType, data);
-      if (!event) return;
-      this.#queueEvent(batch, event);
+      if (!event) {
+        batch.lastSequence = sequence;
+        return;
+      }
+      this.#queueEvent(batch, event, sequence);
       if (event.kind === 'done' || event.kind === 'error') terminal = true;
     });
     const reader = response.body.getReader();
@@ -460,7 +476,6 @@ export class RunController {
     } finally {
       this.#readers.delete(reader);
       void reader.cancel().catch(() => {});
-      this.#flushBatch(batch);
     }
     return terminal;
   }

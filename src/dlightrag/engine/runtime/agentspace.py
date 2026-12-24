@@ -12,7 +12,7 @@ from typing import Protocol
 from dlightrag.engine.runtime.settlements import InventoryPathRecord
 
 #: How many notes one Agent Session keeps, and how many bytes it may hold. Memory
-#: belongs to the Session (ADR 0022), so the bound is the Session's rather than a
+#: belongs to the Session (ADR 0019), so the bound is the Session's rather than a
 #: Run's: a note outlives the Run that wrote it, and the plane must still stay small
 #: enough to be memory rather than a second transcript. Refusal, never eviction: an
 #: over-budget note is the writing Run's to see refused, not an older note's to lose.

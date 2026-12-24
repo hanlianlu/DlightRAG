@@ -59,6 +59,11 @@ const memoryOperationEvent = v.pipe(
 );
 export type MemoryOperationEvent = v.InferOutput<typeof memoryOperationEvent>;
 
+/** What makes one operation the same one when the page is told of it again. */
+export function memoryOperationIdentity(event: MemoryOperationEvent): string {
+  return event.changeId || `${event.intentId || ''}:${event.operation}:${event.outcome}`;
+}
+
 /** Return the typed event, or null for a payload this client cannot interpret. */
 export function parseMemoryOperationEvent(value: unknown): MemoryOperationEvent | null {
   const parsed = v.safeParse(memoryOperationEvent, value);

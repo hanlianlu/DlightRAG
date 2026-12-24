@@ -929,7 +929,7 @@ _TURN_ANSWER_COLUMN = answer_message_column(
 )
 
 # A turn a Schedule's clock started that told its owner nothing is quiet: the page folds it into a
-# quiet line and does not count it as news (ADR 0103 Decision 16). Whether it is, is decided when
+# quiet line and does not count it as news (ADR 0007 §3). Whether it is, is decided when
 # the Run settles, by the Schedule that started it, and kept on the turn itself (``mark_turn_quiet``),
 # so that trimming the Schedule's Fires, deleting the Schedule or changing its mode never rewrites what
 # the page showed. A turn that is running or failed has not been marked.

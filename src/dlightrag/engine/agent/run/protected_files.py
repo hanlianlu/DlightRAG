@@ -2,7 +2,7 @@
 """The gate a Run's file passes before it leaves the workspace: no protected Skill's document goes out.
 
 A file leaves by two roads, an Artifact the Run publishes and a file the Agent Browser uploads, and
-both put it to the same three questions (ADR 0046, ADR 0061): are its bytes a protected Skill's
+both put it to the same three questions (ADR 0046): are its bytes a protected Skill's
 document, does a container hold one, do its words reproduce one. A Module may not import another,
 so the answer lives here, in the harness, and raises :class:`ProtectedFileError`. It reads a text
 file as the page it renders, which is Evidence's rule, so it is of the Run layer and not the kernel.
@@ -24,6 +24,7 @@ from io import BytesIO
 from pathlib import PurePosixPath
 
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
+from dlightrag.engine.documents.pdf import PageUnreadable, PdfUnreadable, read_pages
 from dlightrag.engine.evidence.citations.markdown import rendered_text
 
 IMAGE_MEDIA = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
@@ -44,14 +45,14 @@ _OLE_MEDIA = frozenset(
 _NON_PROSE_MEDIA = frozenset({"application/zip", *IMAGE_MEDIA, *VIDEO_MEDIA})
 """Media types whose bytes are not prose. The gate reads a PDF through the renderer the image
 ships, Office Open XML through its XML and everything else as UTF-8 or UTF-16; the legacy OLE
-formats have no reader here, which ADR 0061 states as a limit."""
+formats have no reader here, which ADR 0046 states as a limit."""
 
 MIN_PUBLISHED_REPRODUCTION_CHARS = 320
 """Shortest verified run of a protected document's own text that refuses a file.
 
 A file leaves whole or not at all, so the bar is longer than a reader surface's: a deliverable
 may quote a Skill's line or carry a table row, and a paragraph or a copied body is a
-reproduction (ADR 0046, ADR 0061).
+reproduction (ADR 0046).
 """
 
 
@@ -108,14 +109,17 @@ _UTF16_BOM = (b"\xff\xfe", b"\xfe\xff")
 _MAX_READABLE_CHARS = 16 * 1024 * 1024
 """Longest text the content gate reads out of one file.
 
-A document past it is refused as unverifiable rather than read part-way: the words after the
-bound would be published unscanned, and a file too large to check is not one this gate can
-pass.
+A document past it is refused as unverifiable rather than read part-way, as is a PDF with a page
+that cannot be read: the words left over would be published unscanned.
 """
 
 
 class _UnverifiableDocument(Exception):
-    """A file whose words this process cannot read to the end."""
+    """A file whose words this process cannot read to the end; the text says why."""
+
+
+def _too_long(at: str) -> _UnverifiableDocument:
+    return _UnverifiableDocument(f"it is longer than is read, at {at}; deliver a smaller file")
 
 
 def _decode_text(content: bytes) -> str | None:
@@ -183,38 +187,24 @@ def _office_open_xml_text(content: bytes) -> str | None:
                 text_part = _OOXML_BLOCK_TAG.sub(" ", part)
                 chunks.append(html.unescape(_OOXML_TEXT.sub("", text_part)))
                 if sum(len(chunk) for chunk in chunks) > _MAX_READABLE_CHARS:
-                    raise _UnverifiableDocument(name)
+                    raise _too_long(name)
     except OSError, zipfile.BadZipFile, RuntimeError:
         return None
     return " ".join(chunks)
 
 
 def _pdf_text(content: bytes) -> str | None:
-    """The words a PDF shows, through the renderer the product already ships.
-
-    Imported here rather than at module load: the library carries a rendering engine, and a
-    deployment that publishes no PDF should not pay for it at boot.
-    """
-    import pypdfium2
-
-    try:
-        document = pypdfium2.PdfDocument(content)
-    except Exception:
-        return None
+    """The words a PDF holds, on its pages and past their edges, or None where it is no PDF."""
     chunks: list[str] = []
     try:
-        for page in document:
-            try:
-                text_page = page.get_textpage()
-                chunks.append(text_page.get_text_range())
-            finally:
-                page.close()
+        for words in read_pages(content, past_edges=True):
+            chunks.append(words)
             if sum(len(chunk) for chunk in chunks) > _MAX_READABLE_CHARS:
-                raise _UnverifiableDocument("page")
-    except Exception:
+                raise _too_long(f"page {len(chunks)}")
+    except PageUnreadable as error:
+        raise _UnverifiableDocument(f"{error}; make the file again") from error
+    except PdfUnreadable:
         return None
-    finally:
-        document.close()
     return "\n".join(chunks)
 
 
@@ -241,7 +231,7 @@ def _readable_text(content: bytes, media_type: str | None) -> str | None:
     The digest gate reads the file's bytes, so a copy of a Skill document under any name is
     already refused; this reads what the file *says*, which is the road the digest cannot see —
     the Run writing the document's method into a page, a note, or a report it produced (ADR
-    0061). A media type the form checks read as structure is read here as words, because "PDF"
+    0046). A media type the form checks read as structure is read here as words, because "PDF"
     and "docx" are formats a reader opens, not binary payloads.
     """
     try:
@@ -250,15 +240,13 @@ def _readable_text(content: bytes, media_type: str | None) -> str | None:
         if media_type == "application/pdf":
             return _pdf_text(content)
     except _UnverifiableDocument as exc:
-        raise ProtectedFileError(
-            f"A document could not be read to its end ({exc}); deliver a smaller file.",
-        ) from exc
+        raise ProtectedFileError(f"A document could not be read to its end: {exc}.") from exc
     if media_type is not None and (
         media_type.startswith(("image/", "video/")) or media_type in _NON_PROSE_MEDIA
     ):
         return None
     if media_type in _OLE_MEDIA:
-        # No reader for the legacy OLE formats in this process; ADR 0061 states the limit.
+        # No reader for the legacy OLE formats in this process; ADR 0046 states the limit.
         return None
     text = _decode_text(content)
     if text is None:

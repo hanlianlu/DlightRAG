@@ -45,6 +45,7 @@ function turn(index: number): ChatTurnView {
     runId: `run-${index}`,
     state: 'succeeded',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation: {
       answerText: 'Answer.',

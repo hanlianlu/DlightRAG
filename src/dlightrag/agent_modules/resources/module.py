@@ -66,7 +66,7 @@ class ResourcesModule:
         )
         return Declared(
             (
-                # Kept under the ``read`` label it had before the split (ADR 0100), so an item
+                # Kept under the ``read`` label it had before the split (ADR 0016), so an item
                 # an earlier round recorded and the same text read again are one identity.
                 DeclaredTool(read, ToolTraits(evidence=EvidenceBacking("read"))),
                 DeclaredTool(

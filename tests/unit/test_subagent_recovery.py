@@ -30,13 +30,13 @@ from dlightrag.engine.agent.session.ids import (
     OperationId,
     SessionId,
 )
+from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
 from dlightrag.engine.agent.session.operation import ToolBatchItem
 from dlightrag.engine.agent.session.runtime import AgentSessionRuntime
 from dlightrag.engine.agent.tools.contracts import ToolResult
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 from tests.support.modules import subagent_tools_of
 from tests.support.tool_helpers import tool_runtime
 from tests.unit.test_subagents import _child_orchestrator, _context_snapshot, _FakeSession

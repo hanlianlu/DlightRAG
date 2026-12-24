@@ -162,8 +162,16 @@ export class AnswerPresentationElement extends LightElement {
         ? ''
         : msg(str`Reference ${this.highlightedReferenceId} shown`, {id: 'answerPresentation.referenceShown'})}</p>
       ${presentation.artifactOutcome.status === 'complete' ? nothing : html`
-        <div class="dl-callout artifact-publication-warning" data-tone="alert" role="alert">
+        <div class="dl-callout ${answerStyles['answer-notice']}" data-tone="alert" role="alert"
+             data-publication-warning>
           ${msg('Some requested files could not be published.', {id: 'answerPresentation.publicationWarning'})}
+        </div>
+      `}
+      ${presentation.endedEarly === undefined ? nothing : html`
+        <div class="dl-callout ${answerStyles['answer-notice']}" role="status" data-ended-early>
+          ${presentation.endedEarly === 'repeated_call_loop'
+            ? msg('This answer was ended early: the agent kept repeating the same steps without getting anything new.', {id: 'answerPresentation.endedEarlyLoop'})
+            : msg('This answer was ended early: the Run reached its limit of steps.', {id: 'answerPresentation.endedEarlyTurns'})}
         </div>
       `}
       <div class="answer-parts" @click=${this.#handleIntent} @keydown=${this.#handleKeyIntent}>
@@ -234,14 +242,16 @@ export class AnswerPresentationElement extends LightElement {
   #upgradeLinkCards(mounted: MountedRichPart, presentation: AnswerPresentation): void {
     // Only actual anchors survived Markdown parsing and both sanitizers. Match
     // metadata to each such occurrence, never to source text or a URL elsewhere
-    // in the answer. Code, titles, math and image alt text cannot authorize one.
+    // in the answer. Code, titles, math and images cannot authorize one, nor can
+    // the link the server leaves in place of an outside image.
     const cards = new Map((presentation.linkCards ?? []).map((card) => [safeExternalHttpHref(card.url), card]));
     for (const occurrence of mounted.links) {
       const {anchor} = occurrence;
       const href = safeExternalHttpHref(anchor.getAttribute('href') || '');
       // Citation controls keep their role. A recommendation anchor in the body
       // is still a recommendation when the same URL also appears in References.
-      const eligible = href && !anchor.closest('code, pre, .citation-badge, .answer-citation-link');
+      const eligible = href
+        && !anchor.closest('code, pre, .citation-badge, .answer-citation-link, .answer-image-link');
       const card = eligible ? cards.get(href) : undefined;
       const video = eligible && presentation.videoLinks?.some((link) => safeExternalHttpHref(link.url) === href);
       if (!card && !video) {
@@ -282,7 +292,7 @@ export class AnswerPresentationElement extends LightElement {
 
   #linkCard(card: import('../api/conversations.ts').LinkCard): TemplateResult {
     // Non-video cards remain a link out. Playback candidates own a separate
-    // native Play control; OG metadata alone never authorizes an iframe (ADR 0026).
+    // native Play control; OG metadata alone never authorizes an iframe (ADR 0016).
     const cover = safeExternalHttpHref(card.image || '');
     return html`
       <a class=${answerStyles['answer-link-card']} data-answer-link-card

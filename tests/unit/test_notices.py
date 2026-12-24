@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Notices: what a type may say, and what raising, resolving and reading one does (ADR 0131).
+"""Notices: what a type may say, and what raising, resolving and reading one does (ADR 0042).
 
 The store is the in-memory stand-in with the PostgreSQL store's transactions as plain methods; the
 semantics only a database can keep (two replicas raising at once, the open-key index) are the

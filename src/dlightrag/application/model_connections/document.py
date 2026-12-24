@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The documents `models apply` and the first-start seed carry (ADR 0127, Decision 9).
+"""The documents `models apply` and the first-start seed carry (ADR 0127 §3).
 
 One file states the deployment's Connections (a name, an endpoint, the names of the request headers
 a gateway needs) and its Model Bindings, which call a Connection by that name. It never holds a key:

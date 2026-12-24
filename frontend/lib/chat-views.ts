@@ -46,6 +46,9 @@ export interface ChatTurnView {
   userText: string;
   userAttachments: readonly ConversationAttachmentReference[];
   runId: string;
+  /** The replay position of this view: the sequence of the last Run event folded into it, 0 for a turn
+   *  rebuilt from storage. A stream followed again for this turn resumes after it. */
+  lastEventSequence: number;
   state: 'pending' | 'streaming' | 'succeeded' | 'failed' | 'cancelled' | 'retryable';
   streamText: string;
   /** The turn's process as one trace: reasoning folds and Tool rows interleaved oldest first and

@@ -18,8 +18,7 @@ all constructed and wired by the composition root](diagrams/architecture.svg)
 
 Arrows are imports the [import contracts](#import-contracts) allow. The zones run
 Adapters, Application, Modules, Engine, in one direction
-([ADR 0001](adr/0001-application-engine-adapters-architecture.md),
-[ADR 0128](adr/0128-the-agent-harness-owns-the-run-capabilities-plug-into-it-as-modules-and-answer-is-a-product-use-case-on-top.md)).
+([ADR 0001](adr/0001-application-engine-adapters-architecture.md)).
 Inbound HTTP and MCP adapters, and a trusted embedding caller entering the public
 `create_application` facade, call Application use cases. `create_application` enters
 the private composition root, which constructs one `Application`, builds the registry of
@@ -44,7 +43,7 @@ the Access boundary before Engine RAG runs.
 
 **Engine** is the agent harness and the libraries it is built on. The harness,
 `engine/agent`, is one owner in two parts: the Kernel (Session, Plan, tools, Skills,
-environment), which stays product-neutral and imports nothing of the Run layer, and the
+environment, Inquiry), which stays product-neutral and imports nothing of the Run layer, and the
 Run layer (`engine/agent/run`), which is what a Run is made of and how it runs
 ([below](#what-a-run-is-made-of)). The libraries are Runtime, AI, RAG, Evidence,
 Markdown, Web sources, and Documents (the conversion of PDF, Office, HTML, and CSV
@@ -82,26 +81,28 @@ Playwright is a runtime dependency with one importer: `adapters/agent_browser`
 image ([Operations](operations.md#agent-browser-pool)), because client and server
 must agree on the protocol.
 
+PDFium has one importer too, `engine/documents/pdf` (contract `pdfium-behind-one-lock`),
+which holds the process's lock on it: two threads in it at once, even on different
+files, end the process or leave every later PDF unreadable in it.
+
 ### Distributions
 
 The UV workspace contains the root DlightRAG wheel and the independently
 installable `dlightrag-memory`, `dlightrag-observability`, and host-side
 `dlightrag-mineru` distributions. The first two are runtime dependencies; the
 MinerU manager is a development tool for a host and never ships in the image
-([ADR 0054](adr/0054-mineru-is-a-workspace-package.md)).
+([ADR 0008](adr/0008-lightrag-owned-corpus-storage-composition.md)).
 
 `dlightrag-memory` owns its PostgreSQL schema, retrieval, operation
 journal, and stdio MCP server, and imports no DlightRAG, AI, Agent, or RAG
 module. It also owns the host-neutral half of the Session Memory Pass
 ([ADR 0045](adr/0045-profile-memory-is-maintained-per-session-and-owned-across-them.md)):
-the consolidation prompt and the eligibility rules it states, the verdict a model
-returns, and the plan a verdict becomes — data and text, never a model call.
-DlightRAG supplies owner identity, the capability gate, the trigger, the
-Session's transcript, the model that answers that prompt, and the rendering of
-recall into a Run; Memory records are low-authority, non-citable context.
-`DlightragConfig` mirrors ownership through frozen sections: AI owns model
-settings, RAG owns corpus settings, and root modules own product settings
-([ADR 0006](adr/0006-configuration-ownership-and-deployment-bindings.md)).
+prompts, eligibility rules, the verdict and the plan it becomes, never a model
+call. DlightRAG supplies owner identity, the capability gate, the trigger, the
+transcript, the model and the rendering of recall; Memory records are
+low-authority, non-citable context. `DlightragConfig` mirrors ownership through
+frozen sections: AI owns model settings, RAG corpus settings, and root modules
+product settings.
 
 ## What a Run is made of
 
@@ -110,16 +111,23 @@ A Run is one durable record, and the Run runtime owns its lifecycle
 composes the harness's parts with the Modules the Run holds. There is one kind of
 Answer Run, the agent, and its caller's only choice about how it runs is its effort.
 
+![One Run of the agent: accept, claim, the loop of assembling a request, calling the
+model, running its tools and settling the results, then finish and what follows, with what
+a call reaches and the state each step commits to PostgreSQL](diagrams/agent-run.svg)
+
+That is one Answer Run's course, every step committed before the next begins, so another
+worker can take over where the last one stopped.
+
 ### The harness, the Modules and Answer
 
 The agent harness owns the Run, the Modules are what a Run may hold, and Answer is the
 product's use of both
-([ADR 0128](adr/0128-the-agent-harness-owns-the-run-capabilities-plug-into-it-as-modules-and-answer-is-a-product-use-case-on-top.md)).
+([ADR 0001](adr/0001-application-engine-adapters-architecture.md)).
 Where each part is:
 
 | Part | Owns |
 |---|---|
-| `engine/agent` (`session`, `tools`, `skills*`, `environment`, `context`) | the Kernel: the Session, the Plan, the tools, Skills and the environment; it imports nothing of `engine/agent/run`, the Run runtime or Evidence |
+| `engine/agent` (`session`, `tools`, `skills*`, `environment`, `context`, `inquiry.py`) | the Kernel: the Session, the Plan, the tools, Skills and the environment; it imports nothing of `engine/agent/run`, the Run runtime or Evidence. An Inquiry drives the same Session runtime for one question with no Run around it ([ADR 0135](adr/0135-a-question-asked-outside-a-run-goes-through-an-inquiry-on-the-kernels-own-loop.md)) |
 | `engine/agent/run/contract.py`, `composer.py`, `wrappers.py`, `bindings.py` | the Agent Module contract, the composer that admits, composes and binds Modules, and the connection binding |
 | `engine/agent/run/execution`, `engine/agent/run/lanes.py` | the executor's parts: reading back what a Run's records hold, claiming its Agentspace, closing what it held, driving an Agent Operation, and the Lane, Session boundary and Fork Point |
 | `engine/agent/run/orchestrator.py`, `effects.py`, `children` | the orchestrator that composes a Run's tools, the effects host, and Child Sessions |
@@ -165,24 +173,21 @@ Module has up to four parts:
 - a *process part*, only where a capability must leave shared code: the sandbox layers it
   mounts and what it stops and closes with the process.
 
-A Module may also close what its Run did with it once the Run ends; Modules close in the
-reverse of registry order, after the registry and the browser and before the sandbox. A
-Run whose pin names a capability this process no longer has either holds an unavailable
-stand-in (Schedules) or is refused as incompatible (Profile Memory, Connections).
+A Module may also close what its Run did with it once the Run ends, in the reverse of
+registry order, after the registry and the browser and before the sandbox. A Run whose
+pin names a capability this process no longer has holds an unavailable stand-in
+(Schedules) or is refused as incompatible (Profile Memory, Connections).
 
-What the harness owns and no Module does is the Run's *substrate*: the Resource registry
-and the Run's Web chains, the Agentspace and execution environment, spill and output
-stages, the access scheduler, the Evidence ledger, the delivery ledger, and the trace. A
-Run holds all of it, through the orchestrator it composes its tools with; a Module reads
-it through the services its `bind` is handed. The harness keeps Child Sessions,
-compaction, steering and the Tool batch: they are how a Run runs, not something it holds.
+The harness's own *substrate* is no Module: the Resource registry and Web chains, the
+Agentspace and execution environment, spill and output stages, the access scheduler, the
+Evidence ledger, the delivery ledger, and the trace. A Run holds it through its
+orchestrator, and a Module reads it through the services its `bind` is handed. Child
+Sessions, compaction, steering and the Tool batch are how a Run runs, so the harness
+keeps them.
 
-A Module is in-process composition inside one image, as the tools and hooks of an agent SDK
-are, not a plugin platform. It imports Engine and the Memory package, never Application,
-an adapter, the composition root or another Module, and only the corpus Module imports RAG.
-There is no discovery by entry point, no version negotiation between Modules and the core,
-no isolation of one Module from another, no hot loading and no solver for dependencies
-between Modules. A deployment's own Modules take their place in the registry in the
+A Module is in-process composition inside one image, not a plugin platform: no entry-point
+discovery, no version negotiation, no isolation between Modules, no hot loading, no
+dependency solver. A deployment's own Modules take their place in the registry in the
 composition root and nowhere else.
 
 ## Flows
@@ -260,49 +265,44 @@ parent attach_artifact
 
 `artifact:` links control placement and dependencies but never authorize an
 Agentspace file. Child Sessions cannot attach roots
-([ADR 0004](adr/0004-structured-artifact-attachment-authority.md)).
+([ADR 0016](adr/0016-one-run-resource-read-surface.md)).
 
 ### Answer Resources
 
 Attachments and fetched links become Resources scoped to one Answer Run, read as
-bounded text, viewed as images, or, with execution `sandbox`, copied into the Agentspace, on
-demand ([Resource reading](resource-reading.md)).
-Accepted uploads and settled Web fetches are owner-scoped content-addressed
-blobs, so recovery neither re-fetches nor crosses owners. A Web Resource can also
-hold a page as the [Agent Browser](#agent-browser) rendered it, a second
-representation that settles the same way and is restored without rendering again.
-A page the browser captured and a file it downloaded are Resources of their own, which
-settle with the call that made them and are restored without a browser
-([Resource reading](resource-reading.md#browser-captures-and-downloads)).
-Resources never become corpus documents, chunks, vectors, BM25 rows, or KG data.
+bounded text, viewed as images, or, with execution `sandbox`, copied into the
+Agentspace, on demand. Accepted uploads and settled Web fetches are owner-scoped
+content-addressed blobs, so recovery neither re-fetches nor crosses owners, and
+what the [Agent Browser](#agent-browser) rendered, captured or downloaded settles
+the same way. Resources never become corpus documents, chunks, vectors, BM25 rows,
+or KG data ([Resource reading](resource-reading.md)).
 
 ## Where The Agent's Code Runs
 
-Agent execution is `disabled` or `sandbox`. `sandbox` exposes rooted file tools, which run in
-the application on the Agentspace volume, and runs every Agent process (`bash`, Skill scripts,
-the search tools' `rg` and `fd`) in a sandbox container of the Run's own, created by an
-OpenSandbox server from the application's image on the Run's first process and killed when the
-Run settles. A Schedule's check, a command run at each slot in place of a Run, runs in a sandbox
-of its own, the way a Run's `bash` does ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md)).
-The sandbox mounts the Run's Agentspace read-write and each layer a capability
-declares read-only, so the corpus, the deployment's configuration, the project tree, other Runs'
-Agentspaces and the application's environment are not in it, and its egress is a policy pinned
-into the Run that always denies the non-public ranges. A Run whose sandbox service does not answer
-defers as a dependency outage; no path runs an Agent process beside the application
+Agent execution is `disabled` or `sandbox`. `sandbox` exposes rooted file tools, which run
+in the application on the Agentspace volume, and runs every Agent process (`bash`, Skill
+scripts, `rg`, `fd`) in a sandbox container of the Run's own, which an OpenSandbox server
+creates from the application's image on the first process and kills when the Run settles. A
+Schedule's check, a command run at each slot in place of a Run, gets its own sandbox
+([ADR 0007](adr/0007-unified-durable-runs-and-execution-lanes.md)). The sandbox mounts
+the Run's Agentspace read-write and each layer a capability declares read-only, so the
+corpus, configuration, project tree, other Runs' Agentspaces and the application's
+environment are not in it, and its egress is a policy pinned into the Run that always
+denies non-public ranges. A Run whose sandbox service does not answer defers as a dependency
+outage; no path runs an Agent process beside the application
 ([ADR 0122](adr/0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md),
-[ADR 0024](adr/0024-the-agent-sees-only-its-workspace.md), [Security](security.md#answer-resources-and-execution)).
-The agent kernel (the durable, fenced event loop on PostgreSQL) stays in the application; only
-processes cross to the sandbox, through a port the OpenSandbox adapter implements.
+[Security](security.md#answer-resources-and-execution)). The kernel (the durable, fenced
+event loop on PostgreSQL) stays in the application; only processes cross, through a port
+the OpenSandbox adapter implements.
 
-Skills come from packaged built-ins (`council`, `office-documents`, which tells the agent
-that the Python in its Agentspace can build a requested Word, Excel or PowerPoint file,
-`charts`, `interactive-html`, and `skill-creator`), the global root (default `~/.dlightrag/skills`),
-and the owner's own published Skills (default `~/.dlightrag/owner_skills`), in
-that precedence. Parent Sessions may publish, turn off and delete their owner's
-Skills; built-in and global Skills are read-only. The image ships the commands the
-chart Skills call: `echarts-render`, and `html-report`, which turns an HTML fragment into one
-self-contained interactive report that runs in the Artifact sandbox
-([Operations](operations.md#agent-chart-rendering), [ADR 0038](adr/0038-an-interactive-report-is-built-by-a-toolkit.md)).
+Skills come from packaged built-ins (`council`, `office-documents`, `charts`,
+`interactive-html`, `skill-creator`), the global root (default `~/.dlightrag/skills`),
+and the owner's published Skills (default `~/.dlightrag/owner_skills`), in that
+precedence. Parent Sessions may publish, turn off and delete their owner's Skills;
+built-in and global Skills are read-only. The image ships the commands the chart Skills
+call, `echarts-render` and `html-report`
+([Operations](operations.md#agent-chart-rendering),
+[ADR 0038](adr/0038-an-interactive-report-is-built-by-a-toolkit.md)).
 
 Outside tools come only from the owner's enabled
 [Personal MCP Connections](personal-mcp-connections.md), pinned per Run, and the
@@ -311,14 +311,11 @@ Connection ([ADR 0012](adr/0012-personal-connections-and-hot-plug.md)).
 
 ## Agent Browser
 
-The agent renders a page as a browser would when `read_resource` asks for it with
-`rendered=true`, or when the Extract chain reaches its browser step, and drives a page
-through the `browser` tool ([ADR 0032](adr/0032-the-agent-browser.md)): a configured
-browser takes a step only where the Run's pinned Extract chain names it
-([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)).
-The browser is a
-deployment capability in containers of its own, so the Agent's processes gain nothing
-and their sandbox's mount list is unchanged.
+The Agent renders a page as a browser would when `read_resource` asks with
+`rendered=true` or the Extract chain reaches its browser step, and drives a page with
+the `browser` tool ([ADR 0032](adr/0032-the-agent-browser.md)). A configured browser
+takes a step only where the Run's pinned Extract chain names it. The browser is a
+deployment capability in containers of its own, so the Agent's processes gain nothing.
 
 ```text
 read_resource(rendered=true), the Extract chain's browser step, or a browser(...) call
@@ -328,111 +325,66 @@ read_resource(rendered=true), the Extract chain's browser step, or a browser(...
   -> Squid egress proxy -> public Web
 ```
 
-- **One browser per Run.** `RunAgentBrowser` belongs to one Run. It leases a
-  browser the first time a render or an Agent Page needs one, and shares it between the
-  Run's Agent Sessions. The browser is in use while any Agent Page is open or a render is
-  in flight; the Run gives it back `idle_release_seconds` after the last of them ends, and
-  closes it at settlement, before the coordinator's terminal write. A Run that browses
-  therefore holds its pool member for as long as an Agent Page stays open, up to the end
-  of the Run.
-- **An Agent Page for each Agent Session.** A render uses a temporary context that ends
-  with it. The `browser` tool's first `navigate` opens the calling Agent Session's Agent
-  Page, keyed by its execution scope: the parent's, and each Child's, so no two Sessions
-  share cookies, storage, or a page. A Child's Agent Page closes when its drive ends,
-  however it ends, which is why a continued Child starts without one; every other closes
-  with the browser at settlement. A browser that does not answer a request to open one
-  within ten seconds is given up as disconnected, as one that does not close a context is,
-  so a wedged browser never holds the Run's other pages or its settlement.
-- **The lease is the Run's lease.** The pool's leases are PostgreSQL rows that count as
-  live exactly while the holder's Run lease does: the same worker and fencing epoch on
-  a running Run whose lease has not expired. The Run's own heartbeat therefore renews
-  them with no write of their own, and a finished, deferred, or reclaimed Run, like a
-  dead worker, frees its browser with nothing left to release. A recovered Run leases a
-  fresh browser on first need.
+- **One browser per Run.** `RunAgentBrowser` leases a browser on the first render or
+  Agent Page and shares it between the Run's Agent Sessions. It gives it back
+  `idle_release_seconds` after the last page or render ends, and closes it at
+  settlement, so a Run that keeps a page open holds its pool member.
+- **An Agent Page per Agent Session.** A render uses a temporary context. The first
+  `navigate` opens the calling Session's page, so parent and Children share no cookies,
+  storage or page; a Child's page closes when its drive ends.
+- **The lease is the Run's lease.** Pool leases are PostgreSQL rows that count as live
+  while the holder's Run lease does, so the Run heartbeat renews them and a finished,
+  deferred or reclaimed Run frees its browser with nothing to release.
 - **A port and one adapter.** The engine states `BrowserProvider`, `LeasedBrowser`,
-  `AgentPage`, `BrowserLeases` (the shared record of who holds each endpoint), and
-  `RenderedPage`; `adapters/agent_browser` implements the provider as
-  `PooledBrowserProvider` and an Agent Page as `PlaywrightAgentPage`, over the Playwright
-  protocol, and is the only module that imports Playwright. The registry receives a
-  `PageRenderer` and the tool a `BrowserToolHost`, never a driver; composition
-  (`_compose`) builds the provider only when `answer.agent.browser` names endpoints.
-- **The tool is composed beside `read_resource`.** `browser` is one tool with an `action`, declared
-  when the Run has a browser, with `upload` only where it has an Agentspace
-  ([contract](retrieval-answer.md#agent-browser)). A capture and a file a page downloads
-  are admitted through the ResourceRegistry as Resources of the call that made them
-  ([Resource reading](resource-reading.md#browser-captures-and-downloads)).
-- **Agent Accounts and the Agent Mailbox.** `login`, `inbox`, and, for a Run that may
-  register, `register`
-  ([contract](retrieval-answer.md#agent-accounts-and-the-agent-mailbox)) are composed wherever
-  there is an Agent Browser: `AgentBrowserBinding.accounts` carries the account store, the key
-  ring's cipher, the mailbox, if any, and the deployment's allowance to register. Each
-  Run gets one `RunAgentAccounts` from it (`run_agent_accounts`), with the `may_register` its
-  acceptance pinned, which holds the Run's Child-scoped accounts and each Agent Session's inbox
-  window in the worker's memory until the Run settles. The set of passwords each Agent Session
-  filled lives in `RunAgentBrowser` beside its pages, outlives them, and is what the Agent Page
-  and the mailbox's summaries redact through ([Security](security.md#agent-accounts)). An
-  owner's accounts are rows of the `runs` scope (`dlightrag_agent_accounts`, behind the
-  engine's `AgentAccountStore` port, `PGAgentAccountStore`), and a writer's
-  `KeyRingMaintenance` re-seals their envelopes after a key ring rotation, with Connection Grants'
-  and Model Connections'. The Application's `AgentAccounts` owns what Settings does with them, the
-  list, the owner's switch for new sign-ups, and removal, through its own `AgentAccountDirectory`
-  port, which the same `PGAgentAccountStore` implements, and is what acceptance asks for the
-  pin. The engine states the `AgentMailbox` port and `summarize_mail`;
-  `adapters/agent_mailbox.py` implements it as `S3AgentMailbox` over the existing `aiobotocore`
-  dependency, with no vendor code. The key ring is shared with Connections
-  ([Secret handling](personal-mcp-connections.md#secret-handling-and-key-ring)).
-- **Fails closed, and the Run goes on.** A busy or unreachable pool, a page that fails,
-  or a lost browser is a model-visible reason on that `read_resource` or `browser` call, not a Run
-  failure.
-- **Watching the page, and taking the wheel.** The same lease is what the live preview
-  shows. `adapters/http/browser/routes/live_browser.py` serves four routes under
-  `/web/api/runs/{run_id}/browser/live/`: a WebSocket of frames (`frames`), the driving
-  seat (`control`), the input events a person who took that seat sends back (`input`), and
-  the Run's last stored screenshot for a reader with nothing live (`screenshot`). They reach
-  the browser through the Application's `application/live_browser` use case and the Engine's
-  `LiveBrowserPage` port, which `PlaywrightLivePage` in `adapters/agent_browser/live.py`
-  implements over the page the Run already drives; the Web transport imports no driver
-  ([ADR 0032](adr/0032-the-agent-browser.md), [interfaces](interfaces.md#web)).
-  One CDP screencast per page serves every reader: the first subscriber starts it, the last
-  one to leave stops it, and a page nobody is watching is never encoded. Frames are
-  latest-wins per reader and acknowledged to the browser when they are superseded, so CDP's
-  own flow control — not a growing queue — bounds how far the page may run ahead of the
-  stream, and each frame carries its capture time and its sequence number so a reader can
-  drop a stale frame and say how far behind it is. The driving seat is one flag on the lease
-  (`LiveControl`), read by the `browser` tool so that a person's turn on the page refuses the
-  agent's calls as `taken_over` while the Run goes on; taking it mints a credential that only
-  the answer to that request carries, and nothing every reader of the stream can see is one.
+  `AgentPage`, `BrowserLeases` and `RenderedPage`; only `adapters/agent_browser` imports
+  Playwright. `_compose` builds the provider only when `answer.agent.browser` names
+  endpoints.
+- **Tools and Resources.** `browser` is one tool with an `action`, declared when the Run
+  has a browser, with `upload` only where it has an Agentspace
+  ([contract](retrieval-answer.md#agent-browser)). Captures and downloads are Resources
+  of the call that made them.
+- **Agent Accounts and Mailbox.** `login`, `inbox` and, for a Run that may register,
+  `register` come with any Agent Browser; acceptance pins `may_register`, and the
+  passwords a Session filled are redacted from page and mail text
+  ([contract](retrieval-answer.md#agent-accounts-and-the-agent-mailbox),
+  [Security](security.md#agent-accounts)). Accounts are rows of the `runs` scope, sealed
+  under the [key ring](personal-mcp-connections.md#secret-handling-and-key-ring) that
+  Connections share. The `AgentMailbox` port is implemented over `aiobotocore` in
+  `adapters/agent_mailbox.py`.
+- **Fails closed, and the Run goes on.** A busy or unreachable pool, a failed page or a
+  lost browser is a model-visible reason on that call, not a Run failure.
+- **Live preview and take-over.** `adapters/http/browser/routes/live_browser.py` serves
+  `frames` (WebSocket), `control`, `input` and `screenshot` under
+  `/web/api/runs/{run_id}/browser/live/` through `application/live_browser` and the
+  Engine's `LiveBrowserPage` port ([interfaces](interfaces.md#web)). One CDP screencast
+  per page serves all readers and stops with the last one. While a person holds the
+  driving seat, the agent's calls are refused as `taken_over`.
 
 ## Model Connections And Bindings
 
-Which endpoint, key and model every use calls is data, not configuration ([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)).
-`application/model_connections/` owns it: the Model Connection records and their sealed secrets, the typed
-Model Bindings document, its publication (schema, the catalogue cross-check, the embedding guard and a
-live check of every new Connection and wire), `models apply` and the first-start seed. The PostgreSQL
-adapters keep Connections, the immutable revisions and the singleton head, using the same
-`RevisionedHeadStore` as the model catalogue overlay, and announce changes with `pg_notify`.
+Which endpoint, key and model every use calls is data, not configuration
+([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)).
+`application/model_connections/` owns the Connection records and sealed secrets, the Model
+Bindings document and its publication (schema, catalogue cross-check, embedding guard, a
+live check of new Connections and wires), `models apply` and the first-start seed. PostgreSQL
+keeps Connections, immutable revisions and the singleton head, using the same
+`RevisionedHeadStore` as the model catalogue overlay, and announces changes with `pg_notify`.
 
-Every process, API, MCP and worker alike, runs one `ModelBindingsRegistry`: it holds the head and any
-revision a Run was pinned to, with the keys of the Connections they name, and follows both channels with a
-periodic resynchronization. A command line that is no Application (`dlightrag-rebuild-vdb`, a data
-layer's commands, the evaluation scripts) starts the same registry read-only against the
-database its configuration points at (`standalone_registry`). The Engine states what it needs of a
-revision in `engine/ai/bindings.py` (`Bindings`, `BindingsSource`) and imports nothing from the
-Application; the Application's registry satisfies it, and the engine's own `ModelSettings`,
-`EmbeddingSettings` and `RerankSettings` stay what every provider adapter receives, built from a revision
-plus its Connection's opened secret.
+Every process runs one `ModelBindingsRegistry`: the head and any pinned revision, with the
+keys their Connections name, following both channels with a periodic resynchronization. A
+command line that is no Application (`dlightrag-rebuild-vdb`, a data layer's commands, the
+evaluation scripts) starts it read-only (`standalone_registry`). The Engine states what it
+needs in `engine/ai/bindings.py` (`Bindings`, `BindingsSource`), which the registry
+satisfies.
 
-Acceptance reads the head once and writes the revision into the Run; execution and recovery resolve every
-model, embedding, rerank and Web use through that revision, so a publication moves later Runs and none under
-way, and a recovered Run continues on exactly the endpoint, model and parameters it was accepted with.
-Credentials are not pinned: a rotation reaches a Run's next call and a revocation fails it. LightRAG's role
-calls pass a fixed argument set, so the revision travels in a context variable that the task calling
-LightRAG sets and the dispatchers it is handed read; the task that starts an ingestion drain sets its own.
-The embedding is the one exception that cannot hot-switch: vectors are of one model and dimension, so it
-is the data's, and a publication that would change it is refused until a rebuild has recorded it.
-Capability, rerank-breaker and Web cooling caches key on the revision or the account, never on startup
-configuration, and what stays in `config.yaml` is the process's: capacity, LightRAG's queues and the
-endpoint policy.
+Acceptance writes the head revision into the Run; execution and recovery resolve every model,
+embedding, rerank and Web use through it, so a publication affects later Runs only.
+Credentials are not pinned: a rotation reaches a Run's next call and a revocation fails it.
+LightRAG's role calls take a fixed argument set, so the revision travels in a context variable
+set by the task calling LightRAG (the task that starts an ingestion drain sets its own).
+Embedding cannot hot-switch, because vectors are of one model and dimension: a publication
+that would change it is refused until a rebuild records it. `config.yaml` keeps what is the
+process's: capacity, LightRAG's queues and the endpoint policy.
 
 ## Durable Execution
 
@@ -448,58 +400,40 @@ lifecycle.
 
 ## Web Frontend Ownership
 
-Vite supplies the static entry, pre-paint theme, locale, and built assets.
-FastAPI serves page and static assets plus same-origin `/web/api/*` commands,
-queries, and SSE; there is no server-side template UI. In the main document,
-the `dl-app` Shell composes light-DOM Lit Features: chat, conversations (with the
-Notices row and the Scheduled row above them: Notices opens what needs the owner;
-Scheduled opens the dialogs that list, make, show and confirm a Schedule), workspaces
-and files, the Inspector (Files, Sources, or one Run's Agent traces), the Artifact
-Canvas, and Settings (one dialog whose pages are elements of their own: Connections,
-Agent Accounts, Profile Memory, Skills, Conversation Sessions, Privacy, Language,
-Notifications, and, for a caller who holds `models.manage`, Models). Light DOM is
-composition; open Shadow DOM is reserved for
-design-system primitives with no domain state
-([ADR 0003](adr/0003-light-composition-shadow-primitives.md)).
+Vite supplies the static entry, pre-paint theme, locale and built assets. FastAPI serves page
+and assets plus same-origin `/web/api/*` commands, queries and SSE; there is no server-side
+template UI. The `dl-app` Shell composes light-DOM Lit Features: chat, conversations (with
+the Notices and Scheduled rows above them), workspaces and files, the Inspector (Files,
+Sources, or one Run's Agent traces), the Artifact Canvas, and Settings (one dialog with pages
+for Connections, Agent Accounts, Profile Memory, Skills, Conversation Sessions, Privacy,
+Language, Notifications, and, for a permitted caller, Models and Runtime policies).
+Light DOM is composition; open Shadow DOM is reserved for design-system primitives with no
+domain state ([ADR 0002](adr/0002-browser-wire-validation.md)).
 
-State is divided by lifetime: the History API owns active conversation routing,
-and focused stores own conversations, workspaces, the owner's Schedules and Notices,
-attachments, ingest, answer-event cursors, the answers being submitted, the judgements
-this page has seen kept, the child pages each Run's dock has read, and what each answer's
-memory notice has read of the memory its Run left. `createAppHandles()`
-constructs that bag of stores and `productionHandles()` holds it for the page, so
-the Shell and its Features share one set; store modules hold no instance of their
-own, and signing out calls the bag's `reset()` once instead of forgetting each
-cache by name. A Feature reads, follows, and writes the bag in its `handles`
-property, which is the page's bag until a parent hands it another after the
-Feature was built (`StoreController` takes its stores from a function for that
-reason), so a Feature given another bag answers to that bag alone. Chat owns
-answer-run intent, following, and replay through its `RunController`. A
-`ConversationRouteController` on the Shell joins the address, the conversation
-store, and Chat: it follows the router, opens the conversation a route names,
-holds the view the Shell binds to Chat declaratively, and guards the moves that
-would lose an unsent message or a question still being accepted. The sidebar
-keeps the conversation list and its drawer, and asks the controller for the
-rest. The Shell names the page for the conversation it shows
-(`{title} · DlightRAG`, plain `DlightRAG` for a new chat) and carries one
-visually hidden heading level 1 that says the same; it keeps one class on
-`<body>` for each open panel, for the stylesheets to read, and tells the split
-layouts what is open directly — including the Inspector's read grain. A docked
-panel's default width is a share of the split it lives in, computed in one module
-(`frontend/lib/panel-share.ts`, ADR 0068), not a fixed token; the pixels a reader
-drags are theirs and are kept. Features receive properties and raise typed
-events; the Shell may query sibling Feature elements, not their internals. An
-unsent message is the one thing that outlives the page: the composer keeps it in
-browser storage, restores it on the next load - a provider return included - and
-forgets it when the box is cleared or the sign-in ends. The box is cleared only
-for a message Chat has taken: the composer offers each one in a cancelable
-`dl-composer-submit`, and Chat cancels it when it cannot take the message - an
-earlier failed one still waits on Retry, Edit, or Discard, or the conversation is
-still loading or unavailable - so those words stay in the box and in storage, and
-the reader is taken to the failure banner, not to a choice in it. Edit puts the
-failed message first and keeps what the reader typed since after a blank line.
-Staged attachments stay in memory, so leaving with those is still a question the
-browser asks.
+State is divided by lifetime: the History API owns active conversation routing, and focused
+stores own conversations, workspaces, Schedules, Notices, attachments, ingest, submissions,
+judgements, Child pages and memory notices. `createAppHandles()` builds the bag of stores and
+`productionHandles()` holds it for the page; store modules hold no instance of their own, and
+sign-out calls the bag's `reset()` once. A Feature works from its `handles` property, so one
+handed another bag answers to it alone (`StoreController` takes stores from a function).
+
+Chat owns answer-run intent, following and replay through `RunController`; how far a stream
+has been read belongs to the turn view it was folded into. A turn fails only when the server
+says its Run failed or no longer holds it: a lost stream, a busy or failing server or a
+refused sign-in leave it to reconnect, with a pause doubling to 15 seconds for about a minute
+without a new event, waiting while the browser is offline and resuming when the network
+returns or the page is shown. `ConversationRouteController` joins address, conversation store
+and Chat, and guards moves that would lose an unsent message or an unaccepted question. The
+Shell titles the page (`{title} · DlightRAG`), keeps one visually hidden level-1 heading,
+and tells the split layouts what is open. A docked panel's default width is a share of its
+split (`frontend/lib/panel-share.ts`); dragged widths are kept. Features take properties and
+raise typed events; the Shell may query sibling Feature elements, not their internals.
+
+An unsent message outlives the page in browser storage and is dropped when the box is cleared
+or sign-in ends. Chat takes a message through a cancelable `dl-composer-submit`; if it
+cannot (an earlier failed one waits on Retry, Edit or Discard, or the conversation is loading
+or unavailable), the words stay in the box. Edit puts the failed message first and keeps what
+was typed since. Staged attachments stay in memory, so leaving with them prompts the browser.
 
 Frontend modules sit in layers, and an import runs one way: toward the layer that
 knows less of the product. A type-only import counts as an import.
@@ -518,23 +452,20 @@ import one another:
 Wire code lives in `api`: request bodies, the event-stream parser, the agent
 efforts the server accepts, and the one reading of a refusal's envelope.
 
-The package design system owns tokens, icons, Shadow primitives, and split
-layout ([Web Theme Design](web-theme-design.md)). Sanitized answer and source HTML
-is the only same-DOM HTML sink: `lib/safe-html.ts` alone turns a string of unknown
-markup into nodes, and `ui/rich-rendering.ts` alone runs its stages, which
-`frontend/html-sink.structure.test.ts` locks. Active HTML Artifacts require explicit consent
-and render in a destroyed-on-close, opaque-origin iframe
-([Security](security.md#answer-artifact-browser-boundary)); an external video
-plays in one cross-origin player the reader activates
-([ADR 0026](adr/0026-a-video-artifact-plays-and-a-video-link-is-a-card.md)). A custom
-element is a Feature only when it independently owns at least two of state,
-lifecycle, user intent, async work, accessibility, or reusable structure.
+The package design system owns tokens, icons, Shadow primitives and split layout
+([Web Theme Design](web-theme-design.md)). Sanitized answer and source HTML is the only
+same-DOM HTML sink: only `lib/safe-html.ts` turns unknown markup into nodes and only
+`ui/rich-rendering.ts` runs its stages (`frontend/html-sink.structure.test.ts`). Active HTML
+Artifacts require explicit consent and render in a destroyed-on-close, opaque-origin iframe
+([Security](security.md#answer-artifact-browser-boundary)); an external video plays in one
+cross-origin player the reader activates
+([ADR 0016](adr/0016-one-run-resource-read-surface.md)). A custom element is a Feature only
+when it owns at least two of state, lifecycle, user intent, async work, accessibility or
+reusable structure.
 
-A browser test never hands a DOM node to `expect()`. When a chai assertion fails it writes the value into its message, and for a node
-that is the whole subtree: `expect(element).to.equal(null)` on a Lit page takes half a minute to fail and the runner then reports the
-suite as not finished instead of the assertion. A test compares in the test, `expect(element === null).to.equal(true)`, and
-`frontend/browser-assertions.structure.test.ts` fails on a `*.browser.test.ts` that asserts null, existence or identity of what a DOM
-lookup returned (Biome cannot read a chai chain, so the rule is a test).
+A browser test never passes a DOM node to `expect()`: a failing chai assertion serializes the
+whole subtree and hangs the suite. It compares first (`expect(element === null).to.equal(true)`),
+and `frontend/browser-assertions.structure.test.ts` enforces it.
 
 ### Web Conversation Boundary
 
@@ -550,7 +481,7 @@ release blobs only when no surviving Run references them. See
 
 These browser-transport and UI engineering terms belong to the Web frontend and transport boundary rather than global product vocabulary ([Domain Language](domain-language.md)):
 
-- **Event Cursor**: the client's consumed position in one Answer Run's event stream, carried across reconnects; bounds replay only and never outlives its Run.
+- **Event Cursor**: the position of one turn view in its Answer Run's event stream: the sequence of the last event folded into it, moved in the same update that folds it. A reconnect resumes after it, and a turn rebuilt from storage starts at 0.
 - **Attachment Lease**: the exactly-once client ownership settlement of a locally attached file during submission handshake (`accept` keeps it on the stored turn, `restore` returns it to the composer, `discard` releases it).
 - **Optimistic Turn**: the transient local turn shown while submission is in flight, swapped for the stored turn on acceptance and dropped on failure.
 - **Turn Projection**: the deterministic browser-side fold of one Answer Run's event stream into a presentable turn view.
@@ -569,17 +500,15 @@ These browser-transport and UI engineering terms belong to the Web frontend and 
 | Shared service | Managed or self-hosted PG19 | Independently operated parser | `jwt`; `simple` is one owner |
 | Enterprise | Managed PG19 | Independently operated parser | `jwt` with Access Rules and workspace creators |
 
-The parser runs outside the DlightRAG application container. The checked-in
-Docker configuration uses self-hosted MinerU at `http://host.docker.internal:8210`;
-Compose Docling and MinerU's own cloud remain supported. Which parser a deployment
-chooses, and how to run each, is in [Parser Sidecars](configuration.md#parser-sidecars)
-and [Parser Services](operations.md#parser-services).
+The parser runs outside the application container; the checked-in Docker configuration uses
+self-hosted MinerU at `http://host.docker.internal:8210`, and Compose Docling or MinerU's
+cloud also work ([Parser Sidecars](configuration.md#parser-sidecars),
+[Parser Services](operations.md#parser-services)).
 
-Every service process uses the same PostgreSQL 19 primary and embeds LightRAG;
-LightRAG is not a separate deployment node. The default `writer` owns
-migrations, claims corpus mutations, and serves every interface; the bundled
-Compose API and MCP services are writers. An optional `reader` serves every read
-surface and refuses corpus writes at acceptance
+Every service process uses the same PostgreSQL 19 primary and embeds LightRAG, which is no
+separate node. The default `writer` owns migrations, claims corpus mutations and serves every
+interface (the bundled Compose API and MCP are writers). An optional `reader` serves every
+read surface and refuses corpus writes at acceptance
 ([Service roles](postgresql.md#service-roles-and-shared-artifacts)).
 
 | Component | Backend |
@@ -591,29 +520,25 @@ surface and refuses corpus writes at acceptance
 | Lexical retrieval | pg_textsearch BM25 |
 | Product and runtime state | DlightRAG PostgreSQL tables |
 
-Each Agent Browser pool member is a Playwright container on an internal network of
-its own, and the Squid egress proxy is its only way out. Their leases are rows of the
-`runs` scope in the same PostgreSQL ([Agent Browser](#agent-browser)); the application
-image carries the Python `playwright` package and its driver, not a browser.
+Agent Browser pool members are Playwright containers on their own internal network whose only
+way out is the Squid egress proxy; the application image has the Python `playwright` package
+and driver, not a browser.
 
-The Agent's sandboxes come from one more service, an OpenSandbox server
-(`opensandbox` in Compose, a Kubernetes runtime in a shared deployment). Each Run's sandbox is a
-container of the application's own image that the server creates on the Run's first process, with
-an egress sidecar beside it, on the Docker bridge and not on the application's network. The
-Compose service holds the Docker socket and publishes each sandbox's `execd` on the host's
-loopback only. The application is its only client and reaches it at `answer.agent.sandbox.url`
-with an API key. A Run and its sandbox meet only through the Agentspace volume the sandbox
-mounts and the Run's lease, which the sweep that kills orphaned sandboxes checks; the sandbox SDK has one importer,
-`adapters/opensandbox` (contract `opensandbox-adapter-only`), and the engine names a port.
+The Agent's sandboxes come from an OpenSandbox server (`opensandbox` in Compose, a Kubernetes
+runtime in a shared deployment). Each Run's sandbox is a container of the application image
+with an egress sidecar, on the Docker bridge and not the application's network. The Compose
+service holds the Docker socket and publishes each sandbox's `execd` on host loopback only; the
+application is its only client, at `answer.agent.sandbox.url` with an API key. A Run and its
+sandbox meet only through the mounted Agentspace volume and the Run's lease, which the orphan
+sweep checks. Only `adapters/opensandbox` imports the SDK (contract `opensandbox-adapter-only`).
 
-Every process mounts one shared POSIX `deployment.working_dir` at the same
-absolute path: it holds corpus files, operator inputs, and the key ring the first
-writer creates ([Secret handling](personal-mcp-connections.md#secret-handling-and-key-ring)).
-Every process executing an Answer Run also
-mounts one shared `answer.agent.workspace_root`, outside the working directory,
-and the global and per-owner Skills roots, which no sandbox mounts: a Run's Skills are copied into its Agentspace. See
-[PostgreSQL](postgresql.md) for deployment details.
+Every process mounts one shared POSIX `deployment.working_dir` at the same absolute path
+(corpus files, operator inputs, the [key ring](personal-mcp-connections.md#secret-handling-and-key-ring)
+the first writer creates). Every process executing an Answer Run also mounts one shared
+`answer.agent.workspace_root` outside it, and the global and per-owner Skills roots, which no
+sandbox mounts (a Run's Skills are copied into its Agentspace). See
+[PostgreSQL](postgresql.md).
 
-Observability leaves every process over OTLP into ClickStack, and one ClickStack can serve
-several products at once ([Observability](observability.md)).
+Observability leaves every process over OTLP into ClickStack, which can serve several products
+([Observability](observability.md)).
 

@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The Goals Module's tools: the one surface through which an Agent talks about a goal (ADR 0077).
+"""The Goals Module's tools: the one surface through which an Agent talks about a goal (ADR 0007).
 
 The tools name no Skill. They bind to the Module's :class:`GoalService`, whose store is the only
 port an adapter implements; a Run composes them only when the deployment supplies that service. The
@@ -38,7 +38,7 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolRuntime,
 )
 
-#: The names this module composes. Child Sessions never hold them (ADR 0025): a Child spends a
+#: The names this module composes. Child Sessions never hold them (ADR 0019): a Child spends a
 #: Run's capability, and goals are the Run's own authority.
 GOAL_TOOL_NAMES = ("create_goal", "get_goal", "update_goal")
 

@@ -14,7 +14,7 @@ import uuid
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from functools import partial
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import asyncpg
 import pytest
@@ -24,6 +24,7 @@ from dlightrag.adapters.postgres.core._notifications import (
     PGNotificationHub,
     dedicated_connection,
 )
+from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
 
 # `localhost` is ambiguous on a machine that also runs a host PostgreSQL on [::1]: the resolver
 # prefers that IPv6 instance over the container's IPv4 mapping, so the suite silently tested against
@@ -40,6 +41,9 @@ PG_CONN_KWARGS: dict[str, Any] = dict(
 
 _DROP_ATTEMPTS = 5
 _DROP_RETRY_SECONDS = 0.2
+
+#: How a Run that ``end_run`` ends is over.
+type RunOutcome = Literal["succeeded", "failed", "cancelled"]
 
 
 async def postgres_available() -> bool:
@@ -61,28 +65,46 @@ async def skip_without_postgres() -> None:
         pytest.skip("PostgreSQL not available")
 
 
-async def release_session_work(conn: Any, *, owner_id: str, run_id: str) -> None:
-    """Release the Session work slot one admitted Run holds, exactly as its terminal does.
+async def end_run(
+    pool: Any,
+    *,
+    owner_id: str,
+    run_id: str,
+    status: RunOutcome = "cancelled",
+    error_kind: str | None = None,
+) -> None:
+    """End one queued Run through the run store, as a fixture that needs its Session free.
 
-    Fixtures that need a second turn after the first was never executed release the slot the way
-    the coordinator's terminal transition would, rather than weakening the admission fence.
+    A cancellation ends a queued Run where it is. A success or a failure is what a worker commits,
+    so the Run is claimed first: the claim takes the oldest queued Run, which must be this one.
     """
-    await conn.execute(
-        """
-        UPDATE dlightrag_session_work_heads AS heads
-        SET active_run_id = NULL,
-            revision = heads.revision + 1,
-            updated_at = NOW()
-        FROM dlightrag_answer_run_routing AS routing
-        WHERE routing.owner_id = $1
-          AND routing.run_id = $2
-          AND heads.owner_id = routing.owner_id
-          AND heads.session_id = routing.agent_session_id
-          AND heads.active_run_id = $2
-        """,
-        owner_id,
-        uuid.UUID(run_id),
-    )
+    runs = PGRunStore(pool=pool)
+    if status == "cancelled":
+        cancelled = await runs.request_cancellation(owner_id=owner_id, run_id=run_id)
+        assert cancelled.outcome == "cancelled"
+        return
+    worker = "fixture-worker"
+    claim = await runs.claim_next(worker_id=worker)
+    assert claim is not None and claim.run.run_id == run_id
+    if status == "succeeded":
+        outcome = await runs.finish_success(
+            owner_id=owner_id,
+            run_id=run_id,
+            worker_id=worker,
+            fencing_epoch=claim.run.fencing_epoch,
+            result={"answer": "done"},
+        )
+    else:
+        assert error_kind is not None, "a failed Run names its error kind"
+        outcome = await runs.finish_failure(
+            owner_id=owner_id,
+            run_id=run_id,
+            worker_id=worker,
+            fencing_epoch=claim.run.fencing_epoch,
+            error_kind=error_kind,
+            error_message=error_kind,
+        )
+    assert outcome.committed
 
 
 async def ensure_agent_session(

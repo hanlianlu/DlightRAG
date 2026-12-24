@@ -2440,7 +2440,7 @@ class WebConversationService:
         """One stored goal as the browser reads it: phase, objective, round, blocker.
 
         The phase is the whole continuation state; there is no process-local activation to project
-        (ADR 0077), so two readers of the same row are told the same thing.
+        (ADR 0007), so two readers of the same row are told the same thing.
         """
         return ConversationGoal(
             conversation_id=conversation_id,
@@ -2604,7 +2604,7 @@ def _prepare_submission(
 
     The submission names the conversation's newest Run as its parent: a Web turn is a
     line append, and recording that once is cheaper than leaving lineage implied by
-    turn order. Memory does not travel on it — the Session owns that (ADR 0022) — so
+    turn order. Memory does not travel on it — the Session owns that (ADR 0019) — so
     the submission keeps its own effort, attachments, and workspaces rather than
     inheriting the parent's. ``timezone`` is the one fact it states of whoever it is for: the zone a
     person's own submission named, the Schedule's for a Fire, and the conversation's own (``seed``) for

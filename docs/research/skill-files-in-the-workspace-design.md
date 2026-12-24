@@ -59,7 +59,7 @@ documentation describes no loading tool (https://platform.claude.com/docs/en/age
 ## Protection
 
 Already covers the new files: the attach check on bytes and on text, zip members included; fingerprint masking
-(ADR 0061); workspace files show the user only path, digest and size, with no route to their content.
+(ADR 0046); workspace files show the user only path, digest and size, with no route to their content.
 
 Present before this change: bash can reach the network, the kit is in the workspace, the image's venv is readable.
 

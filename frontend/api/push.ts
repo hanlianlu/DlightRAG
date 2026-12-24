@@ -1,5 +1,5 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-/** Web Push subscription registration API client (ADR 0131 Decision 12). */
+/** Web Push subscription registration API client (ADR 0042 §5). */
 
 import * as v from 'valibot';
 import {csrfHeaders} from './csrf.ts';

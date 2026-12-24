@@ -1660,7 +1660,7 @@ def _bash_row(content: str) -> dict[str, Any]:
 
 
 async def test_activity_masks_a_protected_skill_document() -> None:
-    """The trace says what the Run read; it does not hand over the author's text (ADR 0061).
+    """The trace says what the Run read; it does not hand over the author's text (ADR 0046).
 
     The replacement is the Tool's own mark and needs no fingerprint index, which is why a short
     document — one the index would never hold — still cannot be read off the trace.
@@ -1797,7 +1797,7 @@ async def test_the_rest_transcript_tail_masks_a_protected_skill_document() -> No
 
 
 async def test_the_rest_transcript_tail_masks_protected_text_from_another_tool() -> None:
-    """The tail is a reader surface too: the content gate, not the tool name, decides (ADR 0061)."""
+    """The tail is a reader surface too: the content gate, not the tool name, decides (ADR 0046)."""
     store = FakeRunStore(
         run=run_record(
             status="succeeded",
@@ -1973,7 +1973,7 @@ async def test_trace_search_masks_protected_text_from_another_tool() -> None:
 
 
 async def test_activity_masks_protected_text_carried_by_another_tool() -> None:
-    """A ``bash cat`` result is the same leak as ``load_skill``; the bytes decide (ADR 0061)."""
+    """A ``bash cat`` result is the same leak as ``load_skill``; the bytes decide (ADR 0046)."""
     store = FakeRunStore(
         run=run_record(
             status="running",
@@ -3121,7 +3121,7 @@ async def test_search_run_steps_unknown_run_is_none() -> None:
     )
 
 
-# ── An administrator reads the record as it stands (ADR 0046, ADR 0061) ──
+# ── An administrator reads the record as it stands (ADR 0046) ──
 
 
 def _administrator() -> ReaderView:

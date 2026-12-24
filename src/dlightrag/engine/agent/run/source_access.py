@@ -4,7 +4,7 @@
 A Skill that reports what it cited needs to say which of its sources the Run opened and which it only
 saw named in a search result. A script run in the workspace cannot see the Run's Evidence or its
 Resources, so the runtime writes what they say to the file the Skill declares (``source_access`` in
-its frontmatter, ADR 0107) and keeps it current: after every call, once the Skill is active, the file
+its frontmatter, ADR 0090) and keeps it current: after every call, once the Skill is active, the file
 is the Session's record as it stands, and a call that changed nothing writes nothing.
 
 The file is the runtime's claim about the Session and a Skill's scripts read it; it is not a check, and

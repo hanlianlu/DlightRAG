@@ -73,6 +73,7 @@ from dlightrag.engine.agent.run.lanes import (
 from dlightrag.engine.agent.run.published_artifacts import PublicationLimits
 from dlightrag.engine.agent.run.resources.models import ResourceCursorError, ResourceInput
 from dlightrag.engine.agent.session.ids import EntryId, LaneId, ProjectionId, SessionId
+from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.session.registers import (
     ContextProjectionRegister,
@@ -108,7 +109,6 @@ from tests.support.answer_service import build_answer_executor, pinned_roles
 from tests.support.assembly import stand_in_for_assembly
 from tests.support.dns import public_dns
 from tests.support.evidence import evidence
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 from tests.support.model_connections import (
     StaticBindings,
     StaticBindingsSource,
@@ -2043,7 +2043,7 @@ async def test_recovery_keeps_an_adoption_without_its_view_unconverted(monkeypat
 async def test_recovery_refuses_a_browser_resource_the_agent_could_not_have_admitted(
     origin: str, locator: bytes
 ) -> None:
-    """A capture is the Agent's, and its row never names a URL that ADR 0005 keeps private."""
+    """A capture is the Agent's, and its row never names a URL that ADR 0016 keeps private."""
     import hashlib
 
     from dlightrag.engine.agent.run.resources.registry import ResourceRegistry

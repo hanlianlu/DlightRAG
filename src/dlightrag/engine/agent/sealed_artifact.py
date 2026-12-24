@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The one Artifact a Skill lets claim *sealed*, and the gate that attests it from its bytes.
 
-ADR 0066 makes the harness the owner of a sealed case's construction: the Agent must not be able
+ADR 0080 makes the harness the owner of a sealed case's construction: the Agent must not be able
 to hand the reader a file that says "sealed" when the Skill's own gate never verified it, and must
 be able to hand over an *already sealed* file again on a later turn. Both are content questions,
 not filename or ledger questions:
@@ -211,7 +211,7 @@ def _candidates(
 
 
 def _gate_result(stdout: str) -> _GateReport:
-    """The gate's three-state report: what it claims, whether it is sealed, and why (ADR 0074)."""
+    """The gate's three-state report: what it claims, whether it is sealed, and why (ADR 0080)."""
     candidate = ""
     for line in reversed(stdout.splitlines()):
         if line.strip():

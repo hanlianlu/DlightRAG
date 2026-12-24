@@ -1,5 +1,5 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-/** Web API client for the owner's Schedules: the work the clock starts (ADR 0103). */
+/** Web API client for the owner's Schedules: the work the clock starts (ADR 0007). */
 
 import * as v from 'valibot';
 import {csrfHeaders} from './csrf.ts';

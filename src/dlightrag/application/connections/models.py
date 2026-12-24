@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
@@ -21,6 +22,7 @@ from dlightrag.engine.agent.tools.contracts import (
 from dlightrag.engine.credential_reseal import SealedStore
 
 from .policy import Authentication, ConnectionPolicy, GrantKind, StatedHeaders
+from .tool_schema import in_2020_12
 
 #: A Grant's envelope is sealed under this label, so it never opens as an Agent Account.
 GRANT_LABEL = "dlightrag-connection-v1"
@@ -147,6 +149,11 @@ class CatalogueTool(RemoteTool):
     """
 
     local_name: str = field(kw_only=True)
+
+    @cached_property
+    def told_schema(self) -> dict[str, Any]:
+        "The input schema as a model is told it, by which a Run's plan pins the Tool and its calls are admitted."
+        return in_2020_12(self.input_schema)
 
 
 @dataclass(frozen=True)

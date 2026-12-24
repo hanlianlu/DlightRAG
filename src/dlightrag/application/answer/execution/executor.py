@@ -224,7 +224,7 @@ class AnswerExecutor:
         #: it was accepted with, whichever process executes it.
         self._modules = modules
         self._skills_bundle_factory = skills_bundle_factory
-        #: The reader's content gate for a text deliverable (ADR 0061); the composition hands
+        #: The reader's content gate for a text deliverable (ADR 0046); the composition hands
         #: in a lazy accessor so this process builds the index only when one is validated.
         self._protected_index = protected_index
         self._browser = browser

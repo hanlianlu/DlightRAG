@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Conversation Contribution: whether an owner lets their conversations be used to evaluate and
-train models (ADR 0041).
+train models (ADR 0010).
 
 The setting is on by default for every owner with no configuration option: an owner with no stored
 row contributes all of their conversations (``contribute=True, since=None``). Turning it off ends

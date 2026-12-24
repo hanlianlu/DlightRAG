@@ -409,7 +409,7 @@ _RENDERED_READ_GUIDANCE = (
 
 
 def read_declaration() -> ToolDeclaration:
-    """``read``: a workspace path, the one target it has (ADR 0100)."""
+    """``read``: a workspace path, the one target it has (ADR 0016)."""
     return ToolDeclaration(
         name="read",
         description=(

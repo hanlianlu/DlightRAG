@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A Run a Fire started changes its own Schedule's clock, and says why (ADR 0103 Decision 15).
+"""A Run a Fire started changes its own Schedule's clock, and says why (ADR 0007 §3).
 
 The Schedules Module's own-Schedule ``update_schedule`` names no Schedule: the Schedule is the one
 whose Fire this Run belongs to, found here, so a Run cannot reach another. What it may do is the
@@ -12,7 +12,7 @@ least that lets a Run pace itself, and what an owner's rules say about a cadence
   the minimum interval), and the next look is its first slot.
 - ``pause`` stops it until the owner resumes it, and ``end`` completes it.
 - ``check`` sets or replaces the command each slot runs in place of a Run, and an empty one removes
-  it (Decision 17). A Schedule with a command is held to the check interval, and one whose command is
+  it. A Schedule with a command is held to the check interval, and one whose command is
   taken away to the Run interval again, so a command comes off a Schedule that recurs closer than
   that only after a recurrence that does not.
 

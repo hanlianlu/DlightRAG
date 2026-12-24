@@ -2,18 +2,24 @@
 """Tests for the optional query-role tool model."""
 
 import asyncio
+import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, nullcontext
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
+import httpx2
 import pytest
+from pydantic import BaseModel
 
 from dlightrag.engine.ai.capacity import ModelProfile
 from dlightrag.engine.ai.messages import AssistantTurn, ToolDefinition
+from dlightrag.engine.ai.providers.base import is_provider_thinking_history_rejection
 from dlightrag.engine.ai.reasoning import ReasoningLevels, ReasoningProfile
+from dlightrag.engine.ai.replay import bind_provider_replay
 from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.settings import ModelSettings
+from dlightrag.engine.ai.structured import StructuredOutput
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.ai.tool_model import ToolModel
 from tests.unit.test_gemini_interactions import _bind as _bind_gemini
@@ -519,3 +525,262 @@ async def test_tool_model_stream_abandonment_closes_provider_iterator(monkeypatc
     await cast(AsyncGenerator[str], stream).aclose()
 
     assert finalized.is_set()
+
+
+#: What Claude 5+ says of a replayed thinking block that no longer follows from its history, as
+#: the Messages API states it and as OpenRouter wraps the provider's own error body.
+_REFUSED_THINKING = {
+    "type": "error",
+    "error": {
+        "type": "invalid_request_error",
+        "message": "messages.1.content.0: Invalid `signature` in `thinking` block. "
+        "The block is bound to a different conversation.",
+    },
+}
+_WRAPPED_REFUSED_THINKING = {
+    "error": {
+        "message": "Provider returned error",
+        "code": 400,
+        "metadata": {"raw": json.dumps(_REFUSED_THINKING), "provider_name": "Anthropic"},
+    }
+}
+
+
+class _RefusingWire(_HttpCapture):
+    """Answers the first ``refusals`` requests with the thinking refusal, the rest normally."""
+
+    def __init__(self, provider: str, *, refusals: int) -> None:
+        super().__init__(provider)
+        self.refusals = refusals
+
+    def handler(self, request: httpx2.Request) -> httpx2.Response:
+        answer = super().handler(request)
+        if len(self.requests) > self.refusals:
+            return answer
+        body = _REFUSED_THINKING if self.provider == "anthropic" else _WRAPPED_REFUSED_THINKING
+        return httpx2.Response(400, json=body)
+
+
+def _claude_model(
+    provider: str, model: str, *, refusals: int, api_family: str = "chat_completion"
+) -> tuple[ToolModel, _RefusingWire]:
+    tool_model = ToolModel(
+        ModelSettings.model_validate(
+            {
+                "provider": provider,
+                "model": model,
+                "api_family": api_family,
+                "api_key": "test-key",
+                "max_retries": 0,
+                "base_url": "https://openrouter.ai/api/v1"
+                if provider == "openai"
+                else "https://gateway.example",
+            }
+        ),
+        scheduler=ModelScheduler(max_concurrency=1),
+        telemetry=NOOP_TELEMETRY,
+    )
+    wire = _RefusingWire(
+        "openai_response" if api_family == "response" else provider, refusals=refusals
+    )
+    bind_mock_http(tool_model._provider, wire.handler)
+    return tool_model, wire
+
+
+def _history_with_thinking(model: ToolModel) -> list[dict[str, Any]]:
+    if model.settings.api_family == "response":
+        reasoning = {"id": "rs-1", "type": "reasoning", "summary": [], "encrypted_content": "sig-1"}
+        answer = {
+            "id": "msg-0",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "a1", "annotations": []}],
+        }
+        state: dict[str, Any] = {"response_replay": {"v": 1, "items": [reasoning, answer]}}
+    elif model.settings.provider == "openai":
+        state = {
+            "reasoning_details": [{"type": "reasoning.text", "text": "t", "signature": "sig-1"}]
+        }
+    else:
+        state = {"thinking_blocks": [{"type": "thinking", "thinking": "t", "signature": "sig-1"}]}
+    turn = bind_provider_replay(
+        AssistantTurn(text="a1", tool_calls=(), stop_reason="stop", provider_state=state),
+        model.fingerprint,
+    )
+    return [
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1", "provider_state": turn.provider_state},
+        {"role": "user", "content": "q2"},
+    ]
+
+
+_CLAUDE_5_ROUTES = [
+    pytest.param("openai", "anthropic/claude-opus-5.6", "chat_completion", id="openrouter"),
+    pytest.param("openai", "anthropic/claude-opus-5.6", "response", id="openrouter-responses"),
+    pytest.param("anthropic", "claude-opus-5-6", "chat_completion", id="gateway"),
+]
+
+
+@pytest.mark.parametrize(("provider", "name", "api_family"), _CLAUDE_5_ROUTES)
+async def test_a_refused_thinking_history_is_sent_once_more_without_it(
+    provider: str, name: str, api_family: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    model, wire = _claude_model(provider, name, refusals=1, api_family=api_family)
+    try:
+        with caplog.at_level("WARNING", logger="dlightrag.engine.ai.tool_model"):
+            turn = await model(messages=_history_with_thinking(model), tools=[])
+    finally:
+        await model.aclose()
+
+    first, second = (json.dumps(request["body"]) for request in wire.requests)
+    assert "sig-1" in first
+    assert "sig-1" not in second
+    assert turn.provider_state is not None
+    # Marked although this turn carries no thinking of its own.
+    assert turn.provider_state["_dlightrag_replay"]["restarts_thinking"] is True
+    assert [
+        record.getMessage() for record in caplog.records if "thinking" in record.getMessage()
+    ] == [
+        f"The provider refused the replayed thinking of {name}; "
+        "sending the request once more without it"
+    ]
+
+
+@pytest.mark.parametrize(("provider", "name", "api_family"), _CLAUDE_5_ROUTES)
+async def test_a_second_thinking_refusal_is_raised_as_it_is(
+    provider: str, name: str, api_family: str
+) -> None:
+    model, wire = _claude_model(provider, name, refusals=2, api_family=api_family)
+    try:
+        with pytest.raises(Exception, match="400") as raised:
+            await model(messages=_history_with_thinking(model), tools=[])
+    finally:
+        await model.aclose()
+
+    assert is_provider_thinking_history_rejection(raised.value) is True
+    assert len(wire.requests) == 2
+
+
+async def test_only_a_model_that_binds_thinking_is_sent_a_refused_request_again() -> None:
+    model, wire = _claude_model("openai", "anthropic/claude-opus-4.6", refusals=1)
+    try:
+        with pytest.raises(Exception, match="400"):
+            await model(messages=_history_with_thinking(model), tools=[])
+    finally:
+        await model.aclose()
+
+    assert len(wire.requests) == 1
+
+
+async def test_a_compaction_summary_recovers_from_a_refused_thinking_history() -> None:
+    model, wire = _claude_model("openai", "anthropic/claude-opus-5.6", refusals=1)
+    try:
+        output = [
+            token async for token in model.stream_text(messages=_history_with_thinking(model))
+        ]
+    finally:
+        await model.aclose()
+
+    assert "".join(output)
+    assert [("sig-1" in json.dumps(request["body"])) for request in wire.requests] == [True, False]
+
+
+class _Reply(BaseModel):
+    label: str
+
+
+_REPLY = StructuredOutput(name="reply", schema=_Reply)
+_LOOKUP = ToolDefinition(name="lookup", description="Look up.", parameters={"type": "object"})
+
+
+def _structured_model(
+    monkeypatch, provider: AsyncMock, *, transport: str = "auto", model: str = "compat"
+) -> ToolModel:
+    monkeypatch.setattr(
+        "dlightrag.engine.ai.providers.get_provider",
+        lambda *_args, **_kwargs: provider,
+    )
+    return ToolModel(
+        ModelSettings(provider="openai", model=model, structured_output=transport),  # type: ignore[arg-type]
+        scheduler=ModelScheduler(max_concurrency=1),
+        telemetry=NOOP_TELEMETRY,
+    )
+
+
+def _states_the_schema(messages: list[dict[str, Any]]) -> bool:
+    return messages[0]["role"] == "system" and messages[0]["content"].endswith(
+        json.dumps(_REPLY.json_schema())
+    )
+
+
+@pytest.mark.parametrize(
+    ("tools", "tool_choice", "sent"),
+    [
+        ([_LOOKUP], "auto", None),
+        ([_LOOKUP], "none", "json_object"),
+        ([], "auto", "json_object"),
+    ],
+)
+async def test_a_json_object_tool_turn_asks_for_json_only_when_it_can_call_no_tool(
+    monkeypatch, tools: list[ToolDefinition], tool_choice: str, sent: str | None
+) -> None:
+    provider = AsyncMock()
+    provider.complete_tool_turn.return_value = AssistantTurn(
+        text="{}", tool_calls=(), stop_reason="stop"
+    )
+    model = _structured_model(monkeypatch, provider, transport="json_object")
+
+    turn = await model(
+        messages=[{"role": "system", "content": "Pick."}, {"role": "user", "content": "q"}],
+        tools=tools,
+        tool_choice=cast(Any, tool_choice),
+        structured_output=_REPLY,
+    )
+
+    request = provider.complete_tool_turn.await_args
+    assert _states_the_schema(request.args[0])
+    assert request.kwargs.get("response_format") == (None if sent is None else {"type": sent})
+    assert turn.call is not None
+    assert turn.call.response_format == sent
+
+
+async def test_a_tool_turn_resends_a_refused_schema_once_and_remembers_it(monkeypatch) -> None:
+    class _Refusal(Exception):
+        status_code = 400
+
+    answer = AssistantTurn(text="{}", tool_calls=(), stop_reason="stop")
+    provider = AsyncMock()
+    provider.complete_tool_turn.side_effect = [
+        _Refusal("Invalid `signature` in `thinking` block"),
+        _Refusal("This response_format type is unavailable now"),
+        answer,
+        answer,
+        answer,
+    ]
+    model = _structured_model(monkeypatch, provider, model="claude-sonnet-5-6")
+
+    for _ in range(2):
+        await model(
+            messages=[{"role": "user", "content": "q"}],
+            tools=[_LOOKUP],
+            tool_choice="none",
+            structured_output=_REPLY,
+        )
+
+    requests = provider.complete_tool_turn.await_args_list
+    assert [request.kwargs["response_format"]["type"] for request in requests] == [
+        "json_schema",
+        "json_schema",
+        "json_object",
+        "json_object",
+    ]
+    assert [_states_the_schema(request.args[0]) for request in requests] == [
+        False,
+        False,
+        True,
+        True,
+    ]
+    # A request without Tools is another one: what was refused beside them says nothing of it.
+    await model(messages=[{"role": "user", "content": "q"}], tools=[], structured_output=_REPLY)
+    alone = provider.complete_tool_turn.await_args_list[-1]
+    assert alone.kwargs["response_format"]["type"] == "json_schema"

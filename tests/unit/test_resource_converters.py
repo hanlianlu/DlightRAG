@@ -104,6 +104,17 @@ async def test_html_conversion_yields_semantic_text() -> None:
     assert result.visuals == ()
 
 
+async def test_the_header_of_an_inline_xbrl_page_is_not_its_text() -> None:
+    "A browser shows none of it, and it stands before the first page of every report filed in the format."
+    page = (
+        b"<html><body><div style='display:none'><ix:header><ix:hidden>0000901832 false</ix:hidden>\n"
+        b"<ix:resources><xbrli:context>2025-12-31</xbrli:context></ix:resources></ix:header></div>"
+        b"<p>FORM <ix:nonNumeric name='dei:DocumentType'>20-F</ix:nonNumeric></p></body></html>"
+    )
+    converted = await convert_resource(page, filename="report.htm", declared_mime=None)
+    assert converted.text.strip() == "FORM 20-F"
+
+
 async def test_csv_conversion_yields_table_rows() -> None:
     content = (_FIXTURES / "sample.csv").read_bytes()
 

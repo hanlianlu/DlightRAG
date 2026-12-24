@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""An administrator is shown a protected Skill's text as the record holds it (ADR 0046, ADR 0061).
+"""An administrator is shown a protected Skill's text as the record holds it (ADR 0046).
 
 The mask guards a proprietary Skill from a reader who is not its operator; the administrator can read
 the Skill's own files on the server, so it protects them from nothing and only hinders debugging. The

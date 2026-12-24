@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Delivering an owner erase's Corpus Workspace deletions (ADR 0049).
+"""Delivering an owner erase's Corpus Workspace deletions (ADR 0010).
 
 An erase never deletes corpus tables itself, and it must not: the corpus belongs
 to the customer, and every corpus write goes through the Corpus Mutation lane,

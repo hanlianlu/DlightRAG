@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The Session's notes plane: materialization, promotion, and its degradation.
 
-Memory belongs to the Agent Session, not to the Run (ADR 0022). A Run holds a
+Memory belongs to the Agent Session, not to the Run (ADR 0019). A Run holds a
 materialized working copy under the reserved notes path, and Tool settlement
 promotes the difference back under the Run's own lease. Nothing is copied from a
 parent Run, so memory never depends on how a Run arrived.
@@ -149,7 +149,7 @@ class SessionNotesPlane:
     The baseline is what this Run laid down, so deletion questions only ever address
     the notes this Run was given: a path another Lane wrote after this Run bound is not
     this Run's to remove, and a candidate whose plane bytes are no longer the ones this
-    Run materialized is left alone. Writes are last-settled-wins, which ADR 0022 records
+    Run materialized is left alone. Writes are last-settled-wins, which ADR 0019 records
     as a residual.
     """
 

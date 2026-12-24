@@ -50,7 +50,7 @@ from dlightrag.engine.runtime.records import (
 )
 from tests.support.conversations import NoArtifacts
 from tests.support.host_sandbox import HostEnvironment
-from tests.support.pg import PG_CONN_KWARGS, drop_database, skip_without_postgres
+from tests.support.pg import PG_CONN_KWARGS, drop_database, end_run, skip_without_postgres
 from tests.support.tool_helpers import tool_runtime
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -105,7 +105,8 @@ async def conversation(store: PGWebConversationStore, owner: str, *, title: str)
     return conversation_id
 
 
-async def turn(store: PGWebConversationStore, owner: str, conversation_id: str, query: str) -> None:
+async def turn(store: PGWebConversationStore, owner: str, conversation_id: str, query: str) -> str:
+    """One turn of the conversation; its Run's id."""
     request = {
         "query": query,
         "workspaces": ["alpha"],
@@ -133,6 +134,7 @@ async def turn(store: PGWebConversationStore, owner: str, conversation_id: str, 
         title_hint=None,
     )
     assert created is not None
+    return created.turn.run.run_id
 
 
 async def save(
@@ -344,13 +346,12 @@ async def test_a_deleted_conversation_and_a_reset_workspace_are_no_longer_found(
     root, scratch = tmp_path / "volume", tmp_path / "scratch"
     deleted = await conversation(store, OWNER, title="Deleted")
     reset = await conversation(store, OWNER, title="Reset")
-    await turn(store, OWNER, reset, "kept turn")
+    kept = await turn(store, OWNER, reset, "kept turn")
     await save(pool, root, scratch, OWNER, deleted, {"a.txt": b"a"})
     await save(pool, root, scratch, OWNER, reset, {"b.txt": b"b"})
     directory = PGOwnerConversations(pool=pool)
     assert await directory.head(owner_id=OWNER, conversation_id=deleted) is not None
-    async with pool.acquire() as conn:  # the turn's Run is over, so the Session is at rest
-        await conn.execute("UPDATE dlightrag_session_work_heads SET active_run_id = NULL")
+    await end_run(pool, owner_id=OWNER, run_id=kept)  # reset waits for the Session to rest
 
     await store.delete_conversation(OWNER, deleted)
     await store.reset_session_agentspace(OWNER, reset)
@@ -631,8 +632,6 @@ async def test_the_parts_of_a_conversation_are_the_owners_alone_are_read_without
 
     unread = await found.read(owner_id=OWNER, conversation_id=earlier, excluding=None)
     assert unread is not None
-    async with pool.acquire() as conn:
-        await conn.execute("UPDATE dlightrag_session_work_heads SET active_run_id = NULL")
     await store.delete_conversation(OWNER, earlier)
 
     assert await found.read(owner_id=OWNER, conversation_id=earlier, excluding=None) is None

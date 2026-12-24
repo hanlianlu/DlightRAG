@@ -107,6 +107,7 @@ def render_done_event(
             artifact_outcome=projected["artifact_outcome"],
             artifact_bindings=projected["artifact_bindings"],
             image_rewrites=image_rewrites,
+            ended_early=projected["ended_early"],
         ),
     )
 

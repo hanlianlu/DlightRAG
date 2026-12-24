@@ -36,6 +36,7 @@ from dlightrag.engine.agent.run.effects import FetchedResourceBuffer
 from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.session.fold import PriorTurns
 from dlightrag.engine.agent.session.ids import OperationId, SessionId
+from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
 from dlightrag.engine.ai.capacity import (
     ModelCapabilityError,
     ModelProfile,
@@ -61,7 +62,6 @@ from dlightrag.engine.runtime.settlements import EffectHostUpdate
 from tests.support.answer_service import build_answer_executor
 from tests.support.assembly import assembled
 from tests.support.callers import ANONYMOUS as _ANON
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 from tests.support.model_connections import StaticBindings, StaticBindingsSource
 from tests.support.modules import ACCEPTED, registry_of, subagent_tools_of
 from tests.support.policy_store import InMemoryPolicyStore

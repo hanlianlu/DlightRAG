@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """A file the browser uploads leaves the workspace like an Artifact does: no Skill document goes out
-(ADR 0046, ADR 0061), by its bytes, by the words it reproduces, or inside a container."""
+(ADR 0046), by its bytes, by the words it reproduces, or inside a container."""
 
 from __future__ import annotations
 

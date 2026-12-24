@@ -142,7 +142,7 @@ class _ApplicationComponents:
     #: The periodic kill of Agent sandboxes whose Run no longer holds one (ADR 0122); None where
     #: execution is disabled and in a reader process.
     sandbox_sweeper: SandboxSweeperLifecycle | None = None
-    #: What the capabilities that left the shared files do with this process (ADR 0124): started
+    #: What the capabilities that left the shared files do with this process (ADR 0001): started
     #: with it in registry order, stopped before the Run coordinator and closed after Agent
     #: execution, each in the reverse order.
     process_parts: tuple[ProcessPart, ...] = ()
@@ -159,19 +159,19 @@ class _ApplicationComponents:
     initialize_process: Callable[[DlightragConfig], None] = _noop_initialize_process
     close_agent_execution: Callable[[], Awaitable[None]] = _noop_close_process
     start_session_memory_passes: Callable[[], None] = _noop_start_process
-    #: Take up the active goals the database holds when this process starts (ADR 0077). Composed
+    #: Take up the active goals the database holds when this process starts (ADR 0007). Composed
     #: by :mod:`dlightrag._compose`; a components value built without one starts no round.
     recover_goal_rounds: Callable[[], Awaitable[None]] = _noop_close_process
-    #: One look for due Schedules (ADR 0103), repeated by the process that hosts Web conversations
+    #: One look for due Schedules (ADR 0007), repeated by the process that hosts Web conversations
     #: while ``deployment.schedules`` is on; a components value built without one starts no look.
     look_schedules: Callable[[], Awaitable[None]] = _noop_close_process
     #: Ends the check commands the look started and that are still running, as the process stops.
     stop_schedule_checks: Callable[[], Awaitable[None]] = _noop_close_process
     #: The owner-facing Schedule service; None only where none was composed.
     schedules: ScheduleService | None = None
-    #: What needs an owner or an administrator (ADR 0131); None only where none was composed.
+    #: What needs an owner or an administrator (ADR 0042); None only where none was composed.
     notices: Notices | None = None
-    #: Web Push key management, subscriptions, and delivery (ADR 0131 Decision 12).
+    #: Web Push key management, subscriptions, and delivery (ADR 0042 §5).
     push: PushService | None = None
     #: A writer's reconciliation of every producer's Notices from durable state, and the sweep of
     #: what retention no longer keeps; None in a reader process and where none was composed.
@@ -229,7 +229,7 @@ class Application:
         """The process's content fingerprints of the protected Skill documents.
 
         Every reader-facing surface asks this one object whether a passage is a Skill
-        author's own text; the model's own transcript never does (ADR 0061).
+        author's own text; the model's own transcript never does (ADR 0046).
         """
         protection = self._open().skill_protection
         if protection is None:
@@ -375,7 +375,7 @@ class Application:
 
     @property
     def push(self) -> PushService:
-        """Web Push VAPID key, subscriptions, and delivery (ADR 0131 Decision 12)."""
+        """Web Push VAPID key, subscriptions, and delivery (ADR 0042 §5)."""
         service = self._open().push
         if service is None:
             raise RuntimeError("Web Push is unavailable")
@@ -734,7 +734,7 @@ class Application:
             return
 
     async def _recover_goal_rounds(self) -> None:
-        """Take up the goals a previous process left active (ADR 0077).
+        """Take up the goals a previous process left active (ADR 0007).
 
         Runs after the coordinator exists, so a round the driver starts has something to admit it,
         and after the Web conversations are initialized, so the round can become their next turn.

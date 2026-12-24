@@ -15,17 +15,27 @@ from dlightrag.engine.ai.fingerprints import model_invocation_fingerprint
 from dlightrag.engine.ai.messages import AssistantTurn, ToolChoice, ToolDefinition
 from dlightrag.engine.ai.provenance import ModelCall
 from dlightrag.engine.ai.providers import provider_for
-from dlightrag.engine.ai.providers.base import CompletionProvider
+from dlightrag.engine.ai.providers.base import (
+    CompletionProvider,
+    is_provider_thinking_history_rejection,
+)
 from dlightrag.engine.ai.reasoning import (
     ReasoningLevel,
     ResolvedReasoning,
     merge_reasoning_kwargs,
     resolve_reasoning,
 )
-from dlightrag.engine.ai.replay import bind_provider_replay, messages_for_model
+from dlightrag.engine.ai.replay import (
+    bind_provider_replay,
+    messages_for_model,
+    requires_thinking_prefix_integrity,
+    strip_message_thinking_blocks,
+)
 from dlightrag.engine.ai.response_policy import validate_response_extensions
 from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.settings import ModelSettings
+from dlightrag.engine.ai.structured import StructuredOutput
+from dlightrag.engine.ai.structured_transport import StructuredTransport
 from dlightrag.engine.ai.telemetry import Telemetry, telemetry_error_message
 
 logger = logging.getLogger(__name__)
@@ -47,6 +57,7 @@ class ToolModel:
         self._telemetry = telemetry
         self._agentic_model_kwargs = settings.agentic_model_kwargs_copy()
         self._provider: CompletionProvider = provider_for(settings)
+        self._structured = StructuredTransport(settings, self.fingerprint)
 
     @property
     def supports_prompt_cache_key(self) -> bool:
@@ -62,7 +73,13 @@ class ToolModel:
         model_profile: ModelProfile | None = None,
         stable_prefix: int | None = None,
         prompt_cache_key: str | None = None,
+        structured_output: StructuredOutput | None = None,
     ) -> AssistantTurn:
+        """Run one tool-capable turn, whose final answer ``structured_output`` shapes.
+
+        A provider may show the model the schema without holding the reply to it while a tool
+        can be called, so the caller validates the final text (``structured_output.parse``).
+        """
         asked = time.monotonic()
         return await self._scheduler.run(
             lambda: self._complete_tool_turn(
@@ -74,6 +91,7 @@ class ToolModel:
                 asked=asked,
                 stable_prefix=stable_prefix,
                 prompt_cache_key=prompt_cache_key,
+                structured_output=structured_output,
             )
         )
 
@@ -120,6 +138,7 @@ class ToolModel:
         emit_reasoning: Callable[[str], Awaitable[None]] | None = None,
         stable_prefix: int | None = None,
         prompt_cache_key: str | None = None,
+        structured_output: StructuredOutput | None = None,
     ) -> AssistantTurn:
         # The scheduler starts this the moment it admits the request, so the time since the
         # caller asked is the time the request waited for a slot.
@@ -169,10 +188,47 @@ class ToolModel:
                 if prompt_cache_key and self._provider.supports_prompt_cache_key is True:
                     provider_kwargs["prompt_cache_key"] = prompt_cache_key
                 outbound = messages_for_model(messages, self.fingerprint)
-                sent_at = time.monotonic()
-                turn = await provider_method(outbound, self.settings.model, **provider_kwargs)
+                response_format = (
+                    None
+                    if structured_output is None
+                    else self._structured.response_format(
+                        structured_output, beside_tools=bool(tools)
+                    )
+                )
+                restarted = False
+                while True:
+                    sent_format = self._structured.tool_turn_format(
+                        response_format, tools=tools, tool_choice=tool_choice
+                    )
+                    attempt_kwargs = dict(provider_kwargs)
+                    if sent_format is not None:
+                        attempt_kwargs["response_format"] = sent_format
+                    sent_at = time.monotonic()
+                    try:
+                        turn = await provider_method(
+                            self._structured.messages_for(
+                                outbound, response_format, structured_output
+                            ),
+                            self.settings.model,
+                            **attempt_kwargs,
+                        )
+                        break
+                    except Exception as exc:
+                        retry = None if restarted else self._without_refused_thinking(messages, exc)
+                        if retry is not None:
+                            outbound, restarted = retry, True
+                            continue
+                        fallback = self._structured.json_object_resend(
+                            exc,
+                            structured_output=structured_output,
+                            response_format=sent_format,
+                            beside_tools=bool(tools),
+                        )
+                        if fallback is None:
+                            raise
+                        response_format = fallback
                 took = time.monotonic() - sent_at
-                turn = bind_provider_replay(turn, self.fingerprint)
+                turn = bind_provider_replay(turn, self.fingerprint, restarts_thinking=restarted)
                 turn = replace(
                     turn,
                     call=ModelCall.of(
@@ -181,7 +237,7 @@ class ToolModel:
                         temperature=self.settings.temperature,
                         max_tokens=max_tokens,
                         tool_choice=tool_choice,
-                        response_format=None,
+                        response_format=sent_format,
                         reasoning=resolved,
                         model_kwargs=model_kwargs,
                         queued_seconds=queued,
@@ -285,21 +341,35 @@ class ToolModel:
             try:
                 call_usage: dict[str, Any] = {}
                 substantive_text = False
-                sent_at = time.monotonic()
-                stream = self._provider.stream_tool_text(
-                    prepared_messages,
-                    self.settings.model,
-                    temperature=self.settings.temperature,
-                    max_tokens=max_tokens,
-                    model_kwargs=call_kwargs,
-                    usage_holder=call_usage,
-                )
-                async with aclosing(stream):
-                    async for token in stream:
-                        text_length += len(token)
-                        substantive_text = substantive_text or bool(token.strip())
-                        streamed.append(token)
-                        yield token
+                restarted = False
+                while True:
+                    sent_at = time.monotonic()
+                    stream = self._provider.stream_tool_text(
+                        prepared_messages,
+                        self.settings.model,
+                        temperature=self.settings.temperature,
+                        max_tokens=max_tokens,
+                        model_kwargs=call_kwargs,
+                        usage_holder=call_usage,
+                    )
+                    try:
+                        async with aclosing(stream):
+                            async for token in stream:
+                                text_length += len(token)
+                                substantive_text = substantive_text or bool(token.strip())
+                                streamed.append(token)
+                                yield token
+                        break
+                    except Exception as exc:
+                        # A refusal comes before any token: a stream that has spoken is not resent.
+                        retry = (
+                            None
+                            if restarted or streamed
+                            else self._without_refused_thinking(messages, exc)
+                        )
+                        if retry is None:
+                            raise
+                        prepared_messages, restarted = retry, True
                 took = time.monotonic() - sent_at
                 _accumulate_metrics(usage_details, call_usage.get("usage_details"))
                 _accumulate_metrics(cost_details, call_usage.get("cost_details"))
@@ -340,6 +410,29 @@ class ToolModel:
                     cost_details=cost_details or None,
                     response_model=served_model,
                 )
+
+    def _without_refused_thinking(
+        self, messages: list[dict[str, Any]], refusal: Exception
+    ) -> list[dict[str, Any]] | None:
+        """The request to send once more after a provider refused its replayed thinking, or
+        ``None`` for any other failure.
+
+        The refusal names a history this model can no longer be sent, so all of its thinking is
+        left out. Claude 5+ only: nothing else binds thinking to the history before it.
+        """
+        if not (
+            requires_thinking_prefix_integrity(self.settings.model)
+            and is_provider_thinking_history_rejection(refusal)
+        ):
+            return None
+        logger.warning(
+            "The provider refused the replayed thinking of %s; sending the request once more "
+            "without it",
+            self.settings.model,
+        )
+        return messages_for_model(
+            [strip_message_thinking_blocks(message) for message in messages], self.fingerprint
+        )
 
     def _merge_model_kwargs(
         self,

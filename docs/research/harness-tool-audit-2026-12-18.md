@@ -41,7 +41,7 @@ copies only the kit; references can be copied one file at a time with `write_to`
 Change: `materialize_skill` lays the whole Skill down under `skills/<name>/`; a required read is satisfied by having
 read the file to its end with `read` in this Session (same digest), which also carries across goal rounds; `load_skill`
 loses its paging and `write_to`; the owner layer's "reference only" line moves to the header of a `read` under
-`skills/`. Touches ADRs 0048, 0057, 0059, 0066, 0107. Public reference: Anthropic's Agent Skills are read from the
+`skills/`. Touches ADRs 0046, 0057, 0080, 0090. Public reference: Anthropic's Agent Skills are read from the
 filesystem with bash, with no loading tool
 (https://platform.claude.com/docs/en/agents-and-tools/agent-skills/overview).
 
@@ -50,7 +50,7 @@ filesystem with bash, with no loading tool
 56 documents were frozen into a `write` result whose receipt was 45 characters. `ledger.merge_child_state` merges, and
 freezing puts every pending item into the next tool result with the whole observation as its budget. This undoes the
 context isolation a sub-session exists for. Change: merged passages enter as re-read handles, without their text, and
-only in the `subagent_status` or `wait_subagent` result that collects them. Touches ADRs 0025, 0015.
+only in the `subagent_status` or `wait_subagent` result that collects them. Touches ADRs 0019, 0015.
 
 **3. `bash` refuses `cd` by text, and its refusal teaches a useless habit.** Any `$VAR` or `~` and any absolute path are
 refused, declared read-only layers included (five refusals). The refusal says "run `pwd`"; after one refusal a Run
@@ -64,7 +64,7 @@ description mentions the network and an operator's declared request headers do n
 was read into context with `read_resource` (a 40,000-character line of JSON) and then fetched twice more from bash to
 compute on. Change: say that sandbox egress may be used, is no evidence and carries no operator headers; JSON and CSV
 are `materialize(url, original)` and then processed with python; a Resource `materialize` registers enters the ledger as
-a source handle so that citing the source needs no second read. Touches ADRs 0005, 0033.
+a source handle so that citing the source needs no second read. Touches ADR 0016.
 
 **5. `search_web` decides how much it returns.** Ten hits of up to 4,000 characters each by default: 2.36 million
 characters over 105 calls, the largest single source of context. Change: a smaller excerpt (about 1,000 characters) or a
@@ -76,7 +76,7 @@ while bash did about 600 read-only inspections. Change, with the `read_resource`
 both read by line offset and limit with line numbers shown; a line longer than a window is cut by characters with a
 notice (the JSON above was "lines 1-1"); `ls` goes. Public reference: Anthropic's text editor tool reads by
 `view_range` and truncates with `max_characters`
-(https://platform.claude.com/docs/en/agents-and-tools/tool-use/text-editor-tool). Touches ADR 0100.
+(https://platform.claude.com/docs/en/agents-and-tools/tool-use/text-editor-tool). Touches ADR 0016.
 
 **7. Goal tools.** `update_goal` needs the `goal_id` and the revision `get_goal` returned this turn, though a
 conversation has one goal: seven `get_goal` calls for three updates. Change: drop `goal_id`; the harness compares

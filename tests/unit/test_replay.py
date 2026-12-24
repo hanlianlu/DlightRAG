@@ -9,7 +9,9 @@ from dlightrag.engine.ai.providers.openai_response import response_input
 from dlightrag.engine.ai.replay import (
     ProviderReplayError,
     bind_provider_replay,
+    drop_replay_payload,
     messages_for_model,
+    strip_thinking_blocks,
 )
 from dlightrag.engine.ai.response_policy import ResponseRequestError
 
@@ -94,6 +96,55 @@ def test_same_endpoint_with_a_different_api_family_is_not_the_same_replay_identi
     prepared = messages_for_model([_message(bound)], target)[0]
 
     assert "provider_state" not in prepared
+
+
+_CLAUDE = ModelInvocationFingerprint("anthropic", "claude-opus-5-6", None, "chat_completion")
+
+
+def _claude_message(signature: str | None, *, restarts_thinking: bool = False) -> dict[str, object]:
+    state = (
+        None
+        if signature is None
+        else {"thinking_blocks": [{"type": "thinking", "thinking": "", "signature": signature}]}
+    )
+    turn = bind_provider_replay(
+        AssistantTurn(text="a", tool_calls=(), stop_reason="stop", provider_state=state),
+        _CLAUDE,
+        restarts_thinking=restarts_thinking,
+    )
+    return {"role": "assistant", "content": "a", "provider_state": turn.provider_state}
+
+
+def test_thinking_is_replayed_again_only_from_the_latest_restart() -> None:
+    history = [
+        _claude_message("one"),
+        _claude_message("two", restarts_thinking=True),
+        _claude_message("three"),
+        # A turn that carries no thinking of its own still marks the restart.
+        _claude_message(None, restarts_thinking=True),
+        _claude_message("five"),
+    ]
+
+    prepared = messages_for_model(history, _CLAUDE)
+
+    assert [message.get("provider_state") for message in prepared] == [
+        None,
+        None,
+        None,
+        None,
+        {"thinking_blocks": [{"type": "thinking", "thinking": "", "signature": "five"}]},
+    ]
+
+
+def test_a_restart_mark_outlives_the_state_it_was_bound_with() -> None:
+    marked = _claude_message("one", restarts_thinking=True)["provider_state"]
+
+    for kept in (strip_thinking_blocks(marked), drop_replay_payload(marked)):
+        later = {"role": "assistant", "content": "a", "provider_state": kept}
+        earlier, restarted = messages_for_model([_claude_message("zero"), later], _CLAUDE)
+        assert "provider_state" not in earlier
+        assert "provider_state" not in restarted
+    assert drop_replay_payload(_claude_message("one")["provider_state"]) is None
 
 
 def test_cross_family_response_reconstructs_canonical_calls_after_stripping_chat_state() -> None:

@@ -4,7 +4,7 @@
 
 :root {
   /* The width the Shell publishes for a dock; before it lays out, these are proportional stand-ins
-     for the Inspector and the Canvas (ADR 0068 — the per-grain defaults live in lib/panel-share.ts). */
+     for the Inspector and the Canvas (ADR 0002 — the per-grain defaults live in lib/panel-share.ts). */
   --panel-width: clamp(320px, 38vw, 560px);
   --artifact-canvas-width: clamp(320px, 42vw, 720px);
   --layout-content-width: clamp(340px, 55vw, 880px);

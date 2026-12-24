@@ -205,7 +205,7 @@ def _mask_retrieval_contexts(contexts: PublicContexts, mask: ReaderView) -> Publ
 
     A retrieval row carries the passage text an answer cited; when a Run copied a protected
     document into its workspace and read it back, that passage is the document (the evidence
-    surface, ADR 0061). Only the text fields are touched: identities, scores and links are
+    surface, ADR 0046). Only the text fields are touched: identities, scores and links are
     facts about the passage, not the passage.
     """
     masked: PublicContexts = {"chunks": [], "entities": [], "relationships": []}
@@ -270,7 +270,7 @@ def project_answer_result(
     """Project a stored result for one authenticated reader.
 
     ``reader`` is the reader's view: its gate replaces a passage that is a
-    protected Skill document's own text with ``[...]`` (ADR 0061). It is applied to the
+    protected Skill document's own text with ``[...]`` (ADR 0046). It is applied to the
     answer, to every context the reader is handed, and to every source chunk's evidence
     text, and it never reaches the model's own transcript — the bytes stay whole in the
     record, and only this projection is masked.
@@ -327,6 +327,7 @@ def project_answer_result(
     outcome = _public_outcome(stored.get("artifact_outcome"))
     artifact_bindings = dict(stored.get("artifact_bindings") or {})
     link_cards = project_link_cards(stored.get("link_cards") or ())
+    trace = dict(stored.get("trace") or {})
     projected = {
         "answer": answer,
         "link_cards": link_cards,
@@ -352,7 +353,10 @@ def project_answer_result(
         ],
         "sources": [source.model_dump() for source in source_payloads],
         "evidence_images": images,
-        "trace": dict(stored.get("trace") or {}),
+        "trace": trace,
+        # Why the Run was made to answer (the turn ceiling or the loop guard), or None when the
+        # model ended by itself.
+        "ended_early": (trace.get("wrap_up") or {}).get("cause"),
         "usage": dict(stored.get("usage") or {}),
         "evidence": dict(stored.get("evidence") or {}),
         "image_descriptions": list(stored.get("image_descriptions") or ()),

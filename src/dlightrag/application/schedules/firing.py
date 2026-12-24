@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The look: turn due Schedules into Fires, Fires into Runs, and settled Runs back into Fires (ADR 0103).
+"""The look: turn due Schedules into Fires, Fires into Runs, and settled Runs back into Fires (ADR 0007).
 
 Each look does three things, in this order. It retries Fires that were written but never started
 (the process died between the Fire and the Run); it settles Fires whose Run ended while nothing
@@ -857,7 +857,7 @@ class ScheduleFirer:
             )
 
     async def _tell_owner(self, fire: Fire, error_kind: str | None) -> None:
-        """Tell the owner how the ended Fire went, now that it is stored (ADR 0131).
+        """Tell the owner how the ended Fire went, now that it is stored (ADR 0042).
 
         A Fire that succeeded clears what an earlier failure said. Any other ending that is not
         a start may have paused the Schedule, which is read back to see; a pause is the

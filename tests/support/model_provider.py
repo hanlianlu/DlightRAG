@@ -4,7 +4,7 @@
 It sits where a vendor's SDK sits, under the real ``ToolModel`` and ``CompletionModel``, so what a
 test reads back is what a provider would have been sent: the model it was asked for, the sampling
 and output limits, the provider options, and the exact messages and tools. ``ProviderRequest``
-also states the digests ADR 0043 defines over that request, computed here from first principles
+also states the digests ADR 0039 defines over that request, computed here from first principles
 (``hashlib`` and ``json``, not the product's own helpers), so a test that compares them to what a
 Session stored checks the definition and not the code that implements it.
 """

@@ -214,7 +214,7 @@ def test_only_tools_that_change_nothing_outside_their_run_are_read_only(tmp_path
         "attach_artifact",
         "memory_remember",
         "memory_undo",
-        # Recall stays sequential though it only reads (ADR 0029).
+        # Recall stays sequential though it only reads (ADR 0122).
         "memory_lookup",
         "mcp__notion__search",
     } <= {tool.name for tool in tools if not tool.read_only}
@@ -466,7 +466,7 @@ async def test_connection_acceptance_returns_only_the_stored_declaration() -> No
 def test_a_child_narrowed_to_read_keeps_what_read_could_do_before_the_split(
     tmp_path: Path,
 ) -> None:
-    """ADR 0100: a list naming ``read`` keeps ``read_resource`` too, never more and never less.
+    """ADR 0016: a list naming ``read`` keeps ``read_resource`` too, never more and never less.
 
     Before the split ``read`` also read Resources, including the spill any Tool's long output
     continues through; a parent's ``tools=["bash", "read"]`` must not lose that.

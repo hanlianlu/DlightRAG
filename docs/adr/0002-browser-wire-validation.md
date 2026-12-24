@@ -1,42 +1,69 @@
-# Browser Wire Validation and the api-Layer Boundary
+# ADR 0002 — Web API Boundary, Design System Primitives, and Run Activity Surface
 
-The browser consumes server JSON through one validated edge: api modules own valibot schemas that are simultaneously the wire type, the runtime check, and the single place Wire Format is translated.
+**Domain**: Models, Policies & Observability
 
 ## Status
 
-Accepted and implemented; the wire contract documented here is the current one.
+Accepted and implemented. Valibot wire validation at the `api/` boundary, Light DOM composition with open
+Shadow DOM design-system primitives and explicit `AppHandles` injection, and persisted Run activity
+projection are live across the Web application.
 
 ## Context
 
-Before this change REST responses were trusted by assertion: six api modules ended with `return await response.json() as T`, and only the answer-submission adapter — the one module that must survive hostile responses — narrowed payloads at runtime. The streaming side told a different story: SSE events pass through a hand-rolled parser into a whitelist discriminated union with cursor bookkeeping, so one data path was validated and the other was not. The asymmetry also showed in naming: the workspace store translated snake_case wire fields into camelCase domain objects, while chat features consumed raw `conversation_id`/`byte_size` fields straight from the wire. The wire was typed twice by hand — as interface declarations (~130 lines in api/conversations.ts) and as whatever the projection layer happened to read — and validated zero times.
+The browser renders streamed answers with rich mathematical and diagram content and multi-conversation durable
+Run state ([ADR 0007](0007-unified-durable-runs-and-execution-lanes.md)). Unchecked `as T` casts let wire
+changes fail deep in views; full Shadow DOM breaks document-level MathJax, Mermaid and token cascades; and a
+server-side completion-notification table would duplicate lifecycle state the Runs table owns.
 
 ## Decision
 
-Adopt valibot as the only schema library in the browser. Every REST api module declares its payload schemas colocated with its client functions. A schema is the single source of truth: the TypeScript domain type is inferred from it, `parse` validates every response at the edge, and a transform step renames wire fields to their domain spelling exactly once. Wire Format stops at the api layer; nothing in stores/ or ui/ reads a snake_case server field.
+## Decision
 
-The SSE path keeps its hand-rolled interpretation of event envelopes. Its events already cross a whitelist union, the transport owns resume semantics and cursor bookkeeping, and folding streaming events through a schema validator would duplicate the interpretation layer for no added safety.
+### 1. Valibot Wire Validation and `api/` Layer Boundary
 
-A payload that is itself a domain object is not an envelope: it crosses the api edge through the schema that owns the type — the memory event through `parseMemoryOperationEvent`, the `done` frame's AnswerPresentation through `parseAnswerPresentation` — so one type never has two translators or a cast between them. The server serializes that presentation identically on the stream and in the history, every unset field an explicit null, which is what lets one schema read both.
+- `valibot` is the only browser schema library. Each REST module under `frontend/api/` keeps its schemas with
+  its client functions: one schema infers the TypeScript type, validates server JSON and translates `snake_case`
+  to `camelCase` once. Nothing under `stores/` or `ui/` reads wire fields or casts JSON with `as T`.
+- The SSE envelope parser and cursor/resume bookkeeping are hand-written; domain objects inside SSE frames
+  still validate through their schema.
+- `api/wire.ts` turns `{detail, error_type, error_kind?}` refusals and parse failures into one `ApiError`
+  with status, server reason, type and kind; views choose localized strings from those fields. Any `401` signs
+  the page out there. Answer commands and Connections keep their typed envelopes and fall back to `ApiError`.
 
-## Why this shape
+### 2. Light Composition, Shadow Primitives, and Explicit `AppHandles`
 
-A schema is one declaration serving three consumers — types, runtime validation, and documentation — where the status quo paid twice (interfaces by hand, trust by cast) and validated nothing. Translating field names inside the schema, rather than ad hoc in stores, gives the boundary one owner and deletes the second naming convention instead of documenting it. Valibot over zod for the smallest tree-shaken cost in a bundle that budgets its dependencies carefully; over hand-written guards to avoid twelve endpoints of boilerplate that would drift.
+The frontend separates document composition from stateless UI primitives and keeps store wiring explicit:
 
-## Rejected alternatives
+| Frontend Layer | DOM Mode | Styling Boundary | Store Access |
+|---|---|---|---|
+| Shell (`dl-app`), Web Features (`LightElement`), lists, native `<dialog>` | Light DOM | CSS Modules in `@layer features`; Shell layout in `styles/layout.css` | Explicit `handles: AppHandles` property |
+| Rich HTML hosts (`mountRichHtml`, `typesetRichContent`: HTML, MathJax, Mermaid) | Light DOM only | Document tokens & Feature CSS Modules | Via owning Feature |
+| Design-system primitives (`dl-split-layout`, `dl-icon-button`, `dl-menu`) | Open Shadow DOM | CSS custom properties only (no per-control `::part`); may only slot Light content | None (stateless; never receives `AppHandles`) |
 
-- **Hand-written narrowing guards.** Zero dependencies, but per-endpoint boilerplate with no type inference and guaranteed drift.
-- **Parse without renaming.** Smallest diff, but keeps two naming conventions alive and leaks wire spelling into ui/.
-- **Status-quo casts.** The reason this decision exists.
-- **zod.** Same role, larger bundle cost.
-- **Validate the SSE envelope through schemas too.** Duplicates the interpretation layer; the whitelist union already rejects unknown event types.
-- **Ask the server for camelCase.** Changes the public REST contract for a client-side convenience; wire spelling is server-owned.
+`productionHandles()` builds the page's one `AppHandles` bag, and `dl-app` passes it to Features. Stores have
+no module-level singletons and `@lit/context` is not used; a new Shadow primitive, or typesetting inside a
+shadow root, needs a new decision.
 
-## Consequences
+### 3. Persisted Run Activity Surface
 
-valibot is the browser schema library (alongside lit, lit-localize, dompurify, mermaid, xstate, and the HyperDX browser client). ui call sites that consumed raw wire fields change once to domain names. New endpoints must declare a schema before their client function exists — the api-layer review question becomes "where is the schema". Schemas are hand-authored, not generated; if the server later publishes a machine-readable contract, they can be derived instead of written.
+- **Derived bounded read**: `GET /web/api/run-activity?limit=` (1–100, default 30) returns the owner's recent
+  conversation-linked `answer` Runs, newest first, from durable Runs joined with `web_conversation_turns`. It
+  adds no table or server-side read state and touches no lease or admission path.
+- **Client-derived state**: a conversation shows as running while a nonterminal Run is listed; terminal Run IDs
+  stay unread in bounded browser storage until the reader opens the conversation or clicks the notification.
+- **Demand-driven polling**: one read at start, then polling (5s visible, 15s hidden) only while the last read
+  held a nonterminal Run, one tail read after the last settles (to catch goal-round continuations), and no
+  timers when idle. `wake()` resumes on submission or tab visibility.
+- **One notification owner**: `DlRunNotifications` alone creates completion `Notification`s, while the page is
+  away and permission is granted. Goal rounds are silent; after one settles it reads the goal and announces
+  `complete` or `blocked` once, leaving `blocked` to Web Push when this browser has a subscription
+  ([ADR 0042](0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md)).
 
-Failures cross the same edge. A refusal answering the general `{detail, error_type, error_kind?}` envelope, or a response that fails its schema, becomes one `ApiError` in `api/wire.ts`: status, the server's public reason, its type, and its kind — never copy of its own. ui code chooses localized text from those fields; a type or reason the body does not name stays null rather than being inferred from the status. One status is read the same everywhere: every reader of a refused response notes its status in `api/wire.ts`, and a 401 from any route signs the whole page out, so the shell asks the reader to sign in again and no Feature handles a 401 of its own. The browser Answer commands (`{kind, message, error_kind?}`) and the Connections module (`{kind, message}`) answer different envelopes and keep their own typed errors; the Connections routes' other refusals, such as authorization and request validation, answer the general envelope and become `ApiError`.
+## Consequences & Boundaries
 
-## Scope
-
-This decision does not freeze REST paths or response shapes. When the server contract changes, the owning api schema, inferred domain type, transform, and callers change together; server-owned snake_case still stops at that boundary. SSE event envelopes keep their separate whitelist interpretation and durable cursor/reconnect behavior unless a later decision replaces that boundary explicitly.
+- Wire changes fail at the `api/` boundary, typeset content stays in Light DOM, and Run activity needs no
+  second server table and no idle polling.
+- API schemas are hand-written. Hidden tabs are timer-throttled, so in-page notifications can be late (unread
+  markers cover this), and unread state is per device.
+- **Non-goals**: server-owned camelCase JSON, full-app Shadow DOM or context store trees, server-side read
+  receipts, and fixing CSS panel widths in this record.

@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The cadence of a Schedule: five-field cron on a zone's wall clock, and one instant (ADR 0103)."""
+"""The cadence of a Schedule: five-field cron on a zone's wall clock, and one instant (ADR 0007)."""
 
 from __future__ import annotations
 

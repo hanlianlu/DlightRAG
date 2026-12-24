@@ -567,6 +567,7 @@ class AgentRunDriver:
             run_context=(
                 self._prepared.context.run_context_block() if self._prepared is not None else ""
             ),
+            has_ephemeral_images=bool(context.run.query_images),
         )
         accepted_purpose = "question"
         await session.enter_phase(WORKING)
@@ -674,7 +675,9 @@ class AgentRunDriver:
             if command_ids:
                 if not await controls.acknowledge(command_ids):
                     raise LeaseLostError
-        self._orchestrator.restore_runtime_snapshot(self._require_prepared(), snapshot)
+        self._orchestrator.restore_runtime_snapshot(
+            self._require_prepared(), snapshot, ended=operation.state
+        )
 
     async def _answer(self, prepared: PreparedRun) -> ProducedAnswer:
         """The answer the settled Operation ended on, shown to the client unless it already was."""
@@ -741,7 +744,9 @@ class AgentRunDriver:
         }
         self._operations.append(self._correction)
         self._active_usage_floor = None
-        self._orchestrator.restore_runtime_snapshot(prepared, corrected_snapshot)
+        self._orchestrator.restore_runtime_snapshot(
+            prepared, corrected_snapshot, ended=corrected.state
+        )
         return await self._answer(prepared)
 
     def record_correction_outcome(self, outcome: Mapping[str, object]) -> None:

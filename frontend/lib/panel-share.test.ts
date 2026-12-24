@@ -22,7 +22,7 @@ test('each grain holds its own minimum and maximum', () => {
   assert.equal(shareWidth('canvas', 9000), PANEL_SHARES.canvas.max);
 });
 
-test('the shares are the ones ADR 0068 states', () => {
+test('the shares are the ones ADR 0002 states', () => {
   assert.deepEqual(PANEL_SHARES.conversation, {fraction: 0.18, min: 240, max: 360});
   assert.deepEqual(PANEL_SHARES.inspector, {fraction: 0.38, min: 320, max: 560});
   assert.deepEqual(PANEL_SHARES.traces, {fraction: 0.5, min: 420, max: 960});

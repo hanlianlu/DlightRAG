@@ -3,10 +3,24 @@
 
 from unittest.mock import AsyncMock
 
+from dlightrag.engine.ai.providers import get_provider
 from dlightrag.engine.ai.vision import probe_image_capability
+from tests.unit.test_provider_attachment_contract import _HttpCapture, bind_mock_http
 
 
 class TestProbeImageCapability:
+    async def test_the_anthropic_probe_is_sent_by_the_real_sdk_with_no_sampling(self) -> None:
+        capture = _HttpCapture("anthropic")
+        provider = get_provider("anthropic", api_key="test-key", max_retries=0)
+        bind_mock_http(provider, capture.handler)
+        try:
+            outcome = await probe_image_capability(provider, model="claude-sonnet-5-6")
+        finally:
+            await provider.aclose()
+
+        assert outcome.status == "supported"
+        assert "temperature" not in capture.body
+
     async def test_supported_does_not_require_ok_word(self) -> None:
         provider = AsyncMock()
         provider.complete = AsyncMock(return_value="any text, magic word not required")

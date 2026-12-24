@@ -3,7 +3,7 @@
 
 A Run reads another conversation through a view, and what another conversation wrote is put into a
 Run's request through one. Both become part of the record of the conversation they are in, so both are
-the view of a reader who holds no protected Skill text, whoever the owner is (ADR 0019, ADR 0061).
+the view of a reader who holds no protected Skill text, whoever the owner is (ADR 0019, ADR 0046).
 """
 
 from __future__ import annotations

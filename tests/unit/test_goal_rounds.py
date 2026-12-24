@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The goal round driver continues durable active goals and records how a round ended (ADR 0077)."""
+"""The goal round driver continues durable active goals and records how a round ended (ADR 0007)."""
 
 from __future__ import annotations
 
@@ -1543,7 +1543,7 @@ def test_the_prompt_carries_the_objective_and_the_round() -> None:
 
 
 def test_the_round_prompt_continues_the_session_and_never_claims_a_new_context() -> None:
-    """A round is a budget boundary: same Session, workspace, notes and history (ADR 0077)."""
+    """A round is a budget boundary: same Session, workspace, notes and history (ADR 0007)."""
     goal = Goal.create("finish the sealed model", max_rounds=3)
 
     prompt = goal_round_prompt(goal=goal, round_number=2)

@@ -112,7 +112,7 @@ class LineageResourceBytes:
     source_url: str | None = None
     #: What the earlier product was built from, as (path, resource id) pairs, when it was
     #: published with declared sources. Adopting a deliverable adopts its provenance too, so
-    #: the Run that reopens a report or a workbook can re-run what produced it (ADR 0052).
+    #: the Run that reopens a report or a workbook can re-run what produced it (ADR 0038).
     sources: tuple[DeclaredSource, ...] = ()
 
     def __post_init__(self) -> None:

@@ -16,7 +16,7 @@ from openpyxl import Workbook
 from openpyxl.drawing.image import Image as SheetImage
 from PIL import Image
 
-from tests.support.document_gold import _pdf, _zip_replace
+from tests.support.document_gold import _zip_replace, pdf
 
 PDF_FACTS = ("DELTA revenue 111.25", "EPSILON count 22", "ZETA ratio 33.50")
 XLSX_FACTS = (
@@ -33,11 +33,11 @@ XLSX_ANCHORS = ("Q1!E7", "Q1!G9", "Q2!B6")
 
 def pdf_fixture(kind: str) -> bytes:
     if kind == "multi":
-        return _pdf([([fact, f"Physical page {i}"], 0) for i, fact in enumerate(PDF_FACTS, 1)])
+        return pdf([([fact, f"Physical page {i}"], 0) for i, fact in enumerate(PDF_FACTS, 1)])
     if kind == "scan":
-        return _pdf([([], 1), ([], 1)])
+        return pdf([([], 1), ([], 1)])
     if kind == "mixed":
-        return _pdf([(["PLAN total 52", "Q1 12", "Q2 40", "raster region below"], 1)])
+        return pdf([(["PLAN total 52", "Q1 12", "Q2 40", "raster region below"], 1)])
     raise ValueError(f"unknown synthetic PDF {kind}")
 
 

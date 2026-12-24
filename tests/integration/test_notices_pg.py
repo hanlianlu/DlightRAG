@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Integration tests for Notices on PostgreSQL (ADR 0131).
+"""Integration tests for Notices on PostgreSQL (ADR 0042).
 
 What only a database can keep: that replicas raising the same key at once leave one open Notice
 with every occurrence counted, that the open-key index holds even for the deployment's Notices
@@ -716,3 +716,38 @@ async def test_push_subscription_store_claims_due_subscriptions(
     claimed = await push_store.claim_due(limit=10, lease_seconds=60)
     assert [sub.subscription_id for sub in claimed.subscriptions] == [sub_id]
     assert claimed.max_seq >= 1
+
+
+async def test_a_push_endpoint_leaves_its_former_owner_when_another_registers_it(
+    pool: Any, store: PGNoticeStore
+) -> None:
+    from dlightrag.adapters.postgres.notices_push import PGPushSubscriptionStore
+    from dlightrag.application.access.principal import UserContext
+
+    push_store = PGPushSubscriptionStore(pool=pool)
+
+    async def register(owner_id: str, endpoint_hash: str) -> str:
+        return await push_store.upsert(
+            subscription_id=str(uuid.uuid7()),
+            owner_id=owner_id,
+            endpoint_hash=endpoint_hash,
+            key_id="kid-1",
+            envelope="sealed-payload",
+            principal=UserContext(user_id=owner_id, auth_mode="disabled"),
+            locale="en",
+            origin="https://example.test",
+        )
+
+    await register("dave", "browser-1")
+    daves_other = await register("dave", "browser-2")
+    erins = await register("erin", "browser-1")
+
+    assert await push_store.find_subscription_id(owner_id="dave", endpoint_hash="browser-1") is None
+    assert (
+        await push_store.find_subscription_id(owner_id="erin", endpoint_hash="browser-1") == erins
+    )
+    # Another browser of the former owner is still theirs.
+    assert (
+        await push_store.find_subscription_id(owner_id="dave", endpoint_hash="browser-2")
+        == daves_other
+    )

@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The passwords an Agent Session filled into pages, and what stands in for them (ADR 0034).
+"""The passwords an Agent Session filled into pages, and what stands in for them (ADR 0032).
 
 It depends on nothing else of the Agent Browser, so the port, the Agent Accounts and the Agent
 Mailbox can each use it without importing one another.
@@ -14,7 +14,7 @@ PASSWORD_MASK = "********"  # noqa: S105 - what replaces a password, not a passw
 
 
 class FilledPasswords:
-    """The passwords DlightRAG filled into one Agent Session's pages in this Run (ADR 0034).
+    """The passwords DlightRAG filled into one Agent Session's pages in this Run (ADR 0032).
 
     Every text a page or a mail yields passes through it before the tool sees it. A generated
     password is made of letters, digits and ``-._``, which no encoding changes, and begins and

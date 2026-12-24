@@ -5,7 +5,7 @@ What the owner sees when they open a conversation besides its turns is the files
 published, the sources the answers cite, and what the conversation is for (a goal, a Schedule). The
 Session's notes are the agent's own memory, which the owner never opens in the product but which
 travel with the conversation. Each part is a file of the conversation's tree: ``published/``,
-``sources.md``, ``goal.md`` and ``notes/``. Every text passes the reader's view (ADR 0061), the
+``sources.md``, ``goal.md`` and ``notes/``. Every text passes the reader's view (ADR 0046), the
 masked one a Run always reads through, and every part is derived from rows the owner's own
 conversation holds, so a part that was deleted, pruned or reset is not there to read.
 """
@@ -230,7 +230,7 @@ def _step(message: Mapping[str, Any], *, pointers: Mapping[str, str], reader: Re
     The message is the one the owner's activity page projects (a tool call is its name and a bounded
     subject, a result is the text the reader is shown, the thinking is bounded): nothing is read from
     the record beyond it. The card facts a result carries are for drawing the step and are left out.
-    A call's subject, which that view states as it is stored (ADR 0061 names the limit: the command cut at
+    A call's subject, which that view states as it is stored (ADR 0046 names the limit: the command cut at
     64 characters), is passed through the reader's view here as well, as the words around it are.
     """
     role = str(message.get("role") or "")

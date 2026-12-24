@@ -1,7 +1,7 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 /** DlightRAG Web Push service worker (`/web/sw.js`, scoped to `/web/`).
  *
- * Handles ONLY `push` and `notificationclick` (ADR 0131 Decision 12). No `fetch` handler and no
+ * Handles ONLY `push` and `notificationclick` (ADR 0042 §5). No `fetch` handler and no
  * Cache Storage, so it can never serve a stale application shell. On `pushsubscriptionchange` it
  * does nothing: the next page load registers the replacement subscription and 410 removes the old.
  */

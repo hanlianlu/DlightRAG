@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import itertools
 import json
 import re
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -39,6 +41,9 @@ _PLANES: dict[str, tuple[str, ...]] = {
     "web_conversation_turns": ("turn_id", "principal_id", "conversation_id"),
     "web_conversation_commands": ("command_id", "principal_id", "conversation_id"),
     "web_conversation_messages": ("message_id", "principal_id", "conversation_id", "body"),
+    "web_conversation_queue": ("message_id", "principal_id", "conversation_id", "content"),
+    "web_conversation_goal_rounds": ("principal_id", "conversation_id", "content"),
+    "dlightrag_notice_reads": ("notice_id", "reader_owner_id", "read_at"),
     "dlightrag_owner_data_requests": ("request_id", "owner_id", "operation"),
     "dlightrag_blobs": ("owner_id", "digest", "byte_size"),
     "dlightrag_blob_chunks": ("owner_id", "digest", "chunk_index", "content"),
@@ -108,11 +113,18 @@ class FakeConnection:
         self.statements: list[str] = []
         self.receipts: list[tuple[Any, ...]] = []
 
+    @contextlib.asynccontextmanager
+    async def transaction(self) -> AsyncIterator[None]:
+        yield
+
     async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
         self.statements.append(query)
-        if "information_schema.columns" in query and "column_name = 'owner_id'" in query:
+        if "information_schema.columns" in query and "column_name = ANY($1::text[])" in query:
             return [
-                {"table_name": table} for table, columns in _PLANES.items() if "owner_id" in columns
+                {"table_name": table, "column_name": column}
+                for table, columns in sorted(_PLANES.items())
+                for column in sorted(columns)
+                if column in args[0]
             ]
         if "information_schema.columns" in query and "table_name = $1" in query:
             return [{"column_name": column} for column in _PLANES.get(str(args[0]), ())]
@@ -141,10 +153,7 @@ class FakeConnection:
         if "FROM dlightrag_runs" in query:
             return self.in_flight
         if "information_schema.columns" in query:
-            if "table_name = 'dlightrag_workspace_meta'" in query:
-                return 1  # the corpus table exists and records its creator
-            table, column = str(args[0]), str(args[1])
-            return 1 if column in _PLANES.get(table, ()) else None
+            return 1  # the corpus table exists and records its creator
         return None
 
     async def execute(self, query: str, *args: Any) -> str:
@@ -175,16 +184,19 @@ def _parser_args(*argv: str) -> Any:
 async def test_discovery_covers_owner_columns_and_the_principal_tables() -> None:
     """What the schema can name is found; what it cannot is written down, not forgotten."""
     planes = await owner_planes(FakeConnection())
-    tables = {plane.table for plane in planes}
-    assert "dlightrag_agent_accounts" in tables
-    assert {
+    named = {plane.table: plane.column for plane in planes}
+    assert named["dlightrag_agent_accounts"] == "owner_id"
+    assert {table for table, column in named.items() if column == "principal_id"} == {
         "web_conversations",
         "web_conversation_turns",
         "web_conversation_commands",
         "web_conversation_messages",
-    } <= tables
+        "web_conversation_queue",
+        "web_conversation_goal_rounds",
+    }
+    assert named["dlightrag_notice_reads"] == "reader_owner_id"
     # The record of an erasure is not itself erased.
-    assert "dlightrag_owner_data_requests" not in tables
+    assert "dlightrag_owner_data_requests" not in named
 
 
 async def test_export_withholds_credentials_and_says_so(tmp_path: Path) -> None:

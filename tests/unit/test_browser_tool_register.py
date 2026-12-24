@@ -2,7 +2,7 @@
 """The length of a generated Agent Account password, which the agent chooses for the site.
 
 ``register`` makes exactly as many characters as the call asks for, and the generator's own
-twenty when it asks for none; the platform keeps them random and never shows them (ADR 0034).
+twenty when it asks for none; the platform keeps them random and never shows them (ADR 0032).
 A site whose own password field takes fewer characters than the call asked for is refused in
 the browser failure vocabulary — naming the field's limit and the length asked for — with
 nothing filled and nothing stored, because a password is never shortened to fit. The agent

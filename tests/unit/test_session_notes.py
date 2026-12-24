@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The Session's notes plane: admission, promotion, and what degrades instead.
 
-Memory belongs to the Agent Session (ADR 0022). A Run materializes a working copy and
+Memory belongs to the Agent Session (ADR 0019). A Run materializes a working copy and
 promotes its differences back; a plane that cannot take a note refuses that note and
 never evicts an older one, and no failure here reaches the Run as a failure.
 """
@@ -298,7 +298,7 @@ async def test_a_symlinked_notes_root_is_refused_rather_than_followed(tmp_path: 
 async def test_a_baseline_note_that_grows_past_the_budget_is_not_evicted(tmp_path: Path) -> None:
     """A note the plane already holds is refused when it outgrows the cap, never deleted.
 
-    Priced as a deletion it would leave memory entirely, which is the eviction ADR 0022
+    Priced as a deletion it would leave memory entirely, which is the eviction ADR 0019
     forbids: the plane refuses the new bytes and keeps the note it has.
     """
     workspace = tmp_path / "workspace"

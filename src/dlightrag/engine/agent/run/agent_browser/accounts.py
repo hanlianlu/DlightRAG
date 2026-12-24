@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Agent Accounts: the identities an Agent registers on third-party sites (ADR 0034).
+"""Agent Accounts: the identities an Agent registers on third-party sites (ADR 0032).
 
 DlightRAG makes each account's password, seals it under the deployment key ring, and fills it
 into a page by reference, so a password is never in model context. A parent Agent Session's
@@ -29,7 +29,7 @@ from dlightrag.engine.credential_reseal import SealedStore
 
 #: An account's envelope is sealed under this label, so it never opens as a Connection Grant.
 ACCOUNT_LABEL = "dlightrag-agent-account-v1"
-#: The length of a password a call does not ask one for (ADR 0034). A call that asks for one
+#: The length of a password a call does not ask one for (ADR 0032). A call that asks for one
 #: gets exactly that many characters: the length is the agent's to choose for the site it is
 #: registering on, and the platform's to keep random.
 PASSWORD_LENGTH = 20

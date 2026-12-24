@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Who changed the deployment's model configuration, and when (ADR 0127, Decision 6).
+"""Who changed the deployment's model configuration, and when (ADR 0127 §3).
 
 The audit says who moved what and when; the revisions say what was bound. It never holds a
 secret, a key tag or a response body, so a row is as safe to read as the log line written beside

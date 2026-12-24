@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What the core producers tell through the sink, and that none of them can be failed by it (ADR 0131).
+"""What the core producers tell through the sink, and that none of them can be failed by it (ADR 0042).
 
 The Schedule that the look pauses is in ``test_schedule_firing.py``; here are the rest: the owner's
 resume and delete, a goal a write leaves blocked, a Connection whose refresh found its sign-in

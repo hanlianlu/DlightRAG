@@ -32,8 +32,16 @@ _STABLE_AUTHORITIES: frozenset[ContextAuthority] = frozenset(
     {"system", "reference", "conversation", "working"}
 )
 #: Contribution authorities that belong to this Run's own user turn (folded into its
-#: ``<run_context>`` block rather than appended after tool results).
-_RUN_TURN_AUTHORITIES: frozenset[ContextAuthority] = frozenset({"workspace", "user", "environment"})
+#: ``<run_context>`` block rather than appended after tool results). Together with
+#: ``_STABLE_AUTHORITIES`` and ``"visual"``, these partition every ``ContextAuthority``.
+_RUN_TURN_AUTHORITIES: frozenset[ContextAuthority] = frozenset(
+    {"profile", "workspace", "user", "environment"}
+)
+#: Lower and upper bounds on the provider-billed proportional anchor ratio. Prevents a
+#: malformed gateway counter from deflating accounted input by more than half or more than
+#: doubling it, while scaling cleanly across both growing turns and post-compaction shrinks.
+_MIN_ANCHOR_RATIO = 0.5
+_MAX_ANCHOR_RATIO = 2.0
 
 
 def _no_memory() -> str:
@@ -153,13 +161,20 @@ class ContextAssembler:
         #: never makes one request differ from the one before it. A request composed outside a
         #: Run (the measure acceptance takes of its first) states the moment it is composed at.
         self._clock = _clock_statement(began or _utc_now(), timezone)
-        #: Provider-anchored estimator correction; see ``observe_provider_input``.
-        self._estimated_bias_tokens = 0
+        #: Provider-anchored proportional estimator correction; see ``observe_provider_input``.
+        self._anchor_ratio: float = 1.0
         self._last_measured_tokens: int | None = None
         #: Whether the last measured request carried pixel blocks. The estimator
         #: charges nothing for them by design, so their tokens would otherwise be
         #: mistaken for the text undercount the anchor exists to correct.
         self._last_measured_had_pixels = False
+
+    def _apply_anchor(self, measured: int) -> int:
+        if measured <= 0:
+            return 0
+        if self._anchor_ratio == 1.0:
+            return measured
+        return max(1, round(measured * self._anchor_ratio))
 
     def run_context_block(self) -> str:
         """The immutable ``<run_context>`` text block for this Run's own user turn.
@@ -259,7 +274,7 @@ class ContextAssembler:
         )
         self._last_measured_tokens = measured
         self._last_measured_had_pixels = carries_pixels(composed.messages)
-        return measured + self._estimated_bias_tokens
+        return self._apply_anchor(measured)
 
     def corrected_input_tokens(
         self,
@@ -269,7 +284,7 @@ class ContextAssembler:
     ) -> int:
         """Measure with the carried correction, without moving the next anchor."""
         measured = self.measure_control_input(evidence=evidence, working=working)
-        return measured + self._estimated_bias_tokens
+        return self._apply_anchor(measured)
 
     def observe_provider_input(
         self,
@@ -277,33 +292,32 @@ class ContextAssembler:
         *,
         tool_schema_tokens: int = 0,
     ) -> None:
-        """Anchor the estimator on the provider's own count for the last request.
+        """Anchor the estimator proportionally on the provider's billed input count.
 
-        The character heuristic undercounts recorded Session content by a median of
-        8% and up to 46%, and the reservation policy deliberately carries no
-        safety margin for it, so the error has to be absorbed somewhere. The
-        provider states the exact input it billed; the difference against what this
-        assembler measured for that same request is the correction carried forward.
+        The character heuristic can both undercount dense transcripts (up to ~46%) and
+        overcount code/JSON or provider-compressed turns. Carrying the ratio
+        ``billed_text / last_measured`` bounded to ``[0.5, 2.0]`` corrects both directions
+        and scales accurately when compaction shrinks the prompt instead of stranding a
+        stale additive offset.
 
         A request that carried pixels is skipped: the estimator charges no tokens
         for image blocks by design, so its gap to the provider would measure the
-        provider's image accounting rather than the text undercount. The correction
-        never exceeds the raw estimate it corrects, so one bad anchor cannot more
-        than double the accounted input. The pixel fact is read from the messages
-        this assembler composed for that request, not from the provider's counters.
+        provider's image accounting rather than text density. Malformed counters whose
+        billed text falls at or below zero are ignored.
         """
         if (
             prompt_tokens is None
             or prompt_tokens <= 0
             or self._last_measured_tokens is None
+            or self._last_measured_tokens <= 0
             or self._last_measured_had_pixels
         ):
             return
         billed_text = prompt_tokens - tool_schema_tokens
-        self._estimated_bias_tokens = min(
-            max(0, billed_text - self._last_measured_tokens),
-            self._last_measured_tokens,
-        )
+        if billed_text <= 0:
+            return
+        ratio = billed_text / self._last_measured_tokens
+        self._anchor_ratio = min(_MAX_ANCHOR_RATIO, max(_MIN_ANCHOR_RATIO, ratio))
 
     def output_allowance(
         self,
@@ -318,7 +332,7 @@ class ContextAssembler:
         base_tokens = (
             measured_tokens if measured_tokens is not None else estimate_messages_tokens(messages)
         )
-        input_tokens = base_tokens + additional_input_tokens + self._estimated_bias_tokens
+        input_tokens = self._apply_anchor(base_tokens) + additional_input_tokens
         self._check_input_tokens(input_tokens)
         return self._context_policy.output_allowance(
             self._model_profile,

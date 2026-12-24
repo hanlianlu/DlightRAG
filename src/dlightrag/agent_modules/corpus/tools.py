@@ -95,7 +95,7 @@ async def _search_corpus(
     return ToolResult.text(
         f"{content} {searched}" if searched else content,
         # The query is already the row's bounded subject; repeating it here would put the
-        # model's own words on a reader surface through a second carrier (ADR 0061).
+        # model's own words on a reader surface through a second carrier (ADR 0046).
         facts={
             "new_chunks": delta.new_chunks,
             "dropped_rows": delta.dropped_rows,

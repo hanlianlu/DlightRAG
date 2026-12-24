@@ -19,6 +19,7 @@ import {
   forgetMemory,
   getMemorySettings,
   listMemories,
+  memoryOperationIdentity,
   type MemoryOperationEvent,
   type MemoryPage,
   type MemoryRecord,
@@ -135,8 +136,8 @@ class DlSettingsMemory extends LightElement {
   #receive(event: MemoryOperationEvent, options: ReceiveOptions = {}): void {
     const {takeFocus = false, refresh = true, restored} = options;
     if (!event.live) return;
-    const identity = event.changeId || `${event.intentId || ''}:${event.operation}:${event.outcome}`;
-    if (!identity || this.#seenOperations.has(identity)) return;
+    const identity = memoryOperationIdentity(event);
+    if (this.#seenOperations.has(identity)) return;
     if (this.#seenOperations.size >= MAX_SEEN_MEMORY_OPERATIONS) {
       const oldest = this.#seenOperations.values().next().value;
       if (oldest) this.#seenOperations.delete(oldest);

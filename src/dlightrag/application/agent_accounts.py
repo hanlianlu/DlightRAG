@@ -2,7 +2,7 @@
 """Agent Accounts above the stores: what an owner manages of them in Settings.
 
 An owner sees the sites the Agent registered on, the identity it registered under, and two
-dates, switches the Agent's new sign-ups on or off, and removes an account (ADR 0034). Nothing
+dates, switches the Agent's new sign-ups on or off, and removes an account (ADR 0032). Nothing
 here reads a password: DlightRAG makes and seals each one, and no view carries it.
 """
 

@@ -57,7 +57,7 @@ class AccessAction:
     # Reading and changing the Runtime Policies. Deployment-wide like the catalogue, so a rule
     # needs every workspace, and in no preset: a policy names the people it targets.
     RUNTIME_POLICY_MANAGE = "runtime_policy.manage"
-    # Reading the deployment's Notices (ADR 0131): the Model Bindings, an operator's note. Deployment-wide
+    # Reading the deployment's Notices (ADR 0042): the Model Bindings, an operator's note. Deployment-wide
     # like the two above, so a rule needs every workspace, and only the admin preset carries it.
     DEPLOYMENT_NOTICES_READ = "deployment_notices.read"
     # Reading a protected Skill's own text where a reader is otherwise shown a placeholder: the

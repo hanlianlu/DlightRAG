@@ -40,7 +40,6 @@ const SHARED_STORES = [
   'WorkspaceStore',
   'IngestStore',
   'AttachmentStore',
-  'AnswerEventCursorStore',
   'AnswerSubmissionRegistry',
   'KeptJudgements',
   'KeptTraces',

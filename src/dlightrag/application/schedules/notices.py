@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What a Schedule tells its owner through Notices (ADR 0131 Decision 9).
+"""What a Schedule tells its owner through Notices (ADR 0042 §4).
 
 A Schedule the platform paused waits on its owner, and a Fire that failed or was refused is worth
 knowing about; so is a run that found what its owner asked to be told. The drafts are built here,
@@ -105,8 +105,8 @@ def flagged_draft(
     schedule: Schedule, fire: Fire, conversation_id: str | None, message: str
 ) -> NoticeDraft:
     """A run of the Schedule that told its owner something, pointing at the conversation it ran in.
-    The Notice holds the Schedule's name, the slot and the one line the run wrote (ADR 0131
-    Decision 16): the line is held to one line of plain text, and the words around it are the type's."""
+    The Notice holds the Schedule's name, the slot and the one line the run wrote (ADR 0042
+    §4): the line is held to one line of plain text, and the words around it are the type's."""
     return SCHEDULE_FLAGGED.draft(
         Audience.owned_by(schedule.owner_id),
         schedule.schedule_id,

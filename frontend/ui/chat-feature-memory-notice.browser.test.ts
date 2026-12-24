@@ -46,7 +46,7 @@ const SUCCEEDED = {
   presentation: {
     answer_text: 'Done.',
     parts: [{type: 'markdown', text: 'Done.', html: '<p>Done.</p>', artifact: null, evidence_image: null, inline: false}],
-    sources: [], evidence_images: [], artifacts: [], artifact_outcome: {status: 'complete', issues: []},
+    sources: [], evidence_images: [], artifacts: [], artifact_outcome: {status: 'complete', issues: []}, ended_early: null,
   },
   usage: {},
 };

@@ -23,7 +23,8 @@ class _Links(HTMLParser):
         self.hrefs: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "a":
+        # The link an outside image became is not a link the answer wrote.
+        if tag == "a" and dict(attrs).get("class") != "answer-image-link":
             href = dict(attrs).get("href")
             if href:
                 self.hrefs.append(href)

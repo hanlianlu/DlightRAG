@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Web inbox routes for Notices (ADR 0131 Decision 11): listing, summary, read receipts, Done,
+"""Web inbox routes for Notices (ADR 0042 §5): listing, summary, read receipts, Done,
 owner scoping, ``deployment_notices.read`` gating, locale rendering, CSRF double-submit, and the
 ``/web/notices/{notice_id}`` page route."""
 

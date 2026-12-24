@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What the REST and Web surfaces say about Schedules (ADR 0103): one request vocabulary, one
+"""What the REST and Web surfaces say about Schedules (ADR 0007): one request vocabulary, one
 projection, and the two reads the service does not make for them.
 
 The routes of each surface authorize the workspaces a caller names, pass the authenticated caller

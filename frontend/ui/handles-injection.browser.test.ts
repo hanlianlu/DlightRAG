@@ -9,7 +9,7 @@
 
 import {expect} from '@esm-bundle/chai';
 import type {LitElement} from 'lit';
-import type {ConversationSummary, ConversationTurn} from '../api/conversations.ts';
+import type {ConversationSummary} from '../api/conversations.ts';
 import {defineDesignSystemElements} from '../design-system/index.ts';
 import {type AppHandles, createAppHandles, productionHandles} from '../stores/app-handles.ts';
 import {judgementKey} from '../stores/kept-judgements.ts';
@@ -155,51 +155,22 @@ describe('the Features that keep what the page learned', () => {
     productionHandles().judgements.forget();
   });
 
-  it('the Chat follows a Run with the cursors of its bag, and starts submissions in its bag\'s registry', async () => {
+  it('the Chat starts submissions in its bag\'s registry', async () => {
     const bag = createAppHandles();
     const page = productionHandles();
-    const encoder = new TextEncoder();
-    let streamClosed = false;
-    window.fetch = async (input, init) => {
-      if (String(input) === '/web/api/runs/run-bag/events') {
-        // The Run says one thing and goes on: its stream stays open until the Chat lets it go.
-        return new Response(new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(encoder.encode('id: 3\nevent: token\ndata: "hello"\n\n'));
-            init?.signal?.addEventListener('abort', () => {
-              streamClosed = true;
-              controller.error(new DOMException('Aborted', 'AbortError'));
-            }, {once: true});
-          },
-        }), {status: 200, headers: {'Content-Type': 'text/event-stream'}});
-      }
+    window.fetch = async (input) => {
       if (String(input) === '/web/api/answer') return await new Promise<Response>(() => undefined);
       return Response.json({detail: 'not found'}, {status: 404});
     };
-    const running: ConversationTurn = {
-      turnId: 'turn-bag', turnNumber: 1, answerRunId: 'run-bag', submissionId: 'submission-bag',
-      status: 'running', cancelRequested: false, userText: 'Question', assistantText: '',
-      userAttachments: [], steeringMessages: [], presentation: null, usage: {}, errorKind: null,
-      errorMessage: null, answerSequence: null, feedback: null, createdAt: '2026-01-01T00:00:00Z',
-    };
     const feature = document.createElement('dl-chat-feature') as DlChatFeature;
     feature.handles = bag;
-    feature.view = {kind: 'ready', conversationId: 'conversation-bag', lineage: null, history: [running]};
+    feature.view = {kind: 'new'};
     document.body.append(feature);
-
-    await waitFor(() => bag.answerEventCursors.lastSequence('conversation-bag', 'run-bag') === 3);
-    expect(
-      page.answerEventCursors.lastSequence('conversation-bag', 'run-bag'),
-      'the position was written to the page\'s cursors, and a reconnect would replay from the start',
-    ).to.equal(0);
+    await feature.updateComplete;
 
     // A question sent from it is under way in its bag, which is the bag whose state the Chat draws.
-    feature.detachRun();
-    await waitFor(() => streamClosed);
-    feature.view = {kind: 'new'};
-    await feature.updateComplete;
     const input = feature.querySelector<HTMLTextAreaElement>('.composer-input')!;
-    input.value = 'Another question';
+    input.value = 'A question';
     input.dispatchEvent(new Event('input', {bubbles: true}));
     await feature.querySelector('dl-chat-composer')?.updateComplete;
     feature.querySelector<HTMLButtonElement>('[aria-label="Send"]')?.click();
@@ -209,6 +180,5 @@ describe('the Features that keep what the page learned', () => {
     expect(feature.submissionPending).to.equal(true);
 
     bag.submissions.dispose();
-    page.answerEventCursors.clear('conversation-bag');
   });
 });

@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Each adapter hands up the model name its server stated (ADR 0043).
+"""Each adapter hands up the model name its server stated (ADR 0039).
 
 The providers run over their real SDK clients with only the HTTP transport replaced, so the name
 read is the one a vendor's response and stream put on the wire. A tool turn carries it on the turn;

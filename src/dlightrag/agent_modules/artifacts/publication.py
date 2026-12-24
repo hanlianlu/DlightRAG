@@ -151,7 +151,7 @@ def _identify_media_type(content: bytes) -> str:
     truncated container whose header is still recognizable is admitted, and a
     viewer of bytes the browser cannot decode sees the element's own error path
     rather than a publication issue. Recorded in
-    ``docs/adr/0026-a-video-artifact-plays-and-a-video-link-is-a-card.md``.
+    ``docs/adr/0016-one-run-resource-read-surface.md``.
     """
     global _MEDIA_IDENTIFIER
     with _MEDIA_IDENTIFIER_LOCK:
@@ -244,7 +244,7 @@ class PublicationPlan:
     artifact_sources: Mapping[str, Sequence[SourceReference]] = field(default_factory=dict)
     #: What each attached root was built from, by the root's resource id: the declared source's
     #: path and its resource id. Recorded on the published product, so reopening it returns the
-    #: files that produce it again rather than only the bytes it received (ADR 0052).
+    #: files that produce it again rather than only the bytes it received (ADR 0038).
     sources_by_root: Mapping[str, tuple[DeclaredSource, ...]] = field(default_factory=dict)
 
     @property
@@ -679,7 +679,7 @@ def validate_publication(
             )
         # The files this root was built from enter its closure as if it had linked them: a
         # workbook or a Word file cannot link, so the author declares them instead. They are
-        # validated, admitted and published exactly like a linked dependency (ADR 0052).
+        # validated, admitted and published exactly like a linked dependency (ADR 0038).
         for source in declared_sources.get(relative, ()):
             if source not in children:
                 children.append(source)
@@ -1106,7 +1106,7 @@ def artifact_link(attachment: ArtifactAttachment) -> str:
     # A video is deliberately not prefixed here. Inline playback is the Answer's
     # own placement; the framework's trailing affordance for a root the Answer
     # forgot stays a card, so a player never appears in the reading column
-    # without the Model asking for one (ADR 0026).
+    # without the Model asking for one (ADR 0016).
     return f"{prefix}[{label}](artifact:{uri})"
 
 

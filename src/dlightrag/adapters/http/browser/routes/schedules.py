@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Same-origin owner-only Settings routes for Schedules (ADR 0103).
+"""Same-origin owner-only Settings routes for Schedules (ADR 0007).
 
 The same operations as the REST adapter, answering the same shapes, for the Settings page. The
 caller is the browser's signed-in owner; a Schedule that is not theirs is as unknown as one that

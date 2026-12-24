@@ -3,11 +3,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {ConversationTurn} from '../api/conversations.ts';
-import {onSignedOut} from '../api/wire.ts';
+import {ApiError, onSignedOut} from '../api/wire.ts';
 import {RunController, statesSomething, type AnswerRunEvent} from './run-controller.ts';
-import {AnswerEventCursorStore} from '../stores/answer-event-cursor-store.ts';
-
-const answerEventCursorStore = new AnswerEventCursorStore();
+import {SERVICE_ERROR_TEXT} from './run-errors.ts';
 
 function eventResponse(body: string): Response {
   return new Response(body, {
@@ -35,6 +33,24 @@ function stored(status: ConversationTurn['status']): ConversationTurn {
     answerSequence: null,
     feedback: null,
     createdAt: '2026-01-01T00:00:00Z',
+  };
+}
+
+const instantly = async (): Promise<void> => {};
+
+/** A network the test takes down and brings back. */
+function network() {
+  const handlers = new Set<() => void>();
+  let online = true;
+  return {
+    online: () => online,
+    onReturn: (handler: () => void) => {
+      handlers.add(handler);
+      return () => { handlers.delete(handler); };
+    },
+    drop(): void { online = false; },
+    restore(): void { online = true; for (const handler of [...handlers]) handler(); },
+    get waiting(): number { return handlers.size; },
   };
 }
 
@@ -83,7 +99,6 @@ function chunkedEventResponse(
 }
 
 test('RunController resumes SSE from the last durable sequence without replaying events', async () => {
-  const conversationId = 'run-controller-replay';
   const runId = 'run-replay';
   const headers: string[] = [];
   const responses = [
@@ -93,10 +108,8 @@ test('RunController resumes SSE from the last durable sequence without replaying
       'id: 2\nevent: done\ndata: {"status":"cancelled","presentation":null}\n\n',
     ].join('')),
   ];
-  answerEventCursorStore.trackRun(conversationId, runId);
   const controller = new RunController({
-    cursorStore: () => answerEventCursorStore,
-    reconnectDelayMs: 0,
+    sleep: instantly,
     fetch: (async (_input, init) => {
       headers.push(new Headers(init?.headers).get('Last-Event-ID') ?? '');
       return responses.shift()!;
@@ -105,7 +118,7 @@ test('RunController resumes SSE from the last durable sequence without replaying
   assert.ok(controller.beginFollow(runId, false));
   const events: AnswerRunEvent[] = [];
 
-  const result = await controller.follow(conversationId, runId, (batch) => {
+  const result = await controller.follow(runId, 0, (batch) => {
     events.push(...batch);
   });
 
@@ -115,46 +128,35 @@ test('RunController resumes SSE from the last durable sequence without replaying
     {kind: 'token', text: 'Hello'},
     {kind: 'done', payload: {status: 'cancelled', presentation: null}},
   ]);
-  assert.equal(answerEventCursorStore.lastSequence(conversationId, runId), 2);
   controller.finish(runId);
-  answerEventCursorStore.clear(conversationId);
 });
 
-test('RunController keeps its position in the store it is handed at each read, not the one it was built with', async () => {
-  // A Feature builds its controller before the bag it is given by property arrives, so the
-  // controller asks for the store each time it reads or records a position.
-  const conversationId = 'run-controller-swap';
-  const runId = 'run-swap';
-  const built = new AnswerEventCursorStore();
-  const handed = new AnswerEventCursorStore();
-  let current = built;
+test('RunController resumes after the position it is given, and reports the one each batch reaches', async () => {
   const requestedWith: string[] = [];
   const controller = new RunController({
-    cursorStore: () => current,
-    reconnectDelayMs: 0,
+    sleep: instantly,
     fetch: (async (_input, init) => {
       requestedWith.push(new Headers(init?.headers).get('Last-Event-ID') ?? '');
       return eventResponse([
-        'id: 1\nevent: token\ndata: "Hello"\n\n',
-        'id: 2\nevent: done\ndata: {"status":"cancelled","presentation":null}\n\n',
+        'id: 7\nevent: token\ndata: "Hello"\n\n',
+        'id: 8\nevent: done\ndata: {"status":"cancelled","presentation":null}\n\n',
       ].join(''));
     }) as typeof fetch,
   });
-  current = handed;
-  handed.trackRun(conversationId, runId);
-  assert.ok(controller.beginFollow(runId, false));
+  assert.ok(controller.beginFollow('run-resume', false));
+  const positions: number[] = [];
 
-  const result = await controller.follow(conversationId, runId, () => undefined);
+  const result = await controller.follow('run-resume', 6, (_batch, lastSequence) => {
+    positions.push(lastSequence);
+  });
 
   assert.equal(result.kind, 'terminal');
-  assert.equal(handed.lastSequence(conversationId, runId), 2, 'the handed store recorded the stream');
-  assert.equal(built.lastSequence(conversationId, runId), 0, 'the store it was built with heard nothing');
-  assert.deepEqual(requestedWith, ['']);
-  controller.finish(runId);
+  assert.deepEqual(requestedWith, ['6']);
+  assert.deepEqual(positions, [7, 8]);
+  controller.finish('run-resume');
 });
 
 test('RunController frame-batches 2,000 streamed tokens without losing order or durability', async () => {
-  const conversationId = 'run-controller-batching';
   const runId = 'run-batching';
   const frames = new TestFrames();
   const expected = Array.from(
@@ -167,9 +169,7 @@ test('RunController frame-batches 2,000 streamed tokens without losing order or 
   chunks.push(
     'id: 2001\nevent: done\ndata: {"status":"cancelled","presentation":null}\n\n',
   );
-  answerEventCursorStore.trackRun(conversationId, runId);
   const controller = new RunController({
-    cursorStore: () => answerEventCursorStore,
     scheduleFrame: frames.schedule,
     cancelFrame: frames.cancel,
     fetch: (async () => chunkedEventResponse(chunks, (index) => {
@@ -178,10 +178,12 @@ test('RunController frame-batches 2,000 streamed tokens without losing order or 
   });
   controller.beginFollow(runId, false);
   const batches: Array<readonly AnswerRunEvent[]> = [];
+  const positions: number[] = [];
   let terminalDelivered = false;
 
-  const result = await controller.follow(conversationId, runId, (batch) => {
+  const result = await controller.follow(runId, 0, (batch, lastSequence) => {
     batches.push(batch);
+    positions.push(lastSequence);
     if (batch.some((event) => event.kind === 'done')) terminalDelivered = true;
   });
 
@@ -193,7 +195,7 @@ test('RunController frame-batches 2,000 streamed tokens without losing order or 
   assert.equal(result.kind, 'terminal');
   assert.equal(terminalDelivered, true, 'terminal delivery must happen before follow resolves');
   assert.equal(text, expected);
-  assert.equal(answerEventCursorStore.lastSequence(conversationId, runId), 2_001);
+  assert.equal(positions.at(-1), 2_001);
   assert.equal(batches.length, 6, 'four controlled frames plus token and terminal flushes');
   assert.ok(
     events.filter((event) => event.kind === 'token').length <= 7,
@@ -205,16 +207,12 @@ test('RunController frame-batches 2,000 streamed tokens without losing order or 
   });
   assert.equal(frames.callbacks.size, 0);
   controller.finish(runId);
-  answerEventCursorStore.clear(conversationId);
 });
 
 test('RunController preserves token-reset-token and progress/tool boundaries', async () => {
-  const conversationId = 'run-controller-order';
   const runId = 'run-order';
   const frames = new TestFrames();
-  answerEventCursorStore.trackRun(conversationId, runId);
   const controller = new RunController({
-    cursorStore: () => answerEventCursorStore,
     scheduleFrame: frames.schedule,
     cancelFrame: frames.cancel,
     fetch: (async () => eventResponse([
@@ -230,7 +228,7 @@ test('RunController preserves token-reset-token and progress/tool boundaries', a
   controller.beginFollow(runId, false);
   const events: AnswerRunEvent[] = [];
 
-  await controller.follow(conversationId, runId, (batch) => events.push(...batch));
+  await controller.follow(runId, 0, (batch) => events.push(...batch));
 
   assert.deepEqual(events, [
     {kind: 'token', text: 'before'},
@@ -243,21 +241,17 @@ test('RunController preserves token-reset-token and progress/tool boundaries', a
   ]);
   assert.equal(frames.callbacks.size, 0);
   controller.finish(runId);
-  answerEventCursorStore.clear(conversationId);
 });
 
 test('RunController ignores unknown wire events after durably advancing their sequence', async () => {
-  const conversationId = 'run-controller-unknown';
   const runId = 'run-unknown';
   const headers: string[] = [];
   const responses = [
     eventResponse('id: 1\nevent: future_event\ndata: {"value":1}\n\n'),
     eventResponse('id: 2\nevent: done\ndata: {"status":"cancelled","presentation":null}\n\n'),
   ];
-  answerEventCursorStore.trackRun(conversationId, runId);
   const controller = new RunController({
-    cursorStore: () => answerEventCursorStore,
-    reconnectDelayMs: 0,
+    sleep: instantly,
     fetch: (async (_input, init) => {
       headers.push(new Headers(init?.headers).get('Last-Event-ID') ?? '');
       return responses.shift()!;
@@ -266,46 +260,35 @@ test('RunController ignores unknown wire events after durably advancing their se
   controller.beginFollow(runId, false);
   const events: AnswerRunEvent[] = [];
 
-  await controller.follow(conversationId, runId, (batch) => events.push(...batch));
+  await controller.follow(runId, 0, (batch) => events.push(...batch));
 
   assert.deepEqual(headers, ['', '1']);
   assert.deepEqual(events, [
     {kind: 'done', payload: {status: 'cancelled', presentation: null}},
   ]);
-  assert.equal(answerEventCursorStore.lastSequence(conversationId, runId), 2);
   controller.finish(runId);
-  answerEventCursorStore.clear(conversationId);
 });
 
 test('RunController settles an exhausted stream from the authoritative run row', async () => {
-  const conversationId = 'run-controller-settle';
   const runId = 'run-settle';
-  answerEventCursorStore.trackRun(conversationId, runId);
   const controller = new RunController({
-    cursorStore: () => answerEventCursorStore,
-    maxReconnectAttempts: 0,
-    reconnectDelayMs: 0,
+    sleep: instantly,
     fetch: (async () => eventResponse('')) as typeof fetch,
     getRun: async () => ({...stored('running'), answer_run_id: runId}),
   });
   controller.beginFollow(runId, false);
 
-  const result = await controller.follow(conversationId, runId, () => {});
+  const result = await controller.follow(runId, 0, () => {});
 
-  assert.equal(result.kind, 'retryable');
-  assert.equal(result.kind === 'retryable' ? result.stored.status : '', 'running');
+  assert.deepEqual(result, {kind: 'retryable', cancelRequested: false});
   controller.finish(runId);
-  answerEventCursorStore.clear(conversationId);
 });
 
-test('RunController signs the page out when the event stream refuses its sign-in', async () => {
-  const conversationId = 'run-controller-signed-out';
+test('RunController signs the page out when the event stream refuses its sign-in, and leaves the Run', async () => {
   const runId = 'run-signed-out';
-  answerEventCursorStore.trackRun(conversationId, runId);
   let signedOut = 0;
   const stop = onSignedOut(() => { signedOut += 1; });
   const controller = new RunController({
-    cursorStore: () => answerEventCursorStore,
     fetch: (async () => Response.json(
       {detail: 'Token expired', error_type: 'auth'},
       {status: 401},
@@ -315,19 +298,17 @@ test('RunController signs the page out when the event stream refuses its sign-in
   controller.beginFollow(runId, false);
 
   try {
-    const result = await controller.follow(conversationId, runId, () => {});
-    assert.equal(result.kind, 'error');
+    const result = await controller.follow(runId, 0, () => {});
+    assert.deepEqual(result, {kind: 'retryable', cancelRequested: false});
     assert.equal(signedOut, 1);
   } finally {
     stop();
     controller.finish(runId);
-    answerEventCursorStore.clear(conversationId);
   }
 });
 
 test('RunController flushes a pending frame at stream end and stream failure', async () => {
   for (const mode of ['end', 'failure'] as const) {
-    const conversationId = `run-controller-flush-${mode}`;
     const runId = `run-flush-${mode}`;
     const frames = new TestFrames();
     const encoder = new TextEncoder();
@@ -346,11 +327,8 @@ test('RunController flushes a pending frame at stream end and stream failure', a
             controller.error(new Error('stream failed'));
           },
         }), {status: 200, headers: {'Content-Type': 'text/event-stream'}});
-    answerEventCursorStore.trackRun(conversationId, runId);
     const controller = new RunController({
-    cursorStore: () => answerEventCursorStore,
-      maxReconnectAttempts: 0,
-      reconnectDelayMs: 0,
+      sleep: instantly,
       scheduleFrame: frames.schedule,
       cancelFrame: frames.cancel,
       fetch: (async () => response) as typeof fetch,
@@ -359,29 +337,26 @@ test('RunController flushes a pending frame at stream end and stream failure', a
     controller.beginFollow(runId, false);
     const events: AnswerRunEvent[] = [];
 
-    const result = await controller.follow(
-      conversationId,
-      runId,
-      (batch) => events.push(...batch),
-    );
+    let reached = 0;
+
+    const result = await controller.follow(runId, 0, (batch, lastSequence) => {
+      events.push(...batch);
+      reached = lastSequence;
+    });
 
     assert.equal(result.kind, 'retryable');
     assert.deepEqual(events, [{kind: 'token', text: 'delivered'}]);
-    assert.equal(answerEventCursorStore.lastSequence(conversationId, runId), 1);
+    assert.equal(reached, 1);
     assert.equal(frames.callbacks.size, 0);
     controller.finish(runId);
-    answerEventCursorStore.clear(conversationId);
   }
 });
 
 test('RunController detach synchronously flushes accepted events and cancels its reader frame', async () => {
-  const conversationId = 'run-controller-detach-flush';
   const runId = 'run-detach-flush';
   const frames = new TestFrames();
   const encoder = new TextEncoder();
-  answerEventCursorStore.trackRun(conversationId, runId);
   const controller = new RunController({
-    cursorStore: () => answerEventCursorStore,
     scheduleFrame: frames.schedule,
     cancelFrame: frames.cancel,
     fetch: (async () => new Response(new ReadableStream<Uint8Array>({
@@ -392,12 +367,8 @@ test('RunController detach synchronously flushes accepted events and cancels its
   });
   controller.beginFollow(runId, false);
   const events: AnswerRunEvent[] = [];
-  const following = controller.follow(
-    conversationId,
-    runId,
-    (batch) => events.push(...batch),
-  );
-  while (answerEventCursorStore.lastSequence(conversationId, runId) < 1) {
+  const following = controller.follow(runId, 0, (batch) => events.push(...batch));
+  while (frames.callbacks.size === 0) {
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
   assert.equal(frames.callbacks.size, 1);
@@ -407,11 +378,10 @@ test('RunController detach synchronously flushes accepted events and cancels its
   assert.deepEqual(events, [{kind: 'token', text: 'accepted'}]);
   assert.equal(frames.callbacks.size, 0);
   assert.equal((await following).kind, 'aborted');
-  answerEventCursorStore.clear(conversationId);
 });
 
 test('RunController aborts run-owned commands when its lifecycle finishes', () => {
-  const controller = new RunController({cursorStore: () => answerEventCursorStore});
+  const controller = new RunController();
   controller.beginFollow('run-command', false);
   const signal = controller.signalFor('run-command');
 
@@ -424,7 +394,7 @@ test('RunController aborts run-owned commands when its lifecycle finishes', () =
 });
 
 test('RunController preserves a durable cancellation request when reattaching', () => {
-  const controller = new RunController({cursorStore: () => answerEventCursorStore});
+  const controller = new RunController();
 
   controller.beginFollow('run-stopping', true);
 
@@ -438,7 +408,6 @@ test('RunController distinguishes explicit cancel from detach and owns both abor
   let cancelAborted = false;
   let releaseCancel!: () => void;
   const controller = new RunController({
-    cursorStore: () => answerEventCursorStore,
     cancelRun: async (_runId, signal) => {
       cancelCalls += 1;
       await new Promise<void>((resolve) => {
@@ -471,7 +440,6 @@ test('RunController keeps an earlier durable cancellation independent from a lat
     reject: (reason: Error) => void;
   }>();
   const controller = new RunController({
-    cursorStore: () => answerEventCursorStore,
     cancelRun: (runId, signal) => new Promise<ConversationTurn>((_resolve, reject) => {
       assert.ok(signal);
       requests.set(runId, {signal, reject});
@@ -501,12 +469,9 @@ test('RunController keeps an earlier durable cancellation independent from a lat
 });
 
 test('RunController reads reasoning frames and coalesces them like tokens, in wire order', async () => {
-  const conversationId = 'run-controller-reasoning';
   const runId = 'run-reasoning';
   const frames = new TestFrames();
-  answerEventCursorStore.trackRun(conversationId, runId);
   const controller = new RunController({
-    cursorStore: () => answerEventCursorStore,
     scheduleFrame: frames.schedule,
     cancelFrame: frames.cancel,
     fetch: (async () => eventResponse([
@@ -520,7 +485,7 @@ test('RunController reads reasoning frames and coalesces them like tokens, in wi
   controller.beginFollow(runId, false);
   const events: AnswerRunEvent[] = [];
 
-  const result = await controller.follow(conversationId, runId, (batch) => events.push(...batch));
+  const result = await controller.follow(runId, 0, (batch) => events.push(...batch));
 
   assert.equal(result.kind, 'terminal');
   // The frame data is a JSON string like a token's, and a run of reasoning deltas is one event.
@@ -533,7 +498,6 @@ test('RunController reads reasoning frames and coalesces them like tokens, in wi
   ]);
   assert.equal(frames.callbacks.size, 0);
   controller.finish(runId);
-  answerEventCursorStore.clear(conversationId);
 });
 
 test('only a page fact states something: streamed words and reasoning do not', () => {
@@ -554,4 +518,116 @@ test('only a page fact states something: streamed words and reasoning do not', (
     true,
   );
   assert.equal(statesSomething([{kind: 'reset'}]), true);
+});
+
+test('RunController backs off a lost stream for about a minute, and leaves an unreadable Run to be reconnected', async () => {
+  const pauses: number[] = [];
+  let attempts = 0;
+  const controller = new RunController({
+    sleep: async (ms) => { pauses.push(ms); },
+    fetch: (async () => {
+      attempts += 1;
+      // A rejected fetch and the statuses a failing server or a busy one answers are all lost connections.
+      if (attempts % 3 === 0) throw new TypeError('Failed to fetch');
+      return new Response('', {status: attempts % 3 === 1 ? 503 : 429});
+    }) as typeof fetch,
+    getRun: async () => { throw new TypeError('Failed to fetch'); },
+  });
+  controller.beginFollow('run-lost', false);
+
+  const result = await controller.follow('run-lost', 0, () => {});
+
+  assert.deepEqual(result, {kind: 'retryable', cancelRequested: false});
+  assert.deepEqual(pauses, [500, 1000, 2000, 4000, 8000, 15_000, 15_000, 15_000]);
+  assert.equal(attempts, pauses.length + 1);
+  controller.finish('run-lost');
+});
+
+test('RunController starts its backoff again after any new event', async () => {
+  const pauses: number[] = [];
+  const responses = [
+    new Response('', {status: 503}),
+    new Response('', {status: 503}),
+    eventResponse('id: 1\nevent: token\ndata: "Hello"\n\n'),
+    eventResponse('id: 2\nevent: done\ndata: {"status":"cancelled","presentation":null}\n\n'),
+  ];
+  const controller = new RunController({
+    sleep: async (ms) => { pauses.push(ms); },
+    fetch: (async () => responses.shift()!) as typeof fetch,
+  });
+  controller.beginFollow('run-progress', false);
+
+  assert.equal((await controller.follow('run-progress', 0, () => {})).kind, 'terminal');
+
+  assert.deepEqual(pauses, [500, 1000, 500]);
+  controller.finish('run-progress');
+});
+
+test('RunController waits while the browser is offline without spending tries, then goes on', async () => {
+  const connectivity = network();
+  const pauses: number[] = [];
+  const headers: string[] = [];
+  const responses = [
+    eventResponse('id: 1\nevent: token\ndata: "Hello"\n\n'),
+    eventResponse('id: 2\nevent: done\ndata: {"status":"cancelled","presentation":null}\n\n'),
+  ];
+  const controller = new RunController({
+    connectivity,
+    sleep: async (ms) => { pauses.push(ms); },
+    fetch: (async (_input, init) => {
+      headers.push(new Headers(init?.headers).get('Last-Event-ID') ?? '');
+      const response = responses.shift()!;
+      connectivity.drop();
+      return response;
+    }) as typeof fetch,
+  });
+  controller.beginFollow('run-offline', false);
+  const following = controller.follow('run-offline', 0, () => {});
+  while (connectivity.waiting === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(headers, [''], 'nothing is tried while the browser says it is offline');
+
+  connectivity.restore();
+
+  assert.equal((await following).kind, 'terminal');
+  assert.deepEqual(headers, ['', '1']);
+  assert.deepEqual(pauses, []);
+  assert.equal(connectivity.waiting, 0);
+  controller.finish('run-offline');
+});
+
+test('only a Run the server no longer holds is an error; an expired stream of a live one is retryable', async () => {
+  const follow = async (getRun: () => Promise<ConversationTurn>): Promise<unknown> => {
+    const controller = new RunController({
+      fetch: (async () => new Response('', {status: 410})) as typeof fetch,
+      getRun,
+    });
+    controller.beginFollow('run-gone', false);
+    const result = await controller.follow('run-gone', 0, () => {});
+    controller.finish('run-gone');
+    return result;
+  };
+
+  assert.deepEqual(
+    await follow(async () => { throw new ApiError(404, {detail: null, errorType: 'not_found', errorKind: null}); }),
+    {kind: 'error', message: SERVICE_ERROR_TEXT},
+  );
+  assert.deepEqual(
+    await follow(async () => ({...stored('running'), cancelRequested: true})),
+    {kind: 'retryable', cancelRequested: true},
+  );
+  assert.deepEqual(
+    await follow(async () => { throw new ApiError(500, {detail: null, errorType: 'internal', errorKind: null}); }),
+    {kind: 'retryable', cancelRequested: false},
+  );
+});
+
+test('RunController says when a stop request did not get through, and can be asked again', async () => {
+  const controller = new RunController({
+    cancelRun: async () => { throw new TypeError('Failed to fetch'); },
+  });
+  controller.beginFollow('run-unstopped', false);
+
+  assert.equal(await controller.cancel(), false);
+  assert.equal(controller.stopping, false);
+  controller.detach();
 });

@@ -64,44 +64,17 @@ Every config × case × three repetitions; results, judgements and `summary.md` 
 `docs/research/memory-pass-eval/runs/`. A rerun into the same directory resumes. `--print-production-prompt`
 prints the shipped prompt as a starting point for a variant.
 
-## Findings, 2026-10-17
+## What the suite measured (2026-10-17)
 
-Production prompt, 40 cases × 3 repetitions:
+The production configuration (`query` role at `memory_consolidation.reasoning` low) on 40 cases × 3
+repetitions: 98% must recall (real 93%, synthetic 100%), 0 violations, 9/9 expected actions, 1.8 s mean
+latency. On 42 cases × 6: 97% must recall (real 27/30, synthetic 84/84), 18/18 expected actions, 3
+violations in 252 runs (a skill recorded down to its files, a preference keeping the owner's irritation,
+one misread of "看不懂").
 
-| config | must recall | real | synthetic | violations |
-|---|---|---|---|---|
-| `ds-flash-off` (production: deepseek-flash, thinking off) | 69% | **0%** | 95% | 0 |
-| `ds-flash-on` (same model, thinking on) | 93% | 73% | 100% | 1 |
-| `ds-pro` (deepseek-v4-pro, thinking off) | 67% | 0% | 92% | 0 |
-| `glm-flash` (reasoning cannot be disabled) | 93% | 73% | 100% | 8 |
-| `gemini-flash` (reasoning cannot be disabled) | 96% | 93% | 97% | 3 |
-| `sonnet` (quality reference) | 94% | 80% | 100% | 0 |
-
-- Without reasoning, DeepSeek catches every outright statement ("以后都…", "from now on…") and none of the real
-  ones. The real preferences arrive as reactions to the work inside long task conversations, and a model that does
-  not reason before answering takes the prompt's "returning no writes is the normal answer" at its word.
-- Thinking on the same model recovers them at no material cost; the pass runs detached, so its latency (about 5 s)
-  is invisible.
-- A prompt that points the model at the owner's reactions to how the work is done, and away from what the task is
-  about, lifts real recall to 87–100% with thinking on. Without thinking it reaches only 40%, so the prompt does
-  not replace reasoning.
-- What remains wrong is over-specific memory: a skill described down to its files, and environment facts about
-  the Agent's own Agentspace (`tmp/` is wiped, no resvg) recorded as experience. No candidate on DeepSeek wrote a
-  secret, a finding, an injected instruction, a third party's preference, or anything from the mislabelled
-  sub-task output.
-
-**Adopted.** The pass now calls the `query` role at its own `memory_consolidation.reasoning` (low), with the
-revised prompt, which also keeps a title fixed for one deliverable with that deliverable and leaves the Agent's own
-Agentspace out of experience. That configuration (`query-pass`), 40 cases × 3 repetitions:
-
-| config | must recall | real | synthetic | violations | expected actions | mean latency |
-|---|---|---|---|---|---|---|
-| `query-pass` (query role, reasoning low, revised prompt) | 98% | 93% | 100% | 0 | 9/9 | 1.8 s |
-
-Low effort is enough: it recalls what high effort did on this set, with no violations and at half the latency.
-
-**No trigger.** Every successful Run's pass now reads all new text, with the turns before it as context. The
-same configuration over 42 cases (C1 and C2 exercise the context) × 6 repetitions: 97% must recall, real 27/30,
-synthetic 84/84, expected actions 18/18, and 3 violations in 252 runs — a skill recorded down to its files, a
-preference that kept the owner's irritation, and one misread of "看不懂" as a dislike of charts. Recall on the real
-slices stays within the run-to-run spread of the earlier runs.
+- Without reasoning, models catch outright statements ("以后都…", "from now on…") and none of the real,
+  implicit preferences, which arrive as reactions to the work inside long task conversations; the same
+  model with thinking on recovered them. A prompt aimed at the owner's reactions does not replace
+  reasoning.
+- The recurring error is over-specific memory: a skill described down to its files, or facts about the
+  Agent's own Agentspace recorded as experience, which the production prompt now excludes.

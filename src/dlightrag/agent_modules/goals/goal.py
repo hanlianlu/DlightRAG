@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The durable objective a Session carries across Rounds (ADR 0077).
+"""The durable objective a Session carries across Rounds (ADR 0007).
 
 A goal is harness state, not Skill state: one goal per Session, every mutation a
 compare-and-set on ``revision``, and the transitions the reference shape prescribes

@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Notice types: typed parameters, who a Notice is for, and its words in each locale (ADR 0131
-Decision 2).
+"""Notice types: typed parameters, who a Notice is for, and its words in each locale (ADR 0042
+ §4).
 
 A type is one ``NoticeType`` registered at composition. A Notice stores its parameters and never
 its words: the words are templates over the parameters' fields, rendered by the server in the

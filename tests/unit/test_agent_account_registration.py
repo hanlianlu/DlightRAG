@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """A Run's browser may register only if the Run was accepted able to, and its deployment
-still allows it (ADR 0034).
+still allows it (ADR 0032).
 
 Each test accepts a Run for an owner and executes it with a real ``AnswerExecutor`` until its
 model is first called, so what is observed is the tools the model is offered, or that the Run is

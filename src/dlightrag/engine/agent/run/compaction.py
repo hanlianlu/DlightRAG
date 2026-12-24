@@ -27,6 +27,7 @@ from dlightrag.engine.agent.session.entries import (
 from dlightrag.engine.agent.session.fold import (
     compaction_starts,
     fold_entries,
+    project_session_messages,
     select_compaction_boundary,
 )
 from dlightrag.engine.agent.session.ids import EntryId, ProjectionId
@@ -77,7 +78,7 @@ class CompactionOutcome:
     """What one committed compaction covered, for the operator trace.
 
     ``call`` is the summarizer call that wrote the summary, which the entry that commits the
-    projection records (ADR 0043). It is the call of this attempt alone: an earlier attempt that
+    projection records (ADR 0039). It is the call of this attempt alone: an earlier attempt that
     failed left no projection and no record.
     """
 
@@ -384,15 +385,6 @@ class CompactionCoordinator:
         retained_elided = tuple(
             entry_id for entry_id in previous.elided_entry_ids if entry_id in retained_ids
         )
-        accounted_after = self._estimate_retained(
-            entries, first_retained, summary_json, elided=frozenset(retained_elided)
-        )
-        estimated_before = self._estimate_retained(
-            entries,
-            previous.first_retained_sequence,
-            previous.summary,
-            elided=previous_elided,
-        )
         candidate = ContextProjection(
             projection_id=ProjectionId.new(),
             first_retained_sequence=first_retained,
@@ -403,6 +395,8 @@ class CompactionCoordinator:
             source_digest=source_digest,
             elided_entry_ids=retained_elided,
         )
+        accounted_after = estimate_messages_tokens(project_session_messages(entries, candidate))
+        estimated_before = estimate_messages_tokens(project_session_messages(entries, previous))
         violation = validate_projection_commit(
             previous,
             candidate,
@@ -465,26 +459,6 @@ class CompactionCoordinator:
         if len(candidates) < MICRO_COMPACT_MIN_CANDIDATES:
             return None
         new_elided = (*previous.elided_entry_ids, *(entry.entry_id for entry in candidates))
-        new_elided_set = frozenset(new_elided)
-        estimated_before = self._estimate_retained(
-            entries,
-            previous.first_retained_sequence,
-            previous.summary,
-            elided=previous_elided,
-        )
-        estimated_after = self._estimate_retained(
-            entries,
-            previous.first_retained_sequence,
-            previous.summary,
-            elided=new_elided_set,
-        )
-        freed = estimated_before - estimated_after
-        trigger = self._context_policy.compaction_trigger(self._model_profile)
-        min_freed = min(2_048, max(256, int(trigger * 0.05)))
-        if freed < max(min_freed, int(estimated_before * _MICRO_COMPACT_MIN_FRACTION)):
-            return None
-        if accounted_before > trigger and accounted_before - freed > trigger:
-            return None
         candidate = ContextProjection(
             projection_id=ProjectionId.new(),
             first_retained_sequence=previous.first_retained_sequence,
@@ -495,6 +469,15 @@ class CompactionCoordinator:
             source_digest=previous.source_digest,
             elided_entry_ids=new_elided,
         )
+        estimated_before = estimate_messages_tokens(project_session_messages(entries, previous))
+        estimated_after = estimate_messages_tokens(project_session_messages(entries, candidate))
+        freed = estimated_before - estimated_after
+        trigger = self._context_policy.compaction_trigger(self._model_profile)
+        min_freed = min(2_048, max(256, int(trigger * 0.05)))
+        if freed < max(min_freed, int(estimated_before * _MICRO_COMPACT_MIN_FRACTION)):
+            return None
+        if accounted_before > trigger and accounted_before - freed > trigger:
+            return None
         if (
             validate_projection_commit(
                 previous,
@@ -634,27 +617,6 @@ class CompactionCoordinator:
                 break
             end = boundary
         return tuple(target[:end]) if end > 0 else None
-
-    def _estimate_retained(
-        self,
-        entries: Sequence[SessionEntry],
-        first_retained: int,
-        summary_json: str | None,
-        *,
-        elided: frozenset[EntryId] = frozenset(),
-    ) -> int:
-        retained = [entry for entry in entries if entry.sequence >= first_retained]
-        total = estimate_messages_tokens(fold_entries(retained, elided=elided))
-        if summary_json is not None:
-            total += estimate_messages_tokens(
-                [
-                    {
-                        "role": "user",
-                        "content": render_compaction_summary(summary_json),
-                    }
-                ]
-            )
-        return total
 
 
 def _tool_result_payload_chars(entry: ToolResultMessageEntry) -> int:

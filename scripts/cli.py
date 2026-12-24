@@ -175,6 +175,15 @@ def _format_evidence_image(source_ref: str, label: str, url: str) -> str:
     return f"{text} {_openable(url)}" if url else text
 
 
+_ENDED_EARLY_NOTICES = {
+    "repeated_call_loop": (
+        "This answer was ended early: the agent kept repeating the same steps "
+        "without getting anything new."
+    ),
+    "turn_budget_exhausted": "This answer was ended early: the Run reached its limit of steps.",
+}
+
+
 def _render_answer_for_terminal(data: AnswerResult) -> str:
     """Print whole source once and a distinct, deduplicated resource catalogue."""
     resources: list[str] = []
@@ -213,7 +222,9 @@ def _render_answer_for_terminal(data: AnswerResult) -> str:
     rendered = data.answer.strip()
     if resources:
         rendered += "\n\nResources:\n" + "\n".join(resources)
-    return rendered.strip() or "(no answer)"
+    rendered = rendered.strip() or "(no answer)"
+    notice = _ENDED_EARLY_NOTICES.get(data.ended_early or "")
+    return f"{notice}\n\n{rendered}" if notice else rendered
 
 
 # ═══════════════════════════════════════════════════════════════════

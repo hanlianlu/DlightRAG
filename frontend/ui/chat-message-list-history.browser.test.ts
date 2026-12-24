@@ -17,7 +17,7 @@ it('Message List anchors the completed turn at its latest user question', async 
   const list = document.createElement('dl-chat-message-list') as DlChatMessageList;
   const earlier: ChatTurnView = {
     id: 'turn-earlier', userText: 'Earlier question', runId: 'run-earlier', state: 'succeeded',
-    userAttachments: [], streamText: presentation.answerText, processEntries: [],
+    userAttachments: [], streamText: presentation.answerText, lastEventSequence: 0, processEntries: [],
     presentation, usage: {},
     error: null, activity: null, cancelRequested: false,
     steeringMessages: [],
@@ -74,7 +74,7 @@ it('Message List bounds steering wrappers within one retained turn', async () =>
   const list = document.createElement('dl-chat-message-list') as DlChatMessageList;
   const turn: ChatTurnView = {
     id: 'turn-steered', userText: 'Steer repeatedly', runId: 'run-steered', state: 'streaming',
-    userAttachments: [], streamText: 'Working', processEntries: [],
+    userAttachments: [], streamText: 'Working', lastEventSequence: 0, processEntries: [],
     presentation: null, usage: {},
     error: null, activity: null, cancelRequested: false,
     steeringMessages: Array.from({length: 51}, (_, index) => `Steering ${index}`),
@@ -119,6 +119,7 @@ it('Message List exposes child-agent progress and roster intent through public s
     runId: 'run-with-child',
     state: 'streaming',
     streamText: 'Working',
+    lastEventSequence: 0,
     processEntries: [{kind: 'tool', row: childRow}],
     presentation: null,
     usage: {},
@@ -168,6 +169,7 @@ it('Message List announces image state and prunes it with the owning turns', asy
     runId: 'run-image',
     state: 'succeeded',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation,
     usage: {},
@@ -315,6 +317,7 @@ it('Message List revokes live attachment URLs when a turn is evicted', async () 
       thumbnailUrl: null, label: 'notes.md',
     }],
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation: null, usage: {}, error: null, activity: null,
     cancelRequested: false, steeringMessages: [],

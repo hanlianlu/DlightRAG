@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Web Push RFC 8291 encryption and RFC 8292 VAPID signing adapter (ADR 0131 Decision 12).
+"""Web Push RFC 8291 encryption and RFC 8292 VAPID signing adapter (ADR 0042 §5).
 
 Uses ``pywebpush`` (``http-ece`` + ``cryptography``) and ``py-vapid`` for all cryptographic
 operations, and ``httpx.AsyncClient`` (with redirects disabled) for outbound HTTPS delivery so

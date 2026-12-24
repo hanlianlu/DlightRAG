@@ -9,8 +9,9 @@
  * It reads three ways. A turn that was already answered when the page opened is read once, when it is first
  * drawn. A Run this page watched being answered is read again after it settles, at a short backoff, until the
  * pass has reported or the last try has passed: the pass runs detached and takes as long as its model does, so
- * nothing in the Run says when it ends. And a live memory event for a running turn says the Agent wrote,
- * which is read as soon as the Run settles. No try is made while the page is hidden; the one that fell due
+ * nothing in the Run says when it ends. And a memory event for a running turn says the Agent wrote,
+ * which is read as soon as the Run settles; the store keeps which events the page has been told, since a
+ * stream read again from its start tells them again. No try is made while the page is hidden; the one that fell due
  * is made when it is shown again.
  *
  * The list the server returns is the records still active, so a record the reader took back is gone from the
@@ -18,7 +19,12 @@
  * the reader's hand.
  */
 
-import {listRunMemoryChanges, type RunMemoryChange} from '../api/memory.ts';
+import {
+  listRunMemoryChanges,
+  type MemoryOperationEvent,
+  memoryOperationIdentity,
+  type RunMemoryChange,
+} from '../api/memory.ts';
 import {Store} from './base.ts';
 
 /** Milliseconds after a Run is seen to settle at which the notice looks again for what the pass learned. */
@@ -67,6 +73,8 @@ interface RunNotice {
   live: boolean;
   /** The Run's own agent wrote to memory while it ran. */
   agentWrote: boolean;
+  /** The memory operations of the Run the page has been told. */
+  readonly heard: Set<string>;
   announced: boolean;
   watch: Watch | null;
 }
@@ -113,9 +121,16 @@ export class MemoryNotices extends Store {
     void this.#look(runId, notice).finally(() => { notice.reading = false; });
   }
 
-  /** The Run's own agent wrote to memory while it ran: read once it has settled, without waiting for the pass. */
-  noteAgentWrote(runId: string): void {
-    this.#notice(runId).agentWrote = true;
+  /** A memory operation the Run's stream stated: whether the page is hearing of it for the first time, which is
+   *  when to announce it. A Run whose own agent changed memory is read once it has settled, without waiting for
+   *  the pass. */
+  noteOperation(runId: string, operation: MemoryOperationEvent): boolean {
+    const notice = this.#notice(runId);
+    const identity = memoryOperationIdentity(operation);
+    if (notice.heard.has(identity)) return false;
+    notice.heard.add(identity);
+    if (operation.outcome === 'changed') notice.agentWrote = true;
+    return true;
   }
 
   /** The Run just settled with an answer on this page: look for what it left, and keep looking for the pass. */
@@ -175,7 +190,8 @@ export class MemoryNotices extends Store {
     let notice = this.#notices.get(runId);
     if (!notice) {
       notice = {
-        changes: NONE, read: false, reading: false, live: false, agentWrote: false, announced: false, watch: null,
+        changes: NONE, read: false, reading: false, live: false, agentWrote: false, heard: new Set(),
+        announced: false, watch: null,
       };
       this.#notices.set(runId, notice);
     }

@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A Session's current Goal in PostgreSQL (ADR 0077).
+"""A Session's current Goal in PostgreSQL (ADR 0007).
 
 One row per Agent Session, cascading with the Session like its notes. The row is the whole
 durable goal: objective, phase, round cap and rounds started. Every mutation is a compare-and-set

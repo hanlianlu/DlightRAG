@@ -136,7 +136,7 @@ class _RunApplication:
         )
         self.created: list[dict[str, Any]] = []
         self.cancelled: list[str] = []
-        #: The view each observation was read through, which is the caller's (ADR 0061).
+        #: The view each observation was read through, which is the caller's (ADR 0046).
         self.readers: list[Any] = []
         self.subscriptions: list[dict[str, Any]] = []
         self.record: RunRecord | None = _record()

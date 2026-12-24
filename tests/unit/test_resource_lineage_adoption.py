@@ -267,7 +267,7 @@ async def test_reading_a_published_product_decodes_it_without_a_stored_view() ->
 
     A convertible document needs the earlier Run's own view because reading it here
     would convert it again; a Markdown report has no conversion route, so demanding a
-    view would refuse the one call ADR 0023 teaches.
+    view would refuse the one call ADR 0016 teaches.
     """
     lineage = Loader(adopted_product())
     async with ResourceRegistry() as registry:
@@ -1155,7 +1155,7 @@ async def test_a_suffixless_pdf_viewed_then_read_is_offered_its_pages(monkeypatc
 
 
 def test_the_manifest_leaves_an_earlier_resource_id_to_adoption() -> None:
-    """The manifest must not forbid the read lineage adoption exists to serve (ADR 0013)."""
+    """The manifest must not forbid the read lineage adoption exists to serve (ADR 0016)."""
     text = _resource_manifest_context(
         (ResourceManifestEntry("res-now", "report.pdf", "application/pdf", "bytes", 20),)
     )
@@ -1169,7 +1169,7 @@ async def test_what_a_product_was_built_from_survives_its_adoption(tmp_path) -> 
 
     The declaration rides on the published product's Resource row; adopting the product must
     carry it into this Run's Resource, or the tool that reopens the file can restore the file
-    and not the program that produced it (ADR 0052).
+    and not the program that produced it (ADR 0038).
     """
     document = adopted_document(with_snapshot=False)
     lineage = Loader(

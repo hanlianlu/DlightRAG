@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """What a step records of the call that made it: the allowlist, the digests, the timings and the
-shape (ADR 0043).
+shape (ADR 0039).
 
 The wrappers are driven over a scripted provider that records what it is sent, and every claim a
 step makes is checked against that record: the model, the sampling and output limits, the

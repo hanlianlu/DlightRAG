@@ -505,6 +505,7 @@ async function answerHosts(): Promise<[chat: HTMLElement, canvas: HTMLElement]> 
     runId: 'run-1',
     state: 'succeeded',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation: answerPresentation,
     usage: {},
@@ -824,6 +825,7 @@ it('wraps an unbroken query and an unbroken answer inside the chat column', asyn
     runId: 'run-1',
     state: 'succeeded',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation: {
       ...answerPresentation,

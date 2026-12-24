@@ -2,21 +2,24 @@
 """Tests for AI-owned completion streaming behavior."""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager, nullcontext
-from datetime import datetime
-from typing import Any
+from datetime import date, datetime
+from typing import Annotated, Any, Literal
 from unittest.mock import AsyncMock
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from dlightrag.engine.ai.capacity import ModelProfile
-from dlightrag.engine.ai.completion import CompletionModel, structured_response_format
+from dlightrag.engine.ai.completion import CompletionModel
+from dlightrag.engine.ai.fingerprints import model_invocation_fingerprint
 from dlightrag.engine.ai.reasoning import ReasoningLevels, ReasoningProfile
 from dlightrag.engine.ai.response_policy import ResponseRequestError
 from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.ai.structured import StructuredOutput
+from dlightrag.engine.ai.structured_transport import StructuredTransport
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 
 
@@ -330,6 +333,10 @@ class _Verdict(BaseModel):
 _VERDICT_OUTPUT = StructuredOutput(name="verdict", schema=_Verdict)
 
 
+def _transport(settings: ModelSettings) -> StructuredTransport:
+    return StructuredTransport(settings, model_invocation_fingerprint(settings))
+
+
 def test_auto_openai_compat_prefers_json_schema() -> None:
     settings = ModelSettings(
         provider="openai",
@@ -337,7 +344,7 @@ def test_auto_openai_compat_prefers_json_schema() -> None:
         base_url="https://openrouter.ai/api/v1",
         structured_output="auto",
     )
-    fmt = structured_response_format(_VERDICT_OUTPUT, settings)
+    fmt = _transport(settings).response_format(_VERDICT_OUTPUT)
     assert fmt["type"] == "json_schema"
 
 
@@ -347,10 +354,28 @@ def test_explicit_json_object_stays_json_object() -> None:
         model="compat",
         structured_output="json_object",
     )
-    assert structured_response_format(_VERDICT_OUTPUT, settings) == {"type": "json_object"}
+    assert _transport(settings).response_format(_VERDICT_OUTPUT) == {"type": "json_object"}
 
 
-async def test_json_object_folds_hint_into_system(monkeypatch) -> None:
+_SCHEMA_SENTENCE = "Reply with one JSON object that fits this JSON Schema:\n"
+
+
+def _stated_schema(message: dict[str, Any]) -> dict[str, Any]:
+    """The schema a JSON-mode request spells out in its system message."""
+    assert message["role"] == "system"
+    return json.loads(message["content"].split(_SCHEMA_SENTENCE, 1)[1])
+
+
+async def _sent_request(
+    monkeypatch,
+    *,
+    transport: str = "auto",
+    reply: StructuredOutput | None = None,
+    stream: bool = False,
+    messages: list[dict[str, Any]] | None = None,
+    **request: Any,
+) -> dict[str, Any]:
+    """The keywords the provider is called with for one request."""
     seen: dict[str, Any] = {}
 
     class Provider:
@@ -358,30 +383,159 @@ async def test_json_object_folds_hint_into_system(monkeypatch) -> None:
             seen.update(kwargs)
             return "{}"
 
-        async def aclose(self) -> None:
-            return None
+        async def stream(self, **kwargs: Any):
+            seen.update(kwargs)
+            yield "{}"
 
     monkeypatch.setattr(
         "dlightrag.engine.ai.providers.get_provider",
         lambda *_args, **_kwargs: Provider(),
     )
     model = CompletionModel(
-        ModelSettings(provider="openai", model="compat", structured_output="json_object"),
+        ModelSettings(provider="openai", model="compat", structured_output=transport),  # type: ignore[arg-type]
         scheduler=ModelScheduler(max_concurrency=1),
         telemetry=NOOP_TELEMETRY,
     )
-    await model(
+    messages = messages or [
+        {"role": "system", "content": "Pick a label."},
+        {"role": "user", "content": "q"},
+    ]
+    if reply is not None:
+        request["structured_output"] = reply
+    if stream:
+        async for _ in await model(messages, stream=True, **request):
+            pass
+    else:
+        await model(messages, **request)
+    return seen
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_json_object_request_states_the_reply_schema(monkeypatch, stream: bool) -> None:
+    seen = await _sent_request(
+        monkeypatch,
+        transport="json_object",
+        stream=stream,
+        # The prompt naming JSON itself does not excuse the schema.
         messages=[
-            {"role": "system", "content": "Pick a label."},
+            {"role": "system", "content": "Pick a label as JSON."},
             {"role": "user", "content": "q"},
         ],
-        structured_output=_VERDICT_OUTPUT,
+        reply=_VERDICT_OUTPUT,
     )
-    sent = seen["messages"]
-    assert sent[0]["role"] == "system"
-    assert "json" in sent[0]["content"].casefold()
-    assert sent[1]["content"] == "q"
+
+    system, user = seen["messages"]
+    assert system["content"].startswith("Pick a label as JSON.\n" + _SCHEMA_SENTENCE)
+    assert _stated_schema(system) == _VERDICT_OUTPUT.json_schema()
+    assert user["content"] == "q"
     assert seen["response_format"] == {"type": "json_object"}
+
+
+async def test_a_json_object_request_with_no_reply_contract_only_says_json(monkeypatch) -> None:
+    seen = await _sent_request(monkeypatch, response_format={"type": "json_object"})
+
+    assert seen["messages"][0]["content"] == "Pick a label.\nRespond with JSON."
+
+
+class _Cash(BaseModel):
+    kind: Literal["cash"] = "cash"
+    amount: float
+
+
+class _Debt(BaseModel):
+    kind: Literal["debt"] = "debt"
+    amount: float
+
+
+class _Holding(BaseModel):
+    """One holding."""
+
+    title: str = ""
+    default: int | None = None
+
+
+class _Node(BaseModel):
+    children: list[_Node] = Field(default_factory=list)
+
+
+class _Book(BaseModel):
+    position: Annotated[_Cash | _Debt, Field(discriminator="kind")]
+    main: _Holding = Field(description="The main one.")
+    root: _Node = Field(description="Where it starts.")
+
+
+async def _sent_schema(monkeypatch, schema: type[BaseModel]) -> dict[str, Any]:
+    seen = await _sent_request(monkeypatch, reply=StructuredOutput(name="book", schema=schema))
+    return seen["response_format"]["json_schema"]["schema"]
+
+
+async def test_a_strict_schema_writes_a_discriminated_union_as_any_of(monkeypatch) -> None:
+    schema = await _sent_schema(monkeypatch, _Book)
+
+    assert schema["properties"]["position"] == {
+        "anyOf": [{"$ref": "#/$defs/_Cash"}, {"$ref": "#/$defs/_Debt"}]
+    }
+    assert schema["$defs"]["_Cash"] == {
+        "type": "object",
+        "properties": {"kind": {"type": "string", "const": "cash"}, "amount": {"type": "number"}},
+        "required": ["kind", "amount"],
+        "additionalProperties": False,
+    }
+
+
+async def test_a_strict_schema_drops_annotations_and_keeps_properties_so_named(
+    monkeypatch,
+) -> None:
+    schema = await _sent_schema(monkeypatch, _Holding)
+
+    assert schema == {
+        "description": "One holding.",
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "default": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+        },
+        "required": ["title", "default"],
+        "additionalProperties": False,
+    }
+
+
+class _Bounded(BaseModel):
+    share: float = Field(description="Its share.", ge=0, le=1)
+    names: list[str] = Field(max_length=3)
+    day: date
+
+
+async def test_a_strict_schema_says_a_bound_and_does_not_constrain_to_it(monkeypatch) -> None:
+    schema = await _sent_schema(monkeypatch, _Bounded)
+
+    assert schema["properties"] == {
+        "share": {"type": "number", "description": "Its share. (minimum: 0, maximum: 1)"},
+        "names": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "(maxItems: 3)",
+        },
+        "day": {"type": "string", "description": "(format: date)"},
+    }
+
+
+async def test_a_strict_schema_puts_no_keyword_beside_a_ref(monkeypatch) -> None:
+    schema = await _sent_schema(monkeypatch, _Book)
+
+    main = schema["properties"]["main"]
+    assert main["description"] == "The main one."
+    assert main["required"] == ["title", "default"]
+    # A definition that contains itself cannot be written out in place.
+    assert schema["properties"]["root"] == {"$ref": "#/$defs/_Node"}
+
+
+async def test_a_strict_schema_of_a_recursive_model_is_an_object_at_its_root(monkeypatch) -> None:
+    schema = await _sent_schema(monkeypatch, _Node)
+
+    assert schema["type"] == "object"
+    assert schema["properties"]["children"]["items"] == {"$ref": "#/$defs/_Node"}
+    assert schema["$defs"]["_Node"]["required"] == ["children"]
 
 
 _DEEPSEEK_JSON_SCHEMA_TYPE_ERROR = (
@@ -422,9 +576,12 @@ async def test_json_schema_failure_retries_json_object_with_system_hint(monkeypa
         structured_output=_VERDICT_OUTPUT,
     )
     assert calls[0]["response_format"]["type"] == "json_schema"
-    assert "json" not in calls[0]["messages"][0]["content"].casefold()
+    assert calls[0]["messages"][0]["content"] == "Pick a label."
     assert calls[1]["response_format"] == {"type": "json_object"}
-    assert "json" in calls[1]["messages"][0]["content"].casefold()
+    assert (
+        _stated_schema(calls[1]["messages"][0])
+        == calls[0]["response_format"]["json_schema"]["schema"]
+    )
 
 
 async def test_json_schema_unrelated_failure_is_not_retried(monkeypatch) -> None:
@@ -507,7 +664,7 @@ async def test_stream_retries_json_object_when_json_schema_type_is_unavailable(
     assert result == ["{", "}"]
     assert calls[0]["response_format"]["type"] == "json_schema"
     assert calls[1]["response_format"] == {"type": "json_object"}
-    assert "json" in calls[1]["messages"][0]["content"].casefold()
+    assert _stated_schema(calls[1]["messages"][0]) == _VERDICT_OUTPUT.json_schema()
 
 
 async def test_json_schema_type_rejection_does_not_poison_other_endpoints(
@@ -646,3 +803,4 @@ async def test_remembered_rejection_is_reused_across_instances_and_modes(
         "json_object",
         "json_object",
     ]
+    assert _stated_schema(calls[2]["messages"][0]) == _VERDICT_OUTPUT.json_schema()

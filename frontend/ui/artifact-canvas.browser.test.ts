@@ -78,7 +78,7 @@ function markdownPresentation(text: string): Record<string, unknown> {
     sources: [],
     evidence_images: [],
     artifacts: [],
-    artifact_outcome: {status: 'complete', issues: []},
+    artifact_outcome: {status: 'complete', issues: []}, ended_early: null,
   };
 }
 

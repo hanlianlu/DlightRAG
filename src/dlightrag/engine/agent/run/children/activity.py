@@ -88,7 +88,7 @@ def _entry(message: Mapping[str, Any]) -> str:
         tool = f"{message.get('name')} error" if message.get("is_error") else message.get("name")
         head = f"{number} tool {tool}"
         # A result the child read from a protected Skill's file is the text a reader is shown
-        # of it, here as everywhere, so the parent's own result carries none of it (ADR 0061).
+        # of it, here as everywhere, so the parent's own result carries none of it (ADR 0046).
         shown = message.get("reader_text")
         parts = [
             _cut(shown if isinstance(shown, str) else message.get("content"), TOOL_RESULT_LIMIT)

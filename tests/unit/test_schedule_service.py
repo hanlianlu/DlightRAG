@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What an owner does with a Schedule, and that nobody else can (ADR 0103 Decision 12)."""
+"""What an owner does with a Schedule, and that nobody else can (ADR 0007 §3)."""
 
 from __future__ import annotations
 
@@ -331,7 +331,7 @@ def test_how_long_a_schedules_identity_is_trusted_is_no_setting_of_schedules() -
         SchedulesSettings(principal_max_age_days=30)  # type: ignore[call-arg]
 
 
-# -- a check command (ADR 0103 Decision 17) ----------------------------------------------------------
+# -- a check command (ADR 0007 §3) ----------------------------------------------------------
 
 _WATCH: dict[str, Any] = {
     "target": Target.SAME_CONVERSATION,

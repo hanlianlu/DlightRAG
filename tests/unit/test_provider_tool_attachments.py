@@ -11,6 +11,19 @@ _PNG = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()
 DATA_URL = f"data:image/png;base64,{_PNG}"
 
 
+def test_a_turn_that_said_nothing_is_not_sent_to_a_provider_that_refuses_one() -> None:
+    """Anthropic refuses an assistant message with no content; the cache marker still finds its place."""
+    said = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": ""},
+        {"role": "user", "content": "again"},
+    ]
+    origins: list[int] = []
+    sent = _anthropic_tool_messages(said, origins)
+    assert sent == [{"role": "user", "content": "q"}, {"role": "user", "content": "again"}]
+    assert origins == [0, 0, 1]
+
+
 def _tool_message() -> dict[str, object]:
     return {
         "role": "tool",

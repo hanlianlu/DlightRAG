@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The one-load Skill kit (ADR 0066 decision 3.1): a declared kit becomes workspace files in one call.
+"""The one-load Skill kit (ADR 0080 §2): a declared kit becomes workspace files in one call.
 
 The contract is a declaration, not a destination: a Skill's frontmatter names one kit directory,
 and ``materialize_skill`` writes exactly that directory's shipped files into the same workspace
@@ -312,7 +312,7 @@ async def test_a_published_skill_kit_is_validated_with_its_payload(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_a_packaged_kit_materializes_every_script(tmp_path: Path) -> None:
-    """A packaged kit: every shipped script, byte for byte, in one call (ADR 0066 decision 3.1)."""
+    """A packaged kit: every shipped script, byte for byte, in one call (ADR 0080 §2)."""
     catalog = SkillCatalog.discover(builtin_root=sealed_skills_root())
     scripts = sealed_skills_root().joinpath(SEALED_SKILL, "scripts")
     shipped = {
@@ -348,7 +348,7 @@ def test_a_child_gets_the_skill_read_but_not_the_kit_write(tmp_path: Path) -> No
     assert "materialize_skill" not in child
 
 
-# ---- a Skill about one subject (ADR 0107) -----------------------------------------------------------
+# ---- a Skill about one subject (ADR 0090) -----------------------------------------------------------
 
 _SUBJECT = "kit: scripts\nsubject:\n  kind: widget\n  prepare: get_ready\n  record: artifacts/widget.json\n"
 

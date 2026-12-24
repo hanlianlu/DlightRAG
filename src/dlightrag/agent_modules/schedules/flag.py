@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""``flag_for_owner``: how a Run a Schedule's Fire started tells its owner something (ADR 0103).
+"""``flag_for_owner``: how a Run a Schedule's Fire started tells its owner something (ADR 0007).
 
 Watching something is a Schedule whose prompt holds the condition: each Fire checks, ends in a
 sentence when nothing changed, and does the work when something did. What was missing is a way for
@@ -9,7 +9,7 @@ in a notice that opens the conversation the Run is in, where the detail is the R
 The line is the Run's own words, and the boundary around it is what makes that safe to send: it is
 one line of plain text of a bounded length (:func:`one_line`), the Notice shows it as text (never as
 Markdown, never as a link) under words the server fixes and the Schedule's name, and the place it
-points at is inside the application (ADR 0131 Decision 16).
+points at is inside the application (ADR 0042 §4).
 
 Only a Run a Fire started holds it: a Schedule's plain Run (``scheduled``) and the rounds of a goal
 a Fire made. A Fire names its goal after itself (:func:`fire_goal_id`), which is how a later round,
@@ -248,7 +248,7 @@ def flag_tools(*, host: FlagHost) -> list[AgentTool]:
                 is_error=True,
             )
         except Exception:
-            # Telling the owner is never a reason for the Run to fail (ADR 0131).
+            # Telling the owner is never a reason for the Run to fail (ADR 0042).
             logger.warning("Could not mark the run %s for its owner", host.run_id, exc_info=True)
             return ToolResult.text(SCHEDULES_CANNOT_FLAG + ".", details=details)
         host.flagged = True

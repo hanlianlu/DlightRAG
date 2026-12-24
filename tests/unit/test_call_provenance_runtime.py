@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""An Answer Run records, in each step it writes, the call that made it (ADR 0043).
+"""An Answer Run records, in each step it writes, the call that made it (ADR 0039).
 
 Real ``ToolModel`` wrappers sit over a scripted provider, under the real orchestrator and
 ``AgentSessionRuntime``; what the provider was sent is compared with what the Session stored.
@@ -22,6 +22,7 @@ from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, RunRuntime
 from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
 from dlightrag.engine.agent.session.entries import AssistantMessageEntry, CompactionEntry
 from dlightrag.engine.agent.session.ids import LaneId, SessionId
+from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
 from dlightrag.engine.agent.session.operation import OperationCompleted
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.session.runtime import AgentSessionRuntime
@@ -33,7 +34,6 @@ from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.ai.tool_model import ToolModel
 from dlightrag.engine.dependencies import ProviderUnavailableError
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 from tests.support.model_provider import (
     ProviderRequest,
     RecordingProvider,

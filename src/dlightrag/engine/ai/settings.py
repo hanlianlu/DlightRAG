@@ -103,11 +103,16 @@ def _canonical_provider(value: Any) -> Any:
     return value.strip().lower() if isinstance(value, str) else value
 
 
-def _refuse_gemini_temperature(provider: str | None, temperature: float | None) -> None:
-    """Gemini's Interactions API has no sampling parameters, so a configured one is an error."""
-    if provider == "gemini" and temperature is not None:
+#: The providers whose API takes no sampling parameter, each with that API's name.
+_APIS_WITHOUT_SAMPLING: Mapping[str, str] = {"anthropic": "Messages", "gemini": "Interactions"}
+
+
+def _refuse_temperature(provider: str, temperature: float | None) -> None:
+    """A configured sampling parameter is an error where the provider's API has none."""
+    api = _APIS_WITHOUT_SAMPLING.get(provider)
+    if api is not None and temperature is not None:
         raise ValueError(
-            "temperature is not supported for gemini: the Interactions API accepts no "
+            f"temperature is not supported for {provider}: the {api} API accepts no "
             "sampling parameters, so leave temperature unset (null)"
         )
 
@@ -174,7 +179,7 @@ class ModelSettings(FrozenSettings):
             raise ValueError("gemini always uses the interactions API family; omit api_family")
         if self.api_family == "interactions" and self.provider != "gemini":
             raise ValueError("interactions API family requires the gemini provider")
-        _refuse_gemini_temperature(self.provider, self.temperature)
+        _refuse_temperature(self.provider, self.temperature)
         if self.provider == "gemini" and self.request_headers:
             raise ValueError("gemini cannot send request headers")
         if self.provider == "anthropic" and self.structured_output == "json_object":

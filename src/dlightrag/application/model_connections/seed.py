@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The first-start seed (ADR 0127, Decision 9).
+"""The first-start seed (ADR 0127 §3).
 
 No file is read on every boot: that would undo an administrator's change. A writer that starts and
 finds no Model Bindings head looks for ``model-seed.yaml`` in the working directory, applies it as

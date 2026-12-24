@@ -1225,6 +1225,7 @@ export function storedTurnView(stored: ConversationTurn): ChatTurnView {
     userText: stored.userText,
     userAttachments: stored.userAttachments,
     runId: stored.answerRunId,
+    lastEventSequence: 0,
     state,
     streamText: '',
     processEntries: [],

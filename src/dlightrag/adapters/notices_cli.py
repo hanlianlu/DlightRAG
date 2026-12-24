@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""``dlightrag-notices``: an operator's word to the deployment's administrators (ADR 0131).
+"""``dlightrag-notices``: an operator's word to the deployment's administrators (ADR 0042).
 
 ``post`` raises one ``operator.note`` Notice for the deployment audience: a maintenance window, a
 credential about to expire, anything an operator wants every administrator to see where they

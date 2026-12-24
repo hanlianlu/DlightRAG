@@ -1,5 +1,5 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-/** Web API client for the Notices inbox (ADR 0131 Decision 11). */
+/** Web API client for the Notices inbox (ADR 0042 §5). */
 
 import * as v from 'valibot';
 import {csrfHeaders} from './csrf.ts';

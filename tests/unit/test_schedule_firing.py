@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The look: due Schedules become Fires, Fires become Runs, and the rules between them (ADR 0103)."""
+"""The look: due Schedules become Fires, Fires become Runs, and the rules between them (ADR 0007)."""
 
 from __future__ import annotations
 
@@ -1624,7 +1624,7 @@ async def test_a_manual_fire_on_a_single_time_leaves_its_state_alone(world: Worl
     assert world.current(schedule).state is ScheduleState.ACTIVE
 
 
-# -- what the owner is told (ADR 0131) -------------------------------------------------------
+# -- what the owner is told (ADR 0042) -------------------------------------------------------
 
 
 async def _fail_once(world: World, schedule: Schedule, error_kind: str = "model_error") -> None:

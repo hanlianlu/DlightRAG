@@ -160,7 +160,7 @@ function setAxisWidth(width: number): void {
   conversation.style.width = `${width}px`;
 }
 
-// ADR 0068: a panel's default width is a share of the split it lives in, not a fixed token. It is
+// ADR 0002: a panel's default width is a share of the split it lives in, not a fixed token. It is
 // asked for on first open and on a grain change, and held to the split's own room; a reader's drag
 // is what stays in pixels.
 describe('proportional panel defaults', () => {
@@ -296,7 +296,7 @@ describe('proportional panel defaults', () => {
   });
 });
 
-// ADR 0068: compact drawers keep their existing behavior. A drawer asks for no share: it fills a
+// ADR 0002: compact drawers keep their existing behavior. A drawer asks for no share: it fills a
 // phone's column, opens at 420px beyond it, and is owed its share until it docks.
 describe('compact drawers', () => {
   /** The compact Shell with the Inspector opened in it, the list being a drawer of its own. */

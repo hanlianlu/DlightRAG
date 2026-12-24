@@ -29,6 +29,7 @@ from dlightrag.engine.agent.session.ids import (
     LaneId,
     SessionId,
 )
+from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
 from dlightrag.engine.agent.session.projection import CompactionSummary, render_compaction_summary
 from dlightrag.engine.agent.session.registers import LaneHead, LaneState, SetRegister
 from dlightrag.engine.agent.session.transactions import (
@@ -41,7 +42,6 @@ from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.providers.openai_response import response_input
 from dlightrag.engine.ai.replay import bind_provider_replay, messages_for_model
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 from tests.support.session_turns import commit_tool_exchanges, commit_turn
 
 

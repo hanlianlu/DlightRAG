@@ -1,8 +1,8 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 /** Structural lock on the Web's Agentspace/Workspace split.
  *
- * ADR 0075 gave the product two words: Workspace is the corpus scope, Agentspace is the agent's own
- * file space. The wire keeps its snake_case `workspace` paths and fields (ADR 0075), so only the
+ * ADR 0008 gave the product two words: Workspace is the corpus scope, Agentspace is the agent's own
+ * file space. The wire keeps its snake_case `workspace` paths and fields (ADR 0008), so only the
  * TypeScript language layer is renamed; this test keeps each vocabulary inside the modules it owns.
  * The names are read from the source text with line-anchored regexes instead of an AST: a declaration
  * is the form a name takes here, which makes the scan deterministic and needs no parser dependency.

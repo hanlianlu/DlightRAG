@@ -13,7 +13,7 @@ from dlightrag.engine.agent.tools.contracts import CommittedOutput
 _SINGLE_CHARACTER_LINE_BREAKS = frozenset("\v\f\x1c\x1d\x1e\x85\u2028\u2029")
 
 WITHHELD_SPILL_MARK = "_withheld"
-"""What ends the resource id of a spill whose output is a protected Skill's text (ADR 0061): the
+"""What ends the resource id of a spill whose output is a protected Skill's text (ADR 0046): the
 pages read back through it are withheld from a reader as the first one was. The id is what every
 copy of the spill keeps, so the mark cannot be lost between epochs."""
 

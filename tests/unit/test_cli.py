@@ -272,6 +272,16 @@ def test_terminal_resolves_rest_relative_links_against_the_api(
     )
 
 
+def test_terminal_says_first_that_an_answer_was_ended_early() -> None:
+    result = _cli.AnswerResult.from_payload(
+        {"answer": "What was found.", "ended_early": "turn_budget_exhausted"}
+    )
+
+    assert _cli._render_answer_for_terminal(result) == (
+        "This answer was ended early: the Run reached its limit of steps.\n\nWhat was found."
+    )
+
+
 def _fake_uploads(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     """Record each upload the CLI sends; every one is accepted as its own Run."""
     uploads: list[dict[str, Any]] = []

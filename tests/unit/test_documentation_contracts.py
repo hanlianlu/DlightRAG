@@ -15,7 +15,14 @@ from typing import Annotated, Union, get_args, get_origin
 import pytest
 from pydantic import BaseModel
 
-from scripts.adr_index import ADR_DIRECTORY, INDEX_PATH, entries, entry_for, render
+from scripts.adr_index import (
+    ADR_DIRECTORY,
+    INDEX_PATH,
+    citation_findings,
+    entries,
+    entry_for,
+    render,
+)
 from scripts.verify_release_contract import (
     _CONFIGURATION_DOC,
     _SETTINGS_SOURCE,
@@ -37,10 +44,28 @@ def test_every_decision_record_appears_once() -> None:
     assert len(listed) == len(set(listed))
 
 
+def test_a_citation_names_a_record_and_a_section_that_are_there() -> None:
+    # Numbers are formatted in, so the tree check above does not read these as citations.
+    there, gone = "0001", "0002"
+    text = "\n".join(
+        [
+            f"ADR {there} §2, [ADR {there}](adr/{there}-a.md) §1 and §2.",
+            f"ADR {gone} §1",
+            f"ADR {there} §3",
+            f"#: (ADR {there}\n#: Decision 2)",
+        ]
+    )
+    assert citation_findings({there: {"1", "2"}}, [("a.py", text)]) == [
+        f"a.py:2: there is no ADR {gone}",
+        f"a.py:3: ADR {there} has no section 3",
+        f"a.py:4: write `ADR {there} §N`, not 'Decision' and a number",
+    ]
+
+
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
-        ("# ADR 0099 — a thing is decided\n\n## Status\n\nAccepted.\n", "Accepted."),
+        ("# ADR 0001 — a thing is decided\n\n## Status\n\nAccepted.\n", "Accepted."),
         ("# a thing is decided\n\nStatus: accepted.\n", "accepted."),
         (
             "# a thing is decided\n\n**Status**: accepted, with a\nsecond line.\n",
@@ -50,7 +75,7 @@ def test_every_decision_record_appears_once() -> None:
 )
 def test_the_index_reads_every_status_shape(tmp_path: Path, body: str, expected: str) -> None:
     """Most records use a section; some state it on one labelled line, plain or bold; all are quoted."""
-    path = tmp_path / "0099-a-thing-is-decided.md"
+    path = tmp_path / "0001-a-thing-is-decided.md"
     path.write_text(body, encoding="utf-8")
     entry = entry_for(path)
     assert entry.status == expected

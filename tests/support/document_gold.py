@@ -75,7 +75,7 @@ def _zip_replace(data: bytes, changes: dict[str, bytes | None]) -> bytes:
     return target.getvalue()
 
 
-def _pdf(pages: list[tuple[list[str], int]]) -> bytes:
+def pdf(pages: list[tuple[list[str], int]]) -> bytes:
     """Minimal real PDF with Helvetica text and optional repeated raster regions.
 
     Raster pixels contain SCAN ONLY 83.50, generated independently of PDF text.
@@ -194,7 +194,7 @@ def generate(root: Path) -> list[dict[str, Any]]:
 
     add(
         "pdf-text.pdf",
-        _pdf(
+        pdf(
             [
                 (["ALPHA revenue 127.25", "Physical page one"], 0),
                 (["BETA count 42", "Physical page two"], 0),
@@ -205,7 +205,7 @@ def generate(root: Path) -> list[dict[str, Any]]:
     )
     add(
         "pdf-table.pdf",
-        _pdf(
+        pdf(
             [
                 (
                     [
@@ -225,7 +225,7 @@ def generate(root: Path) -> list[dict[str, Any]]:
     )
     add(
         "pdf-scan.pdf",
-        _pdf([([], 1)]),
+        pdf([([], 1)]),
         ["SCAN ONLY", "83.50"],
         expected="ocr",
         pages=1,
@@ -233,7 +233,7 @@ def generate(root: Path) -> list[dict[str, Any]]:
     )
     add(
         "pdf-mixed.pdf",
-        _pdf([(["COVER total 52"], 0), ([], 1)]),
+        pdf([(["COVER total 52"], 0), ([], 1)]),
         ["COVER", "52", "SCAN ONLY", "83.50"],
         expected="ocr",
         pages=2,
@@ -241,14 +241,14 @@ def generate(root: Path) -> list[dict[str, Any]]:
     )
     add(
         "pdf-text-image.pdf",
-        _pdf([(["TEXT REGION total 52"], 1)]),
+        pdf([(["TEXT REGION total 52"], 1)]),
         ["TEXT REGION", "52", "SCAN ONLY", "83.50"],
         expected="incomplete",
         pages=1,
     )
     add(
         "pdf-repeat-image.pdf",
-        _pdf([(["FIGURE references A and B"], 2)]),
+        pdf([(["FIGURE references A and B"], 2)]),
         ["FIGURE references A and B", "SCAN ONLY", "83.50"],
         expected="incomplete",
         pages=1,

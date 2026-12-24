@@ -136,7 +136,7 @@ class EvidenceLedger:
         self._materialized: dict[str, SourceReach] = {}
         #: Public source accesses inherited from earlier Runs on the same Session branch, kept
         #: separate from this Run's own passages so citations remain Run-scoped while source
-        #: access records remain Session-scoped (ADR 0107).
+        #: access records remain Session-scoped (ADR 0090).
         self._session_accesses: tuple[SourceAccess, ...] = ()
         self._seen_passages: set[str] = set()
         self._seen_graph: dict[GraphKind, set[str]] = {"entity": set(), "relationship": set()}
@@ -237,7 +237,7 @@ class EvidenceLedger:
         """Inherit Session-level public source accesses and materialized paths from an earlier Run.
 
         Preserves the current Run's own citation numbering and passages untouched while carrying
-        forward every URL the Session branch already read, copied, or excerpted (ADR 0107).
+        forward every URL the Session branch already read, copied, or excerpted (ADR 0090).
         """
         passages, _, _, reaches, materialized, prior_session = _decode_state(state)
         inherited = merge_source_accesses(prior_session, source_accesses(passages, reaches))

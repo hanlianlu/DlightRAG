@@ -13,13 +13,18 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import replace
+from functools import lru_cache
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlsplit
 
-from jsonschema import Draft202012Validator
 from pydantic import BaseModel, RootModel, SecretStr, model_validator
 
 from dlightrag.application.connections.policy import ConnectionPolicy, oauth_callback_problem
+from dlightrag.application.connections.tool_schema import (
+    UnusableSchema,
+    accepts,
+    read_schema,
+)
 from dlightrag.application.notices.core_types import (
     CONNECTION_NEEDS_AUTHORIZATION,
     ConnectionParams,
@@ -647,7 +652,7 @@ class Connections:
             ToolDefinition(
                 name=tool.local_name,
                 description=tool.description,
-                parameters=tool.input_schema,
+                parameters=tool.told_schema,
             )
             for tool in item.catalogue
         )
@@ -1030,7 +1035,7 @@ class Connections:
                     save=save,
                     endpoint_headers=endpoint_headers,
                 )
-                catalogue = self._validate_catalogue(result.tools)
+                catalogue = self._validate_catalogue(result.tools, endpoint=flow.endpoint)
                 instructions = self._validate_instructions(result.instructions)
                 key_id, envelope = self._cipher.encrypt(
                     result.credentials,
@@ -1129,8 +1134,9 @@ class Connections:
                 policy=self._policy,
                 endpoint_headers=endpoint_headers,
             )
-        return self._validate_catalogue(list(discovery.tools)), self._validate_instructions(
-            discovery.instructions
+        return (
+            self._validate_catalogue(list(discovery.tools), endpoint=endpoint),
+            self._validate_instructions(discovery.instructions),
         )
 
     def _validate_instructions(self, value: object) -> str | None:
@@ -1163,13 +1169,23 @@ class Connections:
             f"description bytes, {self._policy.max_schema_bytes} schema bytes)"
         )
 
-    def _validate_catalogue(self, raw: list[dict[str, Any]]) -> tuple[RemoteTool, ...]:
-        """Validate a server's catalogue whole; publication names the tools."""
+    def _validate_catalogue(
+        self, raw: list[dict[str, Any]], *, endpoint: str
+    ) -> tuple[RemoteTool, ...]:
+        """The Tools a server's catalogue offers, or ``ConnectionsError`` for a catalogue past the
+        policy's bounds or with a Tool that cannot be named; publication names the tools.
+
+        A Tool whose input schema none can be called by (:func:`read_schema`) is left out alone:
+        the server's fault in one Tool is not the owner's loss of the others. The log says which.
+        """
         shape = self._catalogue_shape(raw)
         if len(raw) > self._policy.max_tools:
             raise ConnectionsError(f"catalogue: too many tools; {shape}")
+        if len(json.dumps(raw, default=str).encode()) > self._policy.max_catalogue_bytes:
+            raise ConnectionsError(f"catalogue: too large; {shape}")
         tools: list[RemoteTool] = []
         names: set[str] = set()
+        left_out: list[str] = []
         for item in raw:
             name = item.get("name")
             description = item.get("description", "")
@@ -1190,11 +1206,16 @@ class Connections:
                 raise ConnectionsError(f"catalogue: a tool has no object input schema; {shape}")
             if len(json.dumps(schema).encode()) > self._policy.max_schema_bytes:
                 raise ConnectionsError(f"catalogue: a schema is too large; {shape}")
-            Draft202012Validator.check_schema(schema)
             names.add(name)
-            tools.append(RemoteTool(name, description, schema))
-        if len(json.dumps(raw, default=str).encode()) > self._policy.max_catalogue_bytes:
-            raise ConnectionsError(f"catalogue: too large; {shape}")
+            try:
+                tools.append(RemoteTool(name, description, read_schema(schema)))
+            except UnusableSchema as error:
+                left_out.append(f"{name}, whose input schema {error}")
+        if left_out:
+            more = f"; and {len(left_out) - 5} more" if len(left_out) > 5 else ""
+            _say_left_out(urlsplit(endpoint).hostname or "", "; ".join(left_out[:5]) + more)
+            if not tools:
+                raise ConnectionsError(f"catalogue: no tool has a usable input schema; {shape}")
         return tuple(sorted(tools, key=lambda tool: tool.remote_name))
 
     async def _access_credentials(
@@ -1474,6 +1495,12 @@ def _call_failure(tool: CatalogueTool, *, unknown: bool) -> ToolResult:
     )
 
 
+@lru_cache(maxsize=256)
+def _say_left_out(server: str, tools: str) -> None:
+    "Log which Tools of a server are left out and why: once, though a refresh meets them every few minutes."
+    logger.warning("MCP tools of %s left out: %s", server, tools)
+
+
 def _unshowable_result(tool: CatalogueTool, kinds: tuple[str, ...]) -> ToolResult:
     return ToolResult.text(
         f"Connection tool {tool.local_name} completed, but its result holds "
@@ -1484,19 +1511,19 @@ def _unshowable_result(tool: CatalogueTool, kinds: tuple[str, ...]) -> ToolResul
 
 
 def _catalogue_declaration(tool: CatalogueTool) -> ToolDeclaration:
-    schema = deepcopy(tool.input_schema)
+    schema = tool.input_schema
 
     class CatalogueArguments(RootModel[dict[str, Any]]):
         @model_validator(mode="after")
         def validate_catalogue(self):
-            if not Draft202012Validator(schema).is_valid(self.root):
+            if not accepts(schema, self.root):
                 raise ValueError("Arguments do not match the accepted tool schema")
             return self
 
         @classmethod
         def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
             # Published, not generated: a schema generator passed in does not apply.
-            return deepcopy(schema)
+            return deepcopy(tool.told_schema)
 
     return ToolDeclaration(
         name=tool.local_name,

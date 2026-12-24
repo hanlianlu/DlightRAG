@@ -191,6 +191,12 @@ def test_unknown_model_resolves_to_the_fallback_profile() -> None:
             "deepseek",
             {"thinking": {"type": "enabled"}, "reasoning_effort": "high"},
         ),
+        (
+            "openai",
+            "https://api.deepseek.com/beta",
+            "deepseek",
+            {"thinking": {"type": "enabled"}, "reasoning_effort": "high"},
+        ),
         ("openai", "https://api.example.test/v1", "openai", {"reasoning_effort": "high"}),
         (
             "anthropic",

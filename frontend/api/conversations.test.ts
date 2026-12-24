@@ -543,7 +543,7 @@ test('an Artifact carries the attestation the server derived, and one derived no
     sources: [],
     evidence_images: [],
     artifacts: [wire],
-    artifact_outcome: {status: 'complete', issues: []},
+    artifact_outcome: {status: 'complete', issues: []}, ended_early: null,
   });
   const attestationOf = (wire: Record<string, unknown>) =>
     presentation(artifact(wire))?.artifacts[0]?.attestation;
@@ -665,7 +665,7 @@ test('a source states how far the Run reached it only when the server says so, a
     sources,
     evidence_images: [],
     artifacts: [],
-    artifact_outcome: {status: 'complete', issues: []},
+    artifact_outcome: {status: 'complete', issues: []}, ended_early: null,
   })?.sources.map((source) => source.access);
   const source = (extra: Record<string, unknown>) => ({
     id: '1', title: 'A', source_url: null, download_url: null, chunks: [], ...extra,
@@ -678,9 +678,21 @@ test('a source states how far the Run reached it only when the server says so, a
   // The key is left out, not set to a null, where the result records none.
   assert.equal(Object.hasOwn(parseAnswerPresentation({
     answer_text: '', parts: [], sources: [source({})], evidence_images: [], artifacts: [],
-    artifact_outcome: {status: 'complete', issues: []},
+    artifact_outcome: {status: 'complete', issues: []}, ended_early: null,
   })!.sources[0]!, 'access'), false);
   assert.equal(withSources([source({access: 'skimmed'})]), undefined);
+});
+
+test('an answer says why it was ended early, and nothing when it ended by itself', () => {
+  const parsed = (ended_early: string | null) => parseAnswerPresentation({
+    answer_text: '', parts: [], sources: [], evidence_images: [], artifacts: [],
+    artifact_outcome: {status: 'complete', issues: []}, ended_early,
+  });
+
+  assert.equal(parsed('turn_budget_exhausted')?.endedEarly, 'turn_budget_exhausted');
+  assert.equal(Object.hasOwn(parsed(null)!, 'endedEarly'), false);
+  // A cause added since this client was built costs the reader the notice, never the answer.
+  assert.equal(Object.hasOwn(parsed('a_later_cause')!, 'endedEarly'), false);
 });
 
 test('an evidence image keeps the fields it has, and a key an earlier release sent with it is no part of it', () => {
@@ -692,7 +704,7 @@ test('an evidence image keeps the fields it has, and a key an earlier release se
     answer_text: '', parts: [], sources: [],
     evidence_images: [{...image, answer_image_sent: false}],
     artifacts: [],
-    artifact_outcome: {status: 'complete', issues: []},
+    artifact_outcome: {status: 'complete', issues: []}, ended_early: null,
   });
 
   assert.deepEqual(parsed?.evidenceImages, [{

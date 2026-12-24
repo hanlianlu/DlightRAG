@@ -33,6 +33,7 @@ from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.run.wrappers import ledger_backed
 from dlightrag.engine.agent.session.fold import PriorTurns, WorkingContextProjection
 from dlightrag.engine.agent.session.ids import EntryId, IntentId, OperationId, SessionId
+from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
 from dlightrag.engine.agent.tools.contracts import ToolResult
 from dlightrag.engine.ai.messages import AssistantTurn
 from dlightrag.engine.ai.scheduler import ModelScheduler, model_call_scope
@@ -43,7 +44,7 @@ from dlightrag.engine.public_http import PublicHttpFetch
 from dlightrag.engine.runtime.coordinator import LeaseLostError, RunCancellationObserved
 from tests.support.dns import public_dns
 from tests.support.evidence import add_rows
-from tests.support.in_memory_session_repository import InMemoryAgentSessionRepository
+from tests.support.in_memory_session_repository import NoHostUpdate
 from tests.support.modules import (
     ACCEPTED,
     PORTLESS_MODULES,
@@ -1829,7 +1830,7 @@ async def test_child_session_persists_and_replays_without_rerun() -> None:
         )
 
     orchestrator = _child_orchestrator(model)
-    repository = InMemoryAgentSessionRepository()
+    repository = MemoryAgentSessionRepository[NoHostUpdate]()
     parent_id = SessionId.new()
     child_id = SessionId.deterministic(run_id=str(parent_id.value), name="child:test:1")
     session = _FakeSession(run_id=str(parent_id.value))
@@ -1889,7 +1890,7 @@ async def test_child_continuation_accepts_a_new_operation_in_the_same_session() 
         return AssistantTurn(text=f"answer {calls['n']}", tool_calls=(), stop_reason="stop")
 
     orchestrator = _child_orchestrator(model)
-    repository = InMemoryAgentSessionRepository()
+    repository = MemoryAgentSessionRepository[NoHostUpdate]()
     parent_id = SessionId.new()
     child_id = SessionId.deterministic(run_id=parent_id.value, name="child:continuation")
     snapshot = _context_snapshot(parent_id)
@@ -1981,7 +1982,7 @@ async def test_child_renews_its_lease_while_a_provider_call_is_in_flight(
     outcome = await run_child_session(
         telemetry=NOOP_TELEMETRY,
         orchestrator=_child_orchestrator(model),
-        repository=InMemoryAgentSessionRepository(),  # type: ignore[arg-type]
+        repository=MemoryAgentSessionRepository[NoHostUpdate](),  # type: ignore[arg-type]
         session=_FakeSession(run_id=str(parent_id.value)),  # type: ignore[arg-type]
         fetched_buffer=FetchedResourceBuffer(),
         child_id=child_id,
@@ -2008,7 +2009,7 @@ async def test_child_renews_its_lease_while_a_provider_call_is_in_flight(
 async def test_a_child_tool_settlement_promotes_the_parent_runs_notes() -> None:
     """A Child writes into the parent Run's working copy, so it promotes the same plane.
 
-    ADR 0022 promotes at Tool settlement, and a Child's settlements are its own: without
+    ADR 0019 promotes at Tool settlement, and a Child's settlements are its own: without
     this, a note a Child writes reaches memory only if the parent happens to settle
     another Tool afterwards.
     """
@@ -2052,7 +2053,7 @@ async def test_a_child_tool_settlement_promotes_the_parent_runs_notes() -> None:
     outcome = await run_child_session(
         telemetry=NOOP_TELEMETRY,
         orchestrator=_child_orchestrator(model, retrieve_func=retrieve),
-        repository=InMemoryAgentSessionRepository(),  # type: ignore[arg-type]
+        repository=MemoryAgentSessionRepository[NoHostUpdate](),  # type: ignore[arg-type]
         session=_FakeSession(run_id=str(parent_id.value)),  # type: ignore[arg-type]
         fetched_buffer=FetchedResourceBuffer(),
         child_id=child_id,
@@ -2067,6 +2068,52 @@ async def test_a_child_tool_settlement_promotes_the_parent_runs_notes() -> None:
 
     assert outcome.status == "succeeded"
     assert plane.calls == 1
+
+
+@pytest.mark.parametrize(
+    ("max_turns", "note"),
+    [
+        (1, "[Child stopped at its 1-turn ceiling; collected evidence handles remain attached.]"),
+        (
+            None,
+            "[Child stopped for repeating the same calls; collected evidence handles remain attached.]",
+        ),
+    ],
+)
+async def test_a_childs_report_says_when_it_was_made_to_answer(
+    max_turns: int | None, note: str
+) -> None:
+    from dlightrag.engine.ai.messages import ToolCall
+
+    calls = 0
+
+    async def model(**kwargs: Any) -> AssistantTurn:
+        nonlocal calls
+        calls += 1
+        if kwargs.get("tool_choice") == "none":
+            return AssistantTurn(text="what I found", tool_calls=(), stop_reason="stop")
+        # The corpus is down, so the identical search fails and every retry is refused.
+        search = ToolCall(f"search-{calls}", "search_knowledge_base", {"query": "anything"})
+        return AssistantTurn(text="", tool_calls=(search,), stop_reason="tool_use")
+
+    parent_id = SessionId.new()
+    outcome = await run_child_session(
+        telemetry=NOOP_TELEMETRY,
+        orchestrator=_child_orchestrator(model),
+        repository=MemoryAgentSessionRepository[NoHostUpdate](),  # type: ignore[arg-type]
+        session=_FakeSession(run_id=str(parent_id.value)),  # type: ignore[arg-type]
+        fetched_buffer=FetchedResourceBuffer(),
+        child_id=SessionId.deterministic(run_id=str(parent_id.value), name="child:wrap:1"),
+        request=ChildRequest(objective="search", max_turns=max_turns),
+        parent_call_id="call-wrap",
+        parent_session_id=parent_id,
+        context_snapshot=_context_snapshot(parent_id),
+        persist_child_runtime=AsyncMock(),
+        claim_child=AsyncMock(return_value=1),
+    )
+
+    assert outcome.status == "succeeded"
+    assert outcome.summary == f"what I found\n\n{note}"
 
 
 async def test_child_selects_parent_context_and_an_inherited_tool_subset() -> None:
@@ -2137,7 +2184,7 @@ async def test_cancelled_child_closes_pending_intent_before_terminal() -> None:
 
     parent_id = SessionId.new()
     child_id = SessionId.deterministic(run_id=str(parent_id.value), name="pending-cancel")
-    repository = InMemoryAgentSessionRepository()
+    repository = MemoryAgentSessionRepository[NoHostUpdate]()
     outcome = await run_child_session(
         telemetry=NOOP_TELEMETRY,
         orchestrator=_child_orchestrator(model, retrieve_func=cancel_during_search),
@@ -2179,7 +2226,7 @@ async def test_parent_cancel_marks_the_child_cancelled() -> None:
         await run_child_session(
             telemetry=NOOP_TELEMETRY,
             orchestrator=_child_orchestrator(model),
-            repository=InMemoryAgentSessionRepository(),  # type: ignore[arg-type]
+            repository=MemoryAgentSessionRepository[NoHostUpdate](),  # type: ignore[arg-type]
             session=_CancelSession(run_id=str(parent_id.value)),  # type: ignore[arg-type]
             fetched_buffer=FetchedResourceBuffer(),
             child_id=SessionId.deterministic(run_id=str(parent_id.value), name="c"),

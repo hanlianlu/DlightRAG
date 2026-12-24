@@ -150,7 +150,7 @@ class PlaywrightAgentPage:
     the bound that says what it left out, and none is answered by this class's own judgement.
 
     The passwords DlightRAG fills into its fields are redacted from every text it returns
-    (ADR 0034), because the driver prints a filled value in a snapshot and in the page's own
+    (ADR 0032), because the driver prints a filled value in a snapshot and in the page's own
     HTML and URL, and quotes it in the error of a failed fill.
     """
 

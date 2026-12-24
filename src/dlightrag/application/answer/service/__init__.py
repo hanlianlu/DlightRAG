@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The Answer services of one deployment, built from one set of ports (ADR 0128).
+"""The Answer services of one deployment, built from one set of ports (ADR 0001).
 
 What a caller does with an Answer falls in five kinds, each its own service: ``runs`` accepts a Run,
 continues it and follows it to its result; ``artifacts`` reads back what it holds; ``control`` steers

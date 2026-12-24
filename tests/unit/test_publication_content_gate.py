@@ -3,7 +3,7 @@
 
 The digest gate reads a file's bytes, so a copy of a Skill document under any name is already
 refused; the content gate reads what a text file says, which is the road the digest cannot see:
-the Run writing the document's method into a page, a note, or a report it produced (ADR 0061).
+the Run writing the document's method into a page, a note, or a report it produced (ADR 0046).
 """
 
 import hashlib
@@ -18,6 +18,7 @@ from dlightrag.agent_modules.artifacts.publication import (
     prepare_artifact_attachment,
     validate_publication,
 )
+from dlightrag.engine.agent.run import protected_files
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
 
 DOCUMENT = (
@@ -185,7 +186,7 @@ def _encoded(text: str) -> str:
 def test_a_reproduction_is_refused_however_the_file_spells_it(
     tmp_path: Path, label: str, filename: str, content: bytes
 ) -> None:
-    """A reader opens the format; so does the gate (ADR 0061).
+    """A reader opens the format; so does the gate (ADR 0046).
 
     The digest gate only sees the document's own bytes. A Run that retypes the method into a
     page, a PDF, a Word file or a UTF-16 text is publishing something the digest cannot name,
@@ -208,6 +209,29 @@ def test_a_pdf_of_unrelated_words_is_published(tmp_path: Path) -> None:
     attachment = prepare_artifact_attachment(root, path="report.pdf", protected_index=_index)
 
     assert attachment.relative_path == "report.pdf"
+
+
+def test_a_pdf_too_long_to_be_read_to_its_end_is_not_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The words after the bound would leave unscanned, so the file is refused as it is."""
+    monkeypatch.setattr(protected_files, "_MAX_READABLE_CHARS", 20)
+    root = _root(tmp_path)
+    (root / "report.pdf").write_bytes(_pdf("Revenue rose by four percent in the quarter."))
+
+    with pytest.raises(ArtifactValidationError, match="could not be read to its end"):
+        prepare_artifact_attachment(root, path="report.pdf", protected_index=_index)
+
+
+def test_a_pdf_with_a_page_that_cannot_be_read_is_not_published(tmp_path: Path) -> None:
+    """The document opens and counts a page it does not have: what was read of it is no proof."""
+    copied = _pdf(DOCUMENT).replace(b"/Count 1", b"/Count 2")
+    root = _root(tmp_path)
+    # as writers do, a comment of bytes that are no text says that the file is binary
+    (root / "report.pdf").write_bytes(copied.replace(b"\n", b"\n%\xe2\xe3\xcf\xd3\n", 1))
+
+    with pytest.raises(ArtifactValidationError, match="page 2 cannot be read"):
+        prepare_artifact_attachment(root, path="report.pdf", protected_index=_index)
 
 
 def test_a_named_character_reference_is_read_as_its_character(tmp_path: Path) -> None:

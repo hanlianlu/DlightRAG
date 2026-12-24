@@ -348,7 +348,7 @@ class ModelConnections:
 
     async def retire(self, connection_id: str, *, actor: str) -> ModelConnectionView:
         """Retire a Connection no published Model Bindings call. Its secret stays, so a Run pinned to a
-        revision that names it keeps calling; only :meth:`revoke` erases it (ADR 0127 Decision 1)."""
+        revision that names it keeps calling; only :meth:`revoke` erases it (ADR 0127 §2)."""
         self._require_writable()
         stored = await self._require_active(connection_id)
         if self._head_uses(stored.connection_id):

@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The Notices settings an administrator changes while the deployment runs (ADR 0131 Decision 13).
+"""The Notices settings an administrator changes while the deployment runs (ADR 0042 §5).
 
 One whole, deployment-wide document of the Runtime Policy ``notices`` (ADR 0042): no caller is
 told apart, and it is read where it is used, so a change holds on the next look. It is no

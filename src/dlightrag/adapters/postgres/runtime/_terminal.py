@@ -12,11 +12,11 @@ type TerminalStatus = Literal["succeeded", "failed", "cancelled"]
 # Settling a parent Run settles what it still owned: its running Child Sessions
 # and their current Operations are cancelled with origin 'run', and its pending
 # guidance asks retire. These CTEs follow a ``bumped`` CTE that returns the
-# settled Runs' ``owner_id, run_id``, so every terminal statement shares them.
+# settled Runs' ``owner_id, run_id``.
 # Every column read from a CTE is qualified by it: unqualified, a column the CTE
 # stopped returning would resolve to the outer row, match every row, and settle
 # every running Child Session in the table.
-SETTLE_TERMINATED_RUN_CHILDREN = """cancelled_children AS (
+_SETTLE_TERMINATED_RUN_CHILDREN = """cancelled_children AS (
     UPDATE dlightrag_answer_child_sessions AS child
     SET status = 'cancelled',
         cancel_requested_at = COALESCE(child.cancel_requested_at, NOW()),
@@ -72,20 +72,26 @@ SETTLE_TERMINATED_RUN_CHILDREN = """cancelled_children AS (
 
 # A terminal Run releases the Session work slot it was admitted under. The Session is
 # named by the Run's own routing row (the same record that fixed it at acceptance), so a
-# non-answer Run releases nothing. Only this Run's claim is cleared: a slot already
+# Run with no routing releases nothing. Only this Run's claim is cleared: a slot already
 # re-admitted to a successor is left alone.
-_RELEASE_SESSION_WORK = """
-UPDATE dlightrag_session_work_heads AS heads
-SET active_run_id = NULL,
-    revision = heads.revision + 1,
-    updated_at = NOW()
-FROM dlightrag_answer_run_routing AS routing
-WHERE routing.owner_id = $1
-  AND routing.run_id = $2
-  AND heads.owner_id = routing.owner_id
-  AND heads.session_id = routing.agent_session_id
-  AND heads.active_run_id = $2
-"""
+_RELEASE_SESSION_WORK = """released_session_work AS (
+    UPDATE dlightrag_session_work_heads AS heads
+    SET active_run_id = NULL,
+        revision = heads.revision + 1,
+        updated_at = NOW()
+    FROM bumped
+    JOIN dlightrag_answer_run_routing AS routing
+      ON routing.owner_id = bumped.owner_id AND routing.run_id = bumped.run_id
+    WHERE heads.owner_id = routing.owner_id
+      AND heads.session_id = routing.agent_session_id
+      AND heads.active_run_id = bumped.run_id
+    RETURNING heads.session_id
+)"""
+
+# What a terminal status carries, as the CTEs that follow ``bumped``. Every statement that
+# can end a Run a Session admitted takes them from here, so such a status is never written
+# without them. (Superseding a waiting Corpus Mutation is outside: it has neither.)
+TERMINAL_RUN_EFFECTS = f"{_SETTLE_TERMINATED_RUN_CHILDREN}, {_RELEASE_SESSION_WORK}"
 
 # One fenced terminal transition that also appends the run's single terminal
 # event. Prepared input is cleared on every terminal transition.
@@ -119,7 +125,7 @@ WITH bumped AS (
           )
       )
     RETURNING owner_id, run_id, next_event_sequence - 1 AS event_sequence
-), {SETTLE_TERMINATED_RUN_CHILDREN}, inserted AS (
+), {TERMINAL_RUN_EFFECTS}, inserted AS (
     INSERT INTO dlightrag_run_events (
         owner_id, run_id, event_sequence, event_type, payload
     )
@@ -127,7 +133,7 @@ WITH bumped AS (
     RETURNING event_sequence
 )
 SELECT event_sequence FROM inserted
-"""  # noqa: S608 - interpolates only the trusted SETTLE_TERMINATED_RUN_CHILDREN constant
+"""  # noqa: S608 - interpolates only the trusted TERMINAL_RUN_EFFECTS constant
 
 _SELECT_CANCELLATION = """
 SELECT cancel_requested_at IS NOT NULL
@@ -200,7 +206,6 @@ async def finish_fenced_run(
         )
         if sequence is None:
             return TerminalOutcome(committed=False, status=None, event_sequence=None)
-        await conn.execute(_RELEASE_SESSION_WORK, owner_id, run_id)
         return TerminalOutcome(
             committed=True,
             status=terminal_status,
@@ -254,4 +259,4 @@ async def finish_fenced_run(
     )
 
 
-__all__ = ["SETTLE_TERMINATED_RUN_CHILDREN", "TerminalStatus", "finish_fenced_run"]
+__all__ = ["TERMINAL_RUN_EFFECTS", "TerminalStatus", "finish_fenced_run"]

@@ -37,9 +37,9 @@ variables; the only `DLIGHTRAG_*` names that are not settings are the client
 variables `DLIGHTRAG_API_URL`, `DLIGHTRAG_API_TOKEN`, and
 `DLIGHTRAG_CLIENT_TIMEOUT`, and `DLIGHTRAG_EXPORT_KEY`, the key the operator's
 `make export-traces ARGS="--dataset DIR"` pseudonymises a training dataset under
-([ADR 0044](adr/0044-the-training-dataset-is-a-full-re-export-of-whole-consented-sessions.md)).
+([ADR 0010](adr/0010-separate-run-blob-plane-from-operational-state.md)).
 The ownership decision is recorded in
-[ADR 0006](adr/0006-configuration-ownership-and-deployment-bindings.md).
+[ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md).
 
 ## Configuration Ownership
 
@@ -104,7 +104,7 @@ children one Run runs at once
 ([RunRuntime](run-runtime.md#admission-limits)).
 
 **The Notices' settings are a Runtime Policy too**
-([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)).
+([ADR 0042](adr/0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md)).
 The policy `notices` is one document for the whole deployment, with no rules that tell callers
 apart, and it is written by an administrator holding `runtime_policy.manage`. A code default
 stands where nobody has written it, and every field is read where it is used, so a change holds
@@ -320,17 +320,17 @@ Which endpoint, key and model every use calls is kept in PostgreSQL, not in `con
   models through it to the end, so a publication moves later Runs and none under way
   ([Interfaces](interfaces.md#model-connections)).
 
-One account used by several roles is one Connection: the DeepSeek key of the four chat roles and of the
-`deepseek` Web adapter is entered once, and Voyage's embedding and reranker share one.
+One account used by several roles is one Connection: the DeepSeek key of the default model, the chat roles
+and the `deepseek` Web adapter is entered once, and Voyage's embedding and reranker share one.
 
 ```yaml
 chat:
-  default: {connection: OpenRouter, provider: openai, model: z-ai/glm-5.3-flash, reasoning: max}
+  default: {connection: DeepSeek, provider: openai, model: deepseek-flash, reasoning: low}
   roles:
-    extract: {connection: DeepSeek, provider: openai, model: deepseek-flash, reasoning: "off", structured_output: json_object}
-    keyword: inherit
-    query: inherit
-    vlm: inherit
+    extract: {connection: DeepSeek, provider: openai, model: deepseek-flash, reasoning: "off"}
+    keyword: {connection: DeepSeek, provider: openai, model: deepseek-flash, reasoning: "off"}
+    query: {connection: DeepSeek, provider: openai, model: deepseek-flash, reasoning: "off", agentic_reasoning: high}
+    vlm: {connection: DeepSeek, provider: openai, model: deepseek-flash, reasoning: "off"}
 embedding: {connection: Voyage, provider: voyage, model: voyage-multimodal-3.5, dim: 1024}
 rerank: {enabled: true, strategy: voyage_reranker, connection: Voyage, model: rerank-3-lite}
 web:
@@ -338,11 +338,19 @@ web:
   extract: [{adapter: exa, connection: Exa}, {adapter: browser}]
 ```
 
+Here `default` is the background work that has to reason, at `low`; `query` is the agent, which reasons at `high`
+in its own turns (`agentic_reasoning`) and not in a single call; `extract`, `keyword` and `vlm` read and rewrite
+without thinking. A background question on the agent's loop
+([ADR 0135](adr/0135-a-question-asked-outside-a-run-goes-through-an-inquiry-on-the-kernels-own-loop.md)) takes its role's
+`agentic_reasoning` too, so a role that sets one sets it for both. No role sets `structured_output`, so each asks for a
+strict schema ([Structured Output](#structured-output)).
+
 There is no default and no fallback: a role is a complete assignment or the word `inherit`, and a
 missing key is an error, never the default model. Sampling parameters such as `temperature` are sent only
-where an assignment sets one (some model APIs refuse the parameter); the setup wizard never writes one,
-so a provider's own default applies. A deployment with no published Model Bindings is unconfigured: its
-`/health` says `models: unconfigured`, and a submission is refused with 503 until an administrator sets them.
+where an assignment sets one (some model APIs refuse the parameter, and an `anthropic` or `gemini` assignment
+that sets one fails validation); the setup wizard never writes one, so a provider's own default applies. A
+deployment with no published Model Bindings is unconfigured: its `/health` says `models: unconfigured`, and a
+submission is refused with 503 until an administrator sets them.
 
 **Ways to set them.** An administrator with `models.manage` edits them in Settings, in the Models page
 (under `auth_mode: none` or `simple`, the one operator). `dlightrag-models apply FILE`
@@ -558,11 +566,11 @@ headers are its Connection's; a gateway's credential headers are not options):
 | `model` | required | Exact model/deployment ID |
 | `api_family` | `chat_completion`; `interactions` for `gemini` | `chat_completion` or `response`; `response` requires `provider: openai`, and a `gemini` model accepts only `interactions` |
 | `structured_output` | `auto` | `auto`, `json_schema`, or `json_object` |
-| `temperature` | unset | Nonnegative provider temperature, sent only when set; a `gemini` model refuses one |
+| `temperature` | unset | Nonnegative provider temperature, sent only when set; an `anthropic` or `gemini` model refuses one |
 | `timeout` | `240` | Request timeout seconds |
 | `max_retries` | `3` | Provider SDK retries of a transient request failure; the retrieval planner adds none |
 | `reasoning` | unset | Typed reasoning level |
-| `agentic_reasoning` | inherits `reasoning` | The agent's own level; explicit `null` disables |
+| `agentic_reasoning` | inherits `reasoning` | The level of the agent and of background questions on its loop; explicit `null` disables |
 | `model_kwargs` | `{}` | Provider-specific ordinary options; never a credential or a header container |
 | `agentic_model_kwargs` | `{}` | Shallow overlay for the agent's calls |
 
@@ -574,14 +582,15 @@ chosen per assignment, and its endpoint is called at its Connection's `base_url`
 
 ```yaml
 chat:
-  default: {connection: OpenRouter, provider: openai, api_family: response, model: z-ai/glm-5.3-flash}
+  default: {connection: DeepSeek, provider: openai, api_family: response, model: deepseek-flash}
   roles:
-    query: {connection: DeepSeek, provider: openai, api_family: response, model: deepseek-flash, structured_output: json_object}
+    extract: {connection: DeepSeek, provider: openai, api_family: chat_completion, model: deepseek-flash}
 ```
 
 The SDK appends `/responses` to `base_url`, so direct DeepSeek is called at
 `https://api.deepseek.com/responses` and OpenRouter at `https://openrouter.ai/api/v1/responses`; a
-custom compatible root works the same way. An unsupported capability fails explicitly rather than
+custom compatible root works the same way. A request for a strict schema to DeepSeek is the one that
+goes elsewhere ([Structured Output](#structured-output)). An unsupported capability fails explicitly rather than
 dropping a Tool, an image, or a requested reasoning level, and typed `reasoning`
 owns the family-specific translation.
 
@@ -609,7 +618,7 @@ OpenRouter `z-ai/glm-5.3-flash`. Official OpenAI
 (`base_url: https://api.openai.com/v1`) is **experimental**: offline contract
 tests cover it, but it is not live-qualified. Closing a stream does not prove the
 provider stopped computing or billing.
-[ADR 0027](adr/0027-api-family-selects-the-provider-wire.md) records the
+[ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md) records the
 decision.
 
 ### Gemini
@@ -628,9 +637,10 @@ stores no interaction to resume or retrieve; DlightRAG never sends
 `previous_interaction_id`, a background run, a webhook, an environment, or an
 agent. As with Response, `store=false` is not Zero Data Retention.
 
-The Interactions API's `GenerationConfig` has no `temperature` or `top_p`, so a
-`temperature` on a Gemini model or a Gemini chat reranker fails validation, and
-when it is left unset none is sent.
+The Interactions API's `GenerationConfig` has no `temperature` or `top_p`, and the
+Messages API takes no sampling parameter either, so a `temperature` on a `gemini`
+or `anthropic` model or chat reranker fails validation, and when it is left unset
+none is sent.
 
 Typed `reasoning` maps through the catalogue's `gemini` format to
 `generation_config.thinking_level`, one of `minimal`, `low`, `medium`, `high`, or
@@ -652,7 +662,7 @@ Structured output is a JSON `response_format` (`type: text`,
 inside its own `function_result`. Reported output tokens include thinking, and
 an overload Gemini reports inside a response or its stream is retried and
 deferred like an HTTP 503.
-[ADR 0030](adr/0030-gemini-uses-the-stateless-interactions-api.md) records the
+[ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md) records the
 decision.
 
 ### Model Catalogue And Reasoning
@@ -712,14 +722,36 @@ lowers the configured level of any role that is above it for a Run's child agent
 
 `structured_output` defaults to `auto`, which asks for a strict JSON schema. All
 three chat protocols (`openai`, `anthropic`, `gemini`) serve one, so `auto` and
-`json_schema` resolve identically; the decision that changes anything is the
-`json_object` opt-out for an endpoint known to reject the `json_schema`
-`response_format` type. Anthropic native rejects `json_object` outright.
+`json_schema` resolve identically. The schema sent states the reply's shape in the
+strict subset: every property is required and no other is admitted. A bound (a
+length, a range, a pattern, a format) is written into the description of its field
+and not sent as a constraint, because some providers refuse the keyword and
+DeepSeek bends a value until it fits. Every reply is validated against the whole
+schema whatever the transport.
+
+DeepSeek enforces a schema only at `https://api.deepseek.com/beta`; at its other
+addresses it accepts the `json_schema` format and does not hold the reply to it. A
+request with that format on a Connection to DeepSeek's own host is therefore sent
+to `/beta`, in either API Family. Every other request, and the Connection's
+identity, catalogue entry and telemetry, keep the Connection's address. DeepSeek
+does not document this behaviour of its `response_format`.
+
+`json_object` asks only for valid JSON, so such a request states the schema's JSON
+text in its system message. It is the setting for an endpoint that rejects the
+`json_schema` `response_format` type, or accepts it without enforcing it.
+Anthropic native rejects `json_object` outright.
+
+A tool-capable turn may carry the schema of its final answer beside its tools. A
+provider may then show the model the schema without holding the reply to it while a
+tool can be called, so the answer is validated all the same. In the `json_object`
+form such a turn states the schema in its system message every time and asks for a
+JSON object only when it can call no tool.
 
 A compatible endpoint that rejects the `json_schema` transport type is learned
 once per process: the request retries with `json_object`, and later requests to
 the same provider, model, endpoint, and API Family skip the rejected attempt
-instead of paying the same 400 again, for both complete and streaming calls. Only
+instead of paying the same 400 again, for complete calls, streams and tool turns
+alike. Only
 an explicit "type unavailable" rejection is remembered; a schema-validation
 complaint retries once without becoming a permanent verdict. Restarting the
 process probes the endpoint again. Chat writes the contract under
@@ -730,7 +762,7 @@ family's rejection verdict.
 ```yaml
 chat:
   roles:
-    extract: {connection: DeepSeek, provider: openai, model: deepseek-flash, structured_output: json_object}
+    extract: {connection: Gateway, provider: openai, model: deepseek-flash, structured_output: json_object}
 ```
 
 ## Reranking
@@ -833,8 +865,8 @@ storage:
 | `deployment.service_role` | `writer` | `writer` or `reader`; see [Service roles](postgresql.md#service-roles-and-shared-artifacts) |
 | `deployment.workspace` | `default` | Default workspace's display name. Its canonical id strips surrounding whitespace, replaces each character that is not an ASCII letter, digit, or `_` with `_`, lowercases the result, and prefixes a leading digit with `_`; the id must be 1-64 characters and not the reserved `_lightrag_config`, or startup fails |
 | `deployment.working_dir` | `./dlightrag_storage` | Corpus/input/artifact root; resolved absolute. Operators place local sources in `inputs/<workspace>`, which DlightRAG only reads; `corpus/` is DlightRAG's own |
-| `deployment.goal_recovery` | `true` | Whether this process runs Goal recovery — the startup scan and a scan about once a minute. Each pass continues every active Goal whose Session is idle, delivers a continuation a previous process left pending, and takes up a Goal with no answer Run to continue from through its Web conversation. It also starts the turns an owner's `active_answer_runs` limit held back (queued messages, a goal's round, a message's wake) once the owner has a place free. The Web/API process keeps it on; a second process such as the MCP service sets `DLIGHTRAG_DEPLOYMENT__GOAL_RECOVERY=false` so only one process scans. Rounds stay fenced by the durable goal's compare-and-set revision and the pending-round row either way ([ADR 0077](adr/0077-goal-mode-continues-automatically-and-pause-stops-the-running-round.md)) |
-| `deployment.schedules` | `true` | Whether this process looks for due Schedules about every `schedules.look_interval_seconds` and starts their Runs. It does not decide whether the Agent holds the Schedule tools: a Run is accepted with them or without them, whichever process accepts it, and any process executes it as accepted. A fire becomes a Web conversation turn, so only a process that hosts Web conversations looks even when this is on; the MCP-only service sets `DLIGHTRAG_DEPLOYMENT__SCHEDULES=false`, as it does for goal recovery. Any number of processes may look: the database gives each slot to one of them ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md)) |
+| `deployment.goal_recovery` | `true` | Whether this process runs Goal recovery — the startup scan and a scan about once a minute. Each pass continues every active Goal whose Session is idle, delivers a continuation a previous process left pending, and takes up a Goal with no answer Run to continue from through its Web conversation. It also starts the turns an owner's `active_answer_runs` limit held back (queued messages, a goal's round, a message's wake) once the owner has a place free. The Web/API process keeps it on; a second process such as the MCP service sets `DLIGHTRAG_DEPLOYMENT__GOAL_RECOVERY=false` so only one process scans. Rounds stay fenced by the durable goal's compare-and-set revision and the pending-round row either way ([ADR 0007](adr/0007-unified-durable-runs-and-execution-lanes.md)) |
+| `deployment.schedules` | `true` | Whether this process looks for due Schedules about every `schedules.look_interval_seconds` and starts their Runs. It does not decide whether the Agent holds the Schedule tools: a Run is accepted with them or without them, whichever process accepts it, and any process executes it as accepted. A fire becomes a Web conversation turn, so only a process that hosts Web conversations looks even when this is on; the MCP-only service sets `DLIGHTRAG_DEPLOYMENT__SCHEDULES=false`, as it does for goal recovery. Any number of processes may look: the database gives each slot to one of them ([ADR 0007](adr/0007-unified-durable-runs-and-execution-lanes.md)) |
 | `storage.postgres.host` | `localhost` | PostgreSQL host |
 | `storage.postgres.port` | `5432` | PostgreSQL port |
 | `storage.postgres.user` | `dlightrag` | Login role |
@@ -936,7 +968,7 @@ Workspace partition promotion is off unless `corpus.promotion.doc_threshold` or
 | `runtime.query.max_nonterminal_runs` | `30000` | Query Lane admission limit across the deployment |
 | `runtime.corpus_mutation.worker_concurrency` | `2` | Corpus Mutation Runs one writer process executes at once |
 | `runtime.corpus_mutation.max_nonterminal_runs` | `1000` | Corpus Mutation Lane admission limit across the deployment |
-| `runtime.run_retention_days` | `365` | Days a terminal Answer Run is kept; superseded Profile Memory history is kept as long. Its Agentspace tree is removed after seven days regardless; its published Artifacts are Blobs and stay with the row ([Retention](run-runtime.md#retention)) |
+| `runtime.run_retention_days` | `365` | Days a terminal Answer Run is kept; superseded Profile Memory history is kept as long. Its Agentspace tree is removed sooner, after the days of the Runtime Policy `agentspace_retention` (7 by default); its published Artifacts are Blobs and stay with the row ([Retention](run-runtime.md#retention)) |
 
 Every value is at least 1. What each lane carries and how its limit admits Runs
 are in [RunRuntime](run-runtime.md#lanes); what retention removes, and
@@ -948,7 +980,7 @@ deployment runs and not set here.
 ## Schedules
 
 A Schedule starts a Run on the clock, as its owner, at times the owner names
-([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md)).
+([ADR 0007](adr/0007-unified-durable-runs-and-execution-lanes.md)).
 These settings bound what an unattended, recurring Run may cost, and how a Schedule stops
 itself. They are deployment settings, not Runtime Policies: the `deployment.schedules` switch
 that decides whether a process looks is in [PostgreSQL And Process Role](#postgresql-and-process-role).
@@ -1010,8 +1042,7 @@ Skill stood behind a published Artifact, and which documents a loaded Skill decl
 did not read, is derived from the Run's own durable records and published beside every Artifact. It is
 evidence and never a gate: nothing withholds a file, and a Run is never failed for being unattested
 ([Interfaces](interfaces.md#common-answer-terms);
-[ADR 0057](adr/0057-a-skill-names-what-a-run-must-read.md);
-[ADR 0058](adr/0058-a-skill-declares-the-verifier-of-its-delivery.md)).
+[ADR 0057](adr/0057-a-skill-names-what-a-run-must-read.md)).
 
 ## Agent
 
@@ -1267,7 +1298,7 @@ and the agent has no `browser` tool.
   port 3001), listed in both settings.
 - `endpoints`, `headed_endpoints`, and `egress_proxy` are Compose Service names, so
   `docker-compose.yml` binds them
-  ([ADR 0006](adr/0006-configuration-ownership-and-deployment-bindings.md)) and
+  ([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)) and
   `config.yaml` leaves them unset. The bundled stack binds three members — two headless
   and one headed — and the Squid proxy for `dlightrag-api`, `dlightrag-mcp`, and
   `dlightrag-reader`.
@@ -1300,7 +1331,7 @@ and the agent has no `browser` tool.
   gives it back as soon as nothing is open. Settlement releases whatever is held either
   way.
 - `account_registration` is the deployment's allowance for the Agent to register new
-  accounts on third-party sites ([ADR 0034](adr/0034-agent-accounts-and-the-agent-mailbox.md);
+  accounts on third-party sites ([ADR 0032](adr/0032-the-agent-browser.md);
   [what the actions do](retrieval-answer.md#agent-accounts-and-the-agent-mailbox)). `false`
   withdraws `register` alone: `login` and `inbox` still serve the accounts an owner has, and
   those stay in PostgreSQL and follow a key ring rotation. Each owner's own switch for new
@@ -1365,7 +1396,7 @@ answer:
       alias_domain: null    # DLIGHTRAG_ANSWER__AGENT__MAILBOX__ALIAS_DOMAIN
 ```
 
-The Agent Mailbox is optional ([ADR 0034](adr/0034-agent-accounts-and-the-agent-mailbox.md)). It
+The Agent Mailbox is optional ([ADR 0032](adr/0032-the-agent-browser.md)). It
 gives the Agent addresses of its own to register with and lets it read the mail that arrives
 at them with `inbox`; without it the Agent may use a temporary-mail site through the
 browser itself, and `register` records the address it typed. No bucket means no Agent
@@ -1374,7 +1405,7 @@ serves.
 
 - The two keys, `access_key_id` and `secret_access_key`, are secrets, so they belong in `.env`
   and nowhere in YAML
-  ([ADR 0006](adr/0006-configuration-ownership-and-deployment-bindings.md)). Both default to
+  ([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)). Both default to
   unset and are set through `DLIGHTRAG_ANSWER__AGENT__MAILBOX__ACCESS_KEY_ID` and
   `DLIGHTRAG_ANSWER__AGENT__MAILBOX__SECRET_ACCESS_KEY`. They never render, and an Agent's
   own processes get no `DLIGHTRAG_*` variable. A deployment that runs the checked-in
@@ -1525,7 +1556,7 @@ object).
 | `release` | running package version | `service.version`, so two releases never share a bucket |
 | `sample_rate` | `1.0` | Trace-id ratio exported; `0` exports none |
 | `timeout` | exporter default | OTLP/HTTP request timeout in seconds (1–300) |
-| `telemetry_erasure.url`, `.user`, `.password` | unset | The deployment's own ClickHouse endpoint and a delete-capable user, used by `dlightrag-owner-data erase` to remove one owner's spans and log records at once instead of leaving them to the seven-day TTL. Unset, the command refuses rather than writing a receipt for a partial erase ([ADR 0049](adr/0049-owner-export-and-erasure.md); [the user](operations.md#the-telemetry-erasure-user)) |
+| `telemetry_erasure.url`, `.user`, `.password` | unset | The deployment's own ClickHouse endpoint and a delete-capable user, used by `dlightrag-owner-data erase` to remove one owner's spans and log records at once instead of leaving them to the seven-day TTL. Unset, the command refuses rather than writing a receipt for a partial erase ([ADR 0010](adr/0010-separate-run-blob-plane-from-operational-state.md); [the user](operations.md#the-telemetry-erasure-user)) |
 | `browser_otlp_url` | unset | OTLP/HTTP address the **browser** sends its errors, RUM interactions, and session replay to, such as `http://localhost:4318` (from the host) or `http://otel-collector:4318` (inside the stack's network) |
 | `browser_api_key` | unset | ClickStack team's ingestion API key the browser presents; the page receives it, so it is readable by the page's users |
 | `browser_replay_sample_rate` | `1.0` | Share of browser sessions whose **replay** is recorded (0–1). The page flips one coin per session and remembers it, so a session is recorded whole or not at all; an unsampled session still reports its errors and its RUM, which are never sampled |
@@ -1566,7 +1597,7 @@ states one, so the collector and the CLI cannot come to different answers
 
 The seam classifies what leaves instead of switching content off, and the export is one
 OTLP seam into ClickStack
-([ADR 0040](adr/0040-observability-lands-in-clickstack.md)). Run the bundled stack with the
+([ADR 0039](adr/0039-observability-is-always-on-and-the-seam-masks-private-data.md)). Run the bundled stack with the
 [ClickStack runbook](operations.md#local-clickstack-observability).
 
 ## Vector Index Fields

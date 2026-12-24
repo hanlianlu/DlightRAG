@@ -14,7 +14,7 @@ const wire = {
   parts: [{type: 'markdown', text: '', html: `<p><a href="${url}" target="_blank">Watch this</a></p>`, artifact: null, evidence_image: null, inline: false}],
   video_links: [{url, provider: 'YouTube', player_domains: ['www.youtube-nocookie.com', 'youtube.com']}],
   sources: [], evidence_images: [], link_cards: [], artifacts: [],
-  artifact_outcome: {status: 'complete', issues: []},
+  artifact_outcome: {status: 'complete', issues: []}, ended_early: null,
 };
 const originalFetch = window.fetch;
 

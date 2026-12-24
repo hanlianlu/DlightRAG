@@ -2,7 +2,7 @@
 """How a Model Connection is used: the wire a call goes over.
 
 A Connection says where and with which key; a use names the wire, so one Connection serves many
-uses (ADR 0127, Decision 1). A use is what a test call is made for, and these are the fields
+uses (ADR 0127 §3). A use is what a test call is made for, and these are the fields
 that decide what the call is.
 """
 

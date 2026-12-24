@@ -1,46 +1,110 @@
-# Application, Engine, and Adapters
+# ADR 0001 — Application, Engine, Adapters, and Harness Layering
 
-DlightRAG exposes four visible code zones plus one private composition root: inbound Adapters call Application use cases and consume transport-neutral contracts from their owning leaf modules, Application owns the product's use cases (Answer among them), Modules are the capabilities a Run may hold, Engine is the agent harness and the libraries it is built on, and outbound Adapters implement narrow ports owned by Application, Modules or Engine. This keeps the request path short without flattening distinct execution and persistence responsibilities.
+**Domain**: Architecture & Storage
 
 ## Status
 
-Accepted and implemented for source ownership and dependency direction. What the agent harness owns and how a Module plugs into it is decided in [ADR 0128](0128-the-agent-harness-owns-the-run-capabilities-plug-into-it-as-modules-and-answer-is-a-product-use-case-on-top.md); product interfaces and persistence are governed by their own ADRs without changing this decision.
+Accepted and implemented. Four unidirectional code zones, a private composition root, the product-neutral agent harness, the in-process Agent Module contract, and typed source-neutral Evidence govern the source layout and every Answer Run.
+
+## Context
+
+DlightRAG serves retrieval, corpus management, schedules, goals and agentic answers from one codebase and
+exports a domain-neutral open-source core. Three pressures shape the boundaries:
+
+1. **Short request paths without collapsed ownership**: transports reach product use cases without persistence
+   drivers, protocol frameworks or retrieval internals bleeding across layers.
+2. **One agent core**: every Answer runs on one durable kernel, not separate retrieval-only and agentic
+   pipelines. Evidence is citable, run-scoped material whatever its origin, without `engine/agent` and
+   `engine/rag` importing each other.
+3. **Composable capabilities without shared-code switches**: each capability pins its state at the door,
+   declares its tools and prompts, and binds per Run.
 
 ## Decision
 
-The installable product uses these zones:
+### 1. Four Code Zones and One Dependency Direction
 
-1. **Application** — product use cases (Answer is one of them, `application/answer`), authorization, caller-facing service projections, configuration, lifecycle, and health.
-2. **Modules** (`agent_modules/<name>`) — the capabilities a Run may hold, each behind the agent harness's Module contract.
-3. **Engine** — the agent harness (`engine/agent`, a kernel and the Run layer `engine/agent/run`) and the libraries it and the Modules are built on (`runtime`, `ai`, `rag`, `evidence`, `markdown`, `documents`, `web_sources`), as sibling owners with an explicit dependency DAG.
-4. **Adapters** — HTTP and MCP inbound protocols plus concrete outbound mechanisms such as PostgreSQL and observability.
-
-The ordinary request path is:
+The installable codebase exposes four visible zones plus one private composition root (`_compose.py`):
 
 ```text
-HTTP / MCP -> Application -> Modules and Engine
+Inbound Adapters (HTTP / MCP) -> Application -> Modules -> Engine
+                                      \_____________________^
 ```
 
-A private root composition module wires concrete Adapters into Application, builds the registry of Modules, and then leaves the request path. Application does not import concrete persistence or transport implementations. Inbound Adapters call Application facades and may import transport-neutral Answer contracts from the Application's Answer leaf modules; they do not import the Answer executor or orchestration internals. No module anywhere under `engine` may import Application or a Module, directly or indirectly, and Engine does not import Adapters. A Module imports Engine, not Application, an Adapter or another Module.
+- **Adapters** implement inbound protocols (HTTP, MCP) and narrow outbound ports (PostgreSQL, OpenSandbox,
+  Playwright pool, observability). Inbound adapters call Application facades, never execution internals.
+- **Application** owns use cases (including `application/answer`), authorization, projections, configuration,
+  lifecycle and health. It is the one public in-process Python facade (REST is the remote one) and imports no
+  concrete persistence or transport adapter.
+- **Modules** (`agent_modules/<name>/`) hold the capabilities a Run may hold. A Module imports Engine and
+  `dlightrag_memory` only; only the corpus Module imports `engine.rag`.
+- **Engine** is the agent harness (`engine/agent`) and the sibling libraries; nothing under `engine` imports
+  Application, Modules or Adapters.
+- **Composition root** (`_compose.py`) wires adapters into Application, builds the ordered Module registry and
+  leaves the request path. [Architecture](../architecture.md) owns the layer map.
 
-Engine ownership remains a DAG rather than a directory hierarchy:
+### 2. Engine Ownership DAG and Harness Split
 
-- AI depends on no other owner;
-- RAG and Web sources depend on AI at most, Evidence on AI and the Markdown grammar, Documents on AI, and the Markdown grammar on nothing;
-- Runtime depends on no other owner;
-- the agent harness depends on AI, Runtime, Evidence, Documents and Web sources, and on the Markdown grammar only through Evidence, never on RAG;
-- the small neutral leaves directly under `engine` (`dependencies`, `sources`, `public_http`, `network_admission` and the like) may be named by any owner and name no owner themselves.
+Engine owners form an explicit DAG rather than a flat utility layer:
 
-Of the Modules, only the corpus Module imports RAG; Application imports Engine and the Modules, RAG included.
+| Engine Owner | Allowed Engine Dependencies | Ownership |
+|---|---|---|
+| `engine/ai`, `engine/markdown` | Neutral leaves only | Provider clients, message/capacity models, Markdown grammar |
+| `engine/rag`, `engine/web_sources`, `engine/documents` | `engine/ai` + neutral leaves | LightRAG corpus composition; Exa/Tavily/DeepSeek clients; PDF/Office/HTML/CSV conversion |
+| `engine/evidence` | `engine/ai`, `engine/markdown` + neutral leaves | Source-neutral `EvidenceItem`, `EvidenceLedger`, citations, `public_contexts` |
+| `engine/runtime` | Neutral leaves only (`dependencies`, `sources`, `public_http`, `network_admission`) | Storage-neutral `RunRuntime`, generic envelopes, narrow `SessionRepository` Protocol |
+| `engine/agent` | `engine/ai`, `engine/runtime`, `engine/evidence`, `engine/web_sources`, `engine/documents` + neutral leaves | Agent harness (never imports `engine/rag`, `dlightrag_memory`, or `lightrag`) |
 
-A shared Runtime therefore accepts generic prepared envelopes and composition-injected operation executors; it does not import the agent harness, Answer or RAG request models. Concrete persistence is exposed through owner-specific semantic ports rather than through a universal database or corpus interface.
+Inside `engine/agent`, one internal rule keeps the kernel pure:
 
-Offline index repair remains an installed PostgreSQL Adapter operator command rather than an Application use case. Its Adapter-side composition may call Engine behavior while writers are stopped; no composition entrypoint lives under Engine and there is no exception to the Engine-to-Application prohibition. Corpus Reset remains an authorized Application operation because it mutates product corpus state through the running service.
+- **Kernel** (`session`, `tools`, `environment`, `context`, `tool_content`, `inquiry`, Skills): pure agent loop, contracts, and local tools; imports nothing from `engine/agent/run`, `engine/runtime`, or `engine/evidence`. Code with no Run asks a model through it ([ADR 0135](0135-a-question-asked-outside-a-run-goes-through-an-inquiry-on-the-kernels-own-loop.md)).
+- **Run layer** (`engine/agent/run`): the `Module` contract and composer (`contract.py`, `composer.py`, `wrappers.py`, `bindings.py`), Run execution building blocks (`execution/`, `lanes.py`), Child Sessions (`children/`), effects host (`effects.py`), `RunOrchestrator` (taking a `RequestContextFactory` Protocol), and Run substrate (Resource registry, browsing ports/leases, Agentspace, history/compaction, session notes, continuation handles, attachment replay, image budget, and execution settings).
+- **Neutral naming**: harness classes use product-neutral names, while persisted and public data keep
+  `RunKind = "answer"`, error kinds and span names.
 
-Application is the only public in-process Python facade. REST is the public remote interface; internal HTTP clients used by CLI or evaluation remain Adapter machinery rather than a second product SDK.
+### 3. Typed, Source-Neutral Evidence
 
-## Consequences
+`engine/evidence` owns citable, run-scoped source material from every producer:
 
-The source tree communicates ownership directly instead of introducing classification-only layers or feature-local copies of shared persistence. The agent harness remains product-neutral, and RAG remains the Engine owner that composes upstream LightRAG behavior with DlightRAG-specific corpus semantics.
+- **`EvidenceItem`** is a frozen passage or graph item carrying a producer-typed source, page, relevance and
+  lineage (workspace and Child). Image pixels stay run-local and are never persisted.
+- **`EvidenceLedger`** admits items, assigns citation numbers, renders excerpts, merges Child state and records
+  which sources a Skill's source-access file names; `engine/evidence/citations` owns citations.
+- **One public projection**: `public_contexts` writes the public `contexts` row for both `/retrieve` and
+  Answer results; the corpus Module translates retrieval results, so retrieval stays a library.
+- **Fail-closed schema pin**: prepared inputs pin `EVIDENCE_SCHEMA_REVISION`; a mismatch is refused before any
+  durable read as `incompatible_answer_run`.
 
-This ADR intentionally does not freeze REST paths, lifecycle states, configuration keys, storage classes, or persistence schemas. Those contracts are governed by their owning decisions and may change without weakening the Application → Engine dependency direction or the Engine → Application prohibition recorded here.
+### 4. Agent Modules as In-Process Composition
+
+Capabilities join a Run through one `Module` contract, registered as one explicit ordered tuple in
+`_compose.py`; registry order is tool order, and Skills stands last so the Child exclusion sentence, checked at
+startup, reads cleanly. A Module admits at the door (pinning its state), declares its tools and prompt sections,
+and binds them per Run for parent and Child alike without acquiring resources; it may resolve per-attempt state,
+close what it used and own a process part. A Run whose pins cannot be held is refused as incompatible before any
+model call. The Run's substrate (Resources, Agentspace, spills, ledgers, Child Sessions, compaction, steering)
+belongs to every Run and is no Module. [Architecture](../architecture.md#agent-modules) owns the contract.
+
+### 5. One Kind of Run on One Durable Kernel
+
+Answer is a use case in `application/answer` whose executor composes the harness's parts and drives them;
+the harness holds no template executor. Every Answer runs as one durable Agent Operation on
+`AgentSessionRuntime`, and the caller chooses effort, not Run kind:
+
+- **Pinned Plan**: `AgentRunPlan` (schema version 4) pins tool definitions, model roles and profiles, prompt and
+  context policy revisions, provider and compaction attempt limits and steer/follow-up queue bounds
+  ([ADR 0042](0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md)). A missing or mismatched
+  Plan settles as `incompatible_answer_run`.
+- **Typed failure mapping**: kernel errors end the Operation without faulting the Session and map to public
+  error kinds; transient provider and database failures defer the Run.
+- **Compaction boundaries**: cut only at turn questions or tool exchanges, never between a call and its result;
+  a provider context overflow retries with shorter tails up to the attempt limit before failing.
+
+## Consequences & Boundaries
+
+- **Automated gates**: import-linter contracts in `pyproject.toml`, wheel verification
+  (`scripts/verify_workspace_wheels.py`), fresh-interpreter probes, tool-order snapshots and scripted Answer
+  goldens (updated with `DLIGHTRAG_UPDATE_GOLDENS=1`) enforce the direction and wire parity.
+- **Non-goals**: Modules are in-process composition inside one operator-built image, not a plugin platform
+  (no discovery, version negotiation, isolation, hot loading or dependency solver). A shared template executor
+  waits for a second kind of agent Run.
+- **Unfrozen boundaries**: REST paths, storage schemas, configuration keys, and execution state machines are owned by their dedicated ADRs ([ADR 0007](0007-unified-durable-runs-and-execution-lanes.md), [ADR 0008](0008-lightrag-owned-corpus-storage-composition.md), [ADR 0010](0010-separate-run-blob-plane-from-operational-state.md), [ADR 0015](0015-prompt-prefix-stability-and-cache-anchored-accounting.md), [ADR 0122](0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)) and evolve independently within this DAG.

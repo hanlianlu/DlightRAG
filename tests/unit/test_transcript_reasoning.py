@@ -4,7 +4,7 @@
 The store projects an assistant entry's reasoning raw — it is not a reader edge — and the answer
 service masks and bounds it for the activity page alone. Every other transcript reader (the child
 observation, the transport tail, search hits, the step-search excerpt) states no reasoning at all
-(ADR 0065, Considered options). The live `reasoning` stream is the other surface and is
+(ADR 0039, Considered options). The live `reasoning` stream is the other surface and is
 masked at the SSE edges; these tests are about the retrospective page.
 """
 

@@ -4,5 +4,5 @@
 src/dlightrag/adapters/http/browser/static/generated/** linguist-generated -diff
 src/dlightrag/adapters/http/browser/static/vendor/**    linguist-vendored  -diff
 
-# Recorded Answer requests and results (ADR 0124): regenerated, not hand-edited.
+# Recorded Answer requests and results (ADR 0001): regenerated, not hand-edited.
 tests/fixtures/answer_goldens/** linguist-generated

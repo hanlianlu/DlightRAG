@@ -24,7 +24,8 @@ def test_json_schema_rejection_does_not_cross_api_families() -> None:
     )
     cache = JsonSchemaTransportCache()
 
-    cache.remember_rejected(chat)
+    cache.remember_rejected(chat, beside_tools=False)
 
-    assert cache.rejected(chat) is True
-    assert cache.rejected(response) is False
+    assert cache.rejected(chat, beside_tools=False) is True
+    assert cache.rejected(chat, beside_tools=True) is True
+    assert cache.rejected(response, beside_tools=False) is False

@@ -33,7 +33,7 @@ from dlightrag.engine.runtime.records import (
 from tests.support.pg import (
     PG_CONN_KWARGS,
     drop_database,
-    release_session_work,
+    end_run,
     skip_without_postgres,
 )
 
@@ -165,10 +165,9 @@ async def _submit(
     )
     assert created is not None
     if pool is not None:
-        # This suite reads activity across several turns of one Session; release each admission
-        # the way a finished worker would so the next fixture turn is admissible.
-        async with pool.acquire() as conn:
-            await release_session_work(conn, owner_id=owner, run_id=created.turn.run.run_id)
+        # This suite reads activity across several turns of one Session, which runs one at a time:
+        # end this one so that the next fixture turn is admitted.
+        await end_run(pool, owner_id=owner, run_id=created.turn.run.run_id)
     return created.turn.run.run_id
 
 
@@ -234,16 +233,17 @@ async def _set_run(
     *,
     created_at: datetime.datetime,
     owner: str = _OWNER,
-    status: str = "queued",
+    status: str | None = None,
     phase: str | None = None,
     started_at: datetime.datetime | None = None,
-    finished_at: datetime.datetime | None = None,
 ) -> None:
+    """Place a Run in time, and optionally show it as a worker would have left it mid-run."""
     async with pool.acquire() as conn:
         await conn.execute(
             """
             UPDATE dlightrag_runs
-            SET created_at = $3, status = $4, phase = $5, started_at = $6, finished_at = $7
+            SET created_at = $3, status = COALESCE($4::text, status), phase = $5::text,
+                started_at = COALESCE($6::timestamptz, started_at)
             WHERE owner_id = $1 AND run_id = $2::text::uuid
             """,
             owner,
@@ -252,7 +252,6 @@ async def _set_run(
             status,
             phase,
             started_at,
-            finished_at,
         )
 
 
@@ -267,8 +266,8 @@ async def test_activity_reads_newest_first_and_joins_the_conversation_title(
     titled = await _conversation(store)
     untitled = await _conversation(store)
     oldest = await _submit(store, titled, "first", title_hint="Volvo outlook", pool=pool)
-    newest = await _submit(store, untitled, "second", title_hint=None, pool=pool)
-    middle = await _submit(store, titled, "third", title_hint="ignored", pool=pool)
+    newest = await _submit(store, untitled, "second", title_hint=None)
+    middle = await _submit(store, titled, "third", title_hint="ignored")
 
     await _set_run(pool, oldest, created_at=_T0)
     await _set_run(pool, middle, created_at=_T0 + datetime.timedelta(hours=1))
@@ -297,7 +296,7 @@ async def test_activity_reads_newest_first_and_joins_the_conversation_title(
     assert activity[0].created_at == _T0 + datetime.timedelta(hours=2)
     assert activity[0].started_at == started
     assert activity[0].finished_at is None
-    assert activity[2].status == "queued"
+    assert [item.status for item in activity[1:]] == ["queued", "cancelled"]
     # An ordinary reader submission states no goal-continuation fact.
     assert [item.goal_round for item in activity] == [False, False, False]
 

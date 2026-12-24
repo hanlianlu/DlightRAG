@@ -197,7 +197,7 @@ def agent_layers(
     """Return what an Agent's processes may see beyond their own workspace.
 
     The corpus working directory and the project tree are the two trees an Agent may
-    never see (ADR 0024), refused here rather than configured so a deployment cannot
+    never see (ADR 0122), refused here rather than configured so a deployment cannot
     trade the property away. Declared layers belong to the capabilities that need
     them: a process part declares its own, each becoming a read-only mount of the Run's
     sandbox (ADR 0122). One outside the forbidden trees is mounted, one inside them
@@ -531,15 +531,15 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     # One key ring seals Connection credentials, Agent Account passwords and Model Connection
     # keys alike, and one writer's upkeep re-seals them all after a rotation.
     cipher = deployment_cipher(config.working_dir_path / KEYRING_FILE, create=not config.is_reader)
+    # One process-wide handle: startup installs the provider it resolves, so the
+    # components built here and the exporter that starts later are the same seam.
+    telemetry = OtlpTelemetry(span_types=SPAN_TYPES, usage_buckets=provider_usage_buckets)
     # What the process parts of capabilities that left the shared files do with the process.
     process_parts: list[ProcessPart] = []
     layers = agent_layers(config, [layer for part in process_parts for layer in part.layers])
     sandbox = _agent_sandbox(config, layers)
     health.set_agent_shell_confinement("disabled" if sandbox is None else sandbox.state)
     scheduler = ModelScheduler(max_concurrency=config.models.max_concurrency)
-    # One process-wide handle: startup installs the provider it resolves, so the
-    # components built here and the exporter that starts later are the same seam.
-    telemetry = OtlpTelemetry(span_types=SPAN_TYPES, usage_buckets=provider_usage_buckets)
     corpus_backend = build_pg_corpus_backend(config)
     model_connection_store = PGModelConnectionsStore()
     model_bindings_store = PGModelBindingsStore()
@@ -677,7 +677,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         standing_age=policies.standing_age,
         clock=run_store.now,
     )
-    # What needs a person (ADR 0131). A reader is corpus-read-only, not process-read-only: it runs
+    # What needs a person (ADR 0042). A reader is corpus-read-only, not process-read-only: it runs
     # Answers, Schedules and Connections and writes their state, so its producers raise too. The
     # head of the Model Bindings moves in every process and a writer tells of it; the upkeep that
     # reconciles and sweeps is a writer's alone.
@@ -973,7 +973,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
 
     skills_factory = skills_bundle_factory(config, ensure_dirs=True)
     # One process-wide content fingerprint index: every reader-facing surface asks it
-    # whether a passage is a protected Skill document's own text (ADR 0061).
+    # whether a passage is a protected Skill document's own text (ADR 0046).
     skill_protection = SkillProtection(skills_factory)
     # What another conversation wrote goes into a Run's request through the view of a reader who holds no
     # protected Skill text, whoever the owner is.
@@ -1235,7 +1235,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     goal_rounds.bind_round_turns(web_conversations)
     # One settlement observer, ordered: the reader's queued messages are delivered first and
     # the goal round driver then decides whether a round may follow. Two observers would race
-    # for the same lane; see ADR 0077.
+    # for the same lane; see ADR 0007.
     queued_turns = QueuedTurnDriver(
         turns=web_conversations,
         runs=runs,

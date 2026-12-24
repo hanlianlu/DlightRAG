@@ -22,19 +22,23 @@ _AUTHORITY_ORDER: dict[ContextAuthority, int] = {
     # follow-up Run reuses it from the prefix cache, and no synthetic user message ever trails
     # after a tool_result (ADR 0015).
     "reference": 5,
-    "profile": 8,
     "conversation": 10,
-    # Run-start metadata (notes, clock, explicit request directives) belongs ahead of tool work,
-    # never trailing after a tool_result. ContextAssembler folds them into the Run's own user
-    # message; standalone ContextProjector callers still place them ahead of working turns.
+    # Run-start metadata (notes, recalled profile memory, clock, explicit request directives)
+    # belongs ahead of tool work, never trailing after a tool_result. ContextAssembler folds them
+    # into the Run's own user message; standalone ContextProjector callers still place them ahead
+    # of working turns.
     "workspace": 15,
+    "profile": 16,
     "environment": 17,
     "user": 18,
     # The Session transcript runs to the end so every tool-use turn ends cleanly on `role: "tool"`
     # and extends the previous turn byte-for-byte.
     "working": 20,
     # The run-local visual lane re-renders per request when a tool admits images, so it trails
-    # the stable prefix only when non-empty (ADR 0015).
+    # the stable prefix only when non-empty (ADR 0015). Because it shifts past each newly
+    # appended turn, requests carrying a non-empty trailing suffix (stable_prefix < len(messages))
+    # strip Anthropic ``thinking_blocks`` on commit so no thinking block is ever replayed over a
+    # shifted prefix.
     "visual": 80,
 }
 

@@ -28,6 +28,7 @@ from dlightrag.engine.agent.tool_content import (
     tool_content_message_fields,
 )
 from dlightrag.engine.ai.messages import tool_call_message as fold_tool_call
+from dlightrag.engine.ai.replay import strip_thinking_blocks
 from dlightrag.engine.ai.tokens import estimate_messages_tokens
 
 
@@ -55,11 +56,16 @@ class PriorTurns:
         return self._episodic_summary
 
 
-def fold_assistant_message(entry: AssistantMessageEntry) -> dict[str, Any]:
+def fold_assistant_message(
+    entry: AssistantMessageEntry, *, strip_thinking: bool = False
+) -> dict[str, Any]:
     """Project one complete assistant entry to its model-message shape.
 
     ``tool_calls`` is omitted when empty: OpenAI-compatible endpoints reject
-    empty tool-call arrays, and no provider requires them.
+    empty tool-call arrays, and no provider requires them. When ``strip_thinking``
+    is true (because history preceding this turn was rewritten, elided, or
+    ephemeral), Anthropic ``thinking_blocks`` are stripped while preserving all
+    other provider replay state.
     """
     message: dict[str, Any] = {
         "role": "assistant",
@@ -67,8 +73,9 @@ def fold_assistant_message(entry: AssistantMessageEntry) -> dict[str, Any]:
     }
     if entry.tool_calls:
         message["tool_calls"] = [fold_tool_call(call) for call in entry.tool_calls]
-    if entry.provider_state is not None:
-        message["provider_state"] = _sorted_keys(entry.provider_state)
+    state = strip_thinking_blocks(entry.provider_state) if strip_thinking else entry.provider_state
+    if state is not None:
+        message["provider_state"] = _sorted_keys(state)
     return message
 
 
@@ -171,11 +178,192 @@ def superseded_questions(entries: Sequence[SessionEntry]) -> frozenset[EntryId]:
     return frozenset(superseded)
 
 
+def _delivery_warning_invalidated_ids(entries: Sequence[SessionEntry]) -> set[EntryId]:
+    """Assistant entries whose ``thinking_blocks`` are invalidated by a skipped DeliveryWarning.
+
+    When a ``DeliveryWarningEntry`` is followed by a later ``AssistantMessageEntry``, the
+    ephemeral repair envelope that stood between them is absent from subsequent folds:
+    1. The immediately following assistant turn was generated over that now-absent envelope.
+    2. The immediately preceding assistant turn (when no user/tool/control message separates
+       them) now sits back-to-back with the revision assistant turn, so merging adjacent
+       assistant turns would alter its content.
+    A pending trailing warning (no following assistant yet) leaves earlier turns intact.
+    """
+    invalidated: set[EntryId] = set()
+    last_emitted_assistant: EntryId | None = None
+    for index, entry in enumerate(entries):
+        if isinstance(entry, AssistantMessageEntry):
+            last_emitted_assistant = entry.entry_id
+        elif isinstance(entry, UserMessageEntry | ToolResultMessageEntry | ControlMessageEntry):
+            last_emitted_assistant = None
+        elif isinstance(entry, DeliveryWarningEntry):
+            next_pair = next(
+                (
+                    (later_index, later)
+                    for later_index, later in enumerate(entries[index + 1 :], start=index + 1)
+                    if isinstance(later, AssistantMessageEntry)
+                ),
+                None,
+            )
+            if next_pair is None:
+                continue
+            next_index, next_assistant = next_pair
+            invalidated.add(next_assistant.entry_id)
+            if last_emitted_assistant is not None:
+                # Only if nothing non-warning sits between this warning and next_assistant.
+                intervening = any(
+                    isinstance(
+                        between,
+                        UserMessageEntry | ToolResultMessageEntry | ControlMessageEntry,
+                    )
+                    for between in entries[index + 1 : next_index]
+                )
+                if not intervening:
+                    invalidated.add(last_emitted_assistant)
+    return invalidated
+
+
+def _ephemeral_image_invalidated_ids(entries: Sequence[SessionEntry]) -> set[EntryId]:
+    """Assistant entries from an earlier Run whose user turn carried ephemeral ``query_images``.
+
+    While that Run is still active (no subsequent Run-starting ``UserMessageEntry`` has
+    arrived), ``ContextAssembler`` still attaches ``query_images`` onto its user turn so
+    thinking blocks stay valid. Once a follow-up Run begins (a later ``UserMessageEntry``
+    with ``origin != "child_notification"``), the earlier user turn replays as plain text
+    without pixels, invalidating every assistant turn produced during that earlier Run.
+    """
+    run_starts = [
+        index
+        for index, entry in enumerate(entries)
+        if isinstance(entry, UserMessageEntry) and entry.origin != "child_notification"
+    ]
+    if len(run_starts) < 2:
+        return set()
+    invalidated: set[EntryId] = set()
+    for pos, start_index in enumerate(run_starts[:-1]):
+        user_entry = entries[start_index]
+        if not (isinstance(user_entry, UserMessageEntry) and user_entry.has_ephemeral_images):
+            continue
+        end_index = run_starts[pos + 1]
+        for entry in entries[start_index + 1 : end_index]:
+            if isinstance(entry, AssistantMessageEntry):
+                invalidated.add(entry.entry_id)
+    return invalidated
+
+
+def _superseded_invalidated_ids(
+    entries: Sequence[SessionEntry], superseded: frozenset[EntryId]
+) -> set[EntryId]:
+    """Assistant entries whose preceding unanswered UserMessageEntry was later dropped."""
+    if not superseded:
+        return set()
+    invalidated: set[EntryId] = set()
+    saw_dropped_predecessor = False
+    turn_lost_predecessor = False
+    for entry in entries:
+        if isinstance(entry, UserMessageEntry):
+            if entry.entry_id in superseded:
+                saw_dropped_predecessor = True
+            else:
+                turn_lost_predecessor = saw_dropped_predecessor
+                saw_dropped_predecessor = False
+        elif isinstance(entry, AssistantMessageEntry) and turn_lost_predecessor:
+            invalidated.add(entry.entry_id)
+    return invalidated
+
+
+def _invalidated_thinking_entry_ids(
+    entries: Sequence[SessionEntry],
+    retained: Sequence[SessionEntry],
+    projection: object | None,
+) -> frozenset[EntryId]:
+    """Retained assistant entries whose prefix was rewritten by ``projection``.
+
+    - Tier-2 summary compaction (``projection.summary is not None``): every retained
+      assistant entry that existed before the summary's ``CompactionEntry`` had its
+      prefix replaced by the summary. Assistants generated after that ``CompactionEntry``
+      already saw the summary and keep their thinking blocks.
+    - Tier-1 micro-compaction (``projection.elided_entry_ids``): every retained assistant
+      entry appearing strictly after the earliest elided ``ToolResultMessageEntry`` and
+      before the active projection's ``CompactionEntry`` had an earlier tool result
+      rewritten. Assistants before the earliest elision and assistants generated after the
+      ``CompactionEntry`` keep their thinking blocks.
+    """
+    if not isinstance(projection, ContextProjection):
+        return frozenset()
+    invalidated: set[EntryId] = set()
+    if projection.summary is not None:
+        summary_cut = next(
+            (
+                index
+                for index, entry in enumerate(entries)
+                if isinstance(entry, CompactionEntry)
+                and entry.summary is not None
+                and entry.covered_through_sequence == projection.covered_through_sequence
+            ),
+            len(entries),
+        )
+        pre_summary_ids = {entry.entry_id for entry in entries[:summary_cut]}
+        for entry in retained:
+            if isinstance(entry, AssistantMessageEntry) and entry.entry_id in pre_summary_ids:
+                invalidated.add(entry.entry_id)
+        # When Tier-2 compaction covered the active Run's own UserMessageEntry (no retained
+        # UserMessageEntry precedes ``summary_cut``), ``ContextAssembler._stating_the_question``
+        # injected a synthetic restated question after the summary for the remainder of that
+        # Run. Once a follow-up Run appends a post-summary UserMessageEntry, that synthetic
+        # question disappears, invalidating every assistant turn strictly before it.
+        has_pre_summary_user = any(
+            isinstance(entry, UserMessageEntry)
+            and entry.origin != "child_notification"
+            and entry.entry_id in pre_summary_ids
+            for entry in retained
+        )
+        if not has_pre_summary_user:
+            first_post_summary_user = next(
+                (
+                    index
+                    for index, entry in enumerate(retained)
+                    if isinstance(entry, UserMessageEntry)
+                    and entry.origin != "child_notification"
+                    and entry.entry_id not in pre_summary_ids
+                ),
+                None,
+            )
+            if first_post_summary_user is not None:
+                for entry in retained[:first_post_summary_user]:
+                    if isinstance(entry, AssistantMessageEntry):
+                        invalidated.add(entry.entry_id)
+    elided = frozenset(projection.elided_entry_ids)
+    if elided:
+        elision_cut = next(
+            (
+                index
+                for index, entry in enumerate(entries)
+                if isinstance(entry, CompactionEntry)
+                and entry.projection_id == projection.projection_id
+            ),
+            len(entries),
+        )
+        pre_elision_ids = {entry.entry_id for entry in entries[:elision_cut]}
+        seen_elision = False
+        for entry in retained:
+            if isinstance(entry, ToolResultMessageEntry) and entry.entry_id in elided:
+                seen_elision = True
+            elif (
+                seen_elision
+                and isinstance(entry, AssistantMessageEntry)
+                and entry.entry_id in pre_elision_ids
+            ):
+                invalidated.add(entry.entry_id)
+    return frozenset(invalidated)
+
+
 def fold_entries(
     entries: Sequence[SessionEntry],
     *,
     elided: frozenset[EntryId] = frozenset(),
     include_run_context: bool = True,
+    strip_thinking_for: frozenset[EntryId] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Fold ordered non-projection entries into model-context messages.
 
@@ -190,6 +378,12 @@ def fold_entries(
     Profile Memory snapshots are never baked into permanent compaction summaries.
     """
     superseded = superseded_questions(entries)
+    strip_ids = (
+        set(strip_thinking_for)
+        | _delivery_warning_invalidated_ids(entries)
+        | _superseded_invalidated_ids(entries, superseded)
+        | _ephemeral_image_invalidated_ids(entries)
+    )
     messages: list[dict[str, Any]] = []
     for entry in entries:
         if isinstance(entry, UserMessageEntry):
@@ -202,7 +396,9 @@ def fold_entries(
             )
             messages.append({"role": "user", "content": content})
         elif isinstance(entry, AssistantMessageEntry):
-            messages.append(fold_assistant_message(entry))
+            messages.append(
+                fold_assistant_message(entry, strip_thinking=entry.entry_id in strip_ids)
+            )
         elif isinstance(entry, ToolResultMessageEntry):
             if entry.entry_id in elided:
                 messages.append(fold_elided_tool_message(entry))
@@ -242,7 +438,8 @@ def project_session_messages(
         if isinstance(projection, ContextProjection) and projection.elided_entry_ids
         else frozenset()
     )
-    messages.extend(fold_entries(retained, elided=elided))
+    strip_thinking_for = _invalidated_thinking_entry_ids(entries, retained, projection)
+    messages.extend(fold_entries(retained, elided=elided, strip_thinking_for=strip_thinking_for))
     return messages
 
 

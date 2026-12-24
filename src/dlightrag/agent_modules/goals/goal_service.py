@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Goal operations for one Agent Session (ADR 0077).
+"""Goal operations for one Agent Session (ADR 0007).
 
 The service is the authority layer the harness tools and the round driver call. It owns two
 things the domain deliberately does not:
@@ -11,7 +11,7 @@ things the domain deliberately does not:
 - **Durability.** Every mutation is a compare-and-set on the revision the caller read; a lost
   race is a stale refusal, never a silent last-writer-wins. The durable row is also the whole
   continuation state: there is no process-local activation, so any process may pick an active
-  goal up and a restart continues it (ADR 0077).
+  goal up and a restart continues it (ADR 0007).
 
 The store is a narrow port (load/insert/replace/replace-completed/delete/list-active) so the
 PostgreSQL adapter and the unit fake are interchangeable. This module names no Skill and no

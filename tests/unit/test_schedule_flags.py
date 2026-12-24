@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A Run a Fire started tells its owner it found something: the Notice and what it holds (ADR 0103).
+"""A Run a Fire started tells its owner it found something: the Notice and what it holds (ADR 0007).
 
 The tool and which Runs hold it are in test_schedule_flag.py; here is what stands behind it,
 over the in-memory Schedule store and the Notices service.

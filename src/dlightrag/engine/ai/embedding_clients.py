@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The embedding clients one process leases, built one way (ADR 0127, Decision 4).
+"""The embedding clients one process leases, built one way (ADR 0127 §3).
 
 LightRAG's workspaces embed on the revision a Run is pinned to, and Memory embeds on the head's.
 Both ask here for the client of an embedding's settings, so every revision that names the same

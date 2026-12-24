@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Apply a document of Connections and Model Bindings to a deployment (ADR 0127, Decision 9).
+"""Apply a document of Connections and Model Bindings to a deployment (ADR 0127 §3).
 
 `dlightrag-models apply` and the first-start seed are this one path, through the services,
 validation, live check and audit an administrator in Settings uses. Connections are matched by

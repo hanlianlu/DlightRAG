@@ -58,7 +58,7 @@ def test_published_citation_keeps_its_role_when_a_recommendation_shares_its_url(
 @pytest.mark.parametrize(
     ("label", "expected"),
     [
-        ("![9](https://example.com/thumb.png)", '<img src="https://example.com/thumb.png"'),
+        ("![9](/thumb.png)", '<img src="/thumb.png"'),
         ("**9**", "<strong>9</strong>"),
         ("`9`", "<code>9</code>"),
     ],

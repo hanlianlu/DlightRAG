@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What the Model Bindings tell the deployment's administrators through Notices (ADR 0131).
+"""What the Model Bindings tell the deployment's administrators through Notices (ADR 0042).
 
 Two things can keep the models from serving, and they are told apart by who can see them:
 

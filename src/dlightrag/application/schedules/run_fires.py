@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The Fire a Run belongs to (ADR 0103 Decisions 14 and 15).
+"""The Fire a Run belongs to (ADR 0007 §3).
 
 A Run a Fire started tells its owner something, or changes its own Schedule's clock, and both need
 the Fire: its Schedule, its slot, its conversation. A round of a goal a Fire made says which Fire it

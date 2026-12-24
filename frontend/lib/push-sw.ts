@@ -1,5 +1,5 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-/** Pure handlers for the Web Push service worker (ADR 0131 Decision 12).
+/** Pure handlers for the Web Push service worker (ADR 0042 §5).
  *
  * Kept free of DOM/ServiceWorker globals so Node unit tests exercise payload validation,
  * notification options, client messaging, and click navigation directly without a browser.

@@ -14,6 +14,7 @@ from dlightrag.engine.agent.session.entries import (
 )
 from dlightrag.engine.agent.session.fold import project_session_messages
 from dlightrag.engine.agent.session.ids import AttemptId, EntryId, IntentId, LaneId, SessionId
+from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
 from dlightrag.engine.agent.session.registers import LaneHead, LaneState, SetRegister
 from dlightrag.engine.agent.session.transactions import (
     RegisterExpectation,
@@ -24,7 +25,6 @@ from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.providers.openai_response import response_input
 from dlightrag.engine.ai.replay import bind_provider_replay, messages_for_model
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 
 
 def _user(session_id: SessionId, content: str) -> UserMessageEntry:

@@ -575,7 +575,7 @@ def test_rendered_is_offered_only_with_an_agent_browser() -> None:
 
 
 def test_read_and_read_resource_each_take_only_their_own_targets_arguments() -> None:
-    """ADR 0100: one Tool per kind of target, so no argument depends on which target is named.
+    """ADR 0016: one Tool per kind of target, so no argument depends on which target is named.
 
     Before the split one ``read`` took a path, a url or a resource_id, and models passed a
     path's ``limit`` to a url read 17 times in the live store, each an ``invalid_arguments``.

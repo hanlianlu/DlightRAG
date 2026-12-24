@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Web-only routes for Web Push subscriptions, service worker, and manifest (ADR 0131 Decision 12).
+"""Web-only routes for Web Push subscriptions, service worker, and manifest (ADR 0042 §5).
 
 Writes carry the Web's double-submit CSRF token enforced by ``WebAuthMiddleware``. The service
 worker lives at ``/web/sw.js`` so its scope is ``/web/``; the manifest lives at

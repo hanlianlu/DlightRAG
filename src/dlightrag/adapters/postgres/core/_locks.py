@@ -11,7 +11,7 @@ def advisory_lock_key(namespace: str, scope: str) -> int:
 
 
 # Taken, transaction-scoped, by every publication that moves a head of model configuration, so
-# each validates against the other heads' committed state (ADR 0127, Decision 2).
+# each validates against the other heads' committed state (ADR 0127 §3).
 MODEL_CONFIGURATION_LOCK_KEY = advisory_lock_key("dlightrag_model_configuration", "publication")
 
 # Held, session-scoped, for the whole of a first-start seed's application. Not the publication's

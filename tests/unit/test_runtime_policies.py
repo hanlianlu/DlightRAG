@@ -268,7 +268,7 @@ class TestWhatTheAnswerPoliciesHold:
 
 
 class TestWhatTheNoticesPolicyHolds:
-    """The one deployment-wide document the Notices read where they use it (ADR 0131)."""
+    """The one deployment-wide document the Notices read where they use it (ADR 0042)."""
 
     async def test_a_policy_nobody_wrote_holds_its_code_default(self) -> None:
         settings = await RuntimePolicies(store=InMemoryPolicyStore()).notices()

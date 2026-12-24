@@ -27,6 +27,7 @@ from dlightrag.engine.ai.reasoning import (
     resolve_reasoning,
 )
 from dlightrag.engine.ai.settings import ModelSettings, reject_url_credentials
+from dlightrag.engine.ai.vendor_hosts import DEEPSEEK_HOST, OPENROUTER_HOST
 
 _logger = logging.getLogger(__name__)
 
@@ -506,12 +507,10 @@ FALLBACK_MODEL_PROFILE = ModelProfile(
     supports_images=True,
     reasoning=None,
 )
-_OPENROUTER_ENDPOINT = normalized_endpoint_fingerprint("https://openrouter.ai/api/v1")
+_OPENROUTER_ENDPOINT = normalized_endpoint_fingerprint(f"https://{OPENROUTER_HOST}/api/v1")
 _DEEPSEEK_ENDPOINTS = frozenset(
-    {
-        normalized_endpoint_fingerprint("https://api.deepseek.com"),
-        normalized_endpoint_fingerprint("https://api.deepseek.com/v1"),
-    }
+    normalized_endpoint_fingerprint(f"https://{DEEPSEEK_HOST}{path}")
+    for path in ("", "/v1", "/beta")
 )
 
 

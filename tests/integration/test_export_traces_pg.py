@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The trace export reads only what owners contributed (ADR 0041, Conversation Contribution).
+"""The trace export reads only what owners contributed (ADR 0010, Conversation Contribution).
 
 The export is where conversations leave the product for training, so these tests drive it as an
 operator does, against a scratch database holding Runs as the product leaves them, and read what
@@ -10,7 +10,7 @@ permission stays out however it is continued, forked or followed up. And a Run's
 entries that Run wrote, whatever else its Session holds: a fork shares its parent's Session, and
 deleting a conversation deletes its Runs but not the entries they wrote.
 
-The dataset (ADR 0044) is read the way a trainer would find it: `main()` run as `make
+The dataset (ADR 0010) is read the way a trainer would find it: `main()` run as `make
 export-traces ARGS="--dataset DIR"` runs it, against a `.env` in a scratch repository root, and the
 files it leaves are parsed back. What such a dataset must hold is stated by the design, so the
 expectations here are written from it (the HMAC of an id, the hash a Session's side comes from)

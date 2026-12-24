@@ -2,11 +2,12 @@
 """Interface-level live, recovery, control, and crash tests for the Runtime."""
 
 import asyncio
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 from pydantic import BaseModel
@@ -36,6 +37,7 @@ from dlightrag.engine.agent.session.interpreter import (
     CommitSyntheticToolResult,
     next_action,
 )
+from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
 from dlightrag.engine.agent.session.operation import (
     Cancelling,
     CompletionReady,
@@ -47,6 +49,7 @@ from dlightrag.engine.agent.session.operation import (
     ToolBatchPlan,
     ToolBatchReady,
     ToolEffectPending,
+    WrapUp,
     decode_operation_state,
     operation_state_payload,
 )
@@ -93,6 +96,7 @@ from dlightrag.engine.agent.skill_delivery import DeliveryFindings
 from dlightrag.engine.agent.tool_content import tool_content_text
 from dlightrag.engine.agent.tools.contracts import (
     AgentTool,
+    RepeatGuard,
     SourceOrder,
     ToolResult,
 )
@@ -102,7 +106,7 @@ from dlightrag.engine.ai.providers.openai_response import response_input
 from dlightrag.engine.ai.replay import bind_provider_replay, messages_for_model
 from dlightrag.engine.dependencies import ProviderUnavailableError
 from dlightrag.engine.evidence.ledger import has_unrepresentable_text
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
+from tests.support.in_memory_session_repository import RecordingAgentSessionRepository
 
 
 class _Args(BaseModel):
@@ -449,7 +453,7 @@ async def test_live_runtime_commits_exact_request_ordered_batch_host_delta_and_t
             _assistant(text="done"),
         ]
     )
-    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    store = RecordingAgentSessionRepository[dict[str, Any]]()
     events: list[AgentSessionEvent] = []
     runtime = _runtime(store, effects, tool, events=events)
     session_id = SessionId.new()
@@ -634,7 +638,7 @@ async def test_replayable_tool_recovery_uses_fresh_attempt_and_settles_once() ->
         [_assistant(ToolCall("c1", "lookup", {"value": "x"}))],
         crash_tool=True,
     )
-    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    store = RecordingAgentSessionRepository[dict[str, Any]]()
     runtime = _runtime(store, first_effects, tool)
     session_id = SessionId.new()
     accepted = await runtime.accept(
@@ -2519,7 +2523,7 @@ async def test_read_only_calls_run_beside_each_other_and_side_effects_run_alone(
             _assistant(text="done"),
         ]
     )
-    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    store = RecordingAgentSessionRepository[dict[str, Any]]()
     events: list[AgentSessionEvent] = []
     runtime = _runtime(store, effects, lookup, write, events=events)
     session_id = SessionId.new()
@@ -2801,7 +2805,7 @@ async def test_a_stale_group_worker_reports_its_lost_lease_and_writes_nothing() 
 
     lookup = _batch_tool("lookup", read_only=True)
     stale_effects = SecondOutlivesTheLease([_assistant(_call(0, "lookup"), _call(1, "lookup"))])
-    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    store = RecordingAgentSessionRepository[dict[str, Any]]()
     first_settled = asyncio.Event()
 
     async def observe(event: AgentSessionEvent) -> None:
@@ -3380,10 +3384,19 @@ def _bash_tool() -> AgentTool:
 async def _drive_bash_turns(
     turns: list[AssistantTurn],
 ) -> tuple[Any, _Effects, list[Any]]:
-    tool = _bash_tool()
-    effects = _Effects(turns)
+    return await _drive_turns(turns, _bash_tool())
+
+
+async def _drive_turns(
+    turns: list[AssistantTurn],
+    tool: AgentTool,
+    *,
+    effects: _Effects | None = None,
+    controls: Any = None,
+) -> tuple[Any, _Effects, list[Any]]:
+    effects = effects or _Effects(turns)
     store = MemoryAgentSessionRepository[dict[str, Any]]()
-    runtime = _runtime(store, effects, tool)
+    runtime = _runtime(store, effects, tool, controls=controls)
     session_id = SessionId.new()
     accepted = await runtime.accept(
         session_id=session_id,
@@ -3432,7 +3445,8 @@ async def test_a_command_changed_after_the_refusal_still_executes() -> None:
 
 @pytest.mark.asyncio
 async def test_identical_refusals_past_the_limit_stop_the_run_instead_of_flooding_it() -> None:
-    """The guard must not become the loop it exists to break: one more refusal each turn for ever."""
+    """The guard enters graceful wrap-up after _LOOP_GUARD_BLOCK_LIMIT refusals, and fails as
+    repeated_call_loop if the model still requests tools on the wrap-up turn."""
     calls = [ToolCall(f"call-{index}", "bash", {"value": "same command"}) for index in range(6)]
     final, effects, entries = await _drive_bash_turns(
         [_assistant(call) for call in calls] + [_assistant(text="done")]
@@ -3440,18 +3454,19 @@ async def test_identical_refusals_past_the_limit_stop_the_run_instead_of_floodin
     assert isinstance(final.state, OperationFailed)
     assert final.state.kind == "repeated_call_loop"
     assert "refused" in final.state.detail
-    # One execution, then the refusals; the Run never reaches the repeated call's fifth refusal.
+    # One execution, 3 regular refusals, then 1 wrap-up refusal; wrap-up turn calling a tool fails.
     assert len(effects.tool_attempts) == 1
     outcomes = [
         entry.result.outcome for entry in entries if isinstance(entry, ToolResultMessageEntry)
     ]
     assert outcomes[0] == "succeeded"
-    assert outcomes.count("repeated_call") == 3
+    assert outcomes.count("repeated_call") == 4
 
 
 @pytest.mark.asyncio
 async def test_refusals_alternating_between_two_calls_stop_the_run() -> None:
-    """A, B, A, B on a window-guarded tool: each turn is refused against the other's."""
+    """A, B, A, B on a window-guarded tool: enters graceful wrap-up after 3 refusals and
+    completes cleanly when the model synthesizes an answer on the wrap-up turn."""
     search = AgentTool(
         name="search_web",
         description="search",
@@ -3461,8 +3476,17 @@ async def test_refusals_alternating_between_two_calls_stop_the_run() -> None:
         execute=_tool,
     )
     a, b = "query a", "query b"
+    seen_wrap_up: list[bool] = []
+
+    class CaptureWrapUp(_Effects):
+        async def assemble_request(
+            self, context: RuntimeContext, *, compaction_declined: bool = False
+        ) -> AssembledRequest | CompactionRequired:
+            seen_wrap_up.append(bool(getattr(context.state, "wrap_up", False)))
+            return await super().assemble_request(context, compaction_declined=compaction_declined)
+
     calls = [ToolCall(f"call-{i}", "search_web", {"value": (a, b)[i % 2]}) for i in range(6)]
-    effects = _Effects([_assistant(call) for call in calls] + [_assistant(text="done")])
+    effects = CaptureWrapUp([_assistant(call) for call in calls] + [_assistant(text="done")])
     store = MemoryAgentSessionRepository[dict[str, Any]]()
     runtime = _runtime(store, effects, search)
     session_id = SessionId.new()
@@ -3475,13 +3499,13 @@ async def test_refusals_alternating_between_two_calls_stop_the_run() -> None:
     )
     final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
     entries = list((await store.load(session_id)).entries)
-    assert isinstance(final.state, OperationFailed)
-    assert final.state.kind == "repeated_call_loop"
+    assert isinstance(final.state, OperationCompleted)
+    assert seen_wrap_up[-1] is True
     assert len(effects.tool_attempts) == 2
     outcomes = [
         entry.result.outcome for entry in entries if isinstance(entry, ToolResultMessageEntry)
     ]
-    assert outcomes.count("repeated_call") == 3
+    assert outcomes.count("repeated_call") == 4
 
 
 @pytest.mark.asyncio
@@ -3562,6 +3586,64 @@ async def test_workspace_mutation_resets_local_repeat_guard_but_not_window_guard
         ("b2", "succeeded"),
         ("s2", "repeated_call"),
     ]
+
+
+def _by_value(calls: str) -> list[ToolCall]:
+    """One call of ``do`` for each word of ``calls``; ``_OutcomeByValue`` fails those named so."""
+    return [
+        ToolCall(f"{index}-{value}", "do", {"value": value})
+        for index, value in enumerate(calls.split())
+    ]
+
+
+class _OutcomeByValue(_Effects):
+    async def execute_tool(
+        self,
+        context: RuntimeContext,
+        item: ToolBatchItem,
+        arguments: Mapping[str, Any],
+        attempt_id: AttemptId,
+        emit_ephemeral: Any,
+        in_source_order: Any = None,
+    ) -> ToolEffectResult[dict[str, Any]]:
+        self.tool_attempts.append(attempt_id)
+        return ToolEffectResult(
+            ToolResultEntry.text(
+                tool_name=item.tool_name,
+                call_id=item.call_id,
+                outcome="failed" if arguments["value"].startswith("fails") else "succeeded",
+                text=arguments["value"],
+            ),
+            host_delta=None,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guard", "turn", "again", "carried_out"),
+    [
+        ("failed_until_mutation", "fails-read write", "fails-read", True),
+        ("until_mutation", "look write", "look", True),
+        ("until_mutation", "look fails-write", "look", False),
+        ("failed_until_mutation", "fails-read fails-write", "fails-read", False),
+        ("failed_until_mutation", "write fails-read", "fails-read", False),
+        ("until_mutation", "a b c", "a b c", False),
+    ],
+)
+async def test_a_repeat_is_carried_out_where_a_mutating_call_succeeded_after_it_in_its_turn(
+    guard: RepeatGuard, turn: str, again: str, carried_out: bool
+) -> None:
+    tool = AgentTool(
+        name="do", description="do", input_model=_Args, execute=_tool, repeat_guard=guard
+    )
+    effects = _OutcomeByValue(
+        [_assistant(*_by_value(turn)), _assistant(*_by_value(again)), _assistant(text="done")]
+    )
+    final, _, _ = await _drive_turns([], tool, effects=effects)
+
+    assert isinstance(final.state, OperationCompleted)
+    ran_again = len(effects.tool_attempts) - len(turn.split())
+    assert ran_again == (len(again.split()) if carried_out else 0)
 
 
 @pytest.mark.asyncio
@@ -3811,31 +3893,112 @@ async def test_a_read_that_succeeded_may_be_repeated() -> None:
     assert len(effects.tool_attempts) == 3
 
 
-@pytest.mark.asyncio
-async def test_three_turn_read_only_cycle_stops_the_run() -> None:
-    """A succeeding A -> B -> C cycle across read-only tools trips repeated_call_loop at 3 cycles."""
-    tool = AgentTool(
+def _read_tool() -> AgentTool:
+    return AgentTool(
         name="read", description="read", input_model=_Args, execute=_tool, read_only=True
     )
+
+
+def _cycling_reads(count: int) -> list[AssistantTurn]:
     cycle = ("doc-a.md", "doc-b.md", "doc-c.md")
-    turns = [_assistant(ToolCall(f"r-{i}", "read", {"value": cycle[i % 3]})) for i in range(12)]
-    effects = _Effects([*turns, _assistant(text="done")])
-    store = MemoryAgentSessionRepository[dict[str, Any]]()
-    runtime = _runtime(store, effects, tool)
-    session_id = SessionId.new()
-    accepted = await runtime.accept(
-        session_id=session_id,
-        lane_id=LaneId.main(),
-        idempotency_key="cycle-3",
-        content="question",
-        plan=_plan(tool),
+    return [_assistant(ToolCall(f"r-{i}", "read", {"value": cycle[i % 3]})) for i in range(count)]
+
+
+@pytest.mark.asyncio
+async def test_a_cycle_is_refused_with_its_reason_and_goes_on_when_the_model_changes_course() -> (
+    None
+):
+    """The ninth call of A -> B -> C would complete a third unchanged round: it is refused.
+
+    The refusal says nothing about the call itself, so reading that file again later runs it.
+    """
+    changed = _assistant(ToolCall("other", "read", {"value": "doc-d.md"}))
+    again = _assistant(ToolCall("again", "read", {"value": "doc-c.md"}))
+    final, effects, entries = await _drive_turns(
+        [*_cycling_reads(9), changed, again, _assistant(text="done")], _read_tool()
     )
-    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
-    assert isinstance(final.state, OperationFailed)
-    assert final.state.kind == "repeated_call_loop"
-    assert "3-turn tool cycle" in final.state.detail
-    # Stops on turn 9 (index 8) before executing the 9th call.
+
+    assert isinstance(final.state, OperationCompleted)
+    assert final.state.wrap_up is None
+    assert len(effects.tool_attempts) == 10
+    results = [e.result for e in entries if isinstance(e, ToolResultMessageEntry)]
+    assert [result.outcome for result in results[-4:]] == [
+        "succeeded",
+        "repeated_call",
+        "succeeded",
+        "succeeded",
+    ]
+    refusal = tool_content_text(results[-3].parts)
+    assert "a repeating 3-turn tool cycle (read)" in refusal
+    assert "at least 3 times with identical arguments and unchanged results" in refusal
+    assert "Change the arguments or the source" in refusal
+
+
+@pytest.mark.asyncio
+async def test_three_refused_turns_in_a_row_end_in_a_wrap_up() -> None:
+    """A model that keeps going round is refused every time; the fourth such turn answers."""
+    final, effects, entries = await _drive_turns(
+        [*_cycling_reads(12), _assistant(text="done")], _read_tool()
+    )
+
+    assert isinstance(final.state, OperationCompleted)
+    assert final.state.wrap_up is not None
+    assert final.state.wrap_up.cause == "repeated_call_loop"
+    assert final.state.wrap_up.detail.startswith(
+        "3 turns in a row were refused as repeats: a repeating 3-turn tool cycle (read)"
+    )
     assert len(effects.tool_attempts) == 8
+    refused = [
+        tool_content_text(e.result.parts)
+        for e in entries
+        if isinstance(e, ToolResultMessageEntry) and e.result.outcome == "repeated_call"
+    ]
+    assert len(refused) == 4
+    assert all("3-turn tool cycle" in text for text in refused)
+    assert ["immediately synthesize" in text for text in refused] == [False, False, False, True]
+
+
+@pytest.mark.asyncio
+async def test_a_steer_after_a_forced_answer_gives_the_run_a_normal_turn_again() -> None:
+    class Controls:
+        issued = False
+
+        async def poll(self, context: RuntimeContext):
+            if isinstance(context.state, CompletionReady) and not self.issued:
+                self.issued = True
+                return (SteerCommand("s1", "now read the other document"),)
+            return ()
+
+        async def acknowledge(self, command_ids: tuple[str, ...]) -> bool:
+            del command_ids
+            return True
+
+    after = _assistant(ToolCall("after", "read", {"value": "doc-d.md"}))
+    final, effects, _ = await _drive_turns(
+        [*_cycling_reads(12), _assistant(text="forced"), after, _assistant(text="done")],
+        _read_tool(),
+        controls=Controls(),
+    )
+
+    assert isinstance(final.state, OperationCompleted)
+    assert final.state.wrap_up is None
+    assert len(effects.tool_attempts) == 9
+
+
+@pytest.mark.asyncio
+async def test_parallel_refusals_in_one_turn_count_as_one() -> None:
+    def batch(turn: int) -> AssistantTurn:
+        return _assistant(
+            *(ToolCall(f"c-{turn}-{name}", "bash", {"value": name}) for name in "abc")
+        )
+
+    final, effects, _ = await _drive_bash_turns(
+        [batch(turn) for turn in range(4)] + [_assistant(text="done")]
+    )
+
+    assert isinstance(final.state, OperationCompleted)
+    assert final.state.wrap_up is None
+    assert len(effects.tool_attempts) == 3
 
 
 @pytest.mark.asyncio
@@ -3947,7 +4110,7 @@ async def test_stagnated_low_entropy_read_only_loop_is_steered_and_stopped() -> 
         for e in entries
         if isinstance(e, ToolResultMessageEntry) and e.result.outcome == "repeated_call"
     ]
-    assert len(refused) == 3
+    assert len(refused) == 4
     assert "without making progress" in tool_content_text(refused[0].parts)
     # Only the first 15 turns executed before the stagnation guard intervened on turn 16.
     assert len(effects.tool_attempts) == 15
@@ -4192,3 +4355,720 @@ def test_a_contiguous_commit_is_projected_onto_the_snapshot_it_followed() -> Non
         register_sequences=commit.register_sequences,
     )
     assert project_transaction_commit(snapshot, transaction, skipped) is None
+
+
+# ---- Result-aware loop guard, graceful loop wrap-up, and volatile-suffix thinking strip ----
+
+
+@pytest.mark.asyncio
+async def test_volatile_request_suffix_strips_anthropic_thinking_blocks_at_commit() -> None:
+    """Turns generated over a volatile suffix (stable_prefix < len(messages), such as ephemeral
+    repair_msgs or the trailing run-local visual lane) strip Anthropic thinking_blocks at commit
+    time so subsequent turns never replay broken signatures, while keeping non-volatile turns and
+    non-Anthropic provider_state intact."""
+    tool = _agent_tool()
+    anthropic_state = {
+        "_dlightrag_replay": {
+            "v": 2,
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-6",
+            "endpoint_fingerprint": None,
+            "api_family": "chat_completion",
+        },
+        "payload": {"thinking_blocks": [{"type": "thinking", "thinking": "t", "signature": "sig"}]},
+    }
+    deepseek_state = {
+        "_dlightrag_replay": {
+            "v": 2,
+            "provider": "openai",
+            "model": "deepseek-flash",
+            "endpoint_fingerprint": None,
+            "api_family": "chat_completion",
+        },
+        "payload": {"reasoning_content": "step by step"},
+    }
+    claude4_state = {
+        "_dlightrag_replay": {
+            "v": 2,
+            "provider": "anthropic",
+            "model": "claude-opus-4-6",
+            "endpoint_fingerprint": None,
+            "api_family": "chat_completion",
+        },
+        "payload": {
+            "thinking_blocks": [{"type": "thinking", "thinking": "c4", "signature": "sig-c4"}]
+        },
+    }
+    openrouter_claude5_state = {
+        "_dlightrag_replay": {
+            "v": 2,
+            "provider": "openai",
+            "model": "anthropic/claude-fable-5.2",
+            "endpoint_fingerprint": "https://openrouter.ai/api/v1",
+            "api_family": "chat_completion",
+        },
+        "payload": {
+            "reasoning_details": [{"type": "reasoning.text", "text": "t", "signature": "sig"}]
+        },
+    }
+
+    class VolatileEffects(_Effects):
+        def __init__(self, turns: list[AssistantTurn], prefixes: list[tuple[int, int]]) -> None:
+            super().__init__(turns)
+            self._prefixes = list(prefixes)
+
+        async def assemble_request(
+            self, context: RuntimeContext, *, compaction_declined: bool = False
+        ) -> AssembledRequest | CompactionRequired:
+            del compaction_declined
+            msg_count, stable = self._prefixes.pop(0)
+            return AssembledRequest(
+                RequestSnapshot.from_values(
+                    operation_id=context.operation_id,
+                    turn_number=getattr(context.state, "turn_count", 0) + 1,
+                    plan_digest=context.meta.plan_digest,
+                    model_role="query",
+                    messages=[{"role": "user", "content": f"m{i}"} for i in range(msg_count)],
+                    tools=[],
+                    tool_choice="auto",
+                    max_tokens=256,
+                    stable_prefix=stable,
+                )
+            )
+
+    effects = VolatileEffects(
+        turns=[
+            # Turn 1: stable_prefix == len(messages) -> Claude 5+ thinking_blocks KEPT.
+            _assistant(ToolCall("c1", "lookup", {"value": "1"}), provider_state=anthropic_state),
+            # Turn 2: stable_prefix < len(messages) -> Claude 5+ thinking_blocks STRIPPED.
+            _assistant(ToolCall("c2", "lookup", {"value": "2"}), provider_state=anthropic_state),
+            # Turn 3: stable_prefix < len(messages) -> OpenRouter Claude 5+ reasoning_details STRIPPED.
+            _assistant(
+                ToolCall("c3", "lookup", {"value": "3"}),
+                provider_state=openrouter_claude5_state,
+            ),
+            # Turn 4: stable_prefix < len(messages) -> Claude 4.x thinking_blocks PRESERVED.
+            _assistant(ToolCall("c4", "lookup", {"value": "4"}), provider_state=claude4_state),
+            # Turn 5: stable_prefix < len(messages) -> DeepSeek reasoning_content PRESERVED.
+            _assistant(text="done", provider_state=deepseek_state),
+        ],
+        prefixes=[(2, 2), (3, 2), (3, 2), (3, 2), (3, 2)],
+    )
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="volatile-thinking-strip",
+        content="question",
+        plan=_plan(tool),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    assistants = [
+        entry
+        for entry in (await store.load(session_id)).entries
+        if isinstance(entry, AssistantMessageEntry)
+    ]
+    assert assistants[0].provider_state == anthropic_state
+    assert assistants[1].provider_state is None
+    assert assistants[2].provider_state is None
+    assert assistants[3].provider_state == claude4_state
+    assert assistants[4].provider_state == deepseek_state
+
+
+@pytest.mark.asyncio
+async def test_browser_scroll_with_changing_viewport_never_trips_loop_guard() -> None:
+    """Repeating identical browser scroll calls 8+ times while viewport text or screenshot
+    attachments advance each turn is genuine progress and must never trip the loop guard."""
+    from dlightrag.engine.agent.tool_content import ToolResourceAttachmentPart, ToolTextPart
+
+    browser = AgentTool(
+        name="agent_browser",
+        description="browser",
+        input_model=_Args,
+        read_only=False,
+        execute=_tool,
+    )
+
+    class AdvancingBrowserEffects(_Effects):
+        def __init__(self, turns: list[AssistantTurn]) -> None:
+            super().__init__(turns)
+            self._step = 0
+
+        async def execute_tool(
+            self,
+            context: RuntimeContext,
+            item: ToolBatchItem,
+            arguments: Mapping[str, Any],
+            attempt_id: AttemptId,
+            emit_ephemeral: Any,
+            in_source_order: Any = None,
+        ) -> ToolEffectResult[dict[str, Any]]:
+            del context, arguments, emit_ephemeral, in_source_order
+            self.tool_attempts.append(attempt_id)
+            self._step += 1
+            digest = f"{self._step:064x}"
+            return ToolEffectResult(
+                result=ToolResultEntry(
+                    tool_name=item.tool_name,
+                    call_id=item.call_id,
+                    outcome="succeeded",
+                    parts=(
+                        ToolTextPart("Scrolled down 800px"),
+                        ToolResourceAttachmentPart(
+                            resource_id=f"res-{self._step}",
+                            safe_name="viewport.png",
+                            media_type="image/png",
+                            content_digest=digest,
+                            size_bytes=1024 + self._step,
+                        ),
+                    ),
+                ),
+                host_delta=None,
+            )
+
+    turns = [
+        *(
+            _assistant(ToolCall(f"s-{i}", "agent_browser", {"value": "scroll_down"}))
+            for i in range(9)
+        ),
+        _assistant(text="Read all 9 sections of the page."),
+    ]
+    effects = AdvancingBrowserEffects(turns)
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, browser)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="browser-scroll-progress",
+        content="scroll page",
+        plan=_plan(browser),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    assert len(effects.tool_attempts) == 9
+
+
+@pytest.mark.asyncio
+async def test_browser_scroll_stuck_at_bottom_trips_and_gracefully_wraps_up() -> None:
+    """When scroll returns identical text AND identical screenshot content_digest (even with
+    freshly allocated resource_ids), the sixth scroll is refused, and the run wraps up once
+    three refused turns have not moved the model on."""
+    from dlightrag.engine.agent.tool_content import ToolResourceAttachmentPart, ToolTextPart
+
+    browser = AgentTool(
+        name="agent_browser",
+        description="browser",
+        input_model=_Args,
+        read_only=False,
+        execute=_tool,
+    )
+    seen_wrap_up: list[bool] = []
+
+    class StuckBrowserEffects(_Effects):
+        def __init__(self, turns: list[AssistantTurn]) -> None:
+            super().__init__(turns)
+            self._step = 0
+
+        async def assemble_request(
+            self, context: RuntimeContext, *, compaction_declined: bool = False
+        ) -> AssembledRequest | CompactionRequired:
+            seen_wrap_up.append(bool(getattr(context.state, "wrap_up", False)))
+            return await super().assemble_request(context, compaction_declined=compaction_declined)
+
+        async def execute_tool(
+            self,
+            context: RuntimeContext,
+            item: ToolBatchItem,
+            arguments: Mapping[str, Any],
+            attempt_id: AttemptId,
+            emit_ephemeral: Any,
+            in_source_order: Any = None,
+        ) -> ToolEffectResult[dict[str, Any]]:
+            del context, arguments, emit_ephemeral, in_source_order
+            self.tool_attempts.append(attempt_id)
+            self._step += 1
+            return ToolEffectResult(
+                result=ToolResultEntry(
+                    tool_name=item.tool_name,
+                    call_id=item.call_id,
+                    outcome="succeeded",
+                    parts=(
+                        ToolTextPart("Scrolled down (at bottom)"),
+                        ToolResourceAttachmentPart(
+                            resource_id=f"res-{self._step}",
+                            safe_name=f"shot-{self._step}.png",
+                            media_type="image/png",
+                            content_digest="a" * 64,
+                            size_bytes=2048,
+                        ),
+                    ),
+                ),
+                host_delta=None,
+            )
+
+    turns = [
+        *(
+            _assistant(ToolCall(f"s-{i}", "agent_browser", {"value": "scroll_down"}))
+            for i in range(9)
+        ),
+        _assistant(text="Reached bottom of page; here is the summary."),
+    ]
+    effects = StuckBrowserEffects(turns)
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, browser)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="browser-scroll-stuck",
+        content="scroll page",
+        plan=_plan(browser),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    assert len(effects.tool_attempts) == 5
+    assert seen_wrap_up == [False] * 9 + [True]
+    entries = list((await store.load(session_id)).entries)
+    last_tool_result = [e for e in entries if isinstance(e, ToolResultMessageEntry)][-1]
+    assert last_tool_result.result.outcome == "repeated_call"
+    assert "immediately synthesize" in tool_content_text(last_tool_result.result.parts)
+
+
+@pytest.mark.asyncio
+async def test_browser_next_page_clicking_with_changing_pages_never_trips() -> None:
+    """Clicking 'next page' 8+ times while each click renders a new page never trips."""
+    browser = AgentTool(
+        name="agent_browser",
+        description="browser",
+        input_model=_Args,
+        read_only=False,
+        execute=_tool,
+    )
+
+    class PaginatingEffects(_Effects):
+        def __init__(self, turns: list[AssistantTurn]) -> None:
+            super().__init__(turns)
+            self._page = 0
+
+        async def execute_tool(
+            self,
+            context: RuntimeContext,
+            item: ToolBatchItem,
+            arguments: Mapping[str, Any],
+            attempt_id: AttemptId,
+            emit_ephemeral: Any,
+            in_source_order: Any = None,
+        ) -> ToolEffectResult[dict[str, Any]]:
+            del context, arguments, emit_ephemeral, in_source_order
+            self.tool_attempts.append(attempt_id)
+            self._page += 1
+            return ToolEffectResult(
+                result=ToolResultEntry.text(
+                    tool_name=item.tool_name,
+                    call_id=item.call_id,
+                    outcome="succeeded",
+                    text=f"Page {self._page} of 8: items {(self._page - 1) * 10 + 1}..{self._page * 10}",
+                ),
+                host_delta=None,
+            )
+
+    turns = [
+        *(
+            _assistant(ToolCall(f"p-{i}", "agent_browser", {"value": "click:next page"}))
+            for i in range(8)
+        ),
+        _assistant(text="Collected all 8 pages."),
+    ]
+    effects = PaginatingEffects(turns)
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, browser)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="browser-next-page",
+        content="paginate",
+        plan=_plan(browser),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    assert len(effects.tool_attempts) == 8
+
+
+@pytest.mark.asyncio
+async def test_polling_sleep_and_status_with_advancing_output_never_trips() -> None:
+    """Polling `sleep 60` -> `./status` across 5 cycles while `./status` advances each cycle
+    must never trip the period-2 cycle guard."""
+    bash = _bash_tool()
+
+    class PollingEffects(_Effects):
+        def __init__(self, turns: list[AssistantTurn]) -> None:
+            super().__init__(turns)
+            self._checks = 0
+
+        async def execute_tool(
+            self,
+            context: RuntimeContext,
+            item: ToolBatchItem,
+            arguments: Mapping[str, Any],
+            attempt_id: AttemptId,
+            emit_ephemeral: Any,
+            in_source_order: Any = None,
+        ) -> ToolEffectResult[dict[str, Any]]:
+            del context, emit_ephemeral, in_source_order
+            self.tool_attempts.append(attempt_id)
+            if arguments["value"] == "./status":
+                self._checks += 1
+                text = f"job progress: {self._checks * 20}%"
+            else:
+                text = "slept 60s"
+            return ToolEffectResult(
+                result=ToolResultEntry.text(
+                    tool_name=item.tool_name,
+                    call_id=item.call_id,
+                    outcome="succeeded",
+                    text=text,
+                ),
+                host_delta=None,
+            )
+
+    turns: list[AssistantTurn] = []
+    for cycle in range(5):
+        turns.append(_assistant(ToolCall(f"sl-{cycle}", "bash", {"value": "sleep 60"})))
+        turns.append(_assistant(ToolCall(f"st-{cycle}", "bash", {"value": "./status"})))
+    turns.append(_assistant(text="Job reached 100% and finished."))
+    effects = PollingEffects(turns)
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, bash)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="polling-progress",
+        content="wait for job",
+        plan=_plan(bash),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    assert len(effects.tool_attempts) == 10
+
+
+class _TimedEffects(_Effects):
+    """Tools that take the time their command sleeps, on the clock entries are stamped by."""
+
+    def __init__(
+        self,
+        turns: list[AssistantTurn],
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        tool_outcome: Literal["succeeded", "failed"] = "succeeded",
+    ) -> None:
+        super().__init__(turns, tool_outcome=tool_outcome)
+        self._clock = datetime(2026, 1, 1, tzinfo=UTC)
+        monkeypatch.setattr("dlightrag.engine.agent.session.runtime._now", lambda: self._clock)
+
+    async def execute_tool(
+        self,
+        context: RuntimeContext,
+        item: ToolBatchItem,
+        arguments: Mapping[str, Any],
+        attempt_id: AttemptId,
+        emit_ephemeral: Any,
+        in_source_order: Any = None,
+    ) -> ToolEffectResult[dict[str, Any]]:
+        slept = re.match(r"sleep (\d+)", arguments["value"])
+        self._clock += timedelta(seconds=int(slept.group(1)) if slept else 0)
+        return await super().execute_tool(
+            context, item, arguments, attempt_id, emit_ephemeral, in_source_order
+        )
+
+
+def _polls(commands: Sequence[str], rounds: int) -> list[AssistantTurn]:
+    return [
+        _assistant(ToolCall(f"p-{turn}-{step}", "bash", {"value": command}))
+        for turn in range(rounds)
+        for step, command in enumerate(commands)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("commands", "outcome"),
+    [
+        (("sleep 60; ./status",), "succeeded"),
+        (("sleep 60", "./status"), "succeeded"),
+        # A health check fails until the server is up.
+        (("sleep 30; curl -f localhost/health",), "failed"),
+    ],
+)
+async def test_polling_with_a_pause_runs_on_while_nothing_changes(
+    commands: tuple[str, ...],
+    outcome: Literal["succeeded", "failed"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    effects = _TimedEffects(
+        [*_polls(commands, 10), _assistant(text="done")], monkeypatch, tool_outcome=outcome
+    )
+
+    final, _, entries = await _drive_turns([], _bash_tool(), effects=effects)
+
+    assert isinstance(final.state, OperationCompleted)
+    assert final.state.wrap_up is None
+    assert len(effects.tool_attempts) == 10 * len(commands)
+    assert not [
+        e
+        for e in entries
+        if isinstance(e, ToolResultMessageEntry) and e.result.outcome == "repeated_call"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_wait_that_never_changes_anything_is_still_refused_in_the_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    effects = _TimedEffects(
+        [*_polls(("sleep 60; ./status",), 12), _assistant(text="done")], monkeypatch
+    )
+
+    final, _, entries = await _drive_turns([], _bash_tool(), effects=effects)
+
+    assert isinstance(final.state, OperationCompleted)
+    assert len(effects.tool_attempts) == 11
+    last = [e for e in entries if isinstance(e, ToolResultMessageEntry)][-1]
+    assert last.result.outcome == "repeated_call"
+    assert "at least 12 times" in tool_content_text(last.result.parts)
+
+
+@pytest.mark.asyncio
+async def test_polling_without_a_pause_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two commands that alternate without any time passing: the sixth is refused."""
+    effects = _TimedEffects(
+        [*_polls(("./queue", "./status"), 3), _assistant(text="done")], monkeypatch
+    )
+
+    final, _, entries = await _drive_turns([], _bash_tool(), effects=effects)
+
+    assert isinstance(final.state, OperationCompleted)
+    assert len(effects.tool_attempts) == 5
+    last = [e for e in entries if isinstance(e, ToolResultMessageEntry)][-1]
+    assert "a repeating 2-turn tool cycle (bash)" in tool_content_text(last.result.parts)
+
+
+@pytest.mark.asyncio
+async def test_read_only_stagnation_guard_allows_advancing_results() -> None:
+    """Non-periodic read-only polling over 4 targets for 18 turns never triggers stagnation when
+    the returned results advance on each turn."""
+    read_tool = AgentTool(
+        name="read", description="read", input_model=_Args, execute=_tool, read_only=True
+    )
+
+    class AdvancingReadEffects(_Effects):
+        def __init__(self, turns: list[AssistantTurn]) -> None:
+            super().__init__(turns)
+            self._tick = 0
+
+        async def execute_tool(
+            self,
+            context: RuntimeContext,
+            item: ToolBatchItem,
+            arguments: Mapping[str, Any],
+            attempt_id: AttemptId,
+            emit_ephemeral: Any,
+            in_source_order: Any = None,
+        ) -> ToolEffectResult[dict[str, Any]]:
+            del context, emit_ephemeral, in_source_order
+            self.tool_attempts.append(attempt_id)
+            self._tick += 1
+            return ToolEffectResult(
+                result=ToolResultEntry.text(
+                    tool_name=item.tool_name,
+                    call_id=item.call_id,
+                    outcome="succeeded",
+                    text=f"{arguments['value']}:tick={self._tick}",
+                ),
+                host_delta=None,
+            )
+
+    pattern = [
+        "a",
+        "b",
+        "c",
+        "d",
+        "a",
+        "c",
+        "b",
+        "d",
+        "b",
+        "a",
+        "d",
+        "c",
+        "c",
+        "a",
+        "b",
+        "d",
+        "a",
+        "b",
+    ]
+    turns = [
+        *(
+            _assistant(ToolCall(f"r-{i}", "read", {"value": f"feed-{name}"}))
+            for i, name in enumerate(pattern)
+        ),
+        _assistant(text="All ticks observed."),
+    ]
+    effects = AdvancingReadEffects(turns)
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, read_tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="read-only-advancing",
+        content="poll feeds",
+        plan=_plan(read_tool),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    assert len(effects.tool_attempts) == len(pattern)
+
+
+@pytest.mark.asyncio
+async def test_loop_wrap_up_empty_text_fails_as_repeated_call_loop() -> None:
+    """If the model returns empty text on a loop-triggered wrap-up turn, fail cleanly as
+    repeated_call_loop (never misreporting as turn_budget_exhausted)."""
+    tool = AgentTool(
+        name="read", description="read", input_model=_Args, execute=_tool, read_only=True
+    )
+    effects = _Effects([*_cycling_reads(12), _assistant(text="   ")])
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="loop-wrap-up-empty",
+        content="question",
+        plan=_plan(tool),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationFailed)
+    assert final.state.kind == "repeated_call_loop"
+    assert "3-turn tool cycle" in final.state.detail
+
+
+def test_wrap_up_cause_and_detail_round_trip_through_operation_state_payload() -> None:
+    from dlightrag.engine.agent.session.operation import (
+        CompactionPending,
+        CompletionReady,
+        ReadyForProvider,
+    )
+
+    op_id = OperationId.new()
+    wrap_up = WrapUp("repeated_call_loop", "cycle detected")
+    states = [
+        ReadyForProvider(op_id, turn_count=4, wrap_up=wrap_up),
+        ProviderRequestPending(
+            op_id,
+            turn_number=5,
+            provider_attempts=1,
+            attempt_ids=(AttemptId.new(),),
+            wrap_up=wrap_up,
+        ),
+        CompactionPending(op_id, turn_count=4, attempt=1, max_attempts=2, wrap_up=wrap_up),
+        ToolBatchReady(
+            op_id,
+            turn_number=4,
+            batch=ToolBatchPlan(
+                EntryId.new(),
+                (
+                    ToolBatchItem(
+                        source_index=0,
+                        call_id="c1",
+                        tool_name="read",
+                        disposition="repeated_call",
+                        result_entry_id=EntryId.new(),
+                        synthetic_message="stopped",
+                    ),
+                ),
+            ),
+            wrap_up=wrap_up,
+        ),
+        CompletionReady(op_id, turn_count=5, assistant_entry_id=EntryId.new(), wrap_up=wrap_up),
+        OperationCompleted(op_id, turn_count=5, assistant_entry_id=EntryId.new(), wrap_up=wrap_up),
+        OperationCompleted(op_id, turn_count=5, assistant_entry_id=EntryId.new()),
+    ]
+    for state in states:
+        assert decode_operation_state(operation_state_payload(state)) == state
+
+    # The turn ceiling stores the flag alone.
+    ceiling = ReadyForProvider(op_id, turn_count=4, wrap_up=WrapUp("turn_budget_exhausted"))
+    payload = operation_state_payload(ceiling)
+    assert payload["wrap_up"] is True
+    assert "wrap_up_cause" not in payload and "wrap_up_detail" not in payload
+    assert decode_operation_state(payload) == ceiling
+
+
+@pytest.mark.asyncio
+async def test_mixed_batch_with_single_repeated_call_and_stagnant_cycle_still_trips_wrap_up() -> (
+    None
+):
+    """A turn that repeats one guarded call beside an unguarded one is only partly refused, so it
+    never counts toward the limit: the unchanged cycle is what catches it."""
+    read_tool = AgentTool(
+        name="read", description="read", input_model=_Args, execute=_tool, read_only=True
+    )
+    search_tool = AgentTool(
+        name="search_web",
+        description="search",
+        input_model=_Args,
+        execute=_tool,
+        read_only=True,
+        repeat_guard="window",
+    )
+    seen_wrap_up: list[bool] = []
+
+    class CaptureWrapUp(_Effects):
+        async def assemble_request(
+            self, context: RuntimeContext, *, compaction_declined: bool = False
+        ) -> AssembledRequest | CompactionRequired:
+            seen_wrap_up.append(bool(getattr(context.state, "wrap_up", False)))
+            return await super().assemble_request(context, compaction_declined=compaction_declined)
+
+    # search_web is refused from the second turn on while read keeps executing. The fifth turn
+    # completes the unchanged cycle, so both calls are refused from there on.
+    turns = [
+        *(
+            _assistant(
+                ToolCall(f"s-{i}", "search_web", {"value": "same query"}),
+                ToolCall(f"r-{i}", "read", {"value": "same.md"}),
+            )
+            for i in range(8)
+        ),
+        _assistant(text="Synthesized answer after mixed-batch cycle wrap-up."),
+    ]
+    effects = CaptureWrapUp(turns)
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, read_tool, search_tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="mixed-batch-cycle",
+        content="question",
+        plan=_plan(read_tool, search_tool),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    assert seen_wrap_up[-1] is True

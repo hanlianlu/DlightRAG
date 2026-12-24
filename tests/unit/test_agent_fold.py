@@ -461,3 +461,603 @@ def test_a_delivery_warning_is_not_folded_into_the_model_transcript() -> None:
 
     assert [message["role"] for message in messages] == ["assistant"]
     assert messages[0]["content"] == "the answer"
+
+
+def _bound_anthropic_thinking(tag: str) -> dict[str, Any]:
+    return {
+        "_dlightrag_replay": {
+            "v": 2,
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-6",
+            "endpoint_fingerprint": None,
+            "api_family": "chat_completion",
+        },
+        "payload": {
+            "thinking_blocks": [
+                {"type": "thinking", "thinking": f"thought-{tag}", "signature": f"sig-{tag}"}
+            ]
+        },
+    }
+
+
+def _thinking_assistant(
+    session_id: SessionId,
+    *,
+    sequence: int,
+    text: str,
+    tag: str,
+    calls: tuple[ToolCall, ...] = (),
+    provider_state: dict[str, Any] | None = None,
+) -> AssistantMessageEntry:
+    return AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=_now(),
+        sequence=sequence,
+        content=text,
+        stop_reason="tool_use" if calls else "stop",
+        tool_calls=calls,
+        provider_state=(
+            _bound_anthropic_thinking(tag) if provider_state is None else provider_state
+        ),
+    )
+
+
+def _seq_result(
+    session_id: SessionId, call_id: str, sequence: int, text: str = "ok"
+) -> ToolResultMessageEntry:
+    return ToolResultMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=_now(),
+        sequence=sequence,
+        result=ToolResultEntry.text(
+            tool_name="read", call_id=call_id, outcome="succeeded", text=text
+        ),
+        intent_id=IntentId.new(),
+        source_index=0,
+        contract_version=1,
+        input_schema_digest="a" * 64,
+        replay_policy="replayable",
+        attempt_id=None,
+        effective_input_digest="b" * 64,
+    )
+
+
+def test_strip_thinking_blocks_preserves_non_anthropic_replay_state() -> None:
+    from dlightrag.engine.ai.replay import strip_thinking_blocks
+
+    assert strip_thinking_blocks(_bound_anthropic_thinking("a")) is None
+    assert strip_thinking_blocks({"thinking_blocks": [{"type": "thinking"}]}) is None
+    deepseek = {
+        "_dlightrag_replay": {"v": 2, "provider": "openai", "model": "deepseek-flash"},
+        "payload": {"reasoning_content": "step-by-step"},
+    }
+    assert strip_thinking_blocks(deepseek) == deepseek
+    gemini = {"interaction_steps": [{"type": "thought", "signature": "g-sig"}]}
+    assert strip_thinking_blocks(gemini) == gemini
+
+
+def test_micro_compaction_strips_thinking_only_on_pre_compaction_turns_after_elision() -> None:
+    """Tier-1 micro-compaction rewrites earlier ToolResult payloads, so pre-compaction
+    assistant turns strictly after the earliest elided result must drop thinking_blocks,
+    while turns before the elision and turns generated after CompactionEntry keep them."""
+    sid = SessionId.new()
+    u1 = UserMessageEntry(
+        entry_id=EntryId.new(), session_id=sid, timestamp=_now(), sequence=1, content="q"
+    )
+    a1 = _thinking_assistant(
+        sid, sequence=2, text="t1", tag="1", calls=(ToolCall("c1", "read", {"path": "1"}),)
+    )
+    tr1 = _seq_result(sid, "c1", 3, "LARGE1" * 300)
+    a2 = _thinking_assistant(
+        sid, sequence=4, text="t2", tag="2", calls=(ToolCall("c2", "read", {"path": "2"}),)
+    )
+    tr2 = _seq_result(sid, "c2", 5, "LARGE2" * 300)
+    a3 = _thinking_assistant(
+        sid, sequence=6, text="t3", tag="3", calls=(ToolCall("c3", "read", {"path": "3"}),)
+    )
+    tr3 = _seq_result(sid, "c3", 7, "recent tail")
+    projection = ContextProjection(
+        projection_id=ProjectionId.new(),
+        first_retained_sequence=1,
+        covered_through_sequence=0,
+        summary=None,
+        elided_entry_ids=(tr1.entry_id, tr2.entry_id),
+    )
+    compaction = CompactionEntry(
+        entry_id=EntryId.new(),
+        session_id=sid,
+        timestamp=_now(),
+        sequence=8,
+        projection_id=projection.projection_id,
+        summary=None,
+        covered_through_sequence=0,
+        first_retained_sequence=1,
+    )
+    a4 = _thinking_assistant(sid, sequence=9, text="t4", tag="4")
+
+    messages = project_session_messages((u1, a1, tr1, a2, tr2, a3, tr3, compaction, a4), projection)
+    assistants = {m["content"]: m for m in messages if m["role"] == "assistant"}
+
+    # a1 precedes the earliest elided entry -> prefix unchanged -> keeps thinking_blocks.
+    assert "provider_state" in assistants["t1"]
+    # a2 and a3 follow tr1 (elided) and precede CompactionEntry -> stripped!
+    assert "provider_state" not in assistants["t2"]
+    assert "provider_state" not in assistants["t3"]
+    # a4 was generated AFTER CompactionEntry (already saw elided stubs) -> keeps thinking_blocks!
+    assert "provider_state" in assistants["t4"]
+
+
+def test_summary_compaction_strips_thinking_on_retained_pre_compaction_turns_only() -> None:
+    """Tier-2 summary compaction replaces earlier turns with a summary, invalidating
+    thinking_blocks on retained pre-compaction turns while preserving post-compaction turns."""
+    sid = SessionId.new()
+    u1 = UserMessageEntry(
+        entry_id=EntryId.new(), session_id=sid, timestamp=_now(), sequence=1, content="q"
+    )
+    a1 = _thinking_assistant(
+        sid, sequence=2, text="t1", tag="1", calls=(ToolCall("c1", "read", {"path": "1"}),)
+    )
+    tr1 = _seq_result(sid, "c1", 3, "old data")
+    a2 = _thinking_assistant(
+        sid, sequence=4, text="t2", tag="2", calls=(ToolCall("c2", "read", {"path": "2"}),)
+    )
+    tr2 = _seq_result(sid, "c2", 5, "retained data")
+    summary_json = CompactionSummary(goal="Keep going.").canonical_json()
+    projection = ContextProjection(
+        projection_id=ProjectionId.new(),
+        first_retained_sequence=4,
+        covered_through_sequence=3,
+        covered_through_entry_id=tr1.entry_id,
+        first_retained_entry_id=a2.entry_id,
+        source_digest=projection_source_digest([u1.entry_id, a1.entry_id, tr1.entry_id]),
+        summary=summary_json,
+    )
+    compaction = CompactionEntry(
+        entry_id=EntryId.new(),
+        session_id=sid,
+        timestamp=_now(),
+        sequence=6,
+        projection_id=projection.projection_id,
+        summary=summary_json,
+        covered_through_sequence=3,
+        first_retained_sequence=4,
+        covered_through_entry_id=tr1.entry_id,
+        first_retained_entry_id=a2.entry_id,
+        source_digest=projection.source_digest,
+    )
+    a3 = _thinking_assistant(sid, sequence=7, text="t3", tag="3")
+
+    messages = project_session_messages((u1, a1, tr1, a2, tr2, compaction, a3), projection)
+    assistants = {m["content"]: m for m in messages if m["role"] == "assistant"}
+
+    # a2 was generated before summary compaction -> prefix rewritten -> stripped!
+    assert "provider_state" not in assistants["t2"]
+    # a3 was generated after summary compaction -> prefix matches -> keeps thinking_blocks!
+    assert "provider_state" in assistants["t3"]
+
+
+def test_answered_delivery_warning_strips_thinking_on_adjacent_repair_turns_only() -> None:
+    """When a DeliveryWarningEntry is followed by a repair turn, its ephemeral repair envelope
+    disappears from later folds, so the adjacent pre-warning and repair turns strip thinking_blocks
+    while earlier and subsequent turns keep them."""
+    sid = SessionId.new()
+    u1 = UserMessageEntry(
+        entry_id=EntryId.new(), session_id=sid, timestamp=_now(), sequence=1, content="q"
+    )
+    a0 = _thinking_assistant(
+        sid, sequence=2, text="t0", tag="0", calls=(ToolCall("c0", "read", {"path": "0"}),)
+    )
+    tr0 = _seq_result(sid, "c0", 3, "ok")
+    a1 = _thinking_assistant(sid, sequence=4, text="draft", tag="1")
+    warning = DeliveryWarningEntry(
+        entry_id=EntryId.new(),
+        session_id=sid,
+        timestamp=_now(),
+        sequence=5,
+        parent_entry_id=a1.entry_id,
+        operation_id="op-1",
+        attempt=1,
+        findings=("not read: references/gate-audit.md",),
+    )
+    # While the warning is still pending (no repair turn yet), a1 keeps its thinking_blocks.
+    pending_msgs = fold_entries((u1, a0, tr0, a1, warning))
+    pending_asst = {m["content"]: m for m in pending_msgs if m["role"] == "assistant"}
+    assert "provider_state" in pending_asst["t0"]
+    assert "provider_state" in pending_asst["draft"]
+
+    # Once the repair turn a2 runs and calls a tool, a1 and a2 strip thinking_blocks while a0 and a3 keep them.
+    a2 = _thinking_assistant(
+        sid, sequence=6, text="repair", tag="2", calls=(ToolCall("c2", "read", {"path": "2"}),)
+    )
+    tr2 = _seq_result(sid, "c2", 7, "audit read")
+    a3 = _thinking_assistant(sid, sequence=8, text="final", tag="3")
+    after_msgs = fold_entries((u1, a0, tr0, a1, warning, a2, tr2, a3))
+    after_asst = {m["content"]: m for m in after_msgs if m["role"] == "assistant"}
+    assert "provider_state" in after_asst["t0"]
+    assert "provider_state" not in after_asst["draft"]
+    assert "provider_state" not in after_asst["repair"]
+    assert "provider_state" in after_asst["final"]
+
+
+def test_superseded_question_strips_thinking_on_turn_that_lost_its_predecessor() -> None:
+    sid = SessionId.new()
+    u1 = UserMessageEntry(
+        entry_id=EntryId.new(), session_id=sid, timestamp=_now(), sequence=1, content="unanswered"
+    )
+    u2 = UserMessageEntry(
+        entry_id=EntryId.new(), session_id=sid, timestamp=_now(), sequence=2, content="retry"
+    )
+    a2 = _thinking_assistant(sid, sequence=3, text="ans2", tag="2")
+    u3 = UserMessageEntry(
+        entry_id=EntryId.new(), session_id=sid, timestamp=_now(), sequence=4, content="next"
+    )
+    a3 = _thinking_assistant(sid, sequence=5, text="ans3", tag="3")
+
+    # While u2 is still the newest question, u1 is kept, so a2 keeps its thinking_blocks.
+    before_u3 = {m["content"]: m for m in fold_entries((u1, u2, a2)) if m["role"] == "assistant"}
+    assert "provider_state" in before_u3["ans2"]
+
+    # Once u3 arrives, u1 is dropped, invalidating a2's prefix (while a3 keeps its thinking_blocks).
+    after_u3 = {
+        m["content"]: m for m in fold_entries((u1, u2, a2, u3, a3)) if m["role"] == "assistant"
+    }
+    assert "provider_state" not in after_u3["ans2"]
+    assert "provider_state" in after_u3["ans3"]
+
+
+def test_micro_compaction_on_top_of_summary_compaction_preserves_intermediate_valid_thinking() -> (
+    None
+):
+    """When Tier-1 micro-compaction later elides tool results after an earlier Tier-2 summary,
+    pre-summary turns stay stripped, turns between the summary and the earliest elided result
+    keep their thinking_blocks, turns between the elision and micro-compaction strip them, and
+    turns after micro-compaction keep them."""
+    sid = SessionId.new()
+    u1 = UserMessageEntry(
+        entry_id=EntryId.new(), session_id=sid, timestamp=_now(), sequence=1, content="q"
+    )
+    a1 = _thinking_assistant(
+        sid, sequence=2, text="t1", tag="1", calls=(ToolCall("c1", "read", {"path": "1"}),)
+    )
+    tr1 = _seq_result(sid, "c1", 3, "covered")
+    a2 = _thinking_assistant(
+        sid, sequence=4, text="t2", tag="2", calls=(ToolCall("c2", "read", {"path": "2"}),)
+    )
+    tr2 = _seq_result(sid, "c2", 5, "retained")
+    summary_json = CompactionSummary(goal="Keep going.").canonical_json()
+    digest = projection_source_digest([u1.entry_id, a1.entry_id, tr1.entry_id])
+    ce_summary = CompactionEntry(
+        entry_id=EntryId.new(),
+        session_id=sid,
+        timestamp=_now(),
+        sequence=6,
+        projection_id=ProjectionId.new(),
+        summary=summary_json,
+        covered_through_sequence=3,
+        first_retained_sequence=4,
+        covered_through_entry_id=tr1.entry_id,
+        first_retained_entry_id=a2.entry_id,
+        source_digest=digest,
+    )
+    a3 = _thinking_assistant(
+        sid, sequence=7, text="t3", tag="3", calls=(ToolCall("c3", "read", {"path": "3"}),)
+    )
+    tr3 = _seq_result(sid, "c3", 8, "LARGE" * 400)
+    a4 = _thinking_assistant(
+        sid, sequence=9, text="t4", tag="4", calls=(ToolCall("c4", "read", {"path": "4"}),)
+    )
+    tr4 = _seq_result(sid, "c4", 10, "recent")
+    micro_proj = ContextProjection(
+        projection_id=ProjectionId.new(),
+        first_retained_sequence=4,
+        covered_through_sequence=3,
+        covered_through_entry_id=tr1.entry_id,
+        first_retained_entry_id=a2.entry_id,
+        source_digest=digest,
+        summary=summary_json,
+        elided_entry_ids=(tr3.entry_id,),
+    )
+    ce_micro = CompactionEntry(
+        entry_id=EntryId.new(),
+        session_id=sid,
+        timestamp=_now(),
+        sequence=11,
+        projection_id=micro_proj.projection_id,
+        summary=summary_json,
+        covered_through_sequence=3,
+        first_retained_sequence=4,
+        covered_through_entry_id=tr1.entry_id,
+        first_retained_entry_id=a2.entry_id,
+        source_digest=digest,
+    )
+    a5 = _thinking_assistant(sid, sequence=12, text="t5", tag="5")
+
+    messages = project_session_messages(
+        (u1, a1, tr1, a2, tr2, ce_summary, a3, tr3, a4, tr4, ce_micro, a5),
+        micro_proj,
+    )
+    assistants = {m["content"]: m for m in messages if m["role"] == "assistant"}
+    assert "provider_state" not in assistants["t2"]
+    assert "provider_state" in assistants["t3"]
+    assert "provider_state" not in assistants["t4"]
+    assert "provider_state" in assistants["t5"]
+
+
+def _bound_claude4_thinking(model: str = "claude-opus-4-6") -> dict[str, Any]:
+    return {
+        "_dlightrag_replay": {
+            "v": 2,
+            "provider": "anthropic",
+            "model": model,
+            "endpoint_fingerprint": None,
+            "api_family": "chat_completion",
+        },
+        "payload": {
+            "thinking_blocks": [{"type": "thinking", "thinking": "c4", "signature": "sig-c4"}]
+        },
+    }
+
+
+def _bound_openrouter_claude5_thinking(model: str = "anthropic/claude-fable-5.2") -> dict[str, Any]:
+    return {
+        "_dlightrag_replay": {
+            "v": 2,
+            "provider": "openai",
+            "model": model,
+            "endpoint_fingerprint": "https://openrouter.ai/api/v1",
+            "api_family": "chat_completion",
+        },
+        "payload": {
+            "reasoning_details": [
+                {"type": "reasoning.text", "text": "or-thought", "signature": "or-sig"}
+            ]
+        },
+    }
+
+
+def test_strip_thinking_blocks_gates_on_claude_5_and_handles_openrouter_reasoning_details() -> None:
+    from dlightrag.engine.ai.replay import (
+        requires_thinking_prefix_integrity,
+        strip_thinking_blocks,
+    )
+
+    assert requires_thinking_prefix_integrity("claude-opus-5-6") is True
+    assert requires_thinking_prefix_integrity("claude-fable-5-2") is True
+    assert requires_thinking_prefix_integrity("anthropic/claude-opus-5.6") is True
+    assert requires_thinking_prefix_integrity("anthropic/claude-fable-5.2") is True
+    assert requires_thinking_prefix_integrity("anthropic.claude-sonnet-5-6-v1:0") is True
+    assert requires_thinking_prefix_integrity("claude-opus-4-6") is False
+    assert requires_thinking_prefix_integrity("claude-3-7-sonnet-20250219") is False
+    assert requires_thinking_prefix_integrity("anthropic/claude-opus-4.6") is False
+    assert requires_thinking_prefix_integrity("deepseek-flash") is False
+    assert requires_thinking_prefix_integrity(None) is False
+
+    # Claude 3.7 / 4.x bound envelopes are NEVER stripped (manual extended thinking needs them).
+    c4 = _bound_claude4_thinking("claude-opus-4-6")
+    c37 = _bound_claude4_thinking("claude-3-7-sonnet-20250219")
+    assert strip_thinking_blocks(c4) == c4
+    assert strip_thinking_blocks(c37) == c37
+
+    # OpenRouter Claude 5+ signed reasoning_details ARE stripped; DeepSeek reasoning_details stay!
+    assert strip_thinking_blocks(_bound_openrouter_claude5_thinking()) is None
+    deepseek_with_details = {
+        "_dlightrag_replay": {
+            "v": 2,
+            "provider": "openai",
+            "model": "deepseek/deepseek-v4.1-flash",
+            "endpoint_fingerprint": "https://openrouter.ai/api/v1",
+            "api_family": "chat_completion",
+        },
+        "payload": {
+            "reasoning_content": "step by step",
+            "reasoning_details": [{"type": "reasoning.text", "text": "step by step"}],
+        },
+    }
+    assert strip_thinking_blocks(deepseek_with_details) == deepseek_with_details
+
+    # A Responses turn holds its reasoning among its native items, which go as a whole for Claude
+    # 5+ and stay for every other model.
+    replay = {"response_replay": {"v": 1, "items": [{"id": "rs-1", "type": "reasoning"}]}}
+    responses_claude = {
+        "_dlightrag_replay": {"v": 2, "model": "anthropic/claude-opus-5.6"},
+        "payload": replay,
+    }
+    responses_other = {"_dlightrag_replay": {"v": 2, "model": "gpt-5.4"}, "payload": replay}
+    assert strip_thinking_blocks(responses_claude) is None
+    assert strip_thinking_blocks(responses_other) == responses_other
+
+
+def test_micro_compaction_preserves_claude_4_thinking_and_strips_openrouter_claude_5() -> None:
+    """Claude 4.x thinking_blocks stay intact across micro-compaction, while OpenRouter Claude 5+
+    reasoning_details are stripped on turns strictly after the earliest elided tool result."""
+    sid = SessionId.new()
+    u1 = UserMessageEntry(
+        entry_id=EntryId.new(), session_id=sid, timestamp=_now(), sequence=1, content="q"
+    )
+    a1 = _thinking_assistant(
+        sid, sequence=2, text="t1", tag="1", calls=(ToolCall("c1", "read", {"path": "1"}),)
+    )
+    tr1 = _seq_result(sid, "c1", 3, "LARGE" * 400)
+    a2_c4 = _thinking_assistant(
+        sid,
+        sequence=4,
+        text="t2_c4",
+        tag="2",
+        calls=(ToolCall("c2", "read", {"path": "2"}),),
+        provider_state=_bound_claude4_thinking("claude-opus-4-6"),
+    )
+    tr2 = _seq_result(sid, "c2", 5, "ok")
+    a3_or5 = _thinking_assistant(
+        sid,
+        sequence=6,
+        text="t3_or5",
+        tag="3",
+        calls=(ToolCall("c3", "read", {"path": "3"}),),
+        provider_state=_bound_openrouter_claude5_thinking("anthropic/claude-opus-5.6"),
+    )
+    tr3 = _seq_result(sid, "c3", 7, "tail")
+    projection = ContextProjection(
+        projection_id=ProjectionId.new(),
+        first_retained_sequence=1,
+        covered_through_sequence=0,
+        summary=None,
+        elided_entry_ids=(tr1.entry_id,),
+    )
+    compaction = CompactionEntry(
+        entry_id=EntryId.new(),
+        session_id=sid,
+        timestamp=_now(),
+        sequence=8,
+        projection_id=projection.projection_id,
+        summary=None,
+        covered_through_sequence=0,
+        first_retained_sequence=1,
+    )
+
+    messages = project_session_messages(
+        (u1, a1, tr1, a2_c4, tr2, a3_or5, tr3, compaction), projection
+    )
+    assistants = {m["content"]: m for m in messages if m["role"] == "assistant"}
+    assert "provider_state" in assistants["t2_c4"]
+    assert "provider_state" not in assistants["t3_or5"]
+
+
+def test_post_tier2_compaction_restated_question_invalidates_run1_turns_on_followup_run() -> None:
+    """When Tier-2 summary compaction covered Run 1's UserMessageEntry, ContextAssembler restated
+    Run 1's question right after the summary. Post-compaction Run 1 turns keep thinking while
+    Run 1 is active, then strip it once Run 2 appends a post-summary UserMessageEntry."""
+    sid = SessionId.new()
+    u1 = UserMessageEntry(
+        entry_id=EntryId.new(), session_id=sid, timestamp=_now(), sequence=1, content="q1"
+    )
+    a1 = _thinking_assistant(
+        sid, sequence=2, text="t1", tag="1", calls=(ToolCall("c1", "read", {"path": "1"}),)
+    )
+    tr1 = _seq_result(sid, "c1", 3, "old")
+    a2 = _thinking_assistant(
+        sid, sequence=4, text="t2", tag="2", calls=(ToolCall("c2", "read", {"path": "2"}),)
+    )
+    tr2 = _seq_result(sid, "c2", 5, "retained")
+    summary_json = CompactionSummary(goal="Finish q1.").canonical_json()
+    digest = projection_source_digest([u1.entry_id, a1.entry_id, tr1.entry_id])
+    projection = ContextProjection(
+        projection_id=ProjectionId.new(),
+        first_retained_sequence=4,
+        covered_through_sequence=3,
+        covered_through_entry_id=tr1.entry_id,
+        first_retained_entry_id=a2.entry_id,
+        source_digest=digest,
+        summary=summary_json,
+    )
+    ce = CompactionEntry(
+        entry_id=EntryId.new(),
+        session_id=sid,
+        timestamp=_now(),
+        sequence=6,
+        projection_id=projection.projection_id,
+        summary=summary_json,
+        covered_through_sequence=3,
+        first_retained_sequence=4,
+        covered_through_entry_id=tr1.entry_id,
+        first_retained_entry_id=a2.entry_id,
+        source_digest=digest,
+    )
+    a3 = _thinking_assistant(sid, sequence=7, text="t3_run1", tag="3")
+    u_notif = UserMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=sid,
+        timestamp=_now(),
+        sequence=8,
+        content="Child finished.",
+        origin="child_notification",
+    )
+    a4 = _thinking_assistant(sid, sequence=9, text="t4_run1_after_child", tag="4")
+
+    # Still in Run 1 (no post-summary Run-starting UserMessageEntry): a3 and a4 keep thinking.
+    run1_msgs = project_session_messages((u1, a1, tr1, a2, tr2, ce, a3, u_notif, a4), projection)
+    run1_asst = {m["content"]: m for m in run1_msgs if m["role"] == "assistant"}
+    assert "provider_state" not in run1_asst["t2"]
+    assert "provider_state" in run1_asst["t3_run1"]
+    assert "provider_state" in run1_asst["t4_run1_after_child"]
+
+    # Run 2 arrives (u2): synthetic restated Q1 disappears, so a3 and a4 strip thinking while a5 keeps it.
+    u2 = UserMessageEntry(
+        entry_id=EntryId.new(), session_id=sid, timestamp=_now(), sequence=10, content="q2"
+    )
+    a5 = _thinking_assistant(sid, sequence=11, text="t5_run2", tag="5")
+    run2_msgs = project_session_messages(
+        (u1, a1, tr1, a2, tr2, ce, a3, u_notif, a4, u2, a5), projection
+    )
+    run2_asst = {m["content"]: m for m in run2_msgs if m["role"] == "assistant"}
+    assert "provider_state" not in run2_asst["t2"]
+    assert "provider_state" not in run2_asst["t3_run1"]
+    assert "provider_state" not in run2_asst["t4_run1_after_child"]
+    assert "provider_state" in run2_asst["t5_run2"]
+
+
+def test_cross_run_ephemeral_query_images_invalidates_prior_run_claude_5_thinking() -> None:
+    """A Run whose UserMessageEntry had ephemeral query_images keeps Claude 5+ thinking while
+    active, then strips it once a follow-up Run begins and those pixels are no longer replayed."""
+    sid = SessionId.new()
+    u1 = UserMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=sid,
+        timestamp=_now(),
+        sequence=1,
+        content="analyze this chart",
+        has_ephemeral_images=True,
+    )
+    a1 = _thinking_assistant(
+        sid, sequence=2, text="r1_step1", tag="1", calls=(ToolCall("c1", "read", {"path": "1"}),)
+    )
+    tr1 = _seq_result(sid, "c1", 3, "ok")
+    u_notif = UserMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=sid,
+        timestamp=_now(),
+        sequence=4,
+        content="child done",
+        origin="child_notification",
+    )
+    a2 = _thinking_assistant(
+        sid,
+        sequence=5,
+        text="r1_final_or5",
+        tag="2",
+        provider_state=_bound_openrouter_claude5_thinking(),
+    )
+    a2_c4 = _thinking_assistant(
+        sid,
+        sequence=6,
+        text="r1_c4",
+        tag="c4",
+        provider_state=_bound_claude4_thinking(),
+    )
+
+    # While still inside Run 1, query_images are still attached -> all turns keep thinking.
+    in_run1 = {
+        m["content"]: m
+        for m in fold_entries((u1, a1, tr1, u_notif, a2, a2_c4))
+        if m["role"] == "assistant"
+    }
+    assert "provider_state" in in_run1["r1_step1"]
+    assert "provider_state" in in_run1["r1_final_or5"]
+    assert "provider_state" in in_run1["r1_c4"]
+
+    # Once Run 2 begins (u2), u1 replays without pixels -> Run 1's Claude 5+ turns strip thinking,
+    # Claude 4.x stays untouched, and Run 2's own Claude 5+ turn keeps its thinking.
+    u2 = UserMessageEntry(
+        entry_id=EntryId.new(), session_id=sid, timestamp=_now(), sequence=7, content="follow-up"
+    )
+    a3 = _thinking_assistant(sid, sequence=8, text="r2_ans", tag="3")
+    in_run2 = {
+        m["content"]: m
+        for m in fold_entries((u1, a1, tr1, u_notif, a2, a2_c4, u2, a3))
+        if m["role"] == "assistant"
+    }
+    assert "provider_state" not in in_run2["r1_step1"]
+    assert "provider_state" not in in_run2["r1_final_or5"]
+    assert "provider_state" in in_run2["r1_c4"]
+    assert "provider_state" in in_run2["r2_ans"]

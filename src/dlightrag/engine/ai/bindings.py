@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The Model Bindings revision a call resolves through (ADR 0127, Decision 4).
+"""The Model Bindings revision a call resolves through (ADR 0127 §3).
 
 A Run pins the revision it was accepted with and resolves every chat, rerank and Web use through
 it, so a publication moves what later Runs use and never what a Run in flight uses. The

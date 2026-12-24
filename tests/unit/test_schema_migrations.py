@@ -475,7 +475,7 @@ async def test_a_table_holding_a_required_column_this_revision_does_not_declare_
         )
 
     assert "example.mode" in str(excinfo.value)
-    assert "docs/postgresql.md" in str(excinfo.value)
+    assert "docs/upgrading.md" in str(excinfo.value)
     assert conn.executed == []
 
 
@@ -494,7 +494,7 @@ async def test_a_table_holding_a_required_column_this_revision_does_not_declare_
         )
 
     assert "example.mode" in str(excinfo.value)
-    assert "docs/postgresql.md" in str(excinfo.value)
+    assert "docs/upgrading.md" in str(excinfo.value)
 
 
 async def test_a_table_that_declares_no_columns_is_not_judged_by_the_columns_it_holds() -> None:

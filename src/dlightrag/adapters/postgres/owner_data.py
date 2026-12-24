@@ -1,14 +1,14 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Owner-scoped export and erasure for a data-subject request (ADR 0049).
+"""Owner-scoped export and erasure for a data-subject request (ADR 0010).
 
 One operator command with the two operations a hosted deployment owes a person:
 give them everything we hold, and remove it. Both are owner-scoped, both leave a
 receipt, and both take their coverage from the schema rather than from a list —
-a table added tomorrow is covered the day it appears. What the schema cannot
-know is written down here: the two tables that name their owner `principal_id`,
-the columns whose values are sealed credentials and stay out of an export, and
-the workspace-scoped corpus tables an owner erase must not touch directly because
-they belong to the customer, not to the person.
+a table added tomorrow with an `owner_id` or a `principal_id` is covered the day
+it appears. What the schema cannot know is written down here: the one column
+that names a reader otherwise, the columns whose values are sealed credentials
+and stay out of an export, and the workspace-scoped corpus tables an owner erase
+must not touch directly because they belong to the customer, not to the person.
 
 A Corpus Workspace the requester created is the one corpus an erase may cover, and
 even then it does not delete it: it delivers a Workspace Delete Run through the
@@ -63,13 +63,11 @@ from dlightrag.engine.agent.skills import owner_skill_root
 
 logger = logging.getLogger(__name__)
 
-#: Tables that name the owner something other than `owner_id`; discovery cannot see these.
+#: The two names this schema gives an owner column. Discovery reads both from the catalogue.
+_OWNER_COLUMNS: tuple[str, ...] = ("owner_id", "principal_id")
+#: A table that names its owner otherwise, which discovery cannot know.
 _OWNER_COLUMN_BY_TABLE: dict[str, str] = {
-    "web_conversations": "principal_id",
-    "web_conversation_turns": "principal_id",
-    "web_conversation_commands": "principal_id",
-    "web_conversation_messages": "principal_id",
-    # A reader's receipts for Notices (ADR 0131): theirs even where the Notice is the deployment's.
+    # A reader's receipts for Notices (ADR 0042): theirs even where the Notice is the deployment's.
     "dlightrag_notice_reads": "reader_owner_id",
 }
 
@@ -233,35 +231,24 @@ async def owner_planes(conn: Any) -> tuple[OwnerPlane, ...]:
     """Every table holding owner-scoped rows, discovered rather than listed.
 
     Discovery is what keeps this honest as the schema grows: a table with an
-    `owner_id` column is covered without anyone remembering to add it.
+    `owner_id` or `principal_id` column is covered without anyone remembering to add it.
     """
     rows = await conn.fetch(
         """
-        SELECT table_name FROM information_schema.columns
-        WHERE table_schema = 'public' AND column_name = 'owner_id'
-        ORDER BY table_name
-        """
+        SELECT table_name, column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND column_name = ANY($1::text[])
+        ORDER BY table_name, column_name
+        """,
+        [*_OWNER_COLUMNS, *_OWNER_COLUMN_BY_TABLE.values()],
     )
-    planes = [
-        OwnerPlane(table=str(row["table_name"]), column="owner_id")
-        for row in rows
-        if str(row["table_name"]) != _RECEIPTS_TABLE
-    ]
-    named = {plane.table for plane in planes}
-    for table, column in _OWNER_COLUMN_BY_TABLE.items():
-        if table in named:
+    planes: dict[str, OwnerPlane] = {}
+    for row in rows:
+        table, column = str(row["table_name"]), str(row["column_name"])
+        if table == _RECEIPTS_TABLE:
             continue
-        exists = await conn.fetchval(
-            """
-            SELECT 1 FROM information_schema.columns
-            WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2
-            """,
-            table,
-            column,
-        )
-        if exists:
-            planes.append(OwnerPlane(table=table, column=column))
-    return tuple(planes)
+        if column in _OWNER_COLUMNS or _OWNER_COLUMN_BY_TABLE.get(table) == column:
+            planes.setdefault(table, OwnerPlane(table=table, column=column))
+    return tuple(planes.values())
 
 
 async def _columns(conn: Any, table: str) -> tuple[str, ...]:
@@ -557,8 +544,11 @@ async def erase_owner(
     the filesystem after, which leaves an interrupted erase as orphaned Run trees
     and head trees the reclaimer's sweep already knows how to collect (the head
     trees of a Session whose row is gone, once they have been untouched for the
-    tree clock) rather than as rows pointing at content that is gone. A second
-    run of the erase removes what an interrupted one left at once.
+    tree clock) rather than as rows pointing at content that is gone. The rows go
+    in one transaction, so a deletion that cannot finish removes nothing at all,
+    and the erase stops there with a failed receipt. A second run of the erase
+    removes at once what the owner's own path finds (Session head trees, Skills);
+    a Run tree whose row is gone is left to the sweep.
 
     The Corpus Workspaces the requester created are covered by default — on B2C
     the creator is the data subject, and "delete everything about me" includes
@@ -748,34 +738,42 @@ async def _write_failed_receipt(
 
 
 async def _delete_owner_rows(conn: Any, *, owner_id: str) -> dict[str, int]:
-    """Delete every owner row, repeating passes so foreign keys order themselves."""
-    planes = await owner_planes(conn)
-    deleted: dict[str, int] = {}
-    if any(plane.table == _NOTICES_TABLE for plane in planes):
-        # A deployment Notice they marked Done is nobody's data but keeps who ended it: the
-        # Notice stays, resolved, and no longer names the person.
-        await conn.execute(_FORGET_RESOLVER, owner_id)
-    for _ in range(_ERASE_PASS_LIMIT):
-        removed_this_pass = 0
-        skipped = False
-        for plane in planes:
-            statement = f'DELETE FROM "{plane.table}" WHERE "{plane.column}" = $1'  # noqa: S608
-            try:
-                result = await conn.execute(statement, owner_id)
-            except asyncpg.ForeignKeyViolationError:
-                # A child table still references this row; the next pass has it gone,
-                # so a pass that only skipped is not a pass that finished.
-                skipped = True
-                continue
-            count = _affected(result)
-            deleted[plane.table] = deleted.get(plane.table, 0) + count
-            removed_this_pass += count
-        if removed_this_pass == 0 and not skipped:
-            return deleted
-    raise RuntimeError(
-        "an erase kept deleting after "
-        f"{_ERASE_PASS_LIMIT} passes; a row is being recreated or a constraint blocks removal"
-    )
+    """Delete every owner row in one transaction: all of them, or none.
+
+    Passes repeat so foreign keys order themselves. Each table's delete runs in a savepoint, so a
+    violation rolls back that statement alone, and a constraint declared deferred (two tables that
+    reference each other can only leave together) is checked at the commit.
+    """
+    async with conn.transaction():
+        planes = await owner_planes(conn)
+        deleted: dict[str, int] = {}
+        if any(plane.table == _NOTICES_TABLE for plane in planes):
+            # A deployment Notice they marked Done is nobody's data but keeps who ended it: the
+            # Notice stays, resolved, and no longer names the person.
+            await conn.execute(_FORGET_RESOLVER, owner_id)
+        for _ in range(_ERASE_PASS_LIMIT):
+            removed_this_pass = 0
+            skipped = False
+            for plane in planes:
+                statement = f'DELETE FROM "{plane.table}" WHERE "{plane.column}" = $1'  # noqa: S608
+                try:
+                    async with conn.transaction():
+                        result = await conn.execute(statement, owner_id)
+                # A referencing row is still there; the next pass has it gone, so a pass that
+                # only skipped is not a pass that finished. PostgreSQL 19 reports an
+                # `ON DELETE RESTRICT` reference as a restrict violation of its own.
+                except asyncpg.ForeignKeyViolationError, asyncpg.RestrictViolationError:
+                    skipped = True
+                    continue
+                count = _affected(result)
+                deleted[plane.table] = deleted.get(plane.table, 0) + count
+                removed_this_pass += count
+            if removed_this_pass == 0 and not skipped:
+                return deleted
+        raise RuntimeError(
+            "an erase kept deleting after "
+            f"{_ERASE_PASS_LIMIT} passes; a row is being recreated or a constraint blocks removal"
+        )
 
 
 def _affected(result: Any) -> int:
@@ -1081,7 +1079,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the command-line parser for `dlightrag-owner-data`."""
     parser = argparse.ArgumentParser(
         description=(
-            "Export or erase everything one owner holds, with a receipt (ADR 0049). "
+            "Export or erase everything one owner holds, with a receipt (ADR 0010). "
             "Erase refuses while the owner has Runs in flight."
         ),
         suggest_on_error=True,

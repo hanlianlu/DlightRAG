@@ -25,6 +25,7 @@ function turn(id: string, sequence: number): ChatTurnView {
     runId: `run-${id}`,
     state: 'succeeded',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation: null,
     usage: {},

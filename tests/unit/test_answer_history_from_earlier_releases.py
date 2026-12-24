@@ -32,6 +32,7 @@ from dlightrag.engine.agent.run.lanes import reclaim_lane
 from dlightrag.engine.agent.session.effects import canonical_json
 from dlightrag.engine.agent.session.entries import AssistantMessageEntry, UserMessageEntry
 from dlightrag.engine.agent.session.ids import EntryId, IntentId, LaneId, SessionId
+from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
 from dlightrag.engine.agent.session.operation import OperationCancelled
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.session.registers import (
@@ -54,7 +55,6 @@ from dlightrag.engine.runtime.coordinator import RunSession
 from dlightrag.engine.runtime.settlements import EffectHostUpdate, OpaqueEvidenceWrite
 from tests.support.answer_driver import SESSION_ID, ScriptedRetrieval, answer_world
 from tests.support.evidence import add_rows
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 from tests.support.reader_gate import reader_of
 from tests.unit.test_agent_session_runtime import (  # pyright: ignore[reportPrivateUsage]
     _Effects,

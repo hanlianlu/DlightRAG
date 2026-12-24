@@ -11,6 +11,7 @@ function turn(extra: Partial<ChatTurnView> = {}): ChatTurnView {
   return {
     id: 'turn-1', userText: 'What changed?', userAttachments: [], runId: 'run-1', state: 'succeeded',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation: null, usage: {}, error: null, activity: null,
     cancelRequested: false, steeringMessages: [], toolRows: [], answerSequence: null, feedback: null, ...extra,

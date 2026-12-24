@@ -14,7 +14,7 @@ owner at once, in one statement that never moves a watermark or a floor back and
 a held claim and a stored plan as they are. The Session's entries are this store's own,
 which is why the pass reads its conversation here rather than through a second adapter, and
 why the Skills its Runs loaded, which scope what the pass writes and what a Run recalls
-(ADR 0133), are read from the Runs' events here as well.
+(ADR 0045), are read from the Runs' events here as well.
 
 The database is also the queue of passes that were lost. A process restart cancels the
 passes it had scheduled, and a failed model call leaves its text unread; either way the

@@ -13,6 +13,7 @@ Three density buckets:
 import json
 import math
 import re
+from collections.abc import Mapping
 from typing import Any
 
 # Dense-bucket class and its complement. The CJK range already contains kana and
@@ -88,6 +89,87 @@ def estimate_content_tokens(content: Any) -> int:
     return estimate_tokens(str(content))
 
 
+def _estimate_provider_state_tokens(state: Any) -> int:
+    """Estimate incremental wire tokens carried by ``provider_state``.
+
+    Avoids three systematic distortions on thinking models:
+    1. Unwraps the internal ``_dlightrag_replay`` identity envelope (never sent on the wire).
+    2. Never double-counts ``content`` or ``tool_calls`` already embedded inside OpenAI Responses
+       ``response_replay`` items or Gemini ``interaction_steps``.
+    3. Never counts opaque base64 ciphertexts or cryptographic signatures
+       (``encrypted_content``, ``signature``, ``redacted_thinking.data``,
+       ``reasoning.encrypted.data``) as plaintext; provider-billed anchoring captures actual
+       accounting for opaque blobs on the next turn.
+    """
+    if not state:
+        return 0
+    if isinstance(state, Mapping):
+        if "_dlightrag_replay" in state and "payload" in state:
+            return _estimate_provider_state_tokens(state.get("payload"))
+        total = 0
+        unknown: dict[str, Any] = {}
+        for key, value in state.items():
+            if key == "reasoning_content":
+                if isinstance(value, str):
+                    total += estimate_tokens(value)
+            elif key == "reasoning_details":
+                if isinstance(value, list):
+                    for item in value:
+                        if not isinstance(item, Mapping):
+                            continue
+                        for text_key in ("text", "summary", "thinking"):
+                            piece = item.get(text_key)
+                            if isinstance(piece, str) and piece:
+                                total += estimate_tokens(piece)
+            elif key == "thinking_blocks":
+                if isinstance(value, list):
+                    for block in value:
+                        if isinstance(block, Mapping) and block.get("type") == "thinking":
+                            thinking = block.get("thinking")
+                            if isinstance(thinking, str) and thinking:
+                                total += estimate_tokens(thinking)
+            elif key == "response_replay":
+                if isinstance(value, Mapping) and isinstance(value.get("items"), list):
+                    for item in value["items"]:
+                        if not isinstance(item, Mapping) or item.get("type") != "reasoning":
+                            continue
+                        content_parts = [
+                            str(part.get("text", ""))
+                            for part in (item.get("content") or ())
+                            if isinstance(part, Mapping)
+                            and part.get("type") == "reasoning_text"
+                            and part.get("text")
+                        ]
+                        if content_parts:
+                            total += sum(estimate_tokens(part) for part in content_parts)
+                        else:
+                            for part in item.get("summary") or ():
+                                if (
+                                    isinstance(part, Mapping)
+                                    and part.get("type") == "summary_text"
+                                    and part.get("text")
+                                ):
+                                    total += estimate_tokens(str(part["text"]))
+            elif key == "interaction_steps":
+                if isinstance(value, list):
+                    for step in value:
+                        if not isinstance(step, Mapping) or step.get("type") != "thought":
+                            continue
+                        for part in step.get("summary") or ():
+                            if (
+                                isinstance(part, Mapping)
+                                and part.get("type") == "text"
+                                and part.get("text")
+                            ):
+                                total += estimate_tokens(str(part["text"]))
+            else:
+                unknown[key] = value
+        if unknown:
+            total += estimate_tokens(json.dumps(unknown, ensure_ascii=False, default=str))
+        return total
+    return estimate_tokens(json.dumps(state, ensure_ascii=False, default=str))
+
+
 def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
     """Estimate a rendered chat request, including per-message framing."""
     total = 2  # assistant priming / provider framing reserve
@@ -95,10 +177,10 @@ def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
         total += 4
         total += estimate_tokens(str(message.get("role") or ""))
         total += estimate_content_tokens(message.get("content", ""))
-        # Tool calls and replayed provider reasoning are sent too, and the reasoning
-        # of a thinking model dwarfs the text beside it.
-        for key in ("tool_calls", "provider_state"):
-            payload = message.get(key)
-            if payload:
-                total += estimate_tokens(json.dumps(payload, ensure_ascii=False, default=str))
+        tool_calls = message.get("tool_calls")
+        if tool_calls:
+            total += estimate_tokens(json.dumps(tool_calls, ensure_ascii=False, default=str))
+        provider_state = message.get("provider_state")
+        if provider_state:
+            total += _estimate_provider_state_tokens(provider_state)
     return total

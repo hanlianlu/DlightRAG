@@ -63,20 +63,13 @@ class ProviderSpec:
     requires_url: bool = False  # user MUST supply (Azure / Other, tenant-specific)
     requires_key: bool = True
     default_model: str = ""  # "" => no safe default; the user must name the model
-    # DeepSeek rejects the json_schema response_format type, so a role on it says json_object.
-    structured_output: str | None = None
 
 
 # LLM roles: openai-compatible => provider "openai" + base_url; else native.
 # Azure and "Other" get no default model: the name is the caller's own deployment.
 PROVIDERS_LLM: dict[str, ProviderSpec] = {
     "OpenAI": ProviderSpec("openai", None, default_model="gpt-6.2-sol"),
-    "DeepSeek": ProviderSpec(
-        "openai",
-        "https://api.deepseek.com",
-        default_model="deepseek-flash",
-        structured_output="json_object",
-    ),
+    "DeepSeek": ProviderSpec("openai", "https://api.deepseek.com", default_model="deepseek-flash"),
     "OpenRouter": ProviderSpec(
         "openai", "https://openrouter.ai/api/v1", default_model="google/gemini-helium"
     ),
@@ -133,7 +126,7 @@ DEEPSEEK_URL = "https://api.deepseek.com"
 # A Model Connection holds at least one key; an endpoint that needs none is given this one.
 KEYLESS_KEY = "not-needed"
 
-# The first-start seed (ADR 0127, Decision 9): the document `dlightrag-models apply` reads, with
+# The first-start seed (ADR 0127 §3): the document `dlightrag-models apply` reads, with
 # the keys inline. The wizard writes it into the application's working directory, which in the
 # bundled stack is the Compose volume mounted here; a writer that starts with no Model Bindings
 # applies it and deletes it.
@@ -188,14 +181,11 @@ class SeedDraft:
     ) -> dict:
         """One complete chat assignment. Sampling is never written: a provider's default applies,
         and some model APIs refuse a temperature."""
-        block = {
+        return {
             "connection": self.connection(label, base_url or spec.base_url, [key] if key else []),
             "provider": spec.provider,
             "model": model,
         }
-        if spec.structured_output is not None:
-            block["structured_output"] = spec.structured_output
-        return block
 
     def document(self, *, browser: bool) -> dict:
         """The seed. With an Agent Browser the Extract chain ends in it: nothing appends it."""

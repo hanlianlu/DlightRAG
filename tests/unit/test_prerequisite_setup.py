@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Unit tests for the prerequisite_setup.py onboarding wizard (ADR 0127, Decision 9)."""
+"""Unit tests for the prerequisite_setup.py onboarding wizard (ADR 0127 §3)."""
 
 import importlib.util
 import io
@@ -1172,7 +1172,7 @@ def test_parser_step_confirm_declined_skips_write(wiz, tmp_path, monkeypatch):
     assert "api_mode: official" in cfg.read_text(encoding="utf-8")
 
 
-# --- the seed the wizard drafts (ADR 0127, Decision 9) ----------------------
+# --- the seed the wizard drafts (ADR 0127 §3) ----------------------
 def _minimum(wiz, llm="DeepSeek"):
     """The answers of a Minimum run: mode, LLM (provider, model, base URL, key), embedding."""
     return [wiz.MODEL_MODE_MINIMUM, llm, "", "", "sk-llm", "Voyage", "", "", "sk-embed"]
@@ -1215,7 +1215,6 @@ def test_a_minimum_run_drafts_a_seed_the_service_accepts(wiz):
                     "connection": "DeepSeek",
                     "provider": "openai",
                     "model": "deepseek-flash",
-                    "structured_output": "json_object",
                 },
                 "roles": {role: "inherit" for role in wiz.ROLES},
             },
@@ -1252,21 +1251,6 @@ def test_a_connection_is_one_account_at_one_endpoint(wiz):
     }
 
 
-def test_a_chat_assignment_names_json_object_for_deepseek_only(wiz):
-    draft = wiz.SeedDraft()
-
-    deepseek = draft.chat("DeepSeek", wiz.PROVIDERS_LLM["DeepSeek"], "deepseek-flash", None, "k")
-    other = draft.chat("OpenAI", wiz.PROVIDERS_LLM["OpenAI"], "gpt-x", None, "k")
-
-    assert deepseek == {
-        "connection": "DeepSeek",
-        "provider": "openai",
-        "model": "deepseek-flash",
-        "structured_output": "json_object",
-    }
-    assert other == {"connection": "OpenAI", "provider": "openai", "model": "gpt-x"}
-
-
 def test_a_custom_run_shares_one_connection_among_the_roles_on_one_account(wiz):
     draft = _draft(wiz, _custom(wiz, "Reuse my LLM"))
 
@@ -1276,7 +1260,6 @@ def test_a_custom_run_shares_one_connection_among_the_roles_on_one_account(wiz):
     chat = document["bindings"]["chat"]
     assigned = [chat["default"], chat["roles"]["extract"], chat["roles"]["keyword"]]
     assert {role["connection"] for role in assigned} == {"DeepSeek"}
-    assert {role["structured_output"] for role in assigned} == {"json_object"}
     assert chat["roles"]["query"] == chat["roles"]["vlm"] == "inherit"
     assert document["bindings"]["rerank"] == {
         "enabled": True,

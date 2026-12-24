@@ -55,8 +55,8 @@ services:
       CLICKHOUSE_ENDPOINT: 'tcp://ch-server:9000?dial_timeout=10s'
       HYPERDX_OTEL_EXPORTER_CLICKHOUSE_DATABASE: ${HYPERDX_OTEL_EXPORTER_CLICKHOUSE_DATABASE:-default}
       HYPERDX_OTEL_EXPORTER_CREATE_LEGACY_SCHEMA: 'true'
-      # One TTL for every otel_* table; there is no per-signal variable. The sessions table gets
-      # its own, shorter TTL from `dlightrag-observability bootstrap` (an idempotent ALTER).
+      # One TTL for every otel_* table; there is no per-signal variable. `dlightrag-observability
+      # bootstrap` gives the same one to the sessions table (an idempotent ALTER).
       HYPERDX_OTEL_EXPORTER_TABLES_TTL: ${HYPERDX_OTEL_EXPORTER_TABLES_TTL:-168h}
       HYPERDX_OTEL_EXPORTER_RECONCILE_TABLE_TTL: 'true'
       # The shipped batch has no upper bound; a bounded one keeps a burst out of one giant insert.

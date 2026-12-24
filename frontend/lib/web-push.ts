@@ -1,5 +1,5 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-/** Browser Web Push registration and subscription helpers (ADR 0131 Decision 12). */
+/** Browser Web Push registration and subscription helpers (ADR 0042 §5). */
 
 export const PUSH_ARRIVED_MESSAGE = 'dlightrag:push-arrived';
 export const SERVICE_WORKER_URL = '/web/sw.js';

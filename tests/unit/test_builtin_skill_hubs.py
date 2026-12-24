@@ -6,7 +6,7 @@ dispatches long material to spokes rather than a document that contains it. What
 assert is that structure and the product's own published limits: the 500-line formatting rule,
 the 8,000-token hub budget (a hub that states the commands a Run types in full may carry a larger one
 of its own, set beside the table below), the 3,000-character step rule for a hub with a `## Steps` section, and the 20,000-token
-budget on what a Skill declares as required reading (ADR 0048 / ADR 0057 amendments). A hub over the
+budget on what a Skill declares as required reading (ADR 0046 / ADR 0057 amendments). A hub over the
 token budget or the line rule is refused at publication and red here; the step rule is a style
 guideline that only this test holds.
 """
@@ -147,7 +147,7 @@ def test_a_hub_that_splits_its_material_dispatches_all_of_it() -> None:
 
 
 def test_no_builtin_hub_exceeds_the_industry_line_rule() -> None:
-    """ADR 0048: the only published limit is on the hub — 500 lines — and it is a hard rule here.
+    """ADR 0046: the only published limit is on the hub — 500 lines — and it is a hard rule here.
 
     The previous uniform 50,000-character cap was simultaneously looser than this rule for hubs
     and stricter than the industry for references and scripts, which have no size limit at all.
@@ -335,7 +335,7 @@ _HUB_TOKEN_BUDGET: dict[str, int] = {}
 
 
 def test_no_builtin_hub_exceeds_the_token_budget() -> None:
-    """ADR 0048 amendment: the hub costs what a reader pays; 500 lines is only the formatting rule."""
+    """ADR 0046 amendment: the hub costs what a reader pays; 500 lines is only the formatting rule."""
     catalog = _catalog()
     for skill in catalog.metadata:
         tokens = estimate_tokens(catalog.read(skill.name))

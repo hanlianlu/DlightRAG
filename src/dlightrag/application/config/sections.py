@@ -64,7 +64,7 @@ _LOCAL_MCP_ALLOWED_ORIGINS = [
 ]
 _LOCAL_API_HOSTS = {"127.0.0.1", "localhost", "::1"}
 #: The HTTP client's names, and the operator's trace-export key that the host tool
-#: `scripts/export_traces.py` reads from the same .env (ADR 0044), share the reserved
+#: `scripts/export_traces.py` reads from the same .env (ADR 0010), share the reserved
 #: namespace without being settings; the process environment and a .env shared with them may
 #: carry them. Test suites and Compose-only inputs never join them: they use their own names.
 _AUXILIARY_ENV_NAMES = frozenset(
@@ -272,7 +272,7 @@ class ArtifactPublicationConfig(BaseModel):
 class SessionNotesConfig(BaseModel):
     """Bounds on the durable memory one Agent Session keeps.
 
-    Memory belongs to the Session (ADR 0022), so these bound the Session's notes
+    Memory belongs to the Session (ADR 0019), so these bound the Session's notes
     plane rather than any Run's workspace: a note outlives the Run that wrote it, and
     the plane stays small enough to be memory rather than a second transcript. A note
     that does not fit is refused for that note alone — never truncated, never evicted.
@@ -426,7 +426,7 @@ class AgentBrowserConfig(BaseModel):
     """The Agent Browser pool (ADR 0032): the agent renders and drives pages in a browser it leases.
 
     No endpoint means no Agent Browser. The endpoints and the proxy are Compose Service
-    names, so ``docker-compose.yml`` binds them (ADR 0006) and ``config.yaml`` leaves
+    names, so ``docker-compose.yml`` binds them (ADR 0127) and ``config.yaml`` leaves
     them unset.
     """
 
@@ -524,7 +524,7 @@ class AgentBrowserConfig(BaseModel):
     account_registration: bool = Field(
         default=True,
         description=(
-            "Whether the Agent may register new Agent Accounts on third-party sites (ADR 0034). "
+            "Whether the Agent may register new Agent Accounts on third-party sites (ADR 0032). "
             "False withdraws register alone: the Agent still logs in with the accounts its "
             "owner has. An owner's own switch can only turn registration off further."
         ),
@@ -592,7 +592,7 @@ class AgentBrowserConfig(BaseModel):
 
 
 class AgentMailboxConfig(BaseModel):
-    """The Agent Mailbox (ADR 0034): mail to the Agent's mailbox aliases, read from an S3-compatible
+    """The Agent Mailbox (ADR 0032): mail to the Agent's mailbox aliases, read from an S3-compatible
     bucket the deployment fills. No bucket means no Agent Mailbox.
 
     The bucket's layout is the contract: each message whole, as one object, under
@@ -1021,9 +1021,9 @@ class DeploymentSettings(FrozenSettings):
     #: Whether this process takes up active goals when it starts. Goals continue automatically,
     #: so a restart resumes them from the durable row; only the process that serves the Web/API
     #: surface runs the startup scan, and the MCP service sets this false in Compose so two
-    #: processes do not scan the same goals at once (ADR 0077).
+    #: processes do not scan the same goals at once (ADR 0007).
     goal_recovery: bool = True
-    #: Whether this process looks for due Schedules and starts their Runs (ADR 0103). A fire
+    #: Whether this process looks for due Schedules and starts their Runs (ADR 0007). A fire
     #: becomes a Web conversation turn, so only a process that hosts Web conversations runs it
     #: even when this is true; any number of processes may, since the database fences each slot.
     #: The MCP-only service sets this false in Compose, as it does for goal recovery.
@@ -1051,7 +1051,7 @@ class DeploymentSettings(FrozenSettings):
 
 
 class SchedulesSettings(FrozenSettings):
-    """The bounds a Schedule runs under (ADR 0103): spend guards, failure handling, and the look."""
+    """The bounds a Schedule runs under (ADR 0007): spend guards, failure handling, and the look."""
 
     min_interval_minutes: int = Field(
         default=60,
@@ -1123,7 +1123,7 @@ DEFAULT_PUSH_ENDPOINT_HOSTS: tuple[str, ...] = (
 
 
 class NoticesPushConfig(FrozenSettings):
-    """Web Push security boundary (ADR 0131 Decisions 12 & 13)."""
+    """Web Push security boundary (ADR 0042 §5)."""
 
     endpoint_hosts: Annotated[tuple[str, ...], NoDecode] = Field(
         default=DEFAULT_PUSH_ENDPOINT_HOSTS,
@@ -1171,7 +1171,7 @@ class NoticesPushConfig(FrozenSettings):
 
 
 class NoticesConfig(FrozenSettings):
-    """Deployment-level Notices configuration (ADR 0131 Decision 13)."""
+    """Deployment-level Notices configuration (ADR 0042 §5)."""
 
     push: NoticesPushConfig = Field(default_factory=NoticesPushConfig)
 
@@ -1302,7 +1302,7 @@ class TelemetryErasureSettings(FrozenSettings):
     """The delete-capable ClickHouse endpoint an owner erase reaches telemetry through.
 
     The collector's own user is write-only, so erasing one owner's spans before
-    their TTL needs credentials of its own (ADR 0049).
+    their TTL needs credentials of its own (ADR 0010).
     """
 
     url: ServiceUrl | None = Field(

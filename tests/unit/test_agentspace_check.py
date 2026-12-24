@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A check: a command run in a Session's carried workspace with no Run behind it (ADR 0103 Decision 17)."""
+"""A check: a command run in a Session's carried workspace with no Run behind it (ADR 0007 §3)."""
 
 from __future__ import annotations
 

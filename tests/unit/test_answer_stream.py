@@ -194,6 +194,7 @@ async def test_rest_serves_the_canonical_result_and_the_browser_serves_presentat
         "video_links",
         "artifacts",
         "artifact_outcome",
+        "ended_early",
     }
     assert presentation["artifacts"] == []
     assert "result" not in browser

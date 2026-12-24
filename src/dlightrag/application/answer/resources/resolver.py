@@ -96,7 +96,7 @@ class AnswerResourceResolver:
         self._settings = settings
         self._models = models
         self._capabilities = capabilities
-        #: Per domain, the headers a Module registers for reads of that domain (ADR 0128).
+        #: Per domain, the headers a Module registers for reads of that domain (ADR 0001).
         self._public_http_headers = public_http_headers
 
     async def pin_current_image_links(

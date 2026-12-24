@@ -2,7 +2,7 @@
 """A result that came from a protected Skill's file is withheld whole from a reader, by its path.
 
 The fingerprint index replaces a reproduction of 80 characters or more, so a card's short lines
-fall through it; the path rule keeps them off every reader surface (ADR 0061).
+fall through it; the path rule keeps them off every reader surface (ADR 0046).
 """
 
 from pathlib import Path

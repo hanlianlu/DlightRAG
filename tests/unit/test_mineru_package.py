@@ -4,7 +4,7 @@
 The shell component this replaced is gone; the artifacts it rendered were captured
 into `tests/unit/fixtures/mineru/` first, and the render-parity tests below compare
 against those captures. The one intended difference is the removed Gradio WebUI, and
-the lifecycle commands still clear what an older install left behind (ADR 0054).
+the lifecycle commands still clear what an older install left behind (ADR 0008).
 """
 
 import ast

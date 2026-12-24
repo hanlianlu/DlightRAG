@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """A command run in a Session's carried files with no Run behind it, and what it printed.
 
-A Schedule's check (ADR 0103) is the one thing that runs the Agent's code with nothing to
+A Schedule's check (ADR 0007) is the one thing that runs the Agent's code with nothing to
 supervise it but its time limit. It runs exactly as a Run's ``bash`` does: the sandbox the
 deployment builds from its declared layers, the egress profile the caller names, HOME and the
 temporary directory inside the workspace, the same fixed environment, the same integrity and quota
@@ -88,7 +88,7 @@ WITHHELD_OUTPUT = "[output withheld: it names a protected Skill's file]"
 
 
 class OutputProtection(Protocol):
-    """What a ``bash`` result is held to, asked of a check's output (ADR 0046, ADR 0061)."""
+    """What a ``bash`` result is held to, asked of a check's output (ADR 0046)."""
 
     def withholds(self, command: str, text: str, root: str) -> bool:
         """Whether the command, or what it printed, names a protected Skill's file."""

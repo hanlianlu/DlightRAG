@@ -5,7 +5,7 @@ The application never imports MinerU's client from here: it reaches the running
 service over HTTP. This distribution owns the host half — the dedicated service
 virtualenv, the MinerU release range derived from the pinned LightRAG client, the
 interpreter-startup guards, and the launchd/systemd units that keep it running
-(ADR 0054).
+(ADR 0008).
 
 Everything here is standard library and states no product vocabulary, so the tool
 is usable by any host that wants a MinerU sidecar; the one piece of DlightRAG

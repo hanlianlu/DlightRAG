@@ -67,6 +67,7 @@ function longAnswerTurn(): ChatTurnView {
     runId: 'run-long',
     state: 'succeeded',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation: {
       answerText: 'Findings',

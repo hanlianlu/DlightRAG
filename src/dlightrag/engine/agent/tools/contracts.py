@@ -23,6 +23,7 @@ from dlightrag.engine.agent.tool_content import (
     tool_content_text,
 )
 from dlightrag.engine.ai.messages import AssistantTurn, ToolChoice, ToolDefinition
+from dlightrag.engine.ai.structured import StructuredOutput
 from dlightrag.engine.ai.tokens import estimate_tokens
 from dlightrag.engine.sources import DeclaredSource
 
@@ -66,6 +67,7 @@ class ToolModelFunc(Protocol):
         tool_choice: ToolChoice = "auto",
         max_tokens: int | None = None,
         stable_prefix: int | None = None,
+        structured_output: StructuredOutput | None = None,
     ) -> AssistantTurn: ...
 
 
@@ -176,7 +178,7 @@ class AdmittedBytes:
     """The name the Resource was registered under; a published Artifact's own filename."""
     sources: tuple[DeclaredSource, ...] = ()
     """What a published product was built from. Only a product attached with declared sources
-    carries any, and only reopening it reads them (ADR 0052)."""
+    carries any, and only reopening it reads them (ADR 0038)."""
     attachments: tuple[ResourceAttachmentBytes, ...] = ()
     """The conversion view to settle when the copy asked for extracted text."""
     reach: SourceReachFact | None = None
@@ -398,7 +400,7 @@ class ToolResult:
     """What a reader surface shows where this result stood, when it is a protected Skill's text.
 
     The model reads the result whole and the settled Entry keeps it whole; every projection for a
-    user or an Inspector shows this instead (ADR 0046, ADR 0061). The Tool sets it from the path
+    user or an Inspector shows this instead (ADR 0046). The Tool sets it from the path
     it read (``skill_withholding``); a Tool that says nothing leaves the fingerprint gate alone.
     """
     facts: Mapping[str, Any] | None = None
@@ -576,9 +578,9 @@ class ToolDeclaration:
     ``repeat_guard`` declares how the runtime's repeated-call guard treats verbatim
     duplicate calls within its lookback window:
     - ``"failed_until_mutation"`` (default): refuse verbatim retries of failed calls
-      until a mutating (non-``read_only``) Tool succeeds in between.
+      until a different mutating (non-``read_only``) call has succeeded after them.
     - ``"until_mutation"``: refuse verbatim retries of succeeded or failed calls
-      until a mutating Tool succeeds in between (e.g. shell commands).
+      until such a call has succeeded after them (e.g. shell commands).
     - ``"window"``: refuse verbatim retries across the full lookback window even after
       local workspace mutations (e.g. external web searches).
     """

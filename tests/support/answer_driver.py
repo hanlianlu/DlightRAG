@@ -91,7 +91,7 @@ from dlightrag.engine.web_sources.rotation import KeyedWebSourceAdapter
 from dlightrag.engine.web_sources.service import WebSourceService
 from tests.support.answer_children import InMemoryChildStore
 from tests.support.host_sandbox import HostSandboxProvider
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
+from tests.support.in_memory_session_repository import RecordingAgentSessionRepository
 from tests.support.model_connections import StaticBindings, StaticBindingsSource, StaticPosition
 from tests.support.model_provider import ProviderRequest, RecordingProvider
 from tests.support.modules import registry_of, replacing
@@ -354,7 +354,7 @@ class RunStore(InMemoryChildStore):
         return self.session_skill_runs
 
 
-class AnswerRepository(MemoryAgentSessionRepository[Any]):
+class AnswerRepository(RecordingAgentSessionRepository[Any]):
     """The in-memory Session store, reading back the evidence a Run's request was committed with, as
     the PostgreSQL adapter does: the adapter is bound to one Run, and the latest evidence it reads
     is the one that Run itself wrote, never a Run's before it. ``run_id`` is the Run the next

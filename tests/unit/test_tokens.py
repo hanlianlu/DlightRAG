@@ -1,7 +1,13 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Tests for dlightrag.engine.ai.tokens."""
 
-from dlightrag.engine.ai.tokens import estimate_content_tokens, estimate_tokens
+from collections.abc import Mapping
+
+from dlightrag.engine.ai.tokens import (
+    estimate_content_tokens,
+    estimate_messages_tokens,
+    estimate_tokens,
+)
 
 
 class TestEstimateTokens:
@@ -55,3 +61,167 @@ class TestEstimateTokens:
 
         assert estimate_content_tokens([image]) == 0
         assert estimate_content_tokens([image, {"type": "text", "text": "abcd"}]) == 1
+
+
+class TestEstimateMessagesTokensProviderState:
+    """Wire-semantic provider_state estimation avoids double-counting and ciphertext inflation."""
+
+    @staticmethod
+    def _wrap(payload: Mapping[str, object]) -> dict[str, object]:
+        return {
+            "_dlightrag_replay": {
+                "v": 2,
+                "provider": "openai",
+                "model": "gpt-6.3-astra",
+                "endpoint_fingerprint": "https://api.openai.com/v1",
+                "api_family": "response",
+            },
+            "payload": payload,
+        }
+
+    def test_internal_replay_envelope_adds_zero_tokens(self) -> None:
+        raw_state = {"reasoning_content": "step by step reasoning text"}
+        unwrapped = [
+            {"role": "assistant", "content": "answer", "provider_state": raw_state},
+        ]
+        wrapped = [
+            {"role": "assistant", "content": "answer", "provider_state": self._wrap(raw_state)},
+        ]
+        assert estimate_messages_tokens(wrapped) == estimate_messages_tokens(unwrapped)
+        plain = [{"role": "assistant", "content": "answer"}]
+        assert estimate_messages_tokens(wrapped) - estimate_messages_tokens(plain) == (
+            estimate_tokens("step by step reasoning text")
+        )
+
+    def test_openai_response_replay_does_not_double_count_content_calls_or_ciphertext(
+        self,
+    ) -> None:
+        long_text = "Detailed financial analysis. " * 200
+        long_args = '{"query": "' + "x" * 2_000 + '"}'
+        tool_call = {
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "search", "arguments": long_args},
+        }
+        plain = [{"role": "assistant", "content": long_text, "tool_calls": [tool_call]}]
+        with_replay = [
+            {
+                "role": "assistant",
+                "content": long_text,
+                "tool_calls": [tool_call],
+                "provider_state": self._wrap(
+                    {
+                        "response_replay": {
+                            "v": 1,
+                            "items": [
+                                {
+                                    "id": "rs-1",
+                                    "type": "reasoning",
+                                    "status": "completed",
+                                    "summary": [{"type": "summary_text", "text": "Brief plan."}],
+                                    "encrypted_content": "A" * 40_000,
+                                },
+                                {
+                                    "id": "msg-1",
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "status": "completed",
+                                    "content": [{"type": "output_text", "text": long_text}],
+                                },
+                                {
+                                    "id": "fc-1",
+                                    "type": "function_call",
+                                    "status": "completed",
+                                    "call_id": "call-1",
+                                    "name": "search",
+                                    "arguments": long_args,
+                                },
+                            ],
+                        }
+                    }
+                ),
+            }
+        ]
+        delta = estimate_messages_tokens(with_replay) - estimate_messages_tokens(plain)
+        assert delta == estimate_tokens("Brief plan.")
+
+    def test_gemini_interaction_steps_does_not_double_count_output_calls_or_signature(
+        self,
+    ) -> None:
+        long_text = "Quarterly revenue breakdown. " * 200
+        tool_call = {
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "read_resource", "arguments": '{"id": "' + "y" * 2_000 + '"}'},
+        }
+        plain = [{"role": "assistant", "content": long_text, "tool_calls": [tool_call]}]
+        with_steps = [
+            {
+                "role": "assistant",
+                "content": long_text,
+                "tool_calls": [tool_call],
+                "provider_state": self._wrap(
+                    {
+                        "interaction_steps": [
+                            {
+                                "type": "thought",
+                                "summary": [{"type": "text", "text": "Checking filing."}],
+                                "signature": "Z" * 20_000,
+                            },
+                            {
+                                "type": "model_output",
+                                "content": [{"type": "text", "text": long_text}],
+                            },
+                            {
+                                "type": "function_call",
+                                "id": "call-1",
+                                "name": "read_resource",
+                                "arguments": {"id": "y" * 2_000},
+                            },
+                        ]
+                    }
+                ),
+            }
+        ]
+        delta = estimate_messages_tokens(with_steps) - estimate_messages_tokens(plain)
+        assert delta == estimate_tokens("Checking filing.")
+
+    def test_anthropic_and_openrouter_reasoning_skip_opaque_signatures_and_encrypted_data(
+        self,
+    ) -> None:
+        plain = [{"role": "assistant", "content": "done"}]
+        anthropic = [
+            {
+                "role": "assistant",
+                "content": "done",
+                "provider_state": self._wrap(
+                    {
+                        "thinking_blocks": [
+                            {
+                                "type": "thinking",
+                                "thinking": "Verify numbers.",
+                                "signature": "S" * 10_000,
+                            },
+                            {"type": "redacted_thinking", "data": "R" * 10_000},
+                        ]
+                    }
+                ),
+            }
+        ]
+        openrouter = [
+            {
+                "role": "assistant",
+                "content": "done",
+                "provider_state": self._wrap(
+                    {
+                        "reasoning_details": [
+                            {"type": "reasoning.summary", "summary": "Verify numbers."},
+                            {"type": "reasoning.encrypted", "data": "E" * 10_000},
+                        ]
+                    }
+                ),
+            }
+        ]
+        expected = estimate_tokens("Verify numbers.")
+        assert estimate_messages_tokens(anthropic) - estimate_messages_tokens(plain) == expected
+        assert estimate_messages_tokens(openrouter) - estimate_messages_tokens(plain) == expected

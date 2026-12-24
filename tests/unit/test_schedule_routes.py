@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The REST and Web routes for an owner's Schedules (ADR 0103 Decision 12).
+"""The REST and Web routes for an owner's Schedules (ADR 0007 §3).
 
 The service is the real one over the Schedule store stand-in, so what these tests observe through
 HTTP is what an owner meets: how a refusal is spelled, whose Schedules a caller sees, and what the
@@ -755,7 +755,7 @@ async def test_the_line_shown_of_what_a_check_printed_has_no_character_that_bend
 
 
 # ---------------------------------------------------------------------------
-# An external call that triggers a Schedule (ADR 0103 Decision 18)
+# An external call that triggers a Schedule (ADR 0007 §3)
 # ---------------------------------------------------------------------------
 
 

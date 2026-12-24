@@ -16,7 +16,7 @@ def test_a_declared_layer_that_overlaps_a_forbidden_tree_is_refused(tmp_path: Pa
 
     Composition is the only place a layer can be added, so refusing there is what
     keeps "retrieval is the path to knowledge" a property of the build instead of a
-    configuration choice (ADR 0024).
+    configuration choice (ADR 0122).
     """
     corpus = tmp_path / "corpus"
     corpus.mkdir()
@@ -39,7 +39,7 @@ def test_the_composition_root_refuses_the_corpus_and_the_project_tree(test_confi
 
     The deny set is built where the application is composed, so it cannot be a value
     an operator changes: this is the "retrieval is the path to knowledge" guard
-    (ADR 0024), and the test pins it where composition decides it.
+    (ADR 0122), and the test pins it where composition decides it.
     """
     from dlightrag._compose import agent_layers
 
@@ -56,7 +56,7 @@ def test_the_composition_root_refuses_the_corpus_and_the_project_tree(test_confi
 
 
 def test_no_skill_root_is_a_layer_the_sandbox_mounts(test_config: Any) -> None:
-    """A Run's Skills are copied into its workspace, so nothing of them is declared (ADR 0024).
+    """A Run's Skills are copied into its workspace, so nothing of them is declared (ADR 0122).
 
     A source checkout keeps the packaged built-ins in the project tree, which the Agent may not
     see at all, and an owner's shard is read by the serving process alone.

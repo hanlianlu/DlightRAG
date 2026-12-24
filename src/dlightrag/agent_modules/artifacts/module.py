@@ -93,7 +93,7 @@ class ArtifactsModule:
                     ),
                     # A Skill's own documents are its author's, never this Run's deliverable.
                     protected_digests=run.protected_digests,
-                    # And a deliverable that reproduces their words is refused too (ADR 0061).
+                    # And a deliverable that reproduces their words is refused too (ADR 0046).
                     protected_index=run.protected_index,
                     # The record the reader will see, previewed while the Agent can still correct it.
                     delivery_ledger=run.delivery_ledger,

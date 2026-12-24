@@ -32,7 +32,7 @@ from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.runtime.records import RunFetchedResource
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
+from tests.support.in_memory_session_repository import RecordingAgentSessionRepository
 from tests.support.modules import ACCEPTED, PORTLESS_MODULES, corpus_hosts
 from tests.support.resources import call, docx_images, pdf_bytes, tools
 from tests.unit.conftest import answer_image_policy, answer_model_profile
@@ -76,7 +76,7 @@ async def test_host_settlement_restores_conversion_and_derivative_without_repars
     data = docx_images(2) if format == "docx" else pdf_bytes(3)
     source = ResourceInput(filename=f"source.{format}", content=data)
     profile = answer_model_profile(supports_images=True)
-    repository = MemoryAgentSessionRepository[EffectHostUpdate]()
+    repository = RecordingAgentSessionRepository[EffectHostUpdate]()
     session_id = SessionId.new()
     async with ResourceRegistry(resource_secret=b"identity", cursor_secret=b"cursor") as registry:
         resource_id = registry.register(source)

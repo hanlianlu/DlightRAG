@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Same-origin owner-only Settings routes for Conversation Contribution (ADR 0041).
+"""Same-origin owner-only Settings routes for Conversation Contribution (ADR 0010).
 
 The setting is the owner's own state, like their Memory and their Agent Accounts, so no access
 action guards it, and Settings is its only surface: there is no REST or MCP counterpart. Every

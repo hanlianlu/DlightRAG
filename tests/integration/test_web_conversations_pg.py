@@ -42,6 +42,10 @@ from dlightrag.application.web_conversations.models import (
     QueuedDeliveryGuard,
     queued_delivery_digest,
 )
+from dlightrag.engine.runtime.policy import (
+    MAX_RECLAIMS_WITHOUT_PROGRESS,
+    RUN_ABANDONED_ERROR_KIND,
+)
 from dlightrag.engine.runtime.records import (
     DeletedSession,
     PreparedRunEnvelope,
@@ -52,6 +56,7 @@ from dlightrag.engine.runtime.records import (
 from tests.support.pg import (
     PG_CONN_KWARGS,
     drop_database,
+    end_run,
     skip_without_postgres,
 )
 from tests.support.schedules import manual_fire
@@ -714,6 +719,73 @@ async def test_a_failed_or_deleted_conversation_run_releases_the_session_slot(
     assert await _work_head(pool, conversation_id) is None
 
 
+async def _expire_leases(pool: Any) -> None:
+    """Lapse every lease, as the clock does once a Run's worker is gone."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE dlightrag_runs SET lease_expires_at = NOW() - INTERVAL '1 minute'"
+            " WHERE status = 'running'"
+        )
+
+
+async def test_a_run_cancelled_while_queued_releases_the_session_slot(
+    store: PGWebConversationStore, pool: Any, runs: PGRunStore
+) -> None:
+    conversation_id = await _conversation(store)
+    await _submit(store, conversation_id, "a phase no worker took up")
+    active = await _work_head(pool, conversation_id)
+    assert active is not None
+
+    cancelled = await runs.request_cancellation(owner_id=_OWNER, run_id=active)
+
+    assert cancelled.outcome == "cancelled"
+    assert await _work_head(pool, conversation_id) is None
+    await _submit(store, conversation_id, "the next phase")
+
+
+async def test_a_stopped_run_whose_worker_died_releases_the_session_slot_in_the_sweep(
+    store: PGWebConversationStore, pool: Any, runs: PGRunStore
+) -> None:
+    conversation_id = await _conversation(store)
+    await _submit(store, conversation_id, "a phase that is stopped")
+    claim = await runs.claim_next(worker_id="worker-gone")
+    assert claim is not None
+    stopped = await runs.request_cancellation(owner_id=_OWNER, run_id=claim.run.run_id)
+    assert stopped.outcome == "pending"
+    assert await _work_head(pool, conversation_id) == claim.run.run_id
+    await _expire_leases(pool)
+
+    assert (await runs.sweep_once()).cancelled == 1
+
+    assert await _work_head(pool, conversation_id) is None
+    await _submit(store, conversation_id, "the next phase")
+
+
+async def test_a_run_given_up_after_repeated_crashes_releases_the_session_slot(
+    store: PGWebConversationStore, pool: Any, runs: PGRunStore
+) -> None:
+    conversation_id = await _conversation(store)
+    await _submit(store, conversation_id, "a phase that kills its worker")
+    active = await _work_head(pool, conversation_id)
+    assert active is not None
+    await store.append_queued_message(_OWNER, conversation_id, content="next", policies=_WIDE)
+    for attempt in range(MAX_RECLAIMS_WITHOUT_PROGRESS):
+        assert await runs.claim_next(worker_id=f"worker-{attempt}") is not None
+        await _expire_leases(pool)
+
+    # The reclaim that reaches the bound gives the Run up instead of handing it out.
+    assert await runs.claim_next(worker_id="worker-last") is None
+
+    record = await runs.get_run(owner_id=_OWNER, run_id=active)
+    assert record is not None
+    assert (record.status, record.error_kind) == ("failed", RUN_ABANDONED_ERROR_KIND)
+    assert await _work_head(pool, conversation_id) is None
+    # No observer hears of a swept Run: the recovery sweep's look is what starts the queued words.
+    waiting = await store.waiting_turns(_OWNER, limit=10)
+    assert [turn.conversation_id for turn in waiting] == [conversation_id]
+    await _submit(store, conversation_id, "the next phase")
+
+
 async def _deliver_queue(
     store: PGWebConversationStore,
     conversation_id: str,
@@ -794,7 +866,7 @@ async def test_two_simultaneous_acceptances_admit_exactly_one(
 
 
 async def test_the_workspace_inspector_reads_heads_snapshots_and_file_history(
-    store: PGWebConversationStore, pool: Any
+    store: PGWebConversationStore, pool: Any, runs: PGRunStore
 ) -> None:
     from dlightrag.engine.runtime.records import SessionWorkBusyError
 
@@ -871,25 +943,14 @@ async def test_the_workspace_inspector_reads_heads_snapshots_and_file_history(
     assert await store.agentspace_heads(_OTHER_OWNER, conversation_id) is None
 
     # Reset is refused while the Session works, then clears every branch and snapshot.
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO dlightrag_session_work_heads"
-            " (owner_id, session_id, active_run_id) VALUES ($1, $2::uuid, $3::uuid)",
-            _OWNER,
-            uuid.UUID(session_id),
-            uuid.UUID(second),
-        )
+    await _submit(store, conversation_id, "work still going")
+    working = await _work_head(pool, session_id)
+    assert working is not None
     with pytest.raises(SessionWorkBusyError):
         await store.reset_session_agentspace(_OWNER, conversation_id)
     assert await store.agentspace_heads(_OWNER, conversation_id) == (heads[0],)
 
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE dlightrag_session_work_heads SET active_run_id = NULL"
-            " WHERE owner_id = $1 AND session_id = $2::uuid",
-            _OWNER,
-            uuid.UUID(session_id),
-        )
+    await end_run(pool, owner_id=_OWNER, run_id=working)
     assert await store.reset_session_agentspace(_OWNER, conversation_id) == session_id
     assert await store.agentspace_heads(_OWNER, conversation_id) == ()
     assert await store.agentspace_snapshots(_OWNER, conversation_id, limit=10) == ()
@@ -1485,7 +1546,7 @@ async def test_a_goal_is_read_back_for_the_run_that_wrote_its_current_revision_a
 
 
 # ---------------------------------------------------------------------------
-# A Schedule's Run that told its owner nothing is quiet (ADR 0103 Decision 16)
+# A Schedule's Run that told its owner nothing is quiet (ADR 0007 §3)
 # ---------------------------------------------------------------------------
 
 

@@ -459,6 +459,20 @@ describe('setSanitizedLlmHtml', () => {
     expect(host.innerHTML).to.equal('<p>new</p>');
   });
 
+  it('drops the address of every image on another origin, and keeps this origin\'s and inline ones', () => {
+    const host = sanitized(
+      '<img src="https://attacker.example/p.png?d=1" alt="outside"><img src="//attacker.example/p.png" alt="relative">'
+      + '<svg><image href="https://attacker.example/p.png"/></svg>'
+      + '<video poster="https://attacker.example/p.png"></video>'
+      + '<img src="/own.png" alt="own"><img src="data:image/png;base64,iVBORw0KGgo=" alt="inline">',
+    );
+
+    expect([...host.querySelectorAll('img')].map((image) => image.getAttribute('src'))).to.deep.equal([
+      null, null, '/own.png', 'data:image/png;base64,iVBORw0KGgo=',
+    ]);
+    expect(host.innerHTML).to.not.contain('attacker.example');
+  });
+
   it('keeps the text of a form it removes, so an answer that quotes one still reads', () => {
     const host = sanitized('<form action="/x"><p>Enter your key</p><input name="k"></form>');
 

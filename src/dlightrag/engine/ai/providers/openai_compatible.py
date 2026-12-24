@@ -31,11 +31,27 @@ from dlightrag.engine.ai.providers.openai_response import (
     complete_response,
     complete_response_tool_turn,
     complete_response_tool_turn_streaming,
-    is_official_openai_base_url,
+    rejects_prompt_cache_retention,
     stream_response_text,
+    supports_extended_openai_cache_retention,
+)
+from dlightrag.engine.ai.vendor_hosts import (
+    DEEPSEEK_HOST,
+    is_deepseek_base_url,
+    is_official_openai_base_url,
+    is_openrouter_base_url,
 )
 
 logger = logging.getLogger(__name__)
+
+_PROMPT_CACHE_KEY_MAX_LEN = 64
+_EXTENDED_CACHE_RETENTION = "24h"
+#: OpenRouter model families that require explicit ``cache_control`` breakpoints rather than
+#: automatic/implicit prefix caching (OpenRouter Prompt Caching documentation).
+_OPENROUTER_EXPLICIT_CACHE_PREFIXES = ("anthropic/", "qwen/")
+_EPHEMERAL_CACHE_CONTROL: dict[str, str] = {"type": "ephemeral"}
+#: Where DeepSeek holds a reply to its schema; see :meth:`OpenAICompatibleProvider._client_for`.
+_DEEPSEEK_STRICT_BASE_URL = f"https://{DEEPSEEK_HOST}/beta"
 
 _UNSUPPORTED_PARAMETER_MARKERS = (
     "invalid parameter",
@@ -92,15 +108,26 @@ def _openai_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]
     with HTTP 400 ("insufficient tool messages following tool_calls message"), which is
     how a single image-bearing result made every later request on a session fail.
     """
+    converted, _ = _openai_tool_messages_with_stable(messages, None)
+    return converted
+
+
+def _openai_tool_messages_with_stable(
+    messages: list[dict[str, Any]],
+    stable_prefix: int | None,
+) -> tuple[list[dict[str, Any]], int | None]:
+    """Project messages onto OpenAI-compatible wire format and map ``stable_prefix`` across
+    any flushed tool-image user messages."""
     converted: list[dict[str, Any]] = []
     pending_images: list[dict[str, Any]] = []
+    converted_stable: int | None = 0 if stable_prefix == 0 else None
 
     def flush_images() -> None:
         if pending_images:
             converted.append({"role": "user", "content": list(pending_images)})
             pending_images.clear()
 
-    for message in messages:
+    for index, message in enumerate(messages):
         native = {
             key: value
             for key, value in message.items()
@@ -119,6 +146,8 @@ def _openai_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]
             native["content"] = content_with_attachments(message)
         if message.get("role") != "tool":
             flush_images()
+            if stable_prefix is not None and index == stable_prefix and converted_stable is None:
+                converted_stable = len(converted)
         converted.append(native)
         if message.get("role") == "tool":
             for attachment in message.get("attachments") or ():
@@ -131,8 +160,94 @@ def _openai_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]
                             "image_url": {"url": str(attachment["data_url"])},
                         }
                     )
+        if (
+            stable_prefix is not None
+            and index + 1 == stable_prefix
+            and message.get("role") != "tool"
+            and converted_stable is None
+        ):
+            converted_stable = len(converted)
     flush_images()
-    return converted
+    if stable_prefix is not None and converted_stable is None:
+        converted_stable = len(converted)
+    return converted, converted_stable
+
+
+def _is_openrouter_explicit_cache_model(model: str) -> bool:
+    """Whether an OpenRouter model slug requires explicit ``cache_control`` breakpoints."""
+    return model.strip().casefold().startswith(_OPENROUTER_EXPLICIT_CACHE_PREFIXES)
+
+
+def _mark_openai_message_cache_control(message: dict[str, Any]) -> dict[str, Any] | None:
+    """Attach ``cache_control: {"type": "ephemeral"}`` to the last non-empty text block of a
+    ``system``/``user``/``assistant`` message, or return ``None`` if no block can carry one."""
+    if message.get("role") not in {"system", "user", "assistant"}:
+        return None
+    content = message.get("content")
+    if isinstance(content, str):
+        if not content:
+            return None
+        return {
+            **message,
+            "content": [
+                {
+                    "type": "text",
+                    "text": content,
+                    "cache_control": dict(_EPHEMERAL_CACHE_CONTROL),
+                }
+            ],
+        }
+    if not isinstance(content, list) or not content:
+        return None
+    for index in range(len(content) - 1, -1, -1):
+        block = content[index]
+        if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
+            updated = [
+                {**item, "cache_control": dict(_EPHEMERAL_CACHE_CONTROL)} if i == index else item
+                for i, item in enumerate(content)
+            ]
+            return {**message, "content": updated}
+    return None
+
+
+def _apply_openrouter_explicit_cache(
+    call_kwargs: dict[str, Any],
+    *,
+    stable_prefix: int | None,
+) -> None:
+    """Apply OpenRouter explicit prompt caching for ``anthropic/*`` and ``qwen/*`` models.
+
+    - Marks the leading ``system`` message so the static prompt prefix survives compaction.
+    - When no volatile tail trails the request (``stable_prefix is None`` or covers all
+      messages), also sets top-level ``cache_control: {"type": "ephemeral"}`` in ``extra_body``
+      so OpenRouter automatically anchors the final cacheable block (including tool results).
+    - When a volatile suffix trails (visual lane or ephemeral repair envelope), omits top-level
+      ``cache_control`` and instead marks the last markable non-tool message inside the stable
+      prefix so the volatile suffix is never cached.
+    """
+    messages = call_kwargs.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return
+    updated = list(messages)
+    for index, msg in enumerate(updated):
+        if isinstance(msg, dict) and msg.get("role") == "system":
+            marked = _mark_openai_message_cache_control(msg)
+            if marked is not None:
+                updated[index] = marked
+    if stable_prefix is None or stable_prefix >= len(updated):
+        extra = dict(call_kwargs.get("extra_body") or {})
+        extra.setdefault("cache_control", dict(_EPHEMERAL_CACHE_CONTROL))
+        call_kwargs["extra_body"] = extra
+    else:
+        limit = max(0, min(stable_prefix, len(updated)))
+        for index in range(limit - 1, -1, -1):
+            msg = updated[index]
+            if isinstance(msg, dict) and msg.get("role") != "system":
+                marked = _mark_openai_message_cache_control(msg)
+                if marked is not None:
+                    updated[index] = marked
+                    break
+    call_kwargs["messages"] = updated
 
 
 def _openai_tool_payload(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
@@ -191,15 +306,27 @@ class OpenAICompatibleProvider(CompletionProvider):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._client: AsyncOpenAI | None = None
+        self._strict_client: AsyncOpenAI | None = None
+
+    @property
+    def marks_cache_prefix(self) -> bool:
+        """OpenRouter Chat Completions receives ``stable_prefix`` so explicit-cache model
+        families (``anthropic/*``, ``qwen/*``) place breakpoints before any volatile tail."""
+        return self._api_family == "chat_completion" and is_openrouter_base_url(self._base_url)
 
     @property
     def supports_prompt_cache_key(self) -> bool:
-        return self._api_family == "response" and is_official_openai_base_url(self._base_url)
+        """Both official OpenAI (Chat and Responses via ``prompt_cache_key``) and OpenRouter
+        (Chat and Responses via sticky-routing ``session_id``) support stateless cache-affinity
+        routing keys."""
+        return is_official_openai_base_url(self._base_url) or is_openrouter_base_url(self._base_url)
 
     async def aclose(self) -> None:
         if self._client is not None:
+            # The /beta copy shares this client's connection pool, so closing it closes both.
             await self._client.close()
             self._client = None
+            self._strict_client = None
 
     @staticmethod
     def _extract_reasoning(message: Any) -> str:
@@ -220,6 +347,27 @@ class OpenAICompatibleProvider(CompletionProvider):
             )
         return self._client
 
+    def _client_for(self, response_format: dict[str, Any] | None) -> AsyncOpenAI:
+        """The client that sends a request carrying ``response_format``.
+
+        DeepSeek enforces a ``json_schema`` response format only under ``/beta``; at its other
+        addresses it accepts the format and ignores the schema. That was observed with live calls
+        to ``deepseek-flash`` on 2026-12-24 and is not documented by DeepSeek, so every reply is
+        still validated. Only such a request goes there, through a copy that shares the
+        Connection's pool, credential and headers; the Connection's fingerprint, catalogue entry
+        and telemetry are unchanged.
+        """
+        client = self._get_client()
+        if (
+            response_format is None
+            or response_format.get("type") != "json_schema"
+            or not is_deepseek_base_url(self._base_url)
+        ):
+            return client
+        if self._strict_client is None:
+            self._strict_client = client.with_options(base_url=_DEEPSEEK_STRICT_BASE_URL)
+        return self._strict_client
+
     async def complete(
         self,
         messages: list[dict[str, Any]],
@@ -232,7 +380,7 @@ class OpenAICompatibleProvider(CompletionProvider):
     ) -> CompletionOutput:
         if self._api_family == "response":
             return await complete_response(
-                self._get_client(),
+                self._client_for(response_format),
                 messages,
                 model,
                 temperature=temperature,
@@ -240,6 +388,7 @@ class OpenAICompatibleProvider(CompletionProvider):
                 response_format=response_format,
                 model_kwargs=model_kwargs,
                 official_openai=is_official_openai_base_url(self._base_url),
+                openrouter=is_openrouter_base_url(self._base_url),
             )
         call_kwargs: dict[str, Any] = {"model": model, "messages": _openai_tool_messages(messages)}
         if temperature is not None:
@@ -250,7 +399,8 @@ class OpenAICompatibleProvider(CompletionProvider):
             call_kwargs["response_format"] = response_format
         if model_kwargs:
             call_kwargs["extra_body"] = model_kwargs
-        response = await self._get_client().chat.completions.create(**call_kwargs)
+        client = self._client_for(response_format)
+        response = await client.chat.completions.create(**call_kwargs)
         choice = response.choices[0]
         message = choice.message
         self.last_reasoning = self._extract_reasoning(message)
@@ -264,6 +414,46 @@ class OpenAICompatibleProvider(CompletionProvider):
             ),
         )
 
+    def _apply_chat_tool_cache_options(
+        self,
+        call_kwargs: dict[str, Any],
+        *,
+        model: str,
+        prompt_cache_key: str | None,
+        stable_prefix: int | None,
+    ) -> None:
+        """Attach provider-scoped cache routing and retention options on Chat tool turns."""
+        if is_official_openai_base_url(self._base_url):
+            if prompt_cache_key:
+                call_kwargs["prompt_cache_key"] = prompt_cache_key[:_PROMPT_CACHE_KEY_MAX_LEN]
+            if supports_extended_openai_cache_retention(model):
+                call_kwargs["prompt_cache_retention"] = _EXTENDED_CACHE_RETENTION
+        elif is_openrouter_base_url(self._base_url):
+            if prompt_cache_key:
+                extra = dict(call_kwargs.get("extra_body") or {})
+                extra.setdefault("session_id", prompt_cache_key)
+                call_kwargs["extra_body"] = extra
+            if _is_openrouter_explicit_cache_model(model):
+                _apply_openrouter_explicit_cache(call_kwargs, stable_prefix=stable_prefix)
+
+    async def _create_chat_completion(self, call_kwargs: dict[str, Any]) -> Any:
+        """Execute a non-streaming Chat Completions call with ``prompt_cache_retention``
+        rejection fallback."""
+        client = self._client_for(call_kwargs.get("response_format"))
+        try:
+            return await client.chat.completions.create(**call_kwargs)
+        except APIStatusError as exc:
+            if "prompt_cache_retention" not in call_kwargs or not rejects_prompt_cache_retention(
+                exc
+            ):
+                raise
+            logger.debug(
+                "prompt_cache_retention rejected by Chat endpoint; retrying without it",
+                exc_info=True,
+            )
+            fallback = {k: v for k, v in call_kwargs.items() if k != "prompt_cache_retention"}
+            return await client.chat.completions.create(**fallback)
+
     async def complete_tool_turn(
         self,
         messages: list[dict[str, Any]],
@@ -274,11 +464,13 @@ class OpenAICompatibleProvider(CompletionProvider):
         temperature: float | None = None,
         max_tokens: int | None = None,
         model_kwargs: dict[str, Any] | None = None,
+        stable_prefix: int | None = None,
         prompt_cache_key: str | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> AssistantTurn:
         if self._api_family == "response":
             return await complete_response_tool_turn(
-                self._get_client(),
+                self._client_for(response_format),
                 messages,
                 model,
                 tools=tools,
@@ -286,13 +478,18 @@ class OpenAICompatibleProvider(CompletionProvider):
                 temperature=temperature,
                 max_tokens=max_tokens,
                 model_kwargs=model_kwargs,
+                response_format=response_format,
                 prompt_cache_key=prompt_cache_key,
                 official_openai=is_official_openai_base_url(self._base_url),
+                openrouter=is_openrouter_base_url(self._base_url),
             )
+        converted, converted_stable = _openai_tool_messages_with_stable(messages, stable_prefix)
         call_kwargs: dict[str, Any] = {
             "model": model,
-            "messages": _openai_tool_messages(messages),
+            "messages": converted,
         }
+        if response_format is not None:
+            call_kwargs["response_format"] = response_format
         if tools:
             call_kwargs["tools"] = _openai_tool_payload(tools)
             call_kwargs["tool_choice"] = tool_choice
@@ -301,9 +498,15 @@ class OpenAICompatibleProvider(CompletionProvider):
         if max_tokens is not None:
             call_kwargs["max_tokens"] = max_tokens
         if model_kwargs:
-            call_kwargs["extra_body"] = model_kwargs
+            call_kwargs["extra_body"] = dict(model_kwargs)
+        self._apply_chat_tool_cache_options(
+            call_kwargs,
+            model=model,
+            prompt_cache_key=prompt_cache_key,
+            stable_prefix=converted_stable,
+        )
 
-        response = await self._get_client().chat.completions.create(**call_kwargs)
+        response = await self._create_chat_completion(call_kwargs)
         choice = response.choices[0]
         message = choice.message
         self.last_reasoning = self._extract_reasoning(message)
@@ -338,6 +541,7 @@ class OpenAICompatibleProvider(CompletionProvider):
         temperature: float | None = None,
         max_tokens: int | None = None,
         model_kwargs: dict[str, Any] | None = None,
+        stable_prefix: int | None = None,
         prompt_cache_key: str | None = None,
     ) -> AssistantTurn:
         if self._api_family == "response":
@@ -354,10 +558,12 @@ class OpenAICompatibleProvider(CompletionProvider):
                 model_kwargs=model_kwargs,
                 prompt_cache_key=prompt_cache_key,
                 official_openai=is_official_openai_base_url(self._base_url),
+                openrouter=is_openrouter_base_url(self._base_url),
             )
+        converted, converted_stable = _openai_tool_messages_with_stable(messages, stable_prefix)
         call_kwargs: dict[str, Any] = {
             "model": model,
-            "messages": _openai_tool_messages(messages),
+            "messages": converted,
             "stream": True,
         }
         if tools:
@@ -368,7 +574,13 @@ class OpenAICompatibleProvider(CompletionProvider):
         if max_tokens is not None:
             call_kwargs["max_tokens"] = max_tokens
         if model_kwargs:
-            call_kwargs["extra_body"] = model_kwargs
+            call_kwargs["extra_body"] = dict(model_kwargs)
+        self._apply_chat_tool_cache_options(
+            call_kwargs,
+            model=model,
+            prompt_cache_key=prompt_cache_key,
+            stable_prefix=converted_stable,
+        )
 
         response = await self._open_stream(call_kwargs)
         text_parts: list[str] = []
@@ -475,20 +687,35 @@ class OpenAICompatibleProvider(CompletionProvider):
         """Open a streaming completion, requesting token usage when supported.
 
         ``stream_options={"include_usage": True}`` is the OpenAI-standard way to
-        get a final usage chunk, but not every OpenAI-compatible endpoint accepts
-        it. Fall back to a plain stream (no usage) rather than fail the call.
+        get a final usage chunk, and ``prompt_cache_retention`` requests extended
+        prefix retention on eligible OpenAI endpoints. Fall back cleanly when an
+        endpoint rejects either optional parameter rather than fail the call.
         """
-        client = self._get_client()
-        try:
-            return await client.chat.completions.create(
-                **call_kwargs, stream_options={"include_usage": True}
-            )
-        except APIStatusError as exc:
-            if exc.status_code not in {400, 422} or not _rejects_stream_options(exc):
+        client = self._client_for(call_kwargs.get("response_format"))
+        request = {**call_kwargs, "stream_options": {"include_usage": True}}
+        while True:
+            try:
+                return await client.chat.completions.create(**request)
+            except APIStatusError as exc:
+                if "prompt_cache_retention" in request and rejects_prompt_cache_retention(exc):
+                    logger.debug(
+                        "prompt_cache_retention unsupported; streaming without it",
+                        exc_info=True,
+                    )
+                    request = {k: v for k, v in request.items() if k != "prompt_cache_retention"}
+                    continue
+                if (
+                    "stream_options" in request
+                    and exc.status_code in {400, 422}
+                    and _rejects_stream_options(exc)
+                ):
+                    logger.debug(
+                        "stream_options unsupported; streaming without usage",
+                        exc_info=True,
+                    )
+                    request = {k: v for k, v in request.items() if k != "stream_options"}
+                    continue
                 raise
-            # Endpoint rejected stream_options — stream again without usage metadata.
-            logger.debug("stream_options unsupported; streaming without usage", exc_info=True)
-            return await client.chat.completions.create(**call_kwargs)
 
     async def stream(
         self,
@@ -503,7 +730,7 @@ class OpenAICompatibleProvider(CompletionProvider):
     ) -> AsyncGenerator[str]:  # type: ignore
         if self._api_family == "response":
             stream = stream_response_text(
-                self._get_client(),
+                self._client_for(response_format),
                 messages,
                 model,
                 temperature=temperature,
@@ -513,6 +740,7 @@ class OpenAICompatibleProvider(CompletionProvider):
                 usage_holder=usage_holder,
                 set_reasoning=lambda value: setattr(self, "last_reasoning", value),
                 official_openai=is_official_openai_base_url(self._base_url),
+                openrouter=is_openrouter_base_url(self._base_url),
             )
             async with aclosing(stream):
                 async for token in stream:

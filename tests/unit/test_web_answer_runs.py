@@ -485,7 +485,7 @@ async def test_start_answer_passes_requested_skill_into_the_prepared_request() -
 async def test_a_composer_submission_records_lineage_and_keeps_its_own_parameters() -> None:
     """The Web turn names the conversation's tip Run; memory does not travel on it.
 
-    ADR 0022: lineage is stated once instead of implied by turn order, and the
+    ADR 0019: lineage is stated once instead of implied by turn order, and the
     submission keeps the effort this caller chose rather than inheriting the
     parent's — the Session's notes are already in the working copy either way.
     """

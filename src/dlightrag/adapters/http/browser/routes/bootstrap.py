@@ -101,7 +101,7 @@ class WebBootstrap(ClientContractModel):
     # Whether this caller holds `runtime_policy.manage`, so Settings offers them the Runtime policies page.
     # A hint for the page only: every Runtime Policy route checks the action itself.
     can_manage_runtime_policies: bool
-    # Web Push (ADR 0131 Decision 12): offered only when the deployment has a key ring, a VAPID
+    # Web Push (ADR 0042 §5): offered only when the deployment has a key ring, a VAPID
     # key pair, and the `notices` policy has `push` enabled.
     push_enabled: bool = False
     push_vapid_public_key: str | None = None

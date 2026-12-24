@@ -20,6 +20,7 @@ from dlightrag.engine.agent.session.entries import (
 )
 from dlightrag.engine.agent.session.fold import project_session_messages
 from dlightrag.engine.agent.session.ids import EntryId, LaneId, ProjectionId, SessionId
+from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
 from dlightrag.engine.agent.session.projection import (
     CompactionSummary,
     ContextProjection,
@@ -32,7 +33,6 @@ from dlightrag.engine.agent.session.registers import (
 )
 from dlightrag.engine.agent.session.transactions import RegisterExpectation, SessionTransaction
 from dlightrag.engine.runtime.errors import RunExecutionError
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 from tests.support.session_turns import commit_turn
 
 

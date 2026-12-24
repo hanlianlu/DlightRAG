@@ -16,7 +16,7 @@ class DeclaredSource:
 
     A source is a dependency of the product it belongs to: carried with it, never delivered as a
     product of its own, and named again when a later Run reopens it, so the program that produced
-    the deliverable can be read back and run again (ADR 0052).
+    the deliverable can be read back and run again (ADR 0038).
     """
 
     path: str

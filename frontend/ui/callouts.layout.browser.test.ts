@@ -65,7 +65,7 @@ for (const mode of ['dark', 'light'] as const) {
       const list = document.createElement('dl-chat-message-list') as DlChatMessageList;
       const retryable = (cancelRequested: boolean): ChatTurnView => ({
         id: `turn-${cancelRequested}`, userText: 'Question', userAttachments: [], runId: `run-${cancelRequested}`, state: 'retryable',
-        streamText: '', processEntries: [], presentation: null, usage: {}, error: null, activity: null, cancelRequested,
+        streamText: '', lastEventSequence: 0, processEntries: [], presentation: null, usage: {}, error: null, activity: null, cancelRequested,
         steeringMessages: [], answerSequence: null, feedback: null, toolRows: [],
       });
       list.turns = [retryable(false), retryable(true)];

@@ -445,7 +445,7 @@ async def test_a_grant_whose_key_is_lost_needs_authorization_and_a_new_bearer_re
 
 @pytest.mark.asyncio
 async def test_a_disabled_connection_is_not_waited_on_and_its_notice_stays_resolved():
-    """Disabling is the owner's choice (ADR 0131): a Connection that needs authorization but is
+    """Disabling is the owner's choice (ADR 0042): a Connection that needs authorization but is
     disabled raises no Notice, however many times the Notices are reconciled."""
     from dlightrag.adapters.postgres.notices import PGNoticeStore
     from dlightrag.application.access.control import AllowAllAccessControl

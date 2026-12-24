@@ -455,12 +455,16 @@ export class DlChatComposer extends LightElement {
     // A key that confirms or cancels an IME composition is the composition's: it must not stop the Run,
     // move through the skill menu, or pick from it.
     if (isImeKey(event)) return;
-    if (event.key === 'Escape' && this.running) {
-      this.#cancelIntent();
-      return;
-    }
     const menuItems = this.#menuItems();
     const menuOpen = this.skillMenuOpen && menuItems.length > 0;
+    if (event.key === 'Escape') {
+      // The innermost open thing takes the key: the menu first, then the Run. A key taken here is spent, so the
+      // panels around the box do not close on it too.
+      if (menuOpen || this.running) event.preventDefault();
+      if (!menuOpen && this.running) this.#cancelIntent();
+      this.skillMenuOpen = false;
+      return;
+    }
     const highlighted = this.skillActive >= 0 ? menuItems[this.skillActive] : undefined;
     if (event.key === 'Tab' && menuOpen) {
       event.preventDefault();
@@ -483,10 +487,6 @@ export class DlChatComposer extends LightElement {
     if (event.key === 'Enter' && menuOpen && highlighted) {
       event.preventDefault();
       this.#acceptMenuItem(highlighted);
-      return;
-    }
-    if (event.key === 'Escape' && this.skillMenuOpen) {
-      this.skillMenuOpen = false;
       return;
     }
     if (event.key === 'Enter') this.#allowNextLineBreak = event.shiftKey;

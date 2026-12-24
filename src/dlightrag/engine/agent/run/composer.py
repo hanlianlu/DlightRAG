@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Compose a Run's tools and system sections from the Modules it holds (ADR 0124, decision 2)."""
+"""Compose a Run's tools and system sections from the Modules it holds (ADR 0001 §4)."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ from dlightrag.engine.agent.tools.registry import DuplicateToolError, ToolRegist
 
 logger = logging.getLogger(__name__)
 
-#: A caller's tool list asking for ``read`` keeps what ``read`` did before ADR 0100 split
+#: A caller's tool list asking for ``read`` keeps what ``read`` did before ADR 0016 split
 #: ``read_resource`` from it, and a Child can always ask its parent.
 _READ = "read"
 _READ_RESOURCE = "read_resource"
@@ -94,7 +94,7 @@ def compose(
 
     Membership and narrowing are decided here once: a caller's list narrows what the Run
     composed and never fails the spawn, so a name this Run does not offer is not there to keep,
-    and one a Child may never hold is dropped whatever it asked for (ADR 0025).
+    and one a Child may never hold is dropped whatever it asked for (ADR 0019).
     """
     shape = Shape(
         held=frozenset(pins), child=child, child_sentence=child_guidance_sentence(modules)
@@ -239,7 +239,7 @@ def bind(
     Skill's subject names) is there when it binds. Binding acquires nothing, so a bind that
     raises leaves nothing behind. Every tool is then noted for what it did to a source, which is
     the substrate's and not a Module's: it is what keeps a Skill's record of the Session's reading
-    current (ADR 0107).
+    current (ADR 0090).
     """
     shape = composition.shape
     wanted = {tool.declaration.name for tool in composition.tools}

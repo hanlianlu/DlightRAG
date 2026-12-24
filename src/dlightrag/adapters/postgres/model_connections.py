@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Model Connections in PostgreSQL, their secrets sealed, and the audit of every change to them.
 
-One scope holds the Connections and the audit (ADR 0127, Decisions 1 and 6). A Connection's
+One scope holds the Connections and the audit (ADR 0127 §2 and §3). A Connection's
 envelope is bound to its ``connection_id`` and ``secret_version``, so every change to a secret
 moves the version, and every change that is compared with what the administrator read is a
 compare-and-set on it. Each change writes its audit row in its own transaction, and a change to a

@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The model functions LightRAG calls, resolved through the Model Bindings revision a call is
-pinned to (ADR 0127, Decision 4).
+pinned to (ADR 0127 §3).
 
 LightRAG builds one instance per workspace and fixes its role functions, embedding function and
 queues when it does, while a Run pins a revision of its own. So what LightRAG is handed are thin

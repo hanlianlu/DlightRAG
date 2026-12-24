@@ -1,5 +1,5 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-/** The Notices inbox dialog (ADR 0131 Decision 11).
+/** The Notices inbox dialog (ADR 0042 §5).
  *
  *  Shows Open and Resolved tabs (`.dl-tabs`), an optional severity filter (`.dl-chips`) on Open
  *  when multiple severities are present, a `.dl-list-card` of notice rows (`.dl-unread-dot` + bold

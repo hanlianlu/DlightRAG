@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Web-only routes for the Notices inbox (ADR 0131 Decision 11).
+"""Web-only routes for the Notices inbox (ADR 0042 §5).
 
 The inbox is Web-only: its reads list the signed-in owner's Notices and, for a caller holding
 ``deployment_notices.read``, the deployment's, rendered server-side in the reader's locale. Its

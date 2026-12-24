@@ -3,7 +3,7 @@
 
 A publication of the Model Bindings or of the catalogue holds the model-configuration advisory
 lock, so what it reads of the other's head inside its own transaction is that head as committed,
-and no publication of the other can land between the check and the move (ADR 0127, Decision 2).
+and no publication of the other can land between the check and the move (ADR 0127 §3).
 These are the only places one store reads the other's tables.
 """
 

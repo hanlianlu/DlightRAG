@@ -6,7 +6,14 @@ import inspect
 import logging
 import re
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+)
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -79,6 +86,28 @@ _REASONING_PAYLOAD_FIELDS = (
     "reasoning_details",
     "reasoning_text",
     "thought_signature",
+    "redacted_thinking",
+    "thinking_blocks",
+    "block_binding",
+    "prefix_mismatch",
+    "thinking-binding-controls",
+)
+
+#: Provider messages about message-history or cryptographic thinking-block integrity
+#: rather than an unsupported reasoning-effort control (e.g. Anthropic HTTP 400s when a
+#: replayed ``thinking`` block's signature, position, or preceding prefix fails checks).
+_REASONING_HISTORY_INTEGRITY_PATTERNS = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"\bmessages(?:\[\d+\]|\.\d+)\b",
+        r"""[`'"]?thinking[`'"]?\s+blocks?\b""",
+        r"\bsignature\b",
+        r"\bcannot\s+be\s+(?:modified|altered|changed|removed)\b",
+        r"\bprefix\s+(?:mismatch|check|verification|changed)\b",
+        r"\b(?:conversation|binding)\s+check\b",
+        r"\bdifferent\s+conversation\b",
+        r"""\bexpected\s+[`'"]?thinking[`'"]?""",
+    )
 )
 
 #: A rejection has to look like one: the same words appear in benign prose about
@@ -101,6 +130,28 @@ _REASONING_REJECTION_MARKERS = (
 )
 
 
+#: What a Claude 5+ refusal of replayed thinking says (HTTP 400, ``invalid_request_error``, no
+#: error code): a block no longer matches the conversation before it, or its signature does not
+#: verify. A gateway wraps the provider's text in its own error body, so it is matched anywhere.
+_THINKING_HISTORY_REJECTION_PATTERNS = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"bound to a different conversation",
+        r"invalid\W{1,4}signature\W{1,4}in\W{1,4}thinking\W{1,4}block",
+    )
+)
+
+
+def _exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    """Yield ``exc`` and what caused it, newest first, each once."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
 def is_provider_context_overflow(exc: BaseException) -> bool:
     """Return whether one exception chain is a provider context-window rejection.
 
@@ -108,17 +159,13 @@ def is_provider_context_overflow(exc: BaseException) -> bool:
     on the same object) and provider text in any cause, so OpenAI-compatible,
     Anthropic, and Gemini-shaped failures classify the same way.
     """
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
+    for current in _exception_chain(exc):
         message = str(current)
         if any(pattern.search(message) for pattern in _OVERFLOW_MESSAGE_PATTERNS):
             return True
         status = getattr(current, "status_code", None)
         if status in {400, 413} and _overflow_status_message(message):
             return True
-        current = current.__cause__ or current.__context__
     return False
 
 
@@ -134,21 +181,32 @@ def is_provider_reasoning_rejection(exc: BaseException) -> bool:
     name a reasoning parameter or level, and it must use rejection wording, because
     the same words appear in benign prose about a response's reasoning tokens.
     """
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
+    for current in _exception_chain(exc):
         message = str(current)
         status = getattr(current, "status_code", None)
         if status in _REASONING_REJECTION_STATUSES and _reasoning_rejection_message(message):
             return True
-        current = current.__cause__ or current.__context__
     return False
+
+
+def is_provider_thinking_history_rejection(exc: BaseException) -> bool:
+    """Return whether one exception chain refused the request's replayed thinking.
+
+    The body of each error is read beside its message: the OpenAI SDK's message names only a
+    gateway's outer error, and the provider's own text stays in the body.
+    """
+    return provider_status_code(exc) == 400 and any(
+        pattern.search(f"{current} {getattr(current, 'body', '')}")
+        for current in _exception_chain(exc)
+        for pattern in _THINKING_HISTORY_REJECTION_PATTERNS
+    )
 
 
 def _reasoning_rejection_message(message: str) -> bool:
     lowered = message.lower()
     if any(field in lowered for field in _REASONING_PAYLOAD_FIELDS):
+        return False
+    if any(pattern.search(message) for pattern in _REASONING_HISTORY_INTEGRITY_PATTERNS):
         return False
     if not any(marker in lowered for marker in _REASONING_REJECTION_MARKERS):
         return False
@@ -161,10 +219,7 @@ def provider_status_code(exc: BaseException) -> int | None:
     Status codes are the one part of a provider failure that is safe to record:
     they classify the failure without persisting prompt content.
     """
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
+    for current in _exception_chain(exc):
         status = getattr(current, "status_code", None)
         if isinstance(status, int) and 400 <= status <= 599:
             return status
@@ -172,7 +227,6 @@ def provider_status_code(exc: BaseException) -> int | None:
         status = getattr(response, "status_code", None)
         if isinstance(status, int) and 400 <= status <= 599:
             return status
-        current = current.__cause__ or current.__context__
     return None
 
 
@@ -530,15 +584,18 @@ class CompletionProvider(ABC):
     connections.
     """
 
-    #: Whether this wire caches a prompt prefix where the request marks it, so that a tool turn is
-    #: told where the prefix a Run repeats ends (``stable_prefix``). A wire that caches by the bytes
-    #: it is sent leaves this False and its requests carry nothing for the cache.
-    marks_cache_prefix: bool = False
+    @property
+    def marks_cache_prefix(self) -> bool:
+        """Whether this wire caches a prompt prefix where the request marks it, so that a tool
+        turn is told where the prefix a Run repeats ends (``stable_prefix``). A wire that caches
+        by the bytes it is sent leaves this False and its requests carry nothing for the cache."""
+        return False
 
     @property
     def supports_prompt_cache_key(self) -> bool:
         """Whether this wire routes prompt-cache affinity by a caller-supplied opaque key
-        (``prompt_cache_key``) while staying stateless."""
+        (``prompt_cache_key`` on OpenAI or ``session_id`` on OpenRouter) while staying
+        stateless."""
         return False
 
     def __init__(
@@ -597,8 +654,12 @@ class CompletionProvider(ABC):
         temperature: float | None = None,
         max_tokens: int | None = None,
         model_kwargs: dict[str, Any] | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> AssistantTurn:
-        """Run one structured tool-capable turn when the provider supports it."""
+        """Run one structured tool-capable turn when the provider supports it.
+
+        ``response_format`` is the form of the turn's final answer, sent beside the tools.
+        """
         raise ToolCallingUnavailableError(
             f"{type(self).__name__} does not implement tool-capable turns"
         )
@@ -670,6 +731,7 @@ __all__ = [
     "closing_stream",
     "is_provider_context_overflow",
     "is_provider_reasoning_rejection",
+    "is_provider_thinking_history_rejection",
     "provider_cache_hit_tokens",
     "provider_cache_lifetime",
     "provider_cache_write_tokens",

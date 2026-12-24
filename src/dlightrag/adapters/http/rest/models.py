@@ -19,6 +19,7 @@ from dlightrag.application.answer.client_contracts import (
 from dlightrag.application.corpus_admin.service import IngestSpec
 from dlightrag.application.provenance import ArtifactAttestationResponse
 from dlightrag.application.runs import RunPhase, RunStatus
+from dlightrag.engine.agent.session.operation import WrapUpCause
 from dlightrag.engine.evidence.citations.contracts import SourceReferencePayload
 
 # Maximum UTF-8 history payload plus query/workspace/JSON framing. Shared by the
@@ -176,7 +177,7 @@ class EvidenceImageResponse(ClientContractModel):
 
 
 class LinkCardResponse(ClientContractModel):
-    """One link the page itself declared to be a video (ADR 0026)."""
+    """One link the page itself declared to be a video (ADR 0016)."""
 
     url: str
     title: str = ""
@@ -208,6 +209,7 @@ class AnswerResponse(RetrievalResponse):
     artifact_bindings: dict[str, str] = Field(default_factory=dict)
     usage: dict[str, Any] = Field(default_factory=dict)
     evidence: dict[str, Any] = Field(default_factory=dict)
+    ended_early: WrapUpCause | None = None
 
 
 class RunDescriptor(ClientContractModel):

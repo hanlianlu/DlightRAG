@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""``dlightrag-models``: a deployment's models from the command line (ADR 0127, Decision 9).
+"""``dlightrag-models``: a deployment's models from the command line (ADR 0127 §3).
 
 ``status`` says where the deployment's models are, with no key (the setup wizard asks it).
 ``apply FILE`` states the deployment's Connections and Model Bindings in one document and applies

@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""When a Schedule fires: five-field cron on a zone's wall clock, or one instant (ADR 0103).
+"""When a Schedule fires: five-field cron on a zone's wall clock, or one instant (ADR 0007).
 
 The recurrence is read on the *naive wall clock* of the Schedule's IANA zone and only then
 converted to UTC, so "Monday 08:00 Europe/Stockholm" stays 08:00 across daylight-saving

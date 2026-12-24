@@ -642,7 +642,7 @@ def test_an_address_that_touches_a_chinese_sentence_is_still_linked():
 
 @pytest.mark.parametrize("prefix", ["blob:", "see:"])
 def test_an_address_continuing_a_preceding_token_links_its_own_part(prefix: str):
-    """Accepted edge (ADR 0026): the outer token stays text, the address links.
+    """Accepted edge (ADR 0016): the outer token stays text, the address links.
 
     Refusing an address that continues a preceding token needs to see that
     token, which only the core pass can. The inline pass is the one the Chinese

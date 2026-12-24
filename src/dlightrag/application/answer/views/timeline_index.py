@@ -10,7 +10,7 @@ This module holds the derivation where a reader surface can reuse it. An index i
 version token and answers only for that token: :meth:`TimelineIndexCache.get` compares the token
 the store states now with the one the index was built under, so a changed Run is a miss rather
 than stale steps. The cache is process-local, bounded, and disposable — it creates no durable
-second truth ([ADR 0069](../../../../docs/adr/0069-the-web-reads-run-activity-from-the-runs-it-keeps.md)),
+second truth ([ADR 0002](../../../../docs/adr/0002-browser-wire-validation.md)),
 and losing it costs one rebuild, never correctness.
 """
 

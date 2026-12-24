@@ -672,7 +672,7 @@ const settledTurnWire = {
       type: 'markdown', text: 'Answer.', html: '<p>Answer.</p>',
       artifact: null, evidence_image: null, inline: false,
     }],
-    sources: [], evidence_images: [], artifacts: [], artifact_outcome: {status: 'complete', issues: []},
+    sources: [], evidence_images: [], artifacts: [], artifact_outcome: {status: 'complete', issues: []}, ended_early: null,
   },
 };
 
@@ -870,7 +870,7 @@ it('opens Sources as the only compact modal when intent originates in Canvas', a
     sources: [{
       id: '1', title: 'Source', source_url: null, download_url: null, chunks: [],
     }],
-    evidence_images: [], artifacts: [], artifact_outcome: {status: 'complete', issues: []},
+    evidence_images: [], artifacts: [], artifact_outcome: {status: 'complete', issues: []}, ended_early: null,
   };;
   // What the element would hold after parsing; the dispatched event detail
   // carries the domain object, like the real component does.
@@ -944,7 +944,7 @@ it('preserves a wide desktop Canvas when Sources opens and restores its citation
     sources: [{
       id: '1', title: 'Source', source_url: null, download_url: null, chunks: [],
     }],
-    evidence_images: [], artifacts: [], artifact_outcome: {status: 'complete', issues: []},
+    evidence_images: [], artifacts: [], artifact_outcome: {status: 'complete', issues: []}, ended_early: null,
   };;
   // What the element would hold after parsing; the dispatched event detail
   // carries the domain object, like the real component does.

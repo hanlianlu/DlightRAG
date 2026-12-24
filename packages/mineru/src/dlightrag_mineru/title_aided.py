@@ -7,7 +7,7 @@ MinerU wrote itself.
 
 The reasoning fields arrive through :func:`from_environment`'s ``resolver``. Which
 dialect this deployment's endpoint speaks is DlightRAG's knowledge, resolved by the
-application and injected here, so this module states no product vocabulary (ADR 0054).
+application and injected here, so this module states no product vocabulary (ADR 0008).
 """
 
 from __future__ import annotations

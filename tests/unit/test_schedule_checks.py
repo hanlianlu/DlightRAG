@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A Schedule's check command: a quiet check is free, output starts a Run, a failure counts (ADR 0103 Decision 17)."""
+"""A Schedule's check command: a quiet check is free, output starts a Run, a failure counts (ADR 0007 §3)."""
 
 from __future__ import annotations
 

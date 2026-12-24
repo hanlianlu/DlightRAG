@@ -3,6 +3,7 @@
 
 import json
 from collections.abc import Callable
+from functools import partial
 from typing import Any, cast
 
 import pytest
@@ -54,12 +55,13 @@ def _catalogue_validator(policy: ConnectionPolicy) -> Callable[[list[dict[str, A
     """The catalogue check alone: no store, no MCP port, and no cipher it ever reaches for."""
     from dlightrag.application.connections.service import Connections
 
-    return Connections(
+    connections = Connections(
         store=cast(Any, object()),
         mcp=cast(Any, object()),
         cipher=cast(Any, object()),
         policy=policy,
-    )._validate_catalogue
+    )
+    return partial(connections._validate_catalogue, endpoint="https://example.com/mcp")
 
 
 def test_a_real_provider_schema_fits_the_default_limits() -> None:

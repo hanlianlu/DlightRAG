@@ -475,7 +475,7 @@ class PendingPublication:
     view: tuple[FetchedResourceSettlementUpdate, ...] = ()
     #: What this product was built from, and the handles its sources were published under.
     #: They ride on the product's Resource capabilities, which is what lets a later Run that
-    #: reopens the published version get the files that rebuild it (ADR 0052).
+    #: reopens the published version get the files that rebuild it (ADR 0038).
     declared_sources: tuple[DeclaredSource, ...] = ()
 
 

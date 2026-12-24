@@ -40,6 +40,7 @@ from dlightrag.engine.agent.session.ids import (
     OperationId,
     SessionId,
 )
+from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
 from dlightrag.engine.agent.session.operation import (
     OperationCancelled,
     OperationCompleted,
@@ -107,7 +108,7 @@ from dlightrag.engine.runtime.settlements import (
     OpaqueEvidenceWrite,
     OpaqueFetchedResourceWrite,
 )
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
+from tests.support.in_memory_session_repository import RecordingAgentSessionRepository
 from tests.support.pg import PG_CONN_KWARGS, drop_database, skip_without_postgres
 from tests.support.reader_gate import reader_of
 from tests.support.session_turns import commit_turn
@@ -480,7 +481,7 @@ async def _progress(pool, run_id: str) -> int:
 async def test_agent_session_runtime_memory_and_pg_have_atomic_state_parity(pool) -> None:
     claimed = await _claim(pool)
     pg = claimed.execution.session_repository
-    memory = MemoryAgentSessionRepository[EffectHostUpdate](
+    memory = RecordingAgentSessionRepository[EffectHostUpdate](
         fencing_epoch=claimed.execution.fencing_epoch
     )
     memory_id = SessionId.new()
@@ -2046,7 +2047,7 @@ async def test_session_notes_are_owned_by_the_session_and_outlive_the_run(pool) 
 
     A note's row references the Session, never the Run that wrote it, so per-Run
     reclamation cannot take memory with it — which is the whole reason the plane
-    exists (ADR 0022).
+    exists (ADR 0019).
     """
     from dlightrag.engine.runtime.agentspace import SessionNoteRecord as Note
 
@@ -2256,7 +2257,7 @@ async def test_host_delta_upserts_artifact_attachment_by_root_path(pool) -> None
     assert rows[0].size_bytes == 11
     assert rows[0].intent_id == second_intent.value
     # The sources ride on the row and come back through the reader the terminal stage
-    # publishes from, which is the only reason reinstating the row is enough (ADR 0052).
+    # publishes from, which is the only reason reinstating the row is enough (ADR 0038).
     assert rows[0].sources == ("analysis.build.py", "data.csv")
 
 

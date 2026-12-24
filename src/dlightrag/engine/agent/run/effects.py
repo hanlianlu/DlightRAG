@@ -9,7 +9,6 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from email.utils import parsedate_to_datetime
 from typing import Any
 
 from dlightrag.engine.agent.run.children.persistence import (
@@ -20,7 +19,6 @@ from dlightrag.engine.agent.run.children.subagents import (
 )
 from dlightrag.engine.agent.run.errors import (
     RunInputError,
-    reasoning_control_rejection_message,
 )
 from dlightrag.engine.agent.run.orchestrator import RunOrchestrator, fresh_prompt_cache
 from dlightrag.engine.agent.run.phases import GENERATING, WORKING
@@ -39,6 +37,7 @@ from dlightrag.engine.agent.session.ids import AttemptId, IntentId, SessionId
 from dlightrag.engine.agent.session.operation import (
     ToolBatchItem,
 )
+from dlightrag.engine.agent.session.provider_failures import provider_failure
 from dlightrag.engine.agent.session.registers import (
     RequestSnapshot,
 )
@@ -48,8 +47,6 @@ from dlightrag.engine.agent.session.runtime import (
     AssembledRequest,
     CompactionRequired,
     OperationEffectFailed,
-    ProviderAttemptFailed,
-    ProviderContextOverflow,
     RuntimeContext,
     SessionLeaseLostError,
     ToolEffectResult,
@@ -67,17 +64,14 @@ from dlightrag.engine.ai.bindings import MODEL_CONNECTION_REVOKED, ConnectionRev
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY
 from dlightrag.engine.ai.messages import AssistantTurn, carries_pixels
 from dlightrag.engine.ai.providers.base import (
-    is_provider_context_overflow,
     provider_cache_hit_tokens,
     provider_cache_lifetime,
     provider_cache_write_tokens,
     provider_input_tokens,
-    provider_status_code,
     usage_counters,
 )
 from dlightrag.engine.ai.telemetry import Telemetry, bounded_telemetry_text, safe_log_text
 from dlightrag.engine.ai.tokens import estimate_messages_tokens, estimate_tokens
-from dlightrag.engine.dependencies import classify_transient_dependency
 from dlightrag.engine.evidence.ledger import (
     EvidenceLedger,
     has_unrepresentable_text,
@@ -105,61 +99,6 @@ from dlightrag.engine.runtime.settlements import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _extract_retry_after_seconds(exc: BaseException) -> float | None:
-    """Read a provider Retry-After header from HTTP status exceptions when present."""
-    response = getattr(exc, "response", None)
-    headers = getattr(response, "headers", None)
-    if headers is None:
-        return None
-    raw = headers.get("retry-after") or headers.get("Retry-After")
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    if not text:
-        return None
-    try:
-        seconds = float(text)
-    except ValueError:
-        try:
-            retry_at = parsedate_to_datetime(text)
-        except TypeError, ValueError:
-            return None
-        if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=UTC)
-        seconds = (retry_at - datetime.now(UTC)).total_seconds()
-    return seconds if seconds > 0 else None
-
-
-def _http_suffix(exc: BaseException) -> str:
-    """Name a provider failure by HTTP status when it carries one.
-
-    A status classifies the failure (bad request, rate limit, upstream error)
-    without persisting provider or prompt text, so it is the one part of a
-    rejection that belongs in a durable error message.
-    """
-    status = provider_status_code(exc)
-    return f" (HTTP {status})" if status is not None else ""
-
-
-def provider_attempt_detail(exc: BaseException, *, retryable: bool) -> str:
-    """Store safe provider-failure detail: a verdict plus an HTTP status.
-
-    A refusal of this request's reasoning control is named rather than folded into the
-    generic rejection: an uncatalogued endpoint receives the configured level as-is, so
-    "the provider rejected the request" would leave an operator with no way to tell a
-    bad level from a bad question.
-    """
-    label = (
-        "Model provider is temporarily unavailable"
-        if retryable
-        else "Model provider rejected the request"
-    )
-    reasoning = reasoning_control_rejection_message(exc)
-    if not retryable and reasoning is not None:
-        return f"{reasoning}{_http_suffix(exc)}"
-    return f"{label}{_http_suffix(exc)}"
 
 
 def _elapsed_ms(started: float) -> int:
@@ -788,16 +727,7 @@ class RunRuntimeEffects:
                 # The Connection was revoked since the last call: the Run fails with that kind,
                 # and is not a provider failure to retry.
                 raise OperationEffectFailed(MODEL_CONNECTION_REVOKED, str(exc)) from exc
-            if is_provider_context_overflow(exc):
-                raise ProviderContextOverflow from exc
-            retryable = (
-                classify_transient_dependency(exc, component_hint="providers") == "providers"
-            )
-            raise ProviderAttemptFailed(
-                provider_attempt_detail(exc, retryable=retryable),
-                retryable=retryable,
-                retry_after_seconds=_extract_retry_after_seconds(exc) if retryable else None,
-            ) from exc
+            raise provider_failure(exc) from exc
 
         streamed_text = "".join(emitted)
         # The Run's own model calls, not every Assistant Entry of its Session.
@@ -1053,7 +983,7 @@ class RunRuntimeEffects:
     async def _promote_session_notes(self) -> None:
         """Promote the Session notes this Tool batch changed, and never fail the Run.
 
-        Memory is best effort (ADR 0022): a Run that cannot promote a note keeps the
+        Memory is best effort (ADR 0019): a Run that cannot promote a note keeps the
         working copy for its own turns and loses it with the Run, and the reason is
         stated on the Run's trace rather than raised.
         """

@@ -15,8 +15,8 @@ has a value.
 
 | Vendor | Purpose | Data it receives | Region | Default | Config |
 |---|---|---|---|---|---|
-| OpenRouter | Chat model (default role) | The Run's prompts and tool results, bounded by the model's context | US | Only when an administrator binds a Connection to it | the default chat assignment's Connection |
-| DeepSeek | `extract` / `keyword` / `query` / `vlm` roles | Conversation text for extraction, planning, keyword and image work | **China** (`api.deepseek.com`) | Only when an administrator binds a Connection to it | the `extract`, `keyword`, `query` and `vlm` assignments' Connections |
+| DeepSeek | Chat model, every role (`default`, `extract`, `keyword`, `query`, `vlm`) | The Run's prompts and tool results, bounded by the model's context; conversation text for extraction, planning, keyword and image work | **China** (`api.deepseek.com`) | Only when an administrator binds a Connection to it | the chat assignments' Connections |
+| OpenRouter | Chat model of a role bound to it instead | What that role's calls carry | US | Only when an administrator binds a Connection to it | that chat assignment's Connection |
 | DeepSeek | Web search and fetch | The search query, or the URL to fetch | **China** (`api.deepseek.com`) | Only when an administrator binds a Connection to it | a `deepseek` position in a Web chain |
 | Voyage AI | Embeddings and rerank | Document chunks, memory queries, retrieval passages | US | Only when an administrator binds a Connection to it | the embedding and reranker Connections |
 | Exa | Web search | The search query | US | Only when an administrator binds a Connection to it | an `exa` position in a Web chain |
@@ -51,7 +51,7 @@ say so rather than list them as subprocessors:
 
 - **Personal Connections** (`personal-mcp-connections.md`): the owner's own
   MCP/OAuth servers. Their operator is the owner's or customer's counterparty.
-- **Agent Browser navigation and Agent Accounts** (ADR 0032, 0034): the sites an
+- **Agent Browser navigation and Agent Accounts** (ADR 0032): the sites an
   Agent visits or registers on, where it signs up under an alias address on the
   deployment's `answer.agent.mailbox.alias_domain` and the site's verification
   mail comes back through the mailbox above.

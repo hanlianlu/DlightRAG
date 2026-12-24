@@ -189,7 +189,7 @@ const answerArtifact = v.pipe(
 );
 export type AnswerArtifact = v.InferOutput<typeof answerArtifact>;
 
-/** Page-declared video metadata; playback permission is separate (ADR 0026). */
+/** Page-declared video metadata; playback permission is separate (ADR 0016). */
 const linkCard = v.pipe(
   v.object({
     url: v.string(),
@@ -275,6 +275,9 @@ const answerPresentation = v.pipe(
     evidence_images: v.array(presentationImage),
     artifacts: v.array(answerArtifact),
     artifact_outcome: artifactOutcome,
+    // Why the Run made the answer with its tools off; null for one that ended by itself. A cause this client
+    // has not met reads as null: a notice must not take the Answer down with it.
+    ended_early: v.fallback(v.nullable(v.picklist(['repeated_call_loop', 'turn_budget_exhausted'])), null),
   }),
   v.transform((w) => ({
     answerText: w.answer_text,
@@ -285,6 +288,7 @@ const answerPresentation = v.pipe(
     evidenceImages: w.evidence_images,
     artifacts: w.artifacts,
     artifactOutcome: w.artifact_outcome,
+    ...(w.ended_early === null ? {} : {endedEarly: w.ended_early}),
   })),
 );
 export type AnswerPresentation = v.InferOutput<typeof answerPresentation>;

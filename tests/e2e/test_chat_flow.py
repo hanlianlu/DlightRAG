@@ -5,7 +5,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import pytest
-from playwright.sync_api import Page, Route, expect
+from playwright.sync_api import Locator, Page, Route, expect
 
 from dlightrag.adapters.http.browser.answer_events import render_done_event
 from dlightrag.adapters.http.browser.events import AnswerProgressEvent
@@ -230,6 +230,21 @@ def _install_event_transport(
     return state
 
 
+#: How often a stream that stays lost is read before the page asks its reader: at once, then after 0.5, 1, 2, 4, 8 and three
+#: times 15 seconds (``frontend/lib/run-controller.ts``).
+_READINGS = 9
+
+
+def _pass_the_pauses(page: Page, done: Locator) -> None:
+    """Jump the page's clock, installed before the page was opened, over the pauses between its readings until ``done`` shows."""
+    for _ in range(200):
+        if done.is_visible():
+            return
+        page.clock.fast_forward(15_000)
+        page.wait_for_timeout(25)
+    expect(done).to_be_visible()
+
+
 def _submit(page: Page, query: str) -> None:
     page.locator(".composer-input").fill(query)
     page.click(".composer-send")
@@ -297,20 +312,17 @@ def test_separated_drops_that_make_progress_never_exhaust_the_reconnect_budget(
     e2e_conversation_service: Any,
 ) -> None:
     """The budget bounds consecutive barren attempts, not total reconnects."""
+    page.clock.install()
     page.goto("/web/")
     page.wait_for_selector(".composer-input", timeout=10000)
-    script = [[_PROGRESS], *[[token] for token in _TOKENS], [], [], [], [], [], [_DONE]]
+    barren: list[list[str]] = [[]] * (_READINGS - 2)
+    script = [[_PROGRESS], *barren, *[[token] for token in _TOKENS], *barren, [_DONE]]
     transport = _install_event_transport(page, script, e2e_conversation_service)
 
     _submit(page, "What is DlightRAG?")
 
-    page.wait_for_function(
-        """
-        () => Array.from(document.querySelectorAll('[class*="aiMessageContent"]'))
-            .some(node => node.textContent.includes('DlightRAG is a durable agent.'))
-        """,
-        timeout=20000,
-    )
+    answered = page.locator(".answer-rich-content").filter(has_text="DlightRAG is a durable agent.")
+    _pass_the_pauses(page, answered)
     page.wait_for_selector(".composer-send:not(.is-stop)", timeout=10000)
     answer = page.evaluate(
         """() => Array.from(document.querySelectorAll('[data-run-id]'))
@@ -319,20 +331,23 @@ def test_separated_drops_that_make_progress_never_exhaust_the_reconnect_budget(
     assert answer.count("DlightRAG is a durable agent.") == 1
     assert transport["attempts"] == len(script)
     # Every reconnect resumed after the last durable sequence it consumed.
-    assert transport["cursors"][:4] == [None, "1", "2", "3"]
+    after = len(barren) + 1
+    assert transport["cursors"] == [None, *["1"] * after, "2", *["3"] * after]
 
 
 @pytest.mark.e2e
 def test_a_run_still_pending_after_the_budget_offers_an_explicit_reconnect(page: Page) -> None:
     """Exhausting the budget is a recoverable connection error, not a dead spinner."""
+    page.clock.install()
     page.goto("/web/")
     page.wait_for_selector(".composer-input", timeout=10000)
     transport = _install_event_transport(page, [[]])
 
     _submit(page, "What is DlightRAG?")
 
-    page.get_by_role("button", name="Reconnect").wait_for(timeout=20000)
+    _pass_the_pauses(page, page.get_by_role("button", name="Reconnect"))
     page.wait_for_selector(".composer-send:not(.is-stop)", timeout=10000)
+    assert transport["attempts"] == _READINGS
     assert transport["cancelled"] == 0
 
 
@@ -342,22 +357,23 @@ def test_a_second_failed_reconnect_replaces_the_offer_instead_of_stacking_it(
     e2e_conversation_service: Any,
 ) -> None:
     """One offer at a time, and a reconnect that succeeds leaves none behind."""
+    page.clock.install()
     page.goto("/web/")
     page.wait_for_selector(".composer-input", timeout=10000)
-    # Six barren attempts exhaust the budget, so the first twelve strand the run
-    # twice; the thirteenth delivers the run's terminal event.
+    # Twice the budget strands the run twice; the reading after that delivers the
+    # run's terminal event.
     transport = _install_event_transport(
-        page, [*([[]] * 12), [_PROGRESS, _DONE]], e2e_conversation_service
+        page, [*([[]] * (2 * _READINGS)), [_PROGRESS, _DONE]], e2e_conversation_service
     )
 
     _submit(page, "What is DlightRAG?")
 
     reconnect = page.get_by_role("button", name="Reconnect")
-    reconnect.wait_for(timeout=20000)
+    _pass_the_pauses(page, reconnect)
     reconnect.click()
     page.wait_for_selector(".composer-send.is-stop", timeout=10000)
-    page.wait_for_selector(".composer-send:not(.is-stop)", timeout=20000)
-    assert transport["attempts"] == 12
+    _pass_the_pauses(page, page.locator(".composer-send:not(.is-stop)"))
+    assert transport["attempts"] == 2 * _READINGS
     expect(reconnect).to_have_count(1)
     expect(
         page.get_by_text("Connection lost while this answer is running.", exact=True)
@@ -371,7 +387,7 @@ def test_a_second_failed_reconnect_replaces_the_offer_instead_of_stacking_it(
         """,
         timeout=20000,
     )
-    assert transport["attempts"] == 13
+    assert transport["attempts"] == 2 * _READINGS + 1
     expect(page.get_by_role("button", name="Reconnect")).to_have_count(0)
     expect(
         page.get_by_text("Connection lost while this answer is running.", exact=True)

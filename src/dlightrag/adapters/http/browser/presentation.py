@@ -15,11 +15,11 @@ from dlightrag.adapters.http.browser.markdown import (
     render_chunk_content,
     render_markdown,
 )
-from dlightrag.adapters.http.browser.run_resources import rewrite_image_sources
 from dlightrag.adapters.http.browser.safe_html import sanitize_html_fragment
 from dlightrag.adapters.http.browser.video_playback import VideoPlaybackLink, video_playback_link
 from dlightrag.application.answer.client_contracts import ClientContractModel
 from dlightrag.application.provenance import ArtifactAttestationResponse
+from dlightrag.engine.agent.session.operation import WrapUpCause
 from dlightrag.engine.evidence.access import Access
 from dlightrag.engine.evidence.citations.contracts import (
     SourceReferencePayload,
@@ -132,10 +132,10 @@ class PresentationArtifactOutcome(ClientContractModel):
 
 
 class PresentationLinkCard(ClientContractModel):
-    """One link the page itself declared to be a video (ADR 0026).
+    """One link the page itself declared to be a video (ADR 0016).
 
     The preview is a link out. A separate video_links descriptor may offer
-    reader-activated playback (ADR 0026); OG metadata never grants that authority.
+    reader-activated playback (ADR 0016); OG metadata never grants that authority.
     """
 
     url: str
@@ -183,6 +183,8 @@ class AnswerPresentation(ClientContractModel):
     link_cards: list[PresentationLinkCard] = Field(default_factory=list)
     artifacts: list[PresentationArtifact]
     artifact_outcome: PresentationArtifactOutcome
+    #: Why the Run was made to answer, or None when the model ended by itself.
+    ended_early: WrapUpCause | None = None
 
 
 def _reference_label(ref_id: Any, chunk_idx: Any | None = None) -> str:
@@ -202,6 +204,7 @@ def render_answer_html(
     place_resource: Callable[[str, str, bool], str | None] | None = None,
     place_linked_image: Callable[[str, str], LinkedImagePlacement | None] | None = None,
     citation_links: Mapping[str, str] | None = None,
+    stored_images: Mapping[str, str] | None = None,
 ) -> str:
     """Render one Markdown segment with semantic citation controls.
 
@@ -231,7 +234,8 @@ def render_answer_html(
             place_linked_image=place_linked_image,
             citation_links=citation_links,
             render_citation=render_citation,
-        )
+        ),
+        stored_images=stored_images,
     )
 
 
@@ -283,6 +287,7 @@ def build_answer_presentation(
     artifact_bindings: Mapping[str, str] | None = None,
     image_rewrites: Mapping[str, str] | None = None,
     link_cards: list[dict[str, Any]] | None = None,
+    ended_early: WrapUpCause | None = None,
 ) -> AnswerPresentation:
     """Build the bounded Web projection used identically by SSE and history."""
     # Document bindings are consumed by this adapter, not by the browser widget.
@@ -370,13 +375,10 @@ def build_answer_presentation(
         place_resource=place_resource,
         place_linked_image=place_linked_image,
         citation_links=citation_links,
+        stored_images=image_rewrites,
     )
     parts = [
-        PresentationPart(
-            type="markdown",
-            text=answer,
-            html=rewrite_image_sources(rendered, image_rewrites or {}),
-        ),
+        PresentationPart(type="markdown", text=answer, html=rendered),
         *placements,
     ]
     inline_evidence = linked_evidence_ids | {
@@ -399,6 +401,7 @@ def build_answer_presentation(
         artifact_outcome=PresentationArtifactOutcome.model_validate(
             artifact_outcome or {"status": "complete", "issues": []}
         ),
+        ended_early=ended_early,
     )
 
 

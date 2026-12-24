@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What an Agent Module is to the Run that holds it (ADR 0124, decision 2).
+"""What an Agent Module is to the Run that holds it (ADR 0001 §4).
 
 A Module is one capability a Run may hold. This is the shape of what it declares: its
 tools in the order it gives them, the system sections its tools switch on, and the sentence about

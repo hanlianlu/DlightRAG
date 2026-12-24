@@ -60,6 +60,7 @@ from dlightrag.engine.agent.session.interpreter import (
     RunCompaction,
     next_action,
 )
+from dlightrag.engine.agent.session.loop_guard import Refusal, judge_turn
 from dlightrag.engine.agent.session.operation import (
     AcceptedSteer,
     Cancelling,
@@ -78,6 +79,7 @@ from dlightrag.engine.agent.session.operation import (
     ToolBatchReady,
     ToolCallDisposition,
     ToolEffectPending,
+    WrapUp,
 )
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.session.projection import ContextProjection
@@ -123,7 +125,8 @@ from dlightrag.engine.agent.tools.contracts import (
     SourceOrder,
     already_in_source_order,
 )
-from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
+from dlightrag.engine.ai.messages import AssistantTurn
+from dlightrag.engine.ai.replay import drop_replay_payload, strip_thinking_blocks
 from dlightrag.engine.ai.telemetry import safe_log_text
 from dlightrag.engine.dependencies import ProviderUnavailableError, TransientDependencyError
 
@@ -460,6 +463,7 @@ class AgentSessionRuntime[HostDeltaT]:
         plan: AgentRunPlan,
         origin: Literal["child_notification", "system_turn"] | None = None,
         run_context: str = "",
+        has_ephemeral_images: bool = False,
     ) -> AcceptedOperation:
         """Atomically append UserMessage plus initial total Operation state."""
         if not idempotency_key:
@@ -510,6 +514,7 @@ class AgentSessionRuntime[HostDeltaT]:
             content=content,
             origin=origin,
             run_context=run_context,
+            has_ephemeral_images=has_ephemeral_images,
         )
         try:
             lane = snapshot.tree.lane(lane_id)
@@ -917,7 +922,7 @@ class AgentSessionRuntime[HostDeltaT]:
         assembled = await self._effects.assemble_request(
             view.context, compaction_declined=compaction_declined
         )
-        wrap_up = bool(getattr(view.state, "wrap_up", False))
+        wrap_up = getattr(view.state, "wrap_up", None)
         if isinstance(assembled, CompactionRequired):
             plan = AgentRunPlan.from_payload(_json_object(view.context.meta.plan_json))
             state = CompactionPending(
@@ -1056,6 +1061,15 @@ class AgentSessionRuntime[HostDeltaT]:
         request = request_record.value
         if not isinstance(request, RequestSnapshot):
             raise TypeError("Request Snapshot register has the wrong value type")
+        # Requests with a volatile suffix after ``stable_prefix`` (ephemeral repair envelopes
+        # or the trailing run-local visual lane) will not replay that suffix before this turn on
+        # subsequent requests, so strip Anthropic ``thinking_blocks`` at commit time rather than
+        # persisting a signature guaranteed to fail prefix verification on the next turn.
+        provider_state = (
+            strip_thinking_blocks(assistant.provider_state)
+            if request.stable_prefix is not None and request.stable_prefix < len(request.messages)
+            else assistant.provider_state
+        )
         entry = AssistantMessageEntry(
             entry_id=EntryId.new(),
             session_id=view.context.session_id,
@@ -1066,7 +1080,7 @@ class AgentSessionRuntime[HostDeltaT]:
             tool_calls=assistant.tool_calls,
             usage=assistant.usage_details,
             cost=assistant.cost_details,
-            provider_state=assistant.provider_state,
+            provider_state=provider_state,
             # The wrapper stated the model and parameters of the attempt that made this turn;
             # the request it answered states the rest. Neither takes part in usage, cost, the
             # Plan digest or recovery, so a Run that resumes across a deploy is judged as before.
@@ -1085,40 +1099,42 @@ class AgentSessionRuntime[HostDeltaT]:
         repeat_guards: dict[str, RepeatGuard] = {
             tool.name: tool.repeat_guard for tool in plan.tools
         }
-        if state.wrap_up:
+        entering_wrap_up: WrapUp | None = None
+        if state.wrap_up is not None:
             if assistant.tool_calls:
                 await self._fail(
                     view,
-                    kind="turn_budget_exhausted",
-                    detail=(
-                        f"Reached the {self._max_turns}-turn ceiling and the wrap-up turn "
-                        "still requested tool calls."
+                    kind=state.wrap_up.cause,
+                    detail=_wrap_up_failure_detail(
+                        state.wrap_up,
+                        max_turns=self._max_turns,
+                        reason="still requested tool calls",
                     ),
                 )
                 return
             batch = ToolBatchPlan(entry.entry_id, ())
             arguments: tuple[ToolArguments, ...] = ()
         else:
-            repeated = _repeated_search_calls(
-                view,
-                assistant,
+            graph = view.context.snapshot.graph
+            verdict = judge_turn(
+                () if graph is None else tuple(graph.ancestry()),
+                assistant.tool_calls,
                 read_only_tools=read_only_tools,
                 repeat_guards=repeat_guards,
             )
-            trip = (
-                _repeated_call_trip(view, repeated)
-                if repeated
-                else _turn_cycle_trip(
-                    view,
+            if verdict.wrap_up:
+                # Refusing has not changed course: settle paired synthetic refusals and grant one
+                # tool-free synthesis turn (tool_choice="none") so the evidence already gathered
+                # can still answer.
+                entering_wrap_up = WrapUp("repeated_call_loop", verdict.wrap_up)
+                batch = _wrap_up_batch(
+                    entry,
                     assistant,
-                    read_only_tools=read_only_tools,
-                    repeat_guards=repeat_guards,
+                    disposition="repeated_call",
+                    because=f"repetition stopped: {verdict.wrap_up}",
                 )
-            )
-            if trip:
-                await self._fail(view, kind="repeated_call_loop", detail=trip)
-                return
-            if (
+                arguments = ()
+            elif (
                 assistant.tool_calls
                 and self._max_turns is not None
                 and state.turn_number >= self._max_turns
@@ -1126,19 +1142,20 @@ class AgentSessionRuntime[HostDeltaT]:
                 # Do not hard-kill on the turn ceiling: settle paired synthetic refusals for
                 # every requested call and grant one tool-free synthesis turn (tool_choice="none")
                 # so the work already gathered is returned cleanly.
-                batch = _wrap_up_batch(entry, assistant, max_turns=self._max_turns)
+                entering_wrap_up = WrapUp("turn_budget_exhausted")
+                batch = _wrap_up_batch(
+                    entry,
+                    assistant,
+                    disposition="turn_budget_reached",
+                    because=f"the {self._max_turns}-turn ceiling was reached.",
+                )
                 arguments = ()
             else:
                 batch, arguments = self._tool_batch_for_meta(
-                    view.context.meta, entry, assistant, repeated
+                    view.context.meta, entry, assistant, verdict.refusals
                 )
         warning: DeliveryWarningEntry | None = None
         if batch.items:
-            entering_wrap_up = (
-                not state.wrap_up
-                and self._max_turns is not None
-                and state.turn_number >= self._max_turns
-            )
             next_state: RunOperationState = ToolBatchReady(
                 view.context.operation_id,
                 turn_number=state.turn_number,
@@ -1160,13 +1177,14 @@ class AgentSessionRuntime[HostDeltaT]:
                 cause="empty_output",
                 wrap_up=state.wrap_up,
             )
-        elif state.wrap_up and not assistant.text.strip():
+        elif state.wrap_up is not None and not assistant.text.strip():
             await self._fail(
                 view,
-                kind="turn_budget_exhausted",
-                detail=(
-                    f"Reached the {self._max_turns}-turn ceiling and the wrap-up turn "
-                    "produced no final answer."
+                kind=state.wrap_up.cause,
+                detail=_wrap_up_failure_detail(
+                    state.wrap_up,
+                    max_turns=self._max_turns,
+                    reason="produced no final answer",
                 ),
             )
             return
@@ -1180,7 +1198,11 @@ class AgentSessionRuntime[HostDeltaT]:
                 # text this entry no longer holds, and a stateless request carrying it is
                 # rejected before it is sent. Dropping it here falls back to the canonical
                 # message every provider without replay carries.
-                entry = replace(entry, content=text, provider_state=None)
+                entry = replace(
+                    entry,
+                    content=text,
+                    provider_state=drop_replay_payload(entry.provider_state),
+                )
         snapshot = view.context.snapshot
         head_record = _require_register(snapshot, LaneHead(view.context.lane_id, None).ref)
         state_record = _state_record(snapshot, view.context.operation_id)
@@ -1237,6 +1259,7 @@ class AgentSessionRuntime[HostDeltaT]:
             turn_count=state.turn_number,
             assistant_entry_id=entry.entry_id,
             steers=state.steers,
+            wrap_up=state.wrap_up,
         )
         check = self._delivery_check
         if check is None:
@@ -1252,7 +1275,12 @@ class AgentSessionRuntime[HostDeltaT]:
             for item in view.context.snapshot.graph.ancestry()
             if isinstance(item, DeliveryWarningEntry) and item.operation_id == operation_id
         )
-        if not findings.lines or attempts >= 2 or _latest_input_is_child_notification(view):
+        if (
+            not findings.lines
+            or attempts >= 2
+            or _latest_input_is_child_notification(view)
+            or state.wrap_up is not None
+        ):
             return completion, None, findings.unsealed_labels
         warning = DeliveryWarningEntry(
             entry_id=EntryId.new(),
@@ -1278,7 +1306,7 @@ class AgentSessionRuntime[HostDeltaT]:
         meta: OperationMeta,
         assistant_entry: AssistantMessageEntry,
         assistant: AssistantTurn,
-        repeated: Mapping[str, str] | None = None,
+        refusals: Mapping[str, Refusal] | None = None,
     ) -> tuple[ToolBatchPlan, tuple[ToolArguments, ...]]:
         import json
 
@@ -1335,29 +1363,9 @@ class AgentSessionRuntime[HostDeltaT]:
                     contract_version = pinned_tool.contract_version
                     schema = pinned_tool.input_schema_digest
                     effective = sha256(canonical_input.encode("utf-8")).hexdigest()
-                    if repeated and call.id in repeated:
+                    if refusals and (refusal := refusals.get(call.id)) is not None:
                         disposition = "repeated_call"
-                        reason = repeated[call.id]
-                        if reason == "failed":
-                            synthetic = (
-                                f'Tool "{call.name}" was not executed: the identical call already '
-                                "failed in recent turns, and re-issuing it unchanged fails "
-                                "the same way. Change the arguments, use another source or Tool, "
-                                "or answer without it."
-                            )
-                        elif reason == "stagnated":
-                            synthetic = (
-                                f'Tool "{call.name}" was not executed: the last '
-                                f"{_STAGNATION_WINDOW_TURNS} turns repeated the same read-only "
-                                "calls without making progress. Synthesize the evidence already "
-                                "gathered, take a different action, or answer the user now."
-                            )
-                        else:
-                            synthetic = (
-                                f'Tool "{call.name}" was not executed: the identical call already '
-                                "returned in recent turns. Use that result or change the "
-                                "command/query; repeating it cannot add evidence."
-                            )
+                        synthetic = refusal.message
                         intent_id = None
                         read_only = False
                     else:
@@ -1881,7 +1889,7 @@ class AgentSessionRuntime[HostDeltaT]:
                 view.context.operation_id,
                 turn_count=turn_number,
                 steers=steers,
-                wrap_up=bool(getattr(state, "wrap_up", False)),
+                wrap_up=getattr(state, "wrap_up", None),
             )
         else:
             next_state = ToolBatchReady(
@@ -1890,7 +1898,7 @@ class AgentSessionRuntime[HostDeltaT]:
                 batch=batch,
                 next_source_index=item.source_index + 1,
                 steers=steers,
-                wrap_up=bool(getattr(state, "wrap_up", False)),
+                wrap_up=getattr(state, "wrap_up", None),
             )
         snapshot = view.context.snapshot
         head_record = _require_register(snapshot, LaneHead(view.context.lane_id, None).ref)
@@ -1970,7 +1978,9 @@ class AgentSessionRuntime[HostDeltaT]:
             view.context.operation_id,
             turn_count=_turn_count(state),
             steers=steers[1:],
-            wrap_up=bool(getattr(state, "wrap_up", False)),
+            # A steer taken up after the answer gives the Run a normal turn again; one taken up
+            # before it is read by the wrap-up turn itself.
+            wrap_up=None if isinstance(state, CompletionReady) else getattr(state, "wrap_up", None),
         )
         await self._append_entry_and_state(view, entry, ready, "steer_consumed")
 
@@ -1982,6 +1992,7 @@ class AgentSessionRuntime[HostDeltaT]:
             view.context.operation_id,
             turn_count=state.turn_count,
             assistant_entry_id=state.assistant_entry_id,
+            wrap_up=state.wrap_up,
         )
         await self._terminalize(view, terminal, event="operation_completed")
 
@@ -2557,41 +2568,6 @@ _CONTRACT_CHANGED = (
 )
 #: Maximum delay in seconds for one retryable provider backoff sleep.
 _MAX_RETRY_BACKOFF_SECONDS = 30.0
-#: Declarative three-tier loop-guard policy (derived from ``AgentToolPlan.repeat_guard`` and
-#: ``AgentToolPlan.read_only`` — zero tool names are hardcoded in the Session Runtime):
-#: 1. ``"failed_until_mutation"`` (default): identical retries of failed calls are refused until
-#:    a mutating (non-``read_only``) Tool succeeds in between.
-#: 2. ``"until_mutation"`` (e.g. shell commands): identical retries of succeeded or failed calls
-#:    are refused until a different mutating Tool succeeds in between.
-#: 3. ``"window"`` (e.g. external web search): identical retries are refused across the full
-#:    ``_LOOP_GUARD_TURNS`` window regardless of local workspace mutations.
-#: Read-only tools are additionally guarded by exact turn-cycle detection and low-entropy
-#: stagnation across ``_STAGNATION_WINDOW_TURNS``.
-_LOOP_GUARD_TURNS = 6
-#: How many repeated calls in a row, of any digest, the guard may refuse before the Run is stopped
-#: instead. The guard's own window includes the refused turns, so without the cap a model that
-#: re-issues the call (or alternates between a few) is refused for ever and the Run never ends: one
-#: live extract child accumulated 650 synthetic refusals in 30 minutes, every retry synthesised
-#: rather than executed.
-_LOOP_GUARD_BLOCK_LIMIT = 3
-#: Maximum turn period (in assistant turns) checked for exact repeating call cycles.
-_CYCLE_MAX_PERIOD = 4
-#: Consecutive identical turns required to trip a period-1 cycle of read-only/guarded tools.
-_CYCLE_READ_ONLY_PERIOD1_REPEATS = 4
-#: Consecutive identical multi-turn cycles (period 2..4) required for read-only/guarded tools.
-_CYCLE_READ_ONLY_MULTI_REPEATS = 3
-#: Consecutive identical turns/cycles required when a cycle includes non-read-only tools.
-_CYCLE_MUTATING_PERIOD1_REPEATS = 6
-_CYCLE_MUTATING_MULTI_REPEATS = 4
-#: Consecutive read-only turns inspected for low-entropy stagnation (cycling over already-seen reads).
-_STAGNATION_WINDOW_TURNS = 16
-#: Maximum distinct-call ratio across the stagnation window before re-issued reads are refused.
-_STAGNATION_MAX_DISTINCT_RATIO = 0.35
-
-
-#: Outcomes that make an identical retry of *any* Tool a refused duplicate: the call failed (or was
-#: itself a refused duplicate of one), so re-issuing it unchanged fails the same way.
-_LOOP_GUARD_FAILED_OUTCOMES = frozenset({"failed", "repeated_call"})
 
 
 def _retry_backoff_seconds(
@@ -2609,208 +2585,36 @@ def _retry_backoff_seconds(
     return round(exponential * secrets.SystemRandom().uniform(0.8, 1.2), 3)
 
 
+def _wrap_up_failure_detail(wrap_up: WrapUp, *, max_turns: int | None, reason: str) -> str:
+    if wrap_up.cause == "repeated_call_loop":
+        return f"{wrap_up.detail} The wrap-up turn {reason}."
+    return f"Reached the {max_turns}-turn ceiling and the wrap-up turn {reason}."
+
+
 def _wrap_up_batch(
     assistant_entry: AssistantMessageEntry,
     assistant: AssistantTurn,
     *,
-    max_turns: int,
+    disposition: ToolCallDisposition,
+    because: str,
 ) -> ToolBatchPlan:
-    """Convert all requested calls at the turn ceiling into paired synthetic wrap-up notices."""
+    """Settle every requested call with a paired synthetic notice: the operation answers now."""
     items = tuple(
         ToolBatchItem(
             source_index=index,
             call_id=call.id,
             tool_name=call.name,
-            disposition="turn_budget_reached",
+            disposition=disposition,
             result_entry_id=EntryId.new(),
             synthetic_message=(
-                f'Tool "{call.name}" was not executed because the {max_turns}-turn ceiling was '
-                "reached. No further tool calls will execute; immediately synthesize and return "
-                "your complete final answer using the evidence already gathered."
+                f'Tool "{call.name}" was not executed because {because} No further tool calls '
+                "will execute; immediately synthesize and return your complete final answer using "
+                "the evidence already gathered."
             ),
         )
         for index, call in enumerate(assistant.tool_calls)
     )
     return ToolBatchPlan(assistant_entry.entry_id, items)
-
-
-def _current_operation_entries(ancestry: Sequence[SessionEntry]) -> list[SessionEntry]:
-    """Entries since the most recent User or Control message (the current turn's work)."""
-    for index in range(len(ancestry) - 1, -1, -1):
-        if isinstance(ancestry[index], UserMessageEntry | ControlMessageEntry):
-            return list(ancestry[index + 1 :])
-    return list(ancestry)
-
-
-def _call_signature(call: ToolCall) -> tuple[str, str]:
-    return (call.name, canonical_json(call.arguments))
-
-
-def _repeated_search_calls(
-    view: OperationView,
-    assistant: AssistantTurn,
-    *,
-    read_only_tools: frozenset[str] = frozenset(),
-    repeat_guards: Mapping[str, RepeatGuard] | None = None,
-) -> dict[str, str]:
-    """Tool-call ids that repeat a guarded call in recent turns or a stagnated read-only window,
-    each with why it is refused: ``"returned"``, ``"failed"``, or ``"stagnated"``.
-
-    Local-state tools (``"failed_until_mutation"`` and ``"until_mutation"``) reset their repeat
-    memory as soon as any different mutating (non-``read_only``) Tool succeeds in between, so
-    normal ``run check -> edit file -> re-run check`` workflows are never falsely refused.
-    External-query tools (``"window"``) deduplicate across the full ``_LOOP_GUARD_TURNS`` window
-    even across local workspace edits.
-    """
-    graph = view.context.snapshot.graph
-    if graph is None or not assistant.tool_calls:
-        return {}
-    op_entries = _current_operation_entries(list(graph.ancestry()))
-    previous = [item for item in op_entries if isinstance(item, AssistantMessageEntry)]
-    prior = previous[-_LOOP_GUARD_TURNS:]
-    if not prior:
-        return {}
-    outcomes = {
-        item.result.call_id: item.result.outcome
-        for item in op_entries
-        if isinstance(item, ToolResultMessageEntry)
-    }
-    guards = repeat_guards or {}
-    repeated: dict[str, str] = {}
-    for call in assistant.tool_calls:
-        key = _call_signature(call)
-        guard: RepeatGuard = guards.get(call.name, "failed_until_mutation")
-        for entry in reversed(prior):
-            matched_reason: str | None = None
-            mutated_workspace = False
-            for prior_call in entry.tool_calls:
-                prior_key = _call_signature(prior_call)
-                outcome = outcomes.get(prior_call.id)
-                if prior_key == key:
-                    if outcome in _LOOP_GUARD_FAILED_OUTCOMES:
-                        matched_reason = "failed"
-                        break
-                    if guard in {"window", "until_mutation"}:
-                        matched_reason = "returned"
-                        break
-                elif (
-                    guard != "window"
-                    and prior_call.name not in read_only_tools
-                    and outcome == "succeeded"
-                ):
-                    mutated_workspace = True
-            if matched_reason is not None:
-                repeated[call.id] = matched_reason
-                break
-            if mutated_workspace:
-                # A different mutating tool succeeded more recently than anything earlier in
-                # the window, so local workspace state has moved on.
-                break
-    if read_only_tools and len(previous) >= _STAGNATION_WINDOW_TURNS - 1:
-        window_prior = previous[-(_STAGNATION_WINDOW_TURNS - 1) :]
-        window_call_lists = [
-            *(entry.tool_calls for entry in window_prior),
-            assistant.tool_calls,
-        ]
-        if all(
-            calls and all(call.name in read_only_tools for call in calls)
-            for calls in window_call_lists
-        ):
-            prior_keys = {
-                _call_signature(call) for calls in window_call_lists[:-1] for call in calls
-            }
-            all_keys = [_call_signature(call) for calls in window_call_lists for call in calls]
-            if all_keys and len(set(all_keys)) / len(all_keys) <= _STAGNATION_MAX_DISTINCT_RATIO:
-                for call in assistant.tool_calls:
-                    if call.id not in repeated and _call_signature(call) in prior_keys:
-                        repeated[call.id] = "stagnated"
-    return repeated
-
-
-def _turn_cycle_trip(
-    view: OperationView,
-    assistant: AssistantTurn,
-    *,
-    read_only_tools: frozenset[str] = frozenset(),
-    repeat_guards: Mapping[str, RepeatGuard] | None = None,
-) -> str:
-    """Failure detail when the tail of the current operation is an exact repeating turn cycle.
-
-    Detects period 1..4 exact call-signature cycles (e.g. ``A -> B -> C -> A -> B -> C -> A -> B -> C``)
-    that slip past pairwise identical-call checks when each individual call succeeds. Read-only
-    and guarded tools trip after fewer repetitions than mutating tools because no workspace state
-    can change between iterations.
-    """
-    graph = view.context.snapshot.graph
-    if graph is None or not assistant.tool_calls:
-        return ""
-    op_entries = _current_operation_entries(list(graph.ancestry()))
-    signatures: list[tuple[tuple[str, str], ...]] = [
-        tuple(_call_signature(call) for call in item.tool_calls)
-        for item in op_entries
-        if isinstance(item, AssistantMessageEntry) and item.tool_calls
-    ]
-    signatures.append(tuple(_call_signature(call) for call in assistant.tool_calls))
-    window_guarded = frozenset(
-        name for name, guard in (repeat_guards or {}).items() if guard != "failed_until_mutation"
-    )
-    read_only_or_guarded = read_only_tools | window_guarded
-    for period in range(1, _CYCLE_MAX_PERIOD + 1):
-        if len(signatures) < period * _CYCLE_READ_ONLY_MULTI_REPEATS:
-            continue
-        pattern = signatures[-period:]
-        all_non_mutating = all(
-            name in read_only_or_guarded for turn in pattern for name, _args in turn
-        )
-        required = (
-            (_CYCLE_READ_ONLY_PERIOD1_REPEATS if period == 1 else _CYCLE_READ_ONLY_MULTI_REPEATS)
-            if all_non_mutating
-            else (_CYCLE_MUTATING_PERIOD1_REPEATS if period == 1 else _CYCLE_MUTATING_MULTI_REPEATS)
-        )
-        needed = period * required
-        if len(signatures) < needed:
-            continue
-        tail = signatures[-needed:]
-        if all(tail[offset : offset + period] == pattern for offset in range(0, needed, period)):
-            tools = ", ".join(sorted({name for turn in pattern for name, _args in turn}))
-            return (
-                f"Detected a repeating {period}-turn tool cycle ({required} consecutive "
-                f"repetitions across {tools}) with identical arguments and no progress. "
-                "The Run is stopped so the cycle cannot consume it; change strategy or answer "
-                "with the evidence already held."
-            )
-    return ""
-
-
-def _repeated_call_trip(view: OperationView, repeated: Mapping[str, str]) -> str:
-    """The failure detail when the model's calls have been refused too often in a row, else "".
-
-    Counts the unbroken run of `repeated_call` refusals at the end of the branch, whichever calls
-    they refused: a model alternating between a few identical calls (A, B, A, B) has each turn
-    refused against the other's. The Run is stopped at `_LOOP_GUARD_BLOCK_LIMIT` of them instead of
-    issuing one more synthetic result, since a refused duplicate is not new evidence. A result that
-    really executed, or any other entry, ends the run.
-    """
-    graph = view.context.snapshot.graph
-    if not repeated or graph is None:
-        return ""
-    refused = 0
-    for entry in reversed(list(graph.ancestry())):
-        if isinstance(entry, AssistantMessageEntry):
-            continue
-        if not (
-            isinstance(entry, ToolResultMessageEntry) and entry.result.outcome == "repeated_call"
-        ):
-            break
-        refused += 1
-    if refused < _LOOP_GUARD_BLOCK_LIMIT:
-        return ""
-    return (
-        f"{refused} repeated calls in a row were refused: the model kept re-issuing calls it had "
-        "already made, alone or alternating between several, so every retry was a refused "
-        "duplicate and not new evidence. The Run is stopped so the repetition cannot consume it; "
-        "change the command, or answer with the evidence already held."
-    )
 
 
 def _label_unsealed(text: str, labels: Sequence[str]) -> str:

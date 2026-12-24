@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The Notices service: the sink producers raise into, and what a reader does with the Notices
-they can see (ADR 0131).
+they can see (ADR 0042).
 
 Raising is decided by one pure function over what stands for the audience and key, which the
 store reads and writes in one transaction: an occurrence of the open Notice counts and tells
@@ -70,7 +70,7 @@ def decide(
     fence: datetime | None = None,
     cap: int = OPEN_CAP,
 ) -> Write | Refusal:
-    """What raising ``draft`` writes, given what stands for its audience and key (Decision 5).
+    """What raising ``draft`` writes, given what stands for its audience and key.
 
     A raise made while reconciling carries the ``fence`` the reconciliation took before it read
     the state. It restates what stands, so it is no new occurrence; and it opens nothing again

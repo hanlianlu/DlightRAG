@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What the Schedule service and the look need from durable storage (ADR 0103).
+"""What the Schedule service and the look need from durable storage (ADR 0007).
 
 A narrow port, like the goal store: the PostgreSQL adapter and the unit fake are interchangeable.
 The port is where the queue lives. ``claim_due`` is the one transaction that turns a due Schedule

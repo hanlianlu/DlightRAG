@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Golden records of whole Answers, driven at the executor layer (ADR 0124).
+"""Golden records of whole Answers, driven at the executor layer (ADR 0001).
 
 Each case drives real Runs through ``AnswerExecutor`` on a scripted provider and records every
 model request, the retrieval calls, what the client saw and the canonical Answer result. A fresh

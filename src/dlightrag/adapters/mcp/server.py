@@ -355,7 +355,7 @@ def _access_gate(application: Application) -> AccessGate:
 
 
 async def _request_reader(application: Application) -> ReaderView:
-    """What the calling principal is shown of a protected Skill's text (ADR 0046, ADR 0061)."""
+    """What the calling principal is shown of a protected Skill's text (ADR 0046)."""
     return await reader_view(
         application.skill_protection, application.access_control, current_request_scope()
     )

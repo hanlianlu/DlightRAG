@@ -45,7 +45,13 @@ from dlightrag.engine.runtime.records import (
     run_request_fingerprint,
 )
 from tests.support.conversations import NoArtifacts
-from tests.support.pg import PG_CONN_KWARGS, drop_database, skip_without_postgres
+from tests.support.pg import (
+    PG_CONN_KWARGS,
+    RunOutcome,
+    drop_database,
+    end_run,
+    skip_without_postgres,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -98,8 +104,13 @@ async def turn(
     query: str,
     *,
     independent: bool = False,
+    ends: RunOutcome = "cancelled",
 ) -> str:
-    """One more turn of the conversation, taking the next number of its counter; its Run's id."""
+    """One more turn of the conversation, taking the next number of its counter; its Run's id.
+
+    The Session runs one turn at a time, so this turn's Run is over before the next is submitted,
+    as ``ends`` says it went: what it read counts for later turns only where it succeeded.
+    """
     request: dict[str, Any] = {
         "query": query,
         "workspaces": ["alpha"],
@@ -128,30 +139,15 @@ async def turn(
         title_hint=None,
     )
     assert created is not None
-    async with pool.acquire() as conn:  # the Run is over, so the Session is at rest
-        await conn.execute("UPDATE dlightrag_session_work_heads SET active_run_id = NULL")
-    return created.turn.run.run_id
-
-
-async def finish(pool: Any, run_id: str) -> None:
-    """The Run ends well: what it read counts for the Runs after it."""
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE dlightrag_runs SET status = 'succeeded', prepared_input_json = NULL,"
-            " finished_at = now(), result_json = '{}'::jsonb WHERE run_id = $1::uuid",
-            run_id,
-        )
-
-
-async def fail(pool: Any, run_id: str) -> None:
-    """The Run ends badly: nothing it read counts."""
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE dlightrag_runs SET status = 'failed', prepared_input_json = NULL,"
-            " finished_at = now(), error_kind = 'execution_failed', error_message = 'failed'"
-            " WHERE run_id = $1::uuid",
-            run_id,
-        )
+    run_id = created.turn.run.run_id
+    await end_run(
+        pool,
+        owner_id=owner,
+        run_id=run_id,
+        status=ends,
+        error_kind="execution_failed" if ends == "failed" else None,
+    )
+    return run_id
 
 
 def taking(pool: Any, store: PGWebConversationStore) -> AgentConversationMessages:
@@ -233,24 +229,21 @@ async def test_a_run_reads_what_arrived_since_a_run_last_read_some_and_finished(
     async def taken(run_id: str) -> list[str]:
         return [m.text for m in (await taker.take(owner_id=OWNER, run_id=run_id)).messages]
 
-    early = await turn(store, pool, OWNER, target, "before")
+    early = await turn(store, pool, OWNER, target, "before", ends="succeeded")
     await say("first")
     await say("second")
-    later = await turn(store, pool, OWNER, target, "after")
+    later = await turn(store, pool, OWNER, target, "after", ends="failed")
     assert await taken(early) == []
-    # It is the same whenever it is asked, and a Run that has not finished is no one's lower bound.
+    # It is the same whenever it is asked, and a Run that did not succeed is no one's lower bound.
     assert await taken(later) == ["first", "second"]
     assert await taken(later) == ["first", "second"]
     await say("third")
     after_later = await turn(store, pool, OWNER, target, "after that")
+    # The Runs that read them did not succeed: what they were shown is shown again.
     assert await taken(after_later) == ["first", "second", "third"]
-    # The Run that read them did not finish: what it was shown is shown again.
-    await fail(pool, later)
-    await finish(pool, early)
-    still = await turn(store, pool, OWNER, target, "still unread")
+    still = await turn(store, pool, OWNER, target, "still unread", ends="succeeded")
     assert await taken(still) == ["first", "second", "third"]
-    # Once a Run that read them finishes, the next one reads only what is newer.
-    await finish(pool, still)
+    # Once a Run that read them succeeds, the next one reads only what is newer.
     await say("fourth")
     last = await turn(store, pool, OWNER, target, "last")
     assert await taken(last) == ["fourth"]
@@ -286,19 +279,17 @@ async def test_a_block_takes_the_oldest_and_what_does_not_fit_waits_for_the_next
         )  # fmt: skip
     taker = taking(pool, store)
 
-    first = await turn(store, pool, OWNER, target, "first")
+    first = await turn(store, pool, OWNER, target, "first", ends="succeeded")
     batch = await taker.take(owner_id=OWNER, run_id=first)
 
     assert [m.text for m in batch.messages] == [f"m{n:02d}" for n in range(MAX_SHOWN_MESSAGES)]
     assert batch.waiting == 5
-    await finish(pool, first)
-    second = await turn(store, pool, OWNER, target, "second")
+    second = await turn(store, pool, OWNER, target, "second", ends="succeeded")
     rest = await taker.take(owner_id=OWNER, run_id=second)
     assert [m.text for m in rest.messages] == [f"m{n:02d}" for n in range(MAX_SHOWN_MESSAGES, 25)]
     assert rest.waiting == 0
     # Big messages: the block holds what a bound allows, the first always, the rest wait.
     big_sender = await turn(store, pool, OWNER, sender, "again")
-    await finish(pool, second)
     for number in range(6):
         await messages.append(
             owner_id=OWNER, run_id=big_sender, conversation_id=target, text=f"{number}" + "y" * 15_000,
@@ -657,10 +648,6 @@ async def test_an_owners_messages_are_exported_and_erased_with_them_and_no_other
             wake=False, woken_run=False, limits=ROOMY,
         )  # fmt: skip
     async with pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE dlightrag_runs SET status = 'succeeded', finished_at = now(),"
-            ' prepared_input_json = NULL, result_json = \'{"answer": "x"}\'::jsonb'
-        )
         exported = await export_owner(
             conn,
             owner_id=OWNER,
@@ -715,14 +702,13 @@ async def test_a_message_that_only_waits_is_no_step_of_a_chain_when_a_run_reads_
             owner_id=OWNER, run_id=a_run, conversation_id=b, text="fyi",
             wake=wake_in, woken_run=False, limits=limits,
         )  # fmt: skip
-        b_run = await turn(store, pool, OWNER, b, "reads and answers")
+        b_run = await turn(store, pool, OWNER, b, "reads and answers", ends="succeeded")
         await taker.take(owner_id=OWNER, run_id=b_run)
         await messages.append(
             owner_id=OWNER, run_id=b_run, conversation_id=a, text="status",
             wake=True, woken_run=True, limits=limits,
         )  # fmt: skip
         newest = [row for row in await rows(pool) if row["direction"] == "received"][-1]
-        await finish(pool, b_run)
         return int(newest["chain_step"])
 
     # What B read only waited: the Run that read it is nobody's step, and what it sends is a first.

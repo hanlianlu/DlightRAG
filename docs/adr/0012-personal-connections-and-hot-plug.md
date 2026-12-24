@@ -1,32 +1,111 @@
-# Personal Connections with versioned Run bindings
+# ADR 0012 — Personal MCP Connections, Hot-Plug Bindings, and Tool Surface
+
+**Domain**: Models, Policies & Observability
 
 ## Status
 
-Accepted and implemented. The [Personal MCP Connections contract](../personal-mcp-connections.md) owns the operational detail.
+Accepted and implemented. Owner-scoped Streamable-HTTP Personal MCP Connections, versioned Run bindings,
+database-linearized pre-dispatch authorization, flat whole-catalogue tool declarations, on-demand
+resource reads, and pinned server instructions are live.
 
 ## Context
 
-Each eligible user manages and authorizes personal Streamable-HTTP MCP Connections whose tools appear automatically in that owner's future Answer Runs. Durable Runs may execute or recover after a Connection changes, while disable/revoke must stop later external dispatch without duplicating existing effect authority.
+Eligible users authorize personal Streamable-HTTP MCP servers whose tools automatically join their future
+Answer Runs. Durable Runs ([ADR 0007](0007-unified-durable-runs-and-execution-lanes.md)) execute and
+recover across Connection edits, OAuth token refreshes, and revocations, while large remote MCP
+catalogues (dozens of tools, multi-hundred-KiB input schemas) and server-hosted documentation resources
+impose competing demands on reliability, context capacity, and prompt-prefix stability
+([ADR 0015](0015-prompt-prefix-stability-and-cache-anchored-accounting.md)).
 
 ## Decision
 
-Application owns one owner-scoped Connections module (`application/connections/`) with immutable Connection Generations and Credential Grants. Answer acceptance atomically writes a normalized Run Connection Binding to each selected generation (`dlightrag_answer_connection_pins`, validated by `PGConnectionPinWriter` in the accepting transaction) and pins the same tool definitions in the Run's `AgentRunPlan`. Execution restores those definitions through the Connections Module (`agent_modules/connections/module.py`), which calls a host-injected `ConnectionToolResolver` under the claim of the worker running the Run; the harness receives ordinary `AgentTool`s, and the contracts it holds (`engine/agent/run/bindings.py`) are secret-free.
+### 1. Owner-Scoped Connections, Immutable Generations, and Pinned Bindings
 
-Connection publication affects future Runs. Disable, deletion, and Grant revocation are checked again at a database-linearized gate (`dispatch_gate`) immediately before network I/O; a gate that commits first is in flight, while revoke that commits first permits zero I/O. The Effect Intent/Effect Settlement, never-replay behavior, Run/Child Session leases, fencing, and cancellation remain the only durable effect authority. There is no `InvocationPermit` table or second runtime.
+- **Owner authorization unit**: `application/connections/` manages owner-scoped Streamable-HTTP MCP
+  Connections (every owner path and foreign key carries `owner_id`; every owner is eligible across
+  `none`, `simple`, and `jwt`, with `none` and `simple` admitting the sole deployment owner). There is no
+  deployment-declared outbound MCP and no stdio transport.
+- **Broad Connection authorization**: Enabling a Connection authorizes all of its current and future
+  discovered tools — including writes — with no per-tool or per-call approval; OAuth scope expansion
+  still requires provider consent.
+- **Immutable Generations and sealed Grants**: Discovery publishes immutable Connection Generations
+  holding endpoint, catalogue digest, tool schemas, and `initialize` instructions. Credential Grants are
+  sealed under the deployment key ring and periodically re-sealed by `KeyRingMaintenance`
+  ([ADR 0127](0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)).
+  Publication affects future Runs only; generation metadata stays until no retained Run pins it
+  (`Connections.maintain` collects unpinned metadata and expired flows), while retired credentials erase
+  immediately.
+- **Atomic Run pinning**: Answer acceptance atomically writes normalized Run Connection Bindings
+  (`dlightrag_answer_connection_pins`, via `PGConnectionPinWriter`) to each selected generation and
+  pins the same tool definitions in `AgentRunPlan`. Execution restores them through
+  `agent_modules/connections/module.py` and a host-injected `ConnectionToolResolver`, handing the harness
+  ordinary, secret-free `AgentTool`s (`engine/agent/run/bindings.py`). Hot-plug internals stay private to
+  Connections.
 
-The hot-plug mechanics (heads, generations, change notification) stay private to Connections. The one seam a second consumer has proved is the singleton-row compare-and-swap head, `RevisionedHeadStore` (`adapters/postgres/revisioned_head.py`), which the model bindings and the model catalogue use ([ADR 0127](0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)); Connections do not. Models, Skills, Memory, and other integrations keep their existing owners.
+### 2. Linearized Pre-Dispatch Authority Gate and Effect Integrity
 
-See the [Personal MCP Connections contract](../personal-mcp-connections.md) and [canonical vocabulary](../domain-language.md).
+- **Zero-I/O revocation gate**: Disable, deletion, and Grant revocation are re-verified immediately
+  before network I/O at a database-linearized gate (`dispatch_gate`). A gate that commits first is in
+  flight; a revoke that commits first permits zero external network I/O.
+- **OAuth preflight and single effect authority**: OAuth refresh uses a Grant-leased token-only preflight
+  followed by the full effect gate so SDK authentication never silently replays a foreground effect.
+  Existing Effect Intent/Settlement, never-replay semantics, Run/Child leases, fencing, and cancellation
+  remain the sole durable effect authority — there is no `InvocationPermit` table or second runtime.
 
-## Considered options
+### 3. Flat Whole-Catalogue Tool Declaration and Visible Cost
 
-- **Global admin catalogue:** rejected because it grants one deployment-wide surface rather than representing each user's external account authorization.
-- **Universal plugin/protocol framework:** rejected because MCP is the only real consumer and a driver registry would expose speculative, shallow abstractions.
-- **Mutable current catalogue at execution:** rejected because recovery could silently change tool definitions or external identity.
-- **A second durable permit/runtime:** rejected because existing pending-effect, fencing, cancellation, and never-replay semantics already own uncertain effects.
+- **Declare every pinned tool whole**: Every enabled Connection's pinned tools
+  (`mcp__<connection>__<tool>`) are declared flat on every provider request. There is no `search_tools`
+  meta-tool, no progressive tool deferral, no per-Run declaration budget, and no per-tool filtering: the
+  model always sees every authorized tool, and the byte-stable tool array preserves provider prefix
+  caching ([ADR 0015](0015-prompt-prefix-stability-and-cache-anchored-accounting.md)). The size is bounded
+  at the owner instead: enabling a Connection past `max_enabled_tools` is refused
+  ([Connection policy](../personal-mcp-connections.md)).
+- **Transparent declaration cost**: The Connections projection computes `tool_count` and
+  `declaration_tokens` (using the runtime token estimator over the catalogue's tool definitions, shown
+  even while disabled). The Connection enable switch is the sole product control; acceptance measures the
+  full declared tool array against model capacity and refuses overfull Runs before admission rather than
+  truncating definitions.
 
-## Consequences
+### 4. On-Demand MCP Resource Tools
 
-Every owner/FK path includes owner identity; every owner is eligible in every authentication mode, and `none` and `simple` admit every caller as the one deployment owner. A Connection authorizes all of its current and future discovered tools, including possible writes, with no per-tool or per-call approval; OAuth scope expansion still requires provider consent.
+Any Run with at least one enabled Connection holding a published catalogue (and an active Grant where
+named) composes one shared set of three read-only, replayable tools across all Connections:
+`mcp_list_resources`, `mcp_list_resource_templates` and `mcp_read_resource`. Binary resources are
+described, never passed as raw bytes.
 
-Pins preserve local definitions, not remote code/data, availability, or external isolation. Product network, transport, quota, and secret policies may deny an otherwise authorized call but can never grant user authority. Generation metadata stays until no retained Run pins it; a retired credential is erased without waiting for that. The transport is Streamable HTTP only: there is no deployment-declared outbound MCP and no stdio Connection. OAuth refresh uses a Grant-leased SDK token-only preflight followed by the complete effect gate, rather than letting SDK authentication replay a foreground effect. Writer maintenance (`Connections.maintain`) collects only unpinned metadata and expired authorization flows; re-sealing Grants under the active key belongs to the writer's key-ring upkeep (`KeyRingMaintenance` in `application/key_ring_maintenance.py`), shared with the other sealed consumers. See the contract for operational limits.
+- **Token addressing and live execution**: a tool names a Connection by the readable token the prompt
+  lists, never a raw id. Each call opens a fresh session with no resource cache, under the Connection's
+  transport, header, redaction and result-size policies.
+- **Live authority gate and watcher**: every call verifies the pinned generation's endpoint and catalogue
+  digest, the enabled and consented head, the Grant and the Run or Child fence, and a watcher cancels an
+  in-flight read on revocation or lease loss. Returned content is live, never pinned into the generation.
+
+The tool arguments and result contract are in
+[Personal MCP Connections](../personal-mcp-connections.md).
+
+### 5. Pinned and Attributed Server Instructions
+
+- **Bounded capture**: Discovery captures the server's `initialize` `instructions` text on the immutable
+  generation, bounded by `answer.agent.connections.max_instruction_bytes` (default 32 KiB, range 1–128
+  KiB). Exceeding the bound rejects the catalogue candidate whole without truncation; prepared inputs
+  enforce a 128 KiB ceiling; credentials are redacted and whitespace-only text is omitted.
+- **Reference framing**: Pinned instructions are sent as a separate reference message ahead of the transcript
+  (after the system prompt) — never as system prompt prose — naming available resource Connection tokens, declaring the
+  block non-authoritative data, and wrapping each server's text in `[External server guidance — <label>]`
+  … `[End external server guidance — <label>]`. Children inheriting neither Connection nor resource tools
+  omit external guidance.
+
+## Consequences & Boundaries
+
+- **Operational guarantees**: Recovery always reconstructs the exact tool schemas and server instructions
+  pinned at acceptance while revoking a Connection or Grant stops subsequent network dispatch
+  immediately; Settings exposes declaration token cost upfront and server documentation loads on demand
+  without bloating every turn.
+- **Trade-offs and limits**: Large enabled catalogues pay their full declaration token cost on every
+  request; server instructions are remote-authored text whose prompt-injection risk is mitigated by
+  attribution and reference framing rather than eliminated; product network, transport, quota, and secret
+  policies may deny an authorized call but never grant user authority.
+- **Non-goals**: Global admin MCP catalogues, stdio or deployment-declared outbound MCP, progressive
+  `search_tools` deferral, MCP prompts and apps, resource subscriptions, and discovery-time resource
+  pinning.

@@ -836,7 +836,7 @@ export const templates: Record<
   'chatFeature.earlierSubmissionRetryable': '请先重试、编辑或放弃之前的消息。',
   'chatFeature.earlierSubmissionEditable': '请先编辑或放弃之前的消息。',
   'chatFeature.unexpectedConversation': '该回答被接收至意外会话。',
-  'chatFeature.connectionError': '连接出错，请重试。',
+  'chatFeature.stopFailed': 'Run 未能停止，请重试。',
   'chatFeature.phase.preparing': '正在准备…',
   'chatFeature.phase.working': '正在处理…',
   'chatFeature.phase.generating': '正在生成回答…',
@@ -1603,6 +1603,8 @@ export const templates: Record<
 
   // Answer presentation
   'answerPresentation.publicationWarning': '部分请求的文件未能发布。',
+  'answerPresentation.endedEarlyLoop': '这次回答是提前收尾的：代理一直在重复同样的步骤，没有得到新的结果。',
+  'answerPresentation.endedEarlyTurns': '这次回答是提前收尾的：本次运行已达到步数上限。',
   'answerPresentation.visualEvidenceAria': '视觉证据',
   'answerPresentation.visualEvidence': '视觉证据',
   'answerPresentation.referencesAria': '引用来源',

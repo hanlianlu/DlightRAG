@@ -151,6 +151,7 @@
     "artifact_outcome": {
       "status": "complete",
       "issues": []
-    }
+    },
+    "ended_early": null
   }
 }

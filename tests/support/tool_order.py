@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """How a Run shape is composed, as a record: the declared and bound tool names in order, the plan's
-digest, and the hashes of the prompt and reference message a Session of it sends (ADR 0124).
+digest, and the hashes of the prompt and reference message a Session of it sends (ADR 0001).
 
 The core's record and the vertical's are made by the same functions over different shapes, so the
 core's is the same in every tree and the vertical's exists only where the vertical does.

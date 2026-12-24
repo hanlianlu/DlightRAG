@@ -10,7 +10,7 @@ import {ANSWER_PHASE_LABELS, answerPhaseLabel} from '../lib/turn-projection.ts';
 import {applyToolEvent, toolStatusText} from '../lib/tool-events.ts';
 import {setLanguagePreference} from '../i18n/locale.ts';
 import {toolDisplay} from '../lib/tool-display.ts';
-import {attachmentStore, continuationDescriptor, conversationStore, conversationWire, originalRevokeObjectURL, policy, presentation, restoreChatFeatureFixtures, settle, storedTurn, submissions} from '../testing/chat-feature.ts';
+import {attachmentStore, continuationDescriptor, conversationStore, conversationWire, openRunStream, originalRevokeObjectURL, policy, presentation, restoreChatFeatureFixtures, settle, storedTurn, submissions} from '../testing/chat-feature.ts';
 import {chooseFiles, waitFor} from '../testing/dom.ts';
 import {followConversationView} from '../testing/conversation-view.ts';
 import './chat-composer.ts';
@@ -105,6 +105,7 @@ function presentationWire(presentation: AnswerPresentation): Record<string, unkn
         resource_id: issue.resourceId,
       })),
     },
+    ended_early: presentation.endedEarly ?? null,
   };
 }
 
@@ -332,6 +333,7 @@ it('redraws a running turn\'s status line in the language the reader switches to
     runId: 'run-activity',
     state: 'streaming',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation: null,
     usage: {},
@@ -372,6 +374,7 @@ it('keeps the words of a streaming answer out of the live log, and lets the stat
     runId: 'run-quiet',
     state: 'streaming',
     streamText: 'The answer so far',
+    lastEventSequence: 0,
     processEntries: [],
     presentation: null,
     usage: {},
@@ -512,6 +515,7 @@ it('maps and renders every reconnect state with one visible status and action', 
     runId: `run-${cancelRequested ? 'stopping' : 'running'}`,
     state: 'retryable',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation: null,
     usage: {},
@@ -1548,6 +1552,7 @@ it('renders a named, timed tool trace and ticks only while a row is running', as
     runId: 'run-trace',
     state: 'streaming',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: entries(rows),
     presentation: null,
     usage: {},
@@ -1603,6 +1608,7 @@ it('marks a browsing Run with a host the reader can open the live browser from',
     runId: 'run-live',
     state: 'streaming',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation: null,
     usage: {},
@@ -1673,4 +1679,233 @@ it('says what a settled Run spent, and never repeats the source count', async ()
   // answer cites, so the count is not said twice.
   expect(list.querySelector('[data-run-usage]')!.textContent?.trim()).to.equal('1.5K tokens');
   expect(list.querySelector('[data-turn-id="turn-1"]')?.textContent).to.not.contain('sources');
+});
+
+it('shows a running answer\'s text and steps once after the reader leaves its conversation and returns', async () => {
+  const running: ConversationTurn = {
+    ...storedTurn(), turnId: 'turn-leave', answerRunId: 'run-leave', status: 'running', presentation: null,
+  };
+  const run = openRunStream(
+    'event: tool_start\ndata: {"tool_name":"retrieve","call_id":"call-1"}',
+    'event: tool_end\ndata: {"tool_name":"retrieve","call_id":"call-1","outcome":"succeeded"}',
+    'event: memory_operation_settled\ndata: {"operation":"remember","outcome":"changed","change_id":"change-1","live":true}',
+    'event: token\ndata: "The first half"',
+  );
+  window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => (
+    Promise.resolve(String(input).endsWith('/events') ? run.respond(init) : new Response('{}', {status: 503}))
+  )) as typeof fetch;
+  conversationStore.adoptCreatedConversation({
+    conversationId: 'leave', title: 'Leave', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
+    forkedFromConversationId: null, forkedFromTitle: null, schedule: null,
+  });
+  const feature = document.createElement('dl-chat-feature') as DlChatFeature;
+  const announced: string[] = [];
+  feature.addEventListener('dl-chat-memory-operation', (event) => {
+    announced.push((event as CustomEvent<MemoryOperationEvent>).detail.changeId ?? '');
+  });
+  const view = {kind: 'ready' as const, conversationId: 'leave', lineage: null, history: [running]};
+  feature.view = view;
+  document.body.appendChild(feature);
+  await waitFor(() => feature.turns[0]?.streamText === 'The first half');
+
+  feature.detachRun();
+  feature.view = {kind: 'ready', conversationId: 'elsewhere', lineage: null, history: []};
+  await settle(feature);
+  feature.view = {...view, history: [running]};
+  await waitFor(() => (feature.turns[0]?.streamText.length ?? 0) > 0);
+  await settle(feature);
+
+  expect(feature.turns[0]?.streamText).to.equal('The first half');
+  expect(feature.turns[0]?.toolRows.map((row) => row.callId)).to.deep.equal(['call-1']);
+  expect(feature.turns[0]?.processEntries.map((entry) => entry.kind)).to.deep.equal(['tool']);
+  expect(announced, 'the replay does not announce the memory change again').to.deep.equal(['change-1']);
+  feature.detachRun();
+});
+
+/** A chat following a running turn whose stream stays open, with the first words already on show. */
+async function followingAnOpenStream(name: string): Promise<{
+  feature: DlChatFeature;
+  run: ReturnType<typeof openRunStream>;
+  view: Extract<DlChatFeature['view'], {kind: 'ready'}>;
+}> {
+  const running: ConversationTurn = {
+    ...storedTurn(), turnId: `turn-${name}`, answerRunId: `run-${name}`, status: 'running', presentation: null,
+  };
+  const run = openRunStream('event: token\ndata: "The first half"');
+  window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => (
+    Promise.resolve(String(input).endsWith('/events') ? run.respond(init) : new Response('{}', {status: 503}))
+  )) as typeof fetch;
+  const feature = document.createElement('dl-chat-feature') as DlChatFeature;
+  const view = {kind: 'ready' as const, conversationId: name, lineage: null, history: [running]};
+  feature.view = view;
+  document.body.appendChild(feature);
+  await waitFor(() => feature.turns[0]?.streamText === 'The first half');
+  return {feature, run, view};
+}
+
+it('follows a Run again from its start when its conversation is loaded again in place', async () => {
+  const {feature, run, view} = await followingAnOpenStream('reload');
+
+  feature.view = {kind: 'loading'};
+  await settle(feature);
+  expect(run.readings[0]?.aborted, 'no turn is left to follow it for').to.equal(true);
+
+  feature.view = {...view};
+  await waitFor(() => (feature.turns[0]?.streamText.length ?? 0) > 0);
+  expect(feature.turns[0]?.streamText).to.equal('The first half');
+  feature.detachRun();
+});
+
+it('never writes a replay over an answer that history says is finished', async () => {
+  const {feature, run, view} = await followingAnOpenStream('finished');
+  const announced: ChatRunActivityDetail[] = [];
+  feature.addEventListener('dl-run-activity', (event) => {
+    announced.push((event as CustomEvent<ChatRunActivityDetail>).detail);
+  });
+  const notices = feature.handles.memoryNotices;
+  const originalWatch = notices.watch;
+  const watched: string[] = [];
+  notices.watch = (runId) => { watched.push(runId); };
+
+  try {
+    feature.view = {
+      ...view,
+      history: [{...storedTurn(), turnId: 'turn-finished', answerRunId: 'run-finished'}],
+    };
+    await settle(feature);
+
+    expect(run.readings[0]?.aborted, 'the stream is not read to its end').to.equal(true);
+    expect(announced).to.deep.equal([{runId: 'run-finished', events: []}]);
+    expect(watched).to.deep.equal(['run-finished']);
+    expect(feature.turns[0]?.state).to.equal('succeeded');
+    expect(feature.turns[0]?.streamText).to.equal('');
+  } finally {
+    notices.watch = originalWatch;
+  }
+});
+
+/** A chat following one running turn over a network the test breaks and mends, and what it asked of the server. */
+function followingOverABrokenNetwork(name: string): {
+  feature: DlChatFeature;
+  asked: string[];
+  mend: () => void;
+  restore: () => void;
+} {
+  const running: ConversationTurn = {
+    ...storedTurn(), turnId: `turn-${name}`, answerRunId: `run-${name}`, status: 'running', presentation: null,
+  };
+  const originalSetTimeout = window.setTimeout;
+  // The pauses between tries run at once.
+  window.setTimeout = ((handler: TimerHandler) => originalSetTimeout(handler, 0)) as typeof window.setTimeout;
+  const asked: string[] = [];
+  let mended = false;
+  window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    // The composer's own reads go by; what counts is what is asked of the Run, and any answer sent.
+    if (url.includes('/web/api/runs/') || url.endsWith('/web/api/answer')) asked.push(`${init?.method ?? 'GET'} ${url}`);
+    if (!url.endsWith('/events') || !mended) return Promise.reject(new TypeError('Failed to fetch'));
+    return Promise.resolve(new Response(
+      `id: 1\nevent: done\ndata: ${JSON.stringify({status: 'cancelled', presentation: null})}\n\n`,
+      {status: 200, headers: {'Content-Type': 'text/event-stream'}},
+    ));
+  }) as typeof fetch;
+  conversationStore.adoptCreatedConversation({
+    conversationId: name, title: name, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
+    forkedFromConversationId: null, forkedFromTitle: null, schedule: null,
+  });
+  const feature = document.createElement('dl-chat-feature') as DlChatFeature;
+  feature.view = {kind: 'ready', conversationId: name, lineage: null, history: [running]};
+  document.body.appendChild(feature);
+  return {
+    feature,
+    asked,
+    mend: () => { mended = true; },
+    restore: () => { window.setTimeout = originalSetTimeout; },
+  };
+}
+
+it('keeps a Run through an outage longer than its tries while offline, and continues it without asking again', async () => {
+  let online = false;
+  Object.defineProperty(navigator, 'onLine', {configurable: true, get: () => online});
+  const chat = followingOverABrokenNetwork('offline');
+  try {
+    await waitFor(() => chat.asked.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(chat.asked, 'no try is spent while the browser is offline').to.have.length(1);
+    expect(chat.feature.turns[0]?.state).to.equal('pending');
+
+    online = true;
+    chat.mend();
+    window.dispatchEvent(new Event('online'));
+
+    await waitFor(() => chat.feature.turns[0]?.state === 'cancelled');
+    expect(chat.asked).to.deep.equal([
+      'GET /web/api/runs/run-offline/events',
+      'GET /web/api/runs/run-offline/events',
+    ]);
+  } finally {
+    Reflect.deleteProperty(navigator, 'onLine');
+    chat.restore();
+  }
+});
+
+it('offers Reconnect, never Retry, when the connection is given up, and reconnects when the network returns', async () => {
+  const chat = followingOverABrokenNetwork('given-up');
+  try {
+    await waitFor(() => chat.feature.turns[0]?.state === 'retryable');
+    await settle(chat.feature);
+    expect(chat.feature.querySelector('[data-reconnect-state="running"]') !== null).to.equal(true);
+    expect(chat.feature.querySelector('[aria-label="Retry this message"]') === null).to.equal(true);
+    expect(chat.asked.at(-1)).to.equal('GET /web/api/runs/run-given-up');
+
+    chat.mend();
+    window.dispatchEvent(new Event('online'));
+
+    await waitFor(() => chat.feature.turns[0]?.state === 'cancelled');
+    expect(chat.asked.filter((request) => request.endsWith('/web/api/answer'))).to.deep.equal([]);
+  } finally {
+    chat.restore();
+  }
+});
+
+it('offers Retry on a Run the server says has failed, and says when a stop did not get through', async () => {
+  const running: ConversationTurn = {
+    ...storedTurn(), turnId: 'turn-failed', answerRunId: 'run-failed', status: 'running', presentation: null,
+  };
+  let fail!: () => void;
+  window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === 'DELETE') return Promise.reject(new TypeError('Failed to fetch'));
+    if (!String(input).endsWith('/events')) return Promise.resolve(new Response('{}', {status: 503}));
+    return Promise.resolve(new Response(new ReadableStream<Uint8Array>({
+      start(stream): void {
+        fail = () => {
+          stream.enqueue(new TextEncoder().encode('id: 1\nevent: error\ndata: {"message":"The Run failed."}\n\n'));
+          stream.close();
+        };
+        init?.signal?.addEventListener('abort', () => stream.error(new DOMException('Aborted', 'AbortError')), {once: true});
+      },
+    }), {status: 200, headers: {'Content-Type': 'text/event-stream'}}));
+  }) as typeof fetch;
+  conversationStore.adoptCreatedConversation({
+    conversationId: 'failed', title: 'Failed', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
+    forkedFromConversationId: null, forkedFromTitle: null, schedule: null,
+  });
+  const feature = document.createElement('dl-chat-feature') as DlChatFeature;
+  const toasts: string[] = [];
+  feature.addEventListener('dl-toast-request', (event) => {
+    toasts.push((event as CustomEvent<{message: string}>).detail.message);
+  });
+  feature.view = {kind: 'ready', conversationId: 'failed', lineage: null, history: [running]};
+  document.body.appendChild(feature);
+  await waitFor(() => typeof fail === 'function');
+
+  feature.querySelector('dl-chat-composer')!.dispatchEvent(new CustomEvent('dl-composer-cancel', {bubbles: true}));
+  await waitFor(() => toasts.length === 1);
+  expect(toasts).to.deep.equal(['The Run was not stopped. Try again.']);
+
+  fail();
+  await waitFor(() => feature.turns[0]?.state === 'failed');
+  await settle(feature);
+  expect(feature.querySelector('[aria-label="Retry this message"]') !== null).to.equal(true);
+  feature.detachRun();
 });

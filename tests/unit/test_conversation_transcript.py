@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A conversation's record as text, the way every reader is shown it (ADR 0019, ADR 0061)."""
+"""A conversation's record as text, the way every reader is shown it (ADR 0019, ADR 0046)."""
 
 from __future__ import annotations
 

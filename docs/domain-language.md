@@ -2,7 +2,7 @@
 
 DlightRAG is a durable agent — frontier RAG and memory in one runtime — joining reusable AI, agent, and corpus capabilities without merging their ownership.
 
-> **Scope of this vocabulary**: This document defines **38 canonical cross-subsystem concepts** — **15 Core Concepts** that describe the whole product, followed by **23 Cross-Subsystem Concepts** shared across multiple layers. Single-subsystem implementation mechanics (connection versioning, memory storage internals, browser streaming state, resource acquisition enums, and lease recovery fields) live in their owning subsystem documents; see [Where Subsystem-Internal Terms Live](#where-subsystem-internal-terms-live).
+> **Scope**: the concepts below are shared across subsystems; **Core Vocabulary** describes the whole product. Single-subsystem mechanics (connection versioning, memory storage, browser streaming state, acquisition modes, lease recovery) live in their owning documents; see [Where Subsystem-Internal Terms Live](#where-subsystem-internal-terms-live).
 
 ## Core Vocabulary (15 Concepts)
 
@@ -19,31 +19,31 @@ The owner-scoped durable parent-linked Entry Tree (`UserMessage`, `AssistantMess
 _Avoid_: Answer Run, linear journal, thread
 
 **Agent Harness**:
-The Engine owner that runs a Run, in two parts: the Kernel (Session, Plan, tools, Skills, environment) and the Run layer (the Module contract and composer, executor parts, Child Sessions, orchestrator, and Run substrate). It names no product, no Module, and no RAG; Modules plug into its contract and Answer composes a Run's executor from it.
+The Engine owner that runs a Run, in two parts: the Kernel (Session, Plan, tools, Skills, environment, Inquiry) and the Run layer (the Module contract and composer, executor parts, Child Sessions, orchestrator, and Run substrate). It names no product, no Module, and no RAG; Modules plug into its contract and Answer composes a Run's executor from it.
 _Avoid_: agent framework, orchestrator (one part of it), RunRuntime (the durable lifecycle library beside it)
+
+**Inquiry**:
+One question with a typed answer, put to a model on the Kernel's own loop by code that has no Run. Its Session is held in memory and gone with the answer; it has no owner, Module, Skill or environment ([ADR 0135](adr/0135-a-question-asked-outside-a-run-goes-through-an-inquiry-on-the-kernels-own-loop.md)).
+_Avoid_: Answer Run, Child Session, background agent
 
 **Agent Module**:
 One in-process capability an Answer Run may hold behind one contract: admission pins its dependencies, declaration provides its tools and prompt sections, and execution binds them to Run services. Modules are compiled inside one image — not discovered, hot-loaded, or isolated plugins. What the harness owns beside its Modules (the Run substrate) is not a Module.
 _Avoid_: plugin, extension, Agent Skill
 
 **Agent Skill**:
-A progressively disclosed `SKILL.md` package served under a kebab-case name (at most 64 characters) from built-ins, the operator-global root, or one owner's published skills. Tier precedence is strict: built-in overrides global, global overrides owner ([ADR 0047](adr/0047-a-skill-name-belongs-to-the-tier-that-owns-it.md)); owners may disable their own Skills (`.disabled`), freeing the name for no higher tier. `load_skill` copies files (apart from a declared `kit`, laid down by `materialize_skill`) read-only into `skills/<name>/` inside the Run's Agentspace, which is never carried across Runs, and the framework never executes Skill code.
-
-Skill verification follows **two layers** — never silent post-hoc blocking:
-1. **In-loop check** (while the Run can still fix it): declared `required_reads` (typically short gate cards, verified via full-document `read` coverage in the Session), optional `source_access` recording, and `attach_artifact` preview / verifier feedback ([ADR 0057](adr/0057-a-skill-names-what-a-run-must-read.md)).
-2. **Post-delivery attestation & seal** (what ships to readers): the Run-derived `attestation` record (`attested` / `unattested` / `unknown`, with `required_reads_missing` beside it as evidence, never withholding files) and an optional `sealed_artifact` byte-level gate (`sealed` / `unsealed` / `none`, the only place unsealed bytes are withheld or labeled unsealed) ([ADR 0058](adr/0058-a-skill-declares-the-verifier-of-its-delivery.md)).
+A progressively disclosed `SKILL.md` package under a kebab-case name (at most 64 characters) from the built-ins, the operator-global root, or one owner's published Skills. Built-in names override global, which override owner ([ADR 0046](adr/0046-a-skills-documents-are-its-authors-to-publish.md)); an owner may turn off their own Skill. `load_skill` copies its files (a declared `kit` is laid down by `materialize_skill`) read-only into `skills/<name>/` in the Run's Agentspace, which is not carried across Runs, and the framework never executes Skill code. Skill verification has two layers, an in-loop check while the Run can still fix it and an attestation and seal on what ships ([ADR 0057](adr/0057-a-skill-names-what-a-run-must-read.md)).
 _Avoid_: Profile Memory, marketplace plugin, Agent Module
 
 **Child Session**:
-A first-class asynchronous Agent Session spawned inside one parent Answer Run via `spawn_agent`, with explicit parent/call lineage, bounded depth and concurrency, pinned model/tools/budget, and an independently renewed lease. A Child inherits capability, never Run authority — it holds `ask_parent` and lacks roster controls, Goals, Schedules, durable owner Memory writes, cross-conversation sends, and Artifact publication ([ADR 0025](adr/0025-a-child-inherits-capability-not-authority.md)).
+A first-class asynchronous Agent Session spawned inside one parent Answer Run via `spawn_agent`, with explicit parent/call lineage, bounded depth and concurrency, pinned model/tools/budget, and an independently renewed lease. A Child inherits capability, never Run authority — it holds `ask_parent` and lacks roster controls, Goals, Schedules, durable owner Memory writes, cross-conversation sends, and Artifact publication ([ADR 0019](adr/0019-turn-accurate-forking-and-the-carry-point.md)).
 _Avoid_: child run, detached job, background swarm
 
 **Agentspace**:
-The model-visible filesystem carried across the Runs of a conversation, leaving a restorable snapshot when each Run settles ([ADR 0075](adr/0075-workspace-names-the-corpus-and-agentspace-names-the-agents-files.md)). Each execution attempt mounts a dedicated filesystem generation (epoch) and observes its current inventory; recovery copies a stable observation rather than executing in an interrupted directory. A Resource never appears as a file in Agentspace until `materialize` copies it.
+The model-visible filesystem carried across the Runs of a conversation, leaving a restorable snapshot when each Run settles ([ADR 0008](adr/0008-lightrag-owned-corpus-storage-composition.md)). Each execution attempt mounts a dedicated filesystem generation (epoch) and observes its current inventory; recovery copies a stable observation rather than executing in an interrupted directory. A Resource never appears as a file in Agentspace until `materialize` copies it.
 _Avoid_: Corpus Workspace, bare workspace, sandbox
 
 **Resource**:
-An Answer-scoped attachment, public HTTP(S) source, spilled tool output, or registered Published Artifact addressed by a durable Resource Handle and backed by immutable content-addressed Blobs ([Resource reading](resource-reading.md)). Later Runs in the same Session may adopt an earlier Run's Resource on first use. Public Web sources are admitted with independent origin and acquisition mode (`direct_fetch`, rendered read `browser_render`, `browser_capture`, or `browser_download`); `materialize` copies original bytes or extracted Markdown into Agentspace as mutable non-citable working data; viewed pixels held by a Run are placed via `![label](evidence:<resource id>)` as non-citable observations; and `source_access` records how far a Session reached each public source (`read`, `copied`, or `excerpt`) without acting as a gate.
+An Answer-scoped attachment, public HTTP(S) source, spilled tool output or Published Artifact, addressed by a durable Resource Handle and backed by immutable content-addressed Blobs ([Resource reading](resource-reading.md)). Later Runs of the Session may adopt it on first use; `materialize` copies its bytes or extracted Markdown into Agentspace as non-citable working data.
 _Avoid_: MCP Resource (a live remote server URI), Agentspace file, Corpus document
 
 **Evidence**:
@@ -51,50 +51,24 @@ Citable, run-scoped source material with durable identity and provenance: a type
 _Avoid_: Compaction Summary, agent prose, Held Image, Session Note
 
 **Published Artifact**:
-An optional owner-visible, run-scoped output surface authorized via `attach_artifact` for a settled Agentspace file (plus its validated transitive `artifact:` dependencies) and committed by fenced terminal publication without exposing Agentspace paths ([ADR 0052](adr/0052-a-deliverable-carries-what-it-was-built-from.md)). Publication also registers the artifact as a Session Resource (`artifact-<hash>`), allowing later turns to read and publish new immutable versions.
+An optional owner-visible, run-scoped output surface authorized via `attach_artifact` for a settled Agentspace file (plus its validated transitive `artifact:` dependencies) and committed by fenced terminal publication without exposing Agentspace paths ([ADR 0038](adr/0038-an-interactive-report-is-built-by-a-toolkit.md)). Publication also registers the artifact as a Session Resource (`artifact-<hash>`), allowing later turns to read and publish new immutable versions.
 _Avoid_: Answer (default terminal prose), Spill, unattached Agentspace file
 
 **Memory Record**:
-An owner-scoped, non-citable remembered item (`preference`, `fact`, or `experience`) recalled across conversations ([ADR 0045](adr/0045-profile-memory-is-maintained-per-session-and-owned-across-them.md)). Records written by a Session Memory Pass may carry a host-verified verbatim **quote** from the owner's turn (at most 120 characters) and, for an `experience`, a Skill **scope** restricting recall to conversations where that Skill is loaded ([ADR 0133](adr/0133-an-experience-carries-the-skill-it-was-learned-in-and-stands-only-where-that-skill-is-loaded.md)). Never Evidence and never a citation source.
+An owner-scoped, non-citable remembered item (`preference`, `fact` or `experience`) recalled across conversations ([ADR 0045](adr/0045-profile-memory-is-maintained-per-session-and-owned-across-them.md)). A Session Memory Pass may give it a host-verified **quote** of the owner's words and, for an `experience`, a Skill **scope**. Never Evidence.
 _Avoid_: Session Note, Compaction Summary, Evidence, Artifact
 
 **Goal**:
-The single durable objective an Agent Session carries across bounded **Goal Rounds** (`active`, `paused`, `blocked`, `complete`). While `active` with rounds remaining, the harness automatically admits the next round — including across process restarts via goal recovery — continuing the Session's committed Agentspace, notes, and history. Pause immediately cancels any running goal round; the Agent decides completion, gated only by any declared `sealed_artifact` not yet attested ([ADR 0077](adr/0077-goal-mode-continues-automatically-and-pause-stops-the-running-round.md)).
+The single durable objective an Agent Session carries across bounded **Goal Rounds** (`active`, `paused`, `blocked`, `complete`). While `active` with rounds remaining, the harness automatically admits the next round — including across process restarts via goal recovery — continuing the Session's committed Agentspace, notes, and history. Pause immediately cancels any running goal round; the Agent decides completion, gated only by any declared `sealed_artifact` not yet attested ([ADR 0007](adr/0007-unified-durable-runs-and-execution-lanes.md)).
 _Avoid_: todo, plan, objective stack
 
 **Schedule**:
-An owner's durable record of a turn to start on the clock (recurring wall-clock cron in an IANA zone, or one instant), with the database as its queue ([ADR 0103](adr/0103-a-schedule-starts-a-run-on-the-clock-and-the-database-is-its-queue.md)). Each slot produces at most one **Fire** (`pending`, `started`, `succeeded`, `failed`, `cancelled`, `refused`, `skipped_*`, `missed`, or `check_failed`), or runs an optional zero-token sandbox **Check Command** that triggers a Run only when it prints output. A succeeded scheduled turn in a single-conversation Schedule that called neither `flag_for_owner` nor a check trigger settles as a **Quiet Turn**. A Schedule acts with its owner's current authority (subject to Standing), may start a Goal per fire when given a round cap, and may be marked **independent** of other conversations.
+An owner's durable record of a turn to start on the clock (a cron in an IANA zone, or one instant), with the database as its queue ([ADR 0007](adr/0007-unified-durable-runs-and-execution-lanes.md)). Each slot produces at most one **Fire**, or runs an optional sandbox **Check Command** that starts a Run only when it prints output. A Schedule acts with its owner's current authority (subject to Standing), may start a Goal per Fire, and may be **independent** of other conversations. [Run runtime](run-runtime.md#schedules) owns the Fire states and the **Quiet Turn**.
 _Avoid_: external cron job, service account
 
 **Notice**:
-A typed, PostgreSQL-backed pointer at something requiring a person's attention (paused Schedule, `flag_for_owner` note, blocked Goal, broken Personal Connection, unavailable models, or operator announcement), rendered in the reader's locale from typed parameters rather than stored prose ([ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md)). Each Notice has a registered **Notice type**, severity (`info`, `action`, `alert`), and **Audience** (one owner or deployment administrators), deduplicates by key while open, and stays separate from the underlying record it points to.
+A typed, PostgreSQL-backed pointer at something requiring a person's attention (paused Schedule, `flag_for_owner` note, blocked Goal, broken Personal Connection, unavailable models, or operator announcement), rendered in the reader's locale from typed parameters rather than stored prose ([ADR 0042](adr/0042-runtime-policies-are-read-at-the-door-and-pinned-into-the-run.md)). Each Notice has a registered **Notice type**, severity (`info`, `action`, `alert`), and **Audience** (one owner or deployment administrators), deduplicates by key while open, and stays separate from the underlying record it points to.
 _Avoid_: alert (observability stack), notification (a Child Session's result), toast
-
-## Concept Map
-
-| Concept | Meaning | Reference |
-|---|---|---|
-| Corpus Workspace | Isolation unit for indexed data, metadata, files, and queries | this document |
-| Ingestion | One durable contract for local files, uploads, object storage, URLs, and SDK sources | [Interfaces](interfaces.md#ingestion) |
-| Retrieval | Durable Query-lane Run returning LightRAG mix, BM25, visual fusion, and reranked Evidence | [Retrieval and Answer](retrieval-answer.md) |
-| Run | Common durable lifecycle for Retrieval, Answer, and Corpus Mutation across all surfaces | [Run runtime](run-runtime.md) |
-| Answer Run | Query-lane Run in which the agent executes tools and produces an Answer | [Retrieval and Answer](retrieval-answer.md#the-answer-run) |
-| Agent Session | Owner-scoped durable parent-linked Entry Tree shared by a conversation's Answer Runs | this document |
-| Agent Harness | Engine owner that executes a Run and composes Modules | [Architecture](architecture.md#the-harness-the-modules-and-answer) |
-| Agent Module | In-process Run capability admitted at acceptance and bound to Run services | [Architecture](architecture.md#agent-modules) |
-| Agent Skill | Progressively disclosed `SKILL.md` package with two-layer verification | this document |
-| Child Session | First-class asynchronous subagent Session inside one parent Answer Run | [ADR 0025](adr/0025-a-child-inherits-capability-not-authority.md) |
-| Agentspace | Model-visible filesystem carried across a Session's Runs | [ADR 0075](adr/0075-workspace-names-the-corpus-and-agentspace-names-the-agents-files.md) |
-| Resource | Run-scoped attachment, Web source, spill, or Published Artifact addressed by Resource Handle | [Resource reading](resource-reading.md) |
-| Evidence | Citable, run-scoped source passage or graph row with durable provenance | this document |
-| Published Artifact | Owner-visible deliverable authorized via `attach_artifact` and committed at publication | this document |
-| Memory Record | Owner-scoped, non-citable preference, fact, or Skill-scoped experience across conversations | [ADR 0045](adr/0045-profile-memory-is-maintained-per-session-and-owned-across-them.md) |
-| Goal | Durable Session objective continued automatically across Goal Rounds | [ADR 0077](adr/0077-goal-mode-continues-automatically-and-pause-stops-the-running-round.md) |
-| Schedule | Durable clock-driven turn or sandbox Check Command queued in PostgreSQL | [Run runtime](run-runtime.md#schedules) |
-| Notice | Typed pointer in PostgreSQL for items needing an owner or administrator | [ADR 0131](adr/0131-what-needs-the-owner-is-a-typed-notice-kept-in-postgresql-shown-in-the-web-and-pushed-to-their-devices.md) |
-| Source | Durable provenance and download contract for an ingested corpus document | [Interfaces](interfaces.md#sources) |
-
----
 
 ## Cross-Subsystem Concepts
 
@@ -121,7 +95,7 @@ The exact state a Fork branches from: the Lane head and active Context Projectio
 _Avoid_: current Lane head, Agentspace snapshot
 
 **Effect Settlement**:
-The atomic durable commit of a validated tool operation (**Effect Intent**) together with its ordered result and host-owned updates. Adjacent calls to **Read-only Tools** (explicitly declared by the tool contract, never inferred from names or remote hints) execute concurrently and settle in source order; every other tool call executes alone as a barrier ([ADR 0029](adr/0029-read-only-calls-run-at-once-and-settle-in-source-order.md)).
+The atomic durable commit of a validated tool operation (**Effect Intent**) together with its ordered result and host-owned updates. Adjacent calls to **Read-only Tools** (explicitly declared by the tool contract, never inferred from names or remote hints) execute concurrently and settle in source order; every other tool call executes alone as a barrier ([ADR 0122](adr/0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)).
 _Avoid_: raw tool result, unverified side effect
 
 **Agent Effort**:
@@ -129,6 +103,14 @@ The caller-facing selector (`low | high | max`) for an Answer Run's answering ag
 _Avoid_: deployment reasoning default, Web Search effort
 
 ### Knowledge, Memory, Access, And Retention
+
+**Ingestion**:
+One durable contract for bringing local files, uploads, object storage, URLs and SDK sources into a Corpus Workspace ([Interfaces](interfaces.md#ingestion)).
+_Avoid_: import, sync job
+
+**Source**:
+The durable provenance and download contract of an ingested corpus document ([Interfaces](interfaces.md#sources)).
+_Avoid_: citation, Resource
 
 **Product Document**:
 One directly visible corpus consistency unit: a LightRAG document plus DlightRAG metadata/source locator, BM25 labels, retained source/sidecar effects, and enabled visual fusion, visible only while `_dlightrag_finalization_complete` is `true`. Shared graph summaries remain eventually consistent.
@@ -170,7 +152,7 @@ _Avoid_: Personal Connection, Chromium inside the application container
 
 ### Personal Connections
 
-Owner-bound remote Streamable-HTTP MCP integrations ([ADR 0012](adr/0012-personal-connections-and-hot-plug.md), [ADR 0062](adr/0062-mcp-tools-are-declared-whole-and-resources-read-on-demand.md)). Internal versioning, grant, catalogue, binding, epoch, server-instruction, and resource-read terms live in [Personal MCP Connections](personal-mcp-connections.md#connection-lifecycle-terms).
+Owner-bound remote Streamable-HTTP MCP integrations ([ADR 0012](adr/0012-personal-connections-and-hot-plug.md)). Internal versioning, grant, catalogue, binding, epoch, server-instruction, and resource-read terms live in [Personal MCP Connections](personal-mcp-connections.md#connection-lifecycle-terms).
 
 **Connection**:
 An owner's logical relationship to one remote MCP endpoint and external account context (plus non-secret endpoint headers). Enabling a Connection authorizes all of its current and future discovered tools for that owner's future Answer Runs.
@@ -182,11 +164,11 @@ _Avoid_: Resource (the Run's own Resource), Capability Catalogue entry
 
 ### Schedules
 
-See **Schedule** in [Core Vocabulary](#core-vocabulary-15-concepts) and [RunRuntime Schedules](run-runtime.md#schedules) for the full Fire state machine, sandbox **Check Command** rules, and **Quiet Turn** settlement (a succeeded clock-started turn in a single-conversation Schedule that did not call `flag_for_owner`).
+See **Schedule** in [Core Vocabulary](#core-vocabulary-15-concepts) and [Run runtime](run-runtime.md#schedules).
 
 ### Notices
 
-See **Notice** in [Core Vocabulary](#core-vocabulary-15-concepts) and [Interfaces Notices](interfaces.md#notices) for registered **Notice types**, **Audience** (`owner` vs deployment administrators), deduplication, and Web Push delivery.
+See **Notice** in [Core Vocabulary](#core-vocabulary-15-concepts) and [Interfaces](interfaces.md#notices).
 
 ### Configuration And Deployment
 
@@ -201,7 +183,7 @@ The single typed document assigning each chat role (`default`, `extract`, `keywo
 _Avoid_: model config, mutable role overrides
 
 **API Family**:
-The per-model provider wire of one invocation (`chat_completion` or `response` for OpenAI-compatible models; `interactions` for Gemini). It neither selects a provider/model nor grants remote state authority over an Agent Session ([ADR 0027](adr/0027-api-family-selects-the-provider-wire.md)).
+The per-model provider wire of one invocation (`chat_completion` or `response` for OpenAI-compatible models; `interactions` for Gemini). It neither selects a provider/model nor grants remote state authority over an Agent Session ([ADR 0127](adr/0127-model-connections-live-in-postgresql-sealed-under-the-key-ring-and-a-run-pins-the-bindings-revision-it-was-accepted-with.md)).
 _Avoid_: Provider, Model Profile, ZDR mode
 
 **Runtime Policy**:

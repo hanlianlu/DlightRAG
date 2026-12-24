@@ -18,6 +18,7 @@ import {AnswerSubmissionError} from '../api/web-command-error.ts';
 import type {AgentEffortOffer} from '../lib/agent-effort.ts';
 import {EMPTY_AGENT_EFFORT_OFFER} from '../lib/agent-effort.ts';
 import type {AttachmentPolicy} from '../lib/attachment-policy.ts';
+import {browserConnectivity} from '../lib/connectivity.ts';
 import {raise} from '../lib/dom.ts';
 import {goalWasWritten} from '../lib/goal-activity.ts';
 import {findWebCommand, type CommandInvocation} from '../lib/web-commands.ts';
@@ -129,6 +130,21 @@ export interface ChatRunActivityDetail {
   events: readonly AnswerRunEvent[];
 }
 
+/** A turn as history states it again. While neither has it finished, what its Run has shown on this page,
+ *  and the position it was read to, stay: history holds only the turn's identity and metadata. */
+function restatedTurn(stored: ChatTurnView, shown: ChatTurnView | undefined): ChatTurnView {
+  if (!shown || isTerminalTurnState(shown.state) || isTerminalTurnState(stored.state)) return stored;
+  const {
+    lastEventSequence, state, streamText, processEntries, presentation, usage, error, activity,
+    cancelRequested, steeringMessages, toolRows,
+  } = shown;
+  return {
+    ...stored,
+    lastEventSequence, state, streamText, processEntries, presentation, usage, error, activity,
+    cancelRequested, steeringMessages, toolRows,
+  };
+}
+
 /** The turn as the reader sees it the moment they send it, before the server has accepted anything. */
 function optimisticTurn(
   submissionId: string,
@@ -150,6 +166,7 @@ function optimisticTurn(
       label: item.file.name,
     })),
     runId: '',
+    lastEventSequence: 0,
     state: 'pending',
     streamText: '',
     processEntries: [],
@@ -213,6 +230,8 @@ export class DlChatFeature extends LightElement {
   #submissionTurnId: string | null = null;
   readonly #continuation = new LatestRequest();
   #pendingResume: {conversationId: string; stored: ConversationTurn} | null = null;
+  /** Turns on show that history has since stated as ended, held until `updated()` announces each end. */
+  readonly #settledByHistory: {shown: ChatTurnView; stored: ChatTurnView}[] = [];
   #scrollRequest = 0;
   #announcedActive = false;
   #announcedHasMessages: boolean | null = null;
@@ -223,6 +242,7 @@ export class DlChatFeature extends LightElement {
   /** Whether the conversation has a live Run the server knows about, followed here or not. */
   #conversationLive = false;
   #stopRunActivity: (() => void) | null = null;
+  #stopConnectivity: (() => void) | null = null;
   #attachRequested = false;
 
   constructor() {
@@ -239,10 +259,7 @@ export class DlChatFeature extends LightElement {
     this.messages = [];
     this.runRevision = 0;
     this.independentChoice = false;
-    this.#runController = new RunController({
-      onStateChange: () => this.#runStateChanged(),
-      cursorStore: () => this.handles.answerEventCursors,
-    });
+    this.#runController = new RunController({onStateChange: () => this.#runStateChanged()});
     // Submissions: list(), actor(), start().
     new StoreController(this, () => [this.handles.submissions]);
   }
@@ -272,6 +289,7 @@ export class DlChatFeature extends LightElement {
     // the one fact the composer's queue/steer choice and the attach path both read.
     this.#stopRunActivity = this.handles.runActivity.subscribe(() => this.#activityChanged());
     this.#activityChanged();
+    this.#stopConnectivity = browserConnectivity.onReturn(() => this.#reconnectLost());
   }
 
   override disconnectedCallback(): void {
@@ -280,6 +298,8 @@ export class DlChatFeature extends LightElement {
     this.#runController.disconnect();
     this.#stopRunActivity?.();
     this.#stopRunActivity = null;
+    this.#stopConnectivity?.();
+    this.#stopConnectivity = null;
   }
 
   detachRun(): void {
@@ -419,28 +439,29 @@ export class DlChatFeature extends LightElement {
       ? `local-${answerSubmissionSnapshot(this.#submissionActor).submissionId}`
       : null;
     if (this.view.kind === 'ready') {
-      const stored = this.view.history.map(storedTurnView);
+      const history = this.view.history.map(storedTurnView);
+      // A Run that history says has ended is followed no further. The follow ends before the turns are
+      // assigned, so what it still holds goes into the turn they replace.
+      for (const stored of history) {
+        const shown = this.#turnOfRun(stored.runId);
+        if (!shown || isTerminalTurnState(shown.state) || !isTerminalTurnState(stored.state)) continue;
+        this.#settledByHistory.push({shown, stored});
+        this.#runController.finish(stored.runId);
+      }
+      // By Run, whichever view drew the turn: the first answer of a new conversation is on show before the
+      // conversation has a view of its own.
+      const shown = new Map(this.turns.map((turn) => [turn.runId, turn]));
+      const stored = history.map((turn) => restatedTurn(turn, shown.get(turn.runId)));
       const previousView = changed.get('view') as ChatView | undefined;
       if (
         previousView?.kind === 'ready'
         && previousView.conversationId === this.view.conversationId
       ) {
-        const currentById = new Map(this.turns.map((turn) => [turn.id, turn]));
-        const currentByRunId = new Map(
-          this.turns.filter((turn) => turn.runId).map((turn) => [turn.runId, turn]),
-        );
-        const mergedStored = stored.map((turn) => {
-          const current = currentById.get(turn.id) ?? currentByRunId.get(turn.runId);
-          return current && !isTerminalTurnState(current.state) && !isTerminalTurnState(turn.state) ? current : turn;
-        });
-        const storedIds = new Set(stored.map((turn) => turn.id));
-        const storedRunIds = new Set(stored.map((turn) => turn.runId).filter(Boolean));
+        const storedRunIds = new Set(stored.map((turn) => turn.runId));
         const live = this.turns.filter((turn) => (
-          !isTerminalTurnState(turn.state)
-          && !storedIds.has(turn.id)
-          && (!turn.runId || !storedRunIds.has(turn.runId))
+          !isTerminalTurnState(turn.state) && !storedRunIds.has(turn.runId)
         ));
-        this.turns = [...mergedStored, ...live];
+        this.turns = [...stored, ...live];
       } else {
         this.turns = stored;
       }
@@ -454,6 +475,8 @@ export class DlChatFeature extends LightElement {
         };
       }
     } else {
+      // No turn is left to follow a Run for: the view that draws it again follows it from its start.
+      this.#runController.detach();
       this.turns = [];
     }
     // Commands belong to the conversation the store holds, not to the route alone: the store keeps
@@ -479,14 +502,14 @@ export class DlChatFeature extends LightElement {
       this.#announcedIndependence = stated;
       raise(this, 'dl-chat-independence-change', {independence});
     }
+    for (const {shown, stored} of this.#settledByHistory.splice(0)) this.#noteRunActivity(shown, stored, []);
     if (!changed.has('view') || !this.#pendingResume) return;
     const pending = this.#pendingResume;
     this.#pendingResume = null;
     queueMicrotask(() => {
       if (!this.isConnected || this.view.kind !== 'ready'
           || this.view.conversationId !== pending.conversationId) return;
-      const conversationId = this.handles.conversations.activeConversationId || pending.conversationId;
-      if (conversationId) void this.#resumeStoredTurn(conversationId, pending.stored);
+      this.#resumeStoredTurn(pending.stored);
     });
   }
 
@@ -742,25 +765,41 @@ export class DlChatFeature extends LightElement {
 
   #cancel = (event: Event): void => {
     event.stopPropagation();
-    void this.#runController.cancel();
+    void this.#runController.cancel().then((stopped) => {
+      if (stopped) return;
+      requestToast(this, {
+        tone: 'error',
+        message: msg('The Run was not stopped. Try again.', {id: 'chatFeature.stopFailed'}),
+      });
+    });
   };
 
   #reconnect = (event: CustomEvent<ChatReconnectDetail>): void => {
     event.stopPropagation();
-    const turn = this.turns.find((candidate) => candidate.runId === event.detail.runId);
-    const conversationId = this.handles.conversations.activeConversationId;
-    if (!turn || !conversationId || this.#runController.active) return;
-    this.#setTurn(turn.id, {
-      state: 'pending',
-      error: null,
-      activity: turn.cancelRequested
-        ? {kind: 'copy', source: 'Stopping...', id: 'chatFeature.stopping'}
-        : {kind: 'copy', source: 'Answer in progress...', id: 'chatFeature.answerInProgress'},
-    });
-    this.handles.answerEventCursors.trackRun(conversationId, turn.runId);
-    if (!this.#runController.beginFollow(turn.runId, turn.cancelRequested)) return;
-    void this.#followTurn(turn.id, conversationId, turn.runId);
+    const turn = this.#turnOfRun(event.detail.runId);
+    if (turn) this.#resume(turn, turn.cancelRequested);
   };
+
+  /** The network is back or the page is looked at again: follow the Run whose connection was given up. */
+  #reconnectLost(): void {
+    const turn = [...this.turns].reverse().find((candidate) => candidate.state === 'retryable');
+    if (turn) this.#resume(turn, turn.cancelRequested);
+  }
+
+  /** Follow the Run of a turn on show, from where its view stands, unless this tab is already following one. */
+  #resume(turn: ChatTurnView, cancelRequested: boolean): void {
+    if (!this.#runController.beginFollow(turn.runId, cancelRequested)) return;
+    if (turn.state === 'retryable') {
+      this.#setTurn(turn.id, {
+        state: 'pending',
+        error: null,
+        activity: cancelRequested
+          ? {kind: 'copy', source: 'Stopping...', id: 'chatFeature.stopping'}
+          : {kind: 'copy', source: 'Answer in progress...', id: 'chatFeature.answerInProgress'},
+      });
+    }
+    void this.#followTurn(turn.runId);
+  }
 
   /** Take the reader's message if it can be sent now, and say why when it cannot. This is the part of a
    *  submission that needs no await, so the composer hears the answer inside its own event and clears its
@@ -927,7 +966,6 @@ export class DlChatFeature extends LightElement {
       this.handles.conversations.upsertSummary(accepted.conversation);
     }
     const stored = accepted.turn;
-    this.handles.answerEventCursors.trackRun(acceptedConversationId, stored.answerRunId);
     this.#replaceStoredTurn(turnId, stored);
     const following = this.#runController.beginFollow(
       stored.answerRunId,
@@ -939,7 +977,7 @@ export class DlChatFeature extends LightElement {
       return;
     }
     this.#runStateChanged();
-    await this.#followTurn(turnId, acceptedConversationId, stored.answerRunId);
+    await this.#followTurn(stored.answerRunId);
   }
 
   #retrySubmission = (): void => {
@@ -983,39 +1021,33 @@ export class DlChatFeature extends LightElement {
     if (type === 'EDIT') this.focusComposer();
   }
 
-  async #resumeStoredTurn(conversationId: string, stored: ConversationTurn): Promise<void> {
-    if (this.#runController.active) return;
-    this.handles.answerEventCursors.trackRun(conversationId, stored.answerRunId);
-    if (!this.#runController.beginFollow(stored.answerRunId, stored.cancelRequested)) return;
-    await this.#followTurn(
-      stored.turnId || stored.answerRunId,
-      conversationId,
-      stored.answerRunId,
-    );
+  #resumeStoredTurn(stored: ConversationTurn): void {
+    const turn = this.#turnOfRun(stored.answerRunId);
+    if (turn) this.#resume(turn, stored.cancelRequested);
   }
 
-  async #followTurn(turnId: string, conversationId: string, runId: string): Promise<void> {
+  async #followTurn(runId: string): Promise<void> {
     let result: FollowResult;
     try {
       result = await this.#runController.follow(
-        conversationId,
         runId,
-        (events) => this.#handleRunBatch(turnId, events),
+        this.#turnOfRun(runId)?.lastEventSequence ?? 0,
+        (events, lastSequence) => this.#handleRunBatch(runId, events, lastSequence),
       );
     } catch {
-      result = {
-        kind: 'error',
-        message: catalogText('Connection error. Please try again.', 'chatFeature.connectionError'),
-      };
+      // Only the server says a Run failed: anything else that stops the following is a lost connection.
+      result = {kind: 'retryable', cancelRequested: this.#runController.stopping};
     }
     if (this.#runController.runId !== runId) return;
 
+    // Looked up by Run: history read meanwhile gives the turn its stored id.
+    const turnId = this.#turnOfRun(runId)?.id ?? '';
     let finished = false;
     if (result.kind === 'terminal') {
       if (result.stored) this.#replaceStoredTurn(turnId, result.stored);
       finished = true;
     } else if (result.kind === 'retryable') {
-      const cancelRequested = result.stored.cancelRequested;
+      const {cancelRequested} = result;
       const reconnectState = answerReconnectState(cancelRequested);
       this.#setTurn(turnId, {
         state: 'retryable',
@@ -1033,27 +1065,30 @@ export class DlChatFeature extends LightElement {
     this.#runController.finish(runId);
     if (finished) this.#queueStrip()?.refresh();
     if (!finished) return;
-    this.handles.answerEventCursors.clear(conversationId);
     void this.handles.conversations.refreshActive();
   }
 
-  #handleRunBatch(turnId: string, events: readonly AnswerRunEvent[]): void {
+  #handleRunBatch(runId: string, events: readonly AnswerRunEvent[], lastSequence: number): void {
     // A Goal the Agent created or moved mid-Run is durable when its Tool settles, so the bar
     // reads it now instead of waiting for the turn to end: a reader watching the Run sees the
     // goal appear without a reload.
     if (goalWasWritten(events)) this.#goalBar()?.refresh();
-    const turnIndex = this.turns.findIndex((candidate) => candidate.id === turnId);
+    const turnIndex = this.turns.findIndex((candidate) => candidate.runId === runId);
     const turn = this.turns[turnIndex];
+    if (!turn) return;
+    // A send can be accepted with its Run already ended (a lost reply recovered), and is followed from the
+    // start all the same. A finished answer is not written again, so there is nothing to follow it for.
+    if (isTerminalTurnState(turn.state)) {
+      this.#runController.detach();
+      return;
+    }
     for (const event of events) {
-      if (event.kind === 'memory') {
+      // A stream read again from its start says what it said before; the page announces it once.
+      if (event.kind === 'memory'
+          && this.handles.memoryNotices.noteOperation(turn.runId, event.operation)) {
         raise(this, 'dl-chat-memory-operation', event.operation);
-        // The Agent changed the profile in this Run: its answer will say what it left, once it has settled.
-        if (turn?.runId && event.operation.outcome === 'changed') {
-          this.handles.memoryNotices.noteAgentWrote(turn.runId);
-        }
       }
     }
-    if (!turn) return;
     // One observation time per batch: every row this batch starts is stamped from
     // the same instant, and the view owns the ticking that follows.
     const now = performance.now();
@@ -1061,12 +1096,12 @@ export class DlChatFeature extends LightElement {
       (view, event) => applyAnswerEvent(view, event, now),
       turn,
     );
-    if (projected === turn) return;
+    // The position moves in the same update that projects the batch, so it never runs ahead of the view.
     const nextTurns = [...this.turns];
-    nextTurns[turnIndex] = projected;
+    nextTurns[turnIndex] = {...projected, lastEventSequence: lastSequence};
     this.turns = nextTurns;
     // Tokens stream every frame, but a tool event is something an open dock may show.
-    this.#noteRunActivity(turn, projected, events);
+    if (projected !== turn) this.#noteRunActivity(turn, projected, events);
   }
 
   /** Hand an open Agent traces dock what its Run just stated: the events themselves, and always the

@@ -20,6 +20,7 @@ function turn(overrides: Partial<ChatTurnView> = {}): ChatTurnView {
     runId: 'run-live',
     state: 'streaming',
     streamText: '',
+    lastEventSequence: 0,
     processEntries: [],
     presentation: null,
     usage: {},

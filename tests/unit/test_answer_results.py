@@ -74,6 +74,38 @@ def test_settled_bindings_round_trip_and_place_only_real_references() -> None:
     assert done.presentation.parts[1].artifact.status == "unavailable"
 
 
+def test_a_forced_ending_reaches_the_result_and_the_presentation() -> None:
+    from dlightrag.adapters.http.browser.answer_events import render_done_event
+    from dlightrag.adapters.http.client.client import AnswerResult
+    from dlightrag.adapters.http.rest.models import AnswerResponse
+
+    stored = store_answer_result(
+        answer="What was found.",
+        contexts={},
+        sources=[],
+        evidence_images=[],
+        trace={"wrap_up": {"cause": "repeated_call_loop", "detail": "why"}},
+        image_descriptions=[],
+    )
+
+    projected = project_answer_result(stored, reader=reader_of())
+    done = render_done_event(
+        {"result": stored},
+        downloadable_workspaces=None,
+        visual_workspaces=None,
+        run_id="run-1",
+        reader=reader_of(),
+    )
+
+    assert projected["ended_early"] == "repeated_call_loop"
+    assert AnswerResult.from_payload(projected).ended_early == "repeated_call_loop"
+    assert AnswerResponse.model_validate(projected).ended_early == "repeated_call_loop"
+    assert done.presentation is not None
+    assert done.presentation.ended_early == "repeated_call_loop"
+    # An answer the model ended by itself states no cause.
+    assert project_answer_result({**stored, "trace": {}}, reader=reader_of())["ended_early"] is None
+
+
 def test_usage_and_evidence_round_trip_on_every_projection() -> None:
     stored = store_answer_result(
         answer="Grounded answer.",
@@ -207,7 +239,7 @@ _PROTECTED_DOCUMENT = (
 
 
 def test_a_reader_projection_masks_a_protected_document_in_the_answer_and_contexts() -> None:
-    """The reader's project is masked; the record the Run continues from is not (ADR 0061)."""
+    """The reader's project is masked; the record the Run continues from is not (ADR 0046)."""
     from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER, ProtectedTextIndex
 
     index = ProtectedTextIndex.build(
@@ -322,7 +354,7 @@ def test_a_projection_without_contexts_does_not_pay_the_gate_for_them() -> None:
 
 
 def test_artifact_source_citations_pass_the_reader_content_gate() -> None:
-    """An Artifact's citation list is another copy of the evidence passages (ADR 0061)."""
+    """An Artifact's citation list is another copy of the evidence passages (ADR 0046)."""
     from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER, ProtectedTextIndex
 
     index = ProtectedTextIndex.build(

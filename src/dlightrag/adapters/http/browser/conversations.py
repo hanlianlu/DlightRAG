@@ -101,7 +101,7 @@ def project_conversation_goal(
 
     ``reader`` is the reader's view: a goal's objective is human prose and its blocked reason
     is the model's own sentence about why it stopped, so both are reader-facing text like an
-    answer and pass the same gate (ADR 0061).
+    answer and pass the same gate (ADR 0046).
     """
     objective = reader(goal.objective)
     blocked_reason = goal.blocked_reason
@@ -159,7 +159,7 @@ def project_conversation_history(
     exactly what its answer wrote. ``attestations`` carries the derived Artifact record per run id,
     for the same reason and with the same rule: a run absent from it renders exactly what its answer
     wrote, which is what every run did before the record existed. ``reader`` is the reader's
-    view, applied to every answer, context and source passage on the page (ADR 0061).
+    view, applied to every answer, context and source passage on the page (ADR 0046).
     """
     rewrites = image_rewrites or {}
     records = attestations or {}
@@ -204,7 +204,7 @@ def project_conversation_command(
 
     ``input`` is the caller's own words and ``result`` is the server's canonical text;
     both are reader-facing prose, so both pass the same content gate an answer does
-    (ADR 0061). The stored row keeps them unmasked. ``result_data`` carries the facts the
+    (ADR 0046). The stored row keeps them unmasked. ``result_data`` carries the facts the
     browser localizes, and its prose fields (a goal objective, a blocked reason) can repeat
     protected text, so every string value except the fixed enum fields passes the same
     gate. The browser can then draw the localized result without reopening a leak.
@@ -271,7 +271,7 @@ def project_conversation_turn(
     what the reader who watched it saw. The derivation is asynchronous and this projection is not,
     which is why it arrives as an argument. ``reader`` is the reader's view: the
     answer, the contexts and the source evidence this turn hands a reader pass it, and nothing
-    else does (ADR 0061). A turn draws no retrieval contexts (only the answer, its parts and its
+    else does (ADR 0046). A turn draws no retrieval contexts (only the answer, its parts and its
     sources), so the projection skips them instead of paying the gate for text no reader sees.
     """
 
@@ -303,6 +303,7 @@ def project_conversation_turn(
             artifact_outcome=projected["artifact_outcome"],
             artifact_bindings=projected["artifact_bindings"],
             image_rewrites=image_rewrites,
+            ended_early=projected["ended_early"],
         )
     return ConversationTurn(
         turn_id=turn.turn_id,

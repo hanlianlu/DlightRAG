@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Web Push delivery planning, endpoint allowlist, and subscription lifecycle (ADR 0131 Decision 12).
+"""Web Push delivery planning, endpoint allowlist, and subscription lifecycle (ADR 0042 §5).
 
 Web Push is the one out-of-band channel the product owns. This module holds:
 - the endpoint SSRF boundary (``https`` on default port under ``notices.push.endpoint_hosts``);
@@ -49,7 +49,7 @@ VAPID_SEAL_LABEL = "web-push-vapid"
 VAPID_SEAL_BINDING: tuple[str, ...] = ("vapid",)
 SUBSCRIPTION_SEAL_LABEL = "web-push-subscription"
 
-#: Delivery loop cadence and age/failure constants (ADR 0131 Decisions 12 & 13).
+#: Delivery loop cadence and age/failure constants (ADR 0042 §5).
 PUSH_DELIVERY_INTERVAL_SECONDS = 15.0
 PUSH_SUBSCRIPTION_MAX_AGE = timedelta(days=90)
 PUSH_MAX_FAILURES = 5
@@ -395,7 +395,7 @@ def plan_push_delivery(
     window_started_at: datetime | None,
     sent_in_window: int,
 ) -> DeliveryPlan:
-    """Pure delivery planner (ADR 0131 Decision 12).
+    """Pure delivery planner (ADR 0042 §5).
 
     - ``alert`` openings go immediately (``Urgency: high``).
     - ``action`` openings wait until the oldest is ``coalesce_seconds`` old, then go as one
@@ -596,7 +596,11 @@ class PushSubscriptionStore(SealedStore[StoredPushSubscription], Protocol):
         locale: str,
         origin: str,
     ) -> str:
-        """Insert or renew a subscription; returns its subscription_id."""
+        """Insert or renew a subscription; returns its subscription_id.
+
+        An endpoint is one browser and belongs to whoever registers it now: the same
+        ``endpoint_hash`` leaves every other owner in the same transaction.
+        """
         ...
 
     async def delete_by_endpoint_hash(self, *, owner_id: str, endpoint_hash: str) -> bool: ...

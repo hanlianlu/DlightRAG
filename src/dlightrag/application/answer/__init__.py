@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Answer: the product use case that runs one question on the agent harness (ADR 0128).
+"""Answer: the product use case that runs one question on the agent harness (ADR 0001).
 
 It owns the door (acceptance, prepared input, Run resources admission), the executor and its
 driver, the request context and prompts, finishing, results, client contracts, model capabilities

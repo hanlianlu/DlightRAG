@@ -53,7 +53,7 @@ class LinkedTurn:
     feedback: Judgement | None = None
     steering_messages: tuple[str, ...] = ()
     #: A turn a Schedule's Fire started that told its owner nothing: the page folds it into a
-    #: quiet line (ADR 0103 Decision 16).
+    #: quiet line (ADR 0007 §3).
     quiet: bool = False
 
     @property
@@ -183,7 +183,7 @@ class SubmissionSeed:
     head: ConversationHead
     attachments: tuple[CarriedAttachment, ...] = ()
     #: The conversation's newest turn's Run: what this submission follows in its
-    #: conversation. It is lineage, not a memory transport (ADR 0022).
+    #: conversation. It is lineage, not a memory transport (ADR 0019).
     parent_run_id: str | None = None
     #: What the Runtime Policies said when that Run was accepted, which a Run nobody submits is accepted
     #: under; ``None`` where the conversation has no turn or that Run kept no readable record of them.

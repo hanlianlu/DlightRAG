@@ -2,7 +2,7 @@
 """The Agent Mailbox: mail sent to an Agent's mailbox aliases, read from a bucket the deployment
 fills.
 
-DlightRAG reads whole RFC 822 messages and never writes or deletes one (ADR 0034). A message is
+DlightRAG reads whole RFC 822 messages and never writes or deletes one (ADR 0032). A message is
 untrusted context: anyone who learns a mailbox alias can write to it, so what is read is
 summarized into the sender, the subject, the links and the codes, and every filled password is
 redacted from it before anything is extracted. What the ``inbox`` action says of the mail it

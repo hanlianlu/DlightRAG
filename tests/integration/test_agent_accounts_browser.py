@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Agent Accounts driven through the ``browser`` tool in a real Chromium (ADR 0034).
+"""Agent Accounts driven through the ``browser`` tool in a real Chromium (ADR 0032).
 
 What stands in for the public Web is a loopback proxy that terminates TLS, so a test drives
 ``https`` pages of ``example.com`` and ``example.org`` and observes the requests the browser

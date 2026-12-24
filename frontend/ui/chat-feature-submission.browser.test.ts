@@ -9,7 +9,7 @@ import {browserTimeZone} from '../api/browser-time-zone.ts';
 import {AnswerSubmissionError} from '../api/web-command-error.ts';
 import {setLanguagePreference} from '../i18n/locale.ts';
 import {productionHandles} from '../stores/app-handles.ts';
-import {DRAFT_KEY, attachmentStore, conversationStore, conversationWire, policy, restoreChatFeatureFixtures, settle, storedTurn, submissions, workspaceStore} from '../testing/chat-feature.ts';
+import {DRAFT_KEY, attachmentStore, conversationStore, conversationWire, openRunStream, policy, restoreChatFeatureFixtures, settle, storedTurn, submissions, workspaceStore} from '../testing/chat-feature.ts';
 import {EVERY_CHANGE} from '../testing/workspaces.ts';
 import {followConversationView} from '../testing/conversation-view.ts';
 import {chooseFiles, pageGoesAway, waitFor} from '../testing/dom.ts';
@@ -903,6 +903,54 @@ it('creates the conversation first, then starts the /goal round without a reload
     expect(toasts).to.deep.equal(['Ongoing goal\nObjective: ship it\nRound: 1/16']);
   } finally {
     activity.wake = originalWake;
+    window.history.replaceState(null, '', '/web');
+  }
+});
+
+it('keeps the first answer on show when /goal gives its new conversation a view', async () => {
+  workspaceStore.init([
+    {workspace: 'alpha', displayName: 'Alpha', embeddingModel: '', changes: EVERY_CHANGE},
+  ], ['alpha'], 'alpha');
+  const run = openRunStream('event: token\ndata: "The first half"');
+  window.fetch = async (input, init) => {
+    const url = String(input);
+    if (url === '/web/api/answer') {
+      return jsonResponse(202, {
+        kind: 'accepted',
+        conversation: historyWire('new-conv').conversation,
+        turn: historyTurnWire(1, {status: 'queued'}),
+      });
+    }
+    if (url.endsWith('/events')) return run.respond(init);
+    if (url.endsWith('/conversations/new-conv/history')) {
+      return jsonResponse(200, historyWire('new-conv', {turns: [historyTurnWire(1, {status: 'running'})]}));
+    }
+    if (url.endsWith('/conversations/new-conv/commands')) {
+      return jsonResponse(200, {command: commandWire({command_id: 'command-goal', sequence: 2})});
+    }
+    return jsonResponse(503, {});
+  };
+  const feature = document.createElement('dl-chat-feature') as DlChatFeature;
+  document.body.append(feature);
+  followConversationView(feature);
+  await settle(feature);
+
+  try {
+    await typeInto(feature, 'the first question');
+    await pressEnter(feature);
+    await waitFor(() => feature.turns[0]?.streamText === 'The first half');
+
+    await typeInto(feature, '/goal ship it');
+    await pressEnter(feature);
+    await waitFor(() => feature.turns[0]?.id === 'turn-1');
+    run.send('event: token\ndata: " and the rest"');
+    await waitFor(() => feature.turns[0]?.streamText === 'The first half and the rest');
+
+    expect(feature.turns.map((turn) => [turn.id, turn.streamText]))
+      .to.deep.equal([['turn-1', 'The first half and the rest']]);
+    expect(run.readings, 'the follow goes on rather than starting again').to.have.length(1);
+  } finally {
+    feature.detachRun();
     window.history.replaceState(null, '', '/web');
   }
 });

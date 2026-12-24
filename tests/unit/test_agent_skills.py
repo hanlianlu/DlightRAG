@@ -260,7 +260,7 @@ async def test_publish_validates_name_frontmatter_and_paths(tmp_path: Path) -> N
         files=_skill_files(name="bad-name", description="d", body="b"),
     )
     assert "must contain a 'SKILL.md'" in await publish(name="review", files={"notes.md": "x"})
-    # ADR 0048: the hub's 500-line cap is the industry's published rule, enforced here.
+    # ADR 0046: the hub's 500-line cap is the industry's published rule, enforced here.
     assert "caps it at 500" in await publish(
         name="review",
         files=_skill_files(name="review", description="d", body="\n".join(["line"] * 501)),
@@ -404,7 +404,7 @@ async def test_a_published_or_deleted_skill_is_loadable_or_gone_inside_the_same_
         assert not result.is_error
 
     await publish("weekly-report", "WEEKLY")
-    # The global tier serves `review`, so the owner may not take that name (ADR 0047).
+    # The global tier serves `review`, so the owner may not take that name (ADR 0046).
     collided = await tools["publish_skill"].execute(
         PublishSkillInput(
             name="review", files=_skill_files(name="review", description="owner", body="OWNER")
@@ -1028,7 +1028,7 @@ def test_a_name_belongs_to_the_tier_that_owns_it(tmp_path: Path) -> None:
     """A collision is not an override: one name, one Skill, and the stronger tier keeps it.
 
     An agent reasons about its tools by name, so two documents answering to one name — depending
-    on what a different tier deployed and when — is the ambiguity ADR 0047 removes.
+    on what a different tier deployed and when — is the ambiguity ADR 0046 removes.
     """
     owner_root = tmp_path / "owner"
     global_root = tmp_path / "global"
@@ -1374,7 +1374,7 @@ def test_a_source_that_is_not_a_shipped_tier_and_a_name_the_catalog_lacks_open_g
     tmp_path: Path,
 ) -> None:
     """Only a built-in and a global Skill are procedure; the guard is what any other source, a tier
-    added later, and a name the catalog no longer carries get (ADR 0059)."""
+    added later, and a name the catalog no longer carries get (ADR 0046)."""
     root = tmp_path / "global"
     _skill(root, "tiered", name="tiered", description="d", body="Do it.\n")
     catalog = SkillCatalog.discover(global_root=root)
@@ -1451,7 +1451,7 @@ async def test_a_protected_skills_hub_is_withheld_from_a_reader_and_so_are_its_f
     )
 
     assert "ROIC above 12%" in card.text_content and card.reader_text == MASK_PLACEHOLDER
-    assert script.reader_text is None  # the kit is run, not read (ADR 0061)
+    assert script.reader_text is None  # the kit is run, not read (ADR 0046)
     # The activation's SKILL.md page is withheld the same way; the file list is only names.
     assert activated.reader_text is not None
     assert f"--- reviewed/SKILL.md ---\n{MASK_PLACEHOLDER}\n\n" in activated.reader_text
@@ -1721,7 +1721,7 @@ async def test_publication_holds_the_documents_to_the_bounds_of_a_kit(tmp_path: 
     assert result.is_error and "cannot be laid down" in result.text_content
 
 
-# --- the delivery ledger the attach preview reads (ADR 0058) ------------------------------------
+# --- the delivery ledger the attach preview reads (ADR 0057) ------------------------------------
 
 
 @pytest.mark.asyncio
@@ -1851,7 +1851,7 @@ async def test_the_required_reads_say_what_to_do_and_mark_the_ones_already_read(
     assert f"{line} (already read)" in second.text_content
 
 
-# --- the hub and reading budgets at publication (ADR 0048 / ADR 0057 amendments) ----------------
+# --- the hub and reading budgets at publication (ADR 0046 / ADR 0057 amendments) ----------------
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""``update_schedule``, in a run a Fire started: the run decides when its own Schedule looks next (ADR 0103).
+"""``update_schedule``, in a run a Fire started: the run decides when its own Schedule looks next (ADR 0007).
 
 Watching something needs one Schedule, not a Schedule and a chain of one-off ones: each run ends
 by deciding, from what it is waiting for, when it should be woken again, and says why. This is the

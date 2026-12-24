@@ -69,7 +69,7 @@ for prefix in forbidden:
         assert importlib.util.find_spec(prefix) is not None, prefix + " no longer exists"
 """
 
-# The runtime also runs corpus mutations and retrieval, so it stays below the agent harness (ADR 0128).
+# The runtime also runs corpus mutations and retrieval, so it stays below the agent harness (ADR 0001).
 _RUNTIME_LOADS_NO_AGENT = """
 import importlib
 import pkgutil

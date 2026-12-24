@@ -1705,7 +1705,7 @@ async def test_retrieval_run_id_is_unknown_to_answer_only_mcp_tools(
 
 
 async def test_mcp_reads_the_transcript_through_the_callers_view(mock_mcp_application: Any) -> None:
-    """An administrator is shown the record as it stands, anyone else the placeholders (ADR 0061)."""
+    """An administrator is shown the record as it stands, anyone else the placeholders (ADR 0046)."""
     tail = mock_mcp_application.answers.observation.transcript_tail
     tail.return_value = SimpleNamespace(run_id=_RUN_ID, status="succeeded", messages=())
 

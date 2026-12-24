@@ -1,14 +1,11 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A conversation addresses stored answer images on its own origin."""
+"""A conversation addresses stored answer images on its own origin, and loads no other site's."""
 
 import pytest
 
 from dlightrag.adapters.http.browser.presentation import build_answer_presentation
-from dlightrag.adapters.http.browser.run_resources import (
-    image_rewrites,
-    rewrite_image_sources,
-    run_resource_url,
-)
+from dlightrag.adapters.http.browser.run_resources import image_rewrites, run_resource_url
+from dlightrag.adapters.http.browser.safe_html import sanitize_html_fragment
 
 RUN_ID = "019893f4-0000-7000-8000-000000000001"
 STORED = "https://public6.wolframalpha.com/files/GIF_thz351wxmi.gif"
@@ -34,47 +31,65 @@ def test_each_stored_source_url_is_addressed_by_its_own_identity() -> None:
     assert rewrites == {STORED: f"/web/api/runs/{RUN_ID}/resources/res-1"}
 
 
-def test_only_stored_images_are_rewritten_and_links_are_left_alone() -> None:
-    rewrites = image_rewrites(RUN_ID, {STORED: "res-1"})
-    html = (
-        f'<p><img src="{STORED}" alt="图">'
-        '<img src="https://cdn.example.com/other.png" alt="未存">'
-        '<img src="data:image/png;base64,AAAA" alt="内联">'
-        f'<a href="{STORED}">来源</a></p>'
-    )
-
-    rewritten = rewrite_image_sources(html, rewrites)
-
-    assert f'src="/web/api/runs/{RUN_ID}/resources/res-1"' in rewritten
-    assert 'src="https://cdn.example.com/other.png"' in rewritten
-    assert 'src="data:image/png;base64,AAAA"' in rewritten
-    assert f'<a href="{STORED}">来源</a>' in rewritten
-
-
-def test_an_answer_without_stored_images_renders_exactly_what_it_wrote() -> None:
-    html = f'<p><img src="{STORED}"></p>'
-
-    assert rewrite_image_sources(html, {}) == html
-    assert rewrite_image_sources("<p>no images</p>", image_rewrites(RUN_ID, {STORED: "res-1"})) == (
-        "<p>no images</p>"
-    )
-
-
-def test_the_presentation_applies_the_rewrites_to_rendered_answers() -> None:
+def _answer_html(answer: str, rewrites: dict[str, str] | None = None) -> str:
     presentation = build_answer_presentation(
-        answer=f"同一公式重画：\n\n![图]({STORED})\n",
-        sources=[],
-        evidence_images=[],
-        image_rewrites=image_rewrites(RUN_ID, {STORED: "res-1"}),
+        answer=answer, sources=[], evidence_images=[], image_rewrites=rewrites or {}
+    )
+    return presentation.parts[0].html or ""
+
+
+def test_a_stored_image_loads_from_this_site_and_a_link_to_its_source_is_left_alone() -> None:
+    html = _answer_html(
+        f"![图]({STORED}) [来源]({STORED})", image_rewrites(RUN_ID, {STORED: "res-1"})
     )
 
-    html = presentation.parts[0].html or ""
-    assert f'src="/web/api/runs/{RUN_ID}/resources/res-1"' in html
-    assert STORED not in html
+    assert f'<img src="/web/api/runs/{RUN_ID}/resources/res-1" alt="图">' in html
+    assert f'<a href="{STORED}" target="_blank" rel="noopener noreferrer">来源</a>' in html
 
 
-@pytest.mark.parametrize("url", ["not a url", "javascript:alert(1)", "/web/api/runs/x"])
-def test_a_non_public_url_is_never_mapped(url: str) -> None:
-    assert rewrite_image_sources(f'<img src="{url}">', image_rewrites(RUN_ID, {url: "res-1"})) == (
-        f'<img src="{url}">'
+def test_an_image_from_another_site_becomes_a_link_to_it() -> None:
+    url = "https://attacker.example/p.png?d=SECRET&e=1"
+    link = (
+        '<a href="https://attacker.example/p.png?d=SECRET&amp;e=1" class="answer-image-link" '
+        'target="_blank" rel="noopener noreferrer">'
     )
+
+    assert _answer_html(f"![chart]({url})").strip() == f"<p>{link}chart</a></p>"
+    assert _answer_html(f"![]({url})").strip() == f"<p>{link}attacker.example</a></p>"
+
+
+def test_inside_a_link_only_the_images_name_stays() -> None:
+    html = _answer_html("[![badge](https://img.example/b.svg)](https://example.com/page)")
+
+    assert html.strip() == (
+        '<p><a href="https://example.com/page" target="_blank" rel="noopener noreferrer">'
+        "badge</a></p>"
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "//attacker.example/p.png",
+        "/\\attacker.example/p.png",
+        "/\t/attacker.example/p.png",
+        "HTTP://attacker.example/p.png",
+    ],
+)
+def test_no_spelling_of_an_outside_address_stays_an_image(source: str) -> None:
+    html = sanitize_html_fragment(f'<p><img src="{source}" alt="x"></p>')
+
+    assert "<img" not in html
+    assert 'class="answer-image-link"' in html
+
+
+@pytest.mark.parametrize("source", ["data:image/png;base64,AAAA", "/web/api/runs/x/resources/y"])
+def test_data_images_and_own_site_paths_stay(source: str) -> None:
+    html = f'<p><img src="{source}" alt="x"></p>'
+
+    assert sanitize_html_fragment(html) == html
+
+
+@pytest.mark.parametrize("source", ["blob:https://attacker.example/1", "data:text/html,x", "p.png"])
+def test_a_source_that_is_neither_is_dropped_and_the_alt_text_stays(source: str) -> None:
+    assert sanitize_html_fragment(f'<p><img src="{source}" alt="x"></p>') == '<p><img alt="x"></p>'

@@ -97,7 +97,8 @@ class TestRunExecutionOutcome:
 
 class TestRunExecutionContext:
     def test_context_is_frozen_and_carries_the_claim_binding(self) -> None:
-        from tests.support.in_memory_session_repository import InMemoryAgentSessionRepository
+        from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
+        from tests.support.in_memory_session_repository import NoHostUpdate
 
         context = RunExecutionContext(
             owner_id="owner",
@@ -105,7 +106,7 @@ class TestRunExecutionContext:
             worker_id="worker",
             lease_owner="worker",
             fencing_epoch=3,
-            session_repository=InMemoryAgentSessionRepository(),
+            session_repository=MemoryAgentSessionRepository[NoHostUpdate](),
         )
         from dataclasses import FrozenInstanceError
 

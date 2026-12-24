@@ -10,7 +10,7 @@ class, not by a global recency merge: spills claim a reserved share of the handl
 budget, and Evidence fills the remainder in admission order.
 
 A Session Note is a third kind of continuation identity and is deliberately not a
-handle: memory belongs to the Agent Session (ADR 0022), the Run holds a materialized
+handle: memory belongs to the Agent Session (ADR 0019), the Run holds a materialized
 working copy, and the next turn names the *path* and reads current bytes. Which paths
 are notes is declared by the reserved directory rather than by a second registry, so
 the note set and the working copy can never disagree.
@@ -142,7 +142,7 @@ def session_note_handle(record: InventoryPathRecord) -> str:
     The recorded digest is deliberately absent: the Inventory keeps a digest only
     for paths this framework wrote itself (a `bash` call re-observes the whole
     workspace without one), and a note is live memory — the Session owns the bytes
-    and this Run holds a working copy (ADR 0022) — so the read that follows serves
+    and this Run holds a working copy (ADR 0019) — so the read that follows serves
     the current copy rather than bytes frozen at a compaction.
     The path is rendered with its repr for the same reason the spill handle is: a
     name may hold a quote, and a call the model cannot reproduce is worse than no

@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What a blocked goal tells its owner through Notices (ADR 0131 Decision 9).
+"""What a blocked goal tells its owner through Notices (ADR 0042 §4).
 
 Every goal write goes through the one ``GoalStore``, whichever caller made it (a Run's tool, the
 round driver, the Web's goal command, a Schedule), so this wraps that store: after a write has

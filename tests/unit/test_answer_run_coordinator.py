@@ -175,8 +175,9 @@ class _MemoryStore:
             row["lease_owner"] = worker_id
             row["lease_live"] = True
             row["fencing_epoch"] = int(row["fencing_epoch"]) + 1
+            from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
             from dlightrag.engine.runtime.records import RunExecutionContext
-            from tests.support.in_memory_session_repository import InMemoryAgentSessionRepository
+            from tests.support.in_memory_session_repository import NoHostUpdate
 
             return ClaimedRun(
                 run=self._record(row),
@@ -186,7 +187,7 @@ class _MemoryStore:
                     worker_id=worker_id,
                     lease_owner=worker_id,
                     fencing_epoch=int(row["fencing_epoch"]),
-                    session_repository=InMemoryAgentSessionRepository(),
+                    session_repository=MemoryAgentSessionRepository[NoHostUpdate](),
                 ),
             )
         return None

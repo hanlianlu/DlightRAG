@@ -90,7 +90,7 @@ def _limits_of(accepted: Accepted) -> MessageLimits:
 class ConversationsModule:
     key = "conversations"
     # A Child shares its parent's workspace and holds the file tools, and so holds the two that
-    # read and copy: neither spends anything the Run's authority keeps (ADR 0025). It is never
+    # read and copy: neither spends anything the Run's authority keeps (ADR 0019). It is never
     # declared the tool that sends, as it is never declared the one that marks a result for the
     # owner: it reports to its parent, which speaks for the Run.
     child_exclusions: tuple[ChildExclusion, ...] = ()

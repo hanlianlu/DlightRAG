@@ -107,7 +107,7 @@ def test_a_list_narrows_in_its_own_order_and_never_fails_for_a_name_not_offered(
     pins = {"a": None}
 
     assert _names(modules, pins, tool_names=("web", "nope", "grep")) == ["web", "grep"]
-    # ``read`` keeps what it read before ADR 0100, so ``read_resource`` follows it.
+    # ``read`` keeps what it read before ADR 0016, so ``read_resource`` follows it.
     assert _names(modules, pins, tool_names=("read",)) == ["read", "read_resource"]
     # A Child can always ask its parent, and only a Child.
     assert _names(modules, pins, child=True, tool_names=("web",)) == ["web", "ask_parent"]

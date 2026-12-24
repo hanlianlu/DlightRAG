@@ -189,7 +189,7 @@ validate-runtime: runtime-faults runtime-pg load-runtime
 #   make export-traces                              one JSONL line per Run on stdout, ids as stored
 #   make export-traces ARGS="--dataset $HOME/datasets/v1"
 #                                                   a de-identified, split dataset of whole Sessions
-#                                                   in a new directory (ADR 0044), under the key
+#                                                   in a new directory (ADR 0010), under the key
 #                                                   DLIGHTRAG_EXPORT_KEY in .env: openssl rand -base64 32
 # Both hold conversations, so write them outside the repository.
 export-traces:

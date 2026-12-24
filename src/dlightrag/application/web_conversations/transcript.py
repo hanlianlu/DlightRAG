@@ -2,7 +2,7 @@
 """A conversation's record as text, the way its owner reads it when they open it (ADR 0019).
 
 The turns and commands are the ones the history page shows, in the order it shows them, and each
-passage the owner reads passes the reader's view (ADR 0061). A Run reads another conversation
+passage the owner reads passes the reader's view (ADR 0046). A Run reads another conversation
 through the view of a reader who holds no protected Skill text, whoever the owner is: what it reads
 becomes part of the record of the conversation it reads it in, whose reader may not be allowed the
 text, so it is never handed the record as the administrator's view shows it.

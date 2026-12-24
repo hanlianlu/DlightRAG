@@ -2,7 +2,7 @@
 
 [project]
 name = "dlightrag"
-version = "5.1.16"
+version = "5.1.17"
 description = "An agent that runs long, reads deep, and remembers — frontier RAG and durable memory, with the harness that keeps both running"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -11,11 +11,11 @@ license-files = ["LICENSE", "NOTICE"]
 maintainers = [{ name = "HanlianLyu" }, { name = "hllyu" }]
 dependencies = [
     # Standalone workspace packages
-    "dlightrag-memory==5.1.16",
-    "dlightrag-observability==5.1.16",
+    "dlightrag-memory==5.1.17",
+    "dlightrag-observability==5.1.17",
     # Built-in model providers (batteries included)
-    "openai>=3.74.1",
-    "anthropic>=2.23.0",
+    "openai>=3.76.1",
+    "anthropic>=2.25.0",
     "google-genai>=3.12.0",
     "json-repair>=0.64.10",
     # Built-in RAG and source capabilities
@@ -40,19 +40,19 @@ dependencies = [
     # LightRAG paragraph_semantic chunker fallback
     "langchain-text-splitters",
     # MCP server
-    "mcp>=2.4.0",
+    "mcp>=2.4.1",
     # REST API server
     "PyJWT>=2.15.1",
-    "fastapi>=0.168.3",
+    "fastapi>=0.168.4",
     "uvicorn[standard]>=0.58.0",
     "python-multipart>=0.0.37",
     # Web frontend
     "markdown-it-py[plugins]>=4.4.0",
     # Bare-URL autolinking for answer and Artifact Markdown; markdown-it-py's
-    # own linkify rule is inert without it (ADR 0026).
+    # own linkify rule is inert without it (ADR 0016).
     "linkify-it-py>=2.2.3",
     "nh3>=0.3.8",
-    "pygments>=2.21.0",
+    "pygments>=2.21.1",
     # Observability
     # The export belongs to dlightrag-observability, which owns its OpenTelemetry
     # dependencies; no module here imports an SDK directly.
@@ -65,10 +65,10 @@ dependencies = [
     "markitdown[docx,pdf,pptx,xlsx]>=0.1.10",
     # Qualified PDF/DOCX/XLSX text; independent assets and offline fallback retained.
     "firecrawl-anydoc==0.2.5",
-    # Content identification for published video Artifacts (ADR 0026); already
+    # Content identification for published video Artifacts (ADR 0016); already
     # present as an anydoc dependency, declared here because publication imports it.
     "magika>=1.0.3",
-    "pypdfium2>=5.15.2",
+    "pypdfium2>=5.16.0",
     # PDF Artifacts the Agent writes from its Workspace. Pure Python (fonttools,
     # defusedxml, Pillow); embeds the image's Noto Sans SC OTF as a subset. Shipping
     # it here keeps an Agent from fetching wheels and fonts into its Workspace.
@@ -76,7 +76,9 @@ dependencies = [
     "openpyxl>=3.1.5",
     "cryptography>=51.0.1",
     "jsonschema>=4.26.0",
-    "httpx2>=2.18.1",
+    # The registry the check of a server's Tool schemas is given, so that no reference is fetched.
+    "referencing>=0.37.0",
+    "httpx2>=2.18.2",
     # The Agent Browser's Playwright client (ADR 0032). The pool image pins the same
     # version; scripts/verify_release_contract.py holds every pin together.
     "playwright==1.66.1",
@@ -84,7 +86,7 @@ dependencies = [
     # same release in docker-compose.yml and its server configuration; scripts/verify_release_contract.py
     # holds every pin together.
     "opensandbox==1.3.1",
-    # The Public Suffix List behind an Agent Account's site (ADR 0034). Its snapshot ships in
+    # The Public Suffix List behind an Agent Account's site (ADR 0032). Its snapshot ships in
     # the wheel and is never fetched or refreshed, so this pin is the list a deployment runs.
     "tldextract==5.4.0",
     # The IANA time zone database zoneinfo falls back to when the system has none of a name. Browsers
@@ -94,14 +96,14 @@ dependencies = [
     # the database is data, and newer is more complete.
     "tzdata>=2026.6",
     # Web Push encryption (RFC 8291 via http-ece) and VAPID signing (RFC 8292 via py-vapid)
-    # for Notices (ADR 0131 Decision 12).
+    # for Notices (ADR 0042 §5).
     "pywebpush>=2.5.0",
 ]
 
 [dependency-groups]
 dev = [
     "bandit>=1.9.4",
-    # The host-side MinerU sidecar manager (ADR 0054): a development tool, not a
+    # The host-side MinerU sidecar manager (ADR 0008): a development tool, not a
     # runtime dependency -- the image has no launchd, systemd or uv, and MinerU
     # runs on the host.
     "dlightrag-mineru",
@@ -137,9 +139,9 @@ dlightrag-rebuild-bm25 = "dlightrag.adapters.postgres.rebuild_bm25:main"
 dlightrag-rebuild-vdb = "dlightrag.adapters.postgres.rebuild_vdb:main"
 # ADR 0127 names this `dlightrag models apply`; the repo's convention is one script per tool.
 dlightrag-models = "dlightrag.adapters.models_cli:main"
-# An operator's word to the deployment's administrators (ADR 0131).
+# An operator's word to the deployment's administrators (ADR 0042).
 dlightrag-notices = "dlightrag.adapters.notices_cli:main"
-# Resolves the title model's reasoning dialect, then writes MinerU's config (ADR 0054).
+# Resolves the title model's reasoning dialect, then writes MinerU's config (ADR 0008).
 dlightrag-mineru-title-aided = "dlightrag.engine.rag.corpus.mineru_title_aided:main"
 
 [build-system]
@@ -262,7 +264,7 @@ type = "forbidden"
 source_modules = ["dlightrag"]
 forbidden_modules = ["dlightrag_mineru"]
 # The one edge: the application resolves the title model's reasoning dialect from its
-# own catalogue and hands it to the package (ADR 0054). Every other import would break
+# own catalogue and hands it to the package (ADR 0008). Every other import would break
 # the image, whose sync excludes the development group.
 ignored_imports = [
     "dlightrag.engine.rag.corpus.mineru_title_aided -> dlightrag_mineru.title_aided",
@@ -327,6 +329,7 @@ source_modules = [
     "dlightrag.engine.agent.builtin_skills",
     "dlightrag.engine.agent.context",
     "dlightrag.engine.agent.environment",
+    "dlightrag.engine.agent.inquiry",
     "dlightrag.engine.agent.path_component",
     "dlightrag.engine.agent.sealed_artifact",
     "dlightrag.engine.agent.session",
@@ -354,6 +357,14 @@ name = "Documents are an Engine library on AI: the conversion imports no harness
 type = "forbidden"
 source_modules = ["dlightrag.engine.documents"]
 forbidden_modules = ["dlightrag.application", "dlightrag.adapters", "dlightrag.engine.agent", "dlightrag.agent_modules", "dlightrag.engine.evidence", "dlightrag.engine.markdown", "dlightrag.engine.rag", "dlightrag.engine.runtime", "dlightrag.engine.web_sources", "dlightrag_memory", "lightrag", "asyncpg", "fastapi", "mcp"]
+
+[[tool.importlinter.contracts]]
+id = "pdfium-behind-one-lock"
+name = "PDFium is not thread-safe: only the module that holds the process's lock on it imports it"
+type = "forbidden"
+source_modules = ["dlightrag"]
+forbidden_modules = ["pypdfium2"]
+ignored_imports = ["dlightrag.engine.documents.pdf -> pypdfium2"]
 
 [[tool.importlinter.contracts]]
 id = "engine-does-not-import-agent-modules"

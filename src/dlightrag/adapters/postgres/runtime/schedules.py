@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Schedules and their Fires in PostgreSQL (ADR 0103).
+"""Schedules and their Fires in PostgreSQL (ADR 0007).
 
 The database is the queue. A due Schedule is a row whose ``next_fire_at`` has passed, claimed
 ``FOR UPDATE SKIP LOCKED`` by whichever process looks first; in the same transaction its Fires

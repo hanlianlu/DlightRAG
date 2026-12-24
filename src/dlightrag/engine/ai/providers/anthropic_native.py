@@ -27,12 +27,17 @@ from dlightrag.engine.ai.providers.base import (
     closing_stream,
     usage_to_dict,
 )
+from dlightrag.engine.ai.replay import requires_thinking_prefix_integrity
 from dlightrag.engine.ai.structured import json_schema_from_response_format
+from dlightrag.engine.dependencies import ProviderUnavailableError
 
 logger = logging.getLogger(__name__)
 
 _ANTHROPIC_TOP_LEVEL_KEYS = frozenset({"thinking", "output_config", "metadata"})
 _DATA_URI_RE = re.compile(r"^data:(image/[^;]+);base64,(.+)$", re.DOTALL)
+#: Official Anthropic beta header enabling ``thinking.block_binding`` controls and
+#: ``input_transformations`` reporting on Claude 5+ models.
+_THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 
 
 def _extract_system(messages: list[dict[str, Any]]) -> tuple[str | None, list[dict[str, Any]]]:
@@ -60,17 +65,14 @@ def _cache_marker(lifetime: str | None = None) -> dict[str, str]:
     return {"type": "ephemeral"} if lifetime is None else {"type": "ephemeral", "ttl": lifetime}
 
 
-def _takes_hour_lifetime(base_url: str | None) -> bool:
-    """Whether the endpoint is one Anthropic documents as keeping a prompt-cache entry for an
-    hour, on which a breakpoint may say so.
+def _is_official_anthropic_platform(base_url: str | None) -> bool:
+    """Whether the endpoint is an official Anthropic Messages platform (Claude API, Claude
+    Platform on AWS, Amazon Bedrock's ``bedrock-mantle``, or Microsoft Foundry).
 
     Prompt caching "1-hour duration is available on every platform that supports prompt caching"
-    (platform.claude.com, Prompt caching), and the platforms a Messages client reaches by base URL
-    are the Claude API (no base URL names it), Claude Platform on AWS
-    (``aws-external-anthropic.<region>.api.aws``), Amazon Bedrock's ``bedrock-mantle`` endpoint and
-    Microsoft Foundry (``<resource>.services.ai.azure.com``). Any other endpoint, a gateway or a
-    service that imitates the API, has no documented answer for a ``ttl`` it did not expect, and
-    gets the default lifetime rather than a request it may refuse.
+    (platform.claude.com, Prompt caching), and Anthropic beta thinking-binding controls are
+    likewise restricted to official platforms; gateways or imitating shims receive neither
+    unexpected ``ttl`` nor beta headers.
     """
     if not base_url:
         return True
@@ -290,7 +292,11 @@ def _anthropic_tool_messages(
     messages: list[dict[str, Any]], origins: list[int] | None = None
 ) -> list[dict[str, Any]]:
     """Convert OpenAI-format messages; ``origins``, when given, receives for each of them the index
-    of the converted message that holds it."""
+    of the converted message that holds it.
+
+    An assistant message that says nothing, neither text nor a call, is left out: Anthropic refuses
+    one with no content, and joins the user messages on either side of it into one turn.
+    """
     converted: list[dict[str, Any]] = []
     for message in messages:
         role = message.get("role")
@@ -326,7 +332,8 @@ def _anthropic_tool_messages(
                         "input": arguments if isinstance(arguments, dict) else {},
                     }
                 )
-            converted.append({"role": "assistant", "content": blocks})
+            if blocks:
+                converted.append({"role": "assistant", "content": blocks})
             if origins is not None:
                 origins.append(len(converted) - 1)
             continue
@@ -398,6 +405,115 @@ def _apply_model_kwargs(
         call_kwargs["extra_body"] = extra
 
 
+def _has_replayed_thinking_blocks(messages: list[dict[str, Any]]) -> bool:
+    """Return whether converted Anthropic ``messages`` replay any thinking block."""
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        if any(
+            isinstance(block, dict) and block.get("type") in _UNMARKABLE_BLOCKS for block in content
+        ):
+            return True
+    return False
+
+
+def _merge_beta_header(
+    call_kwargs: dict[str, Any],
+    default_headers: Mapping[str, str],
+    beta: str,
+) -> None:
+    """Merge ``beta`` into ``extra_headers['anthropic-beta']`` without clobbering existing betas."""
+    existing_parts: list[str] = []
+    for source in (default_headers, call_kwargs.get("extra_headers") or {}):
+        if not isinstance(source, Mapping):
+            continue
+        for key, value in source.items():
+            if isinstance(key, str) and key.lower() == "anthropic-beta" and isinstance(value, str):
+                for token in value.split(","):
+                    stripped = token.strip()
+                    if stripped and stripped not in existing_parts:
+                        existing_parts.append(stripped)
+    if beta not in existing_parts:
+        existing_parts.append(beta)
+    extra_headers = dict(call_kwargs.get("extra_headers") or {})
+    for key in [k for k in extra_headers if isinstance(k, str) and k.lower() == "anthropic-beta"]:
+        extra_headers.pop(key)
+    extra_headers["anthropic-beta"] = ",".join(existing_parts)
+    call_kwargs["extra_headers"] = extra_headers
+
+
+def _apply_thinking_block_binding(
+    call_kwargs: dict[str, Any],
+    *,
+    model: str,
+    official_platform: bool,
+    multi_turn: bool,
+    default_headers: Mapping[str, str],
+) -> None:
+    """Attach Anthropic's ``drop_block`` safety net on Claude 5+ preserved-thinking requests.
+
+    Multi-turn tool calls carry it from Turn 1 onward so ``thinking`` stays identical across
+    turns (avoiding cache invalidation); single-shot ``complete``/``stream`` calls attach it
+    when ``messages`` actually replays thinking blocks. A request that states no ``thinking``
+    (no reasoning level was chosen) already thinks adaptively on these models, so it states
+    that default to carry the binding. Older Claude 4.x/3.x models, disabled thinking and
+    non-Anthropic gateways never receive the beta header or ``block_binding`` field.
+    """
+    if not official_platform or not requires_thinking_prefix_integrity(model):
+        return
+    thinking = call_kwargs.get("thinking")
+    if thinking is None:
+        thinking = {"type": "adaptive"}
+    if not isinstance(thinking, Mapping) or thinking.get("type") not in {"adaptive", "enabled"}:
+        return
+    has_explicit_binding = thinking.get("block_binding") is not None
+    if not multi_turn and not has_explicit_binding:
+        converted = call_kwargs.get("messages")
+        if not (isinstance(converted, list) and _has_replayed_thinking_blocks(converted)):
+            return
+    if not has_explicit_binding:
+        call_kwargs["thinking"] = {
+            **thinking,
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+        }
+    _merge_beta_header(call_kwargs, default_headers, _THINKING_BINDING_BETA)
+
+
+def _log_input_transformations(model: str, transformations: Any) -> None:
+    """Log when Anthropic's ``drop_block`` safety net removes mismatched thinking blocks."""
+    if not isinstance(transformations, list) or not transformations:
+        return
+    dropped: list[tuple[Any, Any]] = []
+    for item in transformations:
+        kind = item.get("type") if isinstance(item, Mapping) else getattr(item, "type", None)
+        if kind != "thinking_dropped":
+            continue
+        path = item.get("path") if isinstance(item, Mapping) else getattr(item, "path", None)
+        reason = item.get("reason") if isinstance(item, Mapping) else getattr(item, "reason", None)
+        dropped.append((path, reason))
+    if dropped:
+        logger.warning(
+            "Anthropic dropped %d mismatched thinking block(s) for %s: %s",
+            len(dropped),
+            model,
+            dropped,
+        )
+
+
+def _discard_unenforced_reply(model: str, stop_reason: Any) -> None:
+    """Fail a reply Anthropic could not hold to its schema (``schema_enforcement_failed``).
+
+    It arrives as HTTP 200, nothing in it may be used or run, and the same request can succeed
+    when it is sent again.
+    """
+    if stop_reason == "schema_enforcement_failed":
+        logger.warning("Anthropic could not hold the reply of %s to its schema", model)
+        raise ProviderUnavailableError
+
+
 def _apply_response_format(
     call_kwargs: dict[str, Any],
     response_format: dict[str, Any] | None,
@@ -421,17 +537,22 @@ class AnthropicProvider(CompletionProvider):
     Image data-URI converted to Anthropic base64 source format.
     model_kwargs keys ``thinking``, ``metadata`` routed to SDK top-level.
     JSON schema response_format routed to ``output_config.format``.
+    The Messages API takes no sampling parameters: ModelSettings refuses a configured
+    temperature for Anthropic, so the shared ``temperature`` argument is never sent.
     """
 
-    #: Caches by breakpoint: a tool turn is told where the stable prefix of its request ends.
-    marks_cache_prefix = True
+    @property
+    def marks_cache_prefix(self) -> bool:
+        """Caches by breakpoint: a tool turn is told where the stable prefix of its request ends."""
+        return True
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._client: Any = None
+        self._is_official_platform = _is_official_anthropic_platform(self._base_url)
         #: Whether the endpoint this provider talks to keeps an entry for an hour where a
         #: breakpoint asks. A tool turn's breakpoints ask; the other requests are single-use.
-        self.caches_for_an_hour = _takes_hour_lifetime(self._base_url)
+        self.caches_for_an_hour = self._is_official_platform
         self._turn_lifetime = _HOUR if self.caches_for_an_hour else None
 
     async def aclose(self) -> None:
@@ -461,6 +582,7 @@ class AnthropicProvider(CompletionProvider):
         response_format: dict[str, Any] | None = None,
         model_kwargs: dict[str, Any] | None = None,
     ) -> CompletionOutput:
+        del temperature
         system, non_system = _extract_system(messages)
 
         call_kwargs: dict[str, Any] = {
@@ -470,15 +592,22 @@ class AnthropicProvider(CompletionProvider):
         }
         if system:
             call_kwargs["system"] = system
-        if temperature is not None:
-            call_kwargs["temperature"] = temperature
 
         _apply_response_format(call_kwargs, response_format)
 
         _apply_model_kwargs(call_kwargs, model_kwargs)
+        _apply_thinking_block_binding(
+            call_kwargs,
+            model=model,
+            official_platform=self._is_official_platform,
+            multi_turn=False,
+            default_headers=self._request_headers,
+        )
         _with_prompt_cache(call_kwargs)
 
         response = await self._get_client().messages.create(**call_kwargs)
+        _log_input_transformations(model, getattr(response, "input_transformations", None))
+        _discard_unenforced_reply(model, getattr(response, "stop_reason", None))
         content = response.content
         self.last_reasoning = "".join(
             b.thinking for b in content if getattr(b, "type", None) == "thinking"
@@ -504,7 +633,9 @@ class AnthropicProvider(CompletionProvider):
         max_tokens: int | None = None,
         model_kwargs: dict[str, Any] | None = None,
         stable_prefix: int | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> AssistantTurn:
+        del temperature
         system, non_system = _extract_system(messages)
         origins: list[int] = []
         call_kwargs: dict[str, Any] = {
@@ -528,9 +659,15 @@ class AnthropicProvider(CompletionProvider):
                 "required": {"type": "any"},
                 "none": {"type": "none"},
             }[tool_choice]
-        if temperature is not None:
-            call_kwargs["temperature"] = temperature
+        _apply_response_format(call_kwargs, response_format)
         _apply_model_kwargs(call_kwargs, model_kwargs)
+        _apply_thinking_block_binding(
+            call_kwargs,
+            model=model,
+            official_platform=self._is_official_platform,
+            multi_turn=True,
+            default_headers=self._request_headers,
+        )
         _with_prompt_cache(
             call_kwargs,
             _stable_messages(messages, stable_prefix, origins),
@@ -538,6 +675,8 @@ class AnthropicProvider(CompletionProvider):
         )
 
         response = await self._get_client().messages.create(**call_kwargs)
+        _log_input_transformations(model, getattr(response, "input_transformations", None))
+        _discard_unenforced_reply(model, getattr(response, "stop_reason", None))
         content = response.content
         reasoning = "".join(
             str(getattr(block, "thinking", ""))
@@ -603,6 +742,7 @@ class AnthropicProvider(CompletionProvider):
         model_kwargs: dict[str, Any] | None = None,
         stable_prefix: int | None = None,
     ) -> AssistantTurn:
+        del temperature
         system, non_system = _extract_system(messages)
         origins: list[int] = []
         call_kwargs: dict[str, Any] = {
@@ -627,9 +767,14 @@ class AnthropicProvider(CompletionProvider):
                 "required": {"type": "any"},
                 "none": {"type": "none"},
             }[tool_choice]
-        if temperature is not None:
-            call_kwargs["temperature"] = temperature
         _apply_model_kwargs(call_kwargs, model_kwargs)
+        _apply_thinking_block_binding(
+            call_kwargs,
+            model=model,
+            official_platform=self._is_official_platform,
+            multi_turn=True,
+            default_headers=self._request_headers,
+        )
         _with_prompt_cache(
             call_kwargs,
             _stable_messages(messages, stable_prefix, origins),
@@ -642,6 +787,7 @@ class AnthropicProvider(CompletionProvider):
         usage_parts: list[Any] = []
         stop_reason: Any = None
         served: Any = None
+        input_transformations: Any = None
         async with closing_stream(response):
             async for event in response:
                 event_type = getattr(event, "type", None)
@@ -649,6 +795,9 @@ class AnthropicProvider(CompletionProvider):
                     started = getattr(event, "message", None)
                     usage_parts.append(getattr(started, "usage", None))
                     served = getattr(started, "model", None)
+                    started_transforms = getattr(started, "input_transformations", None)
+                    if isinstance(started_transforms, list) and started_transforms:
+                        input_transformations = started_transforms
                     continue
                 if event_type == "message_delta":
                     usage_parts.append(getattr(event, "usage", None))
@@ -656,6 +805,9 @@ class AnthropicProvider(CompletionProvider):
                     delta_stop_reason = getattr(delta, "stop_reason", None)
                     if delta_stop_reason is not None:
                         stop_reason = delta_stop_reason
+                    delta_transforms = getattr(event, "input_transformations", None)
+                    if isinstance(delta_transforms, list) and delta_transforms:
+                        input_transformations = delta_transforms
                     continue
                 if event_type == "content_block_start":
                     index = int(getattr(event, "index", 0))
@@ -744,6 +896,8 @@ class AnthropicProvider(CompletionProvider):
                     )
                 )
 
+        _log_input_transformations(model, input_transformations)
+        _discard_unenforced_reply(model, stop_reason)
         reasoning = "".join(reasoning_parts)
         self.last_reasoning = reasoning
         usage: dict[str, int] = {}
@@ -796,6 +950,7 @@ class AnthropicProvider(CompletionProvider):
         model_kwargs: dict[str, Any] | None = None,
         usage_holder: dict[str, Any] | None = None,
     ) -> AsyncGenerator[str]:  # type: ignore
+        del temperature
         system, non_system = _extract_system(messages)
 
         call_kwargs: dict[str, Any] = {
@@ -806,19 +961,26 @@ class AnthropicProvider(CompletionProvider):
         }
         if system:
             call_kwargs["system"] = system
-        if temperature is not None:
-            call_kwargs["temperature"] = temperature
 
         _apply_response_format(call_kwargs, response_format)
 
         _apply_model_kwargs(call_kwargs, model_kwargs)
+        _apply_thinking_block_binding(
+            call_kwargs,
+            model=model,
+            official_platform=self._is_official_platform,
+            multi_turn=False,
+            default_headers=self._request_headers,
+        )
         _with_prompt_cache(call_kwargs)
 
         response = await self._get_client().messages.create(**call_kwargs)
         reasoning_parts: list[str] = []
         usage_start: Any = None
         usage_delta: Any = None
+        stop_reason: Any = None
         served: Any = None
+        input_transformations: Any = None
         async with closing_stream(response):
             async for event in response:
                 etype = getattr(event, "type", None)
@@ -826,10 +988,19 @@ class AnthropicProvider(CompletionProvider):
                     started = getattr(event, "message", None)
                     usage_start = getattr(started, "usage", None)
                     served = getattr(started, "model", None)
+                    started_transforms = getattr(started, "input_transformations", None)
+                    if isinstance(started_transforms, list) and started_transforms:
+                        input_transformations = started_transforms
                 elif etype == "message_delta":
                     event_usage = getattr(event, "usage", None)
                     if event_usage is not None:
                         usage_delta = event_usage
+                    delta_stop_reason = getattr(getattr(event, "delta", None), "stop_reason", None)
+                    if delta_stop_reason is not None:
+                        stop_reason = delta_stop_reason
+                    delta_transforms = getattr(event, "input_transformations", None)
+                    if isinstance(delta_transforms, list) and delta_transforms:
+                        input_transformations = delta_transforms
                 if etype != "content_block_delta":
                     continue
                 delta = event.delta
@@ -837,6 +1008,7 @@ class AnthropicProvider(CompletionProvider):
                     yield delta.text
                 elif delta.type == "thinking_delta":
                     reasoning_parts.append(delta.thinking)
+        _log_input_transformations(model, input_transformations)
         self.last_reasoning = "".join(reasoning_parts)
         capture_served_model(usage_holder, served)
         if usage_holder is not None:
@@ -852,6 +1024,8 @@ class AnthropicProvider(CompletionProvider):
                     merged.update(part)
             if merged:
                 usage_holder["usage_details"] = merged
+        # Last, so that a discarded reply still reports the usage it was billed for.
+        _discard_unenforced_reply(model, stop_reason)
 
 
 def _anthropic_stop_reason(reason: Any, *, has_tool_calls: bool) -> ToolStopReason:

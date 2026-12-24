@@ -69,7 +69,7 @@ def get_web_access_gate(request: Request) -> AccessGate:
 
 
 async def request_reader(request: Request) -> ReaderView:
-    """What the signed-in caller is shown of a protected Skill's text (ADR 0046, ADR 0061).
+    """What the signed-in caller is shown of a protected Skill's text (ADR 0046).
 
     The one place a browser surface asks, so a page, a stream and an Inspector read of one caller
     agree: an administrator is shown the record as it stands, anyone else the placeholders.

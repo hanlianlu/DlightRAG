@@ -526,7 +526,7 @@ async def test_a_database_an_earlier_revision_created_is_refused_until_it_is_alt
     database an earlier revision created. One that no insert of this revision fills (NOT NULL,
     no default) would fail every acceptance long after start: the writer and the readers refuse
     it instead, naming the column, and a column that does not stand in an insert's way is left
-    alone. Altered as docs/postgresql.md says, the database is accepted again."""
+    alone. Altered as docs/upgrading.md says, the database is accepted again."""
     config = _config(database, service_role="writer")
     pool = await _pool(config, domain_pool_server_settings(config))
     try:
@@ -546,7 +546,7 @@ async def test_a_database_an_earlier_revision_created_is_refused_until_it_is_alt
                 RuntimeError, match=r"dlightrag_schedules\.requested_mode"
             ) as writer:
                 await PGRunStore(pool=pool).initialize()
-            assert "docs/postgresql.md" in str(writer.value)
+            assert "docs/upgrading.md" in str(writer.value)
             assert "valid_modes" not in str(writer.value) and "resolved_mode" not in str(
                 writer.value
             )

@@ -20,6 +20,7 @@ from dlightrag.engine.agent.run.children.subagents import ChildRequest
 from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, RunRuntimeEffects
 from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.session.ids import OperationId, SessionId
+from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
 from dlightrag.engine.agent.skill_delivery import DeliveryLedger
 from dlightrag.engine.agent.skill_reads import Activation
 from dlightrag.engine.agent.tools.contracts import ToolResult
@@ -33,7 +34,6 @@ from tests.support.answer_service import (
     build_answer_service,
 )
 from tests.support.host_sandbox import HostEnvironment
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 from tests.support.modules import composed_tools, registry_of, run_services
 from tests.support.run_rig import run_rig
 from tests.support.tool_helpers import tool_runtime

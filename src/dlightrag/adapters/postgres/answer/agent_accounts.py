@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Each owner's Agent Accounts in PostgreSQL, their passwords sealed under the key ring, and the
-owner's switch for new sign-ups (ADR 0034)."""
+owner's switch for new sign-ups (ADR 0032)."""
 
 from __future__ import annotations
 

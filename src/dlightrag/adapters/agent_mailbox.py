@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The Agent Mailbox over an S3-compatible bucket the deployment fills (ADR 0034).
+"""The Agent Mailbox over an S3-compatible bucket the deployment fills (ADR 0032).
 
 How mail reaches the bucket is the deployment's business. Its one obligation is the layout: each
 message whole, as one object, under ``<prefix>/<envelope recipient>/``. This adapter lists one

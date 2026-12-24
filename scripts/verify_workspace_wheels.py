@@ -40,7 +40,7 @@ _EXPECTED_DLIGHTRAG_DEPENDENCIES = {
     "dlightrag-observability": set(),
 }
 # Members that are not runtime dependencies of the application: a host tool that
-# rides in the development group, so the image never carries it (ADR 0054). The one
+# rides in the development group, so the image never carries it (ADR 0008). The one
 # module allowed to import it is named by an import contract in the root manifest, so
 # this set only says which members are checked for presence there.
 _EXPECTED_DEVELOPMENT_GROUP_MEMBERS = {"dlightrag-mineru"}

@@ -5,8 +5,7 @@ An Agentspace is already the only place an Agent writes; the sandbox makes it th
 processes read, besides the layers capabilities declare. A capability declares what it reads
 where it is composed, so the set of visible paths is reviewable beside the capability that asked
 for it rather than configurable per deployment, and the sandbox is built from exactly that list
-([ADR 0024](../../../../docs/adr/0024-the-agent-sees-only-its-workspace.md),
-[ADR 0122](../../../../docs/adr/0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)).
+([ADR 0122](../../../../docs/adr/0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md)).
 The corpus working directory and the project tree are paths to refuse rather than paths to grant.
 """
 

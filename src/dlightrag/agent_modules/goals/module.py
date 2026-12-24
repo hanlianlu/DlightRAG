@@ -160,7 +160,7 @@ class GoalsModule:
         return NO_FACTS if self._service is not None else None
 
     def declare(self, pin: NoFacts, shape: Shape) -> Declared:
-        # A Child spends no goal of the Run's (ADR 0025).
+        # A Child spends no goal of the Run's (ADR 0019).
         if shape.child:
             return Declared()
         return Declared(

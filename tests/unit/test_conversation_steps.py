@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A conversation's steps as text, the way its owner's activity view of each turn states them (ADR 0019, 0061).
+"""A conversation's steps as text, the way its owner's activity view of each turn states them (ADR 0019, 0046).
 
 The steps are read through the real activity service over a store that holds what a Run's Session
 holds, so what these files say is checked against what that service projects, not against a copy of it.

@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from typing import Any
-from urllib.parse import urlparse
+
+from openai import APIStatusError
 
 from dlightrag.engine.ai.messages import (
     AssistantTurn,
@@ -33,21 +36,61 @@ from dlightrag.engine.ai.response_policy import (
 _RESPONSE_REPLAY_KEY = "response_replay"
 _RESPONSE_REPLAY_VERSION = 1
 _RESPONSE_IMAGE_DETAILS = frozenset({"auto", "low", "high"})
-_OFFICIAL_OPENAI_HOST = "api.openai.com"
 _PROMPT_CACHE_KEY_MAX_LEN = 64
+_EXTENDED_CACHE_RETENTION = "24h"
 _ENCRYPTED_REASONING_INCLUDE = "reasoning.encrypted_content"
+#: Official OpenAI model families that support ``prompt_cache_retention="24h"``
+#: (GPT-4.1 and GPT-5+ generations; excludes older GPT-4o and o-series models).
+_EXTENDED_CACHE_RETENTION_MODEL_RE = re.compile(
+    r"^gpt-(?:4\.1|[5-9]\d*)(?:[.-]|$)",
+    re.IGNORECASE,
+)
+_CACHE_RETENTION_REJECTION_MARKERS = (
+    "invalid",
+    "not allowed",
+    "not permitted",
+    "not supported",
+    "unsupported",
+    "unrecognized",
+    "unknown",
+    "unexpected",
+    "zero data retention",
+    "zdr",
+)
+
+logger = logging.getLogger(__name__)
 
 
-def is_official_openai_base_url(base_url: str | None) -> bool:
-    """Return whether ``base_url`` targets OpenAI's own Responses endpoint.
+def supports_extended_openai_cache_retention(model: str) -> bool:
+    """Whether an official OpenAI model supports ``prompt_cache_retention="24h"``."""
+    return _EXTENDED_CACHE_RETENTION_MODEL_RE.match(model.strip()) is not None
 
-    Optional OpenAI-specific stateless optimizations (``prompt_cache_key`` and
-    ``include=["reasoning.encrypted_content"]``) are enabled only on OpenAI's own host so
-    third-party OpenAI-compatible gateways never receive fields they reject.
-    """
-    if base_url is None or not base_url.strip():
+
+def rejects_prompt_cache_retention(exc: APIStatusError) -> bool:
+    """Whether an API 400/422 specifically rejected ``prompt_cache_retention``."""
+    if exc.status_code not in {400, 422}:
+        return False
+    body = exc.body if isinstance(exc.body, dict) else {}
+    raw_error = body.get("error")
+    error: dict[str, Any] = raw_error if isinstance(raw_error, dict) else {}
+    parameter = exc.param or body.get("param") or error.get("param")
+    if str(parameter or "").casefold() == "prompt_cache_retention":
         return True
-    return (urlparse(base_url).hostname or "").casefold() == _OFFICIAL_OPENAI_HOST
+    details = body.get("detail")
+    if isinstance(details, list):
+        for detail in details:
+            if not isinstance(detail, dict):
+                continue
+            location = detail.get("loc")
+            if isinstance(location, list) and any(
+                str(part).casefold() == "prompt_cache_retention" for part in location
+            ):
+                return True
+    messages = (exc.message, body.get("message"), error.get("message"))
+    text = " ".join(str(message) for message in messages if message).casefold()
+    return "prompt_cache_retention" in text and any(
+        marker in text for marker in _CACHE_RETENTION_REJECTION_MARKERS
+    )
 
 
 def _has_active_reasoning(reasoning: object) -> bool:
@@ -524,6 +567,8 @@ def _call_kwargs(
     model_kwargs: dict[str, Any] | None,
     prompt_cache_key: str | None = None,
     official_openai: bool = False,
+    openrouter: bool = False,
+    extended_cache_retention: bool = False,
 ) -> dict[str, Any]:
     call_kwargs: dict[str, Any] = {
         "model": model,
@@ -550,9 +595,38 @@ def _call_kwargs(
     if official_openai:
         if prompt_cache_key:
             call_kwargs["prompt_cache_key"] = prompt_cache_key[:_PROMPT_CACHE_KEY_MAX_LEN]
+        if extended_cache_retention and supports_extended_openai_cache_retention(model):
+            call_kwargs["prompt_cache_retention"] = _EXTENDED_CACHE_RETENTION
         if _has_active_reasoning(call_kwargs.get("reasoning")):
             call_kwargs["include"] = [_ENCRYPTED_REASONING_INCLUDE]
+    elif openrouter and prompt_cache_key:
+        extra = dict(call_kwargs.get("extra_body") or {})
+        extra.setdefault("session_id", prompt_cache_key)
+        call_kwargs["extra_body"] = extra
     return call_kwargs
+
+
+async def _create_response(
+    client: Any,
+    call_kwargs: dict[str, Any],
+    *,
+    stream: bool = False,
+) -> Any:
+    """Invoke ``client.responses.create`` with a clean fallback if ``prompt_cache_retention``
+    is refused (for example under an organization's Zero Data Retention policy or an
+    unsupported model snapshot)."""
+    request = {**call_kwargs, "stream": True} if stream else call_kwargs
+    try:
+        return await client.responses.create(**request)
+    except APIStatusError as exc:
+        if "prompt_cache_retention" not in request or not rejects_prompt_cache_retention(exc):
+            raise
+        logger.debug(
+            "prompt_cache_retention rejected by Responses endpoint; retrying without it",
+            exc_info=True,
+        )
+        fallback = {k: v for k, v in request.items() if k != "prompt_cache_retention"}
+        return await client.responses.create(**fallback)
 
 
 class _ResponseStreamAccumulator:
@@ -755,7 +829,7 @@ async def _response_events(
     *,
     emit_reasoning: Callable[[str], Awaitable[None]] | None = None,
 ) -> AsyncGenerator[str]:
-    stream = await client.responses.create(**call_kwargs, stream=True)
+    stream = await _create_response(client, call_kwargs, stream=True)
     async with closing_stream(stream):
         async for event in stream:
             delta = accumulator.accept(event)
@@ -778,6 +852,7 @@ async def complete_response(
     model_kwargs: dict[str, Any] | None,
     prompt_cache_key: str | None = None,
     official_openai: bool = False,
+    openrouter: bool = False,
 ) -> CompletionOutput:
     """Issue one foreground, stateless non-streaming Responses request."""
     call_kwargs = _call_kwargs(
@@ -789,8 +864,9 @@ async def complete_response(
         model_kwargs=model_kwargs,
         prompt_cache_key=prompt_cache_key,
         official_openai=official_openai,
+        openrouter=openrouter,
     )
-    response = await client.responses.create(**call_kwargs)
+    response = await _create_response(client, call_kwargs)
     return _completion_output(response)
 
 
@@ -804,8 +880,10 @@ async def complete_response_tool_turn(
     temperature: float | None,
     max_tokens: int | None,
     model_kwargs: dict[str, Any] | None,
+    response_format: dict[str, Any] | None = None,
     prompt_cache_key: str | None = None,
     official_openai: bool = False,
+    openrouter: bool = False,
 ) -> AssistantTurn:
     """Issue one local-function Response turn and retain finalized replay items."""
     call_kwargs = _call_kwargs(
@@ -813,16 +891,18 @@ async def complete_response_tool_turn(
         model,
         temperature=temperature,
         max_tokens=max_tokens,
-        response_format=None,
+        response_format=response_format,
         model_kwargs=model_kwargs,
         prompt_cache_key=prompt_cache_key,
         official_openai=official_openai,
+        openrouter=openrouter,
+        extended_cache_retention=True,
     )
     if tools:
         call_kwargs["tools"] = _response_tools(tools)
         call_kwargs["tool_choice"] = tool_choice
         call_kwargs["parallel_tool_calls"] = True
-    response = await client.responses.create(**call_kwargs)
+    response = await _create_response(client, call_kwargs)
     return _assistant_turn(response)
 
 
@@ -840,6 +920,7 @@ async def complete_response_tool_turn_streaming(
     model_kwargs: dict[str, Any] | None,
     prompt_cache_key: str | None = None,
     official_openai: bool = False,
+    openrouter: bool = False,
 ) -> AssistantTurn:
     """Stream one tool turn while retaining only terminal finalized replay."""
     call_kwargs = _call_kwargs(
@@ -851,6 +932,8 @@ async def complete_response_tool_turn_streaming(
         model_kwargs=model_kwargs,
         prompt_cache_key=prompt_cache_key,
         official_openai=official_openai,
+        openrouter=openrouter,
+        extended_cache_retention=True,
     )
     if tools:
         call_kwargs["tools"] = _response_tools(tools)
@@ -877,6 +960,7 @@ async def stream_response_text(
     set_reasoning: Callable[[str], None],
     prompt_cache_key: str | None = None,
     official_openai: bool = False,
+    openrouter: bool = False,
 ) -> AsyncGenerator[str]:
     """Stream terminal-validated Response text through the provider contract."""
     call_kwargs = _call_kwargs(
@@ -888,6 +972,7 @@ async def stream_response_text(
         model_kwargs=model_kwargs,
         prompt_cache_key=prompt_cache_key,
         official_openai=official_openai,
+        openrouter=openrouter,
     )
     accumulator = _ResponseStreamAccumulator()
     events = _response_events(client, call_kwargs, accumulator)
@@ -908,8 +993,9 @@ __all__ = [
     "complete_response",
     "complete_response_tool_turn",
     "complete_response_tool_turn_streaming",
-    "is_official_openai_base_url",
+    "rejects_prompt_cache_retention",
     "response_input",
     "response_text_config",
     "stream_response_text",
+    "supports_extended_openai_cache_retention",
 ]

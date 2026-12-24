@@ -3,7 +3,7 @@
 
 Every command resolves the same two things first -- the service venv and the env
 file -- so the foreground path, the background path, and the installer can never
-disagree about which sidecar they are talking about (ADR 0054).
+disagree about which sidecar they are talking about (ADR 0008).
 """
 
 from __future__ import annotations

@@ -101,64 +101,47 @@ self-hosted MinerU and is safe to rerun.
 git clone https://github.com/hanlianlu/dlightrag.git
 cd dlightrag
 cp .env.example .env
-mkdir -p "${HOME}/.dlightrag/skills"
+mkdir -p "${HOME}/.dlightrag/skills"   # default read-only operator Skills bind source
 ```
 
-The last command prepares the default read-only operator Skills bind source; when
-`COMPOSE_GLOBAL_SKILLS_DIR` selects another host path, create that directory
-instead. `docker compose` reads `.env` for the three services that need it, so the
-copy is not optional. Model endpoints and keys are not in `.env`: after `docker compose up -d` set them
-in Settings → Models, or apply a document with `dlightrag-models apply`
-([Model Connections and Bindings](docs/configuration.md#model-connections-and-bindings)). Set `DLIGHTRAG_STORAGE__POSTGRES__PASSWORD` in it too
-(generate one with `openssl rand -hex 32`): Compose refuses to start without it.
+In `.env`, set two secrets, each generated with `openssl rand -hex 32`; Compose refuses to
+start without them: `DLIGHTRAG_STORAGE__POSTGRES__PASSWORD`, and
+`DLIGHTRAG_ANSWER__AGENT__SANDBOX__API_KEY`, the key the application shares with the
+`opensandbox` service that runs the Agent's processes
+([Agent Sandbox Service](docs/operations.md#agent-sandbox-service)). If
+`COMPOSE_GLOBAL_SKILLS_DIR` selects another host path, create that directory instead. Model
+endpoints and keys are not in `.env`: after the stack is up, set them in Settings → Models or
+apply a document with `dlightrag-models apply`
+([Model Connections and Bindings](docs/configuration.md#model-connections-and-bindings)).
 
 Choose one parser; DlightRAG reads exactly one `corpus.sidecars` block.
 
-**MinerU on the host (the checked-in default; macOS, Linux, and WSL2 only):**
+**MinerU on the host (the checked-in default; macOS, Linux, and WSL2):**
 
 ```bash
 make mineru-install
-make mineru-service-install  # installs and starts the background service
+make mineru-service-install   # installs and starts the background service
 curl http://127.0.0.1:8210/health
 
-cp packages/mineru/.env.example .env.mineru   # optional: overrides and title-aided
 docker compose up -d
 docker compose ps
 curl http://127.0.0.1:8100/ready
 ```
 
-`docker compose ps` says the containers are up; `/ready` is the application's own
-verdict and it reflects parser and model reachability, so read it before the first
-ingest — `/health` alone shows a degraded view rather than failing
+`/ready` is the application's own verdict and reflects parser and model reachability, so read it
+before the first ingest ([Parser Services](docs/operations.md#parser-services)). The first `up`
+builds the PostgreSQL, application and browser-pool images, which is slow. If PostgreSQL restarts
+forever with `FATAL: bogus data in lock file`, run `make postgres-recover`
+([Startup recovery](docs/postgresql.md#startup-recovery)).
+
+`.env.mineru` is optional, for overrides and title correction (fill
+`MINERU_TITLE_AIDED_API_KEY`, `_BASE_URL` and `_MODEL`, then `make mineru-title-aided`):
+`cp packages/mineru/.env.example .env.mineru`. Where no background user service can be
+installed, run `make mineru-api` instead
 ([Parser Services](docs/operations.md#parser-services)).
 
-If PostgreSQL is the container that never settles — it restarts forever with
-`FATAL: bogus data in lock file` — an unclean Docker shutdown crashed it on a lock file,
-not on its data: `make postgres-recover` repairs it without rebuilding the database
-([PostgreSQL](docs/postgresql.md#startup-recovery)).
-
-The first `up` builds the PostgreSQL image from `postgres/`: PostgreSQL 19 with
-`pgvector`, `pg_textsearch` and `pg_jieba` installed as apt packages, in about a
-minute once per machine. The application and browser-pool images are multi-stage builds
-(frontend, a Rust toolchain, fonts) and their first build is slow too.
-
-Everything works without `.env.mineru`; it exists for overrides. The template is safe
-to copy verbatim — it leaves the install extras unset so the installer derives them
-(core,mlx on Apple Silicon, core elsewhere), and no active line in it changes an
-existing setup. Only title correction needs it: fill `MINERU_TITLE_AIDED_API_KEY`,
-`_BASE_URL`, and `_MODEL`, then run `make mineru-title-aided`, which points MinerU's
-title correction at a model from your own catalogue
-([Parser Services](docs/operations.md#parser-services)). The wizard writes the file for
-you.
-
-Use `make mineru-api` when the platform cannot install a background user service: the
-MinerU commands run on macOS, Linux, and WSL2 (`make mineru-install` itself installs
-into `.venv-mineru`, and `make mineru-service-*` manages a launchd or systemd --user
-unit). Every other path here is platform-neutral, and a host without a user service
-manager can still run Docling in Compose below.
-
-**Docling in Compose (CPU, nothing installed on the host):** in `config.yaml`,
-replace the `mineru` block with
+**Docling in Compose (CPU, nothing installed on the host):** in `config.yaml`, replace the
+`mineru` block with
 
 ```yaml
 corpus:
@@ -226,7 +209,7 @@ curl -s localhost:8102/health   # service_role: reader
 
 The Web UI supports workspace and file management, durable
 conversations, answer attachments, citations, source highlights, child-agent
-status, and typed Answer Artifacts. The agent publishes only Agentspace roots it
+status, typed Answer Artifacts, Schedules, and Notices for whatever needs you. The agent publishes only Agentspace roots it
 explicitly attaches; prose links alone never publish files. English, Chinese,
 and automatic browser language modes are available under Settings.
 
@@ -296,7 +279,10 @@ ingress WAF, rate limiter, TLS terminator, or identity provider. See
 ## Development
 
 Node 26 (the pin in `Dockerfile` and CI) drives the frontend and chart tooling, and
-`ci-full`/`ci-e2e` want a running PostgreSQL 19. `make ci` installs what it needs.
+`ci-full`/`ci-e2e` want a running PostgreSQL 19. `make ci` installs what it needs, except
+ripgrep and fd, which the unit tests of the Agent's `grep` and `find` tools run
+(`brew install ripgrep fd`; on Linux `scripts/install-search-tools.sh` installs the image's
+pinned versions).
 
 ```bash
 make sync-dev    # uv sync --locked --group dev
@@ -312,24 +298,25 @@ make ci-e2e      # plus E2E smoke
 |---|---|
 | [Documentation map](docs/README.md) | Reading paths for each role, and where each topic is owned |
 | [Architecture](docs/architecture.md) | Runtime ownership, deployment topology, flows, storage, layering |
-| [Domain Language](docs/domain-language.md) | Canonical product vocabulary and the concept map |
+| [Domain Language](docs/domain-language.md) | Canonical product vocabulary |
 | [Configuration](docs/configuration.md) | Configuration precedence, fields, defaults, examples |
 | [Interfaces](docs/interfaces.md) | Python, REST, MCP, and Web contracts |
 | [Retrieval and Answer](docs/retrieval-answer.md) | Retrieval, fusion, rerank, packing, citations, highlights |
 | [Run Runtime](docs/run-runtime.md) | Run lifecycle, lanes, admission limits, repair, retention, scaling |
 | [Personal MCP Connections](docs/personal-mcp-connections.md) | Owner-managed MCP Connections, authorization, and their binding into Answer Runs |
-| [Answer Resource Reading](docs/resource-reading.md) | `read`/`view` contracts for Answer attachments and Resources, conversion routes |
+| [Answer Resource Reading](docs/resource-reading.md) | `read_resource`/`view` contracts for Answer attachments and Resources, conversion routes |
 | [Security](docs/security.md) | Authentication, authorization, ingress and content boundaries |
 | [Trust](docs/trust/data-map.md) | Data map, retention, subprocessors, and the [vulnerability disclosure](docs/trust/vulnerability-disclosure.md) at `/.well-known/security.txt` |
 | [PostgreSQL](docs/postgresql.md) | PostgreSQL requirements, schema ownership, tuning |
 | [Operations](docs/operations.md) | Executable runbooks: reset, rebuild, parsers, ClickStack, recovery |
+| [Upgrading](docs/upgrading.md) | A deployment that keeps its data: which can, the order, what changed, the database statements |
 | [Observability](docs/observability.md) | Trace structure, span vocabulary, attribution, redaction, deployment labels |
 | [Web Theme Design](docs/web-theme-design.md) | Web appearance and interaction decisions |
 | [Skills Routing Eval](docs/skills-routing-eval.md) | The built-in Skills' routing suite and its CI half |
 | [Memory Pass Eval](docs/memory-pass-eval.md) | What the Session Memory Pass would remember, graded across models and prompts |
 
-ADRs under `docs/adr/` record design decisions; they are not required reading for
-operating DlightRAG.
+Domain-grouped [decision records](docs/adr/README.md) explain why DlightRAG is
+shaped this way; they are not required reading for operating it.
 
 ## License
 

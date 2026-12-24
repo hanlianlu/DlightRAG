@@ -3635,7 +3635,7 @@
           "agent_turns": 3,
           "compactions": [
             {
-              "accounted_after": 4004,
+              "accounted_after": 4002,
               "accounted_before": 16993,
               "covered_through_sequence": 3,
               "durable_handles": 1,

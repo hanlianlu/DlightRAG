@@ -111,6 +111,40 @@ export function conversationWire(conversation: ConversationSummary): Record<stri
   };
 }
 
+/** A Run's event stream that stays open. `respond` answers a reading of it with the events after the position
+ *  the reading names, then whatever `send` adds; `readings` holds each reading's signal. */
+export function openRunStream(...initial: string[]): {
+  respond: (init?: RequestInit) => Response;
+  send: (event: string) => void;
+  readings: AbortSignal[];
+} {
+  const events = [...initial];
+  const readings: AbortSignal[] = [];
+  const frame = (event: string, index: number): Uint8Array => (
+    new TextEncoder().encode(`id: ${index + 1}\n${event}\n\n`)
+  );
+  let live: ReadableStreamDefaultController<Uint8Array>;
+  return {
+    readings,
+    respond: (init) => {
+      const after = Number(new Headers(init?.headers).get('Last-Event-ID') ?? 0);
+      const signal = init!.signal!;
+      readings.push(signal);
+      return new Response(new ReadableStream<Uint8Array>({
+        start(stream): void {
+          live = stream;
+          events.forEach((event, index) => { if (index >= after) stream.enqueue(frame(event, index)); });
+          signal.addEventListener('abort', () => stream.error(new DOMException('Aborted', 'AbortError')), {once: true});
+        },
+      }), {status: 200, headers: {'Content-Type': 'text/event-stream'}});
+    },
+    send: (event) => {
+      events.push(event);
+      live.enqueue(frame(event, events.length - 1));
+    },
+  };
+}
+
 export async function settle(element: DlChatFeature): Promise<void> {
   await element.updateComplete;
   await element.querySelector('dl-chat-message-list')?.updateComplete;

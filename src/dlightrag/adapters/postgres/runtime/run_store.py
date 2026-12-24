@@ -87,7 +87,7 @@ from dlightrag.adapters.postgres.runtime._session_memory import (
     SessionMemoryRunStoreMixin,
 )
 from dlightrag.adapters.postgres.runtime._terminal import (
-    SETTLE_TERMINATED_RUN_CHILDREN,
+    TERMINAL_RUN_EFFECTS,
     TerminalStatus,
     finish_fenced_run,
 )
@@ -989,7 +989,7 @@ CREATE TABLE IF NOT EXISTS dlightrag_answer_artifact_attachments (
     session_id      UUID        NOT NULL,
     intent_id       UUID        NOT NULL,
     -- The Artifact-root-relative paths this root was built from, published with it so a
-    -- later Run that reopens the product can re-run what produced it (ADR 0052).
+    -- later Run that reopens the product can re-run what produced it (ADR 0038).
     sources         TEXT[]      NOT NULL DEFAULT '{}',
     attachment_order BIGINT     NOT NULL DEFAULT nextval(
         'dlightrag_answer_artifact_attachment_order_seq'
@@ -1038,7 +1038,7 @@ CREATE TABLE IF NOT EXISTS dlightrag_answer_committed_spills (
 )
 """
 
-# Agent Session memory: the notes a Session owns (ADR 0022). It cascades with its
+# Agent Session memory: the notes a Session owns (ADR 0019). It cascades with its
 # Session, which is deleted only when no routing row references it, and it holds no
 # reference to the Run that wrote a note: memory outlives the Run that wrote it, so
 # the writer is attribution rather than a dependency whose cleanup reaches it.
@@ -1131,7 +1131,7 @@ CREATE TABLE IF NOT EXISTS dlightrag_runtime_policy_changes (
 """
 
 # Each owner's Conversation Contribution: whether their conversations may be used to evaluate and
-# train models, and any post-opt-out re-enable cutoff (ADR 0041). An owner with no row contributes
+# train models, and any post-opt-out re-enable cutoff (ADR 0010). An owner with no row contributes
 # by default (contribute = TRUE, contribute_since = NULL). Turning it off clears the cutoff, and
 # the table refuses an off row that still carries a cutoff.
 _CREATE_PRIVACY_SETTINGS = """
@@ -2231,7 +2231,7 @@ WITH bumped AS (
       AND r.status IN ('queued', 'running')
       AND (r.lease_expires_at IS NULL OR r.lease_expires_at < NOW())
     RETURNING r.owner_id, r.run_id, r.next_event_sequence - 1 AS event_sequence
-), {SETTLE_TERMINATED_RUN_CHILDREN}, inserted AS (
+), {TERMINAL_RUN_EFFECTS}, inserted AS (
     INSERT INTO dlightrag_run_events (
         owner_id, run_id, event_sequence, event_type, payload
     )
@@ -2239,7 +2239,7 @@ WITH bumped AS (
     RETURNING event_sequence
 )
 SELECT count(*)::int FROM inserted
-"""  # noqa: S608 - interpolates only the trusted SETTLE_TERMINATED_RUN_CHILDREN constant
+"""  # noqa: S608 - interpolates only the trusted TERMINAL_RUN_EFFECTS constant
 
 _SUPERSEDE_WAITING_MUTATION = """
 WITH updated AS (
@@ -3029,7 +3029,7 @@ def _transcript_message(
         }
         if isinstance(stored_facts, Mapping):
             message["facts"] = dict(stored_facts)
-        # What a reader is shown where a protected Skill's text stood (ADR 0061).
+        # What a reader is shown where a protected Skill's text stood (ADR 0046).
         if isinstance(payload.get("reader_text"), str):
             message["reader_text"] = payload["reader_text"]
         return message
@@ -3574,7 +3574,7 @@ class PGRunStore(
                         "presentation": item.presentation,
                         "label": item.label,
                         # The files this product was built from, so a later Run that adopts the
-                        # published version can bring back what rebuilds it (ADR 0052).
+                        # published version can bring back what rebuilds it (ADR 0038).
                         "sources": declared_sources_capability(item.declared_sources),
                     },
                     ensure_ascii=False,

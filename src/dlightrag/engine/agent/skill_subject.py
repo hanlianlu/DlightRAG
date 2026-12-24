@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What a Skill about one subject declares, and the preparation a Run does for it (ADR 0107).
+"""What a Skill about one subject declares, and the preparation a Run does for it (ADR 0090).
 
 A Skill whose frontmatter names a ``subject`` is about one thing the Run must name before the Skill's
 kit is of any use. ``materialize_skill`` takes that subject, calls the one preparer the Skill names

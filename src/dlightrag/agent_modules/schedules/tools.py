@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The Schedules Module's tools: how an Agent keeps its user's recurring or deferred work (ADR 0103).
+"""The Schedules Module's tools: how an Agent keeps its user's recurring or deferred work (ADR 0007).
 
 The tools name no Skill. They bind to :class:`RunSchedules`, a port the Application implements over
 the owner's Schedule service, so the Agent meets the rules the owner meets in the Scheduled list:
@@ -36,7 +36,7 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolRuntime,
 )
 
-#: The names this module composes. Child Sessions never hold them (ADR 0025): a Child spends a
+#: The names this module composes. Child Sessions never hold them (ADR 0019): a Child spends a
 #: Run's capability, and a Schedule is the user's standing authority.
 SCHEDULE_TOOL_NAMES = ("list_schedules", "create_schedule", "update_schedule", "delete_schedule")
 

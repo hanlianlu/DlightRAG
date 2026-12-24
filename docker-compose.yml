@@ -254,15 +254,16 @@ services:
       - "pg_textsearch.filtered_seed=${COMPOSE_POSTGRES_PG_TEXTSEARCH_FILTERED_SEED:-on}"
       - "-c"
       - "pg_textsearch.filtered_seed_margin=${COMPOSE_POSTGRES_PG_TEXTSEARCH_FILTERED_SEED_MARGIN:-3.0}"
-      # Memory
+      # Memory. A page of shared_buffers stays taken once it was touched, however small the database,
+      # and the same Docker VM runs every other service (docs/postgresql.md, Tuning Boundaries).
       - "-c"
-      - "shared_buffers=${COMPOSE_POSTGRES_SHARED_BUFFERS:-8GB}"
+      - "shared_buffers=${COMPOSE_POSTGRES_SHARED_BUFFERS:-2GB}"
       - "-c"
       - "work_mem=${COMPOSE_POSTGRES_WORK_MEM:-256MB}"
       - "-c"
       - "maintenance_work_mem=${COMPOSE_POSTGRES_MAINTENANCE_WORK_MEM:-2GB}"
       - "-c"
-      - "effective_cache_size=${COMPOSE_POSTGRES_EFFECTIVE_CACHE_SIZE:-18GB}"
+      - "effective_cache_size=${COMPOSE_POSTGRES_EFFECTIVE_CACHE_SIZE:-6GB}"
       # SSD / IO
       - "-c"
       - "random_page_cost=1.1"

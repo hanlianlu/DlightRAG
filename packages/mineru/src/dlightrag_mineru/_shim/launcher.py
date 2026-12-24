@@ -11,7 +11,7 @@ The service therefore reads ``.env.mineru`` at every start (a restart applies an
 edit, as it always has), the guards are active for any start of that interpreter,
 and the service depends on nothing from the application's environment. No wrapper
 process stays on the supervised path: this file execs MinerU, so ``KeepAlive`` /
-``Restart=on-failure`` keep acting on MinerU itself (ADR 0054).
+``Restart=on-failure`` keep acting on MinerU itself (ADR 0008).
 """
 
 from __future__ import annotations

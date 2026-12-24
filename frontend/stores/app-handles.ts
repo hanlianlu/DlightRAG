@@ -6,7 +6,6 @@
  *  instance of its own. Primitives never receive this bag.
  */
 
-import {AnswerEventCursorStore} from './answer-event-cursor-store.ts';
 import {AnswerSubmissionRegistry} from './answer-submission-registry.ts';
 import {AttachmentStore} from './attachment-store.ts';
 import {KeptTraces} from './child-observation-cache.ts';
@@ -24,7 +23,6 @@ export interface AppHandles {
   readonly workspaces: WorkspaceStore;
   readonly ingest: IngestStore;
   readonly attachments: AttachmentStore;
-  readonly answerEventCursors: AnswerEventCursorStore;
   /** The answers this page is submitting or that wait on the reader, one per conversation. */
   readonly submissions: AnswerSubmissionRegistry;
   /** What this page last saw the server keep of the reader's judgements. */
@@ -75,7 +73,6 @@ export function createAppHandles(): AppHandles {
     workspaces,
     ingest: new IngestStore(workspaces),
     attachments: new AttachmentStore(),
-    answerEventCursors: new AnswerEventCursorStore(),
     submissions,
     judgements,
     traces,

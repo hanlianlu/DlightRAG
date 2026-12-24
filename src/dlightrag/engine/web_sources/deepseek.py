@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from dlightrag.engine.ai.vendor_hosts import DEEPSEEK_HOST
 from dlightrag.engine.public_http import PublicHttpPolicyError, validate_agent_public_url
 from dlightrag.engine.web_sources.contracts import (
     WebExtractResult,
@@ -23,7 +24,7 @@ from dlightrag.engine.web_sources.contracts import (
 
 logger = logging.getLogger(__name__)
 
-API_HOST = "api.deepseek.com"
+API_HOST = DEEPSEEK_HOST
 _SEARCH_ENDPOINT = f"https://{API_HOST}/v1/tools/search"
 _FETCH_ENDPOINT = f"https://{API_HOST}/v1/tools/fetch"
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024

@@ -78,7 +78,6 @@ async def probe_image_capability(
             [{"role": "user", "content": content}],
             model=model,
             max_tokens=_VISION_PROBE_MAX_TOKENS,
-            temperature=0,
             model_kwargs=model_kwargs,
         )
     except Exception as exc:  # noqa: BLE001 - classification is the probe's job
@@ -176,7 +175,7 @@ class ModelImageCapabilities:
             [
                 settings.provider,
                 settings.base_url,
-                # ADR 0027: the wire is part of the invocation identity.
+                # ADR 0127: the wire is part of the invocation identity.
                 settings.api_family,
                 settings.model,
                 settings.model_kwargs_copy(),

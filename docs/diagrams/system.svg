@@ -1,22 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 676" width="1000" height="676" lang="en" role="img" aria-labelledby="title" aria-describedby="desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 590" width="1040" height="590" lang="en" role="img" aria-labelledby="title" aria-describedby="desc">
   <title id="title">DlightRAG system overview</title>
-  <desc id="desc">DlightRAG's deployment and its neighbours. A browser enters through an optional ingress / authenticating edge that resolves Web identity, to dlightrag-api; REST and MCP clients reach dlightrag-api and dlightrag-mcp directly. An optional identity provider supplies signing keys to the deployment. Every service process uses the same PostgreSQL 19 primary and the shared working directory; the Agentspace root is mounted into Agent sandboxes rather than run against in the app container, and the separate global and per-owner Skills roots are read by the application, which copies a Run's Skills into its Agentspace. dlightrag-reader is an optional role that reads the corpus and writes operational state over the same primary. A Run leases a member of the Agent Browser pool; each member sits on an internal network of its own and reaches the public Web only through the Agent Browser egress Squid proxy. Every process a Run starts, and every Schedule check, runs in an Agent sandbox: dlightrag-api asks the opensandbox server for one sandbox per Run or check, which mounts that Run's Agentspace, runs as an unprivileged user with no deployment secrets, and reaches the network through an egress sidecar that always denies non-public addresses. DlightRAG reaches a parser outside its app container (MinerU on a host or in the cloud, or Docling by profile), outside services (model providers and web search, owners' Personal MCP Connections, corpus sources on S3, Azure, or URLs, an optional Agent Mailbox bucket with mail routing, and the browser vendors' push services that carry optional Web Push of Notices), and an optional ClickStack (ClickHouse and HyperDX) stack exported over OTLP.</desc>
+  <desc id="desc">DlightRAG's deployment and its neighbours. A browser enters through an optional ingress or authenticating edge, which resolves Web identity, to dlightrag-api; REST and MCP clients reach dlightrag-api and dlightrag-mcp directly. An optional identity provider supplies signing keys. dlightrag-reader is an optional role that reads the corpus and writes operational state. Every service process uses the same PostgreSQL 19 primary, the shared working directory and the Agentspace and Skills roots. Below, what the deployment reaches. Every process a Run starts, and every Schedule check, runs in an Agent sandbox the opensandbox server creates: one per Run or check, as an unprivileged user with no deployment secrets, on that Run's Agentspace, with an egress sidecar that always denies non-public addresses. A Run leases a member of the Agent Browser pool; each member sits on an internal network of its own and reaches the public Web only through the Agent Browser egress Squid proxy. A parser runs outside the app container: MinerU on a host or in the cloud, or Docling by profile. Telemetry goes over OTLP to an optional ClickStack (ClickHouse and HyperDX). Outside services are model providers and Web search, owners' Personal MCP Connections, corpus sources on S3, Azure or URLs, and, optionally, an Agent Mailbox bucket with its mail routing and the browser vendors' push services.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; text-anchor: middle; }
     .title { font-size: 13px; font-weight: 600; fill: #1c1917; }
-    .name { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px; font-weight: 600; fill: #1c1917; }
+    .name { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; font-weight: 600; fill: #1c1917; }
     .sub { font-size: 11.5px; fill: #57534e; }
-    .note { font-size: 11px; fill: #78716c; text-anchor: start; }
-    .layer { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; fill: #7e6c37; text-anchor: start; }
+    .note { font-size: 11px; fill: #78716c; }
+    .path { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 11px; fill: #78716c; }
+    .layer { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; fill: #7e6c37; }
     .start { text-anchor: start; }
-    .mid { text-anchor: middle; }
+    .end { text-anchor: end; }
     .bg { fill: #ffffff; }
     .band { fill: #fafaf9; stroke: #e7e5e4; }
+    .band.core { fill: #fdfbf6; stroke: #d9c894; }
+    .band.centre { fill: #fdfbf6; stroke: #b39b52; }
     .node { fill: #ffffff; stroke: #c8c2bc; }
-    .node.legend { fill: #fafaf9; stroke: #e7e5e4; }
-    .core { fill: #fbf7ec; stroke: #b39b52; }
+    .node.core { fill: #fbf7ec; stroke: #b39b52; }
+    .node.soft { fill: #f5f5f4; stroke: #a8a29e; }
     .store { fill: #f5f5f4; stroke: #a8a29e; }
-    .boundary { fill: #fdfbf6; stroke: #c9b37a; }
     .optional { stroke-dasharray: 4 3; }
     .wire { fill: none; stroke: #8a837d; stroke-width: 1.5; }
     .dashed { stroke-dasharray: 4 3; }
@@ -25,147 +27,134 @@
       .bg { fill: #0c0a09; }
       .title, .name { fill: #e7e5e4; }
       .sub { fill: #b8b1a9; }
-      .note { fill: #a8a29e; }
+      .note, .path { fill: #a8a29e; }
       .layer { fill: #d2b661; }
       .band { fill: #141210; stroke: #4a443e; }
+      .band.core { fill: #17140e; stroke: #6b5a33; }
+      .band.centre { fill: #17140e; stroke: #c2a85c; }
       .node { fill: #1c1917; stroke: #6f6862; }
-      .node.legend { fill: #141210; stroke: #4a443e; }
-      .core { fill: #2a2415; stroke: #c2a85c; }
+      .node.core { fill: #2a2415; stroke: #c2a85c; }
+      .node.soft { fill: #231f1d; stroke: #9a9189; }
       .store { fill: #231f1d; stroke: #9a9189; }
-      .boundary { fill: #17140e; stroke: #c2a85c; }
       .wire { stroke: #a8a29e; }
       .head { fill: #a8a29e; }
     }
   </style>
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path class="head" d="M0,1 L9,5 L0,9 z"/>
     </marker>
   </defs>
 
   <rect class="bg" x="0" y="0" width="100%" height="100%"/>
 
-  <!-- Callers -->
-  <rect class="node" x="24" y="58" width="152" height="48" rx="8"/>
-  <text class="title" x="100" y="86.5">Browser</text>
-  <rect class="node" x="24" y="130" width="152" height="48" rx="8"/>
-  <text class="title" x="100" y="158.5">REST and MCP clients</text>
+  <!-- Callers, and the optional parts in front of the service -->
+  <rect class="node" x="24" y="52" width="158" height="48" rx="8"/>
+  <text class="title" x="103" y="80.5">Browser</text>
+  <rect class="node" x="24" y="128" width="158" height="48" rx="8"/>
+  <text class="title" x="103" y="156.5">REST and MCP clients</text>
+  <rect class="node optional" x="212" y="48" width="196" height="56" rx="8"/>
+  <text class="title" x="310" y="72.5">Ingress / authenticating edge</text>
+  <text class="sub" x="310" y="88.5">optional · Web identity</text>
+  <rect class="node optional" x="212" y="198" width="196" height="56" rx="8"/>
+  <text class="title" x="310" y="222.5">Identity provider</text>
+  <text class="sub" x="310" y="238.5">optional · signing keys</text>
 
-  <!-- Ingress: optional, in front of the API -->
-  <rect class="node optional" x="200" y="54" width="200" height="56" rx="8"/>
-  <text class="title" x="300" y="76">Ingress / authenticating edge</text>
-  <text class="sub" x="300" y="94">optional · Web identity</text>
+  <!-- The deployment's own service processes -->
+  <rect class="band centre" x="456" y="24" width="272" height="246" rx="12"/>
+  <text class="layer start" x="472" y="45">DLIGHTRAG</text>
+  <rect class="node core" x="472" y="54" width="240" height="56" rx="8"/>
+  <text class="name" x="592" y="78.5">dlightrag-api</text>
+  <text class="sub" x="592" y="94.5">REST · Web</text>
+  <rect class="node core" x="472" y="126" width="240" height="52" rx="8"/>
+  <text class="name" x="592" y="148.5">dlightrag-mcp</text>
+  <text class="sub" x="592" y="164.5">MCP</text>
+  <rect class="node core optional" x="472" y="194" width="240" height="60" rx="8"/>
+  <text class="name" x="592" y="220.5">dlightrag-reader</text>
+  <text class="sub" x="592" y="236.5">optional · reads the corpus only</text>
 
-  <!-- Identity provider: dashed border and dashed arrow mean optional and signing keys -->
-  <rect class="node optional" x="200" y="240" width="200" height="56" rx="8"/>
-  <text class="title" x="300" y="262">Identity provider</text>
-  <text class="sub" x="300" y="280">signing keys · jwt deployments</text>
+  <!-- Shared state -->
+  <path class="store" d="M792,31 A112,7 0 0 1 1016,31 V91 A112,7 0 0 1 792,91 Z"/>
+  <path class="store" d="M792,31 A112,7 0 0 0 1016,31" style="fill: none"/>
+  <text class="title" x="904" y="53">PostgreSQL 19</text>
+  <text class="sub" x="904" y="69">corpus · Runs · Sessions</text>
+  <text class="sub" x="904" y="85">Schedules · memory · Connections</text>
+  <path class="store" d="M792,117 A112,7 0 0 1 1016,117 V177 A112,7 0 0 1 792,177 Z"/>
+  <path class="store" d="M792,117 A112,7 0 0 0 1016,117" style="fill: none"/>
+  <text class="title" x="904" y="139">Working directory</text>
+  <text class="sub" x="904" y="155">corpus files · operator inputs</text>
+  <text class="sub" x="904" y="171">key ring</text>
+  <path class="store" d="M792,203 A112,7 0 0 1 1016,203 V263 A112,7 0 0 1 792,263 Z"/>
+  <path class="store" d="M792,203 A112,7 0 0 0 1016,203" style="fill: none"/>
+  <text class="title" x="904" y="233">Agentspace · Skills roots</text>
+  <text class="sub" x="904" y="249">one workspace per Run</text>
+  <path class="wire" d="M728,147 H790" marker-end="url(#arrow)"/>
+  <path class="wire" d="M758,147 V61 H790" marker-end="url(#arrow)"/>
+  <path class="wire" d="M758,147 V233 H790" marker-end="url(#arrow)"/>
 
-  <!-- DlightRAG: the deployment's own service processes -->
-  <rect class="boundary" x="424" y="24" width="264" height="272" rx="14"/>
-  <text class="layer" x="440" y="46">DLIGHTRAG</text>
-  <rect class="core" x="440" y="56" width="232" height="52" rx="8"/>
-  <text class="name" x="556" y="76">dlightrag-api</text>
-  <text class="sub" x="556" y="94">REST · Web</text>
-  <rect class="core" x="440" y="128" width="232" height="52" rx="8"/>
-  <text class="name" x="556" y="148">dlightrag-mcp</text>
-  <text class="sub" x="556" y="166">MCP</text>
-  <rect class="core optional" x="440" y="200" width="232" height="52" rx="8"/>
-  <text class="name" x="556" y="220">dlightrag-reader</text>
-  <text class="sub" x="556" y="238">reader role · corpus read-only · optional</text>
+  <!-- Wires into the service -->
+  <path class="wire" d="M182,76 H210" marker-end="url(#arrow)"/>
+  <path class="wire" d="M408,76 H470" marker-end="url(#arrow)"/>
+  <path class="wire" d="M182,152 H470" marker-end="url(#arrow)"/>
+  <path class="wire" d="M436,152 V94 H470" marker-end="url(#arrow)"/>
+  <path class="wire dashed" d="M408,226 H454" marker-end="url(#arrow)"/>
 
-  <!-- Shared state: one bus leaves the boundary once and fans to the three stores -->
-  <path class="wire" d="M688,190 H700"/>
-  <path class="wire" d="M700,80 V280"/>
-  <path class="wire" d="M700,80 H758" marker-end="url(#arrow)"/>
-  <path class="wire" d="M700,180 H758" marker-end="url(#arrow)"/>
-  <path class="wire" d="M700,280 H758" marker-end="url(#arrow)"/>
-  <text class="note mid" x="868" y="338">shared by every service process</text>
+  <!-- What the deployment reaches: one bus, one arrow each -->
+  <path class="wire" d="M592,270 V304"/>
+  <path class="wire" d="M124,304 H902"/>
+  <path class="wire" d="M124,304 V328" marker-end="url(#arrow)"/>
+  <path class="wire" d="M330,304 V328" marker-end="url(#arrow)"/>
+  <path class="wire" d="M654,304 V328" marker-end="url(#arrow)"/>
+  <path class="wire" d="M902,304 V328" marker-end="url(#arrow)"/>
+  <rect class="band centre" x="24" y="330" width="200" height="142" rx="12"/>
+  <text class="layer start" x="40" y="351">AGENT SANDBOXES</text>
+  <rect class="node core" x="40" y="360" width="168" height="64" rx="8"/>
+  <text class="title" x="124" y="380.5">opensandbox</text>
+  <text class="sub" x="124" y="396.5">one per Run or check</text>
+  <text class="sub" x="124" y="412.5">no deployment secrets</text>
+  <text class="note start" x="40" y="444">its egress sidecar always</text>
+  <text class="note start" x="40" y="459">denies non-public addresses</text>
+  <rect class="band centre" x="240" y="330" width="312" height="142" rx="12"/>
+  <text class="layer start" x="256" y="351">AGENT BROWSER</text>
+  <rect class="node core" x="256" y="360" width="138" height="64" rx="8"/>
+  <text class="title" x="325" y="380.5">Browser pool</text>
+  <text class="sub" x="325" y="396.5">2 headless</text>
+  <text class="sub" x="325" y="412.5">agent-browser-headed</text>
+  <rect class="node core" x="420" y="360" width="116" height="64" rx="8"/>
+  <text class="title" x="478" y="388.5">Browser egress</text>
+  <text class="sub" x="478" y="404.5">Squid proxy</text>
+  <path class="wire" d="M394,392 H418" marker-end="url(#arrow)"/>
+  <text class="note start" x="256" y="444">one internal network per member;</text>
+  <text class="note start" x="256" y="459">the proxy is its only way out</text>
+  <rect class="node" x="568" y="330" width="172" height="66" rx="8"/>
+  <text class="title" x="654" y="351.5">Parser</text>
+  <text class="sub" x="654" y="367.5">MinerU · host or cloud</text>
+  <text class="sub" x="654" y="383.5">Docling · by profile</text>
+  <rect class="node optional" x="568" y="408" width="172" height="64" rx="8"/>
+  <text class="title" x="654" y="428.5">Observability</text>
+  <text class="sub" x="654" y="444.5">ClickStack over OTLP</text>
+  <text class="sub" x="654" y="460.5">ClickHouse · HyperDX</text>
+  <path class="wire" d="M756,304 V440 H742" marker-end="url(#arrow)"/>
+  <rect class="band" x="772" y="330" width="244" height="142" rx="12"/>
+  <text class="layer start" x="788" y="351">OUTSIDE SERVICES</text>
+  <text class="sub start" x="788" y="372">model providers · Web search</text>
+  <text class="sub start" x="788" y="392">Personal MCP Connections</text>
+  <text class="sub start" x="788" y="412">corpus sources (S3 · Azure · URLs)</text>
+  <text class="sub start" x="788" y="432">optional: Agent Mailbox bucket</text>
+  <text class="sub start" x="788" y="452">optional: browser push services</text>
 
-  <path class="store" d="M760,52 A108,7 0 0 1 976,52 V116 A108,7 0 0 1 760,116 Z"/>
-  <path class="store" d="M760,52 A108,7 0 0 0 976,52" fill="none"/>
-  <text class="title" x="868" y="74">PostgreSQL 19</text>
-  <text class="sub" x="868" y="91">corpus · Runs · Schedules · Notices</text>
-  <text class="sub" x="868" y="107">Profile Memory · Connections</text>
+  <!-- The public Web is reached only through an egress that refuses private addresses -->
+  <path class="wire" d="M124,472 V508" marker-end="url(#arrow)"/>
+  <path class="wire" d="M478,424 V508" marker-end="url(#arrow)"/>
+  <rect class="node" x="24" y="510" width="528" height="44" rx="8"/>
+  <text class="title" x="288" y="536.5">Public Web</text>
 
-  <path class="store" d="M760,152 A108,7 0 0 1 976,152 V216 A108,7 0 0 1 760,216 Z"/>
-  <path class="store" d="M760,152 A108,7 0 0 0 976,152" fill="none"/>
-  <text class="title" x="868" y="174">Working directory</text>
-  <text class="sub" x="868" y="191">corpus files · operator inputs</text>
-  <text class="sub" x="868" y="207">key ring</text>
-
-  <path class="store" d="M760,252 A108,7 0 0 1 976,252 V316 A108,7 0 0 1 760,316 Z"/>
-  <path class="store" d="M760,252 A108,7 0 0 0 976,252" fill="none"/>
-  <text class="title" x="868" y="274">Agentspace root · Skills roots</text>
-  <text class="sub" x="868" y="291">per-Run work · separate mounts</text>
-
-  <!-- Observability: optional ClickStack reached over the always-on OTLP seam -->
-  <path class="wire" d="M680,296 V334 H720 Q728,334 728,342 V380 Q728,388 736,388 H758" marker-end="url(#arrow)"/>
-  <text class="note" x="686" y="330">OTLP</text>
-  <rect class="node optional" x="760" y="352" width="216" height="72" rx="8"/>
-  <text class="title" x="868" y="382">Observability</text>
-  <text class="sub" x="868" y="399">ClickStack (ClickHouse · HyperDX)</text>
-  <text class="sub" x="868" y="415">optional stack · OTLP</text>
-
-  <!-- Agent sandboxes: every process a Run starts, one sandbox per Run behind an egress floor -->
-  <path class="wire" d="M664,296 V460 Q664,468 672,468 H758" marker-end="url(#arrow)"/>
-  <rect class="node" x="760" y="440" width="216" height="72" rx="8"/>
-  <text class="title" x="868" y="462">Agent sandboxes</text>
-  <text class="sub" x="868" y="479">opensandbox · one per Run or check</text>
-  <text class="sub" x="868" y="495">egress denies non-public</text>
-
-  <!-- Agent Browser: each member has its own internal network, one proxy is the only way out -->
-  <rect class="boundary" x="24" y="340" width="436" height="160" rx="14"/>
-  <text class="layer" x="44" y="364">AGENT BROWSER</text>
-  <rect class="core" x="44" y="384" width="220" height="56" rx="8"/>
-  <text class="title" x="154" y="406">Agent Browser pool</text>
-  <text class="sub" x="154" y="424">2 headless · agent-browser-headed</text>
-  <rect class="core" x="284" y="384" width="160" height="56" rx="8"/>
-  <text class="title" x="364" y="406">Agent Browser egress</text>
-  <text class="sub" x="364" y="424">Squid proxy</text>
-  <text class="note" x="44" y="462">one internal network per member;</text>
-  <text class="note" x="44" y="478">the proxy is its only way out</text>
-
-  <!-- Public Web: reachable only through the egress proxy -->
-  <rect class="node" x="300" y="524" width="140" height="52" rx="8"/>
-  <text class="title" x="370" y="554.5">Public Web</text>
-
-  <!-- Parser: outside the app container, host or cloud -->
-  <rect class="node" x="476" y="344" width="176" height="72" rx="8"/>
-  <text class="title" x="564" y="368">Parser</text>
-  <text class="sub" x="564" y="386">MinerU · host or cloud</text>
-  <text class="sub" x="564" y="402">Docling · profile</text>
-  <text class="note" x="476" y="436">outside the app container</text>
-
-  <!-- Outside services: one band of neighbours -->
-  <rect class="band" x="476" y="550" width="500" height="104" rx="12"/>
-  <text class="layer" x="498" y="574">OUTSIDE SERVICES</text>
-  <text class="sub start" x="498" y="598">model providers · web search</text>
-  <text class="sub start" x="498" y="614">owners' Personal MCP Connections</text>
-  <text class="sub start" x="498" y="630">corpus sources (S3 · Azure · URLs)</text>
-  <text class="sub start" x="714" y="598">Agent Mailbox bucket · mail routing (optional)</text>
-  <text class="sub start" x="714" y="614">browser push services · Web Push (optional)</text>
-
-  <!-- Wires -->
-  <path class="wire" d="M176,82 H198" marker-end="url(#arrow)"/>
-  <path class="wire" d="M400,82 H438" marker-end="url(#arrow)"/>
-  <path class="wire" d="M176,154 H414"/>
-  <path class="wire" d="M414,154 V98 H438" marker-end="url(#arrow)"/>
-  <path class="wire" d="M414,154 H438" marker-end="url(#arrow)"/>
-  <path class="wire dashed" d="M400,268 H422" marker-end="url(#arrow)"/>
-  <path class="wire" d="M444,296 V312 H248 Q240,312 240,320 V338" marker-end="url(#arrow)"/>
-  <path class="wire" d="M468,296 V530 H520 V548" marker-end="url(#arrow)"/>
-  <path class="wire" d="M640,296 V342" marker-end="url(#arrow)"/>
-  <path class="wire" d="M264,412 H282" marker-end="url(#arrow)"/>
-  <path class="wire" d="M364,440 V522" marker-end="url(#arrow)"/>
-
-  <!-- Legend: exactly three meanings -->
-  <rect class="node legend" x="24" y="512" width="216" height="104" rx="12"/>
-  <text class="layer" x="40" y="532">LEGEND</text>
-  <path class="wire" d="M40,556 H70" marker-end="url(#arrow)"/>
-  <text class="note" x="80" y="560">reaches / uses</text>
-  <rect class="node optional" x="40" y="570" width="30" height="16" rx="3"/>
-  <text class="note" x="80" y="582">optional</text>
-  <path class="wire dashed" d="M40,604 H70" marker-end="url(#arrow)"/>
-  <text class="note" x="80" y="608">signing keys</text>
+  <!-- Legend -->
+  <rect class="band" x="568" y="510" width="448" height="44" rx="12"/>
+  <path class="wire" d="M584,532 H612" marker-end="url(#arrow)"/>
+  <text class="note start" x="620" y="536">reaches / uses</text>
+  <rect class="node optional" x="716" y="524" width="28" height="16" rx="3"/>
+  <text class="note start" x="752" y="536">optional</text>
+  <path class="wire dashed" d="M822,532 H850" marker-end="url(#arrow)"/>
+  <text class="note start" x="858" y="536">signing keys</text>
 </svg>

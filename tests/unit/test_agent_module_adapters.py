@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""A Run is held by the Modules it was accepted with, and executes with the same tools (ADR 0124).
+"""A Run is held by the Modules it was accepted with, and executes with the same tools (ADR 0001).
 
 What each recorded Run shape declares, in order, is held by ``test_tool_order`` against a record
 made before the Modules existed. Here the two halves of a Run meet: the door's pins and the pins a
@@ -128,7 +128,7 @@ async def test_the_environment_module_hands_read_bash_and_grep_the_skill_rules(
     tmp_path: Path,
 ) -> None:
     """What a tool marks is decided where the Module binds it: a Run's tools are told which paths
-    hold a protected Skill's text, or none of them mark a result (ADR 0061)."""
+    hold a protected Skill's text, or none of them mark a result (ADR 0046)."""
     from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER
     from dlightrag.engine.agent.tools.files import BashArgs, GrepArgs, ReadArgs
     from tests.support.tool_helpers import tool_runtime

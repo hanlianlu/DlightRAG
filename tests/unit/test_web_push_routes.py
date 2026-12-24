@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Web Push HTTP routes, CSRF enforcement, and static PWA assets (ADR 0131 Decision 12)."""
+"""Web Push HTTP routes, CSRF enforcement, and static PWA assets (ADR 0042 §5)."""
 
 from __future__ import annotations
 

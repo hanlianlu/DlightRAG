@@ -143,7 +143,7 @@ class SkillProtection:
     def reader(self, *, administrator: bool) -> ReaderView:
         """What a reader is shown of a protected Skill's text: the placeholders, or all of it.
 
-        An administrator is shown the record as it stands (ADR 0061): the same on every surface a
+        An administrator is shown the record as it stands (ADR 0046): the same on every surface a
         reader reads, so a deployment never shows the text on one and a placeholder on another.
         """
         if administrator:
@@ -311,7 +311,7 @@ async def reader_view(
 
 
 class SkillOutputProtection:
-    """What a ``bash`` result is held to, asked of text a command printed outside a Run (ADR 0046, ADR 0061).
+    """What a ``bash`` result is held to, asked of text a command printed outside a Run (ADR 0046).
 
     A Schedule's check prints into a message a reader reads, so its output is held to the two
     questions a ``bash`` result is: whether the command or what it printed names a protected Skill's

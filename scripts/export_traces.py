@@ -3,7 +3,7 @@
 """Export the agent traces owners contributed, as JSONL for training work. Repository host tool,
 read-only.
 
-It reads only what owners chose to contribute (Settings → Privacy, ADR 0041), and nothing else:
+It reads only what owners chose to contribute (Settings → Privacy, ADR 0010), and nothing else:
 a Run is selected only if its owner contributes now and the Agent Session its routing row names
 began at or after the moment they did. A Session begins at the earlier of its own row's creation
 and the acceptance of its first remaining Run, so neither a queue wait nor retention pruning its
@@ -21,7 +21,7 @@ the arguments on):
   to inspect. `--out` is written with mode 0600, replacing a file already there, and its
   directory is left as it is. `--since` and `--until` bound when a Run was created.
 * Dataset, `--dataset DIR`: `train.jsonl`, `eval.jsonl` and `datasheet.json`, a de-identified,
-  split and reproducible training set (ADR 0044). It takes whole Sessions, every finished Run of
+  split and reproducible training set (ADR 0010). It takes whole Sessions, every finished Run of
   each, and `--owner`, `--since` and `--until` apply to a Session as a unit, by when it began.
   Every owner, Session, Run, Entry and Child id, and the ids minted for a tool call's intent and
   attempt, a compaction, a steer and a fork's lane, becomes an HMAC-SHA256 under the operator's
@@ -35,7 +35,7 @@ the arguments on):
 One line is one Run: the episode. What it was asked, how it was routed (model
 fingerprints, context policy revision, the entry it ended on, which a fork starts from), every
 entry it wrote — the user message, each assistant message with the tool calls it made, the usage
-it cost and the call that made it (ADR 0043), each tool result with the call it answers and when
+it cost and the call that made it (ADR 0039), each tool result with the call it answers and when
 that tool started and ended — the Session context it ran in, the sources its answer cites, the
 evidence it gathered, the session notes it wrote, and the owner's judgements of its answers
 (`labels`).
@@ -103,7 +103,7 @@ SUMMARY = "Export the agent traces owners contributed, as JSONL for training wor
 ROOT = Path(__file__).resolve().parents[1]
 #: The record shape this tool writes. A consumer reads it to know what it is parsing.
 SCHEMA_VERSION = 6
-#: Where the operator keeps the key that makes the pseudonyms of a dataset (ADR 0044).
+#: Where the operator keeps the key that makes the pseudonyms of a dataset (ADR 0010).
 KEY_NAME = "DLIGHTRAG_EXPORT_KEY"
 KEY_MIN_CHARS = 32
 #: The share of Sessions that go to `eval`, unless the operator names another.
@@ -121,7 +121,7 @@ _DEFAULT_PG = {
     "database": "dlightrag",
 }
 
-# Which Runs may be read at all (ADR 0041, Conversation Contribution), decided by joins so that
+# Which Runs may be read at all (ADR 0010, Conversation Contribution), decided by joins so that
 # nothing reaches the rest of the export unless it passes: the Run's owner contributes now (on by
 # default when no row is stored) and, when a post-opt-out re-enable cutoff is stored, the Agent
 # Session its routing row names began at or after that cutoff. A Session begins at the earlier of
@@ -133,7 +133,7 @@ _DEFAULT_PG = {
 # `--since` and `--until` arrive as text and are read as timestamps here, because the driver binds
 # a timestamp from a datetime and not a string.
 #
-# `$6` is the dataset mode (ADR 0044). There the Session is the unit: the bounds measure when it
+# `$6` is the dataset mode (ADR 0010). There the Session is the unit: the bounds measure when it
 # began, not when a Run was created, so a Session is in or out as a whole; and only finished Runs
 # are read, because a Run still going has no end to learn from and its prepared input holds
 # execution secrets (the salt of its resource handles, its connection bindings) that an export
@@ -979,7 +979,7 @@ class Identities:
 
 _SELECTION_RULE = (
     "Whole Agent Sessions of the owners whose Conversation Contribution is on when the export "
-    "reads the database (ADR 0041, on by default until an owner turns it off), and when an owner "
+    "reads the database (ADR 0010, on by default until an owner turns it off), and when an owner "
     "re-enabled after turning it off, only Sessions that began at or after that re-enable cutoff. "
     "A Session begins at the earlier of its own row's creation and the acceptance of its first "
     "remaining Run. Every finished Run (succeeded, failed or cancelled) of a selected Session is "
@@ -1052,7 +1052,7 @@ _TIMING = {
         "of a Session's entries."
     ),
     "step.payload.call": (
-        "On an assistant message or a compaction, passed through as stored (ADR 0043). queued_ms "
+        "On an assistant message or a compaction, passed through as stored (ADR 0039). queued_ms "
         "is how long the model request waited for a slot before it was sent, and duration_ms how "
         "long the attempt that produced the result took, from sending the request to the end of "
         "the response. Both are whole milliseconds off the worker's monotonic clock. Absent on a "

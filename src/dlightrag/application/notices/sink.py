@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The one port a producer knows (ADR 0131 Decision 9).
+"""The one port a producer knows (ADR 0042 §4).
 
 A producer depends on this and on nothing else of Notices: it does not know whether there is an
 inbox or a push, and a channel added later changes no producer. It raises after its

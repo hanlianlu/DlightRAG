@@ -1,4 +1,4 @@
-"""A Schedule's check: a command the Agent wrote, run at each slot in place of a Run (ADR 0103 Decision 17).
+"""A Schedule's check: a command the Agent wrote, run at each slot in place of a Run (ADR 0007 §3).
 
 The look claims a Schedule that carries a check command and hands it here with no Fire. A check
 spends no model tokens, so it may come as often as ``schedules.min_check_interval_minutes`` allows;

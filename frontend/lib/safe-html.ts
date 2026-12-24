@@ -1,6 +1,7 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 
 import DOMPurify, {type Config, type UponSanitizeAttributeHook} from 'dompurify';
+import {safeImageSrc} from './urls.ts';
 
 // Attributes shared by both profiles. Citation identities use data attributes;
 // server-created resource slots use ordinary span classes. Image and Artifact
@@ -31,18 +32,32 @@ const BASE_ADD_ATTR = [
 //  - <style> (HTML or inside an inline <svg>) is document-global CSS: it can hide or overlay the
 //    application, or fetch URLs, from answer text;
 //  - a form with its controls posts what the reader types to an address the model chose;
-//  - an id can shadow one the application looks up by id.
+//  - an id can shadow one the application looks up by id;
+//  - an image on another origin is fetched as soon as it is shown, which tells that site and can carry
+//    text out in its address. The server leaves none; this pass drops the address of one regardless.
 const LLM_SANITIZE_CONFIG: Config = {
   USE_PROFILES: {html: true, svg: true},
   ALLOW_DATA_ATTR: false,
   ADD_TAGS: ['line', 'polyline'],
   ADD_ATTR: [...BASE_ADD_ATTR],
   FORBID_TAGS: ['style', 'form', 'input', 'textarea', 'select', 'option', 'optgroup'],
-  FORBID_ATTR: ['style', 'id'],
+  FORBID_ATTR: ['style', 'id', 'srcset', 'background'],
+};
+
+/** An address the page would fetch by itself survives only when it is this origin's, or inline image data. */
+const keepOwnLoadsOnly: UponSanitizeAttributeHook = (node, event) => {
+  const loads = event.attrName === 'src' || event.attrName === 'poster'
+    || (node.nodeName.toLowerCase() === 'image' && event.attrName.endsWith('href'));
+  if (loads && safeImageSrc(event.attrValue) === '') event.keepAttr = false;
 };
 
 export function setSanitizedLlmHtml(element: Element, html: string): void {
-  element.innerHTML = DOMPurify.sanitize(html, LLM_SANITIZE_CONFIG) as string;
+  DOMPurify.addHook('uponSanitizeAttribute', keepOwnLoadsOnly);
+  try {
+    element.innerHTML = DOMPurify.sanitize(html, LLM_SANITIZE_CONFIG) as string;
+  } finally {
+    DOMPurify.removeHook('uponSanitizeAttribute', keepOwnLoadsOnly);
+  }
 }
 
 // Mermaid renders untrusted model output into SVG. We display it as an isolated <img> (secure static mode

@@ -693,7 +693,7 @@ class PGConnectionsStore(PostgresOperationRunner):
                     or item.replay_policy != "never"
                     or item.read_only
                     or item.contract_version != 2
-                    or item.input_schema_digest != schema_digest(tool.input_schema)
+                    or item.input_schema_digest != schema_digest(tool.told_schema)
                     or item.effective_input_digest
                     != hashlib.sha256(canonical_json(arguments).encode()).hexdigest()
                     or args is None

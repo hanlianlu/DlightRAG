@@ -253,8 +253,8 @@ def clickhouse_query(statement: str, *, port: int = _DEFAULT_CH_PORT, timeout: f
 #: The tables whose retention this command owns, and the clocks a TTL can key on,
 #: the newest schema's name first. The collector's single
 #: `HYPERDX_OTEL_EXPORTER_TABLES_TTL` covers the tables that exist when it starts;
-#: a table a signal creates with its first write — and the sessions table, which
-#: the plan wants shorter than the rest — is this command's.
+#: a table a signal creates with its first write, and the sessions table, are
+#: this command's, under the same statement.
 _TELEMETRY_TABLES = (
     "SELECT name FROM system.tables"
     " WHERE database = 'default' AND engine LIKE '%MergeTree%'"

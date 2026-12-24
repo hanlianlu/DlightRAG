@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Unit tests for ADR 0131 Slice 3: Web Push planner, allowlist, adapter, service, and CLI."""
+"""Unit tests for ADR 0042 Slice 3: Web Push planner, allowlist, adapter, service, and CLI."""
 
 from __future__ import annotations
 
@@ -642,6 +642,9 @@ class _FakeSubStore:
         locale: str,
         origin: str,
     ) -> str:
+        for other_id, other in list(self.subs.items()):
+            if other.endpoint_hash == endpoint_hash and other.owner_id != owner_id:
+                del self.subs[other_id]
         for existing_id, existing in self.subs.items():
             if existing.owner_id == owner_id and existing.endpoint_hash == endpoint_hash:
                 # Preserve PK (subscription_id), delivery cursors, and active lease/backoff.
@@ -905,7 +908,7 @@ async def test_push_service_deployment_access_and_principal_age_and_eviction() -
 
 
 @pytest.mark.asyncio
-async def test_owner_scoped_uniqueness_and_preserved_subscription_id() -> None:
+async def test_a_renewal_keeps_the_subscription_and_another_owner_takes_the_endpoint_over() -> None:
     cipher = _make_cipher()
     subs = _FakeSubStore()
     keys = _FakeKeyStore(subs)
@@ -934,18 +937,6 @@ async def test_owner_scoped_uniqueness_and_preserved_subscription_id() -> None:
         locale="en",
         origin="https://app.example.com",
     )
-    # Bob registering the same endpoint must NOT hijack or overwrite Alice's subscription.
-    bob_id = await service.register_subscription(
-        user=bob,
-        endpoint=shared_endpoint,
-        p256dh=p256dh,
-        auth=auth,
-        locale="zh",
-        origin="https://app.example.com",
-    )
-    assert bob_id != alice_id
-    assert set(subs.subs.keys()) == {alice_id, bob_id}
-
     # Renewing Alice's subscription preserves her subscription_id and backoff next_attempt_at,
     # and the re-sealed envelope opens under the preserved subscription_id.
     backoff_at = _BASE_TIME + timedelta(minutes=5)
@@ -974,6 +965,18 @@ async def test_owner_scoped_uniqueness_and_preserved_subscription_id() -> None:
         binding=(alice_id,),
     ).get_secret_value()
     assert json.loads(opened)["endpoint"] == shared_endpoint
+
+    # Bob signs in on the same browser: the endpoint is his now, under a subscription of his own.
+    bob_id = await service.register_subscription(
+        user=bob,
+        endpoint=shared_endpoint,
+        p256dh=p256dh,
+        auth=auth,
+        locale="zh",
+        origin="https://app.example.com",
+    )
+    assert bob_id != alice_id
+    assert set(subs.subs) == {bob_id}
 
 
 async def _async_settings() -> NoticesSettings:

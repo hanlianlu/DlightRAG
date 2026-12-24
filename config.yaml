@@ -113,7 +113,7 @@ observability:
   # per-process and a deployment sets them in its own environment.
   otlp_endpoint: http://host.docker.internal:4318
 
-  # A data-subject erase (ADR 0049) reaches the deployment's own telemetry store
+  # A data-subject erase (ADR 0010) reaches the deployment's own telemetry store
   # through a delete-capable ClickHouse user: the collector's user is write-only.
   # Unset, `dlightrag-owner-data erase` refuses rather than half-erasing.
   telemetry_erasure:

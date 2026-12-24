@@ -39,6 +39,11 @@
 }
 
 
+/* What a reader is told about the whole answer, above its words. */
+.answer-notice {
+    margin-bottom: var(--space-component);
+}
+
 .answer-references {
     margin-top: var(--space-related);
     padding-top: var(--space-component);

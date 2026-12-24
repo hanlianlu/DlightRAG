@@ -29,7 +29,7 @@ body.conversation-drawer-open {
 
 :root {
     /* The Shell publishes the rendered sidebar width here; until it does, the proportion is the stand-in
-       (ADR 0068; lib/panel-share.ts holds the shares). */
+       (ADR 0002; lib/panel-share.ts holds the shares). */
     --layout-chat-sidebar-width: clamp(240px, 18vw, 360px);
     --conversation-top-row-height: calc(var(--size-button) + (2 * var(--space-tight)));
 }

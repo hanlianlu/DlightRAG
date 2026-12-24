@@ -41,7 +41,7 @@ def get_access_gate(request: Request, subject: AccessSubject) -> AccessGate:
 
 
 async def request_reader(request: Request, user: AccessSubject) -> ReaderView:
-    """What the caller is shown of a protected Skill's text (ADR 0046, ADR 0061).
+    """What the caller is shown of a protected Skill's text (ADR 0046).
 
     The one place a REST surface asks: an administrator is shown the record as it stands, anyone
     else the placeholders.

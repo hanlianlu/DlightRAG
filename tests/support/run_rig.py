@@ -22,11 +22,11 @@ import pytest
 from dlightrag.application.answer.capabilities import RequestModelContext
 from dlightrag.application.answer.execution.executor import AnswerExecutor
 from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
+from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
 from dlightrag.engine.ai.capacity import ModelProfile
 from dlightrag.engine.rag.retrieval.results import RetrievalResult
 from dlightrag.engine.runtime.coordinator import RunSession
 from dlightrag.engine.runtime.errors import RunExecutionError
-from tests.support.in_memory_session_repository import MemoryAgentSessionRepository
 from tests.support.workspace_store import InMemoryWorkspaceStore
 
 

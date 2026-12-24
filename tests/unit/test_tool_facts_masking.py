@@ -3,7 +3,7 @@
 
 A fact is a shape, but a leaf can be the model's own text — a search query, a title a page
 chose — so the reader's content gate applies to the leaves exactly as it applies to the
-result they were derived from (ADR 0061).
+result they were derived from (ADR 0046).
 """
 
 import datetime

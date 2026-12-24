@@ -79,7 +79,7 @@ re-derivation after more records exist says more rather than contradicting itsel
 The verdict is published beside every Artifact, always: the record is what the reader is owed, and
 it names what the Run did and did not do. Nothing in the product turns that record into a delivery
 gate. A configuration once could -- ``artifact_attestation: require`` withheld the bytes of an
-Artifact whose verifier claim it could not confirm -- and that was withdrawn (ADR 0058, final
+Artifact whose verifier claim it could not confirm -- and that was withdrawn (ADR 0057, final
 amendment): a deployment setting must not reach back into Answers already served, a Run must not
 finish with its files silently unavailable to the reader, and errors belong to the Skill's own
 in-loop gate, which the Agent sees and can correct, not to the reader after the fact. A Run is

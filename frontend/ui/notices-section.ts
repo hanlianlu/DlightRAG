@@ -1,6 +1,6 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 /** The sidebar's Notices row: one nav item with a bell icon and a waiting-count pill that opens
- *  the Notices dialog (ADR 0131 Decision 11).
+ *  the Notices dialog (ADR 0042 §5).
  *
  *  Starts the store's freshness polling once the page is ready (`enabled`), and stops it on
  *  disconnect. The row's accessible name carries the count in words ("Notices, 3 waiting"); the

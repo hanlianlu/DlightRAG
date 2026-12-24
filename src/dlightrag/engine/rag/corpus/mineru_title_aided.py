@@ -5,7 +5,7 @@
 other top-level key, and writes the file atomically at mode 0600. What only DlightRAG
 knows is which request fields *this deployment's* endpoint reads to turn reasoning off
 -- that is a property of the model catalogue -- so the knowledge stays here and is
-injected into the package's command as a resolver (ADR 0054).
+injected into the package's command as a resolver (ADR 0008).
 """
 
 from __future__ import annotations

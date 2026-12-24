@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What a capability does with the process itself, where it must leave the shared files (ADR 0124).
+"""What a capability does with the process itself, where it must leave the shared files (ADR 0001).
 
 An Agent Module is held by a Run. A capability may also act on the process around its Runs: the
 read-only layers it mounts into a Run's sandbox, each naming the volume that provides it; background

@@ -197,11 +197,12 @@ async def apply_migrations(
 ) -> None:
     """Ensure idempotent migrations, record their versions, and read back ``tables``.
 
-    Every scope declares one ``baseline``: the whole current schema. A recorded
-    version never re-runs, so a database created by an earlier revision never
-    gains what this one added: the writer refuses it, before any DDL, exactly as
-    the reader does, and the remedy is a development-data reset, never a
-    migration of old data.
+    A scope's first version is its ``baseline``, the whole schema, edited in place;
+    a scope may declare later versions, which a database that lacks them gets. A
+    recorded version never re-runs, so a database created by an earlier revision
+    never gains what this one edited into it: the writer refuses it, before any DDL,
+    exactly as the reader does, and the remedy is a development-data reset or an
+    alteration by hand (``docs/upgrading.md``).
 
     A per-scope session advisory lock serializes concurrent callers (e.g. app
     replicas first-touching a lazily-initialized store), so they cannot race on
@@ -315,9 +316,8 @@ async def _refuse_columns_of_an_earlier_revision(
         raise schema_error(
             f"Schema migration scope '{scope}' finds columns this revision does not write and "
             f"that cannot stay empty: {', '.join(stale)}. The database was created by an earlier "
-            'revision: alter it with the statements of docs/postgresql.md ("Altering a live '
-            'database by hand for an edited baseline") before starting this revision, or reset '
-            "the development database"
+            "revision: alter it with the statements of docs/upgrading.md before starting this "
+            "revision, or reset the development database"
         )
 
 

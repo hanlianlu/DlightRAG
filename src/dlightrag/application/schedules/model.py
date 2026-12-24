@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The Schedule and its Fires (ADR 0103): what the owner wrote, and what each slot did.
+"""The Schedule and its Fires (ADR 0007): what the owner wrote, and what each slot did.
 
 This module has no I/O and no clock. A Schedule is the owner's record of one turn to start at
 times the cadence names; a Fire is one slot's outcome. The pure rules that decide what a due
@@ -192,18 +192,18 @@ class Schedule:
     """One owner's recurring or one-time turn.
 
     ``principal`` is who last created, edited or resumed it: the identity a fire acts under, whose
-    owner must still be this Schedule's owner (ADR 0103 Decision 6). ``conversation_id`` is the one
+    owner must still be this Schedule's owner (ADR 0007 §3). ``conversation_id`` is the one
     conversation a ``same_conversation`` Schedule keeps; its first fire opens it.
     ``goal_max_rounds`` makes it a goal Schedule: each fire starts a Goal whose objective is the
-    prompt, with that round cap, and the fire's Run is the Goal's round 1 (Decision 10).
+    prompt, with that round cap, and the fire's Run is the Goal's round 1.
     ``principal_stamped_at`` is when the identity was last confirmed by its owner (creating,
     editing or resuming), and ``resumed_at`` when the Schedule last resumed: a failure streak
     counts only the Fires made after it. ``changed_by`` is who last made, edited or resumed it, so
     an owner can tell what the Agent or the system wrote; pausing, deleting and running now leave it as it was.
     ``change_reason`` is why its own Run last moved its clock, paused it or ended it, in the Run's own
-    words (Decision 14); anyone else's change to it clears the reason, since it no longer explains it.
+    words; anyone else's change to it clears the reason, since it no longer explains it.
     ``check`` is the command a Schedule runs at each slot in place of a Run, and ``log`` what its
-    checks have done (Decision 17): the cadence is then the check's, and a Run starts only when the
+    checks have done: the cadence is then the check's, and a Run starts only when the
     command prints something. ``independent`` is fixed when the Schedule is made and never changes: every
     Run it starts is accepted independent of its owner's other conversations (ADR 0019), and a Schedule a
     Run that was itself independent makes is independent.
@@ -319,7 +319,7 @@ class Schedule:
         ``confirmed_at`` is when that identity was last confirmed by its person, where that is not
         ``now`` (see ``create``).
 
-        A new cadence recomputes ``next_fire_at`` from ``now`` (ADR 0103 Decision 12). A completed
+        A new cadence recomputes ``next_fire_at`` from ``now`` (ADR 0007 §3). A completed
         Schedule has fired its one time and takes no edit: the owner makes a new one. Whether a
         Schedule starts a Goal is fixed when it is made; only a goal Schedule's round cap changes.
         A ``check`` sets or replaces the command, and an empty one removes it; either starts its
@@ -471,7 +471,7 @@ class DuePlan:
 
 
 def plan_due(cadence: Cadence, due: datetime, now: datetime) -> DuePlan:
-    """Decide a Schedule whose ``next_fire_at`` (``due``) has passed (ADR 0103 Decision 4).
+    """Decide a Schedule whose ``next_fire_at`` (``due``) has passed (ADR 0007 §3).
 
     Every slot from ``due`` up to ``now`` is due. Only the latest may still run, and only within
     its grace: half the interval to the slot after it (at most ``MAX_GRACE``), or an hour for a
@@ -558,7 +558,7 @@ def scheduled_turn_text(
 
     The line gives the Agent the slot's local time ("this week" in a prompt has a date) and shows a
     reader that nobody typed this turn. An ``event`` follows the prompt in a block of its own, which
-    says where its text came from and that it is data (ADR 0103 Decision 17).
+    says where its text came from and that it is data (ADR 0007 §3).
     """
     label = " ".join(name.replace('"', "'").split())
     local = slot.astimezone(cadence.zone)

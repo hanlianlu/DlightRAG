@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""Notices and their read receipts in PostgreSQL (ADR 0131 Decision 8).
+"""Notices and their read receipts in PostgreSQL (ADR 0042 §4).
 
 Operational State in a scope of its own, so a database an earlier revision created gains the two
 tables when its writer starts, and nothing is reset. A Notice is one row: at most one is open for

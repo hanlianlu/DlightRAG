@@ -70,7 +70,7 @@ OCCUPIED = (
 
 
 class RestoredSources(NamedTuple):
-    """What reopening a published product did with the files it was built from (ADR 0052)."""
+    """What reopening a published product did with the files it was built from (ADR 0038)."""
 
     restored: tuple[str, ...] = ()
     """Brought back into artifacts/, and re-declared so the next publication carries them."""
@@ -158,20 +158,20 @@ def attach_artifact_tool(
 
     An earlier turn's Artifact is published again rather than linked across Runs: the new row
     pins the same content-addressed Blob, so the copy costs no bytes and the Answer outlives
-    the Run that first published it (ADR 0013, ADR 0023).
+    the Run that first published it (ADR 0016).
 
     ``protected_digests`` withholds a Skill document's own bytes; ``protected_index`` withholds
     a text deliverable that reproduces the document's own words, and is asked for only when a
-    file is actually validated (ADR 0046, ADR 0061).
+    file is actually validated (ADR 0046).
 
     ``delivery_ledger`` is the current attempt's record, if the Run composed one. When it has
     something the reader's record would report, the success text also carries that preview: the
     declared reads not yet covered, whether a command named a declared verifier, and whether an
-    HTML page carries the toolkit's provenance (ADR 0058). The preview changes no file and never
+    HTML page carries the toolkit's provenance (ADR 0057). The preview changes no file and never
     fails the attachment.
 
     ``sealed_artifacts`` are the built-in declarations that let one Artifact name claim sealed
-    (ADR 0066, ADR 0074). An Artifact under a declared name — directly, or as a member of the zip
+    (ADR 0080). An Artifact under a declared name — directly, or as a member of the zip
     it is — is put to that Skill's gate on its bytes; its refusal withholds this one file and says
     what to do. A file under no declared name is an ordinary document, not a claim.
     """
@@ -470,8 +470,7 @@ def _changed_skill_files(
 def _page_provenance(artifacts_root: Path, relative_path: str) -> PageProvenance | None:
     """Whether a delivered HTML page carries the toolkit's provenance, read from its bytes.
 
-    ``report-source`` is the block html-report writes into every document it builds (ADR 0038,
-    ADR 0051). An unreadable file is no finding: the report is already validated by the time this
+    ``report-source`` is the block html-report writes into every document it builds (ADR 0038). An unreadable file is no finding: the report is already validated by the time this
     runs, and a preview that failed an attachment would be the gate this one is not.
     """
     if not relative_path.lower().endswith((".html", ".htm")):

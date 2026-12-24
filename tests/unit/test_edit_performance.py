@@ -1,5 +1,5 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""The edit pipeline stays linear in the lines an edit touches (ADR 0072, M2).
+"""The edit pipeline stays linear in the lines an edit touches (ADR 0122, M2).
 
 A whole-file ``difflib`` comparison is quadratic in the worst case; a batch of scattered
 edits over a large file used to cost seconds. The spans are known, so the hunk renderer
